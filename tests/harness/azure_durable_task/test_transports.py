@@ -10,7 +10,7 @@ from typing import Annotated, Any, Self
 from uuid import UUID
 
 import pytest
-from pydantic import BaseModel, ConfigDict, Field, Json, JsonValue
+from pydantic import BaseModel, ConfigDict, Field, Json, JsonValue, SecretStr
 from pydantic.dataclasses import dataclass as pydantic_dataclass
 
 from pydantic_ai import (
@@ -192,6 +192,78 @@ def test_nested_aliased_tool_arguments_cross_the_activity_input_by_alias(durable
     with registered_agent(durable_worker, agent):
         assert run_agent(durable_worker, agent, 'Hi', deps=None).output == 'done'
     assert observed == [('A1', 10.0, 'Ada')]
+
+
+def test_json_tool_arguments_cross_the_activity_input_as_json_strings(durable_worker: 'InMemoryWorker') -> None:
+    """A validated `Json` value is the parsed list, which the tool's schema rejects with `json_type` in the activity.
+
+    So it crosses as a JSON string again: a top-level parameter's too, which the activity input's untyped dump
+    can't tell apart from a list.
+
+    Not a VCR test: the claim is about the arguments crossing into the activity input, and no provider request is
+    involved.
+    """
+
+    class Batch(BaseModel):
+        nums: Json[list[int]]
+
+    seen: dict[str, list[int]] = {}
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) > 1:
+            return ModelResponse(parts=[TextPart('done')])
+        return ModelResponse(
+            parts=[
+                ToolCallPart('sum_nums', {'nums': '[1, 2]'}, tool_call_id='nums'),
+                ToolCallPart('sum_batch', {'nums': '[3, 4]'}, tool_call_id='batch'),
+            ]
+        )
+
+    agent = Agent(FunctionModel(model), name='json-args', capabilities=[AzureDurableTaskDurability()])
+
+    @agent.tool_plain
+    def sum_nums(nums: Json[list[int]]) -> int:
+        seen['sum_nums'] = nums
+        return sum(nums)
+
+    @agent.tool_plain
+    def sum_batch(batch: Batch) -> int:
+        seen['sum_batch'] = batch.nums
+        return sum(batch.nums)
+
+    with registered_agent(durable_worker, agent):
+        assert run_agent(durable_worker, agent, 'Hi', deps=None).output == 'done'
+    assert seen == {'sum_nums': [1, 2], 'sum_batch': [3, 4]}
+
+
+def test_secret_tool_arguments_cross_the_activity_input_as_their_values(durable_worker: 'InMemoryWorker') -> None:
+    """A `SecretStr` dumps as `'**********'` in JSON mode, which the tool would get as the secret in the activity.
+
+    So it crosses as its value: at the top level, and nested in a model under an alias.
+
+    Not a VCR test: the claim is about the arguments crossing into the activity input, and no provider request is
+    involved.
+    """
+
+    class Creds(BaseModel):
+        token: SecretStr = Field(alias='apiToken')
+
+    seen: list[tuple[str, str]] = []
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        args = {'token': 'hunter2', 'creds': {'apiToken': 'swordfish'}}
+        return ModelResponse(parts=[ToolCallPart('login', args)] if len(messages) == 1 else [TextPart('done')])
+
+    agent = Agent(FunctionModel(model), name='secret-args', capabilities=[AzureDurableTaskDurability()])
+
+    @agent.tool_plain
+    def login(token: SecretStr, creds: Creds) -> str:
+        seen.append((token.get_secret_value(), creds.token.get_secret_value()))
+        return 'ok'
+
+    with registered_agent(durable_worker, agent):
+        assert run_agent(durable_worker, agent, 'Hi', deps=None).output == 'done'
+    assert seen == [('hunter2', 'swordfish')]
 
 
 def test_choice_action_output_and_partial_output(durable_worker: 'InMemoryWorker') -> None:
@@ -563,3 +635,28 @@ def test_mcp_discovery_instructions_and_calls(durable_worker: 'InMemoryWorker') 
         'mcp__mcp_server__calc.get_instructions',
         'mcp__model.request',
     ]
+
+
+async def test_model_request_transport_carries_the_attempt() -> None:
+    """The activity gets the attempt at the request step, which its stream events record as their origin's.
+
+    Not a worker test: the attempt only goes above 1 once a fallback or retry capability moves on, and this pins
+    the wire field it travels in.
+    """
+    from pydantic_ai.durable_exec import ModelRequestParams
+    from pydantic_ai.messages import ModelRequest
+
+    agent = Agent(TestModel(), name='attempt-transport', capabilities=[AzureDurableTaskDurability()])
+    capability = AzureDurableTaskDurability.from_agent(agent)
+    assert capability is not None
+    transport = capability.get_durable_operation_backend().parameter_transports.model_request(ModelResponse)
+    params = ModelRequestParams(
+        None,
+        messages=[ModelRequest.user_text_prompt('hi')],
+        model_settings=None,
+        model_request_parameters=ModelRequestParameters(),
+        run_context=RunContext(deps=None, model=TestModel(), usage=RunUsage(), run_id='run', run_step=1),
+        attempt=3,
+    )
+    async with capability._activity_scope(None):  # pyright: ignore[reportPrivateUsage]
+        assert transport.load(transport.dump(params), runtime=None).attempt == 3

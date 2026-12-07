@@ -16,9 +16,9 @@ from .._instructions import (
     resolve_instruction_function,
     validate_instruction_name,
 )
-from .._run_context import AgentDepsT, RunContext
+from .._run_context import AgentDepsT, RunContext, ToolNamePath
 from ..exceptions import ModelRetry, UserError
-from ..messages import InstructionChangePolicy, InstructionPart, ToolKind, ToolKindLike, ToolPartKind
+from ..messages import InstructionChangePolicy, InstructionPart, ToolKind, ToolKindLike, ToolPartKind, ToolUIVisibility
 from ..tools import (
     ArgsValidatorFunc,
     DocstringFormat,
@@ -28,6 +28,7 @@ from ..tools import (
     KindedToolDecorator,
     KindedToolPlainDecorator,
     Tool,
+    ToolAnnotations,
     ToolDefinition,
     ToolFuncContext,
     ToolFuncEither,
@@ -71,6 +72,7 @@ class FunctionToolset(AbstractToolset[AgentDepsT]):
     schema_generator: type[GenerateJsonSchema]
     _defer_loading: bool
     include_return_schema: bool | None
+    ui_visibility: ToolUIVisibility | None
 
     def __init__(
         self,
@@ -79,6 +81,7 @@ class FunctionToolset(AbstractToolset[AgentDepsT]):
         max_retries: int | None = None,
         timeout: float | None = None,
         durable: bool | None = None,
+        ui_visibility: ToolUIVisibility | None = None,
         docstring_format: DocstringFormat = 'auto',
         require_parameter_descriptions: bool = False,
         schema_generator: type[GenerateJsonSchema] = GenerateToolJsonSchema,
@@ -105,6 +108,10 @@ class FunctionToolset(AbstractToolset[AgentDepsT]):
                 outside their durable unit, in workflow code, and `True` keeps the engine's default placement.
                 Defaults to `None`, the engine's default placement.
                 Applies to all tools, including [`Tool`][pydantic_ai.tools.Tool] instances that leave it unset, unless overridden when adding a tool or function.
+            ui_visibility: What a [UI adapter](../ui/overview.md#tool-visibility) sends a client for the tools' calls
+                and returns: `'public'`, `'redacted'` or `'private'`.
+                Defaults to `None`, the adapter's `default_ui_visibility`.
+                Applies to all tools, including [`Tool`][pydantic_ai.tools.Tool] instances that leave it unset, unless overridden when adding a tool or function.
             docstring_format: Format of tool docstring, see [`DocstringFormat`][pydantic_ai.tools.DocstringFormat].
                 Defaults to `'auto'`, such that the format is inferred from the structure of the docstring.
                 Applies to functions added to the toolset, unless overridden when adding a function.
@@ -115,7 +122,7 @@ class FunctionToolset(AbstractToolset[AgentDepsT]):
             schema_generator: The JSON schema generator class to use for this tool. Defaults to `GenerateToolJsonSchema`.
                 Applies to functions added to the toolset, unless overridden when adding a function.
                 A [`Tool`][pydantic_ai.tools.Tool] instance keeps the schema it was built with.
-            strict: Whether to enforce (vendor-specific) strict schema adherence for tool calls (supported by OpenAI, Anthropic, Google, and Bedrock).
+            strict: Whether to enforce (vendor-specific) strict schema adherence for tool calls (supported by OpenAI, Anthropic, Google, Mistral, and Bedrock).
                 See [`ToolDefinition`][pydantic_ai.tools.ToolDefinition] for more info.
                 Applies to all tools, including [`Tool`][pydantic_ai.tools.Tool] instances that leave it unset, unless overridden when adding a tool or function.
             sequential: Whether this tool acts as a barrier that runs alone, not overlapping with other tool calls.
@@ -147,6 +154,7 @@ class FunctionToolset(AbstractToolset[AgentDepsT]):
         self.max_retries = max_retries
         self.timeout = timeout
         self.durable = durable
+        self.ui_visibility = ui_visibility
         self._id = id
         self.docstring_format = docstring_format
         self.require_parameter_descriptions = require_parameter_descriptions
@@ -200,8 +208,10 @@ class FunctionToolset(AbstractToolset[AgentDepsT]):
         requires_approval: bool | None = None,
         metadata: dict[str, Any] | None = None,
         tool_kind: ToolKind[KindArgsT, KindContentT],
+        annotations: ToolAnnotations | None = None,
         timeout: float | None = None,
         durable: bool | None = None,
+        ui_visibility: ToolUIVisibility | None = None,
         defer_loading: bool | None = None,
         include_return_schema: bool | None = None,
     ) -> KindedToolDecorator[AgentDepsT, KindArgsT, KindContentT]: ...
@@ -224,8 +234,10 @@ class FunctionToolset(AbstractToolset[AgentDepsT]):
         requires_approval: bool | None = None,
         metadata: dict[str, Any] | None = None,
         tool_kind: ToolPartKind | None = None,
+        annotations: ToolAnnotations | None = None,
         timeout: float | None = None,
         durable: bool | None = None,
+        ui_visibility: ToolUIVisibility | None = None,
         defer_loading: bool | None = None,
         include_return_schema: bool | None = None,
     ) -> Callable[[ToolFuncContext[AgentDepsT, ToolParams]], ToolFuncContext[AgentDepsT, ToolParams]]: ...
@@ -248,8 +260,10 @@ class FunctionToolset(AbstractToolset[AgentDepsT]):
         requires_approval: bool | None = None,
         metadata: dict[str, Any] | None = None,
         tool_kind: ToolKindLike | None = None,
+        annotations: ToolAnnotations | None = None,
         timeout: float | None = None,
         durable: bool | None = None,
+        ui_visibility: ToolUIVisibility | None = None,
         defer_loading: bool | None = None,
         include_return_schema: bool | None = None,
     ) -> Any:
@@ -305,7 +319,7 @@ class FunctionToolset(AbstractToolset[AgentDepsT]):
                 If `None`, the default value is determined by the toolset.
             schema_generator: The JSON schema generator class to use for this tool.
                 If `None`, the default value is determined by the toolset.
-            strict: Whether to enforce (vendor-specific) strict schema adherence for tool calls (supported by OpenAI, Anthropic, Google, and Bedrock).
+            strict: Whether to enforce (vendor-specific) strict schema adherence for tool calls (supported by OpenAI, Anthropic, Google, Mistral, and Bedrock).
                 See [`ToolDefinition`][pydantic_ai.tools.ToolDefinition] for more info.
                 If `None`, the default value is determined by the toolset.
             sequential: Whether this tool acts as a barrier that runs alone, not overlapping with other tool calls.
@@ -319,10 +333,15 @@ class FunctionToolset(AbstractToolset[AgentDepsT]):
             tool_kind: What the tool is, independent of its name: a [`ToolKind`][pydantic_ai.messages.ToolKind], or the id of one.
                 Its call and return parts are then promoted to the typed parts registered for the kind.
                 See [Typed Tool Parts](../tools-advanced.md#typed-tool-parts) for more info.
+            annotations: Optional [behavior hints][pydantic_ai.tools.ToolAnnotations] (read-only, destructive, idempotent, open-world, long-running) describing
+                what the tool does to the world. They are not sent to the model.
             timeout: Timeout in seconds for tool execution. If the tool takes longer, a retry prompt is returned to the model.
                 Defaults to None (no timeout).
             durable: Where a [durable execution](../durable_execution/overview.md#running-a-tool-outside-the-durable-unit) engine runs this tool: `False` runs it
                 outside its durable unit, in workflow code, and `True` keeps the engine's default placement.
+                If `None`, the default value is determined by the toolset.
+            ui_visibility: What a [UI adapter](../ui/overview.md#tool-visibility) sends a client for this tool's calls
+                and returns: `'public'`, `'redacted'` or `'private'`.
                 If `None`, the default value is determined by the toolset.
             defer_loading: Whether to hide this tool until it's revealed by tool search, `load_capability`,
                 or another tool's `ToolReturn.tools`.
@@ -351,8 +370,10 @@ class FunctionToolset(AbstractToolset[AgentDepsT]):
                 requires_approval=requires_approval,
                 metadata=metadata,
                 tool_kind=tool_kind,
+                annotations=annotations,
                 timeout=timeout,
                 durable=durable,
+                ui_visibility=ui_visibility,
                 defer_loading=defer_loading,
                 include_return_schema=include_return_schema,
             )
@@ -381,8 +402,10 @@ class FunctionToolset(AbstractToolset[AgentDepsT]):
         requires_approval: bool | None = None,
         metadata: dict[str, Any] | None = None,
         tool_kind: ToolKind[KindArgsT, KindContentT],
+        annotations: ToolAnnotations | None = None,
         timeout: float | None = None,
         durable: bool | None = None,
+        ui_visibility: ToolUIVisibility | None = None,
         defer_loading: bool | None = None,
         include_return_schema: bool | None = None,
     ) -> KindedToolPlainDecorator[KindArgsT, KindContentT]: ...
@@ -405,8 +428,10 @@ class FunctionToolset(AbstractToolset[AgentDepsT]):
         requires_approval: bool | None = None,
         metadata: dict[str, Any] | None = None,
         tool_kind: ToolPartKind | None = None,
+        annotations: ToolAnnotations | None = None,
         timeout: float | None = None,
         durable: bool | None = None,
+        ui_visibility: ToolUIVisibility | None = None,
         defer_loading: bool | None = None,
         include_return_schema: bool | None = None,
     ) -> Callable[[ToolFuncPlain[ToolParams]], ToolFuncPlain[ToolParams]]: ...
@@ -429,8 +454,10 @@ class FunctionToolset(AbstractToolset[AgentDepsT]):
         requires_approval: bool | None = None,
         metadata: dict[str, Any] | None = None,
         tool_kind: ToolKindLike | None = None,
+        annotations: ToolAnnotations | None = None,
         timeout: float | None = None,
         durable: bool | None = None,
+        ui_visibility: ToolUIVisibility | None = None,
         defer_loading: bool | None = None,
         include_return_schema: bool | None = None,
     ) -> Any:
@@ -487,7 +514,7 @@ class FunctionToolset(AbstractToolset[AgentDepsT]):
                 If `None`, the default value is determined by the toolset.
             schema_generator: The JSON schema generator class to use for this tool.
                 If `None`, the default value is determined by the toolset.
-            strict: Whether to enforce (vendor-specific) strict schema adherence for tool calls (supported by OpenAI, Anthropic, Google, and Bedrock).
+            strict: Whether to enforce (vendor-specific) strict schema adherence for tool calls (supported by OpenAI, Anthropic, Google, Mistral, and Bedrock).
                 See [`ToolDefinition`][pydantic_ai.tools.ToolDefinition] for more info.
                 If `None`, the default value is determined by the toolset.
             sequential: Whether this tool acts as a barrier that runs alone, not overlapping with other tool calls.
@@ -501,10 +528,15 @@ class FunctionToolset(AbstractToolset[AgentDepsT]):
             tool_kind: What the tool is, independent of its name: a [`ToolKind`][pydantic_ai.messages.ToolKind], or the id of one.
                 Its call and return parts are then promoted to the typed parts registered for the kind.
                 See [Typed Tool Parts](../tools-advanced.md#typed-tool-parts) for more info.
+            annotations: Optional [behavior hints][pydantic_ai.tools.ToolAnnotations] (read-only, destructive, idempotent, open-world, long-running) describing
+                what the tool does to the world. They are not sent to the model.
             timeout: Timeout in seconds for tool execution. If the tool takes longer, a retry prompt is returned to the model.
                 Defaults to None (no timeout).
             durable: Where a [durable execution](../durable_execution/overview.md#running-a-tool-outside-the-durable-unit) engine runs this tool: `False` runs it
                 outside its durable unit, in workflow code, and `True` keeps the engine's default placement.
+                If `None`, the default value is determined by the toolset.
+            ui_visibility: What a [UI adapter](../ui/overview.md#tool-visibility) sends a client for this tool's calls
+                and returns: `'public'`, `'redacted'` or `'private'`.
                 If `None`, the default value is determined by the toolset.
             defer_loading: Whether to hide this tool until it's revealed by tool search, `load_capability`,
                 or another tool's `ToolReturn.tools`.
@@ -534,8 +566,10 @@ class FunctionToolset(AbstractToolset[AgentDepsT]):
                 requires_approval=requires_approval,
                 metadata=metadata,
                 tool_kind=tool_kind,
+                annotations=annotations,
                 timeout=timeout,
                 durable=durable,
+                ui_visibility=ui_visibility,
                 defer_loading=defer_loading,
                 include_return_schema=include_return_schema,
             )
@@ -658,6 +692,8 @@ class FunctionToolset(AbstractToolset[AgentDepsT]):
         timeout: float | None = None,
         include_return_schema: bool | None = None,
         durable: bool | None = None,
+        ui_visibility: ToolUIVisibility | None = None,
+        annotations: ToolAnnotations | None = None,
     ) -> Tool[AgentDepsT]:
         """Add a function as a tool to the toolset.
 
@@ -689,7 +725,7 @@ class FunctionToolset(AbstractToolset[AgentDepsT]):
                 If `None`, the default value is determined by the toolset.
             schema_generator: The JSON schema generator class to use for this tool.
                 If `None`, the default value is determined by the toolset.
-            strict: Whether to enforce (vendor-specific) strict schema adherence for tool calls (supported by OpenAI, Anthropic, Google, and Bedrock).
+            strict: Whether to enforce (vendor-specific) strict schema adherence for tool calls (supported by OpenAI, Anthropic, Google, Mistral, and Bedrock).
                 See [`ToolDefinition`][pydantic_ai.tools.ToolDefinition] for more info.
                 If `None`, the default value is determined by the toolset.
             sequential: Whether this tool acts as a barrier that runs alone, not overlapping with other tool calls.
@@ -714,6 +750,11 @@ class FunctionToolset(AbstractToolset[AgentDepsT]):
             durable: Where a [durable execution](../durable_execution/overview.md#running-a-tool-outside-the-durable-unit) engine runs this tool: `False` runs it
                 outside its durable unit, in workflow code, and `True` keeps the engine's default placement.
                 If `None`, the default value is determined by the toolset.
+            ui_visibility: What a [UI adapter](../ui/overview.md#tool-visibility) sends a client for this tool's calls
+                and returns: `'public'`, `'redacted'` or `'private'`.
+                If `None`, the default value is determined by the toolset.
+            annotations: Optional [behavior hints][pydantic_ai.tools.ToolAnnotations] (read-only, destructive, idempotent, open-world, long-running) describing
+                what the tool does to the world. They are not sent to the model.
         """
         if docstring_format is None:
             docstring_format = self.docstring_format
@@ -727,6 +768,8 @@ class FunctionToolset(AbstractToolset[AgentDepsT]):
             sequential = self.sequential
         if durable is None:
             durable = self.durable
+        if ui_visibility is None:
+            ui_visibility = self.ui_visibility
         if requires_approval is None:
             requires_approval = self.requires_approval
         if defer_loading is None:
@@ -750,8 +793,10 @@ class FunctionToolset(AbstractToolset[AgentDepsT]):
             requires_approval=requires_approval,
             metadata=metadata,
             tool_kind=tool_kind,
+            annotations=annotations,
             timeout=timeout,
             durable=durable,
+            ui_visibility=ui_visibility,
             defer_loading=defer_loading,
             include_return_schema=include_return_schema,
         )
@@ -769,9 +814,9 @@ class FunctionToolset(AbstractToolset[AgentDepsT]):
     def add_tool(self, tool: Tool[AgentDepsT]) -> None:
         """Add a tool to the toolset.
 
-        The toolset's `strict`, `include_return_schema`, and `durable` apply to the tool when the tool leaves them
-        unset, its `sequential`, `requires_approval`, and `defer_loading` apply when they're set to `True`, its
-        `metadata` is merged into the tool's, and its `max_retries` applies when the tool sets none.
+        The toolset's `strict`, `include_return_schema`, `durable`, and `ui_visibility` apply to the tool when the
+        tool leaves them unset, its `sequential`, `requires_approval`, and `defer_loading` apply when they're set to
+        `True`, its `metadata` is merged into the tool's, and its `max_retries` applies when the tool sets none.
 
         Args:
             tool: The tool to add.
@@ -786,6 +831,8 @@ class FunctionToolset(AbstractToolset[AgentDepsT]):
             tool.include_return_schema = self.include_return_schema
         if tool.durable is None:
             tool.durable = self.durable
+        if tool.ui_visibility is None:
+            tool.ui_visibility = self.ui_visibility
         if self.sequential and not tool.sequential:
             tool.sequential = True
             tool._sequential_from_toolset = True  # pyright: ignore[reportPrivateUsage]
@@ -830,9 +877,7 @@ class FunctionToolset(AbstractToolset[AgentDepsT]):
             # or when a wrapper other than `PrefixedToolset` and `RenamedToolset` renames tools,
             # nested inside or around them, whether or not it calls `super().get_tools()`. If it
             # then names an unrelated tool, `prepare` reads that tool's count.
-            exposed = original_name
-            for layer in reversed(ctx._tool_name_path):  # pyright: ignore[reportPrivateUsage]
-                exposed = f'{layer}_{exposed}' if isinstance(layer, str) else layer.get(exposed) or exposed
+            exposed = _exposed_tool_name(original_name, ctx._tool_name_path)  # pyright: ignore[reportPrivateUsage]
             run_context = replace(
                 ctx,
                 tool_name=original_name,
@@ -916,3 +961,11 @@ class FunctionToolset(AbstractToolset[AgentDepsT]):
                 raise ModelRetry(f'Timed out after {timeout} seconds.') from None
         else:
             return await tool.call_func(tool_args, ctx)
+
+
+def _exposed_tool_name(original_name: str, tool_name_path: ToolNamePath) -> str:
+    """The name the model calls a tool by, applying the `PrefixedToolset` and `RenamedToolset` layers innermost first."""
+    exposed = original_name
+    for layer in reversed(tool_name_path):
+        exposed = f'{layer}_{exposed}' if isinstance(layer, str) else layer.get(exposed) or exposed
+    return exposed

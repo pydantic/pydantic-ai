@@ -337,8 +337,8 @@ class ServerForm:
 def _json_problem(text: str) -> str | None:
     try:
         json.loads(text)
-    except json.JSONDecodeError as exc:
-        return f'Invalid JSON: {exc.msg}'
+    except (ValueError, RecursionError) as exc:  # also integers past the digit limit, and deeply nested JSON
+        return f'Invalid JSON: {exc.msg if isinstance(exc, json.JSONDecodeError) else exc}'
     return None
 
 
@@ -354,7 +354,7 @@ async def run_form(form: ServerForm, dialogs: Dialogs, editor: Editor | None = N
     """The field-edit loop, until Save succeeds (`True`) or Cancel or backing out (`False`).
 
     `editor` edits the JSON on the terminal, as `edit_in_editor` does; without one, or when it cannot
-    run, a text dialog asks for it. The web UI passes none: an editor would open on CLAI's terminal.
+    run, a text dialog asks for it. The web UI passes none: an editor would open on Pax's terminal.
     """
     while True:
         row = await dialogs.choose(title=form.title, options=form.options(), description=form.preview())
@@ -438,7 +438,7 @@ async def _edit_json(form: ServerForm, dialogs: Dialogs, editor: Editor | None) 
 def _one_line(config: str) -> str:
     try:
         return json.dumps(json.loads(config))
-    except json.JSONDecodeError:
+    except (ValueError, RecursionError):  # also integers past the digit limit, and deeply nested JSON
         return config
 
 

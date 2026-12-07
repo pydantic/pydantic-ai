@@ -9,6 +9,7 @@ from .agent import (
     AgentRunEvents,
     CallToolsNode,
     CapturedConversation,
+    CompactionOptions,
     EndStrategy,
     InstrumentationSettings,
     ModelRequestNode,
@@ -16,8 +17,8 @@ from .agent import (
     capture_run_conversation,
     capture_run_messages,
 )
-from .agent.spec import AgentSpec
-from .capabilities import AgentCapability, Capability, CapabilityFunc
+from .agent.spec import AgentSpec, CapabilityNamespace
+from .capabilities import AgentCapability, AgentInstructions, Capability, CapabilityFunc, SourcedInstruction
 from .concurrency import (
     AbstractConcurrencyLimiter,
     AnyConcurrencyLimit,
@@ -39,6 +40,7 @@ from .exceptions import (
     CostCalculationFailedWarning,
     CostNotFoundWarning,
     DeprecatedModelWarning,
+    EnumDocstringsUnavailableWarning,
     FallbackExceptionGroup,
     IncompleteToolCall,
     MessageHistoryMutatedWarning,
@@ -46,7 +48,11 @@ from .exceptions import (
     ModelAuthenticationError,
     ModelConnectionError,
     ModelContextWindowExceededError,
+    ModelEmptyResponseError,
+    ModelFeature,
+    ModelFeatureUnsupportedError,
     ModelHTTPError,
+    ModelInvalidResponseError,
     ModelNotFoundError,
     ModelOverloadedError,
     ModelQuotaExceededError,
@@ -54,10 +60,12 @@ from .exceptions import (
     ModelRequestRejectedError,
     ModelRequestTimeout,
     ModelRetry,
+    ModelSchemaTooComplexError,
     ModelServerError,
     ModelTimeoutError,
     ModelUnavailableError,
     OutputTokenLimitExceeded,
+    PartialRubricWarning,
     PydanticAIDeprecationWarning,
     RequestTimeoutSetting,
     RetryModelRequest,
@@ -84,6 +92,7 @@ from .images import (
     ImageGenerationSettings,
     ImageGenerator,
 )
+from .in_flight import InFlightWorkEvent
 from .messages import (
     AgentInstructionSource,
     AgentStreamEvent,
@@ -109,7 +118,11 @@ from .messages import (
     Citation,
     CitationAnchor,
     CitationSource,
+    CompactionEndEvent,
     CompactionPart,
+    CompactionReason,
+    CompactionRecord,
+    CompactionStartEvent,
     ContentCitationAnchor,
     CustomEvent,
     DataCapabilityPart,
@@ -130,6 +143,7 @@ from .messages import (
     ImageFormat,
     ImageMediaType,
     ImageUrl,
+    ImportedSource,
     InstructionBaselinePart,
     InstructionCapabilityPart,
     InstructionChangePolicy,
@@ -146,8 +160,10 @@ from .messages import (
     ModelRequestPart,
     ModelRequestState,
     ModelResponse,
+    ModelResponseOrigin,
     ModelResponsePart,
     ModelResponsePartDelta,
+    ModelResponseRejectedEvent,
     ModelResponseState,
     ModelResponseStreamEvent,
     ModelSettingsDeltaEvent,
@@ -207,6 +223,7 @@ from .models.concurrency import ConcurrencyLimitedModel, limit_model_concurrency
 from .native_tools import (
     AdvisorTool,
     CodeExecutionTool,
+    ComputerTool,
     FileSearchTool,
     ImageGenerationTool,
     MCPServerTool,
@@ -235,7 +252,7 @@ from .profiles import (
     ModelProfile,
     ModelProfileSpec,
 )
-from .run import AgentRun, AgentRunResult, AgentRunResultEvent
+from .run import AgentRun, AgentRunResult, AgentRunResultEvent, CompactionRunResult
 from .settings import ModelSettings, ToolChoice, ToolOrOutput
 from .template import TemplateStr
 from .tools import (
@@ -244,6 +261,7 @@ from .tools import (
     DeferredToolResults,
     RunContext,
     Tool,
+    ToolAnnotations,
     ToolApproved,
     ToolDefinition,
     ToolDenied,
@@ -276,7 +294,9 @@ __all__: tuple[str, ...] = (
     'CancellationToken',
     'AgentModelSettings',
     'AgentRetries',
+    'CompactionOptions',
     'AgentSpec',
+    'CapabilityNamespace',
     'EndStrategy',
     'CallToolsNode',
     'ModelRequestNode',
@@ -329,7 +349,12 @@ __all__: tuple[str, ...] = (
     'ModelRequestRejectedError',
     'ModelAuthenticationError',
     'ModelNotFoundError',
+    'ModelSchemaTooComplexError',
+    'ModelFeature',
+    'ModelFeatureUnsupportedError',
     'ModelRequestTimeout',
+    'ModelEmptyResponseError',
+    'ModelInvalidResponseError',
     'FallbackExceptionGroup',
     'IncompleteToolCall',
     'OutputTokenLimitExceeded',
@@ -337,6 +362,8 @@ __all__: tuple[str, ...] = (
     'RunTimedOut',
     'MessageHistoryMutatedWarning',
     'DeprecatedModelWarning',
+    'PartialRubricWarning',
+    'EnumDocstringsUnavailableWarning',
     'PydanticAIDeprecationWarning',
     'RetryModelRequest',
     'SkipModelRequest',
@@ -374,6 +401,10 @@ __all__: tuple[str, ...] = (
     'MarkerCitationAnchor',
     'WebCitationSource',
     'CompactionPart',
+    'CompactionReason',
+    'CompactionRecord',
+    'CompactionStartEvent',
+    'CompactionEndEvent',
     'CapabilityEvent',
     'CapabilityPart',
     'CapabilityPartRendering',
@@ -381,6 +412,7 @@ __all__: tuple[str, ...] = (
     'CapabilitySource',
     'CapabilityPartVoice',
     'Authority',
+    'ImportedSource',
     'ModelSource',
     'DataCapabilityPart',
     'InstructionCapabilityPart',
@@ -397,6 +429,7 @@ __all__: tuple[str, ...] = (
     'DocumentMediaType',
     'DocumentUrl',
     'EnqueuedMessagesEvent',
+    'InFlightWorkEvent',
     'FileUrl',
     'FilePart',
     'DeferredToolRequestsEvent',
@@ -421,8 +454,10 @@ __all__: tuple[str, ...] = (
     'ModelRequestPart',
     'ModelRequestState',
     'ModelResponse',
+    'ModelResponseOrigin',
     'ModelResponsePart',
     'ModelResponsePartDelta',
+    'ModelResponseRejectedEvent',
     'ModelResponseState',
     'ModelResponseStreamEvent',
     'ModelSettingsDeltaEvent',
@@ -474,6 +509,7 @@ __all__: tuple[str, ...] = (
     # tools
     'AgentNativeTool',
     'Tool',
+    'ToolAnnotations',
     'ToolDefinition',
     'RunContext',
     'DeferredToolRequests',
@@ -501,6 +537,7 @@ __all__: tuple[str, ...] = (
     # builtin_tools
     'AdvisorTool',
     'CodeExecutionTool',
+    'ComputerTool',
     'FileSearchTool',
     'ImageGenerationTool',
     'MCPServerTool',
@@ -513,6 +550,9 @@ __all__: tuple[str, ...] = (
     'AgentCapability',
     'Capability',
     'CapabilityFunc',
+    # instructions
+    'AgentInstructions',
+    'SourcedInstruction',
     # output
     'ToolOutput',
     'NativeOutput',
@@ -545,6 +585,7 @@ __all__: tuple[str, ...] = (
     'AgentRunEvents',
     'AgentRunResult',
     'AgentRunResultEvent',
+    'CompactionRunResult',
     'Conversation',
     'ConversationTypeAdapter',
 )

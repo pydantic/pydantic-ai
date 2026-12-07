@@ -44,22 +44,27 @@ from ..messages import (
 )
 from ..models import (
     ModelRequestParameters,
+    _download_item,  # pyright: ignore[reportPrivateUsage]
     _drop_superseded_request_scoped_prompts,  # pyright: ignore[reportPrivateUsage]
     _project_instruction_state,  # pyright: ignore[reportPrivateUsage]
     _render_append_blocks,  # pyright: ignore[reportPrivateUsage]
     _render_system_prompt_contexts,  # pyright: ignore[reportPrivateUsage]
     _standing_system_prompt_count,  # pyright: ignore[reportPrivateUsage]
     _wrap_non_leading_system_prompts,  # pyright: ignore[reportPrivateUsage]
-    download_item,
+    prepare_return_schemas,
+    resolve_request_tools,
 )
 from ..models._tool_choice import ResolvedToolChoice, resolve_tool_choice
 from ..settings import ToolChoice
 from ..tools import ToolDefinition
 from .codec import TextContext
+from .profiles import RealtimeModelProfile
 from .settings import ReconnectPolicy
 
 if TYPE_CHECKING:
     from websockets.exceptions import InvalidStatus
+
+    from ..native_tools import AbstractNativeTool
 
 
 def _standing_system_prompt(messages: Sequence[ModelMessage]) -> list[SystemPromptPart]:
@@ -159,6 +164,32 @@ def replay_recorded_system_prompts_in_place(messages: Sequence[ModelMessage]) ->
         for position, part in enumerate(first_request.parts)
     ]
     return [*messages[:index], replace(first_request, parts=parts), *messages[index + 1 :]]
+
+
+def resolve_realtime_request_tools(
+    parameters: ModelRequestParameters,
+    profile: RealtimeModelProfile,
+    *,
+    unsupported_settings: Callable[[AbstractNativeTool], frozenset[str]] | None = None,
+) -> ModelRequestParameters:
+    """Resolve the tools a realtime session gives the model: when it opens, and when a tool call reveals more.
+
+    Return schemas resolve as `Model.prepare_request` resolves them: cleared on tools that didn't opt in, kept for a
+    model that renders them natively (Gemini Live's function-declaration `response` schema), and put in the
+    description elsewhere. Then the native tool <-> local tool swap a standard request applies drops an unsupported
+    native tool for its local fallback, or the local tool for a supported native one, and raises the shared
+    `UserError` when an unsupported native tool has no fallback. A realtime model supports no native tools unless its
+    profile says so.
+
+    A realtime connection can't withhold a schema or announce a tool in history, so a deferred tool is `'withheld'`
+    until revealed, and `'visible'` after.
+    """
+    parameters = prepare_return_schemas(
+        parameters, supports_tool_return_schema=profile.get('supports_tool_return_schema', False)
+    )
+    return resolve_request_tools(
+        parameters, profile.get('supported_native_tools', frozenset()), unsupported_settings=unsupported_settings
+    )
 
 
 def resolve_advertised_tools(
@@ -296,7 +327,7 @@ async def _seed_image_url(item: ImageUrl, *, provider_name: str, supports_images
             f'{provider_name} realtime sessions do not support images in seeded history or tool results. '
             'Remove the image, or use a realtime provider that supports images.'
         )
-    downloaded = await download_item(item, data_format='bytes')
+    downloaded = await _download_item(item, data_format='bytes')
     image = BinaryContent(data=downloaded['data'], media_type=downloaded['data_type'])
     if not image.is_image:
         raise UserError(

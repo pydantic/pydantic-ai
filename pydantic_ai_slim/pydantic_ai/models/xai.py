@@ -17,10 +17,10 @@ from ..exceptions import (
     ModelAPIError,
     ModelConnectionError,
     ModelContextWindowExceededError,
+    ModelEmptyResponseError,
     ModelHTTPError,
     ModelTimeoutError,
     TransportPhase,
-    UnexpectedModelBehavior,
     UserError,
 )
 from ..messages import (
@@ -43,6 +43,7 @@ from ..messages import (
     ModelResponse,
     ModelResponsePart,
     ModelResponseStreamEvent,
+    MultiModalContent,
     NativeToolCallPart,
     NativeToolReturnPart,
     SpeechPart,
@@ -63,13 +64,13 @@ from ..models import (
     Model,
     ModelRequestParameters,
     StreamedResponse,
+    _download_item,  # pyright: ignore[reportPrivateUsage]
     _sendable_request_parts,  # pyright: ignore[reportPrivateUsage]
     _unconverted_speech_part_error,  # pyright: ignore[reportPrivateUsage]
     _unprepared_part_error,  # pyright: ignore[reportPrivateUsage]
     _UnpreparedPart,  # pyright: ignore[reportPrivateUsage]
     _unprojected_instruction_delta_error,  # pyright: ignore[reportPrivateUsage]
     check_allow_model_requests,
-    download_item,
 )
 from ..native_tools import (
     AbstractNativeTool,
@@ -370,8 +371,6 @@ _XAI_MODEL_SETTINGS_MAPPING: dict[str, str] = {
     'max_tokens': 'max_tokens',
     'stop_sequences': 'stop',
     'parallel_tool_calls': 'parallel_tool_calls',
-    'presence_penalty': 'presence_penalty',
-    'frequency_penalty': 'frequency_penalty',
     'seed': 'seed',
     'xai_logprobs': 'logprobs',
     'xai_top_logprobs': 'top_logprobs',
@@ -391,8 +390,21 @@ class XaiModel(Model[AsyncClient]):
     _unsupported_file_inputs = frozenset({'audio', 'video'})
     # Tool results are text-only here, so a tool's files go on the user channel, framed.
     _relocates_tool_files = True
+    _names_every_tool_file = True
 
-    unsupported_settings = frozenset({'extra_body', 'extra_headers', 'logit_bias', 'max_retries', 'timeout', 'top_k'})
+    # Every Grok model rejects `presence_penalty` and `frequency_penalty` with a 400 (verified live 2026-11-04).
+    unsupported_settings = frozenset(
+        {
+            'extra_body',
+            'extra_headers',
+            'frequency_penalty',
+            'logit_bias',
+            'max_retries',
+            'presence_penalty',
+            'timeout',
+            'top_k',
+        }
+    )
 
     _model_name: str
     _provider: Provider[AsyncClient]
@@ -442,6 +454,11 @@ class XaiModel(Model[AsyncClient]):
     @cached_property
     def profile(self) -> GrokModelProfile:
         return cast(GrokModelProfile, super().profile)
+
+    def _unsupported_settings(self) -> frozenset[str]:
+        if self.profile.get('grok_supports_stop_sequences', True):
+            return self.unsupported_settings
+        return self.unsupported_settings | {'stop_sequences'}
 
     @classmethod
     def supported_native_tools(cls) -> frozenset[type[AbstractNativeTool]]:
@@ -545,6 +562,16 @@ class XaiModel(Model[AsyncClient]):
         ):  # pragma: no branch
             xai_messages.append(user_msg)
         return xai_messages
+
+    def _user_files_named_by_identifier(self, part: UserPromptPart) -> Sequence[MultiModalContent]:
+        """The documents of user prompt `part`, which `_map_user_prompt` uploads under their identifier."""
+        if isinstance(part.content, str):
+            return ()
+        return [
+            item
+            for item in part.content
+            if isinstance(item, DocumentUrl) or (isinstance(item, BinaryContent) and item.is_document)
+        ]
 
     def _map_response_parts(self, response: ModelResponse) -> list[chat_types.chat_pb2.Message]:
         """Map ModelResponse parts to xAI assistant messages (one message per part).
@@ -831,7 +858,7 @@ class XaiModel(Model[AsyncClient]):
             detail = item.vendor_metadata['detail']
         image_url = item.url
         if item.force_download:
-            downloaded = await download_item(item, data_format='base64_uri', type_format='extension')
+            downloaded = await _download_item(item, data_format='base64_uri', type_format='extension')
             image_url = downloaded['data']
         return image(image_url, detail=detail)
 
@@ -857,7 +884,7 @@ class XaiModel(Model[AsyncClient]):
     async def _map_document_url(self, item: DocumentUrl) -> chat_types.Content:
         # Download on every request, so each one is checked against its own `force_download` permission,
         # then upload to xAI files API (skipped when these bytes were uploaded before)
-        downloaded = await download_item(item, data_format='bytes')
+        downloaded = await _download_item(item, data_format='bytes')
         filename = item.identifier or 'document'
         # Add the document extension for the downloaded media type, when one is known
         extension = _document_format(downloaded['data_type'])
@@ -977,7 +1004,7 @@ class XaiModel(Model[AsyncClient]):
             response_format = _map_json_object()
 
         # Map model settings to xAI SDK parameters
-        xai_settings = _map_model_settings(model_settings)
+        xai_settings = _map_model_settings(model_settings, self._unsupported_settings())
 
         # Fall back to unified thinking when xai_reasoning_effort is not set.
         if 'reasoning_effort' not in xai_settings and model_request_parameters.thinking is not None:
@@ -1186,7 +1213,7 @@ class XaiModel(Model[AsyncClient]):
         with _map_api_errors(self.model_name):
             first_item = await peekable_response.peek()
         if isinstance(first_item, _utils.Unset):
-            raise UnexpectedModelBehavior('Streamed response ended without content or tool calls')
+            raise ModelEmptyResponseError(self.model_name, 'Streamed response ended without content or tool calls')
 
         first_response, _ = first_item
 
@@ -1503,12 +1530,12 @@ def _map_json_object() -> chat_pb2.ResponseFormat:
     return chat_pb2.ResponseFormat(format_type=chat_pb2.FORMAT_TYPE_JSON_OBJECT)
 
 
-def _map_model_settings(model_settings: XaiModelSettings) -> dict[str, Any]:
-    """Map pydantic_ai ModelSettings to xAI SDK parameters."""
+def _map_model_settings(model_settings: XaiModelSettings, unsupported: frozenset[str]) -> dict[str, Any]:
+    """Map pydantic_ai ModelSettings to xAI SDK parameters, leaving out the ones the model doesn't support."""
     xai_settings = {
         _XAI_MODEL_SETTINGS_MAPPING[key]: value
         for key, value in model_settings.items()
-        if key in _XAI_MODEL_SETTINGS_MAPPING
+        if key in _XAI_MODEL_SETTINGS_MAPPING and key not in unsupported
     }
     # xAI has only a standard and a priority tier: `'auto'` and `'flex'` are omitted.
     if (service_tier := model_settings.get('service_tier')) in ('default', 'priority'):
@@ -1589,7 +1616,7 @@ def _get_native_tools(model_request_parameters: ModelRequestParameters) -> list[
                 )
             )
         else:  # pragma: no cover
-            supported = ', '.join(t.__name__ for t in XaiModel.supported_native_tools())
+            supported = ', '.join(sorted(t.__name__ for t in XaiModel.supported_native_tools()))
             raise UserError(
                 f'`{builtin_tool.__class__.__name__}` is not supported by `XaiModel`. '
                 f'Supported built-in tools: {supported}.'
@@ -1810,7 +1837,7 @@ def _get_tool_result_content(content: str) -> dict[str, Any] | str | None:
     if content:
         try:
             return json.loads(content)
-        except (json.JSONDecodeError, TypeError):
+        except (ValueError, RecursionError, TypeError):  # also integers past the digit limit, and deeply nested JSON
             return content
     return None
 
@@ -1826,7 +1853,7 @@ def _parse_tool_args(arguments: str) -> dict[str, Any]:
     """
     try:
         return json.loads(arguments)
-    except (json.JSONDecodeError, TypeError):
+    except (ValueError, RecursionError, TypeError):  # also integers past the digit limit, and deeply nested JSON
         return {}
 
 

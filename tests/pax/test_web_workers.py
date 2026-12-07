@@ -160,6 +160,8 @@ def test_workers_stream_steer_and_control(make_web: MakeWeb) -> None:
         conversation = list(web_.shell.session.messages)
         assert web_.post(f'/api/tasks/{task_id}/prompt', {'text': ' '}).status_code == 400
         assert web_.post('/api/tasks/nope/prompt', {'text': 'hello'}).status_code == 404
+        # Outside `full`, `KeepDelegatesChecked` refuses named delegates before `SubAgents` checks the name.
+        web_.shell.context.set_setting(['run.permissions', 'full'])
         gone = finished_task(web_)
         gone.agent_name = 'gone'
         refused = web_.post(f'/api/tasks/{gone.id}/prompt', {'text': 'hello'})
@@ -297,7 +299,7 @@ def test_a_task_takes_no_prompt_once_its_agent_delegates_no_more(make_web: MakeW
 def test_without_a_task_owner(make_web: MakeWeb) -> None:
     web_ = make_web(Agent(TestModel()))
     assert web_.plugin.service.default().tasks() == []
-    assert web_.get('/api/tasks/any').json() == {'detail': 'This CLAI runs no delegated tasks.'}
+    assert web_.get('/api/tasks/any').json() == {'detail': 'This Pax runs no delegated tasks.'}
     assert web_.post('/api/tasks/any/stop').status_code == 404
     assert web_.post('/api/tasks/any/steer', {'text': 'hello'}).status_code == 404
 

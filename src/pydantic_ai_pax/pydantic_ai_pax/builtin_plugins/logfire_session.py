@@ -9,13 +9,14 @@ from uuid import uuid4
 from weakref import ref
 
 import logfire
-from anyio import move_on_after, run_process
+from anyio import move_on_after, run_process, to_thread
 from opentelemetry.context import Context
 from opentelemetry.trace import Span, SpanContext, get_current_span
 
 from pydantic_ai import AgentRunResult, RunContext
 from pydantic_ai.capabilities import AbstractCapability, CapabilityOrdering, Instrumentation, WrapRunHandler
 from pydantic_ai_pax.plugins import SessionEndReason
+from pydantic_ai_pax.runtime.processes import git_executable
 from pydantic_ai_pax.ui.telemetry import SCOPE, parent_span
 
 _TRACINGS: list[ref['SessionTracing']] = []
@@ -75,11 +76,11 @@ class SessionTracing(AbstractCapability[None]):
                 self.instance.config.get_tracer_provider()
                 .get_tracer(SCOPE)
                 .start_span(
-                    'CLAI session',
+                    'Pax session',
                     context=Context(),
                     attributes={
                         'agent_session_id': session_id,
-                        'logfire.msg': 'CLAI session',
+                        'logfire.msg': 'Pax session',
                         'logfire.tags': self._tags(),
                         **self._user(),
                     },
@@ -130,7 +131,7 @@ class SessionTracing(AbstractCapability[None]):
             # `tags=`, not a `logfire.tags` attribute, which `log` would serialize to a JSON string.
             self.instance.log(
                 'info',
-                'CLAI session opened',
+                'Pax session opened',
                 attributes={'agent_session_id': session_id, **self._user()},
                 tags=self._tags(),
             )
@@ -204,7 +205,8 @@ async def git_email(*, cwd: Path) -> str | None:
     """Read the Git author email configured for `cwd`, without making telemetry depend on Git."""
     with move_on_after(2):
         try:
-            result = await run_process(['git', 'config', '--get', 'user.email'], cwd=cwd, check=False)
+            git = await to_thread.run_sync(git_executable, abandon_on_cancel=True)
+            result = await run_process([git, 'config', '--get', 'user.email'], cwd=cwd, check=False)
         except OSError:
             return None
         if result.returncode == 0:

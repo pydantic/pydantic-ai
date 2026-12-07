@@ -3,14 +3,16 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass, field, replace
+from dataclasses import KW_ONLY, dataclass, field, replace
 from typing import TYPE_CHECKING
 
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.messages import ModelMessage, ToolCallPart
 from pydantic_ai.tools import AgentDepsT, RunContext
+from pydantic_ai_harness._warn import positional_args_deprecated
 from pydantic_ai_harness.compaction._context_window import DEFAULT_CONTEXT_WINDOW
 from pydantic_ai_harness.compaction._shared import (
+    PartPosition,
     compact_with_span,
     context_for_request,
     estimate_token_count,
@@ -26,6 +28,7 @@ if TYPE_CHECKING:
     from pydantic_ai.models import ModelRequestContext
 
 
+@positional_args_deprecated('file_key', 'placeholder', 'max_messages', 'max_tokens', 'tokenizer')
 @dataclass
 class DeduplicateFileReads(AbstractCapability[AgentDepsT]):
     """Zero-cost in-place clearing of superseded file reads.
@@ -55,6 +58,7 @@ class DeduplicateFileReads(AbstractCapability[AgentDepsT]):
         ```
     """
 
+    _: KW_ONLY
     file_key: Callable[[ToolCallPart], str | None]
     """Map a tool call to a stable file key, or `None` if it is not a file read."""
 
@@ -115,14 +119,14 @@ class DeduplicateFileReads(AbstractCapability[AgentDepsT]):
             if key is not None:
                 latest_order[key] = pair.order
 
-        clear_return_ids: set[str] = set()
+        clear_return_positions: set[PartPosition] = set()
         for pair, key in zip(pairs, keys):
             if key is not None and latest_order[key] != pair.order:
-                clear_return_ids.add(pair.tool_call_id)
+                clear_return_positions.add(pair.return_position)
 
-        if not clear_return_ids:
+        if not clear_return_positions:
             return messages
-        return rebuild_with_cleared(messages, clear_return_ids, set(), self.placeholder)
+        return rebuild_with_cleared(messages, clear_return_positions, set(), self.placeholder)
 
     async def before_model_request(
         self,

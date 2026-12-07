@@ -117,7 +117,10 @@ def test_shift_tab_cycles_back_through_the_choices(question: Question) -> None:
 async def test_shift_tab_through_the_terminal(question_pipe: PipeInput) -> None:
     # Shift+Tab wraps from `Refactor` to `Other`, then moves up to `Patch`.
     question_pipe.send_text('\x1b[Z\x1b[Z\r')
-    response = await TerminalAnswerer(full_screen=ScreenLog(), console=Console(file=io.StringIO()))(
+    console = Console(file=io.StringIO())
+    # A host with no composer, as outside the shell, leaves the question to the picker.
+    host = PluginHost(name='ask_user', console=console, settings={})
+    response = await TerminalAnswerer(full_screen=ScreenLog(), console=console, composer=host.ask_in_composer)(
         AskUserRequest(questions=(APPROACH,))
     )
     assert response.answers == (AskUserAnswer(header='Approach', selected=('Patch',)),)
@@ -291,7 +294,7 @@ async def test_call_header_names_the_questions_without_raw_json(sandboxed: bool)
     if sandboxed:
         call = ToolCallPart('ask_user_question', questions, tool_call_id='code__1')
         await renderer.on_stream_event(SandboxCallStartedEvent(tool_call_id='code__1', call=call))
-        assert output.getvalue() == '● run_code\n\n● ask_user_question Approach, Targets\n\n'
+        assert output.getvalue() == '● ask_user_question Approach, Targets\n\n'
     else:
         await renderer.on_stream_event(FunctionToolCallEvent(ToolCallPart('ask_user_question', questions)))
         assert output.getvalue() == '● ask_user_question Approach, Targets\n\n'
@@ -344,7 +347,7 @@ async def test_plugin_declares_capability_and_renderer() -> None:
     capability, approvals = loaded.capabilities
     assert isinstance(capability, AskUser)
     assert isinstance(approvals, HandleDeferredToolCalls)
-    assert loaded.plugin.has_render
+    assert '1 renderer' in loaded.summary()
     assert (
         loaded.plugin.render(AskUserAnsweredEvent(request_id='r', response=AskUserResponse(cancelled=True))) is not None
     )
@@ -676,6 +679,21 @@ async def test_custom_answer_reaches_model_through_inline_picker(question_pipe: 
     assert rendered.get_style_at_offset(Console(), answer - 2).color == Style.parse(theme.color(theme.ACCENT)).color
 
 
+def test_a_typed_answer_has_the_prompt_background_and_its_header_does_not(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv('COLORTERM', 'truecolor')
+    with theme.use(lambda: 'github_light'):
+        rendered = render_answer(
+            AskUserAnsweredEvent(
+                request_id='custom',
+                response=AskUserResponse(answers=(AskUserAnswer(header='Approach', custom_answer='mine'),)),
+            )
+        )
+    assert isinstance(rendered, Text)
+    answer = rendered.get_style_at_offset(Console(), rendered.plain.index('mine')).bgcolor
+    assert answer is not None and answer.triplet is not None and answer.triplet.hex == '#f6f6f7'
+    assert rendered.get_style_at_offset(Console(), rendered.plain.index('Approach')).bgcolor is None
+
+
 async def test_bracketed_paste_is_atomic_and_does_not_answer_next_question(question_pipe: PipeInput) -> None:
     question_pipe.send_text('3\x1b[200~first\r\nsecond\t中文\x1b[201~\r2')
     response = await TerminalAnswerer(full_screen=ScreenLog(), console=Console(file=io.StringIO()))(
@@ -696,6 +714,20 @@ def test_pasted_shortcuts_are_literal_and_history_search_is_disabled() -> None:
     assert menu.custom.search is None
     menu.choose(Paste(text='first\nsecond'))
     assert menu.choose('enter') == 'first\nsecond'
+
+
+def test_typed_other_answer_wraps_at_word_boundaries() -> None:
+    """Typing the Other answer wraps it whole-word at the terminal edge."""
+    answer = 'Best pick for persistence layer in a multi-agent app'
+    menu = QuestionMenu(question=APPROACH, position=1, total=1)
+    menu.choose('up')
+    for key in answer:
+        assert menu.choose(key) is None
+    assert menu.editing_custom
+    rows = [Text.from_ansi(row).plain for row in menu.custom.rows(width=40, limit=8)]
+    assert rows == ['Best pick for persistence layer in a ', 'multi-agent app ']
+    painted = [Text.from_ansi(row).plain for row in menu.frame(width=40, height=24)]
+    assert all(cell_len(row) <= 40 for row in painted)
 
 
 async def test_question_decoder_eof_declines(question_pipe: PipeInput) -> None:

@@ -108,7 +108,7 @@ async def page(chromium: Browser) -> AsyncIterator[Page]:
 
 
 async def send(page: Page, approvals: Approvals, text: str) -> None:
-    composer = page.get_by_role('combobox', name='Message CLAI')
+    composer = page.get_by_role('combobox', name='Message Pax')
     await expect(composer).to_be_enabled()
     await composer.fill(text)
     async with page.expect_response(f'**/api/sessions/{approvals.session}/input') as sent:
@@ -124,7 +124,9 @@ async def test_auto_mode_holds_rm_rf_for_approval(page: Page, approvals: Approva
     await expect(page.locator('.session.current .session-title')).to_have_text('Browser Approvals')
 
     mode = page.get_by_label('Permissions')
-    await expect(mode).to_have_value('full')
+    await expect(mode).to_have_value('auto')
+    await mode.select_option('read-only')
+    await expect(mode).to_have_value('read-only')
     await mode.select_option('auto')
     await expect(mode).to_have_value('auto')
 

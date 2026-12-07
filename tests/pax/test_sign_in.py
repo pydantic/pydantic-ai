@@ -24,7 +24,7 @@ from termflow.tui import MenuItem
 from termflow.tui.menu import Menu, MenuResult
 
 from pydantic_ai.exceptions import UserError
-from pydantic_ai_pax.commands import Commands
+from pydantic_ai_pax.commands import Command, Commands
 from pydantic_ai_pax.mcp import OAuthSignIn, TokenStore
 from pydantic_ai_pax.plugins import sign_in
 from pydantic_ai_pax.plugins.sign_in import (
@@ -104,7 +104,7 @@ async def test_sign_in_now_reports_success_failure_and_cancellation() -> None:
             kind='wait',
             title='Signing in to Example',
             description=(
-                'Finish signing in to Example in your browser.\n\nEsc cancels; CLAI keeps working without Example.'
+                'Finish signing in to Example in your browser.\n\nEsc cancels; Pax keeps working without Example.'
             ),
             shown=['Open https://example.test/one', 'Open https://example.test/two'],
         )
@@ -155,11 +155,11 @@ async def test_the_waiting_screen_shows_the_latest_text_and_repaints_for_it(monk
     assert first.splitlines() == [
         'Finish signing in to Example in your browser.',
         '',
-        'Esc cancels; CLAI keeps working without Example.',
+        'Esc cancels; Pax keeps working without Example.',
         '',
         f'Open {make_link("https://example.test/two", "https://example.test/two")}',
     ]
-    assert second.endswith('Esc cancels; CLAI keeps working without Example.\n\nEnter code: ABCD')
+    assert second.endswith('Esc cancels; Pax keeps working without Example.\n\nEnter code: ABCD')
 
 
 async def test_sign_out_and_the_session_start_notice() -> None:
@@ -176,6 +176,9 @@ async def test_sign_out_and_the_session_start_notice() -> None:
     service.state = None
     assert not await warn_if_signed_out(service, console)
     assert output.getvalue().endswith('Could not tell whether Example is signed in: the keyring could not be read.\n')
+    assert await sign_in.is_signed_in(service) is False
+    service.state = True
+    assert await sign_in.is_signed_in(service) is True
 
 
 async def test_the_shared_command(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -192,9 +195,28 @@ async def test_the_shared_command(monkeypatch: pytest.MonkeyPatch) -> None:
     assert await commands.execute_async('/example logout') == (
         'Signed out of Example. Run /example login to sign in again.'
     )
+    assert await run_subcommand(service, []) == 'Not signed in to Example. Run /example login to sign in.'
+    assert await run_subcommand(service, ['login'], dialogs=ScriptedDialogs([Finish()])) == 'Signed in to Example.'
+    assert await run_subcommand(service, ['status']) == 'Signed in to Example.'
+    assert await run_subcommand(service, ['logout']) == 'Signed out of Example. Run /example login to sign in again.'
     assert await run_subcommand(service, ['key']) is None
+    assert await run_subcommand(service, ['login', 'extra']) is None
     with pytest.raises(ValueError, match=r'Usage: /example \[login \| logout \| status\]'):
         await commands.execute_async('/example key')
+
+    # `sign_in_subcommands` accepts a dynamic callable and merges with custom subcommands.
+    current = [Service(state=False)]
+    merged = Command.subcommands(
+        'dyn',
+        'Dynamic sign-in',
+        {'extra': lambda: 'extra-ok', **sign_in.sign_in_subcommands(lambda: current[0])},
+        default='status',
+    )
+    assert await merged.run(['extra']) == 'extra-ok'
+    assert await merged.run(['status']) == 'Not signed in to Example. Run /example login to sign in.'
+    current[0] = Service(state=True)
+    assert await merged.run(['status']) == 'Signed in to Example.'
+    assert await merged.run(['logout']) == 'Signed out of Example. Run /example login to sign in again.'
 
 
 @pytest.fixture
@@ -229,7 +251,7 @@ async def oauth_server() -> AsyncIterator[str]:
 
 @pytest.fixture
 def browser(monkeypatch: pytest.MonkeyPatch) -> list[str]:
-    """Approve in a 'browser' by following the authorization redirects to CLAI's callback server."""
+    """Approve in a 'browser' by following the authorization redirects to Pax's callback server."""
     opened: list[str] = []
 
     def open_browser(url: str, *args: object, **kwargs: object) -> bool:
@@ -241,7 +263,7 @@ def browser(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     return opened
 
 
-# The in-process MCP server, not CLAI's client, leaves a session stream for the collector (`mcp.server.streamable_http`).
+# The in-process MCP server, not Pax's client, leaves a session stream for the collector (`mcp.server.streamable_http`).
 @pytest.mark.filterwarnings(
     # Python 3.14 says "while calling deallocator"; earlier versions say "in:".
     r'ignore:Exception ignored .*MemoryObjectReceiveStream\.__del__:pytest.PytestUnraisableExceptionWarning'
@@ -304,11 +326,6 @@ async def test_oauth_over_sse_and_with_headers() -> None:
     assert transport.url == 'https://mcp.example/sse'
 
 
-def test_sign_in_required_error_keeps_its_deprecated_name() -> None:
-    from pydantic_ai.exceptions import PydanticAIDeprecationWarning
-
+def test_sign_in_required_error_is_a_user_error() -> None:
     assert issubclass(SignInRequiredError, UserError)
-    with pytest.warns(PydanticAIDeprecationWarning, match='`SignInRequired` has been renamed to `SignInRequiredError`'):
-        from pydantic_ai_pax.plugins.sign_in import SignInRequired
-    assert SignInRequired is SignInRequiredError
-    assert not hasattr(sign_in, 'SignInMissing')
+    assert not hasattr(sign_in, 'SignInRequired')

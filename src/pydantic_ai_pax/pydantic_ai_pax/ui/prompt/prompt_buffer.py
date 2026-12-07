@@ -66,13 +66,16 @@ class PromptBuffer:
     def replace_range(self, start: int, end: int, text: str, *, group: str | None = None) -> None:
         """Replace an editing range, revealing overlapping pastes.
 
-        An edit that changes text ends a recall walk, so the edited text becomes the draft the
-        next walk restores. A no-op deletion at either end keeps the walk going. Consecutive
+        Editing a recalled entry keeps the walk when it protects a nonempty original draft;
+        Down past the newest entry restores that draft, and undo can recover the edited entry.
+        Otherwise an edit ends the walk, making the edited text the next walk's draft.
+        A no-op deletion at either end keeps the walk going. Consecutive
         edits in the same `group` that continue where the last one left the cursor share an
         undo step; any other change is a step of its own.
         """
         if text or start != end:
-            self.history_index = None
+            if not (self.saved_draft and self.history_index is not None and self.history_index < len(self._entries)):
+                self.history_index = None
             self._checkpoint(group)
         shift = len(text) - (end - start)
         self._pastes = [
@@ -266,34 +269,75 @@ class PromptBuffer:
         return ''.join(parts), cursor
 
     def rows(self, *, width: int, limit: int) -> list[str]:
-        """Wrap into terminal cells and keep the nonblinking cursor in view."""
+        """Wrap into terminal cells at word boundaries and keep the nonblinking cursor in view."""
         width = max(1, width)
         rows = ['']
         cells = 0
-        cursor_row = 0
         text, cursor = self.display()
-        # A newline under the cursor paints as a blank, a tab as four spaces.
-        painted = {'\n': ' ', '\t': '    '}
+        # Where the last space or tab painted in this row ended, as (row length, cells), so a word
+        # that does not fit can move to the next row whole. Painted tabs are one character but four
+        # cells, so the cut must be recorded while painting, not derived from the text afterwards.
+        break_at: tuple[int, int] | None = None
+        # The cursor's (row, offset into that row's painted string), kept current as words move.
+        cursor_pos = (0, 0)
         for index, char in enumerate(text + ' '):
             is_cursor = index == cursor
             if index == len(text) and not is_cursor:
                 break
-            if char == '\n' and not is_cursor:
-                rows.append('')
-                cells = 0
-                continue
-            display = painted.get(char, char if char.isprintable() else '?')
+            display = _painted(char, is_cursor=is_cursor)
             size = visible_length(display)
             if cells + size > width:
-                rows.append('')
-                cells = 0
+                cells, cursor_pos = _wrap_row(
+                    rows, char=char, cells=cells, size=size, width=width, break_at=break_at, cursor_pos=cursor_pos
+                )
+                break_at = None
             if is_cursor:
-                cursor_row = len(rows) - 1
+                cursor_pos = (len(rows) - 1, len(rows[-1]))
                 display = f'\x1b[7m{display}\x1b[27m'
             rows[-1] += display
             cells += size
+            if char in (' ', '\t'):
+                break_at = (len(rows[-1]), cells)
             if char == '\n':
                 rows.append('')
                 cells = 0
+                break_at = None
+        cursor_row = cursor_pos[0]
         start = max(0, cursor_row - limit + 1)
         return rows[start : start + limit]
+
+
+def _wrap_row(
+    rows: list[str],
+    *,
+    char: str,
+    cells: int,
+    size: int,
+    width: int,
+    break_at: tuple[int, int] | None,
+    cursor_pos: tuple[int, int],
+) -> tuple[int, tuple[int, int]]:
+    """Start a new row for a character that does not fit, returning its cells so far and the cursor position.
+
+    The last word moves to the new row whole when it fits there with the character, otherwise it is
+    split at the cell edge. A separator (or the cursor's blank after the text) ends a word that already
+    fits, so it wraps alone. `break_at` is where the last space or tab ended, as (row length, cells).
+    """
+    # The moved word plus the character must fit the new row: a tab can be wider than what moved.
+    if char in (' ', '\t', '\n') or break_at is None or cells - break_at[1] + size > width:
+        rows.append('')
+        return 0, cursor_pos
+    cut, moved = break_at
+    rows.append(rows[-1][cut:])
+    rows[-2] = rows[-2][:cut]
+    row, offset = cursor_pos
+    if row == len(rows) - 2 and offset >= cut:
+        cursor_pos = row + 1, offset - cut
+    return cells - moved, cursor_pos
+
+
+def _painted(char: str, *, is_cursor: bool) -> str:
+    """What a character paints as: a tab as four spaces, a newline as a blank under the cursor and nothing elsewhere."""
+    if char == '\n':
+        return ' ' if is_cursor else ''
+    return '    ' if char == '\t' else char if char.isprintable() else '?'

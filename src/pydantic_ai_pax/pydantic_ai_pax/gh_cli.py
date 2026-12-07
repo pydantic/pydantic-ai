@@ -1,6 +1,6 @@
 """Sign in to GitHub through the GitHub CLI, and read its token on every run.
 
-GitHub's hosted MCP server offers no dynamic client registration, so CLAI cannot run its own
+GitHub's hosted MCP server offers no dynamic client registration, so Pax cannot run its own
 OAuth flow without a registered OAuth App. `gh auth login --web` already has one: it shows a
 one-time code, the user approves it in the browser, and `gh` keeps the token in the OS keyring.
 """
@@ -19,6 +19,7 @@ from urllib.parse import urlsplit
 from anyio import to_thread
 
 from pydantic_ai.exceptions import UserError
+from pydantic_ai_pax.runtime.processes import windows_program
 
 INSTALL = 'Install the GitHub CLI from https://cli.github.com, or use a token saved in /keys.'
 _TOKEN_VARIABLES = ('GH_TOKEN', 'GITHUB_TOKEN', 'GH_ENTERPRISE_TOKEN', 'GITHUB_ENTERPRISE_TOKEN')
@@ -31,9 +32,9 @@ CODE_TIMEOUT = 30.0
 """Seconds `gh auth login` may take to show its one-time code."""
 
 
-def gh_command() -> list[str] | None:
-    """How to run `gh`, or `None` when it is not installed."""
-    path = shutil.which('gh')
+def gh_command(*, windows: bool = os.name == 'nt') -> list[str] | None:
+    """How to run `gh`, or `None` when it is not installed: `gh.exe` from `windows_program` on Windows."""
+    path = windows_program('gh') if windows else shutil.which('gh')
     return None if path is None else [path]
 
 

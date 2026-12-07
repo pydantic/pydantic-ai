@@ -7,15 +7,24 @@ from datetime import date
 from typing import Annotated
 
 import pytest
-from pydantic import BaseModel, ConfigDict, Field, with_config
+from pydantic import BaseModel, ConfigDict, Field, Json, SecretStr, computed_field, with_config
 from pydantic.dataclasses import dataclass as pydantic_dataclass
 from render.workflows import TaskContext, Workflows
 from typing_extensions import TypedDict
 
-from pydantic_ai import Agent, RunContext, Tool
-from pydantic_ai.capabilities import Hooks
+from pydantic_ai import Agent, RunContext, Tool, capture_run_messages
+from pydantic_ai.capabilities import AbstractCapability, Hooks
 from pydantic_ai.exceptions import UserError
-from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart, ToolKind, ToolReturnPart
+from pydantic_ai.messages import (
+    ImageUrl,
+    ModelMessage,
+    ModelResponse,
+    TextPart,
+    ToolCallPart,
+    ToolKind,
+    ToolReturnPart,
+    UserPromptPart,
+)
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.toolsets import FunctionToolset
@@ -245,6 +254,146 @@ async def test_nested_aliased_function_arguments_cross_the_json_boundary_by_alia
 
     assert await pending == 'nested aliased arguments arrived'
     assert seen == [('A1', 10.0, 'Ada')]
+
+
+class Batch(BaseModel):
+    nums: Json[list[int]]
+
+
+class Line(BaseModel):
+    image: ImageUrl
+    nums: Json[list[int]] | None = None
+
+    @computed_field
+    @property
+    def count(self) -> int:
+        return len(self.nums or [])
+
+
+def json_argument_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    del info
+    returns = [part for message in messages for part in message.parts if isinstance(part, ToolReturnPart)]
+    if returns:
+        return ModelResponse(parts=[TextPart(', '.join(f'{part.tool_name}: {part.outcome}' for part in returns))])
+    return ModelResponse(
+        parts=[
+            ToolCallPart('sum_nums', {'nums': '[1, 2]'}, tool_call_id='nums'),
+            ToolCallPart('sum_batch', {'nums': '[3, 4]'}, tool_call_id='batch'),
+            ToolCallPart('sum_named', {'a': '[5]', 'b': '[6]'}, tool_call_id='named'),
+            ToolCallPart(
+                'tally',
+                {
+                    'lines': [
+                        {'image': {'url': 'https://example.com/a', 'media_type': 'image/png'}, 'nums': '[7]'},
+                        {'image': {'url': 'https://example.com/b', 'media_type': 'image/gif'}},
+                    ],
+                    'label': 'images',
+                },
+                tool_call_id='tally',
+            ),
+        ]
+    )
+
+
+async def test_json_function_arguments_cross_the_json_boundary_as_json_strings() -> None:
+    """A validated `Json` value is the parsed list, which the tool's schema rejects with `json_type` after the boundary.
+
+    So it crosses as a JSON string again: at the top level, nested in a model and taken by `**kwargs`. The rest of
+    the argument crosses as before, so the `ImageUrl` media types, computed fields that `round_trip=True` would
+    leave out, still reach the tool.
+
+    Not a VCR test: the claim is about the arguments crossing into the chained task run, and no provider request
+    is involved.
+    """
+    seen: dict[str, object] = {}
+    runtime = RenderWorkflows[None](Workflows(), deps_type=type(None))
+    agent = Agent[None, str](
+        FunctionModel(json_argument_model),
+        name='json-arguments',
+        deps_type=type(None),
+        capabilities=[runtime],
+    )
+
+    @agent.tool_plain
+    async def sum_nums(nums: Json[list[int]]) -> int:
+        seen['sum_nums'] = nums
+        return sum(nums)
+
+    @agent.tool_plain
+    async def sum_batch(batch: Batch) -> int:
+        seen['sum_batch'] = batch.nums
+        return sum(batch.nums)
+
+    @agent.tool_plain
+    async def sum_named(**named: Json[list[int]]) -> int:
+        seen['sum_named'] = named
+        return sum(map(sum, named.values()))
+
+    @agent.tool_plain
+    async def tally(lines: list[Line], label: str) -> int:
+        seen['tally'] = [(line.image.media_type, line.nums) for line in lines], label
+        return len(lines)
+
+    async def run_agent_impl(ctx: TaskContext) -> str:
+        del ctx
+        return (await agent.run('sum the numbers')).output
+
+    run_agent = runtime.task(run_agent_impl)
+    pending = run_agent.func(RecordingTaskContext())
+    assert inspect.isawaitable(pending)
+
+    assert await pending == 'sum_nums: success, sum_batch: success, sum_named: success, tally: success'
+    assert seen == {
+        'sum_nums': [1, 2],
+        'sum_batch': [3, 4],
+        'sum_named': {'a': [5], 'b': [6]},
+        'tally': ([('image/png', [7]), ('image/gif', None)], 'images'),
+    }
+
+
+class Creds(BaseModel):
+    token: SecretStr = Field(alias='apiToken')
+
+
+def secret_argument_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    del info
+    if any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts):
+        return ModelResponse(parts=[TextPart('logged in')])
+    return ModelResponse(parts=[ToolCallPart('login', {'token': 'hunter2', 'creds': {'apiToken': 'swordfish'}})])
+
+
+async def test_secret_function_arguments_cross_the_json_boundary_as_their_values() -> None:
+    """A `SecretStr` dumps as `'**********'` in JSON mode, which the tool would get as the secret after the boundary.
+
+    So it crosses as its value: at the top level, and nested in a model under an alias.
+
+    Not a VCR test: the claim is about the arguments crossing into the chained task run, and no provider request
+    is involved.
+    """
+    seen: list[tuple[str, str]] = []
+    runtime = RenderWorkflows[None](Workflows(), deps_type=type(None))
+    agent = Agent[None, str](
+        FunctionModel(secret_argument_model),
+        name='secret-arguments',
+        deps_type=type(None),
+        capabilities=[runtime],
+    )
+
+    @agent.tool_plain
+    async def login(token: SecretStr, creds: Creds) -> str:
+        seen.append((token.get_secret_value(), creds.token.get_secret_value()))
+        return 'ok'
+
+    async def run_agent_impl(ctx: TaskContext) -> str:
+        del ctx
+        return (await agent.run('log in')).output
+
+    run_agent = runtime.task(run_agent_impl)
+    pending = run_agent.func(RecordingTaskContext())
+    assert inspect.isawaitable(pending)
+
+    assert await pending == 'logged in'
+    assert seen == [('hunter2', 'swordfish')]
 
 
 class Venue(TypedDict):
@@ -478,7 +627,13 @@ async def test_unregistered_model_instance_is_rejected_before_dispatch() -> None
     assert context.task_names == []
 
 
-async def test_worker_context_keeps_availability_validation_and_enqueue_guards() -> None:
+async def test_worker_context_keeps_availability_validation_and_queue_guards() -> None:
+    """What a child task's tool enqueues reaches the parent only through the task's JSON result.
+
+    The child runs on a context rebuilt from JSON, with no live path to the parent's queue, so the parent's history
+    holding the message shows the result carried it. Replaying a recorded result isn't exercised here. Changing a
+    queued message inside the task still raises.
+    """
     runtime = RenderWorkflows[None](Workflows())
     agent = Agent[None, str](
         TestModel(call_tools=['inspect_context']),
@@ -494,8 +649,10 @@ async def test_worker_context_keeps_availability_validation_and_enqueue_guards()
         assert 'visible' in ctx.active_capability_ids
         assert ctx.is_tool_available('inspect_context')
         assert ctx.validation_context == {'worker_run_id': ctx.run_id}
+        enqueue_id = ctx.enqueue('carried to the parent')
+        assert enqueue_id is not None
         with pytest.raises(UserError, match='not supported inside a durable task'):
-            ctx.enqueue('cannot be transferred to the parent')
+            ctx.dequeue(enqueue_id)
         with pytest.raises(UserError, match='not supported inside a durable task'):
             ctx.cancel()
         with pytest.raises(UserError, match="'messages' is not available"):
@@ -503,8 +660,47 @@ async def test_worker_context_keeps_availability_validation_and_enqueue_guards()
         return 'context checked'
 
     context = RecordingTaskContext()
-    assert 'context checked' in await run_agent_in_task(agent, runtime, context)
+    with capture_run_messages() as messages:
+        assert 'context checked' in await run_agent_in_task(agent, runtime, context)
     assert 'worker-context-contract__function_toolset__<agent>.call_tool' in context.task_names
+    assert [part.content for message in messages for part in message.parts if isinstance(part, UserPromptPart)] == [
+        'go',
+        'carried to the parent',
+    ]
+
+
+async def test_in_flight_works_in_workflow_code_and_raises_in_child_tasks() -> None:
+    """`ctx.in_flight` works in workflow code, such as a capability hook, and raises in a child task."""
+    errors: list[str] = []
+    live: list[int] = []
+
+    class InFlightInWorkflowCode(AbstractCapability[None]):
+        async def before_run(self, ctx: RunContext[None]) -> None:
+            live.append(len(ctx.in_flight.live()))
+
+    runtime = RenderWorkflows[None](Workflows())
+    agent = Agent[None, str](
+        TestModel(call_tools=['in_task']),
+        name='in-flight-contract',
+        deps_type=type(None),
+        capabilities=[InFlightInWorkflowCode(), runtime],
+    )
+
+    @agent.tool
+    async def in_task(ctx: RunContext[None]) -> str:
+        with pytest.raises(UserError) as exc_info:
+            _ = ctx.in_flight
+        errors.append(str(exc_info.value))
+        return 'checked'
+
+    context = RecordingTaskContext()
+    assert 'checked' in await run_agent_in_task(agent, runtime, context)
+    assert 'in-flight-contract__function_toolset__<agent>.call_tool' in context.task_names
+    assert live == [0]
+    assert errors == [
+        "`ctx.in_flight` is not supported inside a durable task: the durable runtime replays the task's recorded "
+        'result without re-running your code, so work it started or registered would be lost.'
+    ]
 
 
 async def test_model_compaction_preserves_settings_and_rebuilds_the_worker_model() -> None:
@@ -565,3 +761,28 @@ async def test_worker_context_names_tools_by_kind_on_copies() -> None:
 
     context = RecordingTaskContext()
     assert 'kinds checked' in await run_agent_in_task(agent, runtime, context)
+
+
+def test_model_request_transport_carries_the_attempt() -> None:
+    """The child task gets the attempt at the request step, which its stream events record as their origin's.
+
+    Not a VCR test: the claim is about the attempt crossing the Render payload boundary, which involves no provider
+    request.
+    """
+    from pydantic_ai.durable_exec import ModelRequestParams
+    from pydantic_ai.messages import ModelRequest
+    from pydantic_ai.models import ModelRequestParameters
+
+    agent = Agent(TestModel(), name='attempt-transport', capabilities=[RenderWorkflows(Workflows())])
+    runtime = RenderWorkflows.from_agent(agent)
+    assert runtime is not None
+    transport = runtime.get_durable_operation_backend().parameter_transports.model_request(ModelResponse)
+    params = ModelRequestParams(
+        None,
+        messages=[ModelRequest.user_text_prompt('hi')],
+        model_settings=None,
+        model_request_parameters=ModelRequestParameters(),
+        run_context=RunContext(deps=None, model=TestModel(), usage=RunUsage(), run_id='run', run_step=1),
+        attempt=3,
+    )
+    assert transport.load(transport.dump(params), runtime=None).attempt == 3

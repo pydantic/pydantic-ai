@@ -99,7 +99,7 @@ print(dice_result.all_messages())
                 tool_name='roll_dice', args={}, tool_call_id='pyd_ai_tool_call_id'
             )
         ],
-        usage=RequestUsage(cost=Decimal('0.0000480'), input_tokens=54, output_tokens=2),
+        usage=RequestUsage(cost=Decimal('0.000096'), input_tokens=54, output_tokens=2),
         model_name='{{ google:medium.name }}',
         model_id='{{ google:medium }}',
         timestamp=datetime.datetime(...),
@@ -126,9 +126,7 @@ print(dice_result.all_messages())
                 tool_name='get_player_name', args={}, tool_call_id='pyd_ai_tool_call_id'
             )
         ],
-        usage=RequestUsage(
-            cost=Decimal('0.00005625'), input_tokens=55, output_tokens=4
-        ),
+        usage=RequestUsage(cost=Decimal('0.0001125'), input_tokens=55, output_tokens=4),
         model_name='{{ google:medium.name }}',
         model_id='{{ google:medium }}',
         timestamp=datetime.datetime(...),
@@ -155,7 +153,7 @@ print(dice_result.all_messages())
                 content="Congratulations Anne, you guessed correctly! You're a winner!"
             )
         ],
-        usage=RequestUsage(cost=Decimal('0.000087'), input_tokens=56, output_tokens=12),
+        usage=RequestUsage(cost=Decimal('0.000174'), input_tokens=56, output_tokens=12),
         model_name='{{ google:medium.name }}',
         model_id='{{ google:medium }}',
         timestamp=datetime.datetime(...),
@@ -499,6 +497,12 @@ Members without a docstring keep a bare `const`, and a docstring under an alias 
 `high = 'high'`) describes the option it was written for. A `Literal` has nowhere to write a docstring, so it is
 unaffected.
 
+The docstrings are read from the enum's source, including the cell of a Jupyter or IPython notebook it was
+defined in. An opted-in enum with no source to read, such as one built by calling an opted-in enum class
+(`Priority('Urgency', {...})`) or one in a module installed as bytecode only, without its `.py` file, is sent as
+its plain list of values, with an [`EnumDocstringsUnavailableWarning`][pydantic_ai.exceptions.EnumDocstringsUnavailableWarning].
+Install the module's `.py` source, or describe such options with [`Choices()`][pydantic_ai.output.Choices] instead.
+
 Wherever Pydantic AI describes an opted-in enum to a model — a tool parameter, an [output type](output.md), or a
 field of a model of your own — the descriptions come along.
 
@@ -516,6 +520,54 @@ mapping built where you build it and emits exactly this `anyOf`-of-`const`s sche
     - Any errors that occurred
 
     This visibility helps you understand why an agent made specific decisions and identify issues in tool implementations.
+
+## Behavior Annotations {#behavior-annotations}
+
+You can declare what a tool _does to the world_ using [`ToolAnnotations`][pydantic_ai.tools.ToolAnnotations],
+a small set of behavior hints mirroring the [MCP `ToolAnnotations`](https://modelcontextprotocol.io/specification/2025-11-25/server/tools#tool) vocabulary, plus `long_running`:
+
+- `read_only`: the tool does not modify its environment.
+- `destructive`: the tool may perform destructive updates (only meaningful when not `read_only`).
+- `idempotent`: calling the tool repeatedly with the same arguments has no additional effect (only meaningful when not `read_only`).
+- `open_world`: the tool interacts with an "open world" of external entities (e.g. a web search), rather than a closed domain (e.g. a memory store).
+- `long_running`: the tool typically takes seconds or more to complete. MCP has no equivalent, so tools from an MCP server never set it.
+
+```python {title="tool_annotations.py"}
+from pydantic_ai import Agent, ToolAnnotations
+
+agent = Agent('{{ openai:medium }}')
+
+
+@agent.tool_plain(annotations=ToolAnnotations(read_only=True, open_world=True))
+def search_docs(query: str) -> str:
+    """Search the documentation."""
+    return f'results for {query}'
+```
+
+Each hint defaults to `None`, meaning "unknown/unspecified", which is distinct from an explicit `False`.
+The same `annotations` argument is available on [`Tool`][pydantic_ai.tools.Tool]. Tools loaded from an
+[MCP server](mcp/client.md) automatically carry any annotations the server declares.
+
+Annotations are facts you state about a tool, and they're never sent to the model. A capability may act on an
+annotation you set, since you set it on purpose. One you leave unset (`None`) means nothing and never changes
+anything. A capability that acts on an annotation says so in its docs: Pydantic AI Harness's
+[`BackgroundTools`](harness/background-tools.md#long-running-tools) runs a `long_running` tool in the background by
+default. How a tool runs is also set by separate fields on the tool:
+
+- `durable` decides whether a [durable execution](durable_execution/overview.md#running-a-tool-outside-the-durable-unit) engine runs the tool in a durable unit. Annotations don't change it: a `long_running` or `read_only` tool keeps the engine's default placement unless you set `durable` yourself.
+- `sequential` makes the tool a [barrier](tools-advanced.md#parallel-tool-calls-concurrency) that runs alone.
+- `timeout` limits how long a [single call](tools-advanced.md#tool-timeout) may take.
+- `defer_loading` hides the tool until it's discovered via [tool search](tools-advanced.md#tool-search).
+- `ui_visibility` sets what a [UI adapter](ui/overview.md#tool-visibility) sends the client.
+
+Annotations exist so that [capabilities](capabilities/overview.md) and other consumers can reason about tool
+behavior — for example, a permission policy building a read-only safelist, or a checkpointing capability tracking
+which tools mutate state — **without** pattern-matching tool names. When authoring such a capability, prefer reading
+[`ToolDefinition.annotations`][pydantic_ai.tools.ToolDefinition.annotations] over matching on tool names.
+
+!!! warning "MCP annotations are hints from the server"
+    Annotations on tools from an [MCP server](mcp/client.md) are whatever that server declares. Trust them only
+    for servers you trust, and don't base security decisions on annotations from servers you don't.
 
 ## Injecting Follow-up Messages from a Tool
 

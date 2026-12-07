@@ -92,9 +92,9 @@ agent = Agent(
 
 - **Only what is bound to the `Agent` carries over.** Capabilities, toolsets, instructions, and model settings passed to the parent's `run()` do not reach the delegate. Passing `SubAgents(include_self=True)` itself to `run()` raises a `UserError` when the run starts, since the delegate would come up without it.
 - **Delegation depth is capped.** The delegate has `delegate_task` too, so `max_depth` (default `3`, counting the top-level run) bounds the tree: the top-level run delegates, its delegates delegate once more, and a run at the limit gets neither `delegate_task` nor the sub-agent listing. The limit applies to every delegation through `SubAgents`, including explicit rosters.
-- **Delegates inherit everything, including what may not suit a sub-task.** An `AskUser` capability bound to the agent can prompt the user from inside a delegation. The delegate returns the agent's own `output_type`, rendered with `str()`; a run that ends with [`DeferredToolRequests`](../deferred-tools.md) or [`PendingModelResponse`](../batch.md#ending-a-run-while-it-waits) returns a steering message instead (see [Failure handling](#failure-handling)).
+- **Delegates inherit everything, including what may not suit a sub-task.** An `AskUser` capability bound to the agent can prompt the user from inside a delegation. The delegate returns the agent's own `output_type`, rendered with `str()`; a run that ends with [`DeferredToolRequests`](../deferred-tools.md) or [`PendingModelResponse`](../batch.md#ending-a-run-while-it-waits) returns a steering message instead (see [Failure handling](#failure-handling)), unless `forward_deferred_calls=True` passes its deferred tool calls to the caller (see [Approving a delegate's tool calls](#approving-a-delegates-tool-calls)).
 - The deprecated `inherit_tools` does not apply to `self`, whose tools are already the parent's. The name `self` is reserved: an explicit delegate with that name is an error, and a disk definition with that name is skipped with a warning.
-- **On Temporal, `agent_folders` is not supported.** Disk-loaded sub-agents add a toolset at run time, which Temporal refuses, so pass `agent_folders=None`. When `self` is the only delegate, it runs in the workflow, so register a `Model` instance from `models` with `TemporalDurability(models=...)`. Otherwise delegations run in an activity, or in a child workflow when you opt in (see [Delegates as child workflows](#delegates-as-child-workflows)). Neither has the parent run's model, so a delegate needs a model of its own (or, in an activity, a `models` option); see [delegation on Temporal](../durable_execution/temporal.md#harness-workspace-capabilities).
+- **On Temporal, `agent_folders` is not supported.** Disk-loaded sub-agents add a toolset at run time, which Temporal refuses, so leave `agent_folders` unset. With `include_self=True`, `delegate_task` runs in the workflow so delegations to `self` record the child's model requests and tools as activities (register any `Model` instance from `models` with `TemporalDurability(models=...)`), and delegations to other agents run in the `delegate` capability activity (which carries the parent run's model across). Without `include_self`, delegations run in a tool activity, or in a child workflow when you opt in (see [Delegates as child workflows](#delegates-as-child-workflows)); neither has the parent run's model, so a delegate needs a model of its own (or, in an activity, a `models` option); see [delegation on Temporal](../durable_execution/temporal.md#harness-workspace-capabilities).
 
 ## Per-delegate run controls
 
@@ -126,7 +126,7 @@ orchestrator = Agent(
 | `models` | The `SubAgents` menu keys this delegate may run on. The first key is its default. See [Per-delegation model selection](#per-delegation-model-selection). |
 | `usage_limits` | A request/token budget for one delegation. The child gets its own usage accounting, so the budget counts only that child's requests and tokens. With `forward_usage=True`, the child's usage is added to the parent's after the delegation. Reaching the budget is a soft outcome (see below), not a run-stopping `UsageLimitExceeded`. |
 | `timeout_seconds` | A wall-clock budget for one delegation. A child that exceeds it is cancelled and the parent gets a steering message. The cancelled child's `event_stream_handler` stops receiving events without a terminal event. |
-| `max_calls` | The maximum delegations to this sub-agent per parent run. After that, delegations return a budget-exhausted steering message without running the child. Counts are per `Agent.run` (a `run_id`) and cleared when it ends, so each parent run and each level of a nested tree has its own budget. |
+| `max_calls` | The maximum delegations to this sub-agent per parent run. After that, delegations return a budget-exhausted steering message without running the child. Counts are per `Agent.run` (a `run_id`) and cleared when it ends, so each parent run and each level of a nested tree has its own budget. A delegation refused before it starts, by `max_running_tasks` or a listener's veto, doesn't count. |
 | `on_failure` | A steering message that replaces the built-in default for any soft outcome of this delegate. While `on_model_error` is unset, it also makes child failures soft (see below). |
 | `on_model_error` | What the parent gets when the child fails with a soft model error: `'retry'` raises a parent `ModelRetry`, `'return'` returns the error and the steering message as a normal tool result. Unset means `'return'`, with the `on_failure` message alone, when `on_failure` is set, and `'retry'` otherwise. |
 | `contain_errors` | Whether an unexpected crash in this delegate returns to the parent as a bounded `ModelRetry` instead of aborting the parent run. Unset inherits `SubAgents(contain_errors=...)` (off). |
@@ -200,6 +200,7 @@ delegation = SubAgents(
 ```
 
 - The child's relative file paths and repository instructions use the returned workspace. Read-only restrictions from the parent or `SubAgent(read_only=True)` still apply. Limit the delegate to trusted read-only tools too, since arbitrary Python tools can bypass the workspace API. The resolver must keep any other backend restrictions the application requires.
+- The child's whole workspace gets the lowest `authority` the parent gives anything in or above that directory, `path_authority` entries included, so no file gets more authority in the child than the parent gives it. A directory outside the parent's working directory is at `'none'`, as the parent gives it, unless one of the parent's `path_authority` entries contains it: name it there, such as `{'/srv/checkouts': 'operator'}`, to let the delegate's repository instructions, skills and agent definitions reach it as instructions.
 - The caller owns the returned workspace and keeps its resources alive until background children finish.
 - Managed tasks record the resolved directory in `DelegationTask.working_directory`. A resume without the argument resolves that saved directory again, so the resolver must accept its own resolved spelling; changing it is rejected. Older tasks without this field inherit the parent workspace.
 - Remote and durable delegations reject directory overrides.
@@ -211,13 +212,64 @@ A *soft outcome* returns a steering message to the parent as a normal tool resul
 
 With `keep_partial_output=True`, a delegation stopped by its timeout or its own usage budget also passes the child's last text response to the parent. It follows the steering message (or `on_failure`) as `<partial_output>...</partial_output>`, and the outcome stays `timeout` or `budget`. `DelegationFinishedEvent.output` carries the same text, bounded like any other output. The text has not passed the child's output validation: it can be text the child's output validator or `OutputGuardrail` rejected, so leave this off for a child whose guardrails keep content from its parent. Text from a response the child answered with a retry is skipped, as is a final response the run stopped before acting on, or one whose output tool call the stop cut off before its verdict. A child with no such text returns the steering message alone.
 
-A sub-agent run that ends with `DeferredToolRequests` (its `output_type` includes it and a tool needed approval or was deferred) is soft too. The parent cannot approve the child's tool calls or resume its run, and the same task would likely stop the same way again, so the delegation returns a steering message naming the sub-agent and why it stopped, or the `on_failure` message. A sub-agent that resolves its own deferred calls, for example with [`HandleDeferredToolCalls`](../capabilities/handle-deferred-tool-calls.md), never ends this way. A run that ends with `PendingModelResponse` (a model request left waiting on the provider, for example in a batch) returns a steering message the same way, including on a remote worker, and the request is cancelled, since nobody will check on it later. Cancelling is best effort, and a [batch](../batch.md) is cancelled only once no other request in it is still waiting.
+A sub-agent run that ends with `DeferredToolRequests` (its `output_type` includes it and a tool needed approval or was deferred) is soft too by default. The parent's model cannot approve the child's tool calls or resume its run, and the same task would likely stop the same way again, so the delegation returns a steering message naming the sub-agent and why it stopped, or the `on_failure` message. With `forward_deferred_calls=True`, the calls go to the parent run's caller instead, and the child resumes once they are answered (see [Approving a delegate's tool calls](#approving-a-delegates-tool-calls)). A sub-agent that resolves its own deferred calls, for example with [`HandleDeferredToolCalls`](../capabilities/handle-deferred-tool-calls.md), never ends this way. A run that ends with `PendingModelResponse` (a model request left waiting on the provider, for example in a batch) returns a steering message the same way, including on a remote worker, and the request is cancelled, since nobody will check on it later. Cancelling is best effort, and a [batch](../batch.md) is cancelled only once no other request in it is still waiting.
 
 A sub-agent run that fails with a *soft model error* (`ModelRetry`, or `UnexpectedModelBehavior` such as exhausted retries) becomes a `ModelRetry` for the parent by default: the parent's model sees `Sub-agent '<name>' failed: ...` and can re-delegate. The delegate tool defaults to `tool_retries=2`, so the parent aborts only after that many consecutive delegate failures; a successful delegation resets the count. Raise `tool_retries` for a flakier sub-agent, or set `None` to inherit the parent agent's default. `on_model_error='return'` makes a delegate's failures soft: the parent gets `Sub-agent '<name>' failed: ...` as a normal tool result, followed by the `on_failure` message or a default steering message. `on_model_error='retry'` keeps the parent `ModelRetry` even with `on_failure` set, so `on_failure` then customizes only the other soft outcomes. With `on_model_error` unset, `on_failure` makes failures soft and returns its message alone, without the error.
 
 Hard errors stop the whole run. A `UsageLimitExceeded` from a child with *no* per-delegate `usage_limits` (sharing the parent's accounting) means the whole tree is out of budget, and propagates; a child reaching its *own* `usage_limits` is soft, as above.
 
 An *unexpected crash*, any other exception the child raises (a provider `ModelAPIError` or `FallbackExceptionGroup`, a `ValueError` from a bad tool argument), propagates by default and aborts the parent run. `contain_errors=True` (per delegate, or as the `SubAgents` default) returns it to the parent as a bounded `ModelRetry` instead, so one crash cannot kill the whole run. The exception is in the retry message (`Sub-agent '<name>' crashed: ...`) and logged through `logging`, and `tool_retries` still turns consecutive crashes into an abort. A contained crash always raises this retry, never the `on_failure` return. These bypass containment: cancellation, a shared `UsageLimitExceeded`, Pydantic AI control-flow signals (`CallDeferred`, `ApprovalRequired`, the `Skip*` signals), and `UserError`. External cancellation (`asyncio.CancelledError`) propagates as-is. A child's own cancellation (`RunContext.cancel()` in the child, raising `RunCancelled`) leaves the delegate tool uncontained; Pydantic AI then isolates it as a failed `delegate_task` return the parent model can react to, not a crash retry that invites re-delegation.
+
+### Approving a delegate's tool calls
+
+With `SubAgents(forward_deferred_calls=True)`, a sub-agent run that ends with [`DeferredToolRequests`](../deferred-tools.md) doesn't return a steering message. The delegate call raises `ApprovalRequired` instead, so the parent run ends with `DeferredToolRequests` too, and its caller answers the sub-agent's calls the way it answers the parent's own. The parent's `output_type` must include `DeferredToolRequests`, or a [`HandleDeferredToolCalls`](../capabilities/handle-deferred-tool-calls.md) handler on the parent must answer them through the same two functions below. Whatever approves the `delegate_task` call itself, such as a handler that doesn't use them or a UI adapter like AG-UI, which shows the user only that call, approves none of the sub-agent's calls.
+
+`delegated_requests()` lists the sub-agent's calls in place of the delegate call that stopped on them, each under the delegate call's ID and its own joined by `:` (`'c1:e1'`), with an `agent_path` metadata entry naming the delegates it was made under, outermost first. `delegated_results()` routes the answers back. Both only look at calls of the delegate tool, `delegate_task`: if `SubAgents(tool_name=...)` renames it anywhere in the delegation tree, pass every name to both as `tool_names=`.
+
+```python
+from pydantic_ai import Agent, DeferredToolRequests
+from pydantic_ai_harness import SubAgent, SubAgents
+from pydantic_ai_harness.sub_agents import delegated_requests, delegated_results
+
+mailer = Agent('{{ anthropic:large }}', name='mailer', output_type=[str, DeferredToolRequests])
+
+
+@mailer.tool_plain(requires_approval=True)
+def send_email(to: str, body: str) -> str:
+    return f'Sent to {to}'
+
+
+orchestrator = Agent(
+    '{{ anthropic:large }}',
+    output_type=[str, DeferredToolRequests],
+    capabilities=[SubAgents(agents=[SubAgent(mailer)], forward_deferred_calls=True)],
+)
+
+
+async def run_with_approvals(prompt: str) -> str:
+    result = await orchestrator.run(prompt)
+    while isinstance(result.output, DeferredToolRequests):
+        requests = delegated_requests(result.output)
+        approvals: dict[str, bool] = {}
+        for call in requests.approvals:
+            path = ' > '.join(requests.metadata.get(call.tool_call_id, {}).get('agent_path', ['agent']))
+            approvals[call.tool_call_id] = input(f'{path} wants {call.tool_name}({call.args}). Approve? ') == 'y'
+        result = await orchestrator.run(
+            message_history=result.all_messages(),
+            deferred_tool_results=delegated_results(result.output, requests.build_results(approvals=approvals)),
+        )
+    return result.output
+```
+
+The next run resumes the sub-agent from its own history with those answers, so the calls it already ran don't run again, and the delegation then ends like any other. A delegate that sets `forward_deferred_calls` too passes its own delegates' calls up the same way.
+
+- Every call the sub-agent waits on needs an answer: `delegated_results()` raises `ValueError` otherwise. Deny a call with `False` or `ToolDenied`.
+- Only the sub-agent decides which of its calls need approval. Approving the delegate call itself, for example with `build_results(approve_all=True)` on the parent's requests or through an approval gate on the delegate tool, approves none of them: the delegation runs the task again, and passes on the calls it stops on.
+- Waiting sub-agent history is stored server-side in `deferred_state_store`. By default, `InMemoryDeferredStateStore` keeps up to 1000 states for 24 hours in-process, so resume through the same `SubAgents` instance; pass a custom `DeferredStateStore` (such as a database-backed one) to resume in another process.
+- Resuming removes the saved state before the sub-agent runs, so the same answers resume it at most once: if the resumed delegation fails, resubmitting them raises `UserError` instead of running approved calls again. Missing or mismatched states, or answers to calls the sub-agent didn't ask about, also raise `UserError`. Approving the delegate call itself runs the task afresh.
+- Resuming runs whichever sub-agent and tools are registered under the same names at resume time, not the implementations that deferred the calls, so a deployment that replaces them in between runs the approved calls with the new ones.
+- The delegation that stops emits a `DelegationFinishedEvent` with outcome `failed`, whose `output` says the sub-agent is waiting for answers, and the sub-agent's usage up to that point counts like any delegation's. The resumed run is a new delegation, with its own events.
+- Durable execution and `task_control` don't support it: `forward_deferred_calls=True` with either raises an error.
 
 ## Events
 
@@ -234,7 +286,7 @@ Both are notifications. A start and its end share the `tool_call_id` core stamps
 
 - `ok`: the child's output went back to the parent.
 - `timeout` or `budget`: the child hit its `timeout_seconds` or its own `usage_limits`.
-- `failed`: a soft model error, returned or raised per `on_model_error`, or a run that ended with `DeferredToolRequests` or `PendingModelResponse`.
+- `failed`: a soft model error, returned or raised per `on_model_error`, or a run that ended with `DeferredToolRequests` or `PendingModelResponse`, including one whose deferred tool calls `forward_deferred_calls` passed to the caller.
 - `contained`: a crash `contain_errors` caught.
 
 `output` is what the delegate tool returns to the parent: the child's output, the steering message, or the retry text. It is emitted inside the tool, before any `ToolGuardrail` result guard screens it; for the screened text, read the `ToolReturnPart` in core's `FunctionToolResultEvent`. `usage` is the child's own `RunUsage` when it has separate accounting (`usage_limits` set, or `forward_usage=False`), and `None` when its usage goes into the parent's.
@@ -265,6 +317,8 @@ agent = Agent(
 For the child run's model streaming, pass an `event_stream_handler`. See [capability events](../capabilities/overview.md#capability-events) for how `@on_event` works.
 
 Plain delegation adds no OpenTelemetry spans: the child run's own spans nest under the parent's tool-call span.
+
+A child run has its own `conversation_id`, so adding up cost by `gen_ai.conversation.id` leaves it out of the conversation it was started for. Its spans also carry `pydantic_ai.root_conversation_id`, the `conversation_id` of the top-level run (the run that isn't inside any other run), even for a child started by another child; see [correlating runs](../message-history.md#correlating-runs-with-run_id-and-conversation_id) for how to use it and where it's missing.
 
 Task control records its own decisions, which core's spans don't show, as zero-duration spans on the delegating run's tracer. Their attributes have the `sub_agents.` prefix and include `sub_agents.agent_name` (for a created agent, whose name the model chose, only as content) and, for a task, `sub_agents.task_id`:
 
@@ -310,6 +364,7 @@ orchestrator = Agent(
 - **Limits.** `TaskControl(auto_background_after=...)` moves a task still running after that many seconds to the background. `TaskControl(max_running_tasks=...)` caps how many tasks a conversation runs at once, across its whole delegation tree. `SubAgent(resumable=False)` makes a delegate one-shot (see [Managed delegation sessions](#managed-delegation-sessions) for `one_shot`). All are off by default.
 - **Who controls a task.** Only the run that started a task can message, answer, or resume it. Any run above it can cancel it.
 - **Each run gets an owner.** With no `DelegationTasks` bound, `SubAgents` opens one for the run and cancels the tasks still running when the run ends. Delegations then follow the owner's rules in [Managed delegation sessions](#managed-delegation-sessions), including how a delegate's `usage_limits` apply. Another agent's run that one of the run's tools starts is not a task and doesn't share the owner. Bind your own owner to keep tasks across runs, persist them, and observe them.
+- **Task IDs** derive from the run's `run_id` and the tool call that started the task, so a rerun with the same `run_id` and tool calls gets the same task IDs, and runs that share an owner or a `SubAgentWorker` need distinct `run_id`s, as [`run_id`](../message-history.md#correlating-runs-with-run_id-and-conversation_id) already requires.
 - Only one `SubAgents` on an agent can set `task_control`. The deprecated wrapper agents, such as `TemporalAgent`, give a run no durability capability, so the checks below can't catch them; don't use task control or `dynamic_agents` with them.
 - On Temporal and DBOS, task control keeps the tasks in the workflow and runs each in its own durable unit, so recovery replays a background task's events and reuses its result. On replay, a task sent to the background on request can get its `TaskBackgroundedEvent` after it settles. A durable task can't ask questions, take messages, or be resumed, `cancel_task` stops it right away, and its report reaches the model when the run would otherwise end, not at its next request. On DBOS, a replayed `list_tasks` can show a task's status as of a different moment. A durable task's history is not updated while it runs, so `check_task` shows only its status and elapsed time. Under durable execution, these raise a `UserError`:
     - task control with `include_self`, `remote_agents` or `forward_events`
@@ -339,7 +394,22 @@ These events and `AgentCreatedEvent` are not cut at `MAX_EVENT_TEXT_CHARS`: each
 
 Events a listener can change are dispatched immediately, so its decisions take effect. A vetoed message is not sent, and the model is told why. With a bound `DelegationTasks`, `DelegationStartedEvent` and `DelegationFinishedEvent` go to its observer only (see [Managed delegation sessions](#managed-delegation-sessions)); with the run's own owner, they go to the run.
 
-Earlier releases named some of these differently. The old class names still import from the deprecated `pydantic_ai_harness.subagents` path, with a `HarnessDeprecationWarning`: `SubAgentMessage`, `ParentMessage` and `ChildMessage` (each now ends in `Event`), `TaskFollowUpEvent` (`TaskResumedEvent`), `TaskMessageEvent` (`TaskSteeredEvent`), `TaskAnswerEvent` (`TaskAnsweredEvent`), `TaskCancelRequestEvent` (`TaskCancelRequestedEvent`), `TaskForceCancelEvent` (`TaskForceCancelRequestedEvent`), `TaskQuestionEvent` (`TaskQuestionAskedEvent`) and `TaskRetryEvent` (`TaskRetriedEvent`). Each event's `kind` is unchanged. `AgentCreatedEvent.name` is now `agent_name`, and `parent_id` on `DelegationStartedEvent` and `DelegationFinishedEvent` is now `parent_task_id`: the old attributes still read, with the same warning, and an event serialized under an old key still loads. Constructors take the new keyword only, and events serialize under the new keys: update code that reads a serialized event by key, and upgrade any process that loads events this release writes.
+Earlier releases used different class and attribute names. The old names still import from the deprecated `pydantic_ai_harness.subagents` path (or read as properties) with a `HarnessDeprecationWarning`, and each event's `kind` is unchanged:
+
+| Old name | Current name |
+|---|---|
+| `SubAgentMessage`, `ParentMessage`, `ChildMessage` | `SubAgentMessageEvent`, `ParentMessageEvent`, `ChildMessageEvent` |
+| `TaskFollowUpEvent` | `TaskResumedEvent` |
+| `TaskMessageEvent` | `TaskSteeredEvent` |
+| `TaskAnswerEvent` | `TaskAnsweredEvent` |
+| `TaskCancelRequestEvent` | `TaskCancelRequestedEvent` |
+| `TaskForceCancelEvent` | `TaskForceCancelRequestedEvent` |
+| `TaskQuestionEvent` | `TaskQuestionAskedEvent` |
+| `TaskRetryEvent` | `TaskRetriedEvent` |
+| `AgentCreatedEvent.name` | `AgentCreatedEvent.agent_name` |
+| `DelegationStartedEvent.parent_id`, `DelegationFinishedEvent.parent_id` | `parent_task_id` |
+
+Constructors accept only the current keyword names, and events serialize under the current keys (old serialized keys still load). Update code that reads serialized events by key and upgrade readers before writing new events.
 
 ```python
 from pydantic_ai.capabilities import AbstractCapability, on_event
@@ -449,6 +519,7 @@ async def converse():
 
 - `opened()` cancels and drains workers on exit. If a child hasn't released its resources within ten seconds, `opened()` raises `RuntimeError`, or only logs it when an error is already closing the owner, so that error isn't masked. Keep workspace and plugin resources alive outside that scope.
 - A task still running when its process exited loads as cancelled when the owner next opens; if it was waiting for an answer, its output names the question, so the parent can resume it with the answer.
+- A running task records the process running it. An owner opening the same `directory` in another process while that process still runs leaves the task out of `records` and never saves over it; once that process is gone, the next owner to open loads it as cancelled. As with saved sessions, this is a check on the local machine, not a lock: don't share `directory` between hosts.
 - Detached execution is refused for run-owned non-local workspaces; foreground delegation still works.
 - The owner's `max_depth=4` counts the main run and allows three child layers. An explicitly set non-default `SubAgents.max_depth` takes precedence; plain `SubAgents` keeps its own default.
 - `restore(task)` adds a finished `DelegationTask` made elsewhere, such as one imported from another agent's session, so the parent can resume it by ID. It works before `opened()` too; the owner loads the task when it opens. A task with the same ID that has run since, under a different `run_id`, is kept rather than replaced, and `restore` returns `False`.
@@ -466,9 +537,10 @@ async def converse():
 ### Observing and saving tasks
 
 - An observer receives `DelegationTaskEvent`, with the task identity and an optional correlated child stream event. Events from the child's own stream also carry the `model_name` and `context_window` of the model streaming that request, so a UI can show the child's context usage. Managed start and end events carry `task_id` and `parent_task_id`. Managed cancellation and uncontained exceptions produce terminal outcomes; unmanaged events and exception propagation are unchanged.
-- Metadata and final or interrupted histories are saved atomically under `directory`. Once a task settles and is saved, the owner keeps its history only in that file, so long-finished tasks don't fill memory: an observer is told a task settled with its history, and after that the task in `records` has empty `messages`. `history(task_id)` reads the history from the file (from async code, call it in a worker thread: `anyio.to_thread.run_sync(owner.history, task_id)`), and a resume loads it back. To copy a settled task with its history, use `replace(task, messages=owner.history(task.id))`.
+- Metadata and final or interrupted histories are saved atomically under `directory`. Once a task settles and is saved, the owner keeps its history only in that file, so long-finished tasks don't fill memory: an observer is told a task settled with its history, and after that the task in `records` has empty `messages`. `history(task_id)` reads the history from the file (from async code, call it in a worker thread: `anyio.to_thread.run_sync(owner.history, task_id)`), and a resume loads it back. To copy a settled task with its history, use `replace(task, messages=owner.history(task.id))`. A settled task saved by this version carries its `RunUsage` in `usage`, so `owner.usage(task_id)` returns it without reading the history; it only falls back to parsing the file (call it in a worker thread from async code: `anyio.to_thread.run_sync(owner.usage, task_id)`) for tasks saved by an older version.
 - `snapshot(task_id)` returns a `DelegationSnapshot` of a running task from its live history, without waiting on it: status, `elapsed_seconds`, the `usage` of its current run's model responses, its `recent_tool_calls` as `DelegationToolCall`s, and its `latest_text` and `pending_question`, both cut at `MAX_EVENT_TEXT_CHARS`. It leaves out the child's final result, so a snapshot doesn't show a result before `TaskCompletedEvent` listeners process it. A host can render a task list or status line from it, for example on each `DelegationTaskEvent`. `usage` is `None`, with no tool calls or text, when the owner doesn't see the run's history as it streams: before the child's first model request, for a remote task (its history stays on its worker) or a durable one, and once the task settles (its history is in its file). `check_task` gives the model the same view.
 - Pass `step_store` to checkpoint through `StepPersistence` and recover a process-killed child's latest frontier. Loading an interrupted record never executes its tools; inspect possible partial effects before an explicit resume. A resume answers tool calls the interruption left unanswered with an `interrupted` tool return, so the child sees they did not complete.
+- Opening an owner reads a settled task's file only when it has changed since an owner last loaded or saved it. `directory/.index` holds each settled task without its history, with its file's size, modification time and inode. It is rebuilt from the task files when it is missing or damaged, so deleting it is safe, and processes sharing `directory` each replace it atomically. `discover()` doesn't use it and reads every file.
 - Each saved file loads on its own. A file that can't be read or validated, whose name doesn't match its task ID, or whose saved ancestry loops is skipped and left on disk: `opened()` logs a warning and lists it in `problems` as a `SavedTaskProblem` (its path and the reason), and the other tasks still load.
 
 To list a saved task tree without opening an owner or resuming anything, for example from a dashboard or another process, call `DelegationTasks.discover(directory)`. It returns `SavedTasks`, with the loaded `tasks` by ID (follow `parent_id` for the tree) and the same `problems`. `discover()` writes nothing and returns a task saved as `running` unchanged, since the process that owns it may still be running it.
@@ -490,16 +562,18 @@ async def show_saved_tasks():
 ### Usage and scope
 
 - Managed children with `forward_usage=True` share live usage accounting and inherit parent ceilings. A per-child budget becomes an absolute ceiling at launch: concurrent sibling spend may reach it earlier, but cannot bypass the parent's budget. Unmanaged per-child accounting is unchanged.
-- A locally run child that inherits `count_tokens_before_request=True` from the run's limits checks each request against the token and cost ceilings before sending it, when its model implements `count_tokens`. When a child run raises `NotImplementedError` before its first request (such as a child model without `count_tokens`), the delegation starts the child once more without the up-front count (under a new run ID when the delegation is a task), so those ceilings are checked against each response's usage instead. There is no second start once the `usage` the child counts into has counted a request since the child started, so a tool that raises `NotImplementedError` does not run twice; with `forward_usage=True`, a sibling's request in that window also rules it out. A per-child `usage_limits` that sets `count_tokens_before_request=True` itself is kept, so on such a model the child fails as a top-level run would. A remote worker applies the announced limits as received, so on a model without `count_tokens` the remote task fails.
+- A locally run child that inherits `count_tokens_before_request=True` and raises `NotImplementedError` before its first request is started once more without the up-front count, so ceilings are checked against response usage instead. It isn't restarted once a request has been counted into its `usage` (including a sibling's under `forward_usage=True`), so no tool runs twice; a resumed child from `forward_deferred_calls` drops inherited counting up front for the same reason. A child whose own `usage_limits` sets `count_tokens_before_request=True`, a remote task, or a durable delegation to `self` (whose count runs through the engine on every durable engine) on a provider that serves no token counting (such as `openai-codex:` or `openai-chatgpt:`) fails instead, as a top-level run would.
 - `agents`, `aliases`, and `instructions` extend the roster and guidance only inside the bound scope; they do not add delegation to an agent without `SubAgents`.
-- For a `SubAgent(read_only=True)` delegate, give the agent only trusted read-only capabilities, since arbitrary Python tools can bypass the workspace API. CLAI's Explore and Plan specialists use filesystem readers and expose no shell, code execution, or parent plugin tools.
+- For a `SubAgent(read_only=True)` delegate, give the agent only trusted read-only capabilities, since arbitrary Python tools can bypass the workspace API. Pax's Explore and Plan specialists use filesystem readers and expose no shell, code execution, or parent plugin tools.
 - Core's agent, model, and tool spans provide execution telemetry; task IDs, parent IDs, and child run IDs provide correlation. The owner adds no logging exporter.
 
 ## Durable execution
 
+With `include_self=True`, `delegate_task` runs outside a durable unit on every engine: delegations to `self` run in the workflow or container so the child's model requests and tool calls are recorded as the parent's own durable units, and delegations to other agents run in the `delegate` capability operation's durable unit, so recovery reuses both. Without `include_self`, `dynamic_agents`, or `task_control`, `delegate_task` itself runs in a durable unit on engines that wrap function tools.
+
 ### Delegates as child workflows
 
-By default, on Temporal a delegation to an agent other than `self` runs in an activity, and on DBOS it runs inline in the parent workflow, so a delegate's own durability does nothing. To keep it, run the delegate tool as a child workflow ([Temporal](../durable_execution/temporal.md#child-workflows), [DBOS](../durable_execution/dbos.md#child-workflows)) with [`SetToolMetadata`][pydantic_ai.capabilities.SetToolMetadata]:
+Without `include_self`, `dynamic_agents`, or `task_control`, a delegation runs in a tool activity on Temporal and inline in the parent workflow on DBOS, so a delegate's own durability does nothing. To keep it, run the delegate tool as a child workflow ([Temporal](../durable_execution/temporal.md#child-workflows), [DBOS](../durable_execution/dbos.md#child-workflows)) with [`SetToolMetadata`][pydantic_ai.capabilities.SetToolMetadata]:
 
 ```python {test="skip"}
 from pydantic_ai import Agent
@@ -542,7 +616,9 @@ orchestrator = Agent(
 )
 ```
 
-Definitions are read at the start of every run from the run's [workspace](https://pydantic.dev/docs/ai/core-concepts/workspace/), so a sandbox's agent files are found and nothing is read from your home directory. To read them from elsewhere, such as definitions that ship with your application, pass `workspace=LocalWorkspaceBackend('/app')`.
+Definitions are read at the start of every run from the run's [workspace](../workspace.md), so a sandbox's agent files are found and nothing is read from your home directory. To read them from elsewhere, such as definitions that ship with your application, pass `workspace=LocalWorkspaceBackend('/app')`.
+
+A definition file below `'operator'` [authority](../workspace-custom.md#workspace-authority) in the workspace it's read from, such as one in a repository the operator doesn't control, is not loaded, and the run warns naming it: a definition's body becomes a delegate's instructions, and its description is listed in the parent's. It's left out before names are compared, so it can't shadow an operator's definition of the same name. Read the folders from a workspace the operator controls with `workspace=` instead.
 
 `agent_folders` controls which folders are read:
 
@@ -632,75 +708,9 @@ SubAgents(agent_folders='agents', tool_resolver=resolve)
 
 When a name appears in more than one source, the higher-precedence one wins and the others are skipped with a warning: explicit `agents` first; then, for convention discovery, the workspace's `.agents/`, `.claude/`, and `.codex/` folders in that order, or, for a path sequence, earlier folders first. A duplicate name within the explicit `agents` is an error.
 
-## Configuration
-
-```python {names="defined"}
-from pydantic_ai_harness import SubAgents
-
-SubAgents(
-    agents=(),  # Sequence[SubAgent[AgentDepsT]]: each pairs an agent with its run controls
-    models={},  # Mapping[str, Model | str | ModelOption]: per-delegation model menu (off when empty)
-    agent_folders=None,  # folder-name str ('agents' is conventional) | Sequence[str | Path] workspace paths | None
-    agent_overrides={},  # Mapping[str, AgentOverride]: per-disk-agent model/effort override
-    tool_resolver=None,  # Callable[[str], Sequence[AgentToolset[object]] | None]: disk-agent tool mapping
-    forward_usage=True,  # share the parent's usage with sub-agent runs
-    inherit_tools=False,  # deprecated: use include_self=True, or tool_resolver for disk agents
-    shared_capabilities=(),  # capabilities applied to every sub-agent run
-    event_stream_handler=None,  # forwarded to each sub-agent run to stream its events
-    tool_name='delegate_task',
-    id='sub_agents',  # capability ID; durable execution needs one
-    tool_retries=2,  # delegate-tool retries after a sub-agent error before aborting (None inherits the agent default)
-    contain_errors=False,  # default for SubAgent.contain_errors: contain an unexpected crash as a bounded retry
-    workspace=None,  # WorkspaceBackend to read agent_folders from instead of the run's workspace
-    workspace_resolver=None,  # async (ctx, request: DelegationWorkspaceRequest) -> Workspace
-    include_self=False,  # also list the running agent itself as the delegate `self`
-    max_depth=3,  # delegation levels, counting the top-level run
-    task_control=None,  # TaskControl: background tasks, task-control tools, questions, and task events
-    dynamic_agents=None,  # DynamicAgents: let the model create sub-agents with `create_agent`
-)
-```
-
-```python {names="defined"}
-from pydantic_ai import Agent
-from pydantic_ai_harness import SubAgent
-
-agent = Agent('{{ anthropic:large }}')
-
-SubAgent(
-    agent,  # AbstractAgent[AgentDepsT, Any]: the child agent to run
-    name=None,  # delegate name; defaults to the agent's own `name`
-    description=None,  # prompt-listing description; defaults to the agent's own `description`
-    models=None,  # Sequence[str]: menu keys this delegate may run on; the first is its default
-    usage_limits=None,  # per-delegation request/token budget (isolated accounting)
-    timeout_seconds=None,  # per-delegation wall-clock budget
-    max_calls=None,  # max delegations to this sub-agent per parent run
-    on_failure=None,  # steering message for soft outcomes of this delegate
-    contain_errors=None,  # contain an unexpected crash as a bounded retry; None inherits the SubAgents default
-    on_model_error=None,  # 'retry' or 'return' for a child soft model error; None: 'return' iff on_failure is set
-    read_only=False,  # wrap the child's workspace in ReadOnlyWorkspace
-    resumable=True,  # whether a finished task can be resumed, with a task owner
-    can_ask_questions=True,  # give the sub-agent `ask_parent`, with task_control
-    keep_partial_output=False,  # pass on the child's last text when its timeout or usage budget stops it
-)
-```
-
-```python {names="defined"}
-from pydantic_ai_harness.sub_agents import TaskControl
-
-TaskControl(
-    remote_agents=(),  # Sequence[RemoteSubAgent]: agents a SubAgentWorker serves
-    transport=None,  # SubAgentTransport reaching that worker, required with remote_agents
-    accept_timeout=30.0,  # seconds a remote task waits for a worker to pick it up
-    auto_background_after=None,  # seconds a delegation waits before its task moves to the background
-    max_running_tasks=None,  # tasks a conversation may run at once, across its delegation tree
-    forward_events=False,  # forward the events of task runs as TaskProgressEvent
-)
-```
-
-`SubAgents` is not serializable through the [agent spec](../agent-spec.md), since it holds live `Agent` instances, so `get_serialization_name()` returns `None`.
-
 ## Notes
 
+- `SubAgents` is not serializable through the [agent spec](../agent-spec.md), since it holds live `Agent` instances, so `get_serialization_name()` returns `None`.
 - Sub-agents can have their own `SubAgents`, forming a tree. Each `SubAgents` stops offering delegation at its own `max_depth`, so a delegate with a higher limit can go deeper than its parent's. Share `usage` (the default) and set `usage_limits` on the top-level run to bound the whole tree.
 - Delegations the model issues in parallel run as independent sub-agent runs.
 
