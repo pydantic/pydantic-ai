@@ -30,6 +30,7 @@ from pydantic_ai.capabilities import (
     CompactionThreshold,
     NativeCompaction,
 )
+from pydantic_ai.durable_exec._utils import without_compacted_history
 from pydantic_ai.exceptions import ModelContextWindowExceededError
 from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.models.function import AgentInfo, FunctionModel
@@ -285,6 +286,11 @@ async def test_model_activity_input_starts_at_the_native_compaction_part(client:
     assert [len(messages_in) for messages_in in inputs] == [2, 4]
     for messages_in in inputs:
         assert messages_in == messages[2 : 2 + len(messages_in)]
+        # The cut depends only on the messages and the model's class and profile: another instance cuts the full
+        # history the request was made with the same way, so a replay records the same input.
+        assert without_compacted_history(_TrimmingNativeCompactingModel(), messages[: 2 + len(messages_in)]) == (
+            messages_in
+        )
 
 
 _MAIN_HISTORY = Path(__file__).parent / 'histories' / 'trimmed_compaction_recorded_on_main.json'
