@@ -450,8 +450,10 @@ class SpecPolicy:
         `ModelFallback`, `FileUnderstanding`, `ImageGeneration` and `XSearch`, which take the models to call;
         `LocalWorkspace` and `WindowsWorkspace`, which run commands here; `Instrumentation`, which decides
         where traces go; `WebSearch`, whose local fallback searches from this machine; `SetToolMetadata`, which
-        can change metadata an approval check reads; and `BatchModelRequests`, which uploads requests to a
-        provider's files API. A built-in added later isn't allowed until it's added here.
+        can change metadata an approval check reads; `BatchModelRequests`, which uploads requests to a
+        provider's files API; `Caching`, which could override the application's cache opt-out; and
+        `ReinjectSystemPrompt`, which could strip or replace trusted system prompts. A built-in added later isn't
+        allowed until it's added here.
 
         Args:
             allow: More patterns to allow on top of these built-ins, for example `'pydantic_ai.capabilities:MCP'`
@@ -503,6 +505,16 @@ def _checked_arguments(
             checked = check.model_validate(arguments).model_dump(mode='json')
         else:
             checked = check(arguments)
+    except ValidationError as e:
+        # Pydantic's own message quotes the rejected input, such as a token, so only the failing fields are named, and
+        # the error isn't chained, for a traceback that logs it would repeat what it holds.
+        fields = ', '.join(
+            f'`{".".join(str(part) for part in error["loc"] if isinstance(part, str | int))}` ({error["type"]})'
+            for error in e.errors(include_input=False, include_url=False)
+        )
+        raise UserError(
+            f'The spec policy does not allow the arguments of capability {name!r}: invalid {fields}.'
+        ) from None
     except (ValueError, TypeError) as e:
         raise UserError(f'The spec policy does not allow the arguments of capability {name!r}: {e}') from e
     if not isinstance(checked, dict):
@@ -519,13 +531,11 @@ def _checked_arguments(
 
 
 _STRICT_BUILT_INS = (
-    'Caching',
     'Citations',
     'IncludeToolReturnSchemas',
     'NativeCompaction',
     'PrefixTools',
     'RaiseContentFilterError',
-    'ReinjectSystemPrompt',
     'RetryOnModelErrors',
     'Thinking',
     'ToolSearch',

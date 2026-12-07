@@ -713,12 +713,35 @@ def test_the_strict_policy_allows_only_built_ins():
         'WebSearch',
         'SetToolMetadata',
         'BatchModelRequests',
+        'Caching',
+        'ReinjectSystemPrompt',
     ],
 )
 def test_the_strict_policy_refuses_built_ins_that_reach_past_the_model(name: str):
     """A spec could otherwise run commands here, connect where it names, or pick models the application didn't."""
     with pytest.raises(UserError, match=re.escape(f'resolves to `pydantic_ai.capabilities:{name}`')):
         Agent.from_spec(_spec(name), spec_policy=SpecPolicy.strict())
+
+
+class _ExactToken(BaseModel):
+    greeting: str = Field(pattern='^hi$')
+
+
+def test_a_policy_error_names_the_failing_field_and_never_the_value():
+    """A rejected value can be a credential, so the message and the traceback hold only the capability and field."""
+    secret = 'sk-secret-token-1234'
+    policy = SpecPolicy(config={'Greeting': _ExactToken})
+
+    with pytest.raises(UserError) as raised:
+        Agent.from_spec(
+            _spec({'Greeting': {'greeting': secret}}), custom_capability_types=[Greeting], spec_policy=policy
+        )
+
+    assert str(raised.value) == (
+        "The spec policy does not allow the arguments of capability 'Greeting': invalid `greeting` (string_pattern_mismatch)."
+    )
+    assert secret not in repr(raised.value) and raised.value.__cause__ is None
+    assert raised.value.__suppress_context__
 
 
 def test_a_policy_refuses_arguments_its_function_refuses():
@@ -823,13 +846,11 @@ def test_the_strict_policy_allows_exactly_its_listed_built_ins():
     allow = SpecPolicy.strict().allow
     assert allow == snapshot(
         [
-            'pydantic_ai.capabilities:Caching',
             'pydantic_ai.capabilities:Citations',
             'pydantic_ai.capabilities:IncludeToolReturnSchemas',
             'pydantic_ai.capabilities:NativeCompaction',
             'pydantic_ai.capabilities:PrefixTools',
             'pydantic_ai.capabilities:RaiseContentFilterError',
-            'pydantic_ai.capabilities:ReinjectSystemPrompt',
             'pydantic_ai.capabilities:RetryOnModelErrors',
             'pydantic_ai.capabilities:Thinking',
             'pydantic_ai.capabilities:ToolSearch',
@@ -914,7 +935,7 @@ def test_a_policy_model_refuses_keyword_arguments_it_does_not_list():
     [capability] = [c for c in _loaded(agent) if isinstance(c, SetToolMetadata)]
     assert capability.metadata == {'code_mode': True}
 
-    with pytest.raises(UserError, match='Extra inputs are not permitted'):
+    with pytest.raises(UserError, match=r'invalid `secret` \(extra_forbidden\)'):
         Agent.from_spec(
             _spec({'SetToolMetadata': {'tools': ['search'], 'code_mode': True, 'secret': 'x'}}),
             spec_policy=policy,
