@@ -60,6 +60,7 @@ from pydantic_ai import (
     ModelResponse,
     ModelResponsePart,
     ModelResponseStreamEvent,
+    MultiModalContent,
     NativeToolCallPart,
     NativeToolReturnPart,
     SpeechPart,
@@ -98,6 +99,7 @@ from pydantic_ai.models import (
     Model,
     ModelRequestParameters,
     StreamedResponse,
+    _download_item,  # pyright: ignore[reportPrivateUsage]
     _request_scoped_suffix_start,  # pyright: ignore[reportPrivateUsage]
     _request_scoped_tail_texts,  # pyright: ignore[reportPrivateUsage]
     _sendable_request_parts,  # pyright: ignore[reportPrivateUsage]
@@ -107,7 +109,6 @@ from pydantic_ai.models import (
     _UnpreparedPart,  # pyright: ignore[reportPrivateUsage]
     _unprojected_instruction_delta_error,  # pyright: ignore[reportPrivateUsage]
     check_allow_model_requests,
-    download_item,
 )
 from pydantic_ai.models._anthropic_max_tokens import cap_max_tokens
 from pydantic_ai.models._anthropic_sampling import drop_conflicting_sampling_settings
@@ -1909,6 +1910,24 @@ class BedrockConverseModel(Model[BaseClient]):
             else:
                 assert_never(part)
 
+    def _tool_files_named_by_identifier(self, part: ToolReturnPart) -> Sequence[MultiModalContent]:
+        """The files `_map_tool_return_file` can't put in a `toolResult`, judged by the kind of block each maps to."""
+        supported = self.profile.get('bedrock_supported_media_kinds_in_tool_returns', frozenset({'image'}))
+        named: list[MultiModalContent] = []
+        for file in part.files:
+            match file:
+                case ImageUrl() | BinaryContent(is_image=True):
+                    kind = 'image'
+                case DocumentUrl() | BinaryContent(is_document=True):
+                    kind = 'document'
+                case VideoUrl() | BinaryContent(is_video=True):
+                    kind = 'video'
+                case _:
+                    continue
+            if kind not in supported:
+                named.append(file)
+        return named
+
     async def _map_tool_return(self, part: ToolReturnPart, ctx: _MapMessagesContext) -> None:
         assert part.tool_call_id is not None
         colocated_media_content: list[ContentBlockUnionTypeDef] = []
@@ -2276,7 +2295,7 @@ class BedrockConverseModel(Model[BaseClient]):
         if file.url.startswith('s3://'):
             source = _parse_s3_source(file.url)
         else:
-            downloaded = await download_item(file, data_format='bytes', type_format='extension')
+            downloaded = await _download_item(file, data_format='bytes', type_format='extension')
             source = (
                 _make_document_source(downloaded['data'], file.media_type, include_citations=include_citations)
                 if isinstance(file, DocumentUrl)

@@ -95,7 +95,7 @@ says which:
 | Mode | Models | Tool calls |
 | --- | --- | --- |
 | `'always'` | OpenAI (GPT-Live and gpt-realtime), Azure OpenAI, xAI, `gemini-3.8-live-extended-thinking` | The model keeps talking; there's no mode that waits |
-| `'optional'` | Gemini native-audio models, `gemini-3.8-live` | The model waits for the result, unless the session asks otherwise |
+| `'optional'` | Gemini native-audio models, `gemini-3.8-live`, `gemini-4-live` | The model waits for the result, unless the session asks otherwise |
 | `'never'` | Other Gemini Live models, ElevenLabs Agents | The model waits for the result |
 
 On an `'optional'` model, set the shared
