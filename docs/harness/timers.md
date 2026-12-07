@@ -13,7 +13,7 @@ Let an agent schedule deferred wake-up timers for itself instead of polling or r
 
 ## Single-run usage
 
-With no `registry` argument, [Timers][pydantic_ai_harness.timers.Timers] manages timers inside a single `agent.run()`. If the model finishes its response while timers are pending, `after_node_run` waits for the next timer to fire and enqueues a [TimerFiredPart][pydantic_ai_harness.timers.TimerFiredPart] so the run continues automatically.
+With no `registry` argument, [Timers][pydantic_ai_harness.timers.Timers] manages timers inside a single `agent.run()`. Each timer runs as the run's [in-flight work](../capabilities/custom.md#in-flight-work), so if the model finishes its response while timers are pending, the run waits for the next one to fire and enqueue a [TimerFiredPart][pydantic_ai_harness.timers.TimerFiredPart], then continues automatically. A run that pauses for deferred tool calls or a pending model response cancels its timers instead of waiting.
 
 ```python {test="skip"}
 from pydantic_ai import Agent
@@ -57,7 +57,7 @@ async def run_session() -> None:
         await agent.run('Check CI in 5 minutes.')
 ```
 
-When an external [TimerRegistry][pydantic_ai_harness.timers.TimerRegistry] is passed, `keep_run_alive` defaults to `False`: the turn finishes cleanly, and when a timer fires between turns `TimerRegistry` queues its [TimerFiredPart][pydantic_ai_harness.timers.TimerFiredPart] and calls `on_wakeup(conversation_id)`. When the host starts the automated wake-up turn (`agent.run(None, ...)`), `Timers` automatically enqueues the queued `TimerFiredPart` with `'asap'` priority so it enters the first model request with no synthetic user prompt. If a timer fires while a run is already active, `Timers` delivers it into that run via `ctx.enqueue(..., priority='when_idle')`. Cancelling a timer drops any queued or unacknowledged wake-up for it as well.
+When an external [TimerRegistry][pydantic_ai_harness.timers.TimerRegistry] is passed, its timers are listed as the run's detached in-flight work and `keep_run_alive` defaults to `False`: the turn finishes cleanly, and when a timer fires between turns `TimerRegistry` queues its [TimerFiredPart][pydantic_ai_harness.timers.TimerFiredPart] and calls `on_wakeup(conversation_id)`. When the host starts the automated wake-up turn (`agent.run(None, ...)`), `Timers` automatically enqueues the queued `TimerFiredPart` with `'asap'` priority so it enters the first model request with no synthetic user prompt. If a timer fires while a run is already active, `Timers` delivers it into that run via `ctx.enqueue(..., priority='when_idle')`. Cancelling a timer drops any queued or unacknowledged wake-up for it as well.
 
 ## Wake-up framing
 

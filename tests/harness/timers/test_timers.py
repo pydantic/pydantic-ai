@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
+from typing import Any
 
 import anyio
 import pytest
@@ -26,7 +27,8 @@ from pydantic_ai import (
 )
 from pydantic_ai.capabilities import Hooks
 from pydantic_ai.exceptions import UserError
-from pydantic_ai.messages import ModelSource
+from pydantic_ai.in_flight import InFlightWorkEvent
+from pydantic_ai.messages import AgentStreamEvent, ModelSource
 from pydantic_ai.models import CompletedStreamedResponse, ModelRequestParameters, StreamedResponse
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, FunctionModel
 from pydantic_ai.settings import ModelSettings
@@ -105,6 +107,19 @@ class FakeClock:
             await anyio.lowlevel.checkpoint()
 
 
+def _in_flight_recorder() -> tuple[
+    list[tuple[str, str, str]], Callable[[RunContext[Any], AsyncIterable[AgentStreamEvent]], Awaitable[None]]
+]:
+    seen: list[tuple[str, str, str]] = []
+
+    async def handler(ctx: RunContext[Any], events: AsyncIterable[AgentStreamEvent]) -> None:
+        async for event in events:
+            if isinstance(event, InFlightWorkEvent):
+                seen.extend((event.phase, work.kind, work.on_end) for work in event.work)
+
+    return seen, handler
+
+
 def _timer_wakeups(messages: list[ModelMessage]) -> list[TimerFiredPart]:
     return [
         part
@@ -161,13 +176,20 @@ async def test_standalone_one_shot_timer_wakes_run() -> None:
             await anyio.lowlevel.checkpoint()
         await clock.advance(300)
 
+    in_flight, handler = _in_flight_recorder()
     result = None
     async with anyio.create_task_group() as tg:
         tg.start_soon(drive_clock)
-        result = await agent.run('Watch CI')
+        result = await agent.run('Watch CI', event_stream_handler=handler)
 
     assert result is not None
     assert result.output == 'CI is green!'
+    assert in_flight == [
+        ('started', 'timer', 'drain'),
+        ('draining', 'timer', 'drain'),
+        ('drained', 'timer', 'drain'),
+        ('settled', 'timer', 'drain'),
+    ]
     assert step == 3
     wakeups = _timer_wakeups(result.all_messages())
     assert len(wakeups) == 1
@@ -383,8 +405,10 @@ async def test_multi_turn_external_registry_wakes_between_turns() -> None:
             _streaming_model(turn1),
             capabilities=[Timers(registry=registry, conversation_id='conv-1')],
         )
-        res1 = await agent1.run('Schedule check')
+        in_flight, handler = _in_flight_recorder()
+        res1 = await agent1.run('Schedule check', event_stream_handler=handler)
         assert res1.output == 'Scheduled check.'
+        assert in_flight == [('started', 'timer', 'detach')]
         assert registry.has_active(conversation_id='conv-1')
         assert not registry.has_active(conversation_id='conv-2')
         assert registry.list_timers(conversation_id='conv-2') == ()

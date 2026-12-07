@@ -4,16 +4,16 @@ from __future__ import annotations
 
 import math
 import time
-from collections.abc import Awaitable, Callable, Sequence
-from contextlib import AsyncExitStack
+from collections.abc import Awaitable, Callable, Coroutine, Sequence
 from dataclasses import KW_ONLY, dataclass, field, replace
-from typing import TYPE_CHECKING, Self
+from typing import TYPE_CHECKING, Any, Self
 
 import anyio
 
 from pydantic_ai._enqueue import PendingMessagePriority
 from pydantic_ai.capabilities import AbstractCapability, AgentNode, NodeResult, WrapRunHandler, on_event
 from pydantic_ai.exceptions import ModelRetry, UserError
+from pydantic_ai.in_flight import InFlightWork
 from pydantic_ai.messages import EnqueuedMessagesEvent
 from pydantic_ai.output import PendingModelResponse
 from pydantic_ai.tools import AgentDepsT, DeferredToolRequests, RunContext
@@ -32,6 +32,8 @@ if TYPE_CHECKING:
     from pydantic_ai import AgentRunResult
     from pydantic_ai._instructions import AgentInstructions
     from pydantic_ai.durable_exec import DurabilityEngineSpec
+
+_KIND = 'timer'
 
 _INSTRUCTIONS = """\
 Use `schedule_timer` when you need to wait and check again later (for example, polling CI or a deployment) \
@@ -57,8 +59,9 @@ class Timers(AbstractCapability[AgentDepsT]):
     Provides `schedule_timer`, `list_timers`, and `cancel_timer`. When a timer fires, the agent receives
     a [`TimerFiredPart`][pydantic_ai_harness.timers.TimerFiredPart] containing the wake-up prompt.
 
-    With no `registry` argument, timers are scoped to a single `agent.run()` and `after_node_run` keeps the run
-    alive while timers are pending so the agent wakes automatically. Pass an opened
+    With no `registry` argument, timers are scoped to a single `agent.run()` and run as its
+    [in-flight work][pydantic_ai.tools.RunContext.in_flight], which the run waits for so the agent wakes
+    automatically. Pass an opened
     [`TimerRegistry`][pydantic_ai_harness.timers.TimerRegistry] to let timers outlive individual turns
     in a multi-turn host such as Pax.
     """
@@ -69,7 +72,7 @@ class Timers(AbstractCapability[AgentDepsT]):
     conversation_id: str | None = None
     """Conversation scope when sharing a `TimerRegistry` across conversations."""
     keep_run_alive: bool | None = None
-    """Whether `after_node_run` waits for pending timers before ending the run.
+    """Whether the run waits for its pending timers before ending.
 
     Defaults to `True` when `registry` is `None` (single-run mode) and `False` when an external `registry`
     is supplied (multi-turn host mode).
@@ -89,6 +92,9 @@ class Timers(AbstractCapability[AgentDepsT]):
     id: str | None = 'timers'
 
     _binding: TimerRunBinding | None = field(default=None, init=False, repr=False, compare=False)
+    _works: dict[str, InFlightWork[None]] = field(
+        default_factory=dict[str, InFlightWork[None]], init=False, repr=False, compare=False
+    )
 
     def __post_init__(self) -> None:
         if self.max_timers < 1:
@@ -110,12 +116,6 @@ class Timers(AbstractCapability[AgentDepsT]):
         """Not spec-serializable: holds live timer state and clock/sleep callables."""
         return None
 
-    @property
-    def _should_keep_run_alive(self) -> bool:
-        if self.keep_run_alive is not None:
-            return self.keep_run_alive
-        return self.registry is None
-
     def durable_unsupported_reason(self, spec: DurabilityEngineSpec) -> str | None:
         """Refuse every durable engine: in-process timers are not recorded across replay or process boundaries."""
         return f'in-process timers cannot survive {spec.durable_unit_noun} replay or worker restart'
@@ -131,30 +131,43 @@ class Timers(AbstractCapability[AgentDepsT]):
         return _TimersToolset(self, self._require_registry, id=self.id)
 
     async def wrap_run(self, ctx: RunContext[AgentDepsT], *, handler: WrapRunHandler) -> AgentRunResult[object]:
-        async with AsyncExitStack() as stack:
-            if self.registry is not None:
-                registry = self.registry
-                if not registry.is_open:
-                    raise UserError(
-                        '`Timers(registry=...)` needs an opened `TimerRegistry`; '
-                        'wrap the session in `async with registry.opened():`.'
-                    )
-            else:
-                registry = TimerRegistry(clock=self.clock, sleep=self.sleep)
-                await stack.enter_async_context(registry.opened())
-            binding = stack.enter_context(
-                bind_timer_run(
-                    registry,
-                    conversation_id=self.conversation_id,
-                    enqueue=lambda part, priority: _enqueue_while_open(ctx, part, priority),
-                    dequeue=ctx.dequeue,
+        start = None
+        if self.registry is not None:
+            registry = self.registry
+            if not registry.is_open:
+                raise UserError(
+                    '`Timers(registry=...)` needs an opened `TimerRegistry`; '
+                    'wrap the session in `async with registry.opened():`.'
                 )
-            )
+        else:
+            registry = TimerRegistry(clock=self.clock, sleep=self.sleep)
+            on_end = 'cancel' if self.keep_run_alive is False else 'drain'
+
+            def start_local(record: ScheduledTimer, run: Callable[[], Coroutine[Any, Any, None]]) -> object:
+                return ctx.in_flight.start(run, kind=_KIND, name=record.prompt, id=record.id, on_end=on_end)
+
+            start = start_local
+
+        def settle(timer_id: str) -> None:
+            if (work := self._works.pop(timer_id, None)) is not None:
+                ctx.in_flight.settle(work)
+
+        with bind_timer_run(
+            registry,
+            conversation_id=self.conversation_id,
+            enqueue=lambda part, priority: _enqueue_while_open(ctx, part, priority),
+            dequeue=ctx.dequeue,
+            settle=settle,
+            start=start,
+        ) as binding:
             self._binding = binding
+            for record in registry.list_timers(conversation_id=self.conversation_id):
+                self._track(ctx, record)
             try:
                 return await handler()
             finally:
                 self._binding = None
+                self._works.clear()
 
     async def after_node_run(
         self,
@@ -163,24 +176,26 @@ class Timers(AbstractCapability[AgentDepsT]):
         node: AgentNode[AgentDepsT],
         result: NodeResult[AgentDepsT],
     ) -> NodeResult[AgentDepsT]:
+        """Stop waiting for timers when the run pauses, so a pause hands control back right away."""
         from pydantic_graph import End
 
-        binding = self._binding
-        if binding is None or not self._should_keep_run_alive:
-            return result
-        while (
-            isinstance(result, End)
-            and not ctx.pending_messages
-            and not isinstance(result.data.output, (DeferredToolRequests, PendingModelResponse))
-            and binding.registry.has_active(conversation_id=self.conversation_id)
-        ):
-            await binding.wait_for_change(ctx.pending_messages)
+        if isinstance(result, End) and isinstance(result.data.output, (DeferredToolRequests, PendingModelResponse)):
+            for work in ctx.in_flight.live(kind=_KIND):
+                if work.on_end == 'drain':
+                    work.cancel()
         return result
 
     @on_event(EnqueuedMessagesEvent)
     async def _delivered(self, ctx: RunContext[AgentDepsT], event: EnqueuedMessagesEvent) -> None:
         if self._binding is not None:  # pragma: no branch
             self._binding.acknowledge(event.enqueue_id)
+
+    def _track(self, ctx: RunContext[AgentDepsT], record: ScheduledTimer) -> None:
+        """Register a timer of an external registry as the run's in-flight work; run-local timers are started there."""
+        if self.registry is not None:
+            self._works[record.id] = ctx.in_flight.register(
+                kind=_KIND, name=record.prompt, id=record.id, on_end='drain' if self.keep_run_alive else 'detach'
+            )
 
     def _require_registry(self) -> TimerRegistry:
         if self._binding is None:
@@ -222,6 +237,7 @@ class _TimersToolset(FunctionToolset[AgentDepsT]):
 
     async def schedule_timer(
         self,
+        ctx: RunContext[AgentDepsT],
         prompt: str,
         delay_seconds: float | None = None,
         interval_seconds: float | None = None,
@@ -234,6 +250,7 @@ class _TimersToolset(FunctionToolset[AgentDepsT]):
         `max_fires` to cap repetitions). When the timer fires, you are woken with `prompt`.
 
         Args:
+            ctx: The run context.
             prompt: Short message reminding yourself what to check when the timer fires.
             delay_seconds: Seconds to wait before firing (defaults to `interval_seconds` for recurring timers).
             interval_seconds: Repeat interval in seconds for a recurring timer; omit for a one-shot timer.
@@ -265,6 +282,7 @@ class _TimersToolset(FunctionToolset[AgentDepsT]):
             max_fires=effective_max_fires,
             conversation_id=cap.conversation_id,
         )
+        cap._track(ctx, record)  # pyright: ignore[reportPrivateUsage]
         return _format_scheduled(record)
 
     async def list_timers(self) -> str:
