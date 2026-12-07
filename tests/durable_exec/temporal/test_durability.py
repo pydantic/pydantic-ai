@@ -95,6 +95,7 @@ from pydantic_ai.capabilities import (
     RetryOnModelErrors,
     SelectModel,
     SetToolMetadata,
+    Thinking,
     Toolset,
     WrapperCapability,
     XSearch,
@@ -9888,7 +9889,8 @@ class _ReplacedDesk(AbstractCapability[Any]):
     """A capability whose `for_run` replaces it with a group, as Harness `Skills` does."""
 
     async def for_run(self, ctx: RunContext[Any]) -> AbstractCapability[Any]:
-        return CombinedCapability([Capability(id='refunds', instructions='Refund.')])
+        # A member with no toolset: Temporal refuses a toolset added at run time.
+        return CombinedCapability([Thinking()])
 
 
 replaced_desk_durable_agent = Agent(
@@ -9928,7 +9930,7 @@ async def test_durability_run_span_records_a_capability_its_for_run_replaced(
     [desk] = capabilities['pydantic_ai.capabilities.AbstractCapability']
     assert desk['id'] == 'support'
     assert desk['members'] == {
-        'pydantic_ai.capabilities.Capability': [{'id': 'refunds', 'defer_loading': False, 'active': True}]
+        'pydantic_ai.capabilities.Thinking': [{'id': 'thinking', 'defer_loading': False, 'active': True}]
     }
 
 
