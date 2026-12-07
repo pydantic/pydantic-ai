@@ -141,7 +141,8 @@ def latest_compaction(messages: Sequence[ModelMessage]) -> tuple[int, Compaction
 
 def cleared_note(count: int) -> str:
     """The note in place of *count* cleared tool results."""
-    return f'The results of {count} earlier tool calls were cleared to save context. Call a tool again if you need one.'
+    cleared = f'{count} earlier tool result was' if count == 1 else f'{count} earlier tool results were'
+    return f'{cleared} cleared to save context. Call the tool again if you need its result.'
 
 
 def with_cleared_note(messages: list[ModelMessage], cleared: int) -> tuple[list[ModelMessage], CompactionPart]:
