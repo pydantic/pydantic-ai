@@ -1639,3 +1639,19 @@ async def test_span_query_has_status():
     assert parent_node is not None
     assert parent_node.matches({'some_child_has': {'has_status': 'error'}})
     assert not parent_node.matches({'no_child_has': {'has_status': 'error'}})
+
+
+def test_span_node_attribute_match_rejects_unparseable_json() -> None:
+    # Logfire serializes dict and list attribute values to JSON strings. An integer longer than
+    # `sys.get_int_max_str_digits()` raises `ValueError` on parse, and nesting deeper than the
+    # recursion limit raises `RecursionError`; neither may crash `matches`, and neither may match.
+    oversized = '{"value": ' + '9' * 5000 + '}'
+    deeply_nested = '[' * 100000 + ']' * 100000
+    with context_subtree() as tree:
+        with logfire.span('json_attribute', structured=oversized, deeply_nested=deeply_nested):
+            pass
+    assert isinstance(tree, SpanTree)
+    node = tree.first({'name_equals': 'json_attribute'})
+    assert node is not None
+    assert not node.matches(SpanQuery(has_attributes={'structured': {'value': 0}}))
+    assert not node.matches(SpanQuery(has_attributes={'deeply_nested': []}))
