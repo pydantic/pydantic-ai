@@ -90,7 +90,8 @@ A `PermissionDecision` with `remember=True` lets later calls of the same tool on
 
 In a [durable](../durable_execution/overview.md) run, `approval_ask` takes a resume token so the engine can record its answer:
 
-- **AWS Lambda** ([`AWSLambdaDurability`](aws-lambda.md#approvals)): the only engine that supports resume-token handlers so far. `approval_ask` runs in the step that records its answer, so the approver must return quickly; the callback created for the wait stays open until it expires, so set `HandleDeferredToolCalls(..., timeout=...)`. To wait for a person instead, write a handler that takes the token and hands it off, and call `permission_requests` to extract the held calls. Resolving the token can approve or deny calls, but cannot remember approvals: only `ask_permissions` and `approval_ask` record `remember=True`.
+- **Temporal** ([`TemporalDurability`](../durable_execution/temporal.md)) and **Absurd** ([`AbsurdDurability`](absurd.md#waiting-for-approvals-and-answers)): `approval_ask` runs in the activity or step that records its answer, so the approver must return quickly.
+- **AWS Lambda** ([`AWSLambdaDurability`](aws-lambda.md#approvals)): `approval_ask` runs in the step that records its answer, so the approver must return quickly; the callback created for the wait stays open until it expires, so set `HandleDeferredToolCalls(..., timeout=...)`. To wait for a person instead, write a handler that takes the token and hands it off, and call `permission_requests` to extract the held calls. Resolving the token can approve or deny calls, but cannot remember approvals: only `ask_permissions` and `approval_ask` record `remember=True`.
 - **Other durable engines**: refuse resume-token handlers with a `UserError` (see [Engines](../capabilities/handle-deferred-tool-calls.md#engines)). Pass the two-parameter handler `HandleDeferredToolCalls(lambda ctx, requests: ask_permissions(requests, approve))` instead.
 
 ## Which calls are checked
