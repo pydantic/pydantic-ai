@@ -180,12 +180,14 @@ def test_a_reload_still_reports_the_session_once(tmp_path: Path, monkeypatch: py
     assert resumable == [(session_id, tmp_path)]
 
 
-def ending_in(monkeypatch: pytest.MonkeyPatch, folder: Path, *, platform: str = sys.platform) -> None:
-    """Replace `chat` with one that ends a saved session `abc` working in `folder`, then runs on `platform`."""
+def ending_in(
+    monkeypatch: pytest.MonkeyPatch, folder: Path, *, platform: str = sys.platform, session_id: str = 'abc'
+) -> None:
+    """Replace `chat` with one that ends saved session `session_id` working in `folder`, then runs on `platform`."""
 
     async def chat(*args: object, on_resumable_exit: Callable[[str, Path], None], **kwargs: object) -> None:
         monkeypatch.setattr(sys, 'platform', platform)
-        on_resumable_exit('abc', folder)
+        on_resumable_exit(session_id, folder)
 
     monkeypatch.setattr(app, 'chat', chat)
 
@@ -435,6 +437,18 @@ def test_a_removed_folder_points_to_the_session_browser(
     cli.run()
     assert capsys.readouterr().out.endswith(
         f'The folder of session abc, {folder}, was removed. Select the session in the browser:\npax --resume\n'
+    )
+
+
+def test_control_characters_in_a_removed_session_id_are_escaped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    folder = tmp_path / 'removed'
+    monkeypatch.setattr('sys.argv', ['pax'])
+    ending_in(monkeypatch, folder, session_id='abc\x1b')
+    cli.run()
+    assert capsys.readouterr().out.endswith(
+        f'The folder of session abc\\x1b, {folder}, was removed. Select the session in the browser:\npax --resume\n'
     )
 
 

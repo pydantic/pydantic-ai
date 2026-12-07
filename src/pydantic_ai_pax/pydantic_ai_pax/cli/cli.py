@@ -424,7 +424,8 @@ def _print_resume_commands(
             continue
         shown = terminal_text(str(folder), keep='')
         if removed:
-            heading = f'The folder of session {session_id}, {shown}, was removed. Select the session in the browser:'
+            named = terminal_text(session_id, keep='')
+            heading = f'The folder of session {named}, {shown}, was removed. Select the session in the browser:'
         elif str(folder) != launch_folder:
             heading = f'Resume this session from {shown} with:'
         else:
