@@ -202,12 +202,13 @@ class PerStepDynamicCapability(ResolvedDynamicCapability[AgentDepsT]):
         if step == self._step:
             return False
         first_step = self._step is None
-        self._step = step
+        # Marked only once the factory has answered, so one that raises is called again by the next call on the step,
+        # rather than leaving it to run on the previous step's capabilities.
         returned = await self.source._call_factory(ctx)  # pyright: ignore[reportPrivateUsage]
         if not first_step and returned is self._returned:
             # The same instance as on the previous step: keep it as resolved, with its state and connections.
+            self._step = step
             return False
-        self._returned = returned
         resolved = await _resolve_returned(returned, ctx)
         if resolved is not None:
             _check_per_step_capability(resolved)
@@ -216,6 +217,8 @@ class PerStepDynamicCapability(ResolvedDynamicCapability[AgentDepsT]):
         self.wrapped = self.source._keep_authority(
             CombinedCapability[AgentDepsT]([resolved] if resolved is not None else [])
         )
+        self._returned = returned
+        self._step = step
         return True
 
     async def step_toolset(self, ctx: RunContext[AgentDepsT]) -> AbstractToolset[AgentDepsT] | None:

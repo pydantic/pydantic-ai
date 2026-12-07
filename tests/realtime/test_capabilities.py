@@ -52,6 +52,7 @@ from pydantic_ai.exceptions import RunCancelled, UserError
 from pydantic_ai.messages import (
     AgentStreamEvent,
     CapabilityEvent,
+    CapabilityLoadDeltaPart,
     CustomEvent,
     FunctionToolCallEvent,
     FunctionToolResultEvent,
@@ -1538,6 +1539,55 @@ async def test_a_per_step_capability_the_factory_stops_returning_can_no_longer_b
         ('get_forecast', 'retried'),
     ]
     assert results[1].content == "Unknown tool name: 'get_forecast'. Available tools: 'load_capability'"
+
+
+async def test_a_per_step_capability_the_factory_returns_again_must_be_loaded_again() -> None:
+    """Refusing a capability that left records its unload, so its original load can't make it callable again.
+
+    As in a standard run, a capability its factory stops returning is unloaded in history, so once the factory
+    returns it again its tools stay uncallable until the model loads it afresh.
+    """
+    weather = _forecast_capability()
+    authorized = True
+
+    def weather_if_authorized(ctx: RunContext[None]) -> AbstractCapability[None] | None:
+        return weather if authorized else None
+
+    connection = _ScriptedConnection()
+    agent: Agent[None, str] = Agent(
+        deps_type=type(None), capabilities=[DynamicCapability(weather_if_authorized, per_run_step=True)]
+    )
+    turns = [
+        _call('get_forecast', '{"city": "Paris"}', call_id='refused'),
+        _call('get_forecast', '{"city": "Paris"}', call_id='again'),
+        _ANSWER,
+    ]
+    results: list[ToolReturnPart] = []
+    async with agent.realtime(FakeRealtimeModel(connection, profile=_UPDATES)).session() as session:
+        connection.push(*_call('load_capability', '{"id": "weather"}', call_id='load'))
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            async for event in session:  # pragma: no branch
+                if isinstance(event, FunctionToolResultEvent):
+                    assert isinstance(event.part, ToolReturnPart)
+                    results.append(event.part)
+                    # Revoked after the load, and granted again after the refused call.
+                    authorized = len(results) != 1
+                    connection.push(*turns.pop(0))
+                elif isinstance(event, RealtimeTurnCompleteEvent) and not turns:
+                    break
+
+    assert [(part.tool_name, part.outcome) for part in results] == [
+        ('load_capability', 'success'),
+        ('get_forecast', 'retried'),
+        ('get_forecast', 'retried'),
+    ]
+    unloads = [
+        part
+        for message in session.all_messages()
+        for part in message.parts
+        if isinstance(part, CapabilityLoadDeltaPart) and part.unloaded
+    ]
+    assert [part.unloaded for part in unloads] == [['weather']]
 
 
 async def test_a_loaded_capabilitys_prepare_tools_shapes_the_update() -> None:

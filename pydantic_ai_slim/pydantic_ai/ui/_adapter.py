@@ -615,6 +615,28 @@ class _ServerHeldTurn:
     """
 
 
+def _drop_capability_unloads(messages: Sequence[ModelMessage]) -> list[ModelMessage]:
+    """Drop the unloads of client-supplied `CapabilityLoadDeltaPart`s that follow trusted history.
+
+    A part left with no loads and no unloads is dropped, and so is a message left with no parts.
+    """
+    result: list[ModelMessage] = []
+    for message in messages:
+        if not any(isinstance(part, CapabilityLoadDeltaPart) and part.unloaded for part in message.parts):
+            result.append(message)
+            continue
+        parts: list[Any] = []
+        for part in message.parts:
+            if isinstance(part, CapabilityLoadDeltaPart) and part.unloaded:
+                if not part.loaded:
+                    continue
+                part = replace(part, unloaded=[])
+            parts.append(part)
+        if parts:
+            result.append(replace(message, parts=parts))
+    return result
+
+
 def _take_new_turn(
     message_history: Sequence[ModelMessage],
     client_messages: Sequence[ModelMessage],
@@ -1417,6 +1439,9 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
                 # A client-supplied compaction part would trim the trusted server-side history off the
                 # wire, so only the server's own boundaries are honored. See `_drop_compaction_parts`.
                 frontend_messages = _drop_compaction_parts(frontend_messages)
+                # Likewise a client-supplied unload could deactivate a capability the server loaded, a guardrail
+                # included. Its loads stay: a client can already load a capability it was offered.
+                frontend_messages = _drop_capability_unloads(frontend_messages)
         # `sanitize_messages` must be the last step that drops or merges client messages. Its final step
         # strips unresolved tool calls from the end of the history, and a run without a new prompt
         # executes the tool calls of whatever response ends up last. Dropping or merging a message after

@@ -33,7 +33,11 @@ from typing_extensions import TypeAliasType
 
 from .. import _agent_graph, _instructions, _system_prompt
 from .._capability_parts import render_capability_parts_for_live_channel
-from .._deferred_capabilities import LoadCapabilityCallPart, registered_loaded_capability_ids
+from .._deferred_capabilities import (
+    LoadCapabilityCallPart,
+    parse_loaded_capabilities,
+    registered_loaded_capability_ids,
+)
 from .._enqueue import (
     EnqueueContent,
     PendingMessage,
@@ -56,7 +60,7 @@ from .._tool_execution import (
     tool_bound_retry_part,
 )
 from .._utils import aclose_all, cancel_and_drain, dataclasses_no_defaults_repr, fill_run_metadata, now_utc
-from ..capabilities._dynamic import refresh_per_step_capabilities
+from ..capabilities._dynamic import has_per_step_capabilities, refresh_per_step_capabilities
 from ..conversation import Conversation
 from ..exceptions import (
     ApprovalRequired,
@@ -74,6 +78,7 @@ from ..messages import (
     BinaryContent,
     BinaryImage,
     CapabilityEvent,
+    CapabilityLoadDeltaPart,
     CapabilityPart,
     CustomEvent,
     DeferredToolRequestsEvent,
@@ -902,6 +907,8 @@ class RealtimeSession:
         self._seeded: list[ModelMessage] = list(message_history or [])
         # Every tool name history has revealed, so a reveal is recorded once, by the call that made it first.
         self._revealed_tool_names: set[str] = parse_discovered_tools(self._seeded)
+        # Capabilities a per-step `DynamicCapability` stopped returning, until a tool return records their unload.
+        self._unrecorded_unloads: set[str] = set()
         # The request holding the agent's system prompt that the agent opens a fresh conversation with (and
         # already configured the connection with), recorded first as a standard run's first request holds it.
         self._opening = _opening_request
@@ -2655,6 +2662,9 @@ class RealtimeSession:
             )
         if content:
             request_parts.append(UserPromptPart(content=content))
+        if self._unrecorded_unloads:
+            request_parts.append(CapabilityLoadDeltaPart(unloaded=sorted(self._unrecorded_unloads)))
+            self._unrecorded_unloads.clear()
         request = self._new_request(request_parts)
         self._apply_core(ToolReturned(tool_call_id=call_part.tool_call_id, request=request))
         return [FunctionToolResultEvent(part=result_part, content=content)]
@@ -2813,6 +2823,15 @@ class RealtimeSession:
         """
         self._queue_put(DeferredToolRequestsEvent(requests))
 
+    def _hold_unloads_of_departed_capabilities(self, ctx: RunContext[Any]) -> None:
+        """Hold the unload of each capability history loaded that a per-step `DynamicCapability` no longer returns.
+
+        As in a run, so a factory returning it again doesn't make its original load count. Held until a call's
+        return records it, so a call settling meanwhile can't see the load.
+        """
+        if has_per_step_capabilities(ctx.capabilities.values()):
+            self._unrecorded_unloads |= parse_loaded_capabilities(ctx.messages) - ctx.capabilities.keys()
+
     async def _execute_tool(
         self,
         call_part: ToolCallPart,
@@ -2866,12 +2885,14 @@ class RealtimeSession:
                         # the loaded capabilities below, before the tools are prepared. In place: every copy of
                         # the context shares the registry.
                         await refresh_per_step_capabilities(step_ctx)
+                        self._hold_unloads_of_departed_capabilities(ctx)
                         # What the model has loaded and had revealed is read off history, as the graph reads
                         # it before each request, so the tools a reveal gave the model can be called.
                         # In place: every copy of the context shares these sets.
                         ctx.loaded_capability_ids.clear()
                         ctx.loaded_capability_ids.update(
                             registered_loaded_capability_ids(ctx.messages, ctx.capabilities.keys())
+                            - self._unrecorded_unloads
                         )
                         ctx.discovered_tool_names.clear()
                         ctx.discovered_tool_names.update(parse_discovered_tools(ctx.messages))

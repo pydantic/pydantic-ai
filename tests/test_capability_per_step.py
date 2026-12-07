@@ -8,7 +8,7 @@ step is scripted to load, use or leave a capability at a given step, which no pr
 from __future__ import annotations
 
 from collections.abc import AsyncIterable, AsyncIterator
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 import pytest
 
@@ -30,6 +30,7 @@ from pydantic_ai.capabilities import (
     NativeTool,
     durable_operation,
 )
+from pydantic_ai.capabilities._dynamic import PerStepDynamicCapability  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
     AgentStreamEvent,
@@ -54,11 +55,12 @@ from pydantic_ai.messages import (
 from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings
+from pydantic_ai.models.test import TestModel
 from pydantic_ai.native_tools import WebSearchTool
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.toolsets import AbstractToolset, ApprovalRequiredToolset
-from pydantic_ai.usage import RequestUsage
+from pydantic_ai.usage import RequestUsage, RunUsage
 
 from ._inline_snapshot import snapshot
 from .capability_models import make_text_response
@@ -1197,6 +1199,30 @@ async def test_per_step_factory_rejects_what_it_cannot_return(returned: Abstract
     with pytest.raises(UserError) as exc_info:
         await agent.run('Hello')
     assert str(exc_info.value) == error
+
+
+async def test_per_step_factory_that_raised_is_called_again_on_the_same_step() -> None:
+    """A step isn't marked refreshed until its factory has answered, so a caller that goes on can't run on the previous step."""
+    failures = [True]
+    calls: list[int] = []
+
+    def factory(ctx: RunContext[None]) -> AbstractCapability[None] | None:
+        calls.append(ctx.run_step)
+        if ctx.run_step == 2 and failures:
+            failures.pop()
+            raise RuntimeError('entitlement lookup failed')
+        return None
+
+    agent = Agent(TestModel(), capabilities=[DynamicCapability(factory, per_run_step=True)])
+    ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage(), agent=agent, run_id='run', run_step=1)
+    capability = await DynamicCapability(factory, per_run_step=True).for_run(ctx)
+    assert isinstance(capability, PerStepDynamicCapability)
+
+    step_two = replace(ctx, run_step=2)
+    with pytest.raises(RuntimeError, match='entitlement lookup failed'):
+        await capability.for_run_step(step_two)
+    await capability.for_run_step(step_two)
+    assert calls == [1, 2, 2]
 
 
 @pytest.mark.moves_cache_prefix(reason='capabilities that leave mid-run take their hidden tools out of the request')
