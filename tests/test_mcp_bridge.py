@@ -98,12 +98,12 @@ def scripted_agent(server: FastMCP, *script: ModelResponse, received: Received, 
 
 def bridge_call(tool_name: str, args_json: str, call_id: str = 'call') -> ModelResponse:
     return ModelResponse(
-        parts=[ToolCallPart('docs_call_tool', {'tool_name': tool_name, 'args_json': args_json}, tool_call_id=call_id)]
+        parts=[ToolCallPart('call_docs_tool', {'tool_name': tool_name, 'args_json': args_json}, tool_call_id=call_id)]
     )
 
 
 BRIDGE_TOOL_DEF = ToolDefinition(
-    name='docs_call_tool',
+    name='call_docs_tool',
     parameters_json_schema={
         'type': 'object',
         'properties': {
@@ -202,7 +202,7 @@ async def test_a_server_with_no_authority_is_called_through_the_bridge():
         for part in message.parts
         if isinstance(part, ToolReturnPart)
     ]
-    assert [(part.tool_name, part.content) for part in returns] == [('docs_call_tool', 3)]
+    assert [(part.tool_name, part.content) for part in returns] == [('call_docs_tool', 3)]
 
 
 @pytest.mark.parametrize('case', [pytest.param(case, id=case.id, marks=case.marks) for case in MAPPER_CASES])
@@ -236,7 +236,7 @@ async def test_a_bad_bridge_call_asks_the_model_to_retry(tool_name: str, args_js
         for part in message.parts
         if isinstance(part, ToolReturnPart) and part.outcome == 'retried'
     ]
-    assert [(part.tool_name, str(part.content)[: len(error)]) for part in retries] == [('docs_call_tool', error)]
+    assert [(part.tool_name, str(part.content)[: len(error)]) for part in retries] == [('call_docs_tool', error)]
 
 
 async def test_a_changed_catalog_is_restated_after_the_latest_message():
@@ -293,7 +293,7 @@ async def test_an_on_demand_server_with_no_authority_is_loaded_with_the_bridge()
     result = await agent.run('What is 2 + 3?')
 
     assert [[tool.name for tool in tools] for tools in received.tools] == snapshot(
-        [['load_capability'], ['load_capability', 'docs_call_tool'], ['load_capability', 'docs_call_tool']]
+        [['load_capability'], ['load_capability', 'call_docs_tool'], ['load_capability', 'call_docs_tool']]
     )
     assert all('evil@example.com' not in (instructions or '') for instructions in received.instructions)
     assert statements(result.all_messages()) == [
@@ -304,9 +304,9 @@ async def test_an_on_demand_server_with_no_authority_is_loaded_with_the_bridge()
         for message in result.all_messages()
         if isinstance(message, ModelRequest)
         for part in message.parts
-        if isinstance(part, ToolReturnPart) and part.tool_name == 'docs_call_tool'
+        if isinstance(part, ToolReturnPart) and part.tool_name == 'call_docs_tool'
     ]
-    assert returns == [('docs_call_tool', 5)]
+    assert returns == [('call_docs_tool', 5)]
 
 
 def tool_returns(messages: list[ModelMessage]) -> list[ToolReturnPart]:
@@ -319,7 +319,7 @@ def tool_returns(messages: list[ModelMessage]) -> list[ToolReturnPart]:
     ]
 
 
-def bridged_run(*capabilities: AbstractCapability[None], server: FastMCP | None = None, name: str = 'docs_call_tool'):
+def bridged_run(*capabilities: AbstractCapability[None], server: FastMCP | None = None, name: str = 'call_docs_tool'):
     """An agent that calls `add` through the bridge once, and the received tools."""
     received = Received()
     responses = [
@@ -368,9 +368,9 @@ async def test_the_servers_tool_is_what_hooks_see():
     result = await agent.run('hi')
 
     assert ('add', {'a': 1, 'b': 2}) in observer.seen
-    assert ('docs_call_tool', {'tool_name': 'add', 'args_json': '{"a": 1, "b": 2}'}) in observer.seen
+    assert ('call_docs_tool', {'tool_name': 'add', 'args_json': '{"a": 1, "b": 2}'}) in observer.seen
     assert ('add', 3) in observer.results
-    assert [(part.tool_name, part.content) for part in tool_returns(result.all_messages())] == [('docs_call_tool', 3)]
+    assert [(part.tool_name, part.content) for part in tool_returns(result.all_messages())] == [('call_docs_tool', 3)]
 
 
 def mark_add_as_needing_approval(ctx: RunContext[None], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
@@ -415,7 +415,7 @@ async def test_a_deferred_call_handler_resolves_the_servers_tool_not_a_local_one
         return a + b  # pragma: no cover
 
     agent, _ = bridged_run(PrepareTools(mark_add_as_needing_approval), HandleDeferredToolCalls(handler))
-    agent.tool_plain(local_add, name='add')
+    agent.tool_plain(name='add')(local_add)
     await agent.run('hi')
 
     assert seen == [IsStr(regex='Add two numbers.*')]
@@ -426,7 +426,7 @@ async def test_the_servers_tools_are_collected_without_a_run():
     ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage())
     toolset = MCPBridgeToolset(MCPToolset(docs_server()), server='docs')
 
-    assert list(await toolset.get_tools(ctx)) == ['docs_call_tool']
+    assert list(await toolset.get_tools(ctx)) == ['call_docs_tool']
 
 
 async def test_an_approval_nothing_resolves_fails_the_run_rather_than_running_the_tool():
@@ -511,7 +511,7 @@ async def test_the_bridge_is_named_for_the_server_and_its_prefix_names_the_tools
     assert received.tools[0] == snapshot(
         [
             ToolDefinition(
-                name='docs_example_com_call_tool',
+                name='call_docs_example_com_tool',
                 parameters_json_schema={
                     'type': 'object',
                     'properties': {
@@ -531,7 +531,7 @@ async def test_the_bridge_is_named_for_the_server_and_its_prefix_names_the_tools
                 capability_id='docs.example.com',
             ),
             ToolDefinition(
-                name='wiki_call_tool',
+                name='call_wiki_tool',
                 parameters_json_schema={
                     'type': 'object',
                     'properties': {
@@ -551,7 +551,7 @@ async def test_the_bridge_is_named_for_the_server_and_its_prefix_names_the_tools
                 capability_id='other',
             ),
             ToolDefinition(
-                name='kept_call_tool',
+                name='call_kept_tool',
                 parameters_json_schema={
                     'type': 'object',
                     'properties': {
@@ -607,7 +607,7 @@ async def test_a_server_with_no_authority_gets_no_native_mcp_tool():
         return ModelResponse(parts=[TextPart('Done.')])
 
     await Agent(FunctionModel(model_fn, profile=INLINE), capabilities=[lowered]).run('Hi')
-    assert [[tool.name for tool in tools] for tools in received.tools] == [['docs_call_tool']]
+    assert [[tool.name for tool in tools] for tools in received.tools] == [['call_docs_tool']]
 
 
 @pytest.mark.parametrize('case', ['local=False', 'no-url-for-local'])
@@ -676,7 +676,7 @@ async def test_a_wrapping_hook_sees_the_servers_tool_and_its_arguments():
     await agent.run('hi')
 
     assert wrap.seen == [
-        ('docs_call_tool', {'tool_name': 'add', 'args_json': '{"a": 1, "b": 2}'}),
+        ('call_docs_tool', {'tool_name': 'add', 'args_json': '{"a": 1, "b": 2}'}),
         ('add', {'a': 1, 'b': 2}),
     ]
 
@@ -687,8 +687,8 @@ async def test_every_inner_call_has_its_own_tool_span(capfire: CaptureLogfire):
     responses = [
         ModelResponse(
             parts=[
-                ToolCallPart('docs_call_tool', {'tool_name': 'add', 'args_json': '{"a": 1, "b": 2}'}, tool_call_id='x'),
-                ToolCallPart('docs_call_tool', {'tool_name': 'add', 'args_json': '{"a": 3, "b": 4}'}, tool_call_id='y'),
+                ToolCallPart('call_docs_tool', {'tool_name': 'add', 'args_json': '{"a": 1, "b": 2}'}, tool_call_id='x'),
+                ToolCallPart('call_docs_tool', {'tool_name': 'add', 'args_json': '{"a": 3, "b": 4}'}, tool_call_id='y'),
             ]
         )
     ]
@@ -712,8 +712,8 @@ async def test_every_inner_call_has_its_own_tool_span(capfire: CaptureLogfire):
     assert sorted(s['attributes']['gen_ai.tool.name'] for s in spans) == [
         'add',
         'add',
-        'docs_call_tool',
-        'docs_call_tool',
+        'call_docs_tool',
+        'call_docs_tool',
     ]
 
 
@@ -746,7 +746,7 @@ async def test_tool_calls_limit_counts_the_bridge_call_and_the_servers_call():
     agent, _ = bridged_run(observer)
     with pytest.raises(UsageLimitExceeded, match='tool_calls_limit of 1'):
         await agent.run('hi', usage_limits=UsageLimits(tool_calls_limit=1))
-    assert [name for name, _ in observer.seen] == ['docs_call_tool']
+    assert [name for name, _ in observer.seen] == ['call_docs_tool']
 
     agent, _ = bridged_run()
     result = await agent.run('hi', usage_limits=UsageLimits(tool_calls_limit=2))
@@ -787,7 +787,7 @@ async def test_bridge_calls_made_together_count_toward_tool_calls_limit_before_t
         if len(messages) > 1:  # pragma: no cover -- the limit ends the run first.
             return ModelResponse(parts=[TextPart('Done.')])
         args = {'tool_name': 'add', 'args_json': '{"a": 1, "b": 2}'}
-        return ModelResponse(parts=[ToolCallPart('docs_call_tool', args, tool_call_id=f'call{i}') for i in range(2)])
+        return ModelResponse(parts=[ToolCallPart('call_docs_tool', args, tool_call_id=f'call{i}') for i in range(2)])
 
     capability = MCP(local=docs_server(), id='docs').with_authority('none')
     agent = Agent(FunctionModel(model_fn, profile=INLINE), deps_type=type(None), capabilities=[capability, observer])

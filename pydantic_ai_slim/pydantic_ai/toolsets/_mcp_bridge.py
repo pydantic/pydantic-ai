@@ -52,8 +52,8 @@ _BRIDGE_ARGS_VALIDATOR: Final = SchemaValidator(
 
 
 def bridge_tool_name(server: str) -> str:
-    """The name of the bridge tool for the server called `server`: `<server>_call_tool`, restricted to what providers accept."""
-    return f'{re.sub(r"[^a-zA-Z0-9_-]", "_", server)}_call_tool'
+    """The name of the bridge tool for the server called `server`: `call_<server>_tool`, restricted to what providers accept."""
+    return f'call_{re.sub(r"[^a-zA-Z0-9_-]", "_", server)}_tool'
 
 
 def _bridge_tool_def(name: str, server: str) -> ToolDefinition:

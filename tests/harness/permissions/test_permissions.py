@@ -1018,7 +1018,7 @@ async def test_a_deny_rule_for_an_mcp_servers_tool_applies_behind_the_bridge() -
         raise AssertionError('denied before it runs')  # pragma: no cover
 
     agent = Agent(
-        _calls(('docs_call_tool', {'tool_name': 'delete_all', 'args_json': '{}'})),
+        _calls(('call_docs_tool', {'tool_name': 'delete_all', 'args_json': '{}'})),
         deps_type=type(None),
         capabilities=[
             MCP(local=server, id='docs').with_authority('none'),
@@ -1035,7 +1035,7 @@ async def test_a_deny_rule_for_an_mcp_servers_tool_applies_behind_the_bridge() -
         if isinstance(part, ToolReturnPart)
     ]
     assert (bridge_return.tool_name, bridge_return.outcome, 'No deleting.' in str(bridge_return.content)) == (
-        'docs_call_tool',
+        'call_docs_tool',
         'failed',
         True,
     )
