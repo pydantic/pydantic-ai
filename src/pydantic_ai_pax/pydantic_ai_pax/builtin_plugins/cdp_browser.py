@@ -4,9 +4,8 @@ The built-in `cdp_browser` plugin: harness `CDPBrowser` registered with `defer_l
 stays out of context and no browser starts until the model loads the capability and calls a browser tool. If Chrome
 or Chromium is unavailable, loading the capability returns a clear, actionable error instead of failing Pax startup.
 
-While `run.decision_model` names a decision model, it also drives pages toward a goal with `browser_drive`. Chrome
-keeps one profile under Pax's state directory, so sign-ins carry over between sessions, and the model may show the
-window or leave Chrome open for the user.
+Each is off until turned on in its settings: `browser_drive`, which reaches a goal on a page with `run.decision_model`;
+a kept `user_data_dir` profile; the model showing the window; and the model leaving Chrome open for the user.
 """
 
 import shutil
@@ -71,7 +70,19 @@ class CDPBrowserSettings(BaseModel):
     )
     user_data_dir: str | None = Field(
         default=None,
-        description="Chrome profile directory kept across sessions; leave blank for Pax's own under its state directory.",
+        description='Chrome profile directory kept across sessions, sign-ins included; leave blank for a throwaway one.',
+    )
+    drive: bool = Field(
+        default=False,
+        description='Offer `browser_drive`, which sends page text, URLs and form values to `run.decision_model`.',
+    )
+    headless_override: bool = Field(default=False, description='Let the model show or hide the Chrome window.')
+    keep_open: bool = Field(
+        default=False,
+        description=(
+            'Let the model leave Chrome open after its turn, with no egress guard and an unauthenticated DevTools '
+            'port until the next turn attaches. Needs a profile directory.'
+        ),
     )
     allowed_domains: list[str] | None = Field(
         default=None,
@@ -138,7 +149,7 @@ def _check_chrome_available(chrome_path: str | None) -> None:
 
 @dataclass
 class _CDPBrowserGuard(AbstractCapability[DepsT]):
-    """Check Chrome availability on load, and hold `browser_cdp` for approval outside `full` or while planning."""
+    """Check Chrome on load, hold browser calls for approval outside `full`, and refuse `browser_drive` when planning."""
 
     capability_id: str
     chrome_path: str | None
@@ -157,22 +168,33 @@ class _CDPBrowserGuard(AbstractCapability[DepsT]):
                 await anyio.to_thread.run_sync(_check_chrome_available, self.chrome_path)
             except FileNotFoundError as exc:
                 raise ModelRetry(str(exc)) from None
-        elif tool_def.capability_id == self.capability_id and not ctx.tool_call_approved and self._holds(ctx):
-            raise require_tool_approval('Browser access can reach external hosts.')
+        elif tool_def.capability_id == self.capability_id:
+            modes = self._modes(ctx)
+            drive = tool_def.name == 'browser_drive'
+            if drive and modes & {'plan', 'read-only'}:
+                raise ModelRetry(
+                    '`browser_drive` acts on pages without asking per step, so it is off in plan and read-only modes; '
+                    'use `browser_cdp`.'
+                )
+            if not ctx.tool_call_approved and modes != {'full'}:
+                raise require_tool_approval(
+                    'Browser access can reach external hosts'
+                    + (', and `browser_drive` sends page text to the decision model.' if drive else '.')
+                )
         return args
 
-    def _holds(self, ctx: RunContext[DepsT]) -> bool:
-        """Whether `browser_cdp` asks first: while plan mode is on, or when the run's permission mode isn't `full`.
+    def _modes(self, ctx: RunContext[DepsT]) -> set[str]:
+        """The run's permission modes, plus `plan` while plan mode is on.
 
         The run's `Permissions` modes win over the saved setting, so a mode the session narrows for a turn, such as
-        read-only after plan mode is switched on mid-turn, applies here too. When more than one `Permissions` is
-        bound, any mode narrower than `full` holds the call.
+        read-only after plan mode is switched on mid-turn, applies here too.
         """
         bound = list(ctx.capabilities.values())
+        modes: set[str] = {capability.mode_for(ctx) for capability in bound if isinstance(capability, Permissions)}
+        modes = modes or {self.permission_mode()}
         if any(isinstance(capability, PlanModeGuard) and capability.is_active(ctx) for capability in bound):
-            return True
-        modes = [capability.mode_for(ctx) for capability in bound if isinstance(capability, Permissions)]
-        return any(mode != 'full' for mode in modes or [self.permission_mode()])
+            modes.add('plan')
+        return modes
 
 
 class CDPBrowserPlugin(Plugin[CDPBrowserSettings, DepsT]):
@@ -181,9 +203,11 @@ class CDPBrowserPlugin(Plugin[CDPBrowserSettings, DepsT]):
     def __init__(self, host: PluginHost[DepsT], settings: CDPBrowserSettings) -> None:
         super().__init__(host, settings)
         self.driver: Model | None = None
-        """The `run.decision_model` model that drives `browser_drive`, read by `prepare`; `None` leaves it out."""
+        """The `run.decision_model` model that drives `browser_drive`, read by `prepare` when `drive` is on."""
 
     async def prepare(self) -> None:
+        if not self.settings.drive:
+            return
         try:
             self.driver = await decision_model(self.host)
         except UserError as exc:
@@ -204,11 +228,11 @@ class CDPBrowserPlugin(Plugin[CDPBrowserSettings, DepsT]):
                 description=_DESCRIPTION if self.driver is None else _DESCRIPTION_WITH_DRIVER,
                 defer_loading=True,
                 headless=settings.headless,
-                allow_headless_override=True,
-                allow_keep_open=True,
+                allow_headless_override=settings.headless_override,
+                allow_keep_open=settings.keep_open and settings.user_data_dir is not None,
                 chrome_path=settings.chrome_path,
                 chrome_sandbox=settings.chrome_sandbox,
-                user_data_dir=settings.user_data_dir or state_dir() / 'chrome-profile',
+                user_data_dir=settings.user_data_dir,
                 allowed_domains=settings.allowed_domains,
                 block_private_addresses=settings.block_private_addresses,
                 driver=self.driver,
@@ -263,8 +287,38 @@ _ROWS: tuple[FieldRow, ...] = (
     FieldRow(
         key='user_data_dir',
         label='Profile directory',
-        description="Chrome profile directory kept across sessions. Reset to use Pax's own under its state directory.",
+        description='Chrome profile directory kept across sessions, sign-ins included. Reset for a throwaway one.',
         default='',
+    ),
+    FieldRow(
+        key='drive',
+        label='Browser driver',
+        description='Offer browser_drive, which sends page text, URLs and form values to run.decision_model.',
+        default='false',
+        choices=_BOOL_CHOICES,
+        choice_labels={'true': 'on', 'false': 'off'},
+        allow_custom=False,
+    ),
+    FieldRow(
+        key='headless_override',
+        label='Model shows window',
+        description='Let the model show or hide the Chrome window.',
+        default='false',
+        choices=_BOOL_CHOICES,
+        choice_labels={'true': 'allowed', 'false': 'off'},
+        allow_custom=False,
+    ),
+    FieldRow(
+        key='keep_open',
+        label='Model keeps Chrome open',
+        description=(
+            'Let the model leave Chrome open after its turn, unguarded with an open DevTools port until the next turn. '
+            'Needs a profile directory.'
+        ),
+        default='false',
+        choices=_BOOL_CHOICES,
+        choice_labels={'true': 'allowed', 'false': 'off'},
+        allow_custom=False,
     ),
     FieldRow(
         key='allowed_domains',
@@ -293,6 +347,9 @@ _CURRENT: dict[str, Callable[[CDPBrowserSettings], str]] = {
     DOWNLOAD_CHROME: lambda settings: _download_label(),
     'chrome_sandbox': lambda settings: str(settings.chrome_sandbox).lower(),
     'user_data_dir': lambda settings: settings.user_data_dir or '',
+    'drive': lambda settings: str(settings.drive).lower(),
+    'headless_override': lambda settings: str(settings.headless_override).lower(),
+    'keep_open': lambda settings: str(settings.keep_open).lower(),
     'allowed_domains': lambda settings: ', '.join(settings.allowed_domains or ()),
     'block_private_addresses': lambda settings: str(settings.block_private_addresses).lower(),
 }
@@ -345,7 +402,7 @@ class CDPBrowserSource(Generic[DepsT]):
         value: JsonValue = raw
         if row.key == 'allowed_domains':
             value = [part.strip() for part in raw.split(',')]
-        elif row.key in ('headless', 'chrome_sandbox', 'block_private_addresses') and raw in _BOOL_CHOICES:
+        elif row.choices == _BOOL_CHOICES and raw in _BOOL_CHOICES:
             value = raw == 'true'
         data[row.key] = value
         return CDPBrowserSettings.model_validate(data)
