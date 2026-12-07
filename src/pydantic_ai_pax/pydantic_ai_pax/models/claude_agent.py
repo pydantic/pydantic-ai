@@ -32,6 +32,18 @@ ACCOUNT = 'claude-agent'
 Execute = Callable[[Sequence[str], Mapping[str, str], bool], tuple[int, str]]
 """Run a command with an environment, capturing its output when asked, else on the terminal; the exit code and output."""
 
+_ELSEWHERE_LOGINS = dict.fromkeys(
+    (
+        'ANTHROPIC_API_KEY',
+        'ANTHROPIC_AUTH_TOKEN',
+        'CLAUDE_CODE_OAUTH_TOKEN',
+        'CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR',
+        'CLAUDE_CODE_OAUTH_REFRESH_TOKEN',
+    ),
+    '',
+)
+"""Logins from the environment, which Claude Code would prefer, and report signed in, over the profile directory's."""
+
 _INSTALL = 'Claude accounts need the `claude-agent` extra: pip install "pydantic-ai-pax[claude-agent]".'
 
 
@@ -75,7 +87,7 @@ async def login(*, profile: str, store: SettingsStore | None, execute: Execute |
     target = account(ACCOUNT, profile)
     cli = await to_thread.run_sync(executable)
     directory, fresh = await to_thread.run_sync(_prepare, profile)
-    env = {**os.environ, 'CLAUDE_CONFIG_DIR': str(directory)}
+    env = {**os.environ, **_ELSEWHERE_LOGINS, 'CLAUDE_CONFIG_DIR': str(directory)}
     code, _ = await to_thread.run_sync(run, [cli, 'auth', 'login'], env, False)
     status = await _status(run, cli, env) if code == 0 else None
     if status is None or not status.logged_in:

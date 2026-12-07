@@ -53,7 +53,12 @@ def resolver(store: SettingsStore | None = None) -> ModelResolver:
     return ModelResolver(console=Console(file=io.StringIO()), store=store)
 
 
-async def test_login_runs_claude_codes_own_sign_in_in_the_profile_directory(tmp_path: Path, claude: FakeClaude) -> None:
+async def test_login_runs_claude_codes_own_sign_in_in_the_profile_directory(
+    tmp_path: Path, claude: FakeClaude, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A login in the environment would win over the directory's, and `auth status` would report it signed in.
+    monkeypatch.setenv('CLAUDE_CODE_OAUTH_TOKEN', 'sk-ant-oat-from-the-environment')
+    monkeypatch.setenv('ANTHROPIC_API_KEY', 'sk-ant-from-the-environment')
     store = SettingsStore(tmp_path / 'config.db')
     message = await login_command(['claude-agent@work'], codex=codex(), store=store)
     directory = config_dir() / 'claude-agent' / 'work'
@@ -63,6 +68,8 @@ async def test_login_runs_claude_codes_own_sign_in_in_the_profile_directory(tmp_
     assert (status, status_capture) == ([CLI, 'auth', 'status', '--json'], True)
     assert login_env['CLAUDE_CONFIG_DIR'] == status_env['CLAUDE_CONFIG_DIR'] == str(directory)
     assert login_env['PATH'] == os.environ['PATH']
+    for env in (login_env, status_env):
+        assert (env['CLAUDE_CODE_OAUTH_TOKEN'], env['ANTHROPIC_API_KEY']) == ('', '')
     assert directory.is_dir()
     [item] = accounts(store)
     assert (item.provider, item.profile, item.label, item.signed_in) == (
