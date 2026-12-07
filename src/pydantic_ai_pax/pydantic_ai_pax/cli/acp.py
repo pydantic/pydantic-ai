@@ -3,15 +3,19 @@
 stdout carries the protocol alone, so anything else Pax says goes to stderr.
 """
 
+import io
+import os
 import sys
-from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
-from contextlib import AsyncExitStack, asynccontextmanager
+from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, Sequence
+from contextlib import AsyncExitStack, asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
+from typing import TextIO
 
 import acp
+import acp.stdio
 from acp import schema
 from anyio import CancelScope, to_thread
 from pydantic import JsonValue
@@ -533,6 +537,39 @@ async def open_acp_agent(
         await _close_all_sessions(sessions, reason)
 
 
+@contextmanager
+def _protocol_stdout() -> Generator[TextIO | None]:
+    """Reserve original stdout for ACP JSON-RPC and redirect `sys.stdout` and fd 1 to stderr.
+
+    Keeps plugin `print()` calls and inherited child-process stdout off the protocol stream. Returns
+    `None` on Windows or when stdout/stderr lack real OS file descriptors (such as in-process capture
+    streams).
+    """
+    if sys.platform == 'win32':  # pragma: no cover
+        yield None
+        return
+    try:
+        stdout_fd = sys.stdout.fileno()
+        stderr_fd = sys.stderr.fileno()
+    except (AttributeError, OSError, io.UnsupportedOperation):
+        yield None
+        return
+    sys.stdout.flush()
+    protocol_out = os.fdopen(os.dup(stdout_fd), 'w', encoding='utf-8')
+    restore_fd = os.dup(stdout_fd)
+    saved_stdout = sys.stdout
+    os.dup2(stderr_fd, stdout_fd)
+    sys.stdout = sys.stderr
+    try:
+        yield protocol_out
+    finally:
+        sys.stdout.flush()
+        os.dup2(restore_fd, stdout_fd)
+        os.close(restore_fd)
+        sys.stdout = saved_stdout
+        protocol_out.close()
+
+
 async def serve_acp(
     *,
     workspace: Path,
@@ -544,14 +581,28 @@ async def serve_acp(
     launch_plugins: Sequence[str] = (),
 ) -> None:
     """Serve Pax over ACP on stdin and stdout until the client disconnects."""
-    async with open_acp_agent(
-        workspace=workspace,
-        model=model,
-        store=store,
-        usage_limits=usage_limits,
-        settings=settings,
-        stock=stock,
-        launch_plugins=launch_plugins,
-    ) as adapter:
-        # `session/close` is still unstable in the ACP SDK, whose router rejects it without this, as harness's does.
-        await acp.run_agent(adapter, use_unstable_protocol=True)
+    with _protocol_stdout() as protocol_out:
+        async with open_acp_agent(
+            workspace=workspace,
+            model=model,
+            store=store,
+            usage_limits=usage_limits,
+            settings=settings,
+            stock=stock,
+            launch_plugins=launch_plugins,
+        ) as adapter:
+            # `session/close` is still unstable in the ACP SDK, whose router rejects it without this, as harness's does.
+            if protocol_out is None:
+                await acp.run_agent(adapter, use_unstable_protocol=True)
+                return
+            sys.stdout = protocol_out
+            try:
+                output_stream, input_stream = await acp.stdio.stdio_streams()
+            finally:
+                sys.stdout = sys.stderr
+            await acp.run_agent(
+                adapter,
+                input_stream=input_stream,
+                output_stream=output_stream,
+                use_unstable_protocol=True,
+            )
