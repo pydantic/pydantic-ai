@@ -7721,3 +7721,52 @@ async def test_sliding_window_keeps_a_resumed_request_file_understanding_rewrote
     # `FileUnderstanding` rewrote the resumed request only when it held the file.
     assert ('__pydantic_ai__' in (result.all_messages()[0].metadata or {})) == with_file
     assert result.new_messages() == result.all_messages()[1:]
+
+
+@pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
+async def test_sliding_window_keeps_older_messages_out_of_new_messages_when_it_relocates_a_pinned_part():
+    """
+    When the resumed request holds a pinned part, `SlidingWindowCompaction` drops that request after a tool call and
+    gathers the pinned part into a request of its own ahead of the retained first user request. That request isn't the
+    resumed request rewritten, so `new_messages()` doesn't start after it: the older request, and the system prompt it
+    carries, stay out.
+
+    Not a VCR test: `new_messages()` depends only on how the run changes the history between model requests, which
+    no provider response affects.
+    """
+    call_count = 0
+
+    def model_function(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        nonlocal call_count
+        call_count += 1
+        if call_count < 3:
+            return ModelResponse(parts=[ToolCallPart('lookup', {}, tool_call_id=f'call_{call_count}')])
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent = Agent(
+        FunctionModel(model_function), capabilities=[SlidingWindowCompaction(max_messages=4, keep_messages=2)]
+    )
+
+    @agent.tool_plain
+    def lookup() -> str:
+        return 'value'
+
+    result = await agent.run(
+        message_history=[
+            ModelRequest(parts=[SystemPromptPart('Older system prompt'), UserPromptPart('first')]),
+            ModelResponse(parts=[TextPart('answer')]),
+            ModelRequest(parts=[pin('remember this')]),
+        ]
+    )
+
+    assert not any(
+        isinstance(part, SystemPromptPart)
+        for message in result.new_messages()
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+    )
+    assert [type(message).__name__ for message in result.new_messages()] == [
+        'ModelResponse',
+        'ModelRequest',
+        'ModelResponse',
+    ]

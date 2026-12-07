@@ -7601,14 +7601,25 @@ def _resumed_request_index(messages: Sequence[_messages.ModelMessage], request: 
 
 
 def _last_request_holding(
-    messages: Sequence[_messages.ModelMessage], parts: Sequence[_messages.ModelRequestPart]
+    messages: Sequence[_messages.ModelMessage],
+    parts: Sequence[_messages.ModelRequestPart],
+    *,
+    run_id: str | None = None,
 ) -> int | None:
-    """The position of the last `ModelRequest` in `messages` holding one of `parts` itself, not an equal part."""
+    """The position of the last `ModelRequest` in `messages` holding one of `parts` itself, not an equal part.
+
+    With `run_id`, only a request stamped with that run counts: a request built later out of parts moved from
+    another one, such as the pinned parts a compaction gathers into a request of its own, isn't stamped yet.
+    """
     # `parts` keeps its parts alive, so their ids can't be reused by other objects during the scan.
     part_ids = {id(part) for part in parts}
     for index in range(len(messages) - 1, -1, -1):
         message = messages[index]
-        if isinstance(message, _messages.ModelRequest) and any(id(part) in part_ids for part in message.parts):
+        if (
+            isinstance(message, _messages.ModelRequest)
+            and (run_id is None or message.run_id == run_id)
+            and any(id(part) in part_ids for part in message.parts)
+        ):
             return index
     return None
 
@@ -7702,7 +7713,8 @@ def _first_new_message_index(
        rebuild that keeps some of its parts, alongside any change to the messages around it: system-prompt
        reinjection's `replace(request, parts=[*system_prompt, *parts])` keeps the parts after the prompt,
        and a processor that replaces those keeps a system prompt that renders the same. A look-alike
-       request has parts of its own, so it never matches.
+       request has parts of its own, so it never matches, and neither does a request built from parts moved out
+       of the resumed request, like the pinned parts a compaction gathers: it isn't stamped with the run yet.
     4. Position (`resumed_request_index`, pinned while preparing the request) — survives an
        in-place rebuild that replaces all of the request's parts, which defeats the matches above,
        as long as no messages are added or removed after the request.
@@ -7727,7 +7739,7 @@ def _first_new_message_index(
             if _is_same_request(messages[index], resumed_request):
                 return index + 1
 
-        if (index := _last_request_holding(messages, resumed_request.parts)) is not None:
+        if (index := _last_request_holding(messages, resumed_request.parts, run_id=resumed_request.run_id)) is not None:
             return index + 1
 
     if resumed_request_index is not None and 0 <= resumed_request_index < len(messages):
