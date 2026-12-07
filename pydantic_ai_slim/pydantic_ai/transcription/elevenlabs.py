@@ -253,7 +253,10 @@ def _build_query_params(settings: ElevenLabsTranscriptionSettings) -> tuple[tupl
     query_params: list[tuple[str, str]] = []
     if isinstance((enable_logging := settings.get('elevenlabs_enable_logging')), bool):
         query_params.append(('enable_logging', 'true' if enable_logging else 'false'))
-    query_params = merge_extra_query(query_params, settings.get('extra_query'))
+    extra_query = settings.get('extra_query')
+    if query_params and extra_query and 'enable_logging' in extra_query:
+        raise UserError('Cannot set both `elevenlabs_enable_logging` and `extra_query["enable_logging"]`.')
+    query_params = merge_extra_query(query_params, extra_query)
     return tuple(query_params) if query_params else None
 
 

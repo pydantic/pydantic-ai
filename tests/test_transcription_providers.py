@@ -27,10 +27,7 @@ from pydantic_ai.models import override_allow_model_requests
 from pydantic_ai.providers.assemblyai import AssemblyAIProvider
 from pydantic_ai.providers.deepgram import DeepgramProvider
 from pydantic_ai.providers.elevenlabs import ElevenLabsProvider
-from pydantic_ai.transcription import (
-    _helpers as transcription_helpers,
-    infer_transcription_model,
-)
+from pydantic_ai.transcription import infer_transcription_model
 from pydantic_ai.transcription.assemblyai import AssemblyAITranscriptionModel, AssemblyAITranscriptionSettings
 from pydantic_ai.transcription.deepgram import DeepgramTranscriptionModel, DeepgramTranscriptionSettings
 from pydantic_ai.transcription.elevenlabs import ElevenLabsTranscriptionModel, ElevenLabsTranscriptionSettings
@@ -109,23 +106,6 @@ def test_infer_transcription_model_native_providers(env: TestEnv):
         'google-cloud:chirp_3', provider_factory=MagicMock(return_value=google_provider)
     )
     assert isinstance(google_model, GoogleTranscriptionModel)
-
-
-def test_merge_extra_query_variants():
-    """Not a VCR test: exercises query-parameter expansion for booleans, sequences, and scalars."""
-    merged = transcription_helpers.merge_extra_query(
-        [('model', 'nova-3')],
-        {'punctuate': True, 'smart_format': False, 'tag': ['a', 'b'], 'version': 2, 'tier': 'enhanced'},
-    )
-    assert merged == [
-        ('model', 'nova-3'),
-        ('punctuate', 'true'),
-        ('smart_format', 'false'),
-        ('tag', 'a'),
-        ('tag', 'b'),
-        ('version', '2'),
-        ('tier', 'enhanced'),
-    ]
 
 
 # ---------------------------------------------------------------------------
@@ -509,6 +489,14 @@ async def test_elevenlabs_transcription_url_diarize_multichannel_and_errors():
         AUDIO,
         settings=ElevenLabsTranscriptionSettings(languages=['en'], elevenlabs_timestamps_granularity='character'),
     )
+    assert 'name="timestamps_granularity"\r\n\r\ncharacter\r\n' in requests[-1].content.decode('latin-1')
+    with pytest.raises(UserError, match='Cannot set both `elevenlabs_enable_logging`'):
+        await v2.transcribe(
+            AUDIO,
+            settings=ElevenLabsTranscriptionSettings(
+                elevenlabs_enable_logging=False, extra_query={'enable_logging': True}
+            ),
+        )
     v1 = ElevenLabsTranscriptionModel('scribe_v1', provider=provider)
     with pytest.warns(UnsupportedSettingWarning, match='keyterms'):
         await v1.transcribe(AUDIO, settings=ElevenLabsTranscriptionSettings(keyterms=['Pydantic']))
@@ -650,7 +638,7 @@ async def test_deepgram_transcription_url_binary_query_params_and_errors(monkeyp
             timeout=15.0,
             extra_headers={'x-tag': '1'},
             extra_body={'custom': 'val'},
-            extra_query={'tag': ['prod', 'voice']},
+            extra_query={'tag': ['prod', 'voice'], 'flag': True, 'off': False, 'version': 2, 'tier': 'enhanced'},
             deepgram_smart_format=True,
             deepgram_punctuate=True,
             deepgram_paragraphs=True,
@@ -669,6 +657,7 @@ async def test_deepgram_transcription_url_binary_query_params_and_errors(monkeyp
     assert 'language=multi' in q and 'language_hint=en' in q and 'keyterm=Pydantic' in q and 'utterances=true' in q
     assert 'redact_usage=true' in q
     assert 'tag=prod' in q and 'tag=voice' in q and 'smart_format=true' in q and 'punctuate=true' in q
+    assert 'flag=true' in q and 'off=false' in q and 'version=2' in q and 'tier=enhanced' in q
 
     # Self-hosted Deepgram defaults `supports_url_passthrough=False` (downloads locally instead of forwarding URL)
     sh_requests: list[httpx2.Request] = []
@@ -717,6 +706,7 @@ async def test_deepgram_transcription_url_binary_query_params_and_errors(monkeyp
         AudioUrl('https://example.com/no-extra.wav'),
         settings=DeepgramTranscriptionSettings(deepgram_detect_language=True),
     )
+    assert 'detect_language=true' in str(requests[-1].url.query)
 
     # 3. Nova-2 single-language warning + unsupported keyterms warning + detect_language list + timestamps=False
     nova2 = DeepgramTranscriptionModel('nova-2', provider=provider)
@@ -730,6 +720,8 @@ async def test_deepgram_transcription_url_binary_query_params_and_errors(monkeyp
     assert no_ts_res.timestamps == []
     assert 'keyterm=' not in str(requests[-1].url.query)
     await nova2.transcribe(AUDIO, settings=DeepgramTranscriptionSettings(deepgram_detect_language=['en', 'fr']))
+    detect_q = str(requests[-1].url.query)
+    assert 'detect_language=en' in detect_q and 'detect_language=fr' in detect_q
 
     # 4. Fallback language extraction (no detected_language -> alternatives[0].languages[0]), empty channels, missing duration
     alt_lang_provider = DeepgramProvider(
@@ -1114,6 +1106,31 @@ async def test_assemblyai_error_and_timeout_paths(monkeypatch: pytest.MonkeyPatc
     assert 'webhook_auth_header_name' not in wh_body
     assert 'webhook_auth_header_value' not in wh_body
 
+    # Inherited `extra_body` webhook auth headers are stripped too when overriding `assemblyai_webhook_url` (without mutating base)
+    base_extra: dict[str, Any] = {
+        'webhook_auth_header_name': 'X-Raw',
+        'webhook_auth_header_value': 'raw-secret',
+        'custom_opt': True,
+    }
+    wh_extra_transcriber = Transcriber(
+        AssemblyAITranscriptionModel('universal-2', provider=wh_provider),
+        settings=AssemblyAITranscriptionSettings(
+            assemblyai_webhook_url='https://good.example/hook',
+            extra_body=base_extra,
+        ),
+    )
+    before_extra_wh = len(captured_wh)
+    await wh_extra_transcriber.transcribe(
+        AudioUrl('https://example.com/a.mp3'),
+        settings=AssemblyAITranscriptionSettings(assemblyai_webhook_url='https://other.example/hook'),
+    )
+    extra_wh_body = json.loads(captured_wh[before_extra_wh].content)
+    assert extra_wh_body['webhook_url'] == 'https://other.example/hook'
+    assert extra_wh_body['custom_opt'] is True
+    assert 'webhook_auth_header_name' not in extra_wh_body
+    assert 'webhook_auth_header_value' not in extra_wh_body
+    assert base_extra['webhook_auth_header_value'] == 'raw-secret'
+
     before_evil = len(captured_wh)
     with pytest.raises(UserError, match='Cannot override `webhook_url` via `extra_body`'):
         await wh_transcriber.transcribe(
@@ -1422,6 +1439,12 @@ async def test_google_cloud_validation_errors_and_edge_cases(monkeypatch: pytest
         await GoogleTranscriptionModel('chirp_3', provider=GoogleCloudProvider(client=bad_proj_client)).transcribe(
             AUDIO
         )
+
+    # `profile={'supports_url_passthrough': False}` rejects `gs://` AudioUrl
+    with pytest.raises(UserError, match='supports_url_passthrough=False'):
+        await GoogleTranscriptionModel(
+            'chirp_3', provider=provider, profile={'supports_url_passthrough': False}
+        ).transcribe(AudioUrl('gs://b/a.wav'))
 
     # `DYNAMIC_BATCHING` requires a `gs://` URI (inline bytes rejected)
     with pytest.raises(UserError, match='DYNAMIC_BATCHING'):

@@ -201,7 +201,7 @@ class GoogleTranscriptionModel(TranscriptionModel):
         recognizer_path = f'projects/{project}/locations/{location}/recognizers/{recognizer}'
 
         config = _build_recognition_config(self.model_name, typed_settings, profile)
-        gcs_uri, raw_bytes = await _resolve_google_audio(audio)
+        gcs_uri, raw_bytes = await _resolve_google_audio(audio, profile)
 
         use_batch = gcs_uri is not None or typed_settings.get('google_processing_strategy') == 'DYNAMIC_BATCHING'
         if use_batch:
@@ -426,7 +426,9 @@ def _remaining_timeout(deadline: float | None, model_name: str, label: str) -> f
     return remaining
 
 
-async def _resolve_google_audio(audio: TranscriptionInput) -> tuple[str | None, bytes | None]:
+async def _resolve_google_audio(
+    audio: TranscriptionInput, profile: TranscriptionModelProfile
+) -> tuple[str | None, bytes | None]:
     if isinstance(audio, UploadedFile):
         if audio.provider_name not in {'google-cloud', 'google-vertex'}:
             raise UserError(
@@ -439,6 +441,11 @@ async def _resolve_google_audio(audio: TranscriptionInput) -> tuple[str | None, 
             )
         return audio.file_id, None
     if isinstance(audio, (AudioUrl, VideoUrl)) and audio.url.startswith('gs://') and not audio.force_download:
+        if not profile.get('supports_url_passthrough'):
+            raise UserError(
+                'Google Cloud `gs://` URL passthrough is disabled by this model profile '
+                '(`supports_url_passthrough=False`).'
+            )
         return audio.url, None
     data, _ = await download_audio_bytes(audio)
     return None, data
