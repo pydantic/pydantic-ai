@@ -1648,18 +1648,25 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
         if len(concurrent) < 2:
             return node
         for call, tool_def in concurrent:
-            # A tool that opts out of durability, already has units of its own, or was dispatched already (by
-            # `BackgroundTools`), runs as it is.
-            if tool_def.durable is not False and not self._has_own_units(tool_def) and not self._dispatched(ctx, call):
+            # A tool that already has units of its own, or was dispatched already (by `BackgroundTools`), runs as it is.
+            if not self._has_own_units(tool_def) and not self._dispatched(ctx, call):
                 runner = await self._dispatch_tool_call_unit(ctx, self._tool_call_key(ctx, call))
                 self._dispatched(ctx, call).append(runner)
         return node
 
     async def prepare_tools(self, ctx: RunContext[AgentDepsT], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
-        """Run the tools of a run resumed before its tool calls could be dispatched one at a time."""
-        if ctx.run_id not in self._undispatched_runs or not self._isolates_tool_calls(ctx):
+        """Run tools that can't be dispatched as units one at a time where tool calls are isolated.
+
+        That's every tool of a run resumed before its calls could be dispatched, and a `durable=False` tool, which
+        runs in the run's own container.
+        """
+        if not self.in_durable_context or not self._isolates_tool_calls(ctx):
             return tool_defs
-        return [replace(tool_def, sequential=True) for tool_def in tool_defs]
+        resumed = ctx.run_id in self._undispatched_runs
+        return [
+            replace(tool_def, sequential=True) if resumed or tool_def.durable is False else tool_def
+            for tool_def in tool_defs
+        ]
 
     async def prepare_output_tools(
         self, ctx: RunContext[AgentDepsT], tool_defs: list[ToolDefinition]

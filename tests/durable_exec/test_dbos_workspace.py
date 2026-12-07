@@ -263,3 +263,44 @@ async def test_dbos_with_a_workspace_rejects_in_flight(dbos: DBOS) -> None:
             '`ctx.in_flight` is not supported in DBOS runs yet: DBOS identifies each recorded step by the order it starts in, so on recovery work running alongside the run could start its steps in a different order and read the recorded result of another step (https://github.com/pydantic/pydantic-ai/issues/16537). Run the work in the tool call itself instead.'
         ]
     )
+
+
+non_durable_order: list[str] = []
+
+
+async def durable_reader(ctx: RunContext[None]) -> str:
+    non_durable_order.append('durable started')
+    await ctx.workspace.write_text('durable.txt', 'durable')
+    content = await ctx.workspace.read_text('durable.txt')
+    non_durable_order.append('durable ended')
+    return content
+
+
+async def non_durable_reader(ctx: RunContext[None]) -> str:
+    non_durable_order.append('non-durable started')
+    await ctx.workspace.write_text('plain.txt', 'plain')
+    content = await ctx.workspace.read_text('plain.txt')
+    non_durable_order.append('non-durable ended')
+    return content
+
+
+non_durable_agent = Agent(
+    TestModel(call_tools=['durable_reader', 'non_durable_reader']),
+    name='dbos_non_durable',
+    output_type=ToolOutput(bool),
+    tools=[durable_reader, Tool(non_durable_reader, durable=False)],
+    capabilities=[provider.capability(), DBOSDurability()],
+)
+
+
+@DBOS.workflow()
+async def non_durable_workflow() -> bool:
+    return (await non_durable_agent.run('Use the tools.')).output
+
+
+async def test_dbos_non_durable_workspace_tool_runs_alone(dbos: DBOS) -> None:
+    """A `durable=False` tool runs in the run's workflow, so with a workspace it runs alone, not alongside a unit."""
+    non_durable_order.clear()
+    provider.reset()
+    await non_durable_workflow()
+    assert non_durable_order == ['durable started', 'durable ended', 'non-durable started', 'non-durable ended']
