@@ -48,7 +48,7 @@ When `prompt label` is `None`, the matched candidate's POSIX path is shown.
 _PROJECT_FILE_LABELS = frozenset(path.as_posix() for path in PROJECT_FILES)
 
 
-_AGENT_IMPORT_DIRECTORY: Path | None = None
+_agent_import_directory: Path | None = None
 
 
 def record_agent_import_directory(*, imported: bool) -> None:
@@ -56,8 +56,8 @@ def record_agent_import_directory(*, imported: bool) -> None:
 
     `imported=False` when no agent is imported, as for the stock agent or a launcher that passes its own to `chat`.
     """
-    global _AGENT_IMPORT_DIRECTORY
-    _AGENT_IMPORT_DIRECTORY = Path.cwd().resolve() if imported else None
+    global _agent_import_directory
+    _agent_import_directory = Path.cwd().resolve() if imported else None
 
 
 def folder_pax_picked(session_folder: Path) -> Path:
@@ -66,7 +66,7 @@ def folder_pax_picked(session_folder: Path) -> Path:
     `LocalWorkspace('.')` pins its root when the agent is imported, before `--worktree` or `--resume` moves Pax to
     another folder, so the session's folder is the wrong one to compare it with.
     """
-    return session_folder if _AGENT_IMPORT_DIRECTORY is None else _AGENT_IMPORT_DIRECTORY
+    return session_folder if _agent_import_directory is None else _agent_import_directory
 
 
 def _local_workspaces(
@@ -76,7 +76,7 @@ def _local_workspaces(
     registered: list[AbstractCapability[Any]] = []
     for capability in capabilities:
         if isinstance(capability, AbstractCapability):
-            capability.apply(registered.append)
+            capability.apply(registered.append)  # pyright: ignore[reportUnknownMemberType]
     found: list[tuple[AbstractCapability[Any], LocalWorkspace[Any]]] = []
     for capability in registered:
         inner = capability
@@ -129,7 +129,7 @@ def _rebuilt(
 ) -> AbstractCapability[Any]:
     """`registered` with `lowered` in place of the `workspace` its plain wrappers wrap."""
     if isinstance(registered, WrapperCapability):
-        return replace(registered, wrapped=_rebuilt(registered.wrapped, workspace, lowered))  # pyright: ignore[reportUnknownVariableType]
+        return replace(registered, wrapped=_rebuilt(registered.wrapped, workspace, lowered))
     return lowered
 
 
