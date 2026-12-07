@@ -1,5 +1,5 @@
 ---
-description: "Chat with LLMs from your terminal using clai, Pydantic AI's legacy command line interface, or serve your own Pydantic AI agents in a browser chat UI."
+description: "Chat with LLMs from your terminal using clai, Pydantic AI's legacy command line interface."
 ---
 
 # Legacy CLI
@@ -181,63 +181,6 @@ The CLI will start with the provided conversation history, allowing the agent to
 
 ## Web Chat UI
 
-Launch a web-based chat interface by running:
-
-```bash
-clai web -m {{ openai:medium }}
-```
-
-This will start a web server (default: http://127.0.0.1:7932) with a chat interface.
-
-You can also serve an existing agent. For example, if you have an agent defined in `my_agent.py`:
-
-```python
-from pydantic_ai import Agent
-
-my_agent = Agent('{{ openai:medium }}', instructions='You are a helpful assistant.')
-```
-
-Launch the web UI:
-
-```bash
-# With a custom agent
-clai web --agent my_module:my_agent
-
-# With specific models (first is default when no --agent)
-clai web -m {{ openai:medium }} -m {{ anthropic:medium }}
-
-# With native tools
-clai web -m {{ openai:medium }} -t web_search -t code_execution
-
-# Generic agent with system instructions
-clai web -m {{ openai:medium }} -i 'You are a helpful coding assistant'
-
-# Custom agent with extra instructions for each run
-clai web --agent my_module:my_agent -i 'Always respond in Spanish'
-```
-
-!!! note "Memory Tool"
-    The [`memory`](native-tools.md#memory-tool) native tool cannot be enabled via `-t memory`. If your agent needs memory, configure the [`MemoryTool`][pydantic_ai.native_tools.MemoryTool] directly on the agent and provide it via `--agent`.
-
-### Web UI Options
-
-| Option | Description |
-|--------|-------------|
-| `--agent`, `-a` | Agent to serve in [`module:variable` format](#custom-agents) |
-| `--model`, `-m` | Models to list as options in the UI (repeatable) |
-| `--tool`, `-t` | [Native tool](native-tools.md)s to list as options in the UI (repeatable). See [available tools](web.md#native-tool-support). |
-| `--instructions`, `-i` | System instructions. When `--agent` is specified, these are additional to the agent's existing instructions. |
-| `--host` | Host to bind server (default: 127.0.0.1) |
-| `--port` | Port to bind server (default: 7932) |
-| `--html-source` | URL or file path for the chat UI HTML. |
-| `--allowed-host` | Hostname to answer to in addition to IP addresses and `localhost` (repeatable). See [Reaching the UI under a hostname](web.md#reaching-the-ui-under-a-hostname). |
-
-When using `--agent`, the agent's configured model becomes the default. CLI models (`-m`) are additional options. Without `--agent`, the first `-m` model is the default.
-
-The web chat UI can also be launched programmatically using [`Agent.to_web()`][pydantic_ai.agent.Agent.to_web], see the [Web UI documentation](web.md).
-
-Run the `web` command with `--help` to see all available options:
-
-```bash
-clai web --help
-```
+`clai web` serves Pydantic AI's browser chat UI. It and
+[`Agent.to_web()`][pydantic_ai.agent.Agent.to_web] are documented together on
+[Web Chat UI](web.md), including [the `clai web` options](web.md#clai-web).

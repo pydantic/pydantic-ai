@@ -373,68 +373,45 @@ async def test_claude_code_mcp_json(tmp_path: Path) -> None:
         store.project_servers()
 
 
-async def test_both_project_files_load_with_pax_first(tmp_path: Path) -> None:
+async def test_both_project_files_load_with_clai_first(tmp_path: Path) -> None:
     command, store = make(tmp_path)
-    pax = tmp_path / 'repo' / PROJECT_MCP_FILE
-    pax.parent.mkdir()
-    pax.write_text('{"servers": {"shared": {"type": "stdio", "command": "from-pax"}}}')
+    clai = tmp_path / 'repo' / PROJECT_MCP_FILE
+    clai.parent.mkdir()
+    clai.write_text('{"servers": {"shared": {"type": "stdio", "command": "from-clai"}}}')
     claude = tmp_path / 'repo' / CLAUDE_MCP_FILE
     claude.write_text('{"mcpServers": {"shared": {"command": "from-claude"}, "extra": {"command": "x"}}}')
-    pax, claude = pax.resolve(), claude.resolve()
+    clai, claude = clai.resolve(), claude.resolve()
 
     dashboard = await command([])
-    assert f'{pax} is not trusted' in dashboard and f'{claude} is not trusted' in dashboard
-    assert (await command(['trust'])).splitlines() == [f'{pax}: untrusted', f'{claude}: untrusted']
-    assert f'Trusted {pax}, {claude}. Servers loaded: shared, shared, extra' in await command(['trust', 'accept'])
+    assert f'{clai} is not trusted' in dashboard and f'{claude} is not trusted' in dashboard
+    assert (await command(['trust'])).splitlines() == [f'{clai}: untrusted', f'{claude}: untrusted']
+    assert f'Trusted {clai}, {claude}. Servers loaded: shared, shared, extra' in await command(['trust', 'accept'])
     shared, extra = command.servers.entries()
-    assert isinstance(shared.server, StdioServer) and shared.server.command == 'from-pax'
-    assert shared.path == pax and extra.path == claude
+    assert isinstance(shared.server, StdioServer) and shared.server.command == 'from-clai'
+    assert shared.path == clai and extra.path == claude
 
     assert 'Stopped shared' in await command(['stop', 'shared'])
-    pax.write_text('{"servers": {}}')
-    store.trust(pax)
+    clai.write_text('{"servers": {}}')
+    store.trust(clai)
     [fallback, _] = command.servers.entries()
     assert fallback.path == claude and command.servers.state(fallback) == 'ready', (
         "a session stop belongs to the definition, not to another file's server of the same name"
     )
 
-    pax.write_text('{"servers": {"mine": {"type": "stdio", "command": "from-pax"}}}')
-    store.trust(pax)
+    clai.write_text('{"servers": {"mine": {"type": "stdio", "command": "from-clai"}}}')
+    store.trust(clai)
     claude.write_text('{"mcpServers": {}}')
     assert f'{claude} is changed since you trusted it' in await command([])
     assert [entry.name for entry in command.servers.entries()] == ['mine'], 'the unchanged file stays loaded'
-    assert await command(['trust', 'revoke']) == f'Revoked trust in {pax}, {claude}.'
-    assert store.project_servers() == {}
-
-
-async def test_a_folder_without_pax_servers_reads_clai(tmp_path: Path) -> None:
-    """`.clai`, the folder's name before Pax was renamed, is still read, and trusted like any project file."""
-    command, store = make(tmp_path)
-    legacy = tmp_path / 'repo' / '.clai' / 'mcp_servers.json'
-    legacy.parent.mkdir()
-    legacy.write_text('{"servers": {"team": {"type": "stdio", "command": "from-clai"}}}')
-    legacy = legacy.resolve()
-    assert store.project_files() == [legacy]
-    assert f'{legacy} is not trusted' in await command([])
-    assert store.project_servers() == {}
-    assert 'Servers loaded: team' in await command(['trust', 'accept'])
-    assert list(store.project_servers()) == [legacy]
-
-    pax = tmp_path / 'repo' / PROJECT_MCP_FILE
-    pax.parent.mkdir()
-    pax.write_text(legacy.read_text())
-    assert store.project_files() == [pax.resolve()], 'a .pax file wins, and the .clai one beside it is ignored'
-    assert store.trust_state(pax.resolve()) == 'untrusted', (
-        'trust is kept by path, so a moved file is asked about again'
-    )
+    assert await command(['trust', 'revoke']) == f'Revoked trust in {clai}, {claude}.'
     assert store.project_servers() == {}
 
 
 def test_trust_is_all_or_nothing_when_one_file_is_a_symlink(tmp_path: Path) -> None:
     _, store = make(tmp_path)
-    pax = tmp_path / 'repo' / PROJECT_MCP_FILE
-    pax.parent.mkdir()
-    pax.write_text('{"servers": {}}')
+    clai = tmp_path / 'repo' / PROJECT_MCP_FILE
+    clai.parent.mkdir()
+    clai.write_text('{"servers": {}}')
     elsewhere = tmp_path / 'elsewhere.json'
     elsewhere.write_text('{"mcpServers": {}}')
     claude = tmp_path / 'repo' / CLAUDE_MCP_FILE
@@ -605,3 +582,120 @@ def test_oauth_toggle_restores_a_short_timeout(tmp_path: Path) -> None:
     form.toggle_oauth()
     form.toggle_oauth()
     assert json.loads(form.config)['timeout'] == 330, 'a timeout the user chose is kept'
+
+
+async def test_mcp_project_file_prefers_pax_and_falls_back_to_clai(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`.pax/mcp_servers.json` shadows `.clai/mcp_servers.json`, and revoking clears shadowed legacy trust too."""
+    repo = tmp_path / 'repo'
+    (repo / '.git').mkdir(parents=True)
+    legacy = repo / '.clai' / 'mcp_servers.json'
+    legacy.parent.mkdir(parents=True)
+    legacy_json = json.dumps({'servers': {'legacy-srv': {'type': 'http', 'url': 'https://legacy.example/mcp'}}})
+    legacy.write_text(legacy_json)
+    monkeypatch.chdir(repo)
+
+    store = MCPStore(tmp_path / 'config')
+    command = MCPCommand(servers=MCPServers(store))
+    assert store.project_files() == [legacy]
+    store.trust(legacy)
+    assert set(store.project_servers()[legacy]) == {'legacy-srv'}
+    assert store.revoke(legacy) == [legacy]
+    assert store.project_servers() == {}
+    store.trust(legacy)
+
+    pax_file = repo / PROJECT_MCP_FILE
+    pax_file.parent.mkdir(parents=True)
+    pax_file.write_text(json.dumps({'servers': {'pax-srv': {'type': 'http', 'url': 'https://pax.example/mcp'}}}))
+    assert store.project_files() == [pax_file]
+    store.trust(pax_file)
+    assert set(store.project_servers()[pax_file]) == {'pax-srv'}
+    assert legacy not in store.project_servers()
+
+    # Revoking trust while `.pax/` shadows `.clai/` clears both approvals, so deleting `.pax/` does not re-enable `.clai/`.
+    result = await command(['trust', 'revoke'])
+    assert str(pax_file) in result and str(legacy) in result
+    pax_file.unlink()
+    assert store.project_servers() == {}
+
+    # Revoking also clears an approved `.clai/` file removed during migration, so restoring it later requires trust again.
+    store.trust(legacy)
+    legacy.unlink()
+    pax_file.write_text(json.dumps({'servers': {'pax-srv': {'type': 'http', 'url': 'https://pax.example/mcp'}}}))
+    assert str(legacy) in await command(['trust', 'revoke'])
+    pax_file.unlink()
+    legacy.write_text(legacy_json)
+    assert store.project_servers() == {}
+
+    # A nested `.pax/` shadowing an ancestor `.clai/` also clears the ancestor approval on `/mcp trust revoke`.
+    store.trust(legacy)
+    nested = repo / 'sub'
+    nested_pax = nested / PROJECT_MCP_FILE
+    nested_pax.parent.mkdir(parents=True)
+    nested_pax.write_text(json.dumps({'servers': {'sub-srv': {'type': 'http', 'url': 'https://sub.example/mcp'}}}))
+    nested_store = MCPStore(tmp_path / 'config', workspace=nested)
+    nested_command = MCPCommand(servers=MCPServers(nested_store))
+    await nested_command(['trust', 'revoke'])
+    nested_pax.unlink()
+    assert nested_store.project_servers() == {}
+
+
+@pytest.mark.parametrize('config_path', [CLAUDE_MCP_FILE, PROJECT_MCP_FILE])
+async def test_project_stdio_relative_commands_anchor_to_project_root(tmp_path: Path, config_path: Path) -> None:
+    """Relative stdio commands anchor to the project folder; bare, absolute, remote, `cwd`, and user servers do not."""
+    repo = tmp_path / 'repo'
+    nested = repo / 'pkg' / 'sub'
+    (repo / '.git').mkdir(parents=True)
+    nested.mkdir(parents=True)
+    absolute = str((tmp_path / 'bin' / 'mcp-server').resolve())
+
+    servers_raw: dict[str, object] = {
+        'dot-rel': {'type': 'stdio', 'command': './scripts/mcp-server', 'cwd': 'work'},
+        'plain-rel': {'type': 'stdio', 'command': 'scripts/mcp-server'},
+        'parent-rel': {'type': 'stdio', 'command': '../shared/mcp-server'},
+        'bare': {'type': 'stdio', 'command': 'npx', 'args': ['-y', 'some-server']},
+        'abs': {'type': 'stdio', 'command': absolute},
+        'remote': {'type': 'http', 'url': 'https://example.com/mcp'},
+    }
+    mcp_file = repo / config_path
+    mcp_file.parent.mkdir(parents=True, exist_ok=True)
+    payload = {'mcpServers': servers_raw} if config_path == CLAUDE_MCP_FILE else {'servers': servers_raw}
+    mcp_file.write_text(json.dumps(payload))
+
+    store = MCPStore(tmp_path / 'config', workspace=nested)
+    store.trust(mcp_file.resolve())
+    store.put('user-rel', stdio('./scripts/user-server'))
+    command = MCPCommand(servers=MCPServers(store))
+
+    root = repo.resolve()
+    by_name = {entry.name: entry.server for entry in command.servers.entries()}
+    dot_rel = by_name['dot-rel']
+    plain_rel = by_name['plain-rel']
+    parent_rel = by_name['parent-rel']
+    bare = by_name['bare']
+    abs_srv = by_name['abs']
+    user_rel = by_name['user-rel']
+
+    assert isinstance(dot_rel, StdioServer)
+    assert dot_rel.command == str(root / './scripts/mcp-server')
+    assert dot_rel.cwd == 'work', 'relative cwd stays session-relative'
+    assert isinstance(plain_rel, StdioServer) and plain_rel.command == str(root / 'scripts/mcp-server')
+    assert isinstance(parent_rel, StdioServer) and parent_rel.command == str(root / '../shared/mcp-server')
+    assert isinstance(bare, StdioServer) and bare.command == 'npx'
+    assert isinstance(abs_srv, StdioServer) and abs_srv.command == absolute
+    assert isinstance(by_name['remote'], HTTPServer)
+    assert isinstance(user_rel, StdioServer) and user_rel.command == './scripts/user-server'
+    assert f'target   {root / "scripts/mcp-server"}' in await command(['status', 'dot-rel'])
+
+    # A closer project file in a subdirectory anchors against its own folder, not the repository root.
+    sub_file = (repo / 'pkg') / config_path
+    sub_file.parent.mkdir(parents=True, exist_ok=True)
+    sub_server = {'local': {'type': 'stdio', 'command': './scripts/mcp-server'}}
+    sub_file.write_text(
+        json.dumps({'mcpServers': sub_server} if config_path == CLAUDE_MCP_FILE else {'servers': sub_server})
+    )
+    store.trust(sub_file.resolve())
+    sub_entry = command.servers.get('local').server
+    assert isinstance(sub_entry, StdioServer)
+    assert sub_entry.command == str((repo / 'pkg').resolve() / './scripts/mcp-server')

@@ -33,6 +33,7 @@ from pydantic_ai.capabilities import (
     Caching,
     Citations,
     CombinedCapability,
+    CompactionThreshold,
     DynamicCapability,
     FileUnderstanding,
     HandleDeferredToolCalls,
@@ -41,6 +42,7 @@ from pydantic_ai.capabilities import (
     Instrumentation,
     LocalWorkspace,
     ModelFallback,
+    ModelInstructions,
     NativeCompaction,
     NativeTool,
     PrefixTools,
@@ -69,6 +71,7 @@ from pydantic_ai.models import Model, ModelSelectionContext
 from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.native_tools import CodeExecutionTool, WebFetchTool, WebSearchTool, XSearchTool
+from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.toolsets import FunctionToolset
 
 from .append_only import Fixture, ToolCall, drain_events
@@ -210,6 +213,9 @@ class Calls:
     moves_cache_prefix: str | None = None
     """Why running the calls rewrites earlier history by design, which moves the prompt-cache prefix: a suite
     that runs them one per response marks the run `moves_cache_prefix` with it."""
+    model_profile: ModelProfile | None = None
+    """The profile of the model that makes the calls in the durable suites, for a capability that reads it, such as
+    the image media types a model accepts."""
 
 
 @dataclass(frozen=True)
@@ -432,6 +438,12 @@ def _check_native_compaction(merged: NativeCompaction) -> None:
     assert merged.focus_as_system_prompt is True, 'a scalar takes the later value'
 
 
+def _check_compaction_threshold(merged: CompactionThreshold) -> None:
+    assert (merged.fraction, merged.tokens, merged.context_window) == (None, 1000, None), (
+        'the later threshold replaces the earlier one whole'
+    )
+
+
 def _check_thread_executor(merged: UseThreadExecutor) -> None:
     assert merged.executor is _SECOND_EXECUTOR, 'the executor that would have shadowed the other'
 
@@ -562,6 +574,16 @@ CASES: dict[str, CapabilityCase] = {
             _check_native_compaction,
         )
     ),
+    'CompactionThreshold': CapabilityCase(
+        Combines(
+            'an agent compacts past one threshold, and a `fraction` and `tokens` from two would conflict',
+            # A window of its own, so it runs on a model whose window isn't known without warning.
+            lambda: (CompactionThreshold(fraction=0.5, context_window=1000), CompactionThreshold(tokens=1000)),
+            _check_compaction_threshold,
+        ),
+        # A window of its own: the suites that build every case run it on models whose window isn't known.
+        build=lambda _: CompactionThreshold(tokens=1000),
+    ),
     'UseThreadExecutor': CapabilityCase(
         Combines(
             'exactly one executor is in effect; nesting already made this last-wins implicitly',
@@ -569,6 +591,13 @@ CASES: dict[str, CapabilityCase] = {
             _check_thread_executor,
         ),
         build=lambda _: UseThreadExecutor(ThreadPoolExecutor(max_workers=1)),
+    ),
+    'ModelInstructions': CapabilityCase(
+        Narrows(
+            'one block per id; merging two mappings would let one shadow the other, so two that differ need their own ids',
+            lambda cls: (cls({'*': 'One.'}), cls({'*': 'Two.'})),
+        ),
+        build=lambda _: ModelInstructions({'*': 'Instructions for every model.'}),
     ),
     # -- Several of these is the normal case, so they stay anonymous. --
     'Capability': CapabilityCase(Anonymous('a generic bundle; several per agent is the usual shape')),
@@ -747,7 +776,6 @@ _SKILLS_ID = (
     "has an id of its own, so a durable engine names their activities apart from `read_skill_file`'s"
 )
 _NO_DEFAULT_ID = f'it declares no default id, but its toolset has a fixed one: {_ISSUES}9233'
-_TOOLSET_WITHOUT_ID = f'its toolset has no id, so a durable engine refuses it: {_ISSUES}9233'
 _USERS_TOOLSET = 'its toolset is one the user built, which keeps the id the user gave it'
 _WRAPPED_TOOLSET = "it wraps another capability, whose toolset keeps that capability's id"
 _NO_DURABLE_TOOLSET_ID = (
@@ -784,7 +812,7 @@ UNSET_ID = Contract(
         'PlaywrightBrowser': Exempt(_SEPARATE_TOOLSET_ID),
         'FileSystem': Exempt(_NO_DEFAULT_ID),
         'Shell': Exempt(_NO_DEFAULT_ID),
-        'PydanticAIDocs': Exempt(_TOOLSET_WITHOUT_ID),
+        'BrowserUse': Exempt(_NO_DEFAULT_ID),
         'Peers': Exempt(_NO_DURABLE_TOOLSET_ID),
         'Skills': Exempt(_SKILLS_ID),
     },
@@ -802,8 +830,6 @@ CUSTOM_ID = Contract(
         'ConversationSearch': Exempt(_SEPARATE_TOOLSET_ID),
         'PlaywrightBrowser': Exempt(_SEPARATE_TOOLSET_ID),
         'Planning': Exempt(f'its toolset hardcodes the id `planning`: {_ISSUES}13968'),
-        'PydanticAIDocs': Exempt(_TOOLSET_WITHOUT_ID),
-        'BrowserUse': Exempt(_TOOLSET_WITHOUT_ID),
         'Peers': Exempt(_NO_DURABLE_TOOLSET_ID),
         'MCP': Exempt(_USERS_TOOLSET),
         'Toolset': Exempt(_USERS_TOOLSET),
@@ -835,7 +861,10 @@ selects before any `for_run`."""
 PENDING_CALLS = 'pending: C0 backfill'
 """How an exemption from `declares_calls` starts when the case can have `calls`, but nobody has written them yet."""
 
-_ROUTE = f'{PENDING_CALLS}; other tools run through it, so its calls run a tool of a case beside it'
+_ROUTE = (
+    "a route other tools' calls take, which `tests/harness/test_capability_routes.py` (C1) runs every case's calls "
+    'through'
+)
 
 DECLARES_CALLS = Contract(
     'declares_calls',
@@ -854,7 +883,10 @@ DECLARES_CALLS = Contract(
         ),
         'BubblewrappedWorkspace': Exempt('needs a sandbox backend: the `bwrap` binary and user namespaces'),
         'PlaywrightBrowser': Exempt('needs a browser that Playwright launches'),
-        **dict.fromkeys(('BackgroundTools', 'CodeMode', 'IPythonCodeMode', 'ToolBridge', 'ToolSearch'), Exempt(_ROUTE)),
+        **dict.fromkeys(('BackgroundTools', 'CodeMode', 'IPythonCodeMode', 'ToolBridge'), Exempt(_ROUTE)),
+        'ToolSearch': Exempt(
+            f'{PENDING_CALLS}; other tools run through it, so its calls run a tool of a case beside it'
+        ),
         **dict.fromkeys(
             (
                 'AskUser',
@@ -879,7 +911,25 @@ vacuously. An exemption says why the tools can't run offline; one whose reason s
 case still to be backfilled, which `test_pending_calls_backfill` counts.
 """
 
-DURABLE_DBOS = Contract('durable_dbos', applies=lambda _, case: case.calls is not None)
+SINK = Contract('sink', applies=lambda _, case: case.calls is not None)
+"""C2: lowered to `with_authority('none')`, a capability's calls send none of its text as a system message, leave no
+system message in the history, and every `ModelResponse` in the history is one the model returned.
+
+The first part is the check `Model.prepare_messages` runs on every request, which `tests/conftest.py` turns on; this
+contract runs each case's calls below `'operator'`, where there is lowered text for it to find. That check takes every
+system message in the history it's handed for the application's, so the second part catches one a capability writes
+into the history itself: the contract's agent has no system prompt, so the application wrote none.
+"""
+
+DURABLE_DBOS = Contract(
+    'durable_dbos',
+    applies=lambda _, case: case.calls is not None,
+    exempt={
+        'Timers': Exempt(
+            'in-process timers cannot survive replay or worker restart; `Timers.durable_unsupported_reason` refuses every durable engine'
+        ),
+    },
+)
 """D1: in a DBOS workflow, a case's calls record the steps its `durable_steps.dbos` lists, and re-executing the
 workflow from after its last step, as recovering a committed run does, makes none of their requests again.
 
@@ -887,19 +937,18 @@ DBOS runs a function tool in workflow code, so a request the tool makes outside 
 workspace call is made again on every recovery.
 """
 
-ID_LESS_TOOLSETS = ('BrowserUse', 'PydanticAIDocs')
-"""The cases whose toolset has no id, which Temporal and Prefect refuse."""
-
 DURABLE_TEMPORAL = Contract(
     'durable_temporal',
     applies=lambda _, case: case.calls is not None,
     exempt={
-        **dict.fromkeys(ID_LESS_TOOLSETS, Exempt(_TOOLSET_WITHOUT_ID)),
+        'BrowserUse': Exempt(
+            'it needs `browser_use`, which only the browser-use CI job installs, and that job runs no durable suite'
+        ),
         'CompactOnRequest': Exempt(
             f'its `for_run` copy builds a new toolset, which Temporal refuses as one added at run time: {_ISSUES}14403'
         ),
-        'Planning': Exempt(
-            f'its tools emit plan events, which Temporal cannot deliver from an activity yet: {_ISSUES}7971'
+        'Timers': Exempt(
+            'in-process timers cannot survive replay or worker restart; `Timers.durable_unsupported_reason` refuses every durable engine'
         ),
     },
 )
@@ -926,6 +975,7 @@ CONTRACTS = (
     FORWARDS_USAGE,
     WORKSPACE_FROM_FUNCTION,
     DECLARES_CALLS,
+    SINK,
     DURABLE_DBOS,
     DURABLE_TEMPORAL,
     DEFAULT_ID_MATCHES_COMBINE,

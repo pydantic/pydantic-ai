@@ -13,6 +13,7 @@ from pydantic_ai.exceptions import ModelRetry
 from pydantic_ai.messages import (
     AgentStreamEvent,
     Authority,
+    ModelMessage,
     ModelResponse,
     ToolCallPart,
     _lower_authority,  # pyright: ignore[reportPrivateUsage]
@@ -45,6 +46,8 @@ from .abstract import (
     WrapRunHandler,
     WrapToolExecuteHandler,
     WrapToolValidateHandler,
+    _history_processed,  # pyright: ignore[reportPrivateUsage]
+    _history_processing,  # pyright: ignore[reportPrivateUsage]
     _LoweredInstructionSource,  # pyright: ignore[reportPrivateUsage]
     _RunIdInputsFactory,  # pyright: ignore[reportPrivateUsage]
 )
@@ -52,6 +55,7 @@ from .abstract import (
 if TYPE_CHECKING:
     from pydantic_ai.agent.abstract import AbstractAgent, AgentModelSettings
     from pydantic_ai.capabilities.compaction import CompactionRequest, CompactionResult
+    from pydantic_ai.durable_exec import DurabilityEngineSpec
     from pydantic_ai.models import KnownModelName, Model, ModelRequestContext, ModelResolutionContext
     from pydantic_ai.output import OutputContext
     from pydantic_ai.run import AgentRunResult
@@ -222,6 +226,10 @@ class WrapperCapability(AbstractCapability[AgentDepsT]):
         )
 
     @property
+    def _has_process_history(self) -> bool:
+        return type(self).process_history is not WrapperCapability.process_history or self.wrapped._has_process_history
+
+    @property
     def _has_after_model_request(self) -> bool:
         return (
             type(self).after_model_request is not WrapperCapability.after_model_request
@@ -301,6 +309,12 @@ class WrapperCapability(AbstractCapability[AgentDepsT]):
 
     def _validate_override_capabilities(self, capabilities: Sequence[AbstractCapability[AgentDepsT]]) -> None:
         self.wrapped._validate_override_capabilities(capabilities)
+
+    def durable_unsupported_reason(self, spec: DurabilityEngineSpec) -> str | None:
+        return self.wrapped.durable_unsupported_reason(spec)
+
+    def _durable_container_spec(self) -> DurabilityEngineSpec | None:
+        return self.wrapped._durable_container_spec()
 
     # --- Get methods ---
 
@@ -500,11 +514,27 @@ class WrapperCapability(AbstractCapability[AgentDepsT]):
 
     # --- Model request lifecycle hooks ---
 
+    async def process_history(self, ctx: RunContext[AgentDepsT], messages: list[ModelMessage]) -> list[ModelMessage]:
+        return await self.wrapped.process_history(ctx, messages)
+
+    async def _before_model_request_step(
+        self, ctx: RunContext[AgentDepsT], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        if type(self).process_history is WrapperCapability.process_history:
+            # The wrapped capabilities' steps run where `before_model_request` delegates to them, so a wrapper that
+            # overrides only `before_model_request` keeps their processing where its `super()` call is.
+            with _history_processing(done=False):
+                return await self.before_model_request(ctx, request_context)
+        # A wrapper that processes the history itself runs its own `process_history`, then `before_model_request`.
+        return await super()._before_model_request_step(ctx, request_context)
+
     async def before_model_request(
         self,
         ctx: RunContext[AgentDepsT],
         request_context: ModelRequestContext,
     ) -> ModelRequestContext:
+        if type(self).process_history is WrapperCapability.process_history and not _history_processed.get():
+            return await self.wrapped._before_model_request_step(ctx, request_context)
         return await self.wrapped.before_model_request(ctx, request_context)
 
     async def prepare_model_request(

@@ -1,6 +1,6 @@
 """The `hooks` table: commands Pax runs before and after tool calls, and as a turn starts and ends.
 
-Validated here, apart from the plugin that runs them, so `.pax/settings.json` is checked at startup
+Validated here, apart from the plugin that runs them, so `.pax/settings.json` (or `.clai/settings.json`) is checked at startup
 without importing it.
 """
 
