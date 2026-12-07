@@ -1630,7 +1630,7 @@ class ElevenLabsAgentsRealtimeModel(RealtimeModel):
         settings = cast('ElevenLabsAgentsRealtimeModelSettings', self._merge_model_settings(model_settings) or {})
         self._check_settings(settings)
         instructions = session_instructions(messages, model_request_parameters)
-        tools = model_request_parameters.function_tools or []
+        tools = model_request_parameters.declared_function_tools or []
         advertised_tools, tool_choice = resolve_advertised_tools(tools, settings.get('tool_choice'))
         reject_forced_tool_choice(
             tool_choice,

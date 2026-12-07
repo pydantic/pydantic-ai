@@ -871,7 +871,7 @@ class XaiRealtimeModel(RealtimeModel):
         handshake_timeout = settings.get('handshake_timeout', 30.0)
         instructions = session_instructions(messages, model_request_parameters)
         session_config = self._session_config(
-            instructions=instructions, tools=model_request_parameters.function_tools, model_settings=settings
+            instructions=instructions, tools=model_request_parameters.declared_function_tools, model_settings=settings
         )
         transcription_enabled = settings.get('input_transcription_model', 'auto') is not None
         conversation_id: str | None = None

@@ -1564,7 +1564,7 @@ class GoogleRealtimeModel(RealtimeModel):
             history_in_client_content = _has_function_parts(seed)
             config = self._config(
                 instructions,
-                model_request_parameters.function_tools,
+                model_request_parameters.declared_function_tools,
                 model_settings=settings,
                 native_tools=model_request_parameters.native_tools,
                 resumption_handle=handle,

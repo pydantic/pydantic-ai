@@ -1876,7 +1876,7 @@ class OpenAIRealtimeModel(RealtimeModel):
         handshake_timeout = settings.get('handshake_timeout', 30.0)
         instructions = session_instructions(messages, model_request_parameters)
         session_config = self._session_config(
-            instructions, model_request_parameters.function_tools, model_settings=settings
+            instructions, model_request_parameters.declared_function_tools, model_settings=settings
         )
         transcription_enabled = settings.get('input_transcription_model', 'auto') is not None
         seed = await seed_items(messages, profile=self.profile, provider_name=self.system)
@@ -1962,7 +1962,7 @@ class OpenAIRealtimeModel(RealtimeModel):
         handshake_timeout = settings.get('handshake_timeout', 30.0)
         instructions = session_instructions(messages, model_request_parameters)
         session_config = self._session_config(
-            instructions=instructions, tools=model_request_parameters.function_tools, model_settings=settings
+            instructions=instructions, tools=model_request_parameters.declared_function_tools, model_settings=settings
         )
 
         async def dial_headers() -> dict[str, str]:

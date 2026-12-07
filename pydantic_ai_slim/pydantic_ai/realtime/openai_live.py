@@ -2893,7 +2893,7 @@ class OpenAILiveModel(RealtimeModel):
         instructions = session_instructions(messages, model_request_parameters)
         session_config = self._session_config(
             instructions=instructions,
-            tools=model_request_parameters.function_tools,
+            tools=model_request_parameters.declared_function_tools,
             messages=messages,
             settings=settings,
             native_tools=model_request_parameters.native_tools,
