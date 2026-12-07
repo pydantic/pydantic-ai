@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import stat
 import subprocess
 import sys
 import textwrap
@@ -92,8 +93,8 @@ class _DiffRow:
 
 
 def _safe(text: str) -> str:
-    """Make untrusted repository text safe for terminal painting and expand tabs."""
-    return terminal_text(text.replace('\t', '    '), keep='')
+    """Make untrusted repository text safe for terminal painting, showing each tab as a visible `→`."""
+    return terminal_text(text.replace('\t', '→   '), keep='')
 
 
 def _heading(text: str, *, focused: bool) -> str:
@@ -235,9 +236,18 @@ def checkout_file(root: Path, path: str) -> Path | None:
     if PurePath(path).anchor or PureWindowsPath(path).anchor:
         return None
     parts = PurePath(path).parts
-    if '..' in parts or any(root.joinpath(*parts[:i]).is_symlink() for i in range(1, len(parts) + 1)):
+    if '..' in parts or any(_redirects(root.joinpath(*parts[:i])) for i in range(1, len(parts) + 1)):
         return None
     return root / path
+
+
+def _redirects(path: Path) -> bool:
+    """Whether `path` is a symlink or, on Windows, any reparse point such as a junction; never follows it."""
+    try:
+        st = path.lstat()
+    except FileNotFoundError:
+        return False
+    return stat.S_ISLNK(st.st_mode) or bool(getattr(st, 'st_reparse_tag', 0))
 
 
 class DiffBrowser:

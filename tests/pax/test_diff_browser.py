@@ -198,6 +198,8 @@ def test_frame_fits_every_terminal_size_and_neutralizes_control_sequences(
         assert all(visible_length(line) <= max(1, width - 1) for line in frame)
         joined = '\n'.join(frame)
         assert '\x1b]52;' not in joined and '\x07' not in joined and '\x1b[2J' not in joined
+        if width >= 80 and mode == 'browse':
+            assert 'old→   val' in plain_frame(frame)
 
 
 @pytest.mark.parametrize('palette', ['default', 'tokyo_night'])
@@ -1198,6 +1200,13 @@ async def test_open_diff_browser_and_session_runtime_integration(
         # Headless (no editor): returns the formatted notes directly.
         headless_out = await shell.diffs_command(['uncommitted'])
         assert '`app.py:2`:' in headless_out and 'Use a greeting constant.' in headless_out
+
+        async def escaping_notes(*args: object, **kwargs: object) -> tuple[ReviewNote, ...]:
+            return (ReviewNote(anchor=NoteAnchor(path='e\x1b[2J.py', side='file'), text='x'),)
+
+        with monkeypatch.context() as patch:
+            patch.setattr('pydantic_ai_pax.runtime.session_runtime.open_diff_browser', escaping_notes)
+            assert '\x1b' not in await shell.diffs_command([])
 
         # With LivePrompt: inserts into empty draft and appends to non-empty draft.
         async with editor() as (live, _, _):
