@@ -169,7 +169,9 @@ The reviewer works in the workspace you pass. [`ReadOnlyWorkspace`](https://pyda
 
 Then capabilities that shape the run without adding tools:
 
-6. [`ClearToolResults`](https://pydantic.dev/docs/ai/harness/compaction/)`(max_fraction=0.7)`.
+6. A private [`CompactionThreshold`](https://pydantic.dev/docs/ai/capabilities/compaction/#compacting-past-a-size-threshold)
+   at 70% of the model's context window, or of 200,000 tokens when the model's window is unknown, and
+   [`ClearToolResults`](https://pydantic.dev/docs/ai/harness/compaction/)`()`, which it compacts with.
 7. A private [`ToolOutputLimits`](https://pydantic.dev/docs/ai/harness/tool-output-limits/) specialization that truncates any tool result over 64,000 characters
    without adding a spill-retrieval tool. Its stable ID, `coder_tool_output_limits`, lets durability
    capabilities bind its inherited operations without colliding with a separately configured `ToolOutputLimits`.
@@ -404,7 +406,7 @@ agent = Agent(
     capabilities=[
         LocalWorkspace('.'),
         Coder(detect_loops=DetectLoops(action='error'), wrap_up_at_limits=False),
-        SummarizingCompaction(max_fraction=0.8),
+        SummarizingCompaction(),
         WrapUpAtLimits(),
     ],
 )
