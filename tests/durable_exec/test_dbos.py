@@ -1211,7 +1211,10 @@ async def test_dbos_run_stream_gives_a_deferred_call_to_handlers_behind_a_patch(
 async def test_dbos_run_stream_gives_a_deferred_call_to_handlers_outside_a_workflow(
     allow_model_requests: None, dbos: DBOS
 ) -> None:
-    """Outside a workflow nothing was recorded, so `run_stream()` gives the call to the handlers without a patch."""
+    """Outside a workflow nothing was recorded, so `run_stream()` gives the call to the handlers without a patch.
+
+    Not a VCR test: it pins that DBOS records no patch step outside a workflow; the model is a `FunctionModel`.
+    """
     assert await run_stream_output(_streamed_deferred_call_agent) == 'done'
 
 
