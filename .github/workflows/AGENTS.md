@@ -792,15 +792,7 @@ are too small or unavailable for those jobs. Leave it unset in pydantic/pydantic
 job runs on its fallback label, `ubuntu-24.04` for `test-all-extras` and `ubuntu-latest` for the
 rest.
 
-The `CI_PRIORITY_RUNNER` repository variable moves the jobs of `ci.yml` that read `CI_LINUX_RUNNER` onto
-a second runner label for every event but `pull_request`, so merge-queue, `main` and tag runs can use a
-separate runner pool (a GitHub larger-runner group or a Depot label, say) and never wait behind pull request
-jobs. Unset, nothing changes: each job keeps the `CI_LINUX_RUNNER` label or its fallback. It does not move
-`test-pax-clipboard`, whose matrix picks macOS and Windows runners, or the reusable workflows, which read only
-`CI_LINUX_RUNNER`. It follows the same rules as `CI_LINUX_RUNNER`: one static label, on an image that matches
-GitHub's Ubuntu 24.04.
-
-- Set `CI_LINUX_RUNNER` to one static label. Each job's `runs-on` reads the value as that job's only label.
+- Set it to one static label. Each job's `runs-on` reads the value as that job's only label.
 - Choose a runner that matches GitHub's Ubuntu 24.04 image. `test-all-extras` starts the
   image's PostgreSQL 16, `test-durable-exec` and `test-fastmcp-3` start its `postgresql` service
   for the embedded Hatchet engine, and several harness integration jobs start Docker containers.
@@ -808,6 +800,14 @@ GitHub's Ubuntu 24.04.
   use the fallback labels.
 - The Linux leg of `test-pax-clipboard` reads the variable. Its macOS and Windows legs stay on
   GitHub's runners.
+
+The `CI_PRIORITY_RUNNER` repository variable moves the jobs of `ci.yml` that read `CI_LINUX_RUNNER` onto
+a second runner label for every event but `pull_request`, so merge-queue, `main` and tag runs can use a
+separate runner pool (a GitHub larger-runner group or a Depot label, say) and never wait behind pull request
+jobs. Unset, nothing changes: each job keeps the `CI_LINUX_RUNNER` label or its fallback. It does not move
+`test-pax-clipboard`, whose matrix picks macOS and Windows runners, or the reusable workflows, which read only
+`CI_LINUX_RUNNER`. It follows the same rules as `CI_LINUX_RUNNER`: one static label, on an image that matches
+GitHub's Ubuntu 24.04.
 
 The release and docs-deploy jobs run only in pydantic/pydantic-ai, so a tag pushed to a copy
 starts none of them.
