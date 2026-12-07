@@ -769,6 +769,16 @@ async def test_acp_resolves_plugin_model_provider_and_saved_model_settings(tmp_p
 
     assert client.text() == 'acme-reply temp=0.25 effort=high perm=read-only'
 
+    # Invalid saved settings fail before a run starts, matching the shell.
+    store.save_model_settings('acme:gpt-5.6', {'temperature': 'hot'})
+    async with open_acp_agent(
+        workspace=workspace, model='acme:gpt-5.6', store=store, usage_limits=UsageLimits()
+    ) as adapter:
+        async with wire_agent(adapter, ApprovingClient()) as (conn, _client):
+            await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
+            with pytest.raises(acp.RequestError):
+                await conn.new_session(cwd=str(workspace), mcp_servers=[])
+
 
 def test_pax_acp_stock_and_launch_plugin_flags(
     run_cli: CliRunner, served: list[PaxACPAgent], monkeypatch: pytest.MonkeyPatch

@@ -5,7 +5,7 @@ stdout carries the protocol alone, so anything else Pax says goes to stderr.
 
 import sys
 from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
-from contextlib import AsyncExitStack, asynccontextmanager, suppress
+from contextlib import AsyncExitStack, asynccontextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from functools import partial
@@ -14,7 +14,6 @@ from pathlib import Path
 import acp
 from acp import schema
 from anyio import CancelScope, to_thread
-from pydantic import ValidationError
 from rich.console import Console
 
 from pydantic_ai import RunContext
@@ -41,6 +40,7 @@ from pydantic_ai_pax.config.builtins import STOCK_PLUGINS
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.models.chains import chain_name
 from pydantic_ai_pax.models.context_window import saved_context_window
+from pydantic_ai_pax.models.model_settings import family_model_defaults, live_model_overrides
 from pydantic_ai_pax.models.resolver import ModelResolver
 from pydantic_ai_pax.plugins import SessionEndReason, SessionStart
 from pydantic_ai_pax.plugins.loader import SessionPlugins
@@ -224,39 +224,32 @@ async def _session_config(
 class _SavedModelOverrides(AbstractCapability[None]):
     """Saved `/model settings` overrides for the requested model, innermost so they win over plugin capabilities."""
 
-    overrides: Callable[[str], ModelSettings | None]
+    overrides: Callable[[str], ModelSettings]
 
     def get_ordering(self) -> CapabilityOrdering:
         return CapabilityOrdering(position='innermost', wrapped_by=[AbstractCapability])
 
     def get_model_settings(self) -> Callable[[RunContext[None]], ModelSettings]:
-        return lambda ctx: self.overrides(ctx.model_id or ctx.model.model_name) or ModelSettings()
+        return lambda ctx: self.overrides(ctx.model_id or ctx.model.model_name)
 
 
-def _family_defaults(store: SettingsStore, selected_model: str | None) -> Callable[[str], ModelSettings | None]:
-    """Family defaults for a model; for `selected_model`, only those its saved overrides leave unset."""
-    from pydantic_ai_pax.models.model_settings import default_model_settings
+def _acp_model_overrides(store: SettingsStore, selected_model: str | None) -> Callable[[str], ModelSettings]:
+    """Live `/model settings` overrides for ACP, using `selected_model` when it is a chain.
 
-    def defaults(name: str) -> ModelSettings | None:
-        selected = store.model_settings(selected_model) if selected_model is not None else {}
-        return default_model_settings(model=name, saved=selected if name == selected_model else {}, selected=selected)
+    Validates `selected_model` immediately (matching the shell) so invalid saved settings fail before a run.
+    """
+    is_chain = selected_model is not None and chain_name(selected_model) is not None
+    resolvers: dict[str, Callable[[object], ModelSettings]] = {}
+    if selected_model is not None:
+        resolvers[selected_model] = live_model_overrides(store, selected_model)
 
-    return defaults
+    def resolve(name: str) -> ModelSettings:
+        key = selected_model if is_chain and selected_model is not None else name
+        if key not in resolvers:
+            resolvers[key] = live_model_overrides(store, key)
+        return resolvers[key](None)
 
-
-def _saved_overrides(store: SettingsStore, selected_model: str | None) -> Callable[[str], ModelSettings | None]:
-    """Saved `/model settings` overrides alone (without family defaults), keeping the last valid settings on error."""
-    from pydantic_ai_pax.models.model_settings import model_settings_from_json
-
-    last: dict[str, ModelSettings | None] = {}
-
-    def overrides(name: str) -> ModelSettings | None:
-        key = selected_model if selected_model is not None and chain_name(selected_model) is not None else name
-        with suppress(ValidationError):
-            last[key] = model_settings_from_json(store.model_settings(key)).to_model_settings()
-        return last.get(key)
-
-    return overrides
+    return resolve
 
 
 async def _close_session_parts(loader: SessionPlugins[None], stack: AsyncExitStack, reason: SessionEndReason) -> None:
@@ -281,7 +274,7 @@ async def _open_session_agent(
     folder = Path(session.cwd).resolve()
     models = ModelResolver(console=console, store=store, pool_accounts=lambda: effective.pool_accounts)
     loader: SessionPlugins[None]
-    model_defaults = ModelDefaults[None](_family_defaults(store, model_name))
+    model_defaults = ModelDefaults[None](family_model_defaults(store, model_name))
     loader = SessionPlugins[None](
         process=process,
         console=console,
@@ -315,7 +308,7 @@ async def _open_session_agent(
             *([] if not effective.instructions else [Capability[None](instructions=effective.instructions)]),
             SavedContextWindows[None](partial(saved_context_window, store)),
             model_defaults,
-            _SavedModelOverrides(_saved_overrides(store, model_name)),
+            _SavedModelOverrides(_acp_model_overrides(store, model_name)),
         ]
         session_agent = template.with_plugins(bound, model=selected_model)
         await stack.enter_async_context(session_agent)
