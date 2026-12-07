@@ -1,4 +1,8 @@
-"""`SqliteStepStore` and `StepPersistence` serialize only what a step added to the history."""
+"""`SqliteStepStore` and `StepPersistence` serialize only what a step added to the history.
+
+Unit tests, not VCR tests: this is local SQLite snapshot bookkeeping that sends no model request. Serialization is
+counted through a media store with a 1-byte threshold, which receives every text part a save serializes.
+"""
 
 from __future__ import annotations
 
@@ -19,29 +23,44 @@ from pydantic_ai.messages import (
     UserPromptPart,
 )
 from pydantic_ai.models.function import FunctionModel
+from pydantic_ai_harness.media import MediaContext, SqliteMediaStore
 from pydantic_ai_harness.step_persistence import (
     ContinuableSnapshot,
     InMemoryStepStore,
     SqliteStepStore,
     StepPersistence,
-    _messages as messages_module,
-    _store as store_module,
 )
 from tests.harness.step_persistence._histories import growing_histories, lookup_twice
 
 
-@pytest.fixture
-def serialized(monkeypatch: pytest.MonkeyPatch) -> list[int]:
-    """The number of messages each store write serialized and hashed."""
-    counts: list[int] = []
-    real = messages_module.keyed_messages
+class CountingMediaStore(SqliteMediaStore):
+    """Counts the text parts the step store serializes, as each one at or over the threshold is put here."""
 
-    def counting(messages: list[object]) -> list[tuple[str, str]]:
-        counts.append(len(messages))
-        return real(messages)
+    puts = 0
 
-    monkeypatch.setattr(store_module, 'keyed_messages', counting)
-    return counts
+    async def put(self, data: bytes, *, context: MediaContext = MediaContext()) -> str:
+        self.puts += 1
+        return await super().put(data, context=context)
+
+
+class Counting:
+    """A `SqliteStepStore` that externalizes every text part, and the number of parts each save serialized."""
+
+    def __init__(self, db: Path, max_snapshots_per_run: int | None = None) -> None:
+        self.media = CountingMediaStore(database=db.with_suffix('.media.db'))
+        self.store = SqliteStepStore(
+            database=db, media_store=self.media, media_threshold_bytes=1, max_snapshots_per_run=max_snapshots_per_run
+        )
+        self.serialized: list[int] = []
+
+    async def save(self, snapshot: ContinuableSnapshot, unchanged_prefix: int | None = None) -> None:
+        """Save incrementally like `StepPersistence`, or with `save_snapshot` when `unchanged_prefix` is `None`."""
+        before = self.media.puts
+        if unchanged_prefix is None:
+            await self.store.save_snapshot(snapshot)
+        else:
+            await _save_incremental(self.store, snapshot, unchanged_prefix)
+        self.serialized.append(self.media.puts - before)
 
 
 def _rows(db: Path) -> tuple[list[tuple[object, ...]], list[tuple[object, ...]]]:
@@ -61,13 +80,13 @@ async def _save_incremental(store: SqliteStepStore, snapshot: ContinuableSnapsho
 
 
 class TestIncrementalSnapshots:
-    async def test_each_save_serializes_only_the_new_messages(self, tmp_path: Path, serialized: list[int]) -> None:
-        store = SqliteStepStore(database=tmp_path / 'runs.db', media_store=None)
+    async def test_each_save_serializes_only_the_new_messages(self, tmp_path: Path) -> None:
+        counting = Counting(tmp_path / 'runs.db')
         histories = growing_histories(5)
         for step, history in enumerate(histories):
-            await _save_incremental(store, _snapshot(history, step), 2 * step)
-        assert serialized == [2, 2, 2, 2, 2]
-        latest = await store.latest_snapshot(run_id='r1')
+            await counting.save(_snapshot(history, step), 2 * step)
+        assert counting.serialized == [2, 2, 2, 2, 2]
+        latest = await counting.store.latest_snapshot(run_id='r1')
         assert latest is not None
         assert latest.messages == histories[-1]
 
@@ -81,32 +100,28 @@ class TestIncrementalSnapshots:
             await SqliteStepStore(database=tmp_path / 'full.db').save_snapshot(_snapshot(history, step))
         assert _rows(tmp_path / 'incremental.db') == _rows(tmp_path / 'full.db')
 
-    async def test_save_snapshot_serializes_everything_and_sees_in_place_changes(
-        self, tmp_path: Path, serialized: list[int]
-    ) -> None:
-        store = SqliteStepStore(database=tmp_path / 'runs.db', media_store=None)
+    async def test_save_snapshot_serializes_everything_and_sees_in_place_changes(self, tmp_path: Path) -> None:
+        counting = Counting(tmp_path / 'runs.db')
         history = growing_histories(2)[-1]
-        await store.save_snapshot(_snapshot(history))
+        await counting.save(_snapshot(history))
         last = history[-1]
         assert isinstance(last, ModelResponse)
         last.parts = [TextPart(content='changed in place')]
-        await store.save_snapshot(_snapshot(history, 1))
-        assert serialized == [4, 4]
-        latest = await store.latest_snapshot(run_id='r1')
+        await counting.save(_snapshot(history, 1))
+        assert counting.serialized == [4, 4]
+        latest = await counting.store.latest_snapshot(run_id='r1')
         assert latest is not None
         assert latest.messages == history
         assert isinstance(latest.messages[-1], ModelResponse)
         assert latest.messages[-1].parts == [TextPart(content='changed in place')]
 
-    async def test_a_direct_save_in_between_makes_the_next_incremental_save_full(
-        self, tmp_path: Path, serialized: list[int]
-    ) -> None:
-        store = SqliteStepStore(database=tmp_path / 'runs.db', media_store=None)
+    async def test_a_direct_save_in_between_makes_the_next_incremental_save_full(self, tmp_path: Path) -> None:
+        counting = Counting(tmp_path / 'runs.db')
         first, second, third = growing_histories(3)
-        await _save_incremental(store, _snapshot(first), 0)
-        await store.save_snapshot(_snapshot(second, 1))
-        await _save_incremental(store, _snapshot(third, 2), 4)
-        assert serialized == [2, 4, 6]
+        await counting.save(_snapshot(first), 0)
+        await counting.save(_snapshot(second, 1))
+        await counting.save(_snapshot(third, 2), 4)
+        assert counting.serialized == [2, 4, 6]
 
     async def test_saves_survive_the_previous_snapshot_being_pruned(self, tmp_path: Path) -> None:
         store = SqliteStepStore(database=tmp_path / 'runs.db', media_store=None, max_snapshots_per_run=1)
@@ -154,28 +169,26 @@ class TestIncrementalSnapshots:
         _, stored = _rows(db)
         assert all(len(str(message)) < 2048 for _, message in stored)  # the large part was externalized
 
-    async def test_a_failed_save_leaves_the_next_one_trusting_no_earlier_snapshot(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
+    async def test_a_failed_save_leaves_the_next_one_trusting_no_earlier_snapshot(self, tmp_path: Path) -> None:
         """The next save's unchanged prefix is relative to the failed one, so it can't borrow the last saved."""
-        store = SqliteStepStore(database=tmp_path / 'runs.db', media_store=None)
+        db = tmp_path / 'runs.db'
+        # No busy timeout, so a save fails at once while another writer holds the database.
+        conn = sqlite3.connect(db, timeout=0, isolation_level=None, check_same_thread=False)
+        store = SqliteStepStore(connection=conn, media_store=None)
         first, _, third = growing_histories(3)
         await _save_incremental(store, _snapshot(first), 0)
         edited = ModelRequest(parts=[UserPromptPart(content='edited')])
         second = [edited, first[1]]
-        real = store._sync_save_snapshot  # pyright: ignore[reportPrivateUsage]
-
-        def locked(*args: object) -> object:
-            raise sqlite3.OperationalError('database is locked')
-
-        monkeypatch.setattr(store, '_sync_save_snapshot', locked)
-        with pytest.raises(sqlite3.OperationalError):
-            await _save_incremental(store, _snapshot(second, 1), 1)
-        monkeypatch.setattr(store, '_sync_save_snapshot', real)
+        with closing(sqlite3.connect(db, isolation_level=None)) as writer:
+            writer.execute('BEGIN EXCLUSIVE')
+            with pytest.raises(sqlite3.OperationalError, match='locked'):
+                await _save_incremental(store, _snapshot(second, 1), 1)
+            writer.execute('COMMIT')
         await _save_incremental(store, _snapshot([*second, *third[2:]], 2), 2)
         latest = await store.latest_snapshot(run_id='r1')
         assert latest is not None
         assert latest.messages == [*second, *third[2:]]
+        conn.close()
 
     async def test_a_snapshot_never_borrows_another_runs_messages(self, tmp_path: Path) -> None:
         store = SqliteStepStore(database=tmp_path / 'runs.db', media_store=None)
@@ -186,39 +199,39 @@ class TestIncrementalSnapshots:
         assert latest is not None
         assert latest.messages == second
 
-    async def test_a_retried_save_is_ignored_and_the_next_serializes_everything(
-        self, tmp_path: Path, serialized: list[int]
-    ) -> None:
-        store = SqliteStepStore(database=tmp_path / 'runs.db', media_store=None)
+    async def test_a_retried_save_is_ignored_and_the_next_serializes_everything(self, tmp_path: Path) -> None:
+        counting = Counting(tmp_path / 'runs.db')
         first, second = growing_histories(2)
         retried = ContinuableSnapshot(run_id='r1', step_index=0, messages=first, idempotency_key='k')
-        await _save_incremental(store, retried, 0)
-        await _save_incremental(store, retried, 0)
-        await _save_incremental(store, _snapshot(second, 1), 2)
-        assert serialized == [2, 4]  # the retry stored nothing, so the next save trusted no earlier snapshot
-        latest = await store.latest_snapshot(run_id='r1')
+        await counting.save(retried, 0)
+        await counting.save(retried, 0)
+        await counting.save(_snapshot(second, 1), 2)
+        # The retry stored nothing, so the next save trusted no earlier snapshot.
+        assert counting.serialized == [2, 2, 4]
+        latest = await counting.store.latest_snapshot(run_id='r1')
         assert latest is not None
         assert latest.messages == second
 
-    async def test_the_store_remembers_a_bounded_number_of_runs(self, tmp_path: Path, serialized: list[int]) -> None:
-        store = SqliteStepStore(database=tmp_path / 'runs.db', media_store=None)
+    async def test_the_store_remembers_a_bounded_number_of_runs(self, tmp_path: Path) -> None:
+        counting = Counting(tmp_path / 'runs.db')
         history = growing_histories(1)[0]
-        runs = store_module._LAST_SAVED_RUNS  # pyright: ignore[reportPrivateUsage]
-        for run in range(runs + 1):
-            await _save_incremental(store, _snapshot(history, run_id=f'run-{run}'), 0)
-        await _save_incremental(store, _snapshot(history, 1, run_id='run-0'), 2)  # forgotten: serialized in full
-        await _save_incremental(store, _snapshot(history, 1, run_id=f'run-{runs}'), 2)
-        assert serialized[-2:] == [2, 0]
+        runs = 100  # more than the store remembers
+        for run in range(runs):
+            await counting.save(_snapshot(history, run_id=f'run-{run}'), 0)
+        await counting.save(_snapshot(history, 1, run_id='run-0'), 2)  # forgotten: serialized in full
+        await counting.save(_snapshot(history, 1, run_id=f'run-{runs - 1}'), 2)
+        assert counting.serialized[-2:] == [2, 0]
 
     @pytest.mark.parametrize(
         ('edit', 'expected'),
-        [(False, [3, 3, 2]), (True, [3, 5, 2])],
+        [(False, 6), (True, 7)],
         ids=['unchanged', 'first-request-edited-in-place'],
     )
     async def test_a_run_serializes_what_each_step_added_or_changed(
-        self, tmp_path: Path, serialized: list[int], edit: bool, expected: list[int]
+        self, tmp_path: Path, edit: bool, expected: int
     ) -> None:
-        store = SqliteStepStore(database=tmp_path / 'runs.db', media_store=None)
+        counting = Counting(tmp_path / 'runs.db')
+        store = counting.store
         agent = Agent(FunctionModel(lookup_twice), deps_type=type(None), capabilities=[StepPersistence(store=store)])
 
         @agent.tool
@@ -233,7 +246,7 @@ class TestIncrementalSnapshots:
 
         result = await agent.run('start')
         messages = result.all_messages()
-        assert serialized == expected
+        assert counting.media.puts == expected
         runs = await store.list_runs()
         latest = await store.latest_snapshot(run_id=runs[0].run_id)
         assert latest is not None
