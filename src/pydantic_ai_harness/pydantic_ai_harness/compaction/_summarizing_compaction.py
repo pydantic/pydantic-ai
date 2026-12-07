@@ -74,6 +74,7 @@ from pydantic_ai_harness.compaction._handler import (
     reject_trigger_fields,
     settle_nested_usage,
     traced_compaction,
+    with_receipts,
 )
 from pydantic_ai_harness.compaction._pinning import is_pinned, reinject_pinned
 from pydantic_ai_harness.compaction._receipts import (
@@ -852,7 +853,7 @@ class SummarizingCompaction(AbstractCapability[AgentDepsT]):
     async def _compact(self, ctx: RunContext[AgentDepsT], request: CompactionRequest) -> CompactionResult | None:
         messages = request.messages
         try:
-            result = await self._summarized(ctx, request)
+            result, receipts = await with_receipts(lambda: self._summarized(ctx, request))
         except (UnexpectedModelBehavior, ModelAPIError, FallbackExceptionGroup) as error:
             if is_manual(request.reason):
                 raise
@@ -865,9 +866,13 @@ class SummarizingCompaction(AbstractCapability[AgentDepsT]):
                 tokenizer=self.tokenizer,
             )
             return None
-        if result is None or is_manual(request.reason):
-            return result
-        return result if is_smaller(ctx, 'SummarizingCompaction', messages, result, self.tokenizer) else None
+        if result is None or not (
+            is_manual(request.reason) or is_smaller(ctx, 'SummarizingCompaction', messages, result, self.tokenizer)
+        ):
+            return None
+        for receipt in receipts:
+            record_receipt(receipt)
+        return result
 
     async def _summarized(self, ctx: RunContext[AgentDepsT], request: CompactionRequest) -> CompactionResult | None:
         """The history with its older messages summarized, or `None` when there's nothing to summarize."""

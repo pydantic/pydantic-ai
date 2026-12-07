@@ -10,6 +10,7 @@ from __future__ import annotations
 import copy
 import functools
 from collections.abc import Awaitable, Callable, Mapping, Sequence
+from contextvars import ContextVar
 from dataclasses import replace
 from typing import Any, TypeVar
 
@@ -19,6 +20,7 @@ from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.usage import RequestUsage, RunUsage
 from pydantic_ai_harness.compaction._receipts import (
     RECEIPT_EVENT_NAME,
+    ReceiptInfo,
     drain_receipts,
     open_receipt_scope,
     reset_receipt_scope,
@@ -33,6 +35,9 @@ _ClassT = TypeVar('_ClassT', bound=type)
 
 TRIGGER_FIELDS = ('max_messages', 'max_tokens', 'max_fraction', 'context_window', 'fallback_context_window')
 """The fields that made a strategy compact by itself, which `CompactionThreshold` replaced."""
+
+_traced: ContextVar[bool] = ContextVar('pydantic_ai_harness.compaction.traced', default=False)
+"""Whether a `traced_compaction` is running, so a handler it runs doesn't emit a span of its own."""
 
 SPAN_NAME = 'compact_messages'
 """Static, low-cardinality span name emitted whenever a strategy compacts. The strategy name
@@ -223,7 +228,26 @@ async def traced_compaction(
 
     *compact* runs before the span, so a handler that declines emits nothing. The span is started on `ctx.tracer`,
     a no-op tracer unless instrumentation is active, and its before/after attributes are only computed when it records.
+    A handler run by another one, like a `TieredCompaction` tier, emits no span of its own: its receipts and
+    attributes go on the span of the handler that ran it.
     """
+    if _traced.get():
+        return await compact()
+    traced_token = _traced.set(True)
+    try:
+        return await _traced_compaction(ctx, strategy=strategy, request=request, compact=compact, tokenizer=tokenizer)
+    finally:
+        _traced.reset(traced_token)
+
+
+async def _traced_compaction(
+    ctx: RunContext[Any],
+    *,
+    strategy: str,
+    request: CompactionRequest,
+    compact: Callable[[], Awaitable[CompactionResult | None]],
+    tokenizer: Callable[[str], int] | None,
+) -> CompactionResult | None:
     receipts_token = open_receipt_scope()
     attributes_token = pending_span_attributes()
     try:
@@ -262,6 +286,18 @@ async def traced_compaction(
                     attributes['compaction.receipt.handle'] = receipt.handle
                 span.add_event(RECEIPT_EVENT_NAME, attributes)
     return result
+
+
+async def with_receipts(
+    compact: Callable[[], Awaitable[CompactionResult | None]],
+) -> tuple[CompactionResult | None, list[ReceiptInfo]]:
+    """Run *compact*, holding back the receipts it records, for the caller to record only if it keeps the result."""
+    token = open_receipt_scope()
+    try:
+        result = await compact()
+        return result, drain_receipts()
+    finally:
+        reset_receipt_scope(token)
 
 
 def nested_usage(ctx: RunContext[Any]) -> RunUsage:

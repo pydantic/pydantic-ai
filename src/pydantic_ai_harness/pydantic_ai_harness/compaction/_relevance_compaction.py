@@ -58,6 +58,7 @@ from pydantic_ai_harness.compaction._handler import (
     sum_usage,
     traced_compaction,
     with_part,
+    with_receipts,
 )
 from pydantic_ai_harness.compaction._pinning import reinject_pinned
 from pydantic_ai_harness.compaction._receipts import (
@@ -344,7 +345,7 @@ class RelevanceCompaction(AbstractCapability[AgentDepsT]):
     async def _compact(self, ctx: RunContext[AgentDepsT], request: CompactionRequest) -> CompactionResult | None:
         messages = request.messages
         try:
-            result = await self._compacted(ctx, request)
+            result, receipts = await with_receipts(lambda: self._compacted(ctx, request))
         except (UnexpectedModelBehavior, ModelAPIError, FallbackExceptionGroup) as error:
             if is_manual(request.reason):
                 raise
@@ -357,9 +358,13 @@ class RelevanceCompaction(AbstractCapability[AgentDepsT]):
                 tokenizer=self.tokenizer,
             )
             return None
-        if result is None or is_manual(request.reason):
-            return result
-        return result if is_smaller(ctx, 'RelevanceCompaction', messages, result, self.tokenizer) else None
+        if result is None or not (
+            is_manual(request.reason) or is_smaller(ctx, 'RelevanceCompaction', messages, result, self.tokenizer)
+        ):
+            return None
+        for receipt in receipts:
+            record_receipt(receipt)
+        return result
 
     async def _compacted(self, ctx: RunContext[AgentDepsT], request: CompactionRequest) -> CompactionResult | None:
         messages = request.messages
