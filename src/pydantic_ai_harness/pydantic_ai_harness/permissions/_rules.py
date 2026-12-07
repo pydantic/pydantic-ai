@@ -411,15 +411,15 @@ def _destinations(options: Sequence[str], operands: Sequence[str]) -> list[str]:
 
 
 def shell_write_targets(command: str) -> list[str] | None:
-    """Best effort: the files a POSIX command writes, or `None` when it is too complex or too long to split.
+    """Best effort: the files a POSIX command writes, or `None` when it can't tell.
 
-    That is the target of a `>` or `>>` redirection, the operands of `tee`, `rm`, `truncate`, `mv`, and of `sed -i`
+    `None` is for a command too complex or too long to split, or one naming its program with a pattern. Otherwise it is the target of a `>` or `>>` redirection, the operands of `tee`, `rm`, `truncate`, `mv`, and of `sed -i`
     or `perl -i`, and the destination of `cp`, `install`, `ln` and `mv`: a `-t` directory, or the last operand, also
     joined with each source's name, as for a directory. Scripts, `cd`, and commands that run other commands, such as
     `git apply` or `python x.py`, are not seen through.
     """
     segments = None if len(command) > _COMMAND_LIMIT else _segments(command)
-    if segments is None:
+    if segments is None or _globbed_name(segments):
         return None
     targets: list[str] = []
     for segment in segments:
@@ -460,8 +460,7 @@ def _writes_match(
 ) -> bool:
     """Whether the paths a call writes match `rule.writes`: any of them for ask and deny, a file write's for allow.
 
-    Ask and deny ignore case, as a case-insensitive volume would, and also match a command writing a folder a glob
-    names, such as `mv .pax old` for `.pax/*`.
+    Ask and deny also match a command writing a folder a glob names, such as `mv .pax old` for `.pax/*`.
     """
     if not rule.writes:
         return True
@@ -473,10 +472,10 @@ def _writes_match(
         )
     if written is None:
         return True
-    globs = [glob.lower() for glob in rule.writes]
+    globs = list(rule.writes)
     if command is not None:
         globs += [folder for glob in globs for folder in _folders(glob)]
-    return any(_arg_matches(rule, value.lower(), glob, posix=posix) for value in written for glob in globs)
+    return any(_arg_matches(rule, value, glob, posix=posix) for value in written for glob in globs)
 
 
 def _folders(glob: str) -> list[str]:
@@ -516,10 +515,12 @@ def decide(
         if decided is not None:
             found.append(decided)
     result = _strictest(found)
-    if (
-        result is not None
-        and result.verdict == 'ask'
-        and not all(rule.remember for rule in found if rule.verdict == 'ask')
-    ):
+    one_time = any(
+        rule.verdict == 'ask'
+        and not rule.remember
+        and (rule.command is None or (command is not None and _command_rule([rule], command, posix=posix)))
+        for rule in applicable
+    )
+    if result is not None and result.verdict == 'ask' and one_time:
         return replace(result, remember=False)
     return result

@@ -24,7 +24,7 @@ from pydantic_ai.tools import (
     ToolDenied,
     matches_tool_selector,
 )
-from pydantic_ai.workspaces import WorkspaceError
+from pydantic_ai.workspaces import Workspace, WorkspaceError
 from pydantic_ai_harness._durable import in_durable_context
 from pydantic_ai_harness._shell_command import shell_command, shell_command_arg
 from pydantic_ai_harness.file_system._tool_kinds import WRITE_TOOL_KINDS
@@ -365,8 +365,8 @@ async def _written_paths(
 ) -> list[str]:
     """The path a file write names, and when a rule globs written paths, where its symlinks lead.
 
-    That is relative to the working directory when inside it; a path that can't be resolved is left unnamed, so an
-    allow rule can't vouch for it.
+    That is relative to the working directory when inside it, with the name an existing file has on a case-insensitive
+    volume; a path that can't be resolved is left unnamed, so an allow rule can't vouch for it.
     """
     if subject is None or subject[0] != 'write':
         return []
@@ -376,11 +376,22 @@ async def _written_paths(
     workspace = ctx.workspace
     try:
         root = await workspace.realpath(await workspace.working_dir())
-        real = await workspace.realpath(await workspace.resolve(path, base=root))
+        real = await _cased(workspace, await workspace.realpath(await workspace.resolve(path, base=root)))
     except (OSError, WorkspaceError):
         return [path, '']
     inside = real.startswith(workspace.paths.join(root, ''))
     return [path, workspace.paths.relpath(real, root) if inside else real]
+
+
+async def _cased(workspace: Workspace, path: str) -> str:
+    """`path` with the name its folder lists for it, when the volume found it under another case."""
+    folder, name = workspace.paths.dirname(path), workspace.paths.basename(path)
+    if not await workspace.exists(path):
+        return path
+    names = [entry.name for entry in await workspace.list_dir(folder)]
+    if name in names:
+        return path
+    return workspace.paths.join(folder, next((listed for listed in names if listed.lower() == name.lower()), name))
 
 
 def _rule_asks(rule: PermissionRule[Any], subject: tuple[PermissionAction, str] | None) -> _Asked | None:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import posixpath
 import re
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
@@ -27,7 +28,14 @@ from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.tools import DeferredToolResults, RunContext, ToolApproved
 from pydantic_ai.toolsets import FunctionToolset
-from pydantic_ai.workspaces import CommandResult, Workspace, WorkspaceCommand, WorkspaceError, WorkspaceRef
+from pydantic_ai.workspaces import (
+    CommandResult,
+    LocalWorkspaceBackend,
+    Workspace,
+    WorkspaceCommand,
+    WorkspaceError,
+    WorkspaceRef,
+)
 from pydantic_ai_harness.code_mode import CodeMode
 from pydantic_ai_harness.file_system import WRITE_FILE_KIND, FileSystem
 from pydantic_ai_harness.permissions import (
@@ -899,6 +907,7 @@ class TestWriteRules:
             ('cp -r a b && ln -s c d && install e f', ['b', 'b/a', 'd', 'd/c', 'f', 'f/e']),
             ('cat AGENTS.md', []),
             ('echo $(x) > f', None),
+            ('/bin/r[m] f', None),
         ],
     )
     def test_shell_write_targets(self, command: str, targets: list[str] | None) -> None:
@@ -918,7 +927,8 @@ class TestWriteRules:
             ('cat AGENTS.md', 'allow'),
             ('echo $(date) > AGENTS.md', 'ask'),
             ('p=AGENTS; printf x > "$p.md"', 'ask'),
-            ('mv docs/agents.md notes.md', 'ask'),
+            ('mv docs/agents.md notes.md', 'allow'),
+            ('/bin/r[m] AGENTS.md', 'ask'),
             ('echo $HOME', 'allow'),
         ],
     )
@@ -976,6 +986,37 @@ class TestWriteRules:
 
     def test_long_commands_have_no_write_targets(self) -> None:
         assert shell_write_targets('echo ' + 'x ' * 40000) is None
+
+    async def test_a_one_time_command_rule_is_not_remembered_when_another_decides(self) -> None:
+        rules = [PermissionRule('ask', command='git'), PermissionRule('ask', command='git push', remember=False)]
+
+        result = await _rules_agent(_calls(('run_command', {'command': 'git push'})), rules).run('go')
+
+        assert isinstance(result.output, DeferredToolRequests)
+        assert [request.remember for request in permission_requests(result.output)] == [False]
+
+    async def test_a_write_is_matched_by_the_name_a_case_insensitive_volume_has(self, tmp_path: Path) -> None:
+        (tmp_path / 'AGENTS.md').write_text('old')
+        rules = [PermissionRule('ask', writes=['AGENTS.md'])]
+
+        class Insensitive(LocalWorkspaceBackend):
+            """A volume that finds `agents.md` as `AGENTS.md`, as macOS's default one does."""
+
+            async def exists(self, path: str) -> bool:
+                folder, name = posixpath.split(path)
+                return name.lower() in {entry.name.lower() for entry in await self.list_dir(folder)}
+
+        def save(path: str, content: str) -> str:
+            raise NotImplementedError
+
+        tool = Tool(save, tool_kind=WRITE_FILE_KIND)
+        calls = _calls(('save', {'path': 'agents.md', 'content': 'x'}), ('save', {'path': 'other.md', 'content': 'x'}))
+        agent = _rules_agent(calls, rules, 'full', tool)
+
+        result = await agent.run('go', workspace=Workspace(Insensitive(tmp_path)))
+
+        assert isinstance(result.output, DeferredToolRequests)
+        assert [request.subject for request in permission_requests(result.output)] == ['agents.md']
 
     async def test_an_ask_is_not_remembered_when_any_matching_ask_rule_says_so(self) -> None:
         rules = [
