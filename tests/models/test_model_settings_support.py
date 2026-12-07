@@ -97,6 +97,7 @@ with try_import() as openai_available:
     from pydantic_ai.models.openai_codex import OpenAICodexModel
     from pydantic_ai.models.openai_decisions import OpenAIDecisionsModel
     from pydantic_ai.models.openrouter import OpenRouterModel
+    from pydantic_ai.models.openrouter_decisions import OpenRouterDecisionsModel
     from pydantic_ai.models.snowflake import SnowflakeModel
     from pydantic_ai.models.zai import ZaiModel
     from pydantic_ai.providers.bedrock_mantle import BedrockMantleProvider
@@ -801,6 +802,10 @@ def _openai_decisions(client: httpx2.AsyncClient) -> Model:
     return OpenAIDecisionsModel('gpt-6-luna', provider=OpenAIProvider(api_key=PROBE_KEY, http_client=client))
 
 
+def _openrouter_decisions(client: httpx2.AsyncClient) -> Model:
+    return OpenRouterDecisionsModel('liquid/d1.2', provider=OpenRouterProvider(api_key=PROBE_KEY, http_client=client))
+
+
 DECISION_HOLDS_WITHOUT_SENDING = frozenset({'max_tokens', 'stop_sequences', 'parallel_tool_calls'})
 """A decision model writes no text and makes at most one tool call, so these hold whether or not they're sent."""
 
@@ -894,6 +899,13 @@ CASES = [
         'OpenAIDecisionsModel',
         ('OpenAI Decisions',),
         decision_probe(_openai_decisions),
+        _needs(openai_available, 'openai'),
+        DECISION_HOLDS_WITHOUT_SENDING,
+    ),
+    Case(
+        'OpenRouterDecisionsModel',
+        ('OpenRouter Decisions',),
+        decision_probe(_openrouter_decisions),
         _needs(openai_available, 'openai'),
         DECISION_HOLDS_WITHOUT_SENDING,
     ),
@@ -1190,6 +1202,14 @@ RETRY_CASES = [
     RetryCase('BedrockMantleResponsesModel', ('Bedrock Mantle',), _bedrock_mantle_responses, (3, 1, 2), marks=_OPENAI),
     RetryCase(
         'OpenAIDecisionsModel', ('OpenAI Decisions',), _openai_decisions, (3, 1, 2), decision=True, marks=_OPENAI
+    ),
+    RetryCase(
+        'OpenRouterDecisionsModel',
+        ('OpenRouter Decisions',),
+        _openrouter_decisions,
+        (3, 1, 2),
+        decision=True,
+        marks=_OPENAI,
     ),
     RetryCase('AnthropicModel', ('Anthropic',), _anthropic, (3, 1, 2), marks=_needs(anthropic_available, 'anthropic')),
     RetryCase(

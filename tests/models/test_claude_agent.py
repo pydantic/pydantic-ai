@@ -1252,7 +1252,7 @@ async def test_a_force_download_image_url_tool_result_is_downloaded_and_continue
         downloaded.append(item.url)
         return {'data': b'\x89PNG', 'data_type': 'image/png'}
 
-    monkeypatch.setattr('pydantic_ai.models.anthropic.download_item', download_item)
+    monkeypatch.setattr('pydantic_ai.models.anthropic._download_item', download_item)
     model, fake = claude_agent(
         FakeResponse([tool_use('toolu_1', 'snapshot', {})], stop_reason='tool_use'),
         FakeResponse([text('A kiwi.')]),
@@ -1279,7 +1279,7 @@ async def test_an_image_url_tool_result_is_not_fetched(monkeypatch: pytest.Monke
     async def download_item(item: ImageUrl, data_format: str, type_format: str = 'mime') -> dict[str, object]:
         raise AssertionError('not downloaded')  # pragma: no cover
 
-    monkeypatch.setattr('pydantic_ai.models.anthropic.download_item', download_item)
+    monkeypatch.setattr('pydantic_ai.models.anthropic._download_item', download_item)
     model, fake = claude_agent(
         FakeResponse([tool_use('toolu_1', 'snapshot', {})], stop_reason='tool_use'),
         FakeResponse([text('I could not see it.')]),

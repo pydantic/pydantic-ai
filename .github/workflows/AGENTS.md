@@ -23,7 +23,7 @@ Cancellation keeps ordinary-label cleanup and comments that the review did not f
 
 The `douwebot:review-agent-config` label requests one review only from its first `labeled` event. The workflow checks the sender's current repository permission, the event's immutable head against the live PR head, and that the label is still present before each reviewer starts. API errors, non-`User` senders, reruns, stale heads, and removed labels deny the request. An ordinary `douwebot` event never inherits approval from the label. To retry or approve a new head, a maintainer removes and reapplies the label; do not rerun the old event. The workflow never removes this label automatically because an old run could consume a newer request.
 
-Removing the approval label cancels in-flight work on a best-effort basis; cancellation may not stop a reviewer that has already started. Both review labels share the per-PR concurrency group, so removing the approval label can also cancel an ordinary review, and reapplying it starts another workflow run that uses that shared slot.
+Removing the approval label cancels in-flight work on a best-effort basis; a cancelled Claude Code reviewer stops its session, but cancellation may not stop an OpenCode reviewer that has already started. Both review labels share the per-PR concurrency group, so removing the approval label can also cancel an ordinary review, and reapplying it starts another workflow run that uses that shared slot.
 
 Unrelated label additions and removals use unique concurrency groups so their no-op runs cannot replace queued review requests.
 
@@ -173,8 +173,13 @@ when `github.ref` is `refs/heads/main`, and installs its pinned tools otherwise.
 
 A job with a write or `id-token` permission, or with no `permissions:` block at the job or workflow
 level, restores no cache on any event. The `stale` job of `stale.yml` is exempt.
-`CACHE_INPUTS` in `.github/scripts/test_write_permission_caches.py` lists the actions such a job may
-use, and the inputs that turn their caches off.
+`CACHE_INPUTS` in `.github/scripts/workflow_caches.py` lists the actions such a job may use, and the
+inputs that turn their caches off.
+
+On a run that ships something, a job on the release path restores no cache, and downloads an
+artifact only by `artifact-ids`, with the `|| 'none'` fallback.
+`.github/scripts/test_release_path_caches.py` enforces this: `SHIPPING_JOBS` lists the jobs that ship
+something, and the same `CACHE_INPUTS` lists the actions a job on the path may use.
 
 A PR into a maintenance branch runs that branch's copies. `v1` has none of these workflows, so its
 PRs get no labels, reviews or `.github` guard.
@@ -228,17 +233,18 @@ To add a package a script needs, add it to `.github/scripts/requirements.in`, re
 
 # `Protect .github` keeps external changes out of this directory
 
-`protect-github-dir.yml` fails a PR that changes anything under `.github/` unless its
-author is trusted. Everything here executes with repository credentials, so an edit from
-outside the org is a supply-chain change rather than an ordinary code review — a
-maintainer carries legitimate ones forward in their own PR (#7024 is the case that
-prompted the guard).
+`protect-github-dir.yml` fails a PR that changes anything under `.github/`, or the root
+`SECURITY.md` or `THREAT_MODEL.md`, unless its author is trusted. Everything under `.github/`
+executes with repository credentials, so an edit from outside the org is a supply-chain change
+rather than an ordinary code review — a maintainer carries legitimate ones forward in their own PR
+(#7024 is the case that prompted the guard). The security policy and threat model get the same rule
+because they define what counts as a vulnerability and how one is reported.
 
 **`Gate: .github changes by a maintainer` is the merge gate for `.github/`.** `PR Review Gates`
 publishes that commit status from default-branch `review_gates.py`. It applies this guard's author
 rule and also checks who pushed each change; see
-[PR metadata gates enforce the merge bar](#pr-metadata-gates-enforce-the-merge-bar). It blocks only
-once the `main` ruleset lists it as a required status check; until then it is advisory. The guard
+[PR metadata gates enforce the merge bar](#pr-metadata-gates-enforce-the-merge-bar). The
+`pydantic-ai-review-gates` app posts it, and the `main` ruleset requires it from that app. The guard
 job, `.github Directory Guard`, reports the author verdict early and posts the explanation, but the
 PR's own copy runs it.
 
@@ -289,19 +295,21 @@ holds for approval, `PR Review Gates` does not wake, and the `Gate:` status stay
 
 `pr-gates.yml` checks that a PR adding an API compatibility waiver has the `compatibility impact` label.
 It runs the PR's copy of `pr_gates.py` with a read-only token. The separate `pr-review-gates.yml`
-workflow runs default-branch `review_gates.py` with permission to publish commit statuses, so it
-never executes contribution code with a write token. The workflows have distinct job names because
-GitHub matches required checks by job name, even across workflows and event types.
+workflow runs default-branch `review_gates.py`, which posts commit statuses as the
+`pydantic-ai-review-gates` app, so it never executes contribution code with a write token. The
+workflows have distinct job names because GitHub matches required checks by job name, even across
+workflows and event types.
 
-`Gate: .github changes by a maintainer` fails a PR that changes a file under `.github/`, or renames
-one out of it, unless its author is a `User` with `write` or `admin` permission, or `dependabot[bot]`.
+`Gate: .github changes by a maintainer` fails a PR that changes a file under `.github/`, the root
+`SECURITY.md` or `THREAT_MODEL.md` (`PROTECTED_ROOT_FILES`), or renames one of them away, unless its
+author is a `User` with `write` or `admin` permission, or `dependabot[bot]`.
 It also fails when the head still carries such a change from a push by any other account. The
 repository activity log names the account behind each push, whether it came from `git push` or the
 API; a commit's author and committer name only whoever wrote the commit. A push counts for a file only
 when it changed the file and the head still differs from the file before that push. A merge of the
 base branch that changes only other files, or a push a later push reverts, does not count. A merge
 that combines the base branch's change to a file with the pull request's own change to that file
-does count. Once an account that may not change `.github/` pushes a change to a file there, the gate
+does count. Once an account that may not change protected files pushes a change to one, the gate
 fails while the head's copy of that file differs from its content before that push: to keep the
 change, move it to a branch a maintainer pushes, and restoring the file also clears the failure.
 The log must trace the branch back to its creation or to a commit on its base, or the
@@ -310,8 +318,47 @@ gate fails. It applies at every size.
 The status fails until exactly one size label matches the shared PR Bots calculation; changing a label cannot
 lower the computed bar. PR Bots recalculates on open, push and PR edits, including base-branch changes.
 PR Bots labels only a trusted pull request; see
-[`trusted:ci-run`](#trustedci-run-activates-an-apps-pull-request). On size S the douwebot approval remains a manual policy judgment. Merge groups receive success without reevaluating queue
-members because the review requirements are enforced before admission.
+[`trusted:ci-run`](#trustedci-run-activates-an-apps-pull-request). On size S the douwebot approval remains a manual policy judgment.
+
+In a merge group, `Gate: .github changes by a maintainer` judges every pull request that the group commit carries,
+with the same rule as at admission, against `main`. The run reads the merge queue's entries over GraphQL and matches
+the group's `workflow_run.head_sha` to an entry's `headCommit`. The queue builds each group commit on the group commit
+of the entry ahead of it, and can merge the whole chain on the last commit's checks. So the run follows each entry's
+`baseCommit` to the head of `main`, and judges the pull request of every entry on the way. It also compares the
+protected files of each entry's `baseCommit` and `headCommit`: every protected path that differs must be one the pull
+request's own diff changes. When one is not, update the branch from `main`, so the pull request's own diff shows the
+path and the rule judges it.
+
+For a pull request whose own diff changes a protected path, the run also merges the pull request's current head onto
+the entry's `baseCommit`, with `git merge-tree` and the merge base the compare API reports. Every protected path the
+pull request's own diff changes must have the same mode and blob in the group commit as in that merge. A path that the
+merge base does not have among its protected files, whether the pull request renames, copies or adds it, must instead
+match the pull request's head in mode and blob; when it does not, update the pull request from `main` once the earlier
+change has merged. A pull request with no protected change in its own diff, or one that has already failed, needs no
+merge.
+
+Git runs on contributor-controlled objects only in the `merge-group-verify` job, which has no environment, no
+secret and only read permissions. It fetches objects into a bare repository with no checkout, takes no hooks, config,
+merge driver or attributes from fetched content, and passes git no token. It outputs, for each carried pull request
+that changes a protected path, the revisions it merged and the merged protected files. `review-statuses` runs no git
+on those objects. It decides which carried pull requests need a merge from its own read of their files, recomputes the
+base, head and merge base through the API, and uses the job's output only when all three match. A missing entry, a
+mismatch, a merge that conflicts or fails, or a verification job that failed or was skipped fails the gate for a pull
+request that needs a merge, and only for it.
+
+The gate fails when the queue cannot be read, when no entry matches the group, when the chain does not reach the head
+of `main` or runs through an entry that lacks its pull request or base commit, when a carried pull request cannot be
+read or is closed without merging, when a protected path differs that the pull request's own diff does not change,
+when a path the pull request's own diff changes is not the pull request's head merged onto the entry's base commit
+(or, for a path the merge base lacks, not the head itself), when the merge a pull request needs is missing, mismatched
+or failed, or when any carried pull request fails the rule. A carried pull request that merged while the run read the
+queue counts as judged only when its group commit is in `main`, read fresh: it reached `main` through a merge group
+whose gate judged it. Otherwise the gate fails. A run for a group commit that `main` already holds and the queue no
+longer lists reports success on all three `Gate:` statuses with the description "Already in `main`; merge-group
+evaluation skipped.", because nothing waits on it and the pending statuses would otherwise stay; any other answer from
+the comparison fails the gate. No verdict trusts the name of a merge group's branch or of a pull request's branch. The
+other two `Gate:` statuses report success on the group commit, because their requirements are enforced before
+admission.
 
 A clean douwebot approval is the latest non-dismissed completed verdict on the current head, with no inline or
 review-body findings on that head. The one exception is an inline finding that an approval marks optional with the
@@ -360,24 +407,41 @@ reflects them only from the next wake-up.
 `pr-review-gates-events.yml` observes PR opens, pushes, reopening, edits, label changes, reviews
 and inline-comment changes with a read-only token, including on forks. GitHub Actions has no
 review-thread trigger, so resolving an optional finding's thread updates the status on the next wake-up. Its completion wakes
-`PR Review Gates`, which also runs on PR Bots and `PR Review Checks` completion, outside merge groups. These
+`PR Review Gates`, which also runs on PR Bots and `PR Review Checks` completion. These
 cover writes by `GITHUB_TOKEN`, which cannot trigger the observer. Do not add a `pull_request_target` trigger to `PR Review Gates`:
 GitHub blocks that event by default in public repositories (#12961). The publisher binds each
-wake-up to the unique open PR GitHub reports for its exact head SHA and repository. A review or
+pull request wake-up to an open PR GitHub reports for its exact head SHA and repository. A review or
 inline-comment run reports the base repository as its head repository, even for a fork PR, so that
-wake-up binds to the unique open PR at its exact head SHA and branch, from any repository. It ignores
-titles and artifacts, and a stale or ambiguous event cannot write statuses to another head. Fork
-observers may need contributor approval.
+wake-up binds to an open PR at its exact head SHA and branch, from any repository. It ignores
+titles and artifacts, and a stale event cannot write statuses to another head. Fork
+observers may need contributor approval. A completed `PR Review Checks` run on one of `main`'s merge
+groups, whatever its conclusion, reports the merge group's statuses on that run's head SHA.
 
 The `Gate: …` commit statuses carry the review verdict. The publisher job succeeds after publishing
 those statuses, including a failing verdict for an unmet requirement. The job fails on publisher errors.
-Publication is serialized per PR and marks the `Gate:` statuses pending before setup. API errors or
+Publication is serialized per PR or merge group and marks the `Gate:` statuses pending before setup. API errors or
 incomplete data fail closed. After the requirements are met, a new evaluation replaces the previous
 failure through GitHub's latest-per-context commit statuses. Rerun an existing current-head,
 default-branch `PR Review Gates` run to recover from an API failure or delayed observer; do not add
 branch-selectable dispatch to this privileged workflow. Do not rerun a run whose `Resolve review gate target` job
-was skipped. That run woke on a cancelled run, a merge group, or a skipped `PR Review Checks` run, and its rerun
+was skipped. That run woke on a cancelled run or a skipped `PR Review Checks` run, outside merge groups, and its rerun
 skips again.
+
+The publisher job posts every `Gate:` status with a token from the `pydantic-ai-review-gates` app,
+which holds only the commit statuses permission. Its key, `REVIEW_GATES_APP_PRIVATE_KEY`, and
+`REVIEW_GATES_APP_CLIENT_ID` live in the `review-gates` environment. That environment admits only
+`main`, the branch of the job's `workflow_run` runs, and no other job uses it. The job sets
+`deployment: false`, so its runs create no deployment records; a custom deployment protection rule on
+the environment would fail the job.
+Every read uses `GITHUB_TOKEN`, which holds no statuses permission. A run that cannot create the app
+token therefore writes no status, and the head keeps its earlier `Gate:` statuses until a run
+creates the token.
+
+Commit statuses belong to the head commit, so open PRs at one head share them. When another open PR
+has the same head, every `Gate:` status on that head fails. Close the other PRs, or push a new commit
+to one of them. A PR left alone on the old head keeps its failed statuses until its own
+`PR Review Gates` run for that head is rerun.
+
 Workflows and scripts remain owned in `.github/CODEOWNERS`.
 
 # `PR Review Checks` reviews every same-repository pull request head
@@ -463,7 +527,7 @@ The status blocks merge only while the `main` ruleset lists `PR Review Checks` a
 - A `User` with write access applies `pr-review-checks:accepted` to pass the current head despite its
   findings. Every event that reviews the head again, a push included, removes the label; apply it
   again after that review.
-- Drafts are reviewed like any other pull request. A merge group gets success without a review.
+- Drafts are reviewed like any other pull request. A merge group gets success without a `PR Review Checks` review.
 
 To add a check, add a `SpecialistCheck` entry in `pr_review_checks.py` and its prompt
 fragment in `.github/pr-review-checks/prompts/`. The workflow needs no change. A PR runs its own
@@ -522,6 +586,10 @@ A run moves to the next link when OpenCode exited non-zero and one of these hold
   `provider.invalid-request`. OpenCode Go answered this way for `hy4-flash-free` once it stopped serving it
   on 2026-11-30, so retrying that link could not serve. A 410 of any other type is handled like any other error
   of that type.
+- The OpenCode Zen free link, which runs with no key, refused the run before its first step with `provider.auth`. Zen
+  answers 403 `RegionError` for a model it does not serve in the runner's country, and OpenCode 2.2.5 types any 401 or
+  403 `provider.auth`. No key of the link's own is at fault, so the next link takes the run. A keyed link's
+  `provider.auth` still fails the run: it means a wrong or missing key.
 - The Coding Plan rate-limited the run after it took steps: the stream has a `step_finish` event, and its last
   `error` event is a `provider.rate-limit`. The job log says that model rate-limited the run after it took steps, and
   names the link that restarts it.
@@ -670,7 +738,7 @@ the `PR Review Checks` cases included:
 - Without a key, OpenCode 2.2.5 sends Zen the key `public` and runs only Zen's free models. A keyless link to a paid
   Zen model, such as `opencode/gemini-3.1-pro`, fails with `provider.no-route` and fails the review. Zen's free usage
   is limited. Zen reports a spent allowance as `FreeUsageLimitError`, which OpenCode 2.2.5 types `provider.free-limit`.
-  Zen hands a run on after `provider.free-limit`, `provider.quota` or `provider.rate-limit` before the run's first
+  Zen hands a run on after `provider.auth`, `provider.free-limit`, `provider.quota` or `provider.rate-limit` before the run's first
   step, and restarts a run only after the review rejects its answer.
 - A Zen run sends Zen the same content a Go run sends Go. Zen offers free models
   for a limited time. Before you add one, check its data retention on
@@ -726,13 +794,14 @@ This value runs the chain above, then falls back to Hy4 Flash on Go, then to Hy4
 # A copy of the repository picks the `CI` Linux runner
 
 The `CI_LINUX_RUNNER` repository variable sets the runner label of `check` and of every Linux job
-it depends on, including the jobs of `clai2-web.yml`. It also sets the label of the
-`latest-versions-canary.yml` jobs that `ci.yml` runs on tags. Those two reusable workflows read
-it wherever they run, so it also moves the build that `clai2-bleeding.yml` publishes and the
-scheduled canary of `latest-versions-canary-nightly.yml`. A fork or other copy sets it when
-GitHub's standard runners are too small or unavailable for those jobs.
-Leave it unset in pydantic/pydantic-ai: unset, each job runs on its fallback label,
-`ubuntu-24.04` for `test-all-extras` and `ubuntu-latest` for the rest.
+it depends on, including the jobs of `pax-web.yml`, except `harness-bubblewrap-integration` and
+`harness-kubernetes-integration`. It also sets the label of the `latest-versions-canary.yml` jobs
+that `ci.yml` runs on tags. Those two reusable workflows read it wherever they run, so it also
+moves the build that `pax-bleeding.yml` publishes and the scheduled canary of
+`latest-versions-canary-nightly.yml`. A fork or other copy sets it when GitHub's standard runners
+are too small or unavailable for those jobs. Leave it unset in pydantic/pydantic-ai: unset, each
+job runs on its fallback label, `ubuntu-24.04` for `test-all-extras` and `ubuntu-latest` for the
+rest.
 
 - Set it to one static label. Each job's `runs-on` reads the value as that job's only label.
 - Choose a runner that matches GitHub's Ubuntu 24.04 image. `test-all-extras` starts the
@@ -740,7 +809,7 @@ Leave it unset in pydantic/pydantic-ai: unset, each job runs on its fallback lab
   for the embedded Hatchet engine, and several harness integration jobs start Docker containers.
 - GitHub passes no configuration variables to a run for a pull request from a fork. Those runs
   use the fallback labels.
-- The Linux leg of `test-clai2-clipboard` reads the variable. Its macOS and Windows legs stay on
+- The Linux leg of `test-pax-clipboard` reads the variable. Its macOS and Windows legs stay on
   GitHub's runners.
 
 The release and docs-deploy jobs run only in pydantic/pydantic-ai, so a tag pushed to a copy
@@ -812,7 +881,7 @@ v1.3.1 grants `id-token: write` to every lock's `activation` and `conclusion` jo
 gh-aw emits admission steps only when `aw.json` sets `"admission": true` or a source sets `on.admission`.
 Neither is set here, so no step in these locks mints a token.
 `shared/engine-zai.md` sets `max-ai-credits: -1`; AWF accepts that value only from v0.29.1.
-`shared/engine-zai.md` imports the public Pydantic AI engine at a commit and pins runtime 0.77.0, that commit's
+`shared/engine-zai.md` imports the public Pydantic AI engine at a commit and pins runtime 0.79.0, that commit's
 `lock_version`. Keep each workflow's root engine block model-only; the shared import owns identity and credentials.
 The engine definition's `Preinstall Pydantic AI coder agent` step installs the runtime from the `requirements.txt` the
 imported commit names by blob id and sha256, with `pip install --require-hashes --no-deps`, wheels only. It is the agent
@@ -1149,6 +1218,7 @@ provider-health check, an operator may deliberately enable a disabled workflow.
 | `provider-engine-config` | a shared threat-detection engine other than `false`, or a workflow-local engine override, whose endpoint or credential differs from the shared primary engine, or an empty shared primary endpoint or credential | Engine overrides drift when the provider endpoint or secret changes, which can send requests to the wrong provider or make them fail authentication. |
 | `assigned-alert-metadata-gate` | the `@claude` issue and comment entry points lack an exclusion for `pydanty:meta` issues | Operational incidents may mention `@claude`; assigning or commenting on the alert must not start an agent on controller metadata. |
 | `at-claude-maintainer-threads` | an `at-claude` job in `at-claude.yml` whose `if:` does not require `write` or `admin` permission from the thread author, or whose `claude-code-action` step does not take `include_comments_by_actor` from `get-pr-info`, or whose `if:` does not skip an empty author list | `at-claude` ran on any same-repo thread a maintainer mentioned `@claude` on, and the action built Claude's context from every comment on it. The action reads an empty `include_comments_by_actor` as every commenter. |
+| `at-claude-setup-checkout` | an `actions/checkout` step in `at-claude.yml` without `ref: ${{ github.event.repository.default_branch }}`, or with `repository` or `github-server-url` | The setup steps then run the default branch's `Makefile` and local action on every event, as [Privileged pull request workflows run only on same-repository branches](#privileged-pull-request-workflows-run-only-on-same-repository-branches) requires. `claude-code-action` checks out the pull request itself, after them. |
 | `safe-output-job-max` | a `safe-outputs.jobs.*` entry with no `max:` | The default is 1; extra items land in an `errors` array nothing reads. Set it explicitly even when 1 is right. |
 | `prompt-path-outside-workspace` | prompt text pointing at `/tmp/gh-aw/...` | Outside the agent's file-tool root — `Read` rejects it and the agent burns turns rediscovering the file. Stage context under `$GITHUB_WORKSPACE`. |
 | `timeout-declared` | a source with no `timeout-minutes:` | An unbounded agent can spend a full run and be killed with nothing to show. |

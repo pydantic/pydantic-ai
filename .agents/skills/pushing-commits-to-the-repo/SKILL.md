@@ -60,7 +60,7 @@ A human approval does not substitute for douwebot.
 
 `PR Review Gates` enforces the douwebot approval on M/L/XL against the recomputed size and exactly one matching label.
 On size S the douwebot approval remains a manual judgment. `Gate: review findings dispositioned` applies at every size.
-Review enforcement skips merge groups after admission.
+Review enforcement skips merge groups after admission, except `Gate: .github changes by a maintainer`, which judges each pull request the group carries.
 On M, L and XL, the `Gate: clean douwebot approval` status reads `failure` until the head has a clean douwebot approval.
 Its description `Requires a marked, successful douwebot approval on the current head.` means douwebot has not approved this head.
 If douwebot already reviewed the head, triage its findings in step 4; otherwise trigger douwebot as step 3 of the loop says. Do not debug that failure as a CI failure.
@@ -239,7 +239,7 @@ Choose the `area:` and `provider:` topic labels this way:
   Choose the subsystem whose code changes, not the API a reporter called.
   A Harness capability built on a core concept takes that concept's area.
   An engine label (`area:temporal`, `area:dbos`, `area:prefect`, `area:absurd` or `area:pgtask`) also takes `area:durable-exec`, which does not count toward the two.
-  A change labelled `pkg:evals`, `pkg:graph`, `pkg:clai2` or `pkg:clai` takes no `area:` label: its package label is its segment. The exception is `area:clai2-web-ui`, for a `pkg:clai2` change to its web UI.
+  A change labelled `pkg:evals`, `pkg:graph`, `pkg:pax` or `pkg:clai` takes no `area:` label: its package label is its segment. The exception is `area:clai2-web-ui`, for a `pkg:pax` change to its web UI.
   `clai web` and `Agent.to_web()` live in `pydantic_ai_slim/pydantic_ai/` (`_cli/web.py`, `ui/_web/`), so a change to them is `pkg:core` and takes `area:web-chat-ui`.
 - Apply zero to two `provider:` labels, only when the behavior depends on a vendor endpoint. Leave them off when the change reproduces with `TestModel`.
 - Label a provider adapter's request or response mapping `area:models`. Label any other adapter change with the area of the feature it implements, such as `area:thinking` or `area:streaming`.
@@ -252,7 +252,7 @@ Remove topic labels only when the final scope no longer supports those labels.
 Preserve size, priority, review, and automation labels. Do not create or rename labels unless the user requests that change or approves a cluster name under [PR clusters](#pr-clusters).
 Apply label additions and removals in a batch with the title/body update. Verify the resulting metadata.
 
-Apply exactly one package label: `pkg:core`, `pkg:harness`, `pkg:clai2`, `pkg:evals`, `pkg:graph` or `pkg:clai`.
+Apply exactly one package label: `pkg:core`, `pkg:harness`, `pkg:pax`, `pkg:evals`, `pkg:graph` or `pkg:clai`.
 Use the catalog descriptions to choose. Tests and docs count toward the package they cover.
 Use `pkg:core` for repository infrastructure. For changes spanning packages, choose the package whose users the change serves.
 

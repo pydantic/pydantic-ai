@@ -311,6 +311,7 @@ class ModelSettings(TypedDict, total=False):
     * System One
     * Cloudflare Decisions
     * OpenAI Decisions
+    * OpenRouter Decisions
     * Google Decisions
     """
 
@@ -424,6 +425,7 @@ class ModelSettings(TypedDict, total=False):
     * Cloudflare
     * TypeSafe (the request's other `RetryPolicy` options are the SDK defaults)
     * OpenAI Decisions
+    * OpenRouter Decisions
     * Google Decisions
     """
 
@@ -643,6 +645,7 @@ class ModelSettings(TypedDict, total=False):
     * System One
     * Cloudflare Decisions
     * OpenAI Decisions
+    * OpenRouter Decisions
     * Google Decisions
     """
 
@@ -852,6 +855,7 @@ class ModelSettings(TypedDict, total=False):
     * System One
     * Cloudflare Decisions
     * OpenAI Decisions
+    * OpenRouter Decisions
     * Google Decisions
 
     On the models that build their own `extra_body` (Groq, and the OpenAI-derived Cerebras, OpenRouter,

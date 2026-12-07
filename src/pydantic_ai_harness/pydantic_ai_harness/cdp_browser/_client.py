@@ -332,3 +332,8 @@ class CDPSession:
 
     def wait_for_event(self, method: str) -> asyncio.Future[dict[str, object]]:
         return self.client.wait_for_event(method, self.session_id)
+
+    async def stop_script(self, timeout: float) -> None:
+        """Stop the page's running script, such as `while (true) {}`, so the tab answers the next command."""
+        with anyio.move_on_after(timeout), suppress(CDPError):
+            await self.send('Runtime.terminateExecution')
