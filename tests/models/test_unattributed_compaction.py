@@ -868,6 +868,7 @@ async def test_a_stored_summary_reaches_a_custom_model_as_framed_user_text():
 
 
 def test_other_parts_come_through_unchanged():
+    """Direct call: the pass-through arm sends nothing, and the `Agent.run` test above holds no other part kinds."""
     prompt = UserPromptPart('hi')
     tool_return = ToolReturnPart('search', 'found it', tool_call_id='call_1')
 
