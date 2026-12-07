@@ -107,7 +107,7 @@ class Status:
     status_segments: tuple[StatusSegment, ...] = ()
     """Fragments in the main footer's configurable `plugins` group; the shell fills this in each turn."""
     agent: str = ''
-    """The subagent these figures belong to, painted before the model; empty for the main conversation."""
+    """The subagent these figures belong to, named after the activity; empty for the main conversation."""
     subagent: 'Callable[[], Status | None]' = lambda: None
     """The running subagent whose figures replace these on the row until it settles; see `Tasks.focused`."""
 
@@ -128,8 +128,8 @@ class Status:
     """How a footer too wide for the terminal gives way, first step first.
 
     `workspace` shortens to its last folder and `context` to its bare figure. `activity` is never
-    hidden, nor is `context`'s figure: they say whether Pax is working and how full the conversation
-    is. `model` goes last because it names a focused subagent whose figures are shown.
+    hidden, nor is `context`'s figure: they say whether Pax is working, for which agent, and how
+    full the conversation is. `model` goes last because it says whose model the figures measure.
     """
 
     def clear_conversation(self) -> None:
@@ -175,6 +175,11 @@ class Status:
             self.last_text_at = float(saved)
         else:
             self.last_text_at = response.timestamp.timestamp()
+
+    @property
+    def agent_activity(self) -> str:
+        """`activity`, followed by the subagent it belongs to, such as `running: grep (Explore [abcd1234])`."""
+        return f'{self.activity} ({self.agent})' if self.agent else self.activity
 
     @property
     def window(self) -> int | None:
@@ -231,13 +236,12 @@ class Status:
             output = f'{shown.output_tokens:,}'
             output_label = 'output tokens'
         cost = '' if shown.cost is None else f'{">=" if shown.cost_is_lower_bound else ""}{format_cost(shown.cost)}'
-        named = [(theme.INFO, shown.agent)] if shown.agent else []
-        if shown.agent and shown.model:
-            named.append((theme.MUTED, ': '))
         activity = [(theme.MUTED, shown.activity)]
         if shown.activity.startswith(('tool: ', 'running: ')):
             label, _, tool = shown.activity.partition(': ')
             activity = [(theme.MUTED, label + ': '), (theme.THINKING, tool)]
+        if shown.agent:
+            activity += [(theme.MUTED, ' ('), (theme.INFO, shown.agent), (theme.MUTED, ')')]
         age = (
             'last text: ' + format_duration(self.clock() - self.last_text_at, started_at=self.last_text_at)
             if self.last_text_at is not None
@@ -255,7 +259,7 @@ class Status:
             'context': [figure],
         }
         return {
-            'model': [*named, (theme.MUTED, shown.model)],
+            'model': [(theme.MUTED, shown.model)],
             'workspace': _workspace_with_trust(path, trust_parts),
             'context': [(theme.MUTED, 'context: '), figure, (theme.MUTED, ' tokens')],
             'output': [(theme.LITHIUM, output), (theme.MUTED, f' {output_label}')],

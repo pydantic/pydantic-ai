@@ -2133,13 +2133,13 @@ Every field is independently selectable and reorderable:
 
 | Field | Shows |
 |---|---|
-| `model` | Selected model, including the focused subagent's name and short task ID when its figures are shown |
+| `model` | Selected model, or the focused subagent's model when its figures are shown |
 | `workspace` | Working directory, abbreviated to its tail, with its `trusted` / `untrusted` state when folder trust applies; hidden when empty |
 | `permissions` | The `/permissions` mode: `full access` (in the warning colour), `auto mode`, or `read-only` |
 | `context` | Used and maximum context tokens, with `?` for unknown figures |
 | `output` | Streamed output estimate, then reported output tokens |
 | `cost` | Retained-history cost; hidden until priced usage exists |
-| `activity` | Current activity, including the tool name while one runs |
+| `activity` | Current activity, including the tool name while one runs and the subagent it belongs to |
 | `plugins` | All plugin status fragments as one group, in registration order; hidden when empty |
 | `updates` | Available-update notice; hidden when none is available |
 | `live` | Live-session indicator; hidden with only one live session |
@@ -2208,15 +2208,16 @@ After `/compact`, the footer keeps the previous figure until the next turn;
 `/cost` and `/usage` read the retained history immediately.
 
 While the main run waits on a subagent, the footer shows that subagent's own
-figures instead: its name and short task ID, the model it is using, its context
-over that model's window, its streamed output estimate, and its activity, such
-as `Explore [abcd1234]: claude-sonnet-4-5 | context: 8k/200k tokens | ~1,204
-streamed tokens | running: grep`. The newest such subagent wins, so a nested
-child takes the row from its parent. When it settles, the row returns to the
-next one still running, then to the main conversation, with its figures as they
-were. Background tasks, and children below one, stay in the task panel and
-leave the footer to the main run. A subagent's figures show `?` until its model
-reports them.
+figures instead: the model it is using, its context over that model's window,
+its streamed output estimate, and its activity followed by its name and short
+task ID, such as `claude-sonnet-4-5 | context: 8k/200k tokens | ~1,204 streamed
+tokens | running: grep (Explore [abcd1234])`. An activity with no name is the
+main run's own, and the web UI's activity names a subagent the same way. The
+newest such subagent wins, so a nested child takes the row from its parent.
+When it settles, the row returns to the next one still running, then to the
+main conversation, with its figures as they were. Background tasks, and
+children below one, stay in the task panel and leave the footer to the main
+run. A subagent's figures show `?` until its model reports them.
 
 The shell owns a pinned editor below a Termflow live transcript panel. It uses
 Termflow's cell buffer and changed-cell painter, not a second terminal canvas or
