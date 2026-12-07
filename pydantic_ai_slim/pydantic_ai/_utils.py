@@ -45,7 +45,7 @@ from typing import (
     get_origin,
     overload,
 )
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 import anyio
 from anyio.to_thread import run_sync
@@ -1362,6 +1362,40 @@ def is_google_files_api_url(url: str) -> bool:
     suffixes without a path separator also match.
     """
     return url.startswith('https://generativelanguage.googleapis.com/v1beta/files')
+
+
+_PROVIDER_FILE_HOSTS = ('generativelanguage.googleapis.com', 'storage.googleapis.com')
+"""Hosts whose `http(s)` URLs name files that Google, rather than a public fetch, resolves with the application's
+credentials: the Gemini Files API and Cloud Storage."""
+
+
+def is_provider_file_url(url: str) -> bool:
+    """Whether some model may send `url` for its provider to resolve with the application's credentials.
+
+    `sanitize_messages` doesn't know which model will see a client-submitted file URL, so this is the union of the file
+    references every model passes on for its provider to resolve rather than downloading or having fetched publicly.
+    Keep it in step with those models:
+
+    - `GoogleModel` on the Gemini API sends the Files API URLs `is_google_files_api_url` matches as `file_uri`.
+    - `GoogleModel` on Google Cloud, and `GoogleInteractionsModel` on either transport, send every file URL without
+      `force_download` as `file_uri` or `uri`, so Google resolves any reference it owns: a Files API URL in any API
+      version or letter case, a bare `files/<id>` name, and a Cloud Storage object as `gs://` or
+      `https://storage.googleapis.com/`.
+    - `BedrockConverseModel` sends `s3://` URLs as an S3 location.
+
+    So this matches every URL whose scheme isn't `http` or `https`, every string without a scheme or host, and every
+    `http(s)` URL on a host in `_PROVIDER_FILE_HOSTS` or a subdomain of one, compared case-insensitively. A URL that
+    can't be parsed matches too.
+    """
+    try:
+        parsed = urlparse(url)
+        host = parsed.hostname
+    except ValueError:
+        return True
+    if parsed.scheme.lower() not in ('http', 'https') or not host or '\\' in parsed.netloc:
+        return True
+    host = unquote(host).rstrip('.').lower()
+    return any(host == known or host.endswith(f'.{known}') for known in _PROVIDER_FILE_HOSTS)
 
 
 def host_derived_id(url: str) -> str | None:
