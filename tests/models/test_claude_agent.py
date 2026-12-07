@@ -570,6 +570,27 @@ async def test_a_cancelled_close_still_removes_the_system_prompt_file():
         assert not await anyio.Path(session.system_prompt_file).exists()
 
 
+async def test_closing_answers_tool_calls_still_waiting_for_a_result():
+    """Not cancelled: a cancelled MCP handler can make the Agent SDK's MCP bridge fail as the session shuts down."""
+    fake = FakeClaudeCode([FakeResponse([text('Ok.')])])
+    provider = ClaudeAgentProvider()
+    provider._sessions.transport_factory = fake  # pyright: ignore[reportPrivateUsage]
+    model = ClaudeAgentModel('claude-sonnet-5-5', provider=provider)
+
+    async with model:
+        await Agent(model).run('Hi')
+        [session] = provider._sessions.sessions.values()  # pyright: ignore[reportPrivateUsage]
+        waiting = session.result('toolu_waiting')
+        answered = session.result('toolu_answered')
+        answered.set_result({'content': [{'type': 'text', 'text': 'Done.'}], 'is_error': False})
+
+    assert not waiting.cancelled()
+    assert waiting.result() == snapshot(
+        {'content': [{'type': 'text', 'text': 'The run ended before this tool call got a result.'}], 'is_error': True}
+    )
+    assert answered.result() == {'content': [{'type': 'text', 'text': 'Done.'}], 'is_error': False}
+
+
 async def test_claude_code_runs_in_the_providers_working_directory(tmp_path: Path):
     fake = FakeClaudeCode([FakeResponse([text('Ok.')])])
     provider = ClaudeAgentProvider(cwd=tmp_path)

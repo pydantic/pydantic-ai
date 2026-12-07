@@ -176,6 +176,12 @@ _ENV = {
     'MAX_MCP_OUTPUT_TOKENS': str(10_000_000),
 }
 
+_RUN_ENDED: dict[str, JsonValue] = {
+    'content': [{'type': 'text', 'text': 'The run ended before this tool call got a result.'}],
+    'is_error': True,
+}
+"""What a tool call still waiting for its result gets when its session closes, such as the output tool's last call."""
+
 # Claude Code prefers a login token from the environment over the login saved in its configuration directory.
 _ACCOUNT_ENV_BLANKED = dict.fromkeys(
     ('CLAUDE_CODE_OAUTH_TOKEN', 'CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR', 'CLAUDE_CODE_OAUTH_REFRESH_TOKEN'), ''
@@ -706,8 +712,11 @@ class _Session:
 
     async def close(self) -> None:
         self.broken = True
+        # Answered rather than cancelled: a tool handler that raises `CancelledError` inside mcp's dispatcher can make
+        # the Agent SDK's MCP bridge fail and log a `BrokenResourceError` as the session shuts down.
         for future in self.results.values():
-            future.cancel()
+            if not future.done():
+                future.set_result(_RUN_ENDED)
         try:
             await self.client.disconnect()
         finally:
