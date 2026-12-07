@@ -15,7 +15,7 @@ from pydantic_ai_harness.compaction._shared import SupportsFocus, compact_with_s
 if TYPE_CHECKING:
     from opentelemetry.trace import Tracer
 
-    from pydantic_ai.models import Model
+    from pydantic_ai.models import KnownModelName, Model
     from pydantic_ai_harness.compaction._shared import CompactionStrategy
 
 
@@ -24,7 +24,7 @@ async def compact_now(
     strategy: CompactionStrategy[None],
     messages: list[ModelMessage],
     *,
-    model: Model | str,
+    model: Model | KnownModelName | str,
     focus: str | None = None,
     usage: RunUsage | None = None,
     conversation_id: str | None = None,
@@ -38,7 +38,7 @@ async def compact_now(
     strategy: CompactionStrategy[AgentDepsT],
     messages: list[ModelMessage],
     *,
-    model: Model | str,
+    model: Model | KnownModelName | str,
     deps: AgentDepsT,
     focus: str | None = None,
     usage: RunUsage | None = None,
@@ -52,7 +52,7 @@ async def compact_now(
     strategy: CompactionStrategy[Any],
     messages: list[ModelMessage],
     *,
-    model: Model | str,
+    model: Model | KnownModelName | str,
     focus: str | None = None,
     deps: Any = None,
     usage: RunUsage | None = None,
