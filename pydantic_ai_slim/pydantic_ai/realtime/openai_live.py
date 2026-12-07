@@ -122,6 +122,7 @@ from ._openai_webrtc import HANG_UP_MAX_RETRIES, HANG_UP_TIMEOUT, ignore_ended_c
 from ._utils import (
     DEFAULT_MAX_RECONNECTS,
     InstructionChangeContext,
+    NoteContext,
     SystemPromptText,
     inject_trace_context,
     reconnect_with_backoff,
@@ -1038,6 +1039,16 @@ class OpenAILiveConnection(RealtimeConnection):
             return True
         if isinstance(content, AppendVoiceInstructions):
             await self._append_voice_instructions(content.text)
+            return True
+        if isinstance(content, NoteContext):
+            # A note or the announcement of what notes mean is the application's own text, so it goes where Live reads
+            # the operator's words, a developer-role item, and asks for no response: the turn it covers follows.
+            await self._send_event(
+                {
+                    'type': 'response.item.create',
+                    'item': {'type': 'message', 'role': 'developer', 'content': [_text_part(content.system_prompt)]},
+                }
+            )
             return True
         if isinstance(content, TextContext):
             # Context that `thinking` carries without prompting speech itself. The model may still

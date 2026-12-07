@@ -5084,18 +5084,30 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
                 resolved.model_settings, resolved.model_request_parameters
             )
 
+            # With `framing_announcement='always'`, the announcement of what lookalike notes mean opens the
+            # instructions, as it does a standard run's. Only the connection is opened with it: the session's own
+            # instruction changes are folded onto the instructions as resolved.
+            announce_at_connect = (session_settings or {}).get('framing_announcement') == 'always'
+            connect_parameters = (
+                models._with_announcement_instruction(  # pyright: ignore[reportPrivateUsage]
+                    resolved.model_request_parameters,
+                    system_role=resolved.model_profile.get('supports_system_messages', False),
+                )
+                if announce_at_connect
+                else resolved.model_request_parameters
+            )
             connection_manager = (
                 resolved.model.connect(
                     messages=resolved.request_messages,
                     model_settings=session_settings,
-                    model_request_parameters=resolved.model_request_parameters,
+                    model_request_parameters=connect_parameters,
                 )
                 if provider_session is None
                 else resolved.model.connect_webrtc(
                     provider_session,
                     messages=resolved.request_messages,
                     model_settings=session_settings,
-                    model_request_parameters=resolved.model_request_parameters,
+                    model_request_parameters=connect_parameters,
                 )
             )
             async with connection_manager as connection:
@@ -5135,6 +5147,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
                     # settings are inspectable, respecting `include_model_request_parameters`.
                     model_request_parameters=resolved.model_request_parameters,
                     model_settings=session_settings,
+                    _announced_at_connect=announce_at_connect,
                     wrap_event_stream=resolved.wrap_event_stream,
                     _resolve_instructions=resolved.resolve_instructions,
                     _appending_system_prompts=resolved.appending_system_prompts,

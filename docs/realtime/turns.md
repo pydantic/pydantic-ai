@@ -103,6 +103,43 @@ of its own, so a standard run continuing the conversation sends it as a mid-conv
 document, or the user doesn't earn the operator's authority by being wrapped in one.
 [`enqueue()`](tools.md#enqueuing-prompts) delivers system prompts the same way, once the model is idle.
 
+## Notes on lookalike text
+
+Text from the user, a tool or a document that resembles one of the application's own frames, such as a
+`<system>` tag, goes out as written, behind a note in the application's voice saying who wrote it, exactly as in a
+[standard run](../message-history.md#framework-frames-and-content-fidelity). That covers text you
+[`send()`][pydantic_ai.realtime.RealtimeSession.send], text from [`enqueue()`](tools.md#enqueuing-prompts), and the body of
+an enqueued [capability part](../capabilities/custom.md#capability-parts), where the note names the tool or model
+that wrote it. The note goes out ahead of the turn it covers, without asking for a response, on the channel a
+[system prompt](#system-prompts) uses: a `system` message where the profile's
+[`supports_system_messages`][pydantic_ai.realtime.RealtimeModelProfile.supports_system_messages] is `True`, else
+`<system>`-tagged text. History records the text as it was sent, with no note, so a standard run that continues the
+conversation adds its own.
+
+The model is told what the notes mean by an announcement, which
+[`framing_announcement`][pydantic_ai.realtime.RealtimeModelSettings.framing_announcement] sets the timing of, with the
+same meaning as [on a standard model](../message-history.md#framework-frames-and-content-fidelity):
+
+- `'when_needed'` (the default): sent once, just ahead of the first note or the first framed capability part body, on
+  the channel above. A session can't rewrite the instructions it opened with, so it's a message in the conversation, and
+  a reconnect that starts a fresh conversation sends it again with the next note. A session whose text never resembles a
+  frame never sends it.
+- `'always'`: the first thing in the instructions the session opens with, so it's there from the start and isn't sent
+  again.
+- `'never'`: not sent. The notes still go out.
+
+| Provider | Notes and the announcement |
+| --- | --- |
+| [OpenAI](openai.md) `gpt-realtime`, [Azure](azure.md) (including Voice Live) | `system` messages |
+| [OpenAI](openai.md#typed-text-runs-the-backend) GPT-Live | Developer-role items, which Live reads as the application's words. With `'always'` the announcement is in the instructions, which go to the backend, so use the default if the voice model should have it |
+| [Gemini Live](gemini.md) | `<system>`-tagged user turns that don't complete the turn |
+| [xAI](xai.md), [Eleven Realtime](elevenlabs.md) | `<system>`-tagged user text |
+| [ElevenLabs Agents](elevenlabs.md) | `<system>`-tagged contextual updates |
+
+The history you [seed a session](history.md#seeding-a-session) with is the exception: it goes in as the connection's
+initial items, which have no room for a note, so a capability part's body from a source below operator authority has
+its framing tags neutralized as `&lt;` there, and the stored part keeps the body as written.
+
 ## Muting the microphone
 
 With server VAD, muting must preserve the audio stream. Simply stopping audio frames can leave the
