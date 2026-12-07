@@ -772,10 +772,15 @@ def _select_pre_run_workspace(
 
     Returns the selected workspace, if any, and the root capability it was selected from.
     """
-    # Composed like the run's tree, so a run's workspace capability overrides the agent's namesake.
-    _, pre_run_layer, pre_run_root = _compose_run_capabilities([base_capability], extra_capabilities)
+    selects = workspace is not None or any(cap._has_get_workspace for cap in (base_capability, *extra_capabilities))  # pyright: ignore[reportPrivateUsage]
+    # Composed like the run's tree, so a run's workspace capability overrides the agent's namesake. Without a workspace
+    # to select, this composition only shows `for_run` the root, so the run's own composition is the one that warns.
+    with warnings.catch_warnings():
+        if not selects:
+            warnings.simplefilter('ignore')
+        _, pre_run_layer, pre_run_root = _compose_run_capabilities([base_capability], extra_capabilities)
     selected = None
-    if workspace is not None or any(cap._has_get_workspace for cap in (base_capability, *extra_capabilities)):  # pyright: ignore[reportPrivateUsage]
+    if selects:
         if explicit is not None:
             selected = explicit if isinstance(explicit, Workspace) else Workspace(explicit)
         else:
