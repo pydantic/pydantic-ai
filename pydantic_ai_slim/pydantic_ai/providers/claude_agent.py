@@ -22,7 +22,7 @@ try:
     from anthropic import AsyncAnthropic
 
     from ._claude_agent_sessions import ClaudeCodeOptions, ClaudeCodeSessions, ClaudeCodeTransport
-except ImportError as _import_error:  # pragma: no cover
+except ImportError as _import_error:  # pragma: lax no cover
     raise ImportError(
         'Please install the `anthropic` and `claude-agent-sdk` packages to use the Claude Agent provider, '
         'you can use the `claude-agent` optional group — `pip install "pydantic-ai-slim[claude-agent]"`'
