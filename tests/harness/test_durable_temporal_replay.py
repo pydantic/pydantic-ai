@@ -23,9 +23,10 @@ from datetime import timedelta
 
 import pytest
 
-from pydantic_ai import Agent
+from pydantic_ai import Agent, ModelMessage, ModelResponse, TextPart
 from pydantic_ai.durable_exec.conformance import EngineRun
 from pydantic_ai.exceptions import UserError
+from pydantic_ai.models.function import AgentInfo, FunctionModel
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.temporal_utils import temporal_dev_server_cache_dir
 
@@ -70,12 +71,10 @@ def _failure(error: WorkflowFailureError) -> BaseException:
     while cause is not None:
         if isinstance(cause, ApplicationError) and cause.type == UserError.__name__:
             return UserError(cause.message)
-        # Only a broken cell fails so.
-        messages.append(f'{type(cause).__name__}: {cause}')  # pragma: lax no cover
+        messages.append(f'{type(cause).__name__}: {cause}')
         cause = cause.__cause__ or getattr(cause, 'cause', None)
-    # Only a broken cell fails so.
-    chain = ' <- '.join(messages)  # pragma: lax no cover
-    return RuntimeError(f'the workflow fails: {chain}')  # pragma: lax no cover
+    chain = ' <- '.join(messages)
+    return RuntimeError(f'the workflow fails: {chain}')
 
 
 def _units(history: WorkflowHistory, prefix: str) -> tuple[list[str], list[str]]:
@@ -188,3 +187,28 @@ class TestTemporal(BuiltInEngineSuite):
     @pytest.fixture
     def can_fork_mid_run(self) -> bool:
         return False  # Temporal replays a workflow's whole history; it can't resume one from part of it.
+
+    async def test_recover_replays_a_raised_run_on_its_failing_workflow(self, engine: TemporalEngine):
+        """A run whose workflow code raised after a unit replays on `RunAgentWorkflow`, and recovers to its error.
+
+        The error isn't one of `PydanticAIPlugin`'s failure types, so only `RunAgentWorkflow`'s make it fail the
+        workflow; replaying the history on `ReplayedRunAgentWorkflow`, which has none, reports a replay failure.
+        """
+
+        def answer(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            return ModelResponse(parts=[TextPart('done')])
+
+        agent = Agent(FunctionModel(answer), name='raises_in_workflow_agent', capabilities=[engine.durability()])
+
+        @agent.output_validator
+        def refuse(output: str) -> str:
+            raise ValueError('the output is refused')
+
+        run = await engine.run(agent, 'Hello')
+        assert isinstance(run.output, RuntimeError)
+        assert 'ValueError: the output is refused' in str(run.output)
+        assert run.units == ['model_request']
+
+        recovered = await engine.recover(run)
+        assert recovered.output is run.output
+        assert recovered.units == run.units
