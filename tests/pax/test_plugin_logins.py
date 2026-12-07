@@ -102,7 +102,7 @@ async def test_loader_merges_logins_and_the_later_plugin_wins(tmp_path: Path) ->
         store=store,
         console=Console(file=io.StringIO()),
         commands=Commands(),
-        session_start=lambda: SessionStart(agent=Agent(TestModel()), settings=store.load()),
+        session_start=lambda: SessionStart(agent=Agent(TestModel())),
     )
     await loader.load_all()
     logins = loader.logins()

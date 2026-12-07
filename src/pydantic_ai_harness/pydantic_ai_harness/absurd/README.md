@@ -125,6 +125,15 @@ without running it again.
 An async function tool with [`durable=False`](https://pydantic.dev/docs/ai/capabilities/durable_execution/overview/#running-a-tool-outside-the-durable-unit) gets no step:
 it runs in the task handler on every attempt, so keep it deterministic and free of I/O.
 
+A tool call, model request or other step that raises an error a retry can't fix, such as `UserError` or
+`UsageLimitExceeded` (any of `pydantic_ai.durable_exec.NON_RETRYABLE_ERRORS`), has
+that failure checkpointed: the task fails with the error, and each attempt of the retried task raises it
+again from the checkpoint instead of running the step. Absurd can't be told not to retry a task for one
+error, so the task still uses its remaining attempts. Only an error of one of those classes itself, which can be
+rebuilt from its message, is checkpointed, so workflow code that caught it the first time catches it again: a
+subclass such as `ContentFilterError`, and a `FallbackExceptionGroup`, `PydanticUserError` or
+`WorkspaceOutputLimitError`, are not, and the step runs again as before.
+
 These are not checkpointed and run again on replay:
 
 - a tool call that raises `ModelRetry`, `ToolFailed`, `CallDeferred`, or `ApprovalRequired`;
@@ -181,6 +190,45 @@ before.
   the run and Absurd's own retry applies.
   The suspension leaves `agent.run` as Absurd's `SuspendTask`, so an `on_model_request_error` hook
   that handles every exception has to re-raise it.
+
+## Waiting for approvals and answers
+
+A [`HandleDeferredToolCalls`](https://pydantic.dev/docs/ai/capabilities/handle-deferred-tool-calls/#a-handler-that-takes-a-token)
+handler that takes a resume token, and [`AskUser`](https://pydantic.dev/docs/ai/harness/ask-user/), get an answer on a deferred tool call
+without ending the run, through
+[`wait_for_external_event`](https://pydantic.dev/docs/ai/api/pydantic-ai/external_events/#pydantic_ai.external_events.wait_for_external_event). Inside a task, the
+wait is an Absurd event: the task is suspended until the answer arrives, so a person can take days
+and no worker holds the task meanwhile, and the woken task replays its checkpoints without asking again.
+
+- **The token names the task's queue**: it's `<queue name>:<event key>`, where the event key is a
+  UUID a `{name}__external_event.{wait}` step draws for each wait (`{wait}` is the `name` of
+  `HandleDeferredToolCalls`, `'deferred_tool_calls'` by default, or `'ask_user_question'` for
+  `AskUser`), so a token for an earlier wait never resolves a later one.
+- **The handler runs in a `{name}__external_event.{wait}.ask` step**, in the worker running the
+  task, with the run's own `RunContext`. The step is checkpointed, so a woken or retried task
+  doesn't call it again, and an answer it returns in place is reused. A crash before its checkpoint
+  runs it again: keep it quick and idempotent, for example by keying the message it sends on the token.
+- **The answer is an Absurd event**:
+  `resolve_external_event(client, token, payload)` from `pydantic_ai_harness.absurd` emits it on
+  the token's queue with an `AsyncAbsurd` client for the same database, and
+  `fail_external_event(client, token, reason)` ends the wait without an answer. Absurd keeps the
+  first event emitted under a name, so the first resolution ends the wait and a later one has no
+  effect. An event that `resolve_external_event` didn't emit, such as the `DeferredToolResults`
+  JSON emitted with a plain `emit_event`, ends the wait with an
+  [`ExternalEventError`](https://pydantic.dev/docs/ai/api/pydantic-ai/external_events/#pydantic_ai.external_events.ExternalEventError) instead of an answer.
+- **A `timeout` is the event wait's timeout**, rounded up to whole seconds, as Absurd takes them.
+  When it expires, Absurd wakes the task, the wait raises `ExternalEventError`, and
+  `HandleDeferredToolCalls` denies the pending calls. A `{name}__external_event.{wait}.timed_out`
+  step records that, so a later attempt of the task doesn't wait again, even if the token was
+  resolved in the meantime. Without a `timeout`, the task waits until the event arrives.
+
+The event key is in the task's checkpoints and isn't a secret: anyone who can write to the Absurd
+database can emit the event and resolve the wait without going through your approval endpoint, so
+protect the database as you would the tasks themselves, and authorize the approver in your endpoint.
+
+The suspension leaves `agent.run` as Absurd's `SuspendTask`, as a durable sleep does; let it
+propagate to the worker. Changing a wait's `name`, or adding or removing a wait, changes the task's
+step names, so let in-flight tasks finish on the previous version before deploying it.
 
 ## Parallel execution
 

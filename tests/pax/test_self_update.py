@@ -256,9 +256,12 @@ def test_latest_reads_pypi_and_the_bleeding_release(monkeypatch: pytest.MonkeyPa
 
 def test_bleeding_url() -> None:
     assert bleeding_url(environ={}) == BLEEDING_URL
-    assert bleeding_url(environ={'CLAI_BLEEDING_URL': ''}) == BLEEDING_URL
+    assert bleeding_url(environ={'PAX_BLEEDING_URL': '', 'CLAI_BLEEDING_URL': ''}) == BLEEDING_URL
     fork = 'https://github.com/me/pydantic-ai/releases/download/clai2-bleeding'
+    pax_fork = 'https://github.com/me/pydantic-ai/releases/download/pax-bleeding'
     assert bleeding_url(environ={'CLAI_BLEEDING_URL': f'{fork}/'}) == fork
+    assert bleeding_url(environ={'PAX_BLEEDING_URL': '', 'CLAI_BLEEDING_URL': f'{fork}/'}) == fork
+    assert bleeding_url(environ={'PAX_BLEEDING_URL': f'{pax_fork}/', 'CLAI_BLEEDING_URL': f'{fork}/'}) == pax_fork
 
 
 def test_latest_reports_failures() -> None:
@@ -766,9 +769,9 @@ def test_install_after_exit_starts_windows_powershell() -> None:
         '-ExecutionPolicy',
         'Bypass',
         '-Command',
-        '$s = $env:CLAI_UPDATE_SCRIPT; Remove-Item Env:CLAI_UPDATE_SCRIPT; & ([ScriptBlock]::Create($s))',
+        '$s = $env:PAX_UPDATE_SCRIPT; Remove-Item Env:PAX_UPDATE_SCRIPT; & ([ScriptBlock]::Create($s))',
     ]
-    assert env == {'SystemRoot': r'D:\Win', 'CLAI_UPDATE_SCRIPT': 'Write-Host é'}
+    assert env == {'SystemRoot': r'D:\Win', 'PAX_UPDATE_SCRIPT': 'Write-Host é'}
     install_after_exit('', environ={}, start=start)
     assert started[1][0][0] == r'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe'
 
@@ -1340,6 +1343,7 @@ def test_cli_execs_the_new_build(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     assert execs == [
         ('/b/pax', ['/b/pax', '--model', 'test', '--database', str(tmp_path / 'config.db'), '--resume', 'new'])
     ]
+    assert 'PAX_RELAUNCH_WEB' not in os.environ, 'no web UI to hand over'
     assert 'CLAI_RELAUNCH_WEB' not in os.environ, 'no web UI to hand over'
 
 
@@ -1403,7 +1407,7 @@ def test_cli_hands_the_web_ui_to_the_new_build(tmp_path: Path, monkeypatch: pyte
 
     monkeypatch.setattr('pydantic_ai_pax.cli.web.run_web', run_web)
     monkeypatch.setattr(os, 'execv', execv)
-    monkeypatch.setenv('CLAI_RELAUNCH_WEB', f'4321 {WEB_TOKEN}')
+    monkeypatch.setenv('PAX_RELAUNCH_WEB', f'4321 {WEB_TOKEN}')
     cli_module.run()
     [call] = calls
     assert (call['port'], call['token'], call['restart']) == (0, WEB_TOKEN, WebHandoff(port=4321, token=WEB_TOKEN))
@@ -1422,6 +1426,7 @@ def test_cli_hands_the_web_ui_to_the_new_build(tmp_path: Path, monkeypatch: pyte
         's',
     ]
     assert WEB_TOKEN not in ' '.join(argv)
+    assert 'PAX_RELAUNCH_WEB' not in os.environ
     assert os.environ['CLAI_RELAUNCH_WEB'] == f'4321 {WEB_TOKEN}'
 
 
@@ -1532,6 +1537,24 @@ def test_a_terminal_session_serves_the_handed_over_web_ui(
     monkeypatch.setattr(app, 'chat', chat)
     cli_module.run()
     assert calls[0]['web'] == handoff
+
+
+def test_relaunch_web_prefers_pax_over_legacy_clai_and_pops_both(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr('sys.argv', ['pax', '--database', str(tmp_path / 'c.db'), '-m', 'test'])
+    monkeypatch.setenv('PAX_RELAUNCH_WEB', f'5555 {WEB_TOKEN}')
+    monkeypatch.setenv('CLAI_RELAUNCH_WEB', f'4321 {WEB_TOKEN}')
+    calls: list[dict[str, object]] = []
+
+    async def chat(*args: object, **kwargs: object) -> None:
+        calls.append(kwargs)
+        assert 'PAX_RELAUNCH_WEB' not in os.environ
+        assert 'CLAI_RELAUNCH_WEB' not in os.environ
+
+    monkeypatch.setattr(app, 'chat', chat)
+    cli_module.run()
+    assert calls[0]['web'] == WebHandoff(port=5555, token=WEB_TOKEN)
 
 
 async def test_shell_exits_after_an_install(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

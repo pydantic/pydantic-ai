@@ -248,7 +248,11 @@ class Coder(CombinedCapability[AgentDepsT]):
     its working directory: attach `LocalWorkspace('.')` (or `WindowsWorkspace('.')`
     on Windows) for a local checkout, or a sandbox provider's capability for
     untrusted work, alongside `Coder()`. A run without a workspace fails at its
-    start. Commands are unrestricted and can outlive runs.
+    start. Only the file tools stay inside the workspace root (unless
+    `unrestricted_filesystem=True`); `shell` commands are unrestricted, not
+    confined to the workspace root, and can outlive runs. When you need
+    confinement, use a sandbox workspace for isolation, `Permissions` to gate
+    `shell` calls, or `FileSystem` without `Shell`.
 
     Args:
         workspace: Deprecated and ignored; attach a workspace capability instead.

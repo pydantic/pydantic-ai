@@ -124,7 +124,7 @@ class Shell:
         self.session.on_delete = self.plugin.dispatch
 
     async def start(self) -> None:
-        await self.plugin.dispatch(SessionStart(agent=Agent(TestModel()), settings=Settings()))
+        await self.plugin.dispatch(SessionStart(agent=Agent(TestModel())))
 
     async def draw(self, event: AgentStreamEvent) -> None:
         renderable = self.plugin.plugin.render(event)
@@ -627,7 +627,7 @@ async def test_the_disabled_builtin_adds_no_tools(tmp_path: Path) -> None:
         store=store,
         console=Console(file=io.StringIO()),
         commands=Commands(),
-        session_start=lambda: SessionStart(agent=Agent(TestModel()), settings=store.load()),
+        session_start=lambda: SessionStart(agent=Agent(TestModel())),
         builtin=(planning,),
     )
     script = Script()

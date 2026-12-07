@@ -523,6 +523,8 @@ Authentication with AWS Bedrock uses standard AWS credentials. See the [Bedrock 
 
 Ensure your AWS account has access to the Bedrock embedding models you want to use. See [AWS Bedrock model access](https://docs.aws.amazon.com/bedrock/latest/userguide/model-access.html) for details.
 
+boto3 retries a failed request as its client is [configured to](models/bedrock.md#configuring-retries), and starts no further retry once the request is cancelled.
+
 #### Basic Usage
 
 ```python {title="bedrock_embeddings.py" test="skip"}
@@ -647,6 +649,8 @@ embedder = Embedder(
     settings=BedrockEmbeddingSettings(bedrock_max_concurrency=2),
 )
 ```
+
+When a request fails, the requests already sent still finish, and those still waiting for a slot aren't sent. The call then raises that failure. When several requests failed, it raises the first [`ModelAPIError`][pydantic_ai.exceptions.ModelAPIError] among them, with all the failures in an `ExceptionGroup` as its `__context__`, or that `ExceptionGroup` itself when none of them is a `ModelAPIError`.
 
 #### Regional Prefixes (Cross-Region Inference)
 
