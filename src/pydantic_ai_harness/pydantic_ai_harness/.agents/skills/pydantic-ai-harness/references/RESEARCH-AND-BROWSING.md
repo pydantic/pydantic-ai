@@ -81,7 +81,7 @@ Gotchas:
   `ToolOutputLimits()`. The search capability goes on the delegate that searches (see the Exa
   example below).
 - `researcher_agent` (`pydantic_ai_harness.researcher`) is a model-less `Agent` for CLIs:
-  `uvx --with 'pydantic-ai-harness[researcher]' clai -a pydantic_ai_harness.researcher:researcher_agent -m <model>`.
+  `uvx --with 'pydantic-ai-harness[researcher]' pydantic-ai-pax --agent pydantic_ai_harness.researcher:researcher_agent -m <model>`.
 - For typed findings, give the agent an `output_type`; for parallel fan-out, add `DynamicWorkflow`.
 
 ## ExaSearch and ExaAgent

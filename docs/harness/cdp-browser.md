@@ -106,13 +106,13 @@ The tool allows three retries in a row, since CDP mistakes are common and the mo
 | `allowed_domains` | `None` | Egress allowlist for navigation and data requests; `None` allows every public host (see [Egress](#egress-and-ssrf)). |
 | `block_private_addresses` | `True` | Refuse private, loopback, link-local and other reserved addresses, written as an IP or reached through a hostname that resolves to one. |
 | `policy` | `None` | Full `EgressPolicy`, for rules the two shorthands cannot express. Mutually exclusive with them. |
-| `overlay` | `False` | Show a cursor and a labelled box where each command acts, for a person watching; needs `headless=False` (see [Overlay](#overlay)). |
-| `driver` | `None` | A decision model, or a `CDPDriver`, that adds the `browser_drive` tool (see [Driving toward a goal](#driving-toward-a-goal)). |
+| `overlay` | `False` | Draw a cursor and labelled box on each action for a viewer; requires `headless=False` (see [Overlay](#overlay)). |
+| `driver` | `None` | Decision model or `CDPDriver` that adds `browser_drive` (see [Driving toward a goal](#driving-toward-a-goal)). |
 
 ## Driving toward a goal
 
-Pass `driver` a decision model, or a `CDPDriver` to set its other models and limits, and the agent gets a second
-tool, `browser_drive(goal, url, max_steps)`, next to `browser_cdp`:
+Pass `driver` a decision model (or a `CDPDriver` to configure its models and limits) to add
+`browser_drive(goal, url, max_steps)` next to `browser_cdp`:
 
 ```python {test="skip"}
 from pydantic_ai import Agent
@@ -124,40 +124,39 @@ agent = Agent(
 )
 ```
 
-Each step reads the page's visible text and interactive controls, and the decision model picks one action: click, type
-into a field, choose an option, scroll, press Enter, or stop as done or stuck. The action runs over CDP on the same tab,
-under the same egress policy, as `browser_cdp`, and a `browser_cdp` call waits while a `browser_drive` is running. A
-`url` passed to `browser_drive` gets the same navigation check as `Page.navigate` through `browser_cdp`.
+Each step reads visible page text and interactive controls, and the decision model picks one action: click, type, choose
+an option, scroll, press Enter, or stop (`done` or `stuck`). Actions run over CDP on the same tab and egress policy as
+`browser_cdp`; `browser_cdp` waits while `browser_drive` runs. A `url` argument gets the same navigation check as
+`Page.navigate`.
 
-`browser_drive` sends its own fixed set of commands whatever `allowed_methods` lists: `Page.getFrameTree`,
+`browser_drive` sends a fixed command set regardless of `allowed_methods`: `Page.getFrameTree`,
 `Page.createIsolatedWorld`, `Page.navigate`, `Page.stopLoading`, `Page.handleJavaScriptDialog`,
-`Runtime.callFunctionOn`, `Runtime.terminateExecution`, `Input.dispatchMouseEvent`, `Input.dispatchKeyEvent` and
-`Input.insertText`. Its models choose only among the actions those commands implement.
+`Runtime.callFunctionOn`, `Runtime.terminateExecution`, `Input.dispatchMouseEvent`, `Input.dispatchKeyEvent`, and
+`Input.insertText`. Its models choose only among actions those commands implement.
 
-A language model is asked only to write the text for a field, and to choose between close candidates when the decision
-model reports it is unsure. `text_model` and `tiebreak_model` default to the run's own model, which then gets the run's
-model settings. Unsure means the top choice's probability is under `tiebreak_below` (0.5), or leads the runner-up by
-less than `tiebreak_margin` (0.2); calibrate both for the decision model you use. While `browser_drive` runs, an `alert`
-is accepted, the decision model answers `confirm` and `beforeunload` dialogs, and any other dialog is dismissed.
+A language model is called only to write the text for a field, and to pick between close candidates when the decision
+model is unsure (top probability under `tiebreak_below`, default `0.5`, or a lead over the runner-up under
+`tiebreak_margin`, default `0.2`; calibrate both for your decision model). `text_model` and `tiebreak_model` default to
+the run's model with its model settings. During a drive, `alert` is accepted, the decision model answers `confirm` and
+`beforeunload`, and other dialogs are dismissed.
 
-`browser_drive` returns a report: how it ended (`done`, `stuck`, `max_steps` or `error`), the steps it took, and the
-page text, cut to `max_page_chars`. A control it cannot click or fill is noted in the steps and the drive goes on. A
-browser or model error ends it with an `error` report instead of failing the run, while a `UserError`, such as an
-unknown model name, fails the run. `CDPDriver.max_steps` (1 to 40) caps every call: the model can ask for fewer steps,
-not more. Every model request counts toward the run's usage and request limit, and the drive stops as `stuck` when the
-limit leaves no room for another request plus the one the outer model needs to read the report.
+`browser_drive` returns a report with its status (`done`, `stuck`, `max_steps`, or `error`), steps taken, and page text
+cut to `max_page_chars`. Unclickable or unfillable controls are noted and the drive continues. Browser or model errors
+return an `error` report; a `UserError` (such as an unknown model name) fails the run. `CDPDriver.max_steps` (1 to 40)
+caps every call (the model can ask for fewer steps, not more). Every model request counts toward run usage and request
+limits; the drive stops as `stuck` when the limit leaves no room for another request plus the outer model's request to
+read the report.
 
-Page text and control labels are untrusted. The driver's instructions tell its models to treat them as data, but a page
-can still influence what they pick, as it can for any model that reads it.
+Page text and control labels are untrusted. Instructions tell driver models to treat them as data, but a page can still
+influence what they pick.
 
 ## Overlay
 
-`overlay=True` adds a script to every page of the tab that moves a cursor to where each command acts and draws a
-labelled box around the element, pausing each interaction briefly so a person watching can follow it. It needs
-`headless=False`: with a headless browser it raises `UserError`, since nobody could see it. It is hidden while
-`Page.captureScreenshot` runs, so screenshots do not show it. The script runs in the page, so the page's own scripts can
-see it. The overlay sends its own commands whatever `allowed_methods` lists: `Page.addScriptToEvaluateOnNewDocument`,
-`Runtime.evaluate` and `DOM.getContentQuads`.
+`overlay=True` injects a page script that moves a cursor to each action, draws a labelled box around the element, and
+pauses briefly for a viewer. It requires `headless=False` (headless raises `UserError`) and hides during
+`Page.captureScreenshot` so screenshots stay clean. Because it runs in the page, page scripts can see it. The overlay
+sends its own commands regardless of `allowed_methods`: `Page.addScriptToEvaluateOnNewDocument`, `Runtime.evaluate`, and
+`DOM.getContentQuads`.
 
 ## Keeping a profile
 
@@ -255,30 +254,27 @@ not used.
 
 ## Lifecycle
 
-When eager (the default, `defer_loading=False`), Chrome launches when the run starts, before the first model request,
-and the run fails if it cannot start; unlike Playwright Browser, an eager run that never calls the tool still launches
-one. When deferred (`defer_loading=True`), Chrome launches lazily on the first `browser_cdp` call instead, so runs that
-never load or use the capability start no browser, and a launch failure is returned to the model as a retry rather than
-failing the run. In both modes, when the run ends, Chrome is asked to close, its process group is killed, and a
-throwaway profile directory is removed once Chrome's processes release it. Concurrent runs each get their own
-Chrome, unless they share a `user_data_dir` (see [Keeping a profile](#keeping-a-profile)).
+With `defer_loading=False` (default), Chrome launches at run start before the first model request and fails the run if
+it cannot start; unlike Playwright Browser, runs that never call the tool still launch Chrome. With
+`defer_loading=True`, Chrome launches lazily on the first `browser_cdp` call, so runs that never load or use the
+capability start no browser, and a launch failure is returned to the model as a retry instead of failing the run. In
+both modes, when the run ends, Chrome is asked to close, its process group is killed, and a throwaway profile directory
+is removed once Chrome's processes release it. Concurrent runs each get their own Chrome, unless they share a
+`user_data_dir` (see [Keeping a profile](#keeping-a-profile)).
 
 An agent with a durability capability (such as [Temporal](../durable_execution/temporal.md)'s `TemporalDurability`) is
 rejected at construction, and so is wrapping the agent in a deprecated wrapper agent such as `TemporalAgent`: a live
 browser cannot survive activity replay or a worker restart.
 
-`browser_cdp` adds no spans of its own: Core's tool-call spans record each `browser_cdp` call, with its arguments and
-result under the usual content settings. Requests the egress policy refuses get no span: Chrome reports them on its
-event stream outside any tool call, and a refused navigation already shows in its tool result as
-`net::ERR_BLOCKED_BY_CLIENT`.
+`browser_cdp` adds no spans: Core's tool-call spans record each call's arguments and result under the usual content
+settings. Refused egress requests get no span (Chrome reports them outside any tool call, and a refused navigation shows
+`net::ERR_BLOCKED_BY_CLIENT` in its tool result).
 
-Each `browser_drive` call is one `cdp_browser.drive` span, recording how it ended (`cdp_browser.drive.status`), the
-steps it took (`cdp_browser.drive.steps`) and its step limit (`cdp_browser.drive.max_steps`), plus the goal
-(`cdp_browser.drive.goal`) when the run includes content. The model runs it makes, named `cdp_driver`,
-`cdp_driver_text`, `cdp_driver_tiebreak` and `cdp_driver_dialog`, are agent runs inside that span. They use the
-instrumentation settings of the run that called `browser_drive`, including its tracer provider and `include_content`,
-since they read page text and write field values. A run without instrumentation leaves them untraced, whatever
-`Agent.instrument_all()` says.
+Each `browser_drive` call emits a `cdp_browser.drive` span recording `cdp_browser.drive.status`,
+`cdp_browser.drive.steps`, `cdp_browser.drive.max_steps`, and `cdp_browser.drive.goal` (when the run includes content).
+Its nested model runs (`cdp_driver`, `cdp_driver_text`, `cdp_driver_tiebreak`, `cdp_driver_dialog`) run inside that span
+using the calling run's instrumentation settings (tracer provider and `include_content`), since they read page text and
+write field values. An uninstrumented run leaves them untraced regardless of `Agent.instrument_all()`.
 
 ## Choosing a browser capability
 
