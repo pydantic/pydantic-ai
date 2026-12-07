@@ -150,9 +150,7 @@ async def test_navigate_applies_policy_to_each_url(
             "document.body.append(Object.assign(document.createElement('iframe'), {src: target}))", id='frame'
         ),
         pytest.param('window.open(target)', id='new-tab'),
-        pytest.param(
-            "new Worker('/s.js?body=' + encodeURIComponent(`fetch(${JSON.stringify(target)})`))", id='script-context'
-        ),
+        pytest.param("new Worker('/s.js?body=' + encodeURIComponent(`fetch(${JSON.stringify(target)})`))", id='script'),
     ],
 )
 async def test_page_requests_apply_policy_to_each_url(
@@ -174,12 +172,12 @@ async def test_page_requests_apply_policy_to_each_url(
     [
         pytest.param("new Worker('/s.js?body=' + code)", 1, id='direct'),
         pytest.param(
-            "new Worker('/s.js?body=' + encodeURIComponent(`new Worker('/s.js?body=${code}')`))", 2, id='nested'
+            "new Worker('/s.js?body=' + encodeURIComponent(`new Worker('/s.js?body=${code}')`))", 2, id='second-level'
         ),
-        pytest.param("new SharedWorker('/s.js?body=' + code)", 0, id='shared'),
+        pytest.param("new SharedWorker('/s.js?body=' + code)", 0, id='cross-tab'),
     ],
 )
-async def test_script_contexts_open_no_refused_socket(
+async def test_page_scripts_open_no_refused_socket(
     script: str, loaded: int, policy: EgressPolicy, server: _Server, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     origin, _ = _urls(server, 307)
@@ -199,9 +197,9 @@ async def test_script_contexts_open_no_refused_socket(
 _RULES = {'source': 'list', 'eagerness': 'immediate'}
 
 
-@pytest.mark.parametrize('action', ['prefetch', 'prerender'])
-@pytest.mark.parametrize('placement', ['markup', 'script', 'shadow', 'header'])
-async def test_page_rules_load_no_refused_url(
+@pytest.mark.parametrize('action', [pytest.param('prefetch', id='fetched'), pytest.param('prerender', id='rendered')])
+@pytest.mark.parametrize('placement', ['markup', 'script', pytest.param('shadow', id='component'), 'header'])
+async def test_page_content_loads_no_refused_url(
     action: str, placement: str, policy: EgressPolicy, server: _Server, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     origin, _ = _urls(server, 307)

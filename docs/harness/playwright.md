@@ -554,8 +554,7 @@ permitted site's identity-provider and payment steps live in frames. The
 private-address block ignores that split entirely: it applies to every frame and
 every resource type. WebSocket connections, which a network route never sees, get
 their own guard, applying the same policy the table above describes. The policy
-decides on every URL the browser loads over HTTP, including each one a server
-redirects to. A [`refuse` override](#rules-the-two-fields-cannot-express) is
+also decides on the URLs a server redirects to, apart from the gaps listed below. A [`refuse` override](#rules-the-two-fields-cannot-express) is
 enforced the same way, even with no other restriction set.
 
 Some page APIs open connections or send requests that neither guard sees: WebRTC
@@ -568,8 +567,9 @@ speculation rules. A session with nothing to enforce keeps them all.
 These paths stay outside the policy:
 
 - **Tabs a page opens.** A worker such a tab starts before the session attaches to
-  it keeps these APIs. In a browser reached over `cdp_url`, a request from a frame
-  the tab creates in that time is not checked beyond its first URL.
+  it keeps these APIs. In a browser reached over `cdp_url`, the requests of a frame
+  the tab creates in that time get only the route guard, which sees the first URL
+  of each.
 - **Sandboxed iframes Chromium isolates.** The full Chromium binary runs a
   sandboxed iframe in a process of its own and gives it `WebTransport` back. This
   affects `headless=False` and `cdp_url` browsers, not the default headless
@@ -595,7 +595,8 @@ still refused until you opt out of `block_private_addresses`.
 
 Enforcement is at two layers: a network route guard aborts a refused request
 before it leaves (covering clicks, `execute_js`, and history moves, not just
-`navigate`), and `get_text`, `snapshot`, `screenshot` and the tools that act on the page re-check the resulting URL and bounces to
+`navigate`), and `get_text`,
+`snapshot`, `screenshot` and the tools that act on the page re-check the resulting URL and bounces to
 `about:blank` so disallowed content never reaches the model. Service workers are
 blocked in a new browser context so their traffic cannot slip past the route
 guard; [Reusing the default context](#reusing-the-default-context) covers what an

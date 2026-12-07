@@ -5948,6 +5948,7 @@ class TestBrowserWideRequestCheck:
     ) -> None:
         async with _cdp_browser(monkeypatch) as (_, browser):
             await browser.cdp.emit('Fetch.requestPaused', _paused(url))
+            await browser.cdp.emit('Fetch.requestPaused', _paused(url, resource_type='Document'))
 
         assert browser.cdp.sent[-1][0] == method
 
@@ -6021,7 +6022,7 @@ class TestBrowserWideRequestCheck:
 
         assert len(browser.contexts[0].cdp_sessions) == 2
 
-    async def test_a_refuse_override_installs_the_guards(self) -> None:
+    async def test_a_refuse_override_counts_as_enforced(self) -> None:
         class Refusing(toolset_module.EgressPolicy):
             def refuse(self, request: toolset_module.EgressRequest) -> str | None:
                 return None  # pragma: no cover
@@ -6035,7 +6036,13 @@ class TestBrowserWideRequestCheck:
 
         assert str(await read()).startswith(f'Error: {tool} reached a')
 
-    async def test_a_session_with_nothing_to_enforce_tracks_no_popup(self, monkeypatch: pytest.MonkeyPatch) -> None:
+    async def test_read_tools_leave_the_page_alone_with_nothing_to_enforce(self) -> None:
+        page = _FakePage(url='http://127.0.0.1/')
+        result = await _toolset(page, block_private_addresses=False).get_text()
+
+        assert result == 'Hello body'
+
+    async def test_a_popup_with_nothing_to_enforce_opens_no_cdp_session(self, monkeypatch: pytest.MonkeyPatch) -> None:
         page = _FakePage()
         cm = _install_fake_driver(monkeypatch, page)
         policy = toolset_module.EgressPolicy(block_private_addresses=False)
