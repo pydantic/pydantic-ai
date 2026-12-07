@@ -316,7 +316,7 @@ With [`OpenAIChatModel`](#chat-completions-api), use [`OpenAIChatModelSettings`]
 
 ### Safety identifier
 
-OpenAI uses a [safety identifier](https://developers.openai.com/api/docs/guides/safety-best-practices#implement-safety-identifiers) to detect end users who may be violating its usage policies. Set it with [`openai_safety_identifier`][pydantic_ai.models.openai.OpenAIChatModelSettings.openai_safety_identifier] on both the Responses and Chat Completions APIs; nothing is sent when it is unset. Pass a keyed hash of the end user's ID, such as an HMAC, so that no identifying information reaches OpenAI: a plain hash of a username or email address can be reversed by hashing likely values. To send it for a run's [`user_id`](../agent.md#run-user-id), which Pydantic AI never sends itself, build it in [dynamic model settings](../agent.md#dynamic-model-settings):
+OpenAI uses a [safety identifier](https://developers.openai.com/api/docs/guides/safety-best-practices#implement-safety-identifiers) to detect end users who may be violating its usage policies. Set it with [`openai_safety_identifier`][pydantic_ai.models.openai.OpenAIChatModelSettings.openai_safety_identifier] on both the Responses and Chat Completions APIs; nothing is sent when it is unset. Pass a keyed hash of the end user's ID, such as an HMAC, so that no identifying information reaches OpenAI: a plain hash of a username or email address can be reversed by hashing likely values. To send it for a run's [`user_id`](../agent.md#run-user-id), which Pydantic AI doesn't add to requests itself, build it in [dynamic model settings](../agent.md#dynamic-model-settings):
 
 ```python {title="run_user_id_provider.py"}
 import hmac
