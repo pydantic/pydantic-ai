@@ -88,6 +88,7 @@ from pydantic_ai_harness.experimental.acp._serialize import (
 )
 from pydantic_ai_harness.experimental.acp._session import SessionState
 from pydantic_ai_harness.file_system import FILE_SYSTEM_TOOL_NAMES, FileSystemToolset, FileWrittenEvent
+from pydantic_ai_harness.permissions import PermissionRule, Permissions
 from pydantic_ai_harness.shell import SHELL_TOOL_NAMES
 from tests.harness.experimental.acp._acp_clients import (
     RecordingClient,
@@ -214,8 +215,12 @@ def _calls_tool_each_turn(*deltas: DeltaToolCall) -> FunctionModel:
     return FunctionModel(stream_function=stream)
 
 
-def _approval_agent(executed: list[str]) -> Agent[None, str]:
-    agent = Agent(_calls_tool_each_turn(DeltaToolCall(name='delete_file', json_args='{"path": "x"}')))
+def _approval_agent(executed: list[str], *capabilities: AbstractCapability[None]) -> Agent[None, str]:
+    agent = Agent(
+        _calls_tool_each_turn(DeltaToolCall(name='delete_file', json_args='{"path": "x"}')),
+        deps_type=type(None),
+        capabilities=list(capabilities),
+    )
 
     @agent.tool_plain(requires_approval=True)
     def delete_file(path: str) -> str:
@@ -1294,6 +1299,20 @@ class TestPermission:
 
         # The client is asked exactly once; the second turn auto-approves.
         assert len(client.permission_requests) == 1
+        assert executed == ['x', 'x']
+
+    async def test_a_call_only_a_person_may_approve_runs_on_the_clients_answer_and_is_asked_each_time(self) -> None:
+        """The client's answer is recorded as the person's, and "Always allow" doesn't cover a `person_only` call."""
+        executed: list[str] = []
+        managed = Permissions[None](managed_rules=[PermissionRule('ask', tools=['delete_file'])])
+        adapter: PydanticAIACPAgent[None, str] = PydanticAIACPAgent(_approval_agent(executed, managed))
+        client = FakeClient(decider=lambda _call: 'allow_always')
+        session_id = await _start(adapter, client)
+
+        await adapter.prompt(prompt=[acp.text_block('delete')], session_id=session_id)
+        await adapter.prompt(prompt=[acp.text_block('delete again')], session_id=session_id)
+
+        assert len(client.permission_requests) == 2
         assert executed == ['x', 'x']
 
     async def test_reject_always_skips_the_prompt_on_later_turns(self) -> None:

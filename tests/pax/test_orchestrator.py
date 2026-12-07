@@ -42,6 +42,7 @@ from pydantic_ai_pax.builtin_plugins.web.client import SessionView, WaitOutcome
 from pydantic_ai_pax.builtin_plugins.web.local_client import LocalClient
 from pydantic_ai_pax.builtin_plugins.web.orchestrator import Orchestrator
 from pydantic_ai_pax.builtin_plugins.web.protocol import (
+    ApprovalInfo,
     DialogOpened,
     Item,
     ItemAdded,
@@ -50,6 +51,7 @@ from pydantic_ai_pax.builtin_plugins.web.protocol import (
     OrchestratorEvent,
     OrchestratorMessage,
     QuestionAsked,
+    Questions,
     ServerMessage,
     SessionsChanged,
     Snapshot,
@@ -863,3 +865,38 @@ async def test_the_workspace_session_is_the_users_too(
         with anyio.fail_after(10):
             await switched.wait()
         assert (await tools.workspaces().get(workspace)).conversation == current
+
+
+async def test_session_answer_leaves_an_approval_only_a_person_may_give_to_the_user(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A prompt-injected orchestrator must not approve a change only the user may approve, such as to Pax's settings."""
+    answered: list[str] = []
+
+    class Client:
+        async def answer(self, request_id: str, answers: Sequence[AskUserAnswer] | None) -> None:
+            answered.append(request_id)
+
+    view = SessionView(Client())  # pyright: ignore[reportArgumentType]
+    view.questions = {
+        name: Questions(
+            id=name,
+            questions=[],
+            approval=ApprovalInfo(
+                tool='run_command', action='command', subject='x', reason='r', person_only=name == 'held'
+            ),
+        )
+        for name in ('held', 'plain')
+    }
+    tools = WorkspaceTools.__new__(WorkspaceTools)
+
+    async def view_of(workspace_id: str, *, start: bool = False) -> SessionView:
+        return view
+
+    monkeypatch.setattr(tools, 'view', view_of)
+    assert (
+        await tools.session_answer('w', 'held')
+        == "Only the user may answer request 'held': ask them to, in workspace w."
+    )
+    assert await tools.session_answer('w', 'plain') == 'Answered. Wait with `session_wait`.'
+    assert answered == ['plain']

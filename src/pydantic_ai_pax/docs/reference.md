@@ -2451,16 +2451,17 @@ not the filesystem the file tools act on there.
   replace the content of.
 - **Read-only:** `read_file` registered but `write_file` missing, `read_only`,
   `read_only_patterns` set, a `ToolGuardrail`, `ToolCallJudge`, or `Permissions`
-  ask/deny rule (without a `command` filter) that checks or hides `write_file`,
+  ask/deny rule, managed or not (without a `command` filter), that checks or hides `write_file`,
   `edit_file`, `create_directory`, `shell`, or `run_code`, or an
   `.approval_required()` wrapper gating one of those writing tools without
   `read_file`. Any bound `Permissions` in `read-only` mode (the session's,
   the agent's own, or a plugin's) also mounts it read-only for that run, and so does
   one with protected paths outside `full`, such as the session's under `auto`,
-  since `pathlib` could change Pax's settings without asking.
+  since `pathlib` could change Pax's settings without asking, and one whose
+  `max_mode` is a function, which could tighten it before the turn ends.
 - **Not mounted:** no `read_file`, `allowed_patterns` or `denied_patterns`, a
-  `ToolGuardrail`, `ToolCallJudge`, or `Permissions` ask/deny rule (without a
-  `command` filter) that may check or hide `read_file`, an `.approval_required()`
+  `ToolGuardrail`, `ToolCallJudge`, or `Permissions` ask/deny rule, managed or
+  not (without a `command` filter), that may check or hide `read_file`, an `.approval_required()`
   wrapper around a toolset containing `read_file`, no `FileSystem`, more than
   one, a supplied agent that does not expose its capabilities, or a plugin that
   adds a capability function or `DynamicCapability` (which could supply one at
@@ -2477,7 +2478,9 @@ not the filesystem the file tools act on there.
 While the model writes:
 
 - **Eager execution** runs each complete statement as soon as it has streamed,
-  so a slow `shell` build or test starts before the snippet is finished.
+  so a slow `shell` build or test starts before the snippet is finished. A
+  managed `Permissions` ask or deny rule that may select `run_code` turns it
+  and speculation off, so no nested call runs before `run_code` is checked.
 - **Speculation**, only while its switch is on, starts `list_files`, `read_file`, `grep`,
   `search_pax_docs`, and `read_pax_docs` calls whose arguments are all literals the
   moment their line has streamed. Only these

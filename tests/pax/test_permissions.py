@@ -27,6 +27,7 @@ from pydantic_ai_harness.permissions import (
     PermissionDecision,
     PermissionMode as HarnessPermissionMode,
     PermissionRequest,
+    approved_by,
 )
 from pydantic_ai_harness.shell import Shell
 from pydantic_ai_harness.sub_agents import SubAgents
@@ -818,4 +819,5 @@ async def test_ask_call_approvals_leaves_the_calls_permissions_holds_to_it() -> 
     results = await ask_call_approvals(requests, approve)
     assert results is not None and asked == ['plain']
     assert list(results.approvals) == ['plain']
+    assert approved_by(results.metadata['plain']) == 'person'
     assert await ask_call_approvals(DeferredToolRequests(approvals=[held], metadata=requests.metadata), approve) is None

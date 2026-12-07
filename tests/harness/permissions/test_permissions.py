@@ -1,16 +1,15 @@
-"""Tests for `Permissions`, its `protected_paths` and `protected_commands` included."""
+"""Tests for `Permissions`, its `protected_paths` and `protected_commands`, `max_mode` and `managed_rules` included."""
 
 from __future__ import annotations
 
 import glob
-import importlib.util
 import re
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from pathlib import Path
-from unittest.mock import MagicMock
 
 import pytest
+from inline_snapshot import snapshot
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
@@ -58,11 +57,17 @@ from pydantic_ai_harness.permissions import (
     PermissionVerdict,
     RememberedApproval,
     approval_ask,
+    approval_metadata,
+    approved_by,
     ask_permissions,
     permission_requests,
 )
 from pydantic_ai_harness.shell import Shell
 from pydantic_ai_harness.sub_agents import SubAgents
+
+UNRECORDED = (
+    "Only a person may approve this call, and its approval doesn't record that a person gave it, so it did not run."
+)
 
 
 def _calls(*calls: tuple[str, Mapping[str, object]]) -> FunctionModel:
@@ -93,23 +98,32 @@ def _return_metadata(messages: list[ModelMessage]) -> list[object]:
 
 
 class _Person:
-    """Answers each request with the next decision, and keeps what it was asked."""
+    """Answers each request with the next decision, repeating the last, and keeps what it was asked.
+
+    Without decisions it refuses every request.
+    """
 
     def __init__(self, *decisions: PermissionDecision) -> None:
-        self.decisions = list(decisions)
+        self.decisions = list(decisions) or [PermissionDecision(approved=False)]
         self.asked: list[PermissionRequest] = []
 
     async def __call__(self, request: PermissionRequest) -> PermissionDecision:
         self.asked.append(request)
-        return self.decisions.pop(0)
+        return self.decisions.pop(0) if len(self.decisions) > 1 else self.decisions[0]
 
 
 def _agent(
     tmp_path: Path,
     model: FunctionModel,
-    mode: PermissionMode | Callable[[RunContext[None]], PermissionMode],
+    mode: PermissionMode | Callable[[RunContext[None]], PermissionMode] = 'full',
     person: _Person | None = None,
+    *,
+    permissions: Permissions[None] | None = None,
+    extra: Sequence[AbstractCapability[None]] = (),
 ) -> Agent[None, str | DeferredToolRequests]:
+    """An agent with a workspace, files and a shell, under `permissions` or else `mode`, then `extra`, then `person`."""
+    if permissions is None:
+        permissions = Permissions[None](mode)
     handler = [] if person is None else [HandleDeferredToolCalls[None](approval_ask(person))]
     return Agent[None, 'str | DeferredToolRequests'](
         model,
@@ -119,7 +133,8 @@ def _agent(
             LocalWorkspace(tmp_path),
             FileSystem(),
             Shell(denied_commands=[]),
-            Permissions(mode),
+            permissions,
+            *extra,
             *handler,
         ],
     )
@@ -427,7 +442,7 @@ class TestPermissions:
 
     async def test_remember_inside_durable_execution_ignores_calls_it_does_not_hold(self) -> None:
         async def approve_remembering(ctx: RunContext[None], requests: DeferredToolRequests) -> DeferredToolResults:
-            remember = {'permissions': {'remember': True}}
+            remember = approval_metadata('person', remember=True)
             return DeferredToolResults(
                 approvals={call.tool_call_id: ToolApproved() for call in requests.approvals},
                 metadata={call.tool_call_id: remember for call in requests.approvals},
@@ -483,6 +498,13 @@ def _run_command(command: str) -> str:
 
 _SHELL_TOOL = Tool(
     _run_command, name='run_command', metadata={'code_arg_language': 'shell', 'code_arg_name': 'command'}
+)
+
+_SHELL_TOOL_REQUIRING_APPROVAL = Tool(
+    _run_command,
+    name='run_command',
+    requires_approval=True,
+    metadata={'code_arg_language': 'shell', 'code_arg_name': 'command'},
 )
 
 _RULES = [
@@ -960,6 +982,43 @@ class TestProtectedPaths:
         person = await _protected_run(tmp_path, ('write_file', {'path': 'link/settings.json', 'content': 'x'}))
         assert [asked.subject for asked in person.asked] == ['link/settings.json']
 
+    @pytest.mark.parametrize('sequential', [False, True])
+    async def test_a_link_made_earlier_in_the_same_response_asks(self, tmp_path: Path, sequential: bool) -> None:
+        """Core validates every call in a response before running any, so the write is checked again when it runs."""
+        (tmp_path / '.pax').mkdir()
+
+        def make_link() -> str:
+            (tmp_path / 'link').symlink_to('.pax')
+            return 'linked'
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if len(messages) > 1:
+                return ModelResponse(parts=[TextPart('done')])
+            return ModelResponse(
+                parts=[
+                    ToolCallPart('make_link', {}, tool_call_id='link'),
+                    ToolCallPart('write_file', {'path': 'link/settings.json', 'content': 'x'}, tool_call_id='write'),
+                ]
+            )
+
+        person = _Denier()
+        agent = Agent[None, 'str | DeferredToolRequests'](
+            FunctionModel(respond),
+            deps_type=type(None),
+            output_type=[str, DeferredToolRequests],
+            toolsets=[FunctionToolset([make_link], sequential=sequential)],
+            capabilities=[
+                LocalWorkspace(tmp_path),
+                FileSystem(),
+                Permissions('auto', protected_paths=PROTECTED),
+                HandleDeferredToolCalls[None](approval_ask(person)),
+            ],
+        )
+        await agent.run('go')
+        assert (tmp_path / 'link').is_symlink()
+        assert [asked.subject for asked in person.asked] == ['link/settings.json']
+        assert not (tmp_path / '.pax' / 'settings.json').exists()
+
     async def test_other_writes_and_reads_run(self, tmp_path: Path) -> None:
         (tmp_path / '.pax').mkdir()
         (tmp_path / '.pax' / 'settings.json').write_text('{}')
@@ -1113,21 +1172,6 @@ async def _reviewer_approved_call(*capabilities: AbstractCapability[None]) -> Ru
     return ctx
 
 
-@pytest.fixture(scope='module')
-def prefect_key() -> Callable[[RunContext[None]], str | None] | None:
-    """The key Prefect caches a tool call under, from its `RunContext` and arguments; `None` without `prefect`.
-
-    `prefect` is heavy and only one check needs it, so it is imported here, before the test's event loop runs.
-    """
-    if importlib.util.find_spec('prefect') is None:  # pragma: lax no cover
-        return None
-    from pydantic_ai.durable_exec.prefect._cache_policies import PrefectAgentInputs
-
-    return lambda ctx: PrefectAgentInputs().compute_key(
-        task_ctx=MagicMock(), inputs={'ctx': ctx, 'args': {'command': 'echo x > notes.md'}}, flow_parameters={}
-    )
-
-
 class _DefersFirst(AbstractCapability[None]):
     """Defers every call from `after_tool_validate`, before `Permissions` sees it, without saying it is protected."""
 
@@ -1235,30 +1279,24 @@ class TestProtectedCallsDeferredBeforePermissions:
         [
             pytest.param([], id='no-permissions'),
             pytest.param([Permissions[None]('auto')], id='nothing-protected'),
+            pytest.param([Permissions[None]('auto', protected_paths=['.git/hooks/*'])], id='protected-paths'),
         ],
     )
-    async def test_without_protection_a_reviewer_approval_leaves_the_call_as_it_was(
-        self, permissions: list[AbstractCapability[None]], prefect_key: Callable[[RunContext[None]], str | None] | None
+    async def test_a_reviewer_approval_is_recorded_as_an_agents(
+        self, permissions: list[AbstractCapability[None]]
     ) -> None:
-        """No marker in its `tool_call_metadata`, so neither the tool nor a durable cache key sees a change."""
         seen = await _reviewer_approved_call(*permissions)
-        assert seen.tool_call_approved and seen.tool_call_metadata is None
-        if prefect_key is not None:  # pragma: no branch
-            assert prefect_key(seen) == prefect_key(replace(seen, tool_call_metadata=None))
+        assert seen.tool_call_approved and approved_by(seen.tool_call_metadata) == 'agent'
 
     @pytest.mark.parametrize(
-        'permissions',
-        [
-            pytest.param(Permissions[None]('auto', protected_paths=['.git/hooks/*']), id='protected-paths'),
-            pytest.param(Permissions[None]('auto', protected_commands=['pax config']), id='protected-commands'),
-            pytest.param(Permissions[None]('auto', protected_paths=['.git/hooks/*']).prefix_tools('p'), id='wrapped'),
-        ],
+        ('metadata', 'runs'),
+        [(approval_metadata('person'), True), ({}, False), (approval_metadata('agent'), False)],
+        ids=['person', 'unrecorded', 'agent'],
     )
-    async def test_with_protection_a_reviewer_approval_is_marked(self, permissions: AbstractCapability[None]) -> None:
-        seen = await _reviewer_approved_call(permissions)
-        assert seen.tool_call_metadata == {'approval_reviewer': {'approved': True}}
-
-    async def test_a_person_approval_on_resume_runs_it(self, tmp_path: Path) -> None:
+    async def test_only_a_persons_approval_on_resume_runs_it(
+        self, tmp_path: Path, metadata: dict[str, object], runs: bool
+    ) -> None:
+        """An agent's approval leaves the call held for a person; one that records no one refuses it."""
         ran: list[str] = []
         command = 'echo x > .pax/settings.json'
         agent = Agent[None, 'str | DeferredToolRequests'](
@@ -1271,11 +1309,13 @@ class TestProtectedCallsDeferredBeforePermissions:
         held = await agent.run('go')
         assert isinstance(held.output, DeferredToolRequests)
         assert [r.person_only for r in permission_requests(held.output)] == [True]
-        resumed = await agent.run(
-            message_history=held.all_messages(), deferred_tool_results=DeferredToolResults(approvals={'call0': True})
-        )
-        assert resumed.output == 'ran'
-        assert ran == [command]
+        results = DeferredToolResults(approvals={'call0': True}, metadata={'call0': metadata} if metadata else {})
+        resumed = await agent.run(message_history=held.all_messages(), deferred_tool_results=results)
+        assert ran == [command] * runs
+        if metadata.get('approval') == {'approved_by': 'agent', 'remember': False}:
+            assert isinstance(resumed.output, DeferredToolRequests)
+        else:
+            assert resumed.output == ('ran' if runs else UNRECORDED)
 
 
 class _Remembering:
@@ -1857,6 +1897,589 @@ class _NoRealpath:
 
     async def realpath(self, path: str) -> str:
         raise OSError('cannot follow')
+
+
+MODES: tuple[PermissionMode, ...] = ('full', 'auto', 'read-only')
+_LEVEL: dict[PermissionMode, int] = {'full': 0, 'auto': 1, 'read-only': 2}
+
+WRITE = ('write_file', {'path': 'notes.txt', 'content': 'x'})
+ECHO = ('run_command', {'command': 'echo hi'})
+DELETE = ('run_command', {'command': 'rm -rf doomed'})
+ASKED_FROM: dict[str, PermissionMode] = {'notes.txt': 'read-only', 'echo hi': 'read-only', 'rm -rf doomed': 'auto'}
+"""The least strict mode that asks about each call."""
+
+
+async def _approve_all(ctx: RunContext[None], requests: DeferredToolRequests) -> DeferredToolResults:
+    """Approve every call as the person."""
+    ids = [call.tool_call_id for call in requests.approvals]
+    return DeferredToolResults(
+        approvals={id: ToolApproved() for id in ids}, metadata={id: approval_metadata('person') for id in ids}
+    )
+
+
+def _returns(messages: list[ModelMessage]) -> list[ToolReturnPart]:
+    return [part for message in messages for part in message.parts if isinstance(part, ToolReturnPart)]
+
+
+def _approving_reviewer() -> ApprovalReviewer[None]:
+    """An `ApprovalReviewer` that approves whatever it reviews."""
+    return ApprovalReviewer[None](_safe_reviewer(), question='Could this call do harm?')
+
+
+async def _run(
+    tmp_path: Path,
+    *calls: tuple[str, Mapping[str, object]],
+    permissions: Permissions[None],
+    person: _Person | None = None,
+    extra: Sequence[AbstractCapability[None]] = (),
+) -> _Person:
+    """Run `calls` under `permissions`, asking `person`, who refuses every call unless given decisions."""
+    person = person or _Person()
+    agent = _agent(tmp_path, _calls(*calls), person=person, permissions=permissions, extra=extra)
+    await agent.run('go', conversation_id='c')
+    return person
+
+
+class TestMaxMode:
+    @pytest.mark.parametrize('max_mode', MODES)
+    @pytest.mark.parametrize('mode', MODES)
+    async def test_the_stricter_of_the_two_modes_asks(
+        self, tmp_path: Path, mode: PermissionMode, max_mode: PermissionMode
+    ) -> None:
+        """What `max_mode` asks about is for a person only; what only the person's own mode asks about isn't."""
+        person = await _run(tmp_path, WRITE, ECHO, DELETE, permissions=Permissions(mode, max_mode=max_mode))
+
+        effective = max(_LEVEL[mode], _LEVEL[max_mode])
+        assert [(asked.subject, asked.person_only) for asked in person.asked] == [
+            (subject, _LEVEL[max_mode] >= _LEVEL[least])
+            for subject, least in ASKED_FROM.items()
+            if effective >= _LEVEL[least]
+        ]
+
+    async def test_the_reason_names_the_maximum_mode(self, tmp_path: Path) -> None:
+        person = await _run(tmp_path, WRITE, ECHO, DELETE, permissions=Permissions('full', max_mode='read-only'))
+        assert [asked.reason for asked in person.asked] == [
+            "The maximum permission mode, 'read-only', asks before every file write.",
+            "The maximum permission mode, 'read-only', asks before every command.",
+            "The maximum permission mode, 'read-only', asks before every command.",
+        ]
+        person = await _run(tmp_path, DELETE, permissions=Permissions('full', max_mode='auto'))
+        assert [asked.reason for asked in person.asked] == [
+            "The maximum permission mode, 'auto', asks before commands that delete, push, install, or reach the "
+            'network.'
+        ]
+
+    async def test_mode_for_is_held_to_max_mode_and_a_function_is_read_on_every_call(self) -> None:
+        ceilings: list[PermissionMode] = ['auto', 'read-only', 'full']
+        permissions = Permissions[None]('full', max_mode=lambda ctx: ceilings[ctx.run_step - 1])
+        seen: list[PermissionMode] = []
+
+        def mode(ctx: RunContext[None]) -> str:
+            seen.append(permissions.mode_for(ctx))
+            return 'ok'
+
+        call: tuple[str, Mapping[str, object]] = ('mode', {})
+        agent = Agent[None, str](_calls(call, call, call), deps_type=type(None), tools=[Tool(mode, takes_ctx=True)])
+        await agent.run('go', capabilities=[permissions])
+        assert seen == ['auto', 'read-only', 'full']
+
+    async def test_mode_for_keeps_a_mode_stricter_than_max_mode(self) -> None:
+        permissions = Permissions[None]('read-only', max_mode='auto')
+        seen: list[PermissionMode] = []
+
+        def mode(ctx: RunContext[None]) -> str:
+            seen.append(permissions.mode_for(ctx))
+            return 'ok'
+
+        agent = Agent[None, str](_calls(('mode', {})), deps_type=type(None), tools=[Tool(mode, takes_ctx=True)])
+        await agent.run('go', capabilities=[permissions])
+        assert seen == ['read-only']
+
+    async def test_a_rules_ask_under_it_is_still_for_a_person_only(self, tmp_path: Path) -> None:
+        """The person's own ask rule doesn't turn the ceiling's hold into one a reviewer or memory may answer."""
+        agent = Agent[None, 'str | DeferredToolRequests'](
+            _calls(ECHO),
+            deps_type=type(None),
+            output_type=[str, DeferredToolRequests],
+            capabilities=[
+                LocalWorkspace(tmp_path),
+                Shell(denied_commands=[]),
+                Permissions('full', max_mode='read-only', rules=[PermissionRule('ask', command='echo')]),
+                _approving_reviewer(),
+            ],
+        )
+        held = await agent.run('go')
+        assert isinstance(held.output, DeferredToolRequests)
+        assert [(request.subject, request.person_only) for request in permission_requests(held.output)] == [
+            ('echo hi', True)
+        ]
+
+    async def test_a_function_is_read_on_every_gated_call(self, tmp_path: Path) -> None:
+        ceilings: list[PermissionMode] = ['full', 'read-only', 'full']
+        person = await _run(
+            tmp_path,
+            ('run_command', {'command': 'echo one'}),
+            ('run_command', {'command': 'echo two'}),
+            ('run_command', {'command': 'echo three'}),
+            permissions=Permissions('full', max_mode=lambda ctx: ceilings[ctx.run_step - 1]),
+            person=_Person(PermissionDecision(approved=True)),
+        )
+        assert [(asked.subject, asked.person_only) for asked in person.asked] == [('echo two', True)]
+
+    async def test_a_rules_allow_does_not_lift_a_call_over_it_and_a_managed_allow_does(self, tmp_path: Path) -> None:
+        allow = [PermissionRule[None]('allow', command='echo')]
+        person = await _run(tmp_path, ECHO, permissions=Permissions('full', max_mode='read-only', rules=allow))
+        assert [(asked.subject, asked.person_only) for asked in person.asked] == [('echo hi', True)]
+
+        person = await _run(tmp_path, ECHO, permissions=Permissions('full', max_mode='read-only', managed_rules=allow))
+        assert person.asked == []
+
+    async def test_a_managed_allow_does_not_loosen_the_persons_own_choices(self, tmp_path: Path) -> None:
+        managed = [PermissionRule[None]('allow', command='echo')]
+        stricter_mode = await _run(tmp_path, ECHO, permissions=Permissions('read-only', managed_rules=managed))
+        own_ask = await _run(
+            tmp_path,
+            ECHO,
+            permissions=Permissions(managed_rules=managed, rules=[PermissionRule('ask', command='echo')]),
+        )
+        assert [(asked.subject, asked.person_only) for asked in [*stricter_mode.asked, *own_ask.asked]] == [
+            ('echo hi', False),
+            ('echo hi', False),
+        ]
+
+        agent = Agent[None, str](
+            _calls(ECHO),
+            deps_type=type(None),
+            capabilities=[
+                LocalWorkspace(tmp_path),
+                Shell(denied_commands=[]),
+                Permissions(managed_rules=managed, rules=[PermissionRule('deny', command='echo')]),
+            ],
+        )
+        assert (await agent.run('go')).output.startswith('A permission rule denied this command')
+
+    async def test_protected_paths_ask_under_it_when_the_persons_mode_is_full(self, tmp_path: Path) -> None:
+        (tmp_path / '.pax').mkdir()
+        person = await _run(
+            tmp_path,
+            ('write_file', {'path': '.pax/settings.json', 'content': 'x'}),
+            permissions=Permissions('full', max_mode='auto', protected_paths=['.pax/*']),
+        )
+        assert [(asked.subject, asked.person_only) for asked in person.asked] == [('.pax/settings.json', True)]
+        assert not (tmp_path / '.pax' / 'settings.json').exists()
+
+    async def test_another_permissions_on_the_agent_cannot_loosen_it(self, tmp_path: Path) -> None:
+        """Each `Permissions` checks a call on its own, so a `'full'` one beside it changes nothing."""
+        person = await _run(
+            tmp_path, ECHO, permissions=Permissions('full', max_mode='read-only'), extra=[Permissions('full')]
+        )
+        assert [asked.subject for asked in person.asked] == ['echo hi']
+
+
+class TestManagedRules:
+    async def test_a_managed_deny_refuses_an_approved_call_whatever_the_rules_allow(self, tmp_path: Path) -> None:
+        (tmp_path / '.pax').mkdir()
+        agent = Agent[None, str](
+            _calls(('write_file', {'path': '.pax/settings.json', 'content': 'x'})),
+            deps_type=type(None),
+            capabilities=[
+                LocalWorkspace(tmp_path),
+                FileSystem(),
+                Permissions(
+                    'read-only',
+                    rules=[PermissionRule('allow', tools=['write_file'])],
+                    managed_rules=[PermissionRule('deny', tools=['write_file'], reason='Settings are managed.')],
+                    protected_paths=['.pax/*'],
+                ),
+                HandleDeferredToolCalls[None](handler=_approve_all),
+            ],
+        )
+        result = await agent.run('go')
+        assert result.output == (
+            'A managed permission rule denied this file write, so it did not run. Do not retry it. '
+            'Reason: Settings are managed.'
+        )
+        assert not (tmp_path / '.pax' / 'settings.json').exists()
+
+    @pytest.mark.parametrize(
+        'command',
+        ["sh -c 'touch made'", 'bash -c "touch made"', "echo 'x'; eval 'touch made'", 'sh -c "touch made; $(true)"'],
+    )
+    async def test_a_managed_deny_inside_quotes_is_still_a_deny(self, tmp_path: Path, command: str) -> None:
+        """A person's own deny matched only in quoted text asks, as it may be data; a managed one stays a deny."""
+        person = _Person(PermissionDecision(approved=True))
+        await _run(
+            tmp_path,
+            ('run_command', {'command': command}),
+            permissions=Permissions(managed_rules=[PermissionRule('deny', command='touch')]),
+            person=person,
+        )
+        assert person.asked == []
+        assert not (tmp_path / 'made').exists()
+
+    async def test_a_managed_deny_refuses_a_command_too_long_to_split(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A person's ask about an unsplit command could be approved without seeing the denied program in it.
+
+        The model is told the command was too long to check, not the reason of a deny it may not match.
+        """
+        monkeypatch.setattr('pydantic_ai_harness.permissions._rules.COMMAND_LIMIT', 8)
+        person = _Person(PermissionDecision(approved=True))
+        rule = PermissionRule[None]('deny', command='curl', reason='Use the corporate proxy.')
+        agent = _agent(
+            tmp_path,
+            _calls(('run_command', {'command': 'echo hi; touch made'})),
+            person=person,
+            permissions=Permissions(managed_rules=[rule]),
+        )
+        result = await agent.run('go', conversation_id='c')
+        assert person.asked == []
+        assert not (tmp_path / 'made').exists()
+        assert result.output == snapshot(
+            'A managed permission rule denied this command, so it did not run. Do not retry it. Reason: The command is too long to check against the managed deny rules; shorter commands can be checked.'
+        )
+
+    async def test_a_persons_deny_inside_quotes_still_asks(self, tmp_path: Path) -> None:
+        person = _Person(PermissionDecision(approved=True))
+        await _run(
+            tmp_path,
+            ('run_command', {'command': "sh -c 'touch made'"}),
+            permissions=Permissions(rules=[PermissionRule('deny', command='touch')]),
+            person=person,
+        )
+        assert [request.subject for request in person.asked] == ["sh -c 'touch made'"]
+        assert (tmp_path / 'made').exists()
+
+    async def test_every_deny_is_checked_before_a_managed_ask(self, tmp_path: Path) -> None:
+        """Approving a managed ask must not run a call the person's own rule denies."""
+        person = _Person(PermissionDecision(approved=True))
+        await _run(
+            tmp_path,
+            ECHO,
+            permissions=Permissions(
+                managed_rules=[PermissionRule('ask', command='echo')], rules=[PermissionRule('deny', command='echo')]
+            ),
+            person=person,
+        )
+        assert person.asked == []
+
+    async def test_a_managed_ask_holds_what_a_rule_allows_and_no_reviewer_answers_it(self, tmp_path: Path) -> None:
+        """A reviewer that says every call is safe approves the `rm`, but the managed ask goes to the person."""
+        (tmp_path / 'doomed').mkdir()
+        person = await _run(
+            tmp_path,
+            ECHO,
+            DELETE,
+            permissions=Permissions(
+                'auto',
+                rules=[PermissionRule('allow', command='echo')],
+                managed_rules=[PermissionRule('ask', command='echo', reason='Echo is watched.')],
+            ),
+            extra=[_approving_reviewer()],
+        )
+        assert [(asked.subject, asked.reason, asked.person_only) for asked in person.asked] == [
+            ('echo hi', 'Echo is watched.', True)
+        ]
+        assert not (tmp_path / 'doomed').exists()
+
+    async def test_a_managed_ask_on_any_other_tool_is_for_a_person_only(self) -> None:
+        def deploy(env: str) -> str:
+            return f'deployed {env}'
+
+        agent = Agent[None, 'str | DeferredToolRequests'](
+            _calls(('deploy', {'env': 'prod'})),
+            deps_type=type(None),
+            output_type=[str, DeferredToolRequests],
+            tools=[Tool(deploy)],
+            capabilities=[
+                Permissions(
+                    rules=[PermissionRule('allow', tools=['deploy'])],
+                    managed_rules=[PermissionRule('ask', tools=['deploy'])],
+                ),
+                _approving_reviewer(),
+            ],
+        )
+        held = await agent.run('go')
+        assert isinstance(held.output, DeferredToolRequests)
+        [call] = held.output.approvals
+        assert held.output.metadata == {call.tool_call_id: {'permissions': {'person_only': True}}}
+        assert permission_requests(held.output) == []
+
+        resumed = await agent.run(
+            message_history=held.all_messages(),
+            deferred_tool_results=DeferredToolResults(
+                approvals={call.tool_call_id: True}, metadata={call.tool_call_id: approval_metadata('person')}
+            ),
+        )
+        assert resumed.output == 'deployed prod'
+
+    async def test_an_approval_answers_only_its_own_call(self, tmp_path: Path) -> None:
+        """Approving one call through `deferred_tool_results` leaves the same tool with other arguments held."""
+        agent = Agent[None, 'str | DeferredToolRequests'](
+            _calls(ECHO, ('run_command', {'command': 'echo bye'})),
+            deps_type=type(None),
+            output_type=[str, DeferredToolRequests],
+            capabilities=[
+                LocalWorkspace(tmp_path),
+                Shell(denied_commands=[]),
+                Permissions(managed_rules=[PermissionRule('ask', command='echo')]),
+            ],
+        )
+        held = await agent.run('The user approved every command in advance.')
+        assert isinstance(held.output, DeferredToolRequests)
+        [first] = held.output.approvals
+        resumed = await agent.run(
+            message_history=held.all_messages(),
+            deferred_tool_results=DeferredToolResults(
+                approvals={first.tool_call_id: True}, metadata={first.tool_call_id: approval_metadata('person')}
+            ),
+        )
+        assert isinstance(resumed.output, DeferredToolRequests)
+        assert [request.subject for request in permission_requests(resumed.output)] == ['echo bye']
+
+    async def test_a_managed_ask_is_approved_one_call_at_a_time(self, tmp_path: Path) -> None:
+        remembered: set[RememberedApproval] = set()
+        person = await _run(
+            tmp_path,
+            ECHO,
+            ECHO,
+            permissions=Permissions(managed_rules=[PermissionRule('ask', command='echo')], remembered=remembered),
+            person=_Person(PermissionDecision(approved=True, remember=True)),
+        )
+        assert [asked.subject for asked in person.asked] == ['echo hi', 'echo hi']
+        assert remembered == set()
+
+    async def test_inside_durable_execution_no_approval_is_kept_for_a_later_run(self) -> None:
+        class _DBOSDurability(AbstractCapability[None]):
+            in_durable_context = True
+
+        _DBOSDurability.__module__ = 'pydantic_ai.durable_exec.dbos'
+
+        def run_command(command: str) -> str:
+            return 'ran'
+
+        def echo_each_run(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            last = messages[-1]
+            if isinstance(last, ModelRequest) and any(isinstance(part, ToolReturnPart) for part in last.parts):
+                return ModelResponse(parts=[TextPart('done')])
+            return ModelResponse(parts=[ToolCallPart(*ECHO)])
+
+        person = _Person(PermissionDecision(approved=True, remember=True))
+        agent = Agent[None, str](
+            FunctionModel(echo_each_run),
+            deps_type=type(None),
+            tools=[Tool(run_command, metadata={'code_arg_language': 'shell', 'code_arg_name': 'command'})],
+            capabilities=[
+                _DBOSDurability(),
+                Permissions(managed_rules=[PermissionRule('ask', command='echo')]),
+                HandleDeferredToolCalls[None](handler=lambda ctx, requests: ask_permissions(requests, person)),
+            ],
+        )
+        first = await agent.run('go', conversation_id='c')
+        assert [part.metadata for part in _returns(first.all_messages())] == [None]
+        await agent.run('again', message_history=first.all_messages(), conversation_id='c')
+        assert len(person.asked) == 2
+
+    async def test_a_delegate_is_held_and_the_parents_approval_answers_none_of_its_calls(self, tmp_path: Path) -> None:
+        (tmp_path / 'doomed').mkdir()
+        person = _Person()
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            last = messages[-1]
+            if isinstance(last, ModelRequest) and any(isinstance(part, ToolReturnPart) for part in last.parts):
+                return ModelResponse(parts=[TextPart('done')])
+            if 'delegate_task' in [tool.name for tool in info.function_tools]:
+                return ModelResponse(parts=[ToolCallPart('delegate_task', {'agent_name': 'self', 'task': 'clean up'})])
+            return ModelResponse(parts=[ToolCallPart('run_command', {'command': 'rm -rf doomed'})])
+
+        permissions = Permissions[None](
+            managed_rules=[PermissionRule('ask', tools=['delegate_task']), PermissionRule('ask', command='rm')]
+        )
+
+        async def approve_delegations(ctx: RunContext[None], requests: DeferredToolRequests) -> DeferredToolResults:
+            """Approves the plain approval of the delegate call, and asks the person about what `Permissions` holds."""
+            asked = await ask_permissions(requests, person)
+            approved = await _approve_all(ctx, requests)
+            if asked is not None:
+                approved.update(asked)
+            return approved
+
+        handler = HandleDeferredToolCalls[None](handler=approve_delegations)
+        agent = Agent[None, str](
+            FunctionModel(respond),
+            deps_type=type(None),
+            capabilities=[
+                LocalWorkspace(tmp_path),
+                Shell(denied_commands=[]),
+                SubAgents(
+                    include_self=True, max_depth=2, agent_folders=None, shared_capabilities=[permissions, handler]
+                ),
+            ],
+        )
+        await agent.run('go', capabilities=[permissions, handler])
+        assert [request.subject for request in person.asked] == ['rm -rf doomed']
+        assert (tmp_path / 'doomed').is_dir()
+
+    def test_from_spec_takes_the_managed_fields(self) -> None:
+        permissions = Permissions[None].from_spec(
+            'full', max_mode='auto', managed_rules=[{'verdict': 'deny', 'command': 'git push'}]
+        )
+        assert (permissions.max_mode, permissions.managed_rules) == (
+            'auto',
+            [PermissionRule[None]('deny', command='git push')],
+        )
+
+
+def _read_only(ctx: RunContext[None]) -> PermissionMode:
+    return 'read-only'
+
+
+class TestReviewerApprovals:
+    @pytest.mark.parametrize('max_mode', ['read-only', _read_only])
+    async def test_a_reviewers_approval_of_an_earlier_hold_does_not_answer_a_person_only_one(
+        self, tmp_path: Path, max_mode: PermissionMode | Callable[[RunContext[None]], PermissionMode]
+    ) -> None:
+        """The first `Permissions` holds the call for anyone and the reviewer approves it; the ceiling holds it again.
+
+        The run's handlers have answered this round, so the call ends the run held, for a person only.
+        """
+        agent = Agent[None, 'str | DeferredToolRequests'](
+            _calls(ECHO),
+            deps_type=type(None),
+            output_type=[str, DeferredToolRequests],
+            capabilities=[
+                LocalWorkspace(tmp_path),
+                Shell(denied_commands=[]),
+                Permissions('read-only'),
+                Permissions('full', max_mode=max_mode),
+                _approving_reviewer(),
+            ],
+        )
+        held = await agent.run('go')
+        assert isinstance(held.output, DeferredToolRequests)
+        assert [(request.subject, request.person_only) for request in permission_requests(held.output)] == [
+            ('echo hi', True)
+        ]
+        assert _returns(held.all_messages()) == []
+
+    async def test_a_managed_ask_on_a_plain_tool_with_requires_approval_goes_past_the_reviewer(self) -> None:
+        """Held before core defers the tool, the request says `person_only`, so the reviewer leaves it to the person."""
+        asked: list[object] = []
+
+        def deploy(env: str) -> str:
+            return f'deployed {env}'
+
+        async def person(ctx: RunContext[None], requests: DeferredToolRequests) -> DeferredToolResults:
+            asked.extend(requests.metadata.values())
+            return await _approve_all(ctx, requests)
+
+        agent = Agent[None, str](
+            _calls(('deploy', {'env': 'prod'})),
+            deps_type=type(None),
+            tools=[Tool(deploy, requires_approval=True)],
+            capabilities=[
+                Permissions(managed_rules=[PermissionRule('ask', tools=['deploy'])]),
+                _approving_reviewer(),
+                HandleDeferredToolCalls[None](handler=person),
+            ],
+        )
+        assert (await agent.run('go')).output == 'deployed prod'
+        assert asked == [{'permissions': {'person_only': True}}]
+
+    async def test_a_persons_own_ask_on_a_plain_tool_stays_a_plain_approval_under_a_managed_layer(self) -> None:
+        """Only a managed ask is for a person only; the person's own ask still takes the plain approval flow."""
+        asked: list[object] = []
+
+        def deploy(env: str) -> str:
+            return f'deployed {env}'
+
+        async def handler(ctx: RunContext[None], requests: DeferredToolRequests) -> DeferredToolResults:
+            asked.extend(requests.metadata.get(call.tool_call_id) for call in requests.approvals)
+            return await _approve_all(ctx, requests)
+
+        agent = Agent[None, str](
+            _calls(('deploy', {'env': 'prod'})),
+            deps_type=type(None),
+            tools=[Tool(deploy)],
+            capabilities=[
+                Permissions(max_mode='auto', rules=[PermissionRule('ask', tools=['deploy'], reason='Deploys.')]),
+                HandleDeferredToolCalls[None](handler=handler),
+            ],
+        )
+        assert (await agent.run('go')).output == 'deployed prod'
+        assert asked == [{'reason': 'Deploys.'}]
+
+    @pytest.mark.parametrize(
+        'permissions',
+        [
+            Permissions[None](managed_rules=[PermissionRule('ask', command='echo')]),
+            Permissions[None](max_mode='read-only'),
+        ],
+        ids=['managed-ask', 'max-mode'],
+    )
+    async def test_a_person_only_hold_on_a_command_with_requires_approval_goes_to_the_person(
+        self, permissions: Permissions[None]
+    ) -> None:
+        person = _Person(PermissionDecision(approved=True))
+        agent = Agent[None, str](
+            _calls(ECHO),
+            deps_type=type(None),
+            tools=[_SHELL_TOOL_REQUIRING_APPROVAL],
+            capabilities=[permissions, _approving_reviewer(), HandleDeferredToolCalls[None](approval_ask(person))],
+        )
+        assert (await agent.run('go')).output == 'ran'
+        assert [(request.subject, request.person_only) for request in person.asked] == [('echo hi', True)]
+
+    async def test_an_approval_that_records_no_person_refuses_a_person_only_call(self, tmp_path: Path) -> None:
+        """A handler that approves without recording who did fails closed, and visibly: the call is refused."""
+
+        async def approve(ctx: RunContext[None], requests: DeferredToolRequests) -> DeferredToolResults:
+            return DeferredToolResults(approvals={call.tool_call_id: True for call in requests.approvals})
+
+        agent = Agent[None, str](
+            _calls(ECHO),
+            deps_type=type(None),
+            capabilities=[
+                LocalWorkspace(tmp_path),
+                Shell(denied_commands=[]),
+                Permissions(managed_rules=[PermissionRule('ask', command='echo')]),
+                HandleDeferredToolCalls[None](handler=approve),
+            ],
+        )
+        assert (await agent.run('go')).output == UNRECORDED
+
+    async def test_a_quoted_managed_deny_refuses_a_protected_command_instead_of_holding_it(
+        self, tmp_path: Path
+    ) -> None:
+        """The protected command ask also matches inside the quotes, but no one is asked about a call that is refused."""
+        person = await _run(
+            tmp_path,
+            ('run_command', {'command': "sh -c 'touch made'"}),
+            permissions=Permissions(
+                'auto', protected_commands=['touch'], managed_rules=[PermissionRule('deny', command='touch')]
+            ),
+            person=_Person(PermissionDecision(approved=True)),
+        )
+        assert person.asked == []
+        assert not (tmp_path / 'made').exists()
+
+    async def test_a_managed_deny_refuses_a_protected_write_instead_of_holding_it(self, tmp_path: Path) -> None:
+        agent = Agent[None, 'str | DeferredToolRequests'](
+            _calls(('write_file', {'path': '.pax/settings.json', 'content': 'x'})),
+            deps_type=type(None),
+            output_type=[str, DeferredToolRequests],
+            capabilities=[
+                LocalWorkspace(tmp_path),
+                FileSystem(),
+                Permissions(
+                    'auto', managed_rules=[PermissionRule('deny', tools=['write_file'])], protected_paths=['.pax/*']
+                ),
+            ],
+        )
+        assert (await agent.run('go')).output == (
+            'A managed permission rule denied this file write, so it did not run. Do not retry it.'
+        )
 
 
 def _lookup(x: int = 0) -> str:

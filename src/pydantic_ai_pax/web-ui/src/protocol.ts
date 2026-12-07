@@ -92,6 +92,8 @@ export interface ApprovalInfo {
   reason: string
   /** The change a file write would make. */
   diff: Diff | null
+  /** Only a person may approve it, so a model can't. */
+  person_only: boolean
 }
 
 export interface Questions {

@@ -37,7 +37,7 @@ from .._judge import (
     reported_confidence,
     tool_call_prompt,
 )
-from ..permissions._capability import marks_reviewer_approvals, person_only_request, reviewed_approval_metadata
+from ..permissions._capability import approval_metadata, person_only_request
 
 _REVIEWER_INSTRUCTIONS = """{question}
 
@@ -212,7 +212,7 @@ class ApprovalReviewer(AbstractCapability[AgentDepsT]):
 
         Calls are reviewed one at a time, in the order the model made them. Externally executed
         calls (`requests.calls`) are not approval requests and are left alone, and so are calls
-        `Permissions` holds for one of its `protected_paths` or `protected_commands`.
+        `Permissions` holds for a person only: protected changes, and holds of `managed_rules` or `max_mode`.
         """
         approved: dict[str, bool | DeferredToolApprovalResult] = {}
         for call in requests.approvals:
@@ -225,11 +225,9 @@ class ApprovalReviewer(AbstractCapability[AgentDepsT]):
                 approved[call.tool_call_id] = ToolApproved()
         if not approved:
             return None
-        if not marks_reviewer_approvals(ctx):
-            return DeferredToolResults(approvals=approved)
-        # Marks the approvals as the reviewer's, so `Permissions` asks a person about a protected call anyway.
+        # Recorded as an agent's, so `Permissions` still asks a person about a call only a person may approve.
         return DeferredToolResults(
-            approvals=approved, metadata={call_id: reviewed_approval_metadata() for call_id in approved}
+            approvals=approved, metadata={call_id: approval_metadata('agent') for call_id in approved}
         )
 
     async def _selects(self, ctx: RunContext[AgentDepsT], call: ToolCallPart) -> bool:

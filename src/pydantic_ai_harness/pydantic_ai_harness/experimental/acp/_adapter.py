@@ -75,6 +75,8 @@ from pydantic_ai_harness.experimental.acp._session import (
     SessionUpdate,
 )
 from pydantic_ai_harness.experimental.acp._store import SessionStore, StoredSession
+from pydantic_ai_harness.permissions import approval_metadata
+from pydantic_ai_harness.permissions._capability import person_only_request
 
 # Version advertised to the client when the caller does not supply one.
 DEFAULT_VERSION = '0.1.0'
@@ -938,7 +940,8 @@ class PydanticAIACPAgent(acp.Agent, Generic[AgentDepsT, OutputDataT]):
             scope = self._permission_policy(
                 ToolCallPermission(tool_name=call.tool_name, tool_call_id=call.tool_call_id, args=call.args_as_dict())
             )
-            if scope in state.always_allow:
+            # Only a fresh answer counts for a call only a person may approve, so "Always allow" doesn't cover it.
+            if scope in state.always_allow and not person_only_request(requests.metadata.get(call.tool_call_id)):
                 results.approvals[call.tool_call_id] = True
                 await self._update_status(turn, call.tool_call_id, 'in_progress')
                 continue
@@ -953,6 +956,8 @@ class PydanticAIACPAgent(acp.Agent, Generic[AgentDepsT, OutputDataT]):
             if isinstance(decision, ToolDenied):
                 turn.denied.add(call.tool_call_id)
             else:
+                # The client's user answered just now, so a call only a person may approve can run.
+                results.metadata[call.tool_call_id] = approval_metadata('person')
                 await self._update_status(turn, call.tool_call_id, 'in_progress')
         return results
 

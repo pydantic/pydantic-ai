@@ -141,6 +141,25 @@ def test_code_mode_and_speculation_switches(
     assert [execution.speculate for execution in executions] == ([] if speculates is None else [speculates])
 
 
+@pytest.mark.parametrize(
+    ('permissions', 'eager'),
+    [
+        pytest.param(Permissions[object]('full', managed_rules=[PermissionRule('deny', tools=['run_code'])]), False),
+        pytest.param(Permissions[object]('full', managed_rules=[PermissionRule('ask')]), False),
+        pytest.param(Permissions[object]('full', rules=[PermissionRule('deny', tools=['run_code'])]), True),
+        pytest.param(Permissions[object]('full', managed_rules=[PermissionRule('deny', command='curl')]), True),
+        pytest.param(Permissions[object]('full'), True),
+    ],
+)
+def test_a_managed_rule_holding_run_code_turns_eager_execution_off(
+    permissions: Permissions[object], eager: bool
+) -> None:
+    """Eager execution would run a nested call, such as a shell command, before the enclosing `run_code` is checked."""
+    sandbox, *_, execution, _ = speculative_capabilities(SpeculationCounters(), (FileSystem[object](), permissions))
+    assert isinstance(sandbox, WorkspaceCodeMode) and isinstance(execution, SpeculativeExecution)
+    assert (sandbox.eager, sandbox.speculate is not None, execution.speculate) == (eager, eager, eager)
+
+
 async def test_eager_code_mode_runs_statements_without_speculating(tmp_path: Path) -> None:
     (tmp_path / 'a.py').write_text('contents of a.py\n')
     counters = SpeculationCounters()
@@ -740,11 +759,20 @@ class TestWorkspaceMount:
         assert all(f'mounted {mounted}' in (text or '') for text in instructions)
         assert secret.read_text() == ('original' if mode == 'read-only' else 'overwritten')
 
-    @pytest.mark.parametrize(('mode', 'seen'), [('auto', 'original PermissionError'), ('full', 'original')])
-    async def test_protected_paths_mount_read_only_outside_full(
-        self, tmp_path: Path, mode: PermissionMode, seen: str
+    @pytest.mark.parametrize(
+        ('permissions', 'seen'),
+        [
+            (Permissions[object]('auto', protected_paths=['.pax/*']), 'original PermissionError'),
+            (Permissions[object]('full', protected_paths=['.pax/*']), 'original'),
+            (Permissions[object]('full', max_mode=lambda ctx: 'full'), 'original PermissionError'),
+            (Permissions[object]('full', max_mode='full'), 'original'),
+        ],
+        ids=['protected-auto', 'protected-full', 'ceiling-function', 'ceiling-full'],
+    )
+    async def test_permissions_that_may_ask_before_writes_mount_read_only(
+        self, tmp_path: Path, permissions: Permissions[object], seen: str
     ) -> None:
-        """`pathlib` would write a protected path without the person-only ask the file tools make."""
+        """`pathlib` would write a protected path unasked, or past a `max_mode` function that tightens mid-turn."""
         settings = tmp_path.resolve() / '.pax' / 'settings.json'
         settings.parent.mkdir()
         settings.write_text('original')
@@ -761,13 +789,58 @@ class TestWorkspaceMount:
             return ModelResponse(parts=[next(calls, TextPart('done'))])
 
         file_system = FileSystem[object](read_only_patterns=[])
-        permissions = Permissions[object](mode, protected_paths=['.pax/*'])
         sandbox = speculative_capabilities(SpeculationCounters(), (file_system, permissions))
         await Agent(streamed(respond), capabilities=[file_system, permissions, *sandbox, LocalWorkspace(tmp_path)]).run(
             'go'
         )
         assert returned == [seen]
-        assert settings.read_text() == ('original' if mode == 'auto' else 'overwritten')
+        assert settings.read_text() == ('overwritten' if seen == 'original' else 'original')
+
+    @pytest.mark.parametrize(
+        ('rule', 'seen'),
+        [
+            (PermissionRule('deny', args={'path': '*/.pax/*'}), 'FileNotFoundError FileNotFoundError'),
+            (PermissionRule('deny', tools=['read_file']), 'FileNotFoundError FileNotFoundError'),
+            (PermissionRule('ask', tools=['write_file']), 'original PermissionError'),
+            (PermissionRule('deny', tools=['create_directory']), 'original PermissionError'),
+            (PermissionRule('ask', tools=['send_email']), 'original'),
+            (PermissionRule('allow', tools=['read_file']), 'original'),
+            (PermissionRule('deny', command='curl'), 'original'),
+        ],
+        ids=['deny_path', 'deny_read', 'ask_write', 'deny_mkdir', 'other_tool', 'allow_read', 'command_only'],
+    )
+    async def test_a_managed_rule_about_files_limits_the_mount(
+        self, tmp_path: Path, rule: PermissionRule[object], seen: str
+    ) -> None:
+        """`pathlib` would read or write a file a managed rule holds, so the rule's tools decide the mount.
+
+        One that may select `read_file` leaves nothing mounted, one that may select only writing tools mounts
+        read-only, and one about other tools or commands keeps the mount.
+        """
+        settings = tmp_path.resolve() / '.pax' / 'settings.json'
+        settings.parent.mkdir()
+        settings.write_text('original')
+        calls = iter([ToolCallPart('run_code', {'code': PATHLIB_SNIPPET.format(path=str(settings))})])
+        returned: list[object] = []
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            returned.extend(
+                part.content
+                for message in messages
+                for part in message.parts
+                if isinstance(part, ToolReturnPart) and part.tool_name == 'run_code'
+            )
+            return ModelResponse(parts=[next(calls, TextPart('done'))])
+
+        file_system = FileSystem[object](read_only_patterns=[])
+        # Wrapped, as a plugin's capability is, the managed rule still limits the mount.
+        permissions = WrapperCapability[object](Permissions[object]('full', managed_rules=[rule]))
+        sandbox = speculative_capabilities(SpeculationCounters(), (file_system, permissions))
+        await Agent(streamed(respond), capabilities=[file_system, permissions, *sandbox, LocalWorkspace(tmp_path)]).run(
+            'go'
+        )
+        assert returned == [seen]
+        assert settings.read_text() == ('overwritten' if seen == 'original' else 'original')
 
     @pytest.mark.parametrize(
         ('table', 'expected'),

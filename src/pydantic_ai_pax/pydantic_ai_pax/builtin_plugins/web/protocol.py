@@ -152,6 +152,8 @@ class ApprovalInfo:
     """Why the session's permission mode asks."""
     diff: Diff | None = None
     """The change a file write would make, from its arguments."""
+    person_only: bool = False
+    """Only a person may approve it, so a model, such as the orchestrator's `session_answer`, can't."""
 
 
 @dataclass(kw_only=True)
