@@ -783,13 +783,14 @@ This value runs the chain above, then falls back to Hy4 Flash on Go, then to Hy4
 # A copy of the repository picks the `CI` Linux runner
 
 The `CI_LINUX_RUNNER` repository variable sets the runner label of `check` and of every Linux job
-it depends on, including the jobs of `pax-web.yml`. It also sets the label of the
-`latest-versions-canary.yml` jobs that `ci.yml` runs on tags. Those two reusable workflows read
-it wherever they run, so it also moves the build that `pax-bleeding.yml` publishes and the
-scheduled canary of `latest-versions-canary-nightly.yml`. A fork or other copy sets it when
-GitHub's standard runners are too small or unavailable for those jobs.
-Leave it unset in pydantic/pydantic-ai: unset, each job runs on its fallback label,
-`ubuntu-24.04` for `test-all-extras` and `ubuntu-latest` for the rest.
+it depends on, including the jobs of `pax-web.yml`, except `harness-bubblewrap-integration` and
+`harness-kubernetes-integration`. It also sets the label of the `latest-versions-canary.yml` jobs
+that `ci.yml` runs on tags. Those two reusable workflows read it wherever they run, so it also
+moves the build that `pax-bleeding.yml` publishes and the scheduled canary of
+`latest-versions-canary-nightly.yml`. A fork or other copy sets it when GitHub's standard runners
+are too small or unavailable for those jobs. Leave it unset in pydantic/pydantic-ai: unset, each
+job runs on its fallback label, `ubuntu-24.04` for `test-all-extras` and `ubuntu-latest` for the
+rest.
 
 - Set it to one static label. Each job's `runs-on` reads the value as that job's only label.
 - Choose a runner that matches GitHub's Ubuntu 24.04 image. `test-all-extras` starts the
