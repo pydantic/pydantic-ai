@@ -71,8 +71,17 @@ DEFAULT_TIMEOUT_SECONDS = 30.0
 SETUP_TIMEOUT_SECONDS = 10.0
 """How long Chrome gets to attach its first tab once it is running."""
 
-GUARD_ARGS = ('--disable-features=FedCm',)
-"""Chrome flags `CDPBrowser` always launches with."""
+GUARD_ARGS = ('--disable-features=FedCm,Reporting,NetworkErrorLogging,WebPayments',)
+"""Chrome flags `CDPBrowser` always launches with, so Chrome matches the egress policy.
+
+Chrome keeps only the last `--disable-features` it is given, so every feature goes in this one.
+"""
+
+GUARD_PREFERENCES: dict[str, object] = {'net': {'network_prediction_options': 2}}
+"""Profile preferences `CDPBrowser` always launches with, so Chrome matches the egress policy.
+
+`chrome-headless-shell` does not read them.
+"""
 
 MAX_SCREENSHOT_BYTES = 5_000_000
 """Largest screenshot returned as image content, the strictest per-image limit among mainstream model providers.
@@ -222,6 +231,7 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
             self._client = await stack.enter_async_context(
                 launch_chrome(
                     extra_args=[*proxy_args(proxy_port), *GUARD_ARGS],
+                    preferences=GUARD_PREFERENCES,
                     headless=self.headless,
                     chrome_path=self.chrome_path,
                     sandbox=self.chrome_sandbox,

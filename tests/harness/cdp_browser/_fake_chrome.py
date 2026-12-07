@@ -130,6 +130,8 @@ class FakeChrome:
     content_quads: object = field(default_factory=lambda: [[0, 0, 20, 0, 20, 10, 0, 10]])
     """What `DOM.getContentQuads` answers: the boxes of the node, as `[x1, y1, ..., x4, y4]` lists."""
     launches: list[list[str]] = field(default_factory=list[list[str]])
+    preferences: list[object] = field(default_factory=list[object])
+    """The profile preferences each launch found, which are gone once the profile is removed."""
     processes: list[FakeProcess] = field(default_factory=list['FakeProcess'])
     killed_groups: list[int] = field(default_factory=list[int])
     _ws: ServerConnection | None = None
@@ -149,6 +151,9 @@ class FakeChrome:
         process = FakeProcess(pid=4_000_000 + len(self.processes))
         self.processes.append(process)
         profile = Path(next(arg for arg in args if arg.startswith('--user-data-dir=')).split('=', 1)[1])
+        preferences = anyio.Path(profile / 'Default' / 'Preferences')
+        if await preferences.exists():
+            self.preferences.append(json.loads(await preferences.read_text()))
         if self.write_port:
             await anyio.Path(profile / 'DevToolsActivePort').write_text(f'{self.port}\n/devtools/browser/fake\n')
         if self.exit_on_start:

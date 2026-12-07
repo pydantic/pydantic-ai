@@ -149,9 +149,17 @@ class TestCDPBrowser:
         assert args[0] == '/opt/chrome/chrome'
         assert '--no-sandbox' in args and '--headless=new' not in args
 
-    async def test_chrome_launches_with_the_guard_flags(self, chrome: FakeChrome):
+    @pytest.mark.parametrize(
+        'feature', ['FedCm', 'Reporting', 'NetworkErrorLogging', 'WebPayments'], ids=['a', 'b', 'c', 'd']
+    )
+    async def test_chrome_launches_with_the_guard_flags(self, chrome: FakeChrome, feature: str):
         await Agent(calls_then_reply(), capabilities=[CDPBrowser()]).run('hi')
-        assert '--disable-features=FedCm' in chrome.launches[0]
+        [flag] = [arg for arg in chrome.launches[0] if arg.startswith('--disable-features=')]
+        assert feature in flag.partition('=')[2].split(',')
+
+    async def test_chrome_launches_with_the_guard_preferences(self, chrome: FakeChrome):
+        await Agent(calls_then_reply(), capabilities=[CDPBrowser()]).run('hi')
+        assert chrome.preferences == [{'net': {'network_prediction_options': 2}}]
 
     async def test_disallowed_commands_and_urls_are_refused(self, chrome: FakeChrome):
         agent = Agent(

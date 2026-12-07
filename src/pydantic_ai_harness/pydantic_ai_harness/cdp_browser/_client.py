@@ -76,7 +76,12 @@ class CDPError(RuntimeError):
 
 @asynccontextmanager
 async def launch_chrome(
-    *, extra_args: Sequence[str] = (), headless: bool = True, chrome_path: str | None = None, sandbox: bool = True
+    *,
+    extra_args: Sequence[str] = (),
+    preferences: dict[str, object] | None = None,
+    headless: bool = True,
+    chrome_path: str | None = None,
+    sandbox: bool = True,
 ) -> AsyncGenerator[CDPClient]:
     """Start Chrome with a throwaway profile and yield a `CDPClient` connected to it.
 
@@ -88,6 +93,10 @@ async def launch_chrome(
     executable = chrome_path or await anyio.to_thread.run_sync(find_chrome)
     profile = await anyio.to_thread.run_sync(partial(tempfile.mkdtemp, prefix='pydantic-ai-chrome-'))
     try:
+        if preferences is not None:
+            default_profile = anyio.Path(profile, 'Default')
+            await default_profile.mkdir()
+            await (default_profile / 'Preferences').write_text(json.dumps(preferences))
         args = [
             executable,
             f'--user-data-dir={profile}',
