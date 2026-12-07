@@ -10,7 +10,7 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "dompurify": "^3.2.6",
+    "dompurify": "^3.5.1",
     "highlight.js": "^11.11.1",
     "marked": "^16.1.1",
     "react": "^19.1.1",

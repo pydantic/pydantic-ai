@@ -138,6 +138,7 @@ Each redirect records a zero-duration `verification required` span with `require
 - Any edit makes every earlier check stale, including checks of code the edit cannot affect. Telling them apart would need each check's full dependency closure (fixtures, configuration, imports), and a wrong guess would let unverified work through, so the capability prefers an extra check.
 - Edits made through other tools, such as a custom file tool, are not recorded.
 - [Refine Output](../refine_output/) asks the agent to review its answer. `RequireVerification` asks it to run checks, and only after it edited code. With both on one agent, each sends the run back for its own reason.
+- [Wrap Up at Limits](../wrap_up_at_limits/) makes the final request answer without tools; `RequireVerification` does not send that response back, ending the run with it and emitting `CompletionUnverifiedEvent`.
 - [Permissions](../permissions/) may ask a person before a check runs. A denied check is not a check result.
 
 See the [source](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_ai_harness/pydantic_ai_harness/require_verification/).

@@ -936,3 +936,22 @@ async def test_run_web_loads_launched_plugins_in_every_session(tmp_path: Path, m
             ] == [['probe'], ['probe']]
             group.cancel_scope.cancel()
     assert [plugin.enabled for plugin in store.plugins() if plugin.id == 'probe'] == [False]
+
+
+def test_session_listeners_follow_user_waits_and_a_failing_one_is_logged(caplog: pytest.LogCaptureFixture) -> None:
+    """A listener runs where a run, a sign-in, or a command changes the session, so its error must not end that."""
+    host = PluginHost[None](name='', console=Console(file=io.StringIO()), settings={})
+    session = LiveRuntime(live_id='x', host=host, running=lambda: False)
+    seen: list[str | None] = []
+
+    def fail() -> None:
+        raise RuntimeError('listener failed')
+
+    session.listen(fail)
+    unlisten = session.listen(lambda: seen.append(session.waiting_for))
+    finished = session.wait_for_user('a sign-in')
+    unlisten()
+    unlisten()
+    finished()
+    assert seen == ['a sign-in']
+    assert 'A live session listener failed' in caplog.text

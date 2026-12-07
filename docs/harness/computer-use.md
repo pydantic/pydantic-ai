@@ -120,30 +120,35 @@ async def ask_before_acting(ctx, *, call, tool_def, args):
 ```
 
 Gemini can flag an action for a person to approve. `ComputerUse` then asks for approval itself, after your hooks run,
-so no hook can skip it. If your own hook already asked and the call was approved, that approval counts. A Gemini
-agent without a way to resolve the approval fails at the first flagged action; see
+so no hook can skip it. If your own hook already asked and the call was approved, that approval counts.
+A Gemini agent without a way to resolve the approval fails at the first flagged action; see
 [Google](../models/google.md#actions-that-need-approval) for the handler to add.
+
+!!! warning "An `ApprovalReviewer` can confirm flagged actions for you"
+    An [`ApprovalReviewer`](approval-reviewer.md) whose `tools` include `computer` (true for the default `'all'`) also
+    answers approvals Gemini flagged for a person. If its model approves, Gemini is told the action was confirmed even
+    though no person saw it. On Gemini, give the `ApprovalReviewer` a `tools` list that excludes `computer`, so flagged
+    actions still reach a person.
 
 A read-only workspace gets no `computer` tool, since actions on the screen can change anything the workspace holds.
 
 ## Events
 
-`ComputerUse` sends two [capability events](../capabilities/overview.md#capability-events) in the
-`computer_use` namespace, so your app can follow the screen. Each event's `tool_call_id` names its `computer` call.
+`ComputerUse` emits two [capability events](../capabilities/overview.md#capability-events) in the `computer_use`
+namespace so your app can follow the screen. Each event's `tool_call_id` names its `computer` call.
 
 - [`ActionsPerformedEvent`][pydantic_ai_harness.computer_use.ActionsPerformedEvent]: a call finished with a screenshot.
-  Its `result` is the call's [`ComputerResult`][pydantic_ai.computer_use.ComputerResult].
-- [`DisplayRestartedEvent`][pydantic_ai_harness.computer_use.DisplayRestartedEvent]: the display restarted, so the
-  windows open on it are gone. It comes just before the `ActionsPerformedEvent` of the call whose result has
-  `display_restarted` set: the call that restarted the display, or the next call on the same backend object that
-  succeeds. The model isn't told: it sees the new screen in the screenshot.
+  `result` is the call's [`ComputerResult`][pydantic_ai.computer_use.ComputerResult].
+- [`DisplayRestartedEvent`][pydantic_ai_harness.computer_use.DisplayRestartedEvent]: the display restarted and open
+  windows are gone. Emitted just before `ActionsPerformedEvent` when the result sets `display_restarted` (the call that
+  restarted the display, or the next succeeding call on the same backend object). The model isn't told; it sees the new
+  screen in the screenshot.
 
-Every sandbox above but boxd reports restarts; your own display doesn't. Because the pending restart lives on the
-backend object, in a durable run (where each step builds a fresh backend) only a restart started during a succeeding
-`computer` call is reported, not one started by a shell command or a failed attempt. Daytona additionally needs the
-same backend object to have seen the desktop running before, so in a durable run it reports only a restart during a
-`computer` call. An image built from a snapshot of an X11 sandbox whose display already ran reports a restart on its
-first call.
+Every sandbox above except boxd reports restarts; custom displays don't. Because the pending restart lives on the
+backend object, durable runs (fresh backend per step) report only restarts during a succeeding `computer` call, not
+those from a shell command or failed attempt. Daytona also requires the same backend object to have seen the desktop
+running, so durable runs report only restarts during a `computer` call. An image built from a snapshot of an X11 sandbox
+whose display already ran reports a restart on its first call.
 
 ## Durable execution
 

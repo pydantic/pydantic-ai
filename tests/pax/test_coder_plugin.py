@@ -75,7 +75,19 @@ def coder_host(*, terminal: bool = False, **settings: JsonValue) -> PluginHost[o
 def test_settings_source_validates_saves_and_resets() -> None:
     host = coder_host(sub_agents=False, instructions='Keep this guidance.')
     source = CoderSource(host)
-    unrestricted, sub_agents, folders, _skill_folders, skills, _delegate_models, _review_agent = source.rows()
+    (
+        unrestricted,
+        sub_agents,
+        folders,
+        _skill_folders,
+        skills,
+        _delegate_models,
+        _review_agent,
+        _verify,
+        session_recall,
+        _cache,
+    ) = source.rows()
+    assert source.current(session_recall) == 'true'
     assert (source.current(skills), skills.display(source.current(skills))) == ('[]', 'All on')
     assert source.current(unrestricted) == 'false'
     assert source.apply(unrestricted, 'true') == 'Saved Unrestricted filesystem.'
@@ -217,7 +229,7 @@ async def test_old_coder_declarations_load_without_rewriting_preferences(
         store=store,
         console=Console(file=io.StringIO()),
         commands=Commands(),
-        session_start=lambda: SessionStart(agent=Agent(TestModel()), settings=store.load()),
+        session_start=lambda: SessionStart(agent=Agent(TestModel())),
     )
     await loader.load_all()
     coder, *_skills = loader.capabilities()

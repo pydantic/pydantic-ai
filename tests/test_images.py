@@ -1214,7 +1214,7 @@ async def test_google_image_generation_warns_for_unmergeable_extra_body():
 @pytest.mark.skipif(not google_imports_successful(), reason='Google Gen AI SDK not installed')
 async def test_google_image_generation_downloads_image_url(monkeypatch: pytest.MonkeyPatch):
     download_mock = AsyncMock(return_value={'data': b'downloaded', 'data_type': 'image/webp'})
-    monkeypatch.setattr(google_images, 'download_item', download_mock)
+    monkeypatch.setattr(google_images, '_download_item', download_mock)
     requests: list[httpx2.Request] = []
 
     def handle_request(request: httpx2.Request) -> httpx2.Response:
@@ -1261,10 +1261,10 @@ async def test_google_cloud_image_generation_downloads_files_api_url(monkeypatch
     The blob's `mime_type` spelling is google-genai's serialization rather than ours; the coverage is
     that the downloaded `image/webp` wins over the URL's declared `image/png`.
 
-    Not a VCR test because `download_item` is monkeypatched, so no fetch reaches the wire.
+    Not a VCR test because `_download_item` is monkeypatched, so no fetch reaches the wire.
     """
     download_mock = AsyncMock(return_value={'data': b'downloaded', 'data_type': 'image/webp'})
-    monkeypatch.setattr(google_images, 'download_item', download_mock)
+    monkeypatch.setattr(google_images, '_download_item', download_mock)
     requests: list[httpx2.Request] = []
 
     def handle_request(request: httpx2.Request) -> httpx2.Response:
@@ -1311,7 +1311,7 @@ async def test_google_image_generation_force_download_beats_files_api_shortcut(m
     this one goes unvisited. Forwarding here would silently drop an explicitly requested download.
     """
     download_mock = AsyncMock(return_value={'data': b'downloaded', 'data_type': 'image/webp'})
-    monkeypatch.setattr(google_images, 'download_item', download_mock)
+    monkeypatch.setattr(google_images, '_download_item', download_mock)
     requests: list[httpx2.Request] = []
 
     def handle_request(request: httpx2.Request) -> httpx2.Response:
@@ -1552,11 +1552,11 @@ async def test_google_cloud_image_generation_forwards_gcs_references(monkeypatch
     the route `GoogleModel._resolve_file` already takes for the conversational API. Both spellings of
     the reference are pinned: an `UploadedFile` whose `file_id` is the URI, and an `ImageUrl` whose URL
     is, with the media type inferred from the object name's extension or taken from an explicit
-    `media_type` when there is none. `download_item` is monkeypatched to prove nothing is fetched — a
+    `media_type` when there is none. `_download_item` is monkeypatched to prove nothing is fetched — a
     `gs://` URL is not downloadable, so the old inline path could not have served it at all.
     """
     download_mock = AsyncMock(side_effect=AssertionError('a gs:// reference must not be downloaded'))
-    monkeypatch.setattr(google_images, 'download_item', download_mock)
+    monkeypatch.setattr(google_images, '_download_item', download_mock)
     requests: list[httpx2.Request] = []
 
     def handle_request(request: httpx2.Request) -> httpx2.Response:
@@ -1676,11 +1676,11 @@ async def test_google_cloud_image_generation_rejects_foreign_uploaded_file():
 async def test_google_image_generation_gcs_url_is_not_forwarded_on_the_gemini_api(monkeypatch: pytest.MonkeyPatch):
     """The `gs://` shortcut is keyed on the transport: the Gemini Developer API cannot resolve Cloud Storage.
 
-    So the URL takes the download path there, where `download_item` rejects the scheme, rather than
+    So the URL takes the download path there, where `_download_item` rejects the scheme, rather than
     being forwarded as a `fileData` part the API would fail on server-side.
     """
     download_mock = AsyncMock(side_effect=ValueError('Unsupported URL scheme: gs'))
-    monkeypatch.setattr(google_images, 'download_item', download_mock)
+    monkeypatch.setattr(google_images, '_download_item', download_mock)
     model = GoogleImageGenerationModel('gemini-3.1-flash-image', provider=GoogleProvider(api_key='test-api-key'))
     image_url = ImageUrl('gs://bucket/brand/logo.png')
 
@@ -3071,7 +3071,7 @@ async def test_xai_image_generation_downloads_forced_image_url(monkeypatch: pyte
     download_mock = AsyncMock(
         return_value={'data': 'data:image/webp;base64,ZG93bmxvYWRlZC1pbWFnZQ==', 'data_type': 'image/webp'}
     )
-    monkeypatch.setattr(xai_images, 'download_item', download_mock)
+    monkeypatch.setattr(xai_images, '_download_item', download_mock)
     mock_client = AsyncMock()
     mock_client.image.sample.return_value = _xai_image_responses(b'edited-image')[0]
     model = XaiImageGenerationModel(
@@ -4406,7 +4406,7 @@ async def test_openai_image_edit_vcr(openai_api_key: str, assets_path: Path):
 @pytest.mark.skipif(not openai_imports_successful(), reason='OpenAI not installed')
 async def test_openai_image_edit_downloads_image_url(monkeypatch: pytest.MonkeyPatch, openai_mock_client: AsyncMock):
     download_mock = AsyncMock(return_value={'data': b'downloaded', 'data_type': 'image/webp'})
-    monkeypatch.setattr(openai_images, 'download_item', download_mock)
+    monkeypatch.setattr(openai_images, '_download_item', download_mock)
 
     openai_mock_client.images.edit.return_value = _openai_png_response()
     provider = OpenAIProvider(openai_client=cast(AsyncOpenAI, openai_mock_client))
@@ -5528,7 +5528,7 @@ async def test_cloudflare_url_reference():
             provider=CloudflareProvider(api_key='token', account_id='account', http_client=client),
         )
         with patch(
-            'pydantic_ai.images.cloudflare.download_item',
+            'pydantic_ai.images.cloudflare._download_item',
             AsyncMock(return_value={'data': CLOUDFLARE_PNG, 'data_type': 'image/png'}),
         ):
             await model.generate('A landscape', images=[ImageUrl('https://example.com/image.png')])

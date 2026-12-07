@@ -308,6 +308,12 @@ class SandboxPlugin(Plugin):
         """The conversation whose next `/sandbox PROVIDER` gets a desktop, as `/computer-use` ran before it."""
         self._minting: dict[WorkspaceRef, asyncio.Task[None]] = {}
         """Each sandbox's background mint, so neither a resume nor a turn waits for its desktop to boot."""
+        self._computer_use_cmd = Command.subcommands(
+            'computer-use',
+            "Let the model see and control the sandbox's desktop",
+            {'on': lambda: self._computer_use(on=True), 'off': lambda: self._computer_use(on=False)},
+            default=self._toggle_computer_use,
+        )
 
     def get_capabilities(self) -> Sequence[AbstractCapability[None]]:
         return (
@@ -333,12 +339,7 @@ class SandboxPlugin(Plugin):
                 handler=self.command,
                 complete=self.complete,
             ),
-            Command(
-                name='computer-use',
-                description="Let the model see and control the sandbox's desktop",
-                handler=self.computer_use_command,
-                complete=lambda args: ('on', 'off') if len(args) <= 1 else (),
-            ),
+            self._computer_use_cmd,
         )
 
     def get_status_segments(self) -> Sequence[StatusSegment]:
@@ -447,16 +448,11 @@ class SandboxPlugin(Plugin):
                 raise ValueError(f'Usage: /sandbox [{" | ".join(PROVIDERS)} | delete]')
 
     async def computer_use_command(self, args: list[str]) -> str:
-        match args:
-            case []:
-                on = self._armed() if self.current() is None else self._on()
-                return await self._computer_use(on=not on)
-            case ['on']:
-                return await self._computer_use(on=True)
-            case ['off']:
-                return await self._computer_use(on=False)
-            case _:
-                raise ValueError('Usage: /computer-use [on | off]')
+        return await self._computer_use_cmd.run(args)
+
+    async def _toggle_computer_use(self) -> str:
+        on = self._armed() if self.current() is None else self._on()
+        return await self._computer_use(on=not on)
 
     def _where(self) -> str:
         sandbox = self.current()
