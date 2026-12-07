@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import math
 import time
+import weakref
 from collections.abc import Awaitable, Callable, Coroutine, Sequence
 from dataclasses import KW_ONLY, dataclass, field, replace
-from functools import partial
 from typing import TYPE_CHECKING, Any, Self
 
 import anyio
@@ -190,16 +190,25 @@ class Timers(AbstractCapability[AgentDepsT]):
     def _track(self, ctx: RunContext[AgentDepsT], record: ScheduledTimer) -> None:
         """Register a timer of an external registry as the run's in-flight work; run-local timers are started there.
 
-        Detached work is settled when its timer finishes, even after the run has ended.
+        Detached work is settled when its timer finishes, even after the run has ended, as long as its handle lives.
         """
         if self.registry is None:
             return
         assert self._binding is not None
         on_end = 'drain' if self.keep_run_alive else 'detach'
         work = ctx.in_flight.register(kind=_KIND, name=_work_name(record), id=record.id, on_end=on_end)
-        unsubscribe = self._binding.on_settled(record.id, partial(ctx.in_flight.settle, work))
+        in_flight_ref, work_ref = weakref.ref(ctx.in_flight), weakref.ref(work)
+
+        def settle() -> None:
+            in_flight, live_work = in_flight_ref(), work_ref()
+            assert in_flight is not None and live_work is not None
+            in_flight.settle(live_work)
+
+        unsubscribe = self._binding.on_settled(record.id, settle)
         if on_end == 'drain':
             self._unsubscribes.append(unsubscribe)
+        else:
+            weakref.finalize(work, unsubscribe)
 
     def _require_registry(self) -> TimerRegistry:
         if self._binding is None:

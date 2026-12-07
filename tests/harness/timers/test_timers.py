@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from typing import Any
@@ -896,4 +897,21 @@ async def test_pause_stops_waiting_for_external_timer() -> None:
         result = await agent.run('Pause me')
         assert isinstance(result.output, DeferredToolRequests)
         assert registry.has_active()
+        assert registry.cancel_all() == 1
+
+
+async def test_ended_run_does_not_keep_detached_timer_subscriptions() -> None:
+    clock = FakeClock()
+    registry = TimerRegistry(clock=clock, sleep=clock.sleep)
+
+    async def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[TextPart('Done.')])
+
+    agent = Agent(_streaming_model(respond), capabilities=[Timers(registry=registry)])
+    async with registry.opened():
+        timer = registry.schedule(prompt='Later', delay_seconds=60)
+        for _ in range(3):
+            await agent.run('Hi')
+        gc.collect()
+        assert registry._state.settlers[timer.id] == []  # pyright: ignore[reportPrivateUsage]
         assert registry.cancel_all() == 1
