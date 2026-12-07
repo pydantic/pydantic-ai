@@ -64,7 +64,11 @@ def test_results_keep_a_failed_outcome_and_survive_malformed_urls() -> None:
     failed = NativeToolReturnPart('web_search', {'error_code': 'unavailable'}, 'ws2', outcome='failed')
     assert native_result(failed).outcome == 'failed'
     malformed = NativeToolReturnPart('mcp_server:docs', {'structuredContent': {'url': 'http://[oops'}}, 'm2')
-    assert native_result(malformed).content == '1 result: http://[oops'
+    assert native_result(malformed).content == '1 result: link'
+    mcp = NativeToolReturnPart(
+        'mcp_server:docs', {'content': [{'type': 'text', 'text': 'denied'}], 'structuredContent': {'url': '/x'}}, 'm3'
+    )
+    assert native_result(mcp).content == 'denied'
 
 
 def test_task_view_lists_native_calls() -> None:

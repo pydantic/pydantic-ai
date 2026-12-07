@@ -57,24 +57,27 @@ def _provider_marked(name: str, provider_name: str | None) -> str:
 
 
 def _summary(part: NativeToolReturnPart) -> str:
-    """The number of sources and their domains for a search, an MCP tool's text, or the result as the model got it."""
-    urls = list(dict.fromkeys(_urls(part.content)))
-    if urls:
-        domains = list(dict.fromkeys(_host(url) for url in urls))
-        return f'{len(urls)} result{"s" if len(urls) != 1 else ""}: {", ".join(domains)}'
+    """An MCP tool's text, the number of sources and their domains for a search, or the result as the model got it."""
     texts = [
         text
         for item in _items(_fields(part.content).get('content'))
         if isinstance(text := _fields(item).get('text'), str)
     ]
-    return '\n'.join(texts) if texts else part.model_response_str()
+    if texts:
+        return '\n'.join(texts)
+    urls = list(dict.fromkeys(_urls(part.content)))
+    if urls:
+        domains = list(dict.fromkeys(_host(url) for url in urls))
+        return f'{len(urls)} result{"s" if len(urls) != 1 else ""}: {", ".join(domains)}'
+    return part.model_response_str()
 
 
 def _host(url: str) -> str:
     try:
-        return urlsplit(url).hostname or url
+        host = urlsplit(url).hostname
     except ValueError:
-        return url
+        host = None
+    return host or 'link'
 
 
 def _fields(value: object) -> dict[str, object]:

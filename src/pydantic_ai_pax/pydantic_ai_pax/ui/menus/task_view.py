@@ -142,7 +142,7 @@ def _part_block(part: ModelRequestPart | ModelResponsePart) -> str:
         return part.content
     if isinstance(part, ToolCallPart | NativeToolCallPart):
         tool = part if isinstance(part, ToolCallPart) else native_call(part)
-        call = _clip(f'{tool.tool_name} {tool.args_as_json_str()}', 96).replace('`', "'")
+        call = _clip(f'{tool.tool_name} {tool.args_as_json_str()}', 96).replace('&', '&amp;').replace('`', "'")
         return f'- `{call}`'
     return ''
 
