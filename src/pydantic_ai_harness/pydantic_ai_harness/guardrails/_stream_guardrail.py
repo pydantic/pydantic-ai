@@ -108,7 +108,8 @@ class _Hold:
     The response a `ModelResponseEndEvent` carries is released as screened too: each screened part as the guard
     left it, and without a part the guard never saw complete. When that changes its parts, it loses its
     `history_digest`, which covers the parts as the model sent them, and its `provider_details`, which can quote
-    them. A `'failed'` end's `error` keeps only the exception's type, as its message can quote a part too.
+    them. A `'failed'` end's `error`, and the `error` of each of its response's
+    `failed_attempts`, keep only the exception's type, as the message can quote a part too.
     """
 
     screen: _Screen
@@ -197,17 +198,25 @@ class _Hold:
             event = replace(event, error=event.error.partition(':')[0])
         if event.response is None:
             return event
+        response = event.response
+        if response.failed_attempts:
+            # Each attempt's error is `'ExceptionType: message'` too, and its message can quote an unreleased part.
+            attempts = [
+                replace(attempt, error=attempt.error.partition(':')[0]) if attempt.error is not None else attempt
+                for attempt in response.failed_attempts
+            ]
+            response = replace(response, failed_attempts=attempts)
         parts = [
             self.screened[index] if _is_part(part) else part
-            for index, part in enumerate(event.response.parts)
+            for index, part in enumerate(response.parts)
             if not _is_part(part) or index in self.screened
         ]
-        if parts == event.response.parts:
-            return event
-        # The digest covers the parts as the model sent them, and would let a reader check a guess at what was
-        # redacted, and provider details can quote them, like the logprobs of an OpenAI Chat model, so a copy whose
-        # parts the guard changed keeps neither.
-        return replace(event, response=replace(event.response, parts=parts, history_digest=None, provider_details=None))
+        if parts != response.parts:
+            # The digest covers the parts as the model sent them, and would let a reader check a guess at what was
+            # redacted, and provider details can quote them, like the logprobs of an OpenAI Chat model, so a copy
+            # whose parts the guard changed keeps neither.
+            response = replace(response, parts=parts, history_digest=None, provider_details=None)
+        return replace(event, response=response)
 
 
 @dataclass

@@ -774,6 +774,42 @@ class TestStreamGuardrail:
         assert isinstance(end, ModelResponseEndEvent)
         assert end.error == 'UnexpectedModelBehavior'
 
+    async def test_a_response_end_keeps_only_the_error_types_of_its_failed_attempts(self):
+        """A failed attempt's error quotes what its message names, like a part the guard never released."""
+        origin = ModelResponseOrigin(run_id='run', run_step=1)
+        attempts = [
+            ModelRequestAttempt(
+                model_name='a',
+                outcome='error',
+                error="UnexpectedModelBehavior: Cannot apply a text delta to existing_part=ToolCallPart(args='SSN 123')",
+                timestamp=datetime(2026, 1, 1, tzinfo=UTC),
+                duration=timedelta(seconds=1),
+            ),
+            ModelRequestAttempt(
+                model_name='b',
+                outcome='rejected',
+                timestamp=datetime(2026, 1, 1, tzinfo=UTC),
+                duration=timedelta(seconds=1),
+            ),
+        ]
+        response = ModelResponse(parts=[TextPart('fine')], failed_attempts=attempts)
+
+        async def events() -> AsyncIterator[AgentStreamEvent]:
+            yield ModelResponseStartEvent(origin=origin, model_name='b', provider_name=None)
+            yield PartStartEvent(index=0, part=response.parts[0])
+            yield PartEndEvent(index=0, part=response.parts[0])
+            yield ModelResponseEndEvent(origin=origin, status='complete', response=response)
+
+        ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage())
+        guardrail = StreamGuardrail(guard=_redact_ssn)
+        released = [event async for event in guardrail.wrap_run_event_stream(ctx, stream=events())]
+        end = released[-1]
+        assert isinstance(end, ModelResponseEndEvent) and end.response is not None
+        assert [(attempt.error, attempt.outcome) for attempt in end.response.failed_attempts or []] == [
+            ('UnexpectedModelBehavior', 'error'),
+            (None, 'rejected'),
+        ]
+
     async def test_a_superseded_response_end_passes_through_without_a_response(self):
         """A `'superseded'` end carries no response, so there are no parts to screen."""
         origin = ModelResponseOrigin(run_id='run', run_step=1)
