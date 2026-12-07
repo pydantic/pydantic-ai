@@ -286,11 +286,11 @@ class TestPinToolCall:
             history_digest='digest',
             run_id='run-1',
         )
-        request = ModelRequest(parts=[ret], timestamp=_T2, run_id='run-1')
+        request = ModelRequest(parts=[ret], timestamp=_T2, run_id='run-1', metadata={'cached': 'file text'})
         restored = reinject_pinned([_user('start'), response, request, _user('latest')], [_user('latest')])
         assert restored == [
             replace(response, parts=[call], usage=RequestUsage(), provider_details=None, history_digest=None),
-            replace(request, parts=[ret]),
+            replace(request, parts=[ret], metadata=None),
             _user('latest'),
         ]
 

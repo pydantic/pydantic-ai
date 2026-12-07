@@ -226,7 +226,8 @@ def _pair_messages(original: Sequence[ModelMessage], missing_pairs: Sequence[Too
         request = original[ordered[0].return_position[0]]
         assert isinstance(response, ModelResponse) and isinstance(request, ModelRequest)
         # Keep the provider fields adapters check before sending the call back, but no conversation or container
-        # handle (`provider_details`), workspace or continuation digest, which would revive dropped state.
+        # handle (`provider_details`), workspace, continuation digest or request metadata, which would revive dropped
+        # state of unpinned siblings.
         messages.append(
             replace(
                 response,
@@ -237,7 +238,7 @@ def _pair_messages(original: Sequence[ModelMessage], missing_pairs: Sequence[Too
                 history_digest=None,
             )
         )
-        messages.append(replace(request, parts=[pair.return_part for pair in ordered]))
+        messages.append(replace(request, parts=[pair.return_part for pair in ordered], metadata=None))
     return messages
 
 
