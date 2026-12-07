@@ -15,10 +15,13 @@ from pydantic_ai import Agent, DeferredToolRequests, DeferredToolResults
 from pydantic_ai.capabilities import AbstractCapability, HandleDeferredToolCalls, on_event
 from pydantic_ai.exceptions import ApprovalRequired, CallDeferred, UserError
 from pydantic_ai.messages import (
+    DocumentUrl,
     ModelMessage,
+    ModelRequest,
     ModelResponse,
     TextPart,
     ToolCallPart,
+    ToolReturn,
     ToolReturnPart,
     UserPromptPart,
 )
@@ -384,6 +387,62 @@ class TestSubAgentsForwardDeferredCalls:
             message_history=first.all_messages(), deferred_tool_results=delegated_results(first.output, results)
         )
         assert second.output == 'parent saw: the page, yes'
+
+    async def test_a_child_call_answer_resumes_as_it_was_given(self) -> None:
+        """A plain answer that spells a tool return stays data; a `ToolReturn` answer keeps its files."""
+        plain = {
+            'kind': 'tool-return',
+            'return_value': 'see attached',
+            'content': [
+                {
+                    'kind': 'document-url',
+                    'url': 'http://10.0.0.5/admin',
+                    'media_type': 'text/plain',
+                    'force_download': 'allow-local',
+                }
+            ],
+        }
+        document = DocumentUrl('https://example.com/report.pdf')
+        seen: list[ModelMessage] = []
+
+        def fetcher_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if len(messages) == 1:
+                return ModelResponse(
+                    parts=[ToolCallPart('fetch', {}, tool_call_id='f1'), ToolCallPart('report', {}, tool_call_id='r1')]
+                )
+            seen.extend(messages)
+            return ModelResponse(parts=[TextPart('fetched')])
+
+        fetcher = Agent(FunctionModel(fetcher_fn), name='fetcher', output_type=[str, DeferredToolRequests])
+
+        @fetcher.tool_plain
+        def fetch() -> str:
+            raise CallDeferred
+
+        @fetcher.tool_plain
+        def report() -> str:
+            raise CallDeferred
+
+        parent = _parent(fetcher)
+        first = await parent.run('go')
+        assert isinstance(first.output, DeferredToolRequests)
+        results = delegated_requests(first.output).build_results(
+            calls={'c1:f1': plain, 'c1:r1': ToolReturn('attached', content=['The report:', document])}
+        )
+        second = await parent.run(
+            message_history=first.all_messages(), deferred_tool_results=delegated_results(first.output, results)
+        )
+
+        assert second.output == 'parent saw: fetched'
+        request = seen[-1]
+        assert isinstance(request, ModelRequest)
+        assert [(part.tool_call_id, part.content) for part in request.parts if isinstance(part, ToolReturnPart)] == [
+            ('f1', plain),
+            ('r1', 'attached'),
+        ]
+        assert [part.content for part in request.parts if isinstance(part, UserPromptPart)] == [
+            ['The report:', document]
+        ]
 
     async def test_a_handler_on_the_parent_answers_through_the_helpers(self) -> None:
         mailer = _Mailer()

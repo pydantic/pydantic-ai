@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, ClassVar, Protocol, overload
 from pydantic import JsonValue, TypeAdapter
 from typing_extensions import TypeIs
 
+from pydantic_ai._deferred import wrap_plain_call_values
 from pydantic_ai._utils import await_maybe, is_async_callable, run_in_executor
 from pydantic_ai.exceptions import ToolFailed, UserError
 from pydantic_ai.external_events import (
@@ -277,4 +278,4 @@ async def _ask(
         results = await await_maybe(handler(ctx, requests, token))
     else:
         results = await await_maybe(await run_in_executor(handler, ctx, requests, token))
-    return None if results is None else _RESULTS_ADAPTER.dump_python(results, mode='json')
+    return None if results is None else _RESULTS_ADAPTER.dump_python(wrap_plain_call_values(results), mode='json')

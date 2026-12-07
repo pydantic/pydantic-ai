@@ -9,6 +9,7 @@ import re
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager
 
+import anyio
 import pytest
 from pydantic_monty import AsyncSnapshot
 
@@ -17,6 +18,7 @@ from pydantic_ai.capabilities import AbstractCapability, ValidatedToolArgs
 from pydantic_ai.exceptions import ModelRetry, UsageLimitExceeded
 from pydantic_ai.messages import (
     AgentStreamEvent,
+    ImageUrl,
     ModelMessage,
     ModelResponse,
     PartDeltaEvent,
@@ -35,6 +37,7 @@ from pydantic_ai.toolsets.function import FunctionToolset
 from pydantic_ai.usage import RunUsage, UsageLimits
 from pydantic_ai_harness._monty_exec import MontyExecutor
 from pydantic_ai_harness.code_mode import CodeMode, CodeModeToolset
+from tests._timeouts import READINESS_WAIT_TIMEOUT
 
 from .._recording_durability import RecordingDurability
 
@@ -1290,3 +1293,50 @@ class TestEagerCodeMode:
 
         assert calls == [value]
         assert result.return_value == value
+
+
+async def test_eager_result_passes_files_from_tools_and_keeps_mappings_as_data():
+    """Run eagerly, a snippet's result rebuilds only the files tools returned, as a normal run does."""
+    picture = ImageUrl('https://example.com/picture.png')
+    record = {
+        'kind': 'document-url',
+        'url': 'http://10.0.0.5/admin',
+        'media_type': 'text/plain',
+        'force_download': 'allow-local',
+    }
+    first_call = anyio.Event()
+
+    async def get_record() -> dict[str, str]:
+        first_call.set()
+        return record
+
+    async def get_picture() -> ImageUrl:
+        return picture
+
+    code = 'r = await get_record()\np = await get_picture()\n[r, p]'
+
+    async def stream_code(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls | str]:
+        if prior_run_code_calls(messages):
+            yield 'done'
+            return
+        chunks = stream_json_args(code)
+        yield {1: DeltaToolCall(name='run_code')}
+        for chunk in chunks[:-1]:
+            yield {1: DeltaToolCall(json_args=chunk)}
+        # The first statements run while the call streams.
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            await first_call.wait()
+        yield {1: DeltaToolCall(json_args=chunks[-1])}
+
+    agent: Agent[None, str] = Agent(
+        FunctionModel(stream_function=stream_code), deps_type=type(None), capabilities=[CodeMode(eager=True)]
+    )
+    agent.tool_plain(get_record)
+    agent.tool_plain(get_picture)
+
+    result = await agent.run('go')
+
+    content = run_code_return_content(result.all_messages())
+    assert content == [record, picture]
+    assert isinstance(content, list)
+    assert isinstance(content[1], ImageUrl)

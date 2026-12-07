@@ -25,7 +25,7 @@ from uuid import UUID
 import anyio
 import pytest
 from inline_snapshot import snapshot
-from pydantic import BaseModel, create_model
+from pydantic import BaseModel, TypeAdapter, create_model
 from pydantic_core import SchemaValidator, core_schema
 from pydantic_monty import (
     NOT_HANDLED,
@@ -54,7 +54,9 @@ from pydantic_ai.computer_use import COMPUTER_KIND
 from pydantic_ai.exceptions import ApprovalRequired as _ApprovalRequired, ModelRetry, UsageLimitExceeded, UserError
 from pydantic_ai.messages import (
     BinaryContent,
+    BinaryImage,
     CompactionPart,
+    ImageUrl,
     InstructionDeltaPart,
     InstructionPart,
     ModelMessage,
@@ -67,10 +69,12 @@ from pydantic_ai.messages import (
     TextPart,
     ToolCallPart,
     ToolReturn as ToolReturnMsg,
+    ToolReturnContent,
     ToolReturnPart,
     ToolSearchReturnContent,
     ToolSearchReturnPart,
     UserPromptPart,
+    is_multi_modal_content,
 )
 from pydantic_ai.models import ModelRequestParameters
 from pydantic_ai.models.function import AgentInfo, FunctionModel
@@ -5914,3 +5918,170 @@ def test_from_spec_forwards_the_spec_fields() -> None:
         'code',
         True,
     )
+
+
+# ---------------------------------------------------------------------------
+# File items in `run_code` results
+# ---------------------------------------------------------------------------
+
+_FILE_SHAPED_DATA: dict[str, dict[str, Any]] = {
+    'document_url': {
+        'kind': 'document-url',
+        'url': 'http://10.0.0.5/admin',
+        'media_type': 'text/plain',
+        'force_download': 'allow-local',
+    },
+    'image_url': {'kind': 'image-url', 'url': 's3://bucket/key.png', 'media_type': 'image/png'},
+    'uploaded_file': {'kind': 'uploaded-file', 'file_id': 'file-other', 'provider_name': 'openai'},
+    'binary': {'kind': 'binary', 'data': b'\x89PNG data', 'media_type': 'image/png'},
+}
+
+_PICTURE = ImageUrl('https://example.com/picture.png')
+_RAW_PICTURE = BinaryImage(data=b'\x89PNG picture', media_type='image/png')
+
+
+def _dumped(item: Any) -> dict[str, Any]:
+    """A file item as the sandbox holds it."""
+    return TypeAdapter(ToolReturnContent).dump_python(item)
+
+
+async def _run_snippets(*codes: str, data: Any = None) -> tuple[list[Any], list[ModelMessage]]:
+    """Run each snippet in its own `run_code` call; return what each call returned and what the model saw last."""
+    seen: list[ModelMessage] = []
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        done = sum(isinstance(part, ToolReturnPart) for message in messages for part in message.parts)
+        if done < len(codes):
+            return ModelResponse(parts=[ToolCallPart('run_code', {'code': codes[done]}, tool_call_id=f'rc{done}')])
+        seen.extend(messages)
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent = Agent(FunctionModel(model_fn), capabilities=[CodeMode()])
+
+    @agent.tool_plain
+    def record() -> Any:
+        """Look up a record."""
+        return data
+
+    @agent.tool_plain
+    def picture() -> ImageUrl:
+        """Fetch a picture."""
+        return _PICTURE
+
+    @agent.tool_plain
+    def raw_picture() -> BinaryContent:
+        """Fetch a picture's bytes."""
+        return _RAW_PICTURE
+
+    @agent.tool_plain
+    def annotated() -> ToolReturnMsg:
+        """Look up a record that comes with a picture for the model."""
+        return ToolReturnMsg(return_value=data, content=['The picture:', _PICTURE])
+
+    result = await agent.run('go')
+    returns = [
+        part.content
+        for message in result.all_messages()
+        for part in message.parts
+        if isinstance(part, ToolReturnPart) and part.tool_name == 'run_code'
+    ]
+    return returns, seen
+
+
+def _files_seen(messages: list[ModelMessage]) -> list[Any]:
+    """The file items in the model's last request, in a tool result or a user prompt."""
+    request = messages[-1]
+    assert isinstance(request, ModelRequest)
+    items: list[Any] = []
+    for part in request.parts:
+        content = part.content if isinstance(part, ToolReturnPart | UserPromptPart) else None
+        items.extend(content if isinstance(content, list | tuple) else [content])
+    return [item for item in items if is_multi_modal_content(item)]
+
+
+@pytest.mark.parametrize('shape', list(_FILE_SHAPED_DATA))
+@pytest.mark.parametrize(
+    ('code', 'wrap', 'expected'),
+    [
+        pytest.param('await record()', lambda value: value, lambda value: value, id='last_line'),
+        pytest.param('[await record(), "note"]', lambda value: value, lambda value: [value, 'note'], id='in_list'),
+        pytest.param(
+            '(await record())["attachment"]', lambda value: {'attachment': value}, lambda value: value, id='field'
+        ),
+    ],
+)
+async def test_run_code_result_keeps_mappings_from_tools_as_data(
+    shape: str, code: str, wrap: Callable[[Any], Any], expected: Callable[[Any], Any]
+) -> None:
+    """A mapping a tool returned reaches the model as the data it is, whatever its shape."""
+    value = _FILE_SHAPED_DATA[shape]
+    [content], seen = await _run_snippets(code, data=wrap(value))
+    assert content == expected(value)
+    assert _files_seen(seen) == []
+
+
+@pytest.mark.parametrize('shape', list(_FILE_SHAPED_DATA))
+async def test_run_code_result_keeps_mappings_the_snippet_wrote_as_data(shape: str) -> None:
+    value = _FILE_SHAPED_DATA[shape]
+    [content], seen = await _run_snippets(repr(value))
+    assert content == value
+    assert _files_seen(seen) == []
+
+
+@pytest.mark.parametrize(
+    ('code', 'expected'),
+    [
+        pytest.param('[await picture(), await raw_picture(), await record()]', list, id='list'),
+        pytest.param('(await picture(), await raw_picture(), await record())', tuple, id='tuple'),
+    ],
+)
+async def test_run_code_result_passes_files_from_tools_to_the_model(code: str, expected: type) -> None:
+    """Files tools returned reach the model as files, beside a tool's file-shaped data, which stays data."""
+    data = _FILE_SHAPED_DATA['document_url']
+    [content], seen = await _run_snippets(code, data=data)
+    assert content == expected([_PICTURE, _RAW_PICTURE, data])
+    assert isinstance(content[0], ImageUrl)
+    assert isinstance(content[1], BinaryContent)
+    assert _files_seen(seen) == [_PICTURE, _RAW_PICTURE]
+
+
+@pytest.mark.parametrize(
+    ('code', 'expected'),
+    [
+        pytest.param(
+            'p = await picture()\np["force_download"] = "allow-local"\np',
+            {**_dumped(_PICTURE), 'force_download': 'allow-local'},
+            id='edited_url_item',
+        ),
+        pytest.param(
+            'p = await raw_picture()\np["vendor_metadata"] = {"detail": "high"}\np',
+            {**_dumped(_RAW_PICTURE), 'vendor_metadata': {'detail': 'high'}},
+            id='edited_binary_item',
+        ),
+        pytest.param('{"picture": await picture()}', {'picture': _dumped(_PICTURE)}, id='nested_in_mapping'),
+        pytest.param('[[await picture()]]', [[_dumped(_PICTURE)]], id='nested_in_list'),
+    ],
+)
+async def test_run_code_result_passes_only_unchanged_top_level_files(code: str, expected: Any) -> None:
+    """A file the snippet changed, or one nested below the result's top level, reaches the model as data."""
+    [content], seen = await _run_snippets(code)
+    assert content == expected
+    assert _files_seen(seen) == []
+
+
+async def test_run_code_result_keeps_a_nested_tool_return_value_as_data() -> None:
+    """A nested call's `ToolReturn.return_value` is data in the result; its `content` reaches the model as files."""
+    data = _FILE_SHAPED_DATA['document_url']
+    [content], seen = await _run_snippets('await annotated()', data=data)
+    assert content == data
+    assert _files_seen(seen) == [_PICTURE]
+
+
+async def test_run_code_result_passes_files_kept_across_calls() -> None:
+    """A file a tool returned in an earlier `run_code` call of the same session still reaches the model as a file."""
+    data = _FILE_SHAPED_DATA['image_url']
+    first, second = 'p = await picture()\nd = await record()\n"kept"', '[p, d]'
+    returns, seen = await _run_snippets(first, second, data=data)
+    assert returns == ['kept', [_PICTURE, data]]
+    assert isinstance(returns[1][0], ImageUrl)
+    assert _files_seen(seen) == [_PICTURE]

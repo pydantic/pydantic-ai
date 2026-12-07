@@ -14,7 +14,7 @@ module only depends on `messages`, `exceptions`, and `_utils`, so
 from __future__ import annotations as _annotations
 
 from collections.abc import Mapping
-from dataclasses import KW_ONLY, dataclass, field
+from dataclasses import KW_ONLY, dataclass, field, replace
 from typing import Annotated, Any, Literal, TypeAlias, cast
 
 from pydantic import Discriminator, Field, StrictBool, Tag
@@ -308,3 +308,26 @@ def filter_deferred_results(requests: DeferredToolRequests, results: DeferredToo
             if tool_call_id in approval_ids | call_ids
         },
     )
+
+
+_CALL_RESULT_TAGS = frozenset({'tool-return', 'tool-failed', 'model-retry', 'retry-prompt'})
+"""The tags by which `DeferredToolCallResult` reads a value as one of its members."""
+
+
+def wrap_plain_call_values(results: DeferredToolResults) -> DeferredToolResults:
+    """`results`, with each plain `calls` value that would read back as a call result wrapped in its `ToolReturn`.
+
+    A plain value stands for `ToolReturn(value)` (see `to_tool_call_results`). Serialized, though, a mapping whose
+    `kind` is, say, `'tool-return'` is indistinguishable from the result it spells, and would read back as that
+    result. Serialize this instead of `results` wherever the serialized form is read back, so each value reads back
+    as what it was.
+    """
+    call_result_types = _utils.get_union_args(DeferredToolCallResult)
+    calls = {
+        tool_call_id: ToolReturn(value)
+        if not isinstance(value, call_result_types)
+        and _deferred_tool_call_result_discriminator(value) in _CALL_RESULT_TAGS
+        else value
+        for tool_call_id, value in results.calls.items()
+    }
+    return replace(results, calls=calls)

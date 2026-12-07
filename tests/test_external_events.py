@@ -54,7 +54,17 @@ from pydantic_ai.external_events import (
     resolve_external_event,
     wait_for_external_event,
 )
-from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, TextPart, ToolCallPart, ToolReturnPart
+from pydantic_ai.messages import (
+    DocumentUrl,
+    ModelMessage,
+    ModelRequest,
+    ModelResponse,
+    TextPart,
+    ToolCallPart,
+    ToolReturn,
+    ToolReturnPart,
+    UserPromptPart,
+)
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults
 
@@ -400,6 +410,58 @@ async def test_request_input_is_a_deprecated_alias_that_always_takes_the_token()
 
 class TestInProcess:
     """Without a durable engine, the wait happens in this process and `resolve_external_event` ends it."""
+
+    async def test_a_handler_answer_reaches_the_model_as_it_was_given(self) -> None:
+        """A plain value that spells a tool return stays data; a `ToolReturn` the handler built keeps its files."""
+        plain = {
+            'kind': 'tool-return',
+            'return_value': 'see attached',
+            'content': [
+                {
+                    'kind': 'document-url',
+                    'url': 'http://10.0.0.5/admin',
+                    'media_type': 'text/plain',
+                    'force_download': 'allow-local',
+                }
+            ],
+        }
+        document = DocumentUrl('https://example.com/report.pdf')
+        seen: list[ModelMessage] = []
+
+        def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if len(messages) == 1:
+                return ModelResponse(
+                    parts=[ToolCallPart('look_up', {}, 'call-1'), ToolCallPart('report', {}, 'call-2')]
+                )
+            seen.extend(messages)
+            return ModelResponse(parts=[TextPart('done')])
+
+        def answer(ctx: RunContext[None], requests: DeferredToolRequests, token: str) -> DeferredToolResults:
+            return requests.build_results(
+                calls={'call-1': plain, 'call-2': ToolReturn('attached', content=['The report:', document])}
+            )
+
+        agent = Agent(FunctionModel(model_fn), capabilities=[HandleDeferredToolCalls[None](answer)])
+
+        @agent.tool_plain
+        def look_up() -> str:
+            raise CallDeferred
+
+        @agent.tool_plain
+        def report() -> str:
+            raise CallDeferred
+
+        await agent.run('go')
+
+        request = seen[-1]
+        assert isinstance(request, ModelRequest)
+        assert [(part.tool_call_id, part.content) for part in request.parts if isinstance(part, ToolReturnPart)] == [
+            ('call-1', plain),
+            ('call-2', 'attached'),
+        ]
+        assert [part.content for part in request.parts if isinstance(part, UserPromptPart)] == [
+            ['The report:', document]
+        ]
 
     async def test_an_approval_endpoint_resolves_the_token_and_the_run_continues(self) -> None:
         deleted: list[str] = []

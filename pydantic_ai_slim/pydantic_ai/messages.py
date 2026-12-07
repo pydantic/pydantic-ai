@@ -11,7 +11,8 @@ import re
 import sys
 import warnings
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import KW_ONLY, InitVar, dataclass, field, replace
@@ -924,6 +925,14 @@ class BinaryContent:
         """
         return self._identifier or _multi_modal_content_identifier(self.data)
 
+    @pydantic.model_serializer(mode='wrap')
+    def _serialize(self, handler: pydantic.SerializerFunctionWrapHandler):
+        # Left unannotated: a return annotation would replace the serialization JSON schema with its own.
+        serialized = handler(self)
+        if _records_binary_files.get():
+            _record_file(serialized)
+        return serialized
+
     @property
     def data_uri(self) -> str:
         """Convert the `BinaryContent` to a data URI."""
@@ -1305,6 +1314,9 @@ _loaded_file_digests: ContextVar[frozenset[str] | _Unrecorded | _RebuildAll | No
 )
 """The file record of the tool result being validated, or `None` outside one."""
 
+_records_binary_files: ContextVar[bool] = ContextVar('_records_binary_files', default=False)
+"""Whether `BinaryContent` is recorded too, which only `_recording_files` asks for."""
+
 
 def _file_digest(serialized: Mapping[str, Any]) -> str | None:
     """A digest of a file item's serialized form, or `None` for one that has no JSON form.
@@ -1312,10 +1324,11 @@ def _file_digest(serialized: Mapping[str, Any]) -> str | None:
     The digest is taken of the item's default JSON form, so it is the same for a JSON dump, a python dump,
     and a python dump encoded as JSON later. A file item with no JSON form, such as one whose
     `vendor_metadata` holds an arbitrary object, isn't recorded, so it loads as a mapping rather than
-    making the dump fail.
+    making the dump fail. `BinaryContent` data is taken as base64, the form its JSON dump writes.
     """
     try:
-        jsonable = pydantic_core.to_jsonable_python(serialized)
+        bytes_mode = 'base64' if serialized.get('kind') == BinaryContent.kind else 'utf8'
+        jsonable = pydantic_core.to_jsonable_python(serialized, bytes_mode=bytes_mode)
         canonical = json.dumps(jsonable, sort_keys=True, separators=(',', ':'))
     except (TypeError, ValueError, pydantic_core.PydanticSerializationError):
         return None
@@ -1517,6 +1530,43 @@ _FILE_ITEM_KEYS: dict[Any, frozenset[str]] = {
     'uploaded-file': frozenset({'file_id', 'provider_name', 'vendor_metadata', 'kind', 'media_type', 'identifier'}),
 }
 """The keys a dump of each recorded file kind can write; `test_file_item_keys_match_their_dumps` pins them."""
+
+
+@contextmanager
+def _recording_files() -> Iterator[list[str]]:
+    """Collect the digest of each file item serialized inside, `BinaryContent` too, for `_rebuild_recorded_file`.
+
+    For content handed across a boundary as plain data and read back in the same process, such as a sandbox's,
+    where the record stays in memory rather than next to the data.
+    """
+    digests: list[str] = []
+    digests_token = _dumped_file_digests.set(digests)
+    binary_token = _records_binary_files.set(True)
+    try:
+        yield digests
+    finally:
+        _records_binary_files.reset(binary_token)
+        _dumped_file_digests.reset(digests_token)
+
+
+def _rebuild_recorded_file(value: Any, record: frozenset[str]) -> Any:
+    """`value` rebuilt as the file item it spells if `record` holds that item, as `_recording_files` collects it.
+
+    Anything else is returned unchanged, including a mapping shaped like a file item that `record` doesn't hold.
+    """
+    if not isinstance(value, Mapping) or cast(Mapping[str, Any], value).get('kind') not in _RECORDABLE_FILE_KINDS:
+        return value
+    if _file_digest(cast(Mapping[str, Any], value)) not in record:
+        return value
+    token = _loaded_file_digests.set(record)
+    try:
+        rebuilt = tool_return_content_ta.validate_python(value)
+    finally:
+        _loaded_file_digests.reset(token)
+    return rebuilt if is_multi_modal_content(rebuilt) else value
+
+
+_RECORDABLE_FILE_KINDS = frozenset({*_FILE_ITEM_KEYS, BinaryContent.kind})
 
 
 _ToolReturnValueT = TypeVar('_ToolReturnValueT', default=Any)

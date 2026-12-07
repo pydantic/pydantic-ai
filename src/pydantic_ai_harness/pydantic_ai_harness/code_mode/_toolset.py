@@ -31,6 +31,8 @@ from pydantic_ai.messages import (
     ToolReturnContent,
     ToolReturnPart,
     UserContent,
+    _rebuild_recorded_file,  # pyright: ignore[reportPrivateUsage]
+    _recording_files,  # pyright: ignore[reportPrivateUsage]
 )
 from pydantic_ai.tool_manager import ParallelExecutionMode, ToolManager
 from pydantic_ai.tools import AgentDepsT, ToolSelector, matches_tool_selector
@@ -477,8 +479,7 @@ def _split_by_placement(
 _RUN_CODE_ADAPTER = TypeAdapter(_RunCodeArgs)
 _RUN_CODE_JSON_SCHEMA = _RUN_CODE_ADAPTER.json_schema()
 _RUN_CODE_ARGS_VALIDATOR: SchemaValidatorProt = _RUN_CODE_ADAPTER.validator  # pyright: ignore[reportAssignmentType]
-# Used to serialize tool return values before sending into Monty (dump_python)
-# and to reconstruct multimodal types (e.g. BinaryContent) from Monty results (validate_python).
+# Used to serialize tool return values before sending into Monty.
 _TOOL_RETURN_CONTENT_TA: TypeAdapter[Any] = TypeAdapter(ToolReturnContent)
 
 # Values Monty holds as-is. `bytes` is here because Monty carries binary payloads
@@ -529,6 +530,18 @@ def _jsonable_for_sandbox(value: Any) -> Any:
     if isinstance(value, (list, tuple, set, frozenset)):
         return [_jsonable_for_sandbox(item) for item in value]  # pyright: ignore[reportUnknownVariableType]
     return to_jsonable_python(value)
+
+
+def _rebuild_returned_files(result: Any, record: frozenset[str]) -> Any:
+    """Rebuild the file items in a snippet's result that tools handed the sandbox, so they reach the model as files.
+
+    Only the result itself, or an item of a list or tuple it is, is rebuilt, and only if `record` holds it: a file
+    nested deeper, a mapping the snippet built, and one a tool returned as data stay as they are, whatever their shape.
+    """
+    if isinstance(result, list | tuple):
+        items = [_rebuild_recorded_file(item, record) for item in result]  # pyright: ignore[reportUnknownVariableType]
+        return tuple(items) if isinstance(result, tuple) else items
+    return _rebuild_recorded_file(result, record)
 
 
 # Every module the sandbox imports, as `test_advertised_modules_cover_every_importable_module` checks against
@@ -853,6 +866,9 @@ class RunCodeExecution:
     # Set once the snippet calls an output function (`allow_final_output`): `'accepted'`, or the
     # retry the rejected output answers `run_code` with. The snippet stops there either way.
     output_submission: Literal['accepted'] | ToolReturnPart | None = None
+    # The digests of the typed file items tool results handed the sandbox: the session's record, which each
+    # feed points this at, so a file kept in a variable can be returned by a later call.
+    file_digests: set[str] = field(default_factory=set[str])
 
     @property
     def output_accepted(self) -> bool:
@@ -883,8 +899,11 @@ class RunCodeExecution:
             if outcome.usage_limit_exceeded is not None:
                 self.run_ending_error = outcome.usage_limit_exceeded
             raise outcome.error
-        # Serialize to JSON-compatible form so Monty receives only plain data.
-        return _jsonable_for_sandbox(_TOOL_RETURN_CONTENT_TA.dump_python(outcome.content, warnings=False))
+        # Serialize to JSON-compatible form so Monty receives only plain data, recording the file items in it.
+        with _recording_files() as digests:
+            content = _TOOL_RETURN_CONTENT_TA.dump_python(outcome.content, warnings=False)
+        self.file_digests.update(digests)
+        return _jsonable_for_sandbox(content)
 
     def make_tool_return(self, result: Any) -> ToolReturn[Any]:
         """Build the single public result for the logical `run_code` call."""
@@ -1691,6 +1710,8 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
         if repl is not None and await repl.restore(run_state, limits=limits, in_temporal_workflow=in_workflow):
             # The type checker would reject the names the restored state defines.
             fresh_repl = type_check = False
+        # Set after any restore, which can reset the session and with it the record.
+        execution.file_digests = run_state.file_digests
         executor = partial(
             MontyExecutor,
             dispatch=partial(self._dispatch_tool_call, ctx, execution, tool_manager, tool),
@@ -1728,10 +1749,8 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
 
         _raise_run_ending_error(execution)
         result = completed.output
-        # Validate result to reconstruct multimodal types (e.g. BinaryContent from
-        # serialized dicts) so they flow through to the model natively.
         if result is not None:
-            result = model_safe_result(_TOOL_RETURN_CONTENT_TA.validate_python(result))
+            result = model_safe_result(_rebuild_returned_files(result, frozenset(run_state.file_digests)))
 
         return result
 
