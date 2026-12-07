@@ -3328,28 +3328,29 @@ async def test_cancel_from_a_request_hook_inside_a_shield_lets_the_shielded_work
     assert model_calls == []
 
 
-async def test_cancel_from_a_tool_inside_a_shield_lets_the_shielded_work_finish():
-    """The same holds for a tool: the shielded part of its work completes and the run is cancelled after it."""
+async def test_cancel_from_a_tool_lets_its_cleanup_await():
+    """A tool is cancelled once, as the run's teardown cancels it, so its async cleanup still runs after the cancel."""
     log: list[str] = []
 
     def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         if len(messages) == 1:
-            return ModelResponse(parts=[ToolCallPart('audited', {})])
+            return ModelResponse(parts=[ToolCallPart('rolls_back', {})])
         return ModelResponse(parts=[TextPart('done')])  # pragma: no cover
 
     agent = Agent(FunctionModel(model))
 
     @agent.tool
-    async def audited(ctx: RunContext) -> str:
-        with anyio.CancelScope(shield=True):
-            ctx.cancel()
+    async def rolls_back(ctx: RunContext) -> str:
+        ctx.cancel()
+        try:
             await anyio.lowlevel.checkpoint()
-            log.append('audit written')
-        await anyio.lowlevel.checkpoint()
-        log.append('past the shield')  # pragma: no cover
+            log.append('not cancelled')  # pragma: no cover
+        finally:
+            await anyio.lowlevel.checkpoint()
+            log.append('rolled back')
         return 'never reached'  # pragma: no cover
 
     with pytest.raises(RunCancelled):
         await agent.run('go')
 
-    assert log == ['audit written']
+    assert log == ['rolled back']
