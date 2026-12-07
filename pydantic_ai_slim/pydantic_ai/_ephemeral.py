@@ -208,7 +208,13 @@ def resolve_durable_conversation_id(grounding_conversation_id: str | None, *, ru
 
 
 def _prompt_text(messages: Sequence[_messages.ModelMessage]) -> str | None:
-    """The side turn's prompt as the run recorded it, after any input processing such as a guardrail's redaction."""
+    """The side turn's prompt as the run recorded it, after any input processing such as a guardrail's redaction.
+
+    `None` when a capability answered in place of the model (a response with no `model_id`, as a guardrail's block
+    returns), since the prompt it refused shouldn't reach durable history.
+    """
+    if any(isinstance(m, _messages.ModelResponse) and m.model_id is None for m in messages):
+        return None
     user_prompt = next(
         (
             part.content

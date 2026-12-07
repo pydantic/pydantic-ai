@@ -2246,3 +2246,14 @@ async def test_side_turn_summary_records_the_redacted_prompt():
     note = str(side.all_messages())
     assert 'hunter2' not in note
     assert 'Question: [redacted]' in note
+
+
+async def test_blocked_side_turn_summary_omits_the_prompt():
+    agent = Agent(
+        TestModel(custom_output_text='ok'),
+        capabilities=[InputGuardrail(guard=lambda _: GuardrailResult.block('Refused.'))],
+    )
+    side = await agent.run_ephemeral('my password is hunter2', record_summary=True)
+    note = str(side.all_messages())
+    assert 'hunter2' not in note
+    assert 'Question:' not in note
