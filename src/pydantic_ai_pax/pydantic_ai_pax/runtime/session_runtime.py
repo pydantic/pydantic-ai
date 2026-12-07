@@ -51,7 +51,6 @@ from pydantic_ai_pax.cli.effort import effort_command, effort_completions
 from pydantic_ai_pax.cli.self_update import Relaunch, Updates, WebHandoff, running
 from pydantic_ai_pax.cli.shell_passthrough import (
     HELP as SHELL_HELP,
-    SHELL_LINE_METADATA,
     run_shell_command,
     run_workspace_command,
     shell_command,
@@ -1171,7 +1170,8 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         )
         self.status.plan_mode = lambda: self.plan_mode.active
         self.permissions = session_permissions(
-            lambda: 'read-only' if self.plan_mode.pending_on else self.context.settings.permissions
+            lambda: 'read-only' if self.plan_mode.pending_on else self.context.settings.permissions,
+            conversation_id=lambda: self.session.summary.id,
         )
 
     def _existing_capabilities(self) -> tuple[AgentCapability[DepsT], ...]:
@@ -1784,10 +1784,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
                 context = await self._shell_line(command)
                 if context is not None:
                     await self.session.commit_messages(
-                        [
-                            *self.session.messages,
-                            ModelRequest(parts=[UserPromptPart(context)], metadata=dict(SHELL_LINE_METADATA)),
-                        ]
+                        [*self.session.messages, ModelRequest(parts=[UserPromptPart(context)])]
                     )
             return self.interrupts.exit_requested
         if is_command_input(text):

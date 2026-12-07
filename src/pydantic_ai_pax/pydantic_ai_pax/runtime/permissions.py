@@ -50,7 +50,7 @@ from pydantic_ai_harness.permissions import (
 from pydantic_ai_harness.plan_mode import PlanApprover, ask_plan_approval, plan_approval_requests
 from pydantic_ai_harness.sub_agents import SELF_AGENT_NAME, SubAgents
 from pydantic_ai_pax.cli.command_context import CommandContext
-from pydantic_ai_pax.cli.shell_passthrough import SHELL_LINE_METADATA
+from pydantic_ai_pax.cli.shell_passthrough import is_shell_line
 from pydantic_ai_pax.config import PERMISSION_MODES, PERMISSIONS_SETTING as SETTING
 from pydantic_ai_pax.runtime.imported_history import is_typed_prompt
 from pydantic_ai_pax.runtime.task_prompts import is_delegate_tool
@@ -94,13 +94,20 @@ def permissions_command(context: CommandContext, args: list[str]) -> str:
 
 def session_permissions(
     mode: Callable[[], PermissionMode],
+    conversation_id: Callable[[], str | None] = lambda: None,
 ) -> 'tuple[Permissions[AgentDepsT], DenyUnanswered[AgentDepsT], KeepDelegatesChecked[AgentDepsT]]':
     """What a session binds: `Permissions` reading `mode` on each call, reviewing with `review_call`, and two backstops.
 
-    The runtime keeps them for the session, so approvals remembered for its conversations end with it. It binds the
+    Only the session's own runs, in conversation `conversation_id`, are reviewed: a delegate's prompt is the parent
+    model's task, not the user's, so its undecided commands go to the user. The runtime keeps them for the session, so approvals remembered for its conversations end with it. It binds the
     `DenyUnanswered` backstop only to runs no one can be asked in: see `unattended_only`.
     """
-    permissions = Permissions[AgentDepsT](lambda ctx: mode(), review=review_call)
+
+    async def review(ctx: RunContext[AgentDepsT], call: ToolCallPart) -> bool:
+        own = conversation_id()
+        return own is not None and ctx.conversation_id == own and await review_call(ctx, call)
+
+    permissions = Permissions[AgentDepsT](lambda ctx: mode(), review=review)
     return (
         permissions,
         DenyUnansweredInSession[AgentDepsT](),
@@ -130,9 +137,8 @@ def _user_prompts(messages: Sequence[ModelMessage]) -> list[ModelMessage]:
         ModelRequest(parts=prompts)
         for message in messages
         if isinstance(message, ModelRequest)
-        and message.metadata != SHELL_LINE_METADATA
         and not any(isinstance(part, ToolReturnPart) for part in message.parts)
-        and (prompts := [part for part in message.parts if is_typed_prompt(part)])
+        and (prompts := [part for part in message.parts if is_typed_prompt(part) and not is_shell_line(part)])
     ]
 
 

@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING
 from rich.console import Console
 from rich.text import Text
 
+from pydantic_ai.messages import ModelRequestPart, UserPromptPart
 from pydantic_ai.workspaces import CommandResult, Workspace
 from pydantic_ai_pax.cli.shell_terminal import COMMAND_ENVIRONMENT, PtyRun, attached_terminal, ctrl_c_as_key
 from pydantic_ai_pax.errors import error_message
@@ -98,8 +99,16 @@ def _interrupt(process: asyncio.SubprocessTransport) -> None:
         signal_process_group(process.get_pid(), signal.SIGINT)
 
 
-SHELL_LINE_METADATA = {'pax_shell_line': True}
-"""`ModelRequest.metadata` of the request holding a `!` line's command and output."""
+_NOT_A_TOOL_CALL = '(not an agent tool call)'
+"""In the first line of every `!` line's saved context, which `is_shell_line` looks for."""
+
+
+def is_shell_line(part: ModelRequestPart) -> bool:
+    """Whether `part` is a `!` line's command and output, saved for the next prompt, rather than typed text."""
+    if not isinstance(part, UserPromptPart) or not isinstance(part.content, str):
+        return False
+    first = part.content.partition('\n')[0]
+    return first.startswith('The user ran ') and _NOT_A_TOOL_CALL in first
 
 
 def shell_command(text: str) -> str | None:
@@ -160,7 +169,7 @@ async def run_shell_command(command: str, *, console: Console, interrupts: Inter
         return _interactive_context(command, status)
     status = _report(console, error=error, completed=completed, exit_code=output.exit_code, started=started)
     return (
-        f'The user ran a local shell command (not an agent tool call):\n'
+        f'The user ran a local shell command {_NOT_A_TOOL_CALL}:\n'
         f'$ {command}\n{status}\n\nstdout:\n{output.stdout.getvalue()}\n\nstderr:\n{output.stderr.getvalue()}'
     )
 
@@ -214,7 +223,7 @@ async def run_workspace_command(
                 )
     status = _report(console, error=error, completed=completed, exit_code=exit_code, started=started)
     return (
-        f'The user ran a shell command in {place.name} (not an agent tool call):\n'
+        f'The user ran a shell command in {place.name} {_NOT_A_TOOL_CALL}:\n'
         f'$ {command}\n{status}\n\nstdout:\n{stdout}\n\nstderr:\n{stderr}'
     )
 
@@ -329,7 +338,7 @@ def _report(console: Console, *, error: str | None, completed: bool, exit_code: 
 
 def _interactive_context(command: str, status: str) -> str:
     return (
-        'The user ran an interactive local shell command in the terminal (not an agent tool call); '
+        f'The user ran an interactive local shell command in the terminal {_NOT_A_TOOL_CALL}; '
         f'its output was not captured:\n$ {command}\n{status}'
     )
 
