@@ -54,7 +54,8 @@ class AzureDurableTaskDurability(BaseDurabilityCapability[AgentDepsT]):
     Outside an orchestration, the agent behaves normally.
 
     Activities can execute more than once. Keep side effects idempotent, using
-    `RunContext.run_id` and `RunContext.tool_call_id` as application-level keys.
+    `RunContext.run_id`, `RunContext.run_step` and `RunContext.tool_call_id` together as
+    application-level keys, since some providers reuse tool call IDs across responses.
     Dependencies must be JSON serializable and are rebuilt using the agent's `deps_type`.
     """
 
