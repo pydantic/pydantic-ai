@@ -84,7 +84,7 @@ class TerminalAnswerer:
         """
         held = (
             None
-            if (request.action == 'write' or not request.remember) and shown_in_full(request)
+            if request.remember and request.action == 'write' and shown_in_full(request)
             else Text(f'{terminal_text(request.call.tool_name)} waits for approval to run:\n')
         )
         if held is not None:

@@ -383,8 +383,9 @@ def shell_write_targets(command: str) -> list[str] | None:
     """Best effort: the files a POSIX command writes, or `None` when it is too complex to split.
 
     That is the target of a `>` or `>>` redirection, the operands of `tee`, `rm`, `truncate`, `mv`, and of `sed -i`
-    or `perl -i`, and the last operand of `cp`, `install` and `ln`. Scripts and commands that run other commands,
-    such as `git apply` or `python x.py`, are not seen through.
+    or `perl -i`, and the last operand of `cp`, `install` and `ln`, also joined with each source's name, as for a
+    directory. Scripts, `cd`, and commands that run other commands, such as `git apply` or `python x.py`, are not
+    seen through.
     """
     segments = _segments(command)
     if segments is None:
@@ -400,25 +401,36 @@ def shell_write_targets(command: str) -> list[str] | None:
                 name in _WRITE_IN_PLACE and any(_IN_PLACE_OPTION.fullmatch(arg) for arg in rest)
             ):
                 targets += operands
-            elif name in _WRITE_LAST_OPERAND:
-                targets += operands[-1:]
+            elif name in _WRITE_LAST_OPERAND and operands:
+                *sources, last = operands
+                targets += [last, *(posixpath.join(last, posixpath.basename(source)) for source in sources)]
             else:
                 continue
             break
     return targets
 
 
-def _writes_match(rule: PermissionRule[Any], *, command: str | None, path: str | None, posix: bool) -> bool:
-    """Whether the paths a call writes match `rule.writes`: one of them for ask and deny, a file write's for allow."""
+def _writes_match(rule: PermissionRule[Any], *, command: str | None, paths: Sequence[str], posix: bool) -> bool:
+    """Whether the paths a call writes match `rule.writes`.
+
+    Ask and deny need one of them, or a shell pattern that could expand to one; allow needs a file write's `paths[0]`.
+    """
     if not rule.writes:
         return True
+    if rule.verdict == 'allow':
+        return (
+            command is None
+            and bool(paths)
+            and any(_arg_matches(rule, paths[0], glob, posix=posix) for glob in rule.writes)
+        )
     if command is None:
-        written = [] if path is None else [path]
-    elif rule.verdict == 'allow':
-        return False
+        written = list(paths)
     else:
         targets = shell_write_targets(command) if posix else None
-        written = _loose([re.sub(r'[\'"\\]', '', command)]) if targets is None else targets
+        quoting = r'[\'"\\]' if posix else r'[\'"`]'
+        written = _loose([re.sub(quoting, '', command)]) if targets is None else targets
+        if any(_GLOB.search(target) for target in written):
+            return True
     return any(any(_arg_matches(rule, value, glob, posix=posix) for glob in rule.writes) for value in written)
 
 
@@ -428,13 +440,13 @@ def decide(
     command: str | None,
     command_arg: str | None,
     args: Mapping[str, Any],
-    path: str | None = None,
+    paths: Sequence[str] = (),
     posix: bool,
 ) -> PermissionRule[Any] | None:
     """The rule deciding a call to a tool `rules` all apply to, or `None` when no rule does.
 
     An allow rule that globs the shell command argument (`command_arg`) is skipped: only `command` splits a command.
-    `path` is the file a file write tool writes. With `posix=False`, for a Windows workspace, a command is never
+    `paths` are the spellings of the file a file write tool writes, as given first. With `posix=False`, for a Windows workspace, a command is never
     split, since PowerShell quotes differently.
     """
     applicable = [
@@ -442,7 +454,7 @@ def decide(
         for rule in rules
         if not (rule.verdict == 'allow' and command_arg in rule.args)
         and all(_arg_matches(rule, args.get(name), glob, posix=posix) for name, glob in rule.args.items())
-        and _writes_match(rule, command=command, path=path, posix=posix)
+        and _writes_match(rule, command=command, paths=paths, posix=posix)
     ]
     found = [rule for rule in applicable if rule.command is None]
     command_rules = [rule for rule in applicable if rule.command is not None]

@@ -2611,13 +2611,15 @@ Outside `full`, Pax asks before every edit of a rule file: a file that steers la
 **Edit a rule file?**, shows the change as a diff (against the current file for a whole-file write), or the
 command and the files it writes, and for project settings which keys would still wait for `/project approve`.
 It offers **Approve** and **Deny** only: the answer covers that one call, so the next edit asks again.
-Commands are matched on a best-effort reading of their write targets (redirections, `tee`, `rm`, `mv`,
-`cp`, `sed -i`, ...); scripts, `git apply` and the like are not seen through. `run.rule_files` is user-only:
+A file write is matched both as written and where its symlinks lead. Commands are matched on a best-effort
+reading of their write targets (redirections, `tee`, `rm`, `mv`, `cp`, `sed -i`, ...); a shell pattern there
+asks, and scripts, `cd`, `git apply` and the like are not seen through. `run.rule_files` is user-only:
 a project file cannot set it, and removing a glob from it is how you let edits of those files run.
 
 With no one to ask, an edit of an instruction file or skill is denied, and the model is asked to say what it
 would change instead. A project settings edit (`.pax/settings.json` or `.clai/settings.json` by a file tool)
-runs only when every key it leaves widens nothing over your own settings; any other config edit is denied.
+runs only when it removes no key and every key it changes is valid and widens nothing over your own settings;
+any other config edit is denied.
 
 ### Plan mode
 

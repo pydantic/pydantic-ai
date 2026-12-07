@@ -24,6 +24,7 @@ from pydantic_ai.tools import (
     ToolDenied,
     matches_tool_selector,
 )
+from pydantic_ai.workspaces import WorkspaceError
 from pydantic_ai_harness._durable import in_durable_context
 from pydantic_ai_harness._shell_command import shell_command, shell_command_arg
 from pydantic_ai_harness.file_system._tool_kinds import WRITE_TOOL_KINDS
@@ -302,9 +303,9 @@ class Permissions(AbstractCapability[AgentDepsT]):
         rules = [rule for rule in self.rules if await matches_tool_selector(rule.tools, ctx, tool_def)]
         posix = ctx.workspace.platform != 'windows'
         subject = _subject(tool_def, args, command)
-        path = subject[1] if subject is not None and subject[0] == 'write' else None
+        paths = await _written_paths(ctx, rules, subject)
         rule = decide(
-            rules, command=command, command_arg=shell_command_arg(tool_def), args=args, path=path, posix=posix
+            rules, command=command, command_arg=shell_command_arg(tool_def), args=args, paths=paths, posix=posix
         )
         if rule is not None and rule.verdict != 'allow':
             if rule.verdict == 'ask':
@@ -357,6 +358,21 @@ def _subject(
     if tool_def.tool_kind in WRITE_TOOL_KINDS and isinstance(path, str):
         return 'write', path
     return None
+
+
+async def _written_paths(
+    ctx: RunContext[Any], rules: Sequence[PermissionRule[Any]], subject: tuple[PermissionAction, str] | None
+) -> list[str]:
+    """The path a file write names, and where its symlinks lead when an ask or deny rule globs written paths."""
+    if subject is None or subject[0] != 'write':
+        return []
+    path = subject[1]
+    if not any(rule.writes and rule.verdict != 'allow' for rule in rules):
+        return [path]
+    try:
+        return [path, await ctx.workspace.realpath(path)]
+    except (OSError, WorkspaceError):
+        return [path]
 
 
 def _rule_asks(rule: PermissionRule[Any], subject: tuple[PermissionAction, str] | None) -> _Asked | None:

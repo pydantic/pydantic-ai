@@ -27,7 +27,7 @@ from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.tools import DeferredToolResults, RunContext, ToolApproved
 from pydantic_ai.toolsets import FunctionToolset
-from pydantic_ai.workspaces import CommandResult, Workspace, WorkspaceCommand, WorkspaceRef
+from pydantic_ai.workspaces import CommandResult, Workspace, WorkspaceCommand, WorkspaceError, WorkspaceRef
 from pydantic_ai_harness.code_mode import CodeMode
 from pydantic_ai_harness.file_system import WRITE_FILE_KIND, FileSystem
 from pydantic_ai_harness.permissions import (
@@ -517,6 +517,18 @@ class _WindowsBackend:
         raise NotImplementedError
 
 
+class _UnresolvableBackend(_WindowsBackend):
+    """A POSIX workspace whose symlinks can't be followed."""
+
+    workspace_platform = 'posix'
+
+    async def working_dir(self) -> str:
+        return '/project'
+
+    async def realpath(self, path: str) -> str:
+        raise WorkspaceError('no readlink')
+
+
 class TestPermissionRules:
     @pytest.mark.parametrize(
         ('command', 'verdict'),
@@ -878,7 +890,7 @@ class TestWriteRules:
             ('sudo rm -f a b', ['a', 'b']),
             ('truncate -s 0 f', ['0', 'f']),
             ('mv a b', ['a', 'b']),
-            ('cp -r a b && ln -s c d && install e f', ['b', 'd', 'f']),
+            ('cp -r a b && ln -s c d && install e f', ['b', 'b/a', 'd', 'd/c', 'f', 'f/e']),
             ('cat AGENTS.md', []),
             ('echo $(x) > f', None),
         ],
@@ -894,7 +906,9 @@ class TestWriteRules:
             ("sed -i 's/a/b/' AGENTS.md", 'ask'),
             ('mv notes.md AGENTS.md', 'ask'),
             ('mv AGENTS.md notes.md', 'ask'),
-            ('cp AGENTS.md notes.md', 'allow'),
+            ('cp notes.md backup.md', 'allow'),
+            ('cp staging/AGENTS.md .', 'ask'),
+            ('rm -f AGENT[S].md', 'ask'),
             ('cat AGENTS.md', 'allow'),
             ('echo $(date) > AGENTS.md', 'ask'),
         ],
@@ -929,6 +943,18 @@ class TestWriteRules:
             'Rule file.',
             False,
         )
+
+    async def test_a_path_whose_links_cannot_be_followed_is_matched_as_written(self) -> None:
+        def save(path: str, content: str) -> str:
+            raise NotImplementedError
+
+        rules = [PermissionRule('ask', writes=['AGENTS.md'])]
+        tool = Tool(save, tool_kind=WRITE_FILE_KIND)
+        agent = _rules_agent(_calls(('save', {'path': 'AGENTS.md', 'content': 'x'})), rules, 'full', tool)
+
+        result = await agent.run('go', workspace=Workspace(_UnresolvableBackend()))
+
+        assert isinstance(result.output, DeferredToolRequests)
 
     async def test_an_allow_write_rule_allows_only_file_writes(self) -> None:
         rules = [PermissionRule('allow', writes=['notes/*'])]

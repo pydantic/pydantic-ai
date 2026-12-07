@@ -2,17 +2,18 @@
 
 import io
 import json
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 
 import pytest
 from rich.console import Console
 
-from pydantic_ai import Agent
+from pydantic_ai import Agent, Tool
 from pydantic_ai.capabilities import AgentCapability, LocalWorkspace
 from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, TextPart, ToolCallPart, ToolReturnPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
-from pydantic_ai_harness.file_system import FileSystem
+from pydantic_ai_harness.deny_unanswered import DEFAULT_MESSAGE
+from pydantic_ai_harness.file_system import WRITE_FILE_KIND, FileSystem
 from pydantic_ai_harness.permissions import Approver, PermissionDecision, PermissionRequest
 from pydantic_ai_harness.shell import Shell
 from pydantic_ai_pax.builtin_plugins.ask_user_menu import QuestionMenu, TerminalAnswerer, terminal_approver
@@ -29,6 +30,7 @@ from pydantic_ai_pax.runtime.permissions import (
     approval_text,
     proposed_diff,
     session_permissions,
+    unattended_only,
 )
 
 
@@ -65,12 +67,14 @@ async def _run(
     *calls: tuple[str, Mapping[str, object]],
     person: _Person | None = None,
     saved: Settings | None = None,
+    tools: Sequence[Tool[None]] = (),
 ) -> str:
-    permissions = session_permissions(lambda: mode, saved=lambda: saved or Settings())
     handler: list[AgentCapability[None]] = [] if person is None else [approval_handler(person)]
+    permissions = unattended_only(session_permissions(lambda: mode, saved=lambda: saved or Settings()), handler)
     agent = Agent(
         _calls(*calls),
         deps_type=type(None),
+        tools=tools,
         capabilities=[LocalWorkspace(tmp_path), FileSystem(), Shell(denied_commands=[]), *permissions, *handler],
     )
     return (await agent.run('go')).output
@@ -139,10 +143,9 @@ async def test_a_config_edit_says_which_keys_widen(tmp_path: Path) -> None:
     assert 'This only narrows what the agent may do.' in narrows
 
 
-@pytest.mark.parametrize(('content', 'printed'), [('short', False), ('line\n' * 100 + 'last line', True)])
-async def test_the_terminal_prints_a_rule_file_question_the_picker_cuts(
-    tmp_path: Path, content: str, printed: bool
-) -> None:
+async def test_the_terminal_prints_the_whole_rule_file_change_first(tmp_path: Path) -> None:
+    """The picker cuts by terminal height too, so the change is printed in full before Approve is offered."""
+    content = 'short'
     output = io.StringIO()
     picked: list[tuple[str, ...]] = []
 
@@ -157,7 +160,7 @@ async def test_the_terminal_prints_a_rule_file_question_the_picker_cuts(
 
     assert (tmp_path / 'AGENTS.md').read_text() == content
     assert picked == [(APPROVE, DENY)]
-    assert ('+last line' in output.getvalue()) is printed
+    assert '+short' in output.getvalue()
 
 
 @pytest.mark.parametrize(
@@ -170,6 +173,9 @@ async def test_the_terminal_prints_a_rule_file_question_the_picker_cuts(
         ('.pax/settings.json', '', 'not json', False),
         ('.pax/settings.json', '', '{"permissions": "sometimes"}', False),
         ('.pax/settings.json', '{"model": "x"}', '{"model": "y"}', False),
+        ('.pax/settings.json', '{"permissions": "read-only", "theme": "default"}', '{"theme": "default"}', False),
+        ('.pax/settings.json', '{"model": "x", "theme": "x"}', '{"model": "x", "theme": "default"}', True),
+        ('.pax/settings.json', '', '{"theme": "no-such-theme"}', False),
         ('.pax/hooks.py', '', 'x', False),
     ],
 )
@@ -191,10 +197,68 @@ async def test_with_no_one_to_ask_only_a_narrowing_config_edit_runs(
         assert output == RULE_FILE_UNANSWERED.format(path=path)
 
 
+async def test_with_no_one_to_ask_an_edit_that_cannot_apply_is_denied(tmp_path: Path) -> None:
+    (tmp_path / '.pax').mkdir()
+    (tmp_path / '.pax' / 'settings.json').write_text('{}{}')
+    call = ('edit_file', {'path': '.pax/settings.json', 'old_text': '{}', 'new_text': '{"theme": "default"}'})
+
+    assert await _run(tmp_path, 'auto', call) == RULE_FILE_UNANSWERED.format(path='.pax/settings.json')
+
+
 async def test_with_no_one_to_ask_a_shell_write_is_denied(tmp_path: Path) -> None:
     output = await _run(tmp_path, 'read-only', ('run_command', {'command': 'rm -f AGENTS.md'}))
 
     assert output == RULE_FILE_UNANSWERED.format(path='AGENTS.md')
+
+
+async def test_with_no_one_to_ask_a_narrowing_config_edit_keeps_other_approvals(tmp_path: Path) -> None:
+    """The unattended exception only lets the rule-file check pass: a tool that requires approval is still denied."""
+    (tmp_path / '.pax').mkdir()
+    saved: list[str] = []
+
+    def save(path: str, content: str) -> None:
+        saved.append(path)
+
+    tool = Tool(save, requires_approval=True, tool_kind=WRITE_FILE_KIND)
+
+    output = await _run(
+        tmp_path, 'auto', ('save', {'path': '.pax/settings.json', 'content': '{"theme": "default"}'}), tools=[tool]
+    )
+
+    assert saved == [] and output == DEFAULT_MESSAGE
+
+
+async def test_a_preview_reads_nothing_outside_the_working_directory(tmp_path: Path) -> None:
+    (tmp_path / 'AGENTS.md').write_text('secret\n')
+    work = tmp_path / 'work'
+    work.mkdir()
+    (work / 'link').symlink_to(tmp_path)
+    person = _Person()
+
+    await _run(work, 'auto', ('write_file', {'path': 'link/AGENTS.md', 'content': 'x'}), person=person)
+
+    [request] = person.asked
+    assert 'secret' not in approval_text(request)
+
+
+async def test_an_unreadable_rule_file_is_diffed_as_new(tmp_path: Path) -> None:
+    (tmp_path / 'AGENTS.md').write_bytes(b'\xff')
+    person = _Person()
+
+    await _run(tmp_path, 'auto', ('write_file', {'path': 'AGENTS.md', 'content': 'x'}), person=person)
+
+    diff = proposed_diff(person.asked[0])
+    assert diff is not None and '+x' in diff
+
+
+async def test_a_symlink_to_a_rule_file_asks(tmp_path: Path) -> None:
+    (tmp_path / 'AGENTS.md').write_text('old')
+    (tmp_path / 'notes.md').symlink_to(tmp_path / 'AGENTS.md')
+    person = _Person()
+
+    await _run(tmp_path, 'auto', ('write_file', {'path': 'notes.md', 'content': 'x'}), person=person)
+
+    assert [request.subject for request in person.asked] == ['notes.md']
 
 
 def test_a_project_file_cannot_set_the_rule_files(tmp_path: Path) -> None:

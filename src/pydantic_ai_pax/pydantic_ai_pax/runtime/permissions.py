@@ -34,6 +34,7 @@ from pydantic_ai.tools import (
 from pydantic_ai.workspaces import WorkspaceError
 from pydantic_ai_harness.ask_user import AskUserRequest, AskUserResponse, Question, QuestionOption
 from pydantic_ai_harness.deny_unanswered import DenyUnanswered
+from pydantic_ai_harness.deny_unanswered._capability import find_deny_unanswered
 from pydantic_ai_harness.permissions import (
     Approver,
     PermissionDecision,
@@ -54,6 +55,7 @@ from pydantic_ai_pax.config import (
     PERMISSIONS_SETTING as SETTING,
     SETTING_KEYS,
     Settings,
+    resolve_settings,
 )
 from pydantic_ai_pax.config.project_settings import PROJECT_FILES, widens
 from pydantic_ai_pax.runtime.task_prompts import is_delegate_tool
@@ -140,12 +142,8 @@ class DenyUnansweredInSession(DenyUnanswered[AgentDepsT]):
         if results is not None:
             for held in permission_requests(requests):
                 note = _rule_file_note(requests, held)
-                results.approvals[held.call.tool_call_id] = (
-                    ToolDenied(UNANSWERED)
-                    if note is None
-                    else ToolApproved()
-                    if note.widening == []
-                    else ToolDenied(RULE_FILE_UNANSWERED.format(path=note.paths or held.subject))
+                results.approvals[held.call.tool_call_id] = ToolDenied(
+                    UNANSWERED if note is None else RULE_FILE_UNANSWERED.format(path=note.paths or held.subject)
                 )
             for tool_call in _tool_call_requests(requests):
                 results.approvals[tool_call.call.tool_call_id] = ToolDenied(TOOL_UNANSWERED)
@@ -184,7 +182,10 @@ class _RuleFileNote(BaseModel):
 
 @dataclass
 class RuleFilePermissions(Permissions[AgentDepsT]):
-    """`Permissions` that notes, on a held rule-file write, what the question about it shows."""
+    """`Permissions` that notes, on a held rule-file write, what the question about it shows.
+
+    In a run no one can be asked in, a project settings edit that only narrows runs instead of being held.
+    """
 
     _: KW_ONLY
     saved: Callable[[], Settings] = Settings
@@ -204,6 +205,8 @@ class RuleFilePermissions(Permissions[AgentDepsT]):
             if kind is None:
                 raise
             note = await _note(ctx, held_requests[0], kind, self.saved())
+            if note.widening == [] and isinstance(find_deny_unanswered(ctx), DenyUnansweredInSession):
+                return args
             raise ApprovalRequired(metadata={**metadata, _RULE_FILE_KEY: note.model_dump()}) from None
 
 
@@ -211,35 +214,54 @@ async def _note(ctx: RunContext[Any], request: PermissionRequest, kind: RuleFile
     if request.action == 'command':
         return _RuleFileNote(kind=kind, paths=', '.join(shell_write_targets(request.subject) or ()))
     path = request.subject
-    try:
-        current = await ctx.workspace.read_text(path)
-    except (OSError, UnicodeDecodeError, WorkspaceError):
-        current = ''
+    current = await _read_inside(ctx, path)
     write = _write(request)
-    written = None if write is None else write.applied(current)
+    written = None if write is None or current is None else write.applied(current)
     settings = PurePosixPath(path.replace('\\', '/')).parts[-2:] in _SETTINGS_PARTS
-    widening = _widening(written, saved) if kind == 'config' and settings and written is not None else None
-    return _RuleFileNote(kind=kind, paths=path, diff=_diff(request, current), widening=widening)
+    widening = (
+        _widening(current, written, saved)
+        if kind == 'config' and settings and current is not None and written is not None
+        else None
+    )
+    return _RuleFileNote(kind=kind, paths=path, diff=_diff(request, current or ''), widening=widening)
+
+
+async def _read_inside(ctx: RunContext[Any], path: str) -> str | None:
+    """The text of `path` inside the working directory, `''` when there is none, or `None` for one outside it."""
+    workspace = ctx.workspace
+    try:
+        root = await workspace.realpath(await workspace.working_dir())
+        real = await workspace.realpath(path)
+        if real != root and not real.startswith(workspace.paths.join(root, '')):
+            return None
+        return await workspace.read_text(real) if await workspace.exists(real) else ''
+    except (OSError, UnicodeDecodeError, WorkspaceError):
+        return None
 
 
 _SETTINGS_PARTS = tuple(file.parts for file in PROJECT_FILES)
 _SETTINGS_FILE: TypeAdapter[dict[str, JsonValue]] = TypeAdapter(dict[str, JsonValue])
 
 
-def _widening(text: str, saved: Settings) -> list[str] | None:
-    """The keys a project settings file holding `text` would set that widen what the agent may do."""
+def _widening(current: str, written: str, saved: Settings) -> list[str] | None:
+    """The keys a settings edit changes that could widen what the agent may do; `None` for an invalid result.
+
+    That is a removed key, an unknown one, or a value `widens` over your `saved` settings.
+    """
     try:
-        raw = _SETTINGS_FILE.validate_json(text)
-    except ValidationError:
+        old = _SETTINGS_FILE.validate_json(current) if current.strip() else {}
+        new = _SETTINGS_FILE.validate_json(written)
+        known = {SETTING_KEYS[name]: value for name, value in new.items() if name in SETTING_KEYS}
+        resolve_settings(known, stored=True)
+    except ValueError:
         return None
-    found: list[str] = []
-    for name, value in raw.items():
-        try:
-            if name not in SETTING_KEYS or widens(SETTING_KEYS[name], value, saved=saved):
-                found.append(name)
-        except ValueError:
-            found.append(name)
-    return found
+    removed = [name for name in old if name not in new]
+    changed = [
+        name
+        for name, value in new.items()
+        if old.get(name) != value and (name not in SETTING_KEYS or widens(SETTING_KEYS[name], value, saved=saved))
+    ]
+    return removed + changed
 
 
 def _rule_file_note(requests: DeferredToolRequests, request: PermissionRequest) -> _RuleFileNote | None:
