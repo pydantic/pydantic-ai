@@ -81,13 +81,13 @@ def test_each_element_says_who_it_speaks_for() -> None:
 
     assert lines[:4] == [
         '<history_entry role="user" step="0" authority="user">start</history_entry>',
-        '<history_entry role="assistant" step="1" authority="none">said</history_entry>',
-        '<history_entry role="tool_call" step="1" authority="none" tool="search" call_id="c1">{"query":"q"}</history_entry>',
-        '<history_entry role="tool_return" step="1" authority="none" tool="search" call_id="c1" outcome="success">'
+        '<history_entry role="assistant" step="1">said</history_entry>',
+        '<history_entry role="tool_call" step="1" tool="search" call_id="c1">{"query":"q"}</history_entry>',
+        '<history_entry role="tool_return" step="1" tool="search" call_id="c1" outcome="success">'
         'returned</history_entry>',
     ]
     # Core frames a retry message itself, so it spans lines: its element still opens and closes around it.
-    assert lines[4].startswith('<history_entry role="retry" step="1" authority="none" cause="model_retry">')
+    assert lines[4].startswith('<history_entry role="retry" step="1" cause="model_retry">')
     assert (
         lines[-2]
         == '<history_entry role="data" step="1" authority="none" kind="test_history_data.report">report</history_entry>'
