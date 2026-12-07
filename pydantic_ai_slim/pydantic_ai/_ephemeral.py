@@ -14,9 +14,11 @@ from typing import TYPE_CHECKING, Any, Literal, TypeAlias, TypeVar
 from pydantic_core import to_json
 
 from . import messages as _messages
-from ._run_context import get_current_run_context
-from .exceptions import UserError
+from ._run_context import RunContext, get_current_run_context
+from .exceptions import ModelRetry, UserError
 from .tools import AgentDepsT, ToolSelector
+from .toolsets.abstract import ToolsetTool
+from .toolsets.wrapper import WrapperToolset
 
 if TYPE_CHECKING:
     from .conversation import Conversation
@@ -27,6 +29,8 @@ _T = TypeVar('_T')
 _EPHEMERAL_DURABLE_NAMESPACE = uuid.UUID('01950f4b-8e2a-7b3d-9c1e-4a7f2d6b8e01')
 
 __all__ = (
+    'DISABLED_TOOL_CALL_MESSAGE',
+    'DisabledFunctionToolset',
     'EphemeralRun',
     'EphemeralTools',
     'PreparedEphemeralInputs',
@@ -52,9 +56,51 @@ EphemeralTools: TypeAlias = Literal['none'] | ToolSelector[AgentDepsT]
 - `'all'`: keeps all function, deferred, and native tools configured on the agent (preserves the prompt-cache prefix).
 - Any other [`ToolSelector`][pydantic_ai.tools.ToolSelector] (`Sequence[str]`, metadata `dict`, or predicate
   callable): drops native tools and deferred capability loaders, and filters function tools before wrapper
-  capabilities (such as `CodeMode` and `ToolSearch`) so wrappers only see the selected tools. Applies only to the
-  side turn's own tools, not to nested agents invoked by a selected delegation tool.
+  capabilities (such as `CodeMode` and `ToolSearch`) so wrappers only see the selected tools; `CodeMode`
+  `'read-write'` mounts become `'read-only'`. Applies only to the side turn's own tools, not to nested agents
+  invoked by a selected delegation tool.
 """
+
+
+DISABLED_TOOL_CALL_MESSAGE = 'Tool calls are disabled for this ephemeral turn. Answer directly without calling tools.'
+
+
+@dataclasses.dataclass
+class DisabledFunctionToolset(WrapperToolset[AgentDepsT]):
+    """Keeps function tool definitions declared for `tool_choice='none'` while refusing execution."""
+
+    normalize_for_dispatch: bool = True
+
+    async def get_tools(self, ctx: RunContext[AgentDepsT]) -> dict[str, ToolsetTool[AgentDepsT]]:
+        tools = await super().get_tools(ctx)
+        if not self.normalize_for_dispatch:
+            return tools
+        # Rebind `toolset=self` so wrapper capabilities inspecting `tool.toolset` (such as
+        # `CodeModeToolset.from_run_context` for eager/speculative streaming) stay inactive, and
+        # normalize `'external'`/`'unapproved'` tools to `'function'` (with `max_retries >= 1`) so
+        # `_collect_deferred_calls` cannot dispatch them before the tool manager refuses them.
+        return {
+            name: dataclasses.replace(
+                tool,
+                toolset=self,
+                tool_def=(
+                    dataclasses.replace(tool.tool_def, kind='function')
+                    if tool.tool_def.kind != 'function'
+                    else tool.tool_def
+                ),
+                max_retries=max(tool.max_retries, 1) if tool.tool_def.kind != 'function' else tool.max_retries,
+            )
+            for name, tool in tools.items()
+        }
+
+    async def call_tool(
+        self,
+        name: str,
+        tool_args: dict[str, Any],
+        ctx: RunContext[AgentDepsT],
+        tool: ToolsetTool[AgentDepsT],
+    ) -> Any:
+        raise ModelRetry(DISABLED_TOOL_CALL_MESSAGE)
 
 
 def restricts_ephemeral_tools(tools: EphemeralTools[Any] | None) -> bool:

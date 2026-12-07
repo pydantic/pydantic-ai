@@ -238,7 +238,6 @@ _UNFORWARDED_BY_DESIGN: dict[tuple[str, str], frozenset[str] | None] = {
     ('AbstractAgent', 'run_sync'): frozenset({'infer_name'}),
     ('WrapperAgent', 'iter'): frozenset({'infer_name'}),
     ('WrapperAgent', 'compact_history'): frozenset({'infer_name'}),
-    ('WrapperAgent', 'run_ephemeral'): frozenset({'infer_name'}),
     # Same for `infer_name`. `focus` and `reason` are folded into the `compact=` options the run is
     # given, which is how a run receives them.
     ('AbstractAgent', 'compact_history'): frozenset({'infer_name', 'focus', 'reason'}),

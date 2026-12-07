@@ -469,6 +469,16 @@ async def test_ephemeral_tools_none_blocks_function_native_and_deferred_tools():
 
             return ts
 
+    hooked_calls: list[str] = []
+
+    @dataclass
+    class HookSpy(AbstractCapability[Any]):
+        async def before_tool_validate(
+            self, ctx: RunContext[Any], *, call: ToolCallPart, tool_def: ToolDefinition, args: Any
+        ) -> Any:
+            hooked_calls.append(call.tool_name)  # pragma: no cover
+            return args  # pragma: no cover
+
     def handle_deferred(ctx: RunContext[Any], requests: DeferredToolRequests) -> Any:
         deferred_handler_calls.append(str(requests))  # pragma: no cover
         raise AssertionError('deferred handler must not run when tools="none"')  # pragma: no cover
@@ -477,7 +487,7 @@ async def test_ephemeral_tools_none_blocks_function_native_and_deferred_tools():
     agent = Agent(
         FunctionModel(inspect_model),
         toolsets=[external_ts],
-        capabilities=[WebSearch(), DeferredCap(), HandleDeferredToolCalls(handle_deferred)],
+        capabilities=[WebSearch(), DeferredCap(), HandleDeferredToolCalls(handle_deferred), HookSpy()],
         model_settings={'tool_choice': 'required'},
     )
 
@@ -495,6 +505,8 @@ async def test_ephemeral_tools_none_blocks_function_native_and_deferred_tools():
     assert result.output == 'no-tools-answer'
     assert write_calls == []
     assert deferred_handler_calls == []
+    # Disabled calls are refused before any tool hook sees their arguments.
+    assert hooked_calls == []
     assert seen[0] == (['load_capability', 'dangerous_write', 'guarded_write', 'external_exec'], [], 'none')
     assert len(seen) == 2
 
@@ -704,9 +716,6 @@ async def test_ephemeral_validation_and_error_cases():
     class BypassWrapper(WrapperAgent[None, str]):
         async def run(self, *args: Any, **kwargs: Any) -> AgentRunResult[Any]:
             return AgentRunResult(output='bypassed')
-
-        async def run_ephemeral(self, *args: Any, **kwargs: Any) -> EphemeralRunResult[Any]:
-            return await super(WrapperAgent, self).run_ephemeral(*args, **kwargs)
 
     with pytest.raises(UserError, match=r'`run_ephemeral\(\)` needs the `run\(\)` of BypassWrapper'):
         await BypassWrapper(agent).run_ephemeral('q')

@@ -1541,7 +1541,10 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
         in_workflow: bool,
     ) -> tuple[Callable[[], Awaitable[Snapshot]], BlockingPortal | None]:
         """How to start feeding `code`, and the portal to call Monty through: in turns, or on the live session."""
-        read_only_mounts = requires_read_only_mounts(tuple(ctx.capabilities.values()), ctx)
+        # A side turn with restricted tools must not write through mounts the selected tools never granted.
+        read_only_mounts = ctx._ephemeral_restricts_tools or requires_read_only_mounts(  # pyright: ignore[reportPrivateUsage]
+            tuple(ctx.capabilities.values()), ctx
+        )
         if in_workflow and run_state.stores_sessions and (run_turn := self._durable_turn(ctx)) is not None:
             # The configured limits: Monty's elapsed-time check is replay-safe in an activity, and it is
             # what stops a turn, since Temporal's timeout does not stop a running activity.

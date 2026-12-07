@@ -6019,3 +6019,52 @@ async def test_code_mode_ephemeral_tool_selector_restricts_sandboxed_tools() -> 
     assert seen_tool_names == [['run_code']]
     assert 'read_item' in seen_instructions[0]
     assert 'write_item' in seen_instructions[0]
+
+
+async def test_code_mode_ephemeral_restricted_tools_downgrade_mounts(tmp_path: Path) -> None:
+    """A side turn with restricted tools gets read-only mounts; `tools='all'` keeps them writable."""
+    target = tmp_path / 'note.txt'
+    target.write_text('before')
+    snippet = (
+        'import pathlib\n'
+        'try:\n'
+        '    pathlib.Path("/work/note.txt").write_text("after")\n'
+        '    result = "wrote"\n'
+        'except PermissionError:\n'
+        '    result = "blocked"\n'
+        'result\n'
+    )
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('run_code', {'code': snippet})])
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent = Agent(
+        FunctionModel(model_fn),
+        capabilities=[CodeMode(mount=MountDir(virtual_path='/work', host_path=str(tmp_path), mode='read-write'))],
+    )
+
+    @agent.tool_plain
+    def read_item() -> str:
+        """Read a safe item."""
+        return 'read-ok'  # pragma: no cover
+
+    def run_code_returns(result: Any) -> str:
+        return str(
+            [
+                part.content
+                for msg in result.ephemeral_messages()
+                if isinstance(msg, ModelRequest)
+                for part in msg.parts
+                if isinstance(part, ToolReturnPart)
+            ]
+        )
+
+    restricted = await agent.run_ephemeral('write', tools=['read_item'])
+    assert 'blocked' in run_code_returns(restricted)
+    assert target.read_text() == 'before'
+
+    unrestricted = await agent.run_ephemeral('write', tools='all')
+    assert 'wrote' in run_code_returns(unrestricted)
+    assert target.read_text() == 'after'

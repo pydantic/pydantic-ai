@@ -85,6 +85,7 @@ from .._cancel import (
 from .._compaction_requests import RequestedCompaction, claim_compaction_only_run
 from .._deferred_capabilities import registered_loaded_capability_ids
 from .._ephemeral import (
+    DisabledFunctionToolset,
     EphemeralTools,
     claim_ephemeral_run,
     filter_ephemeral_native_tools,
@@ -255,6 +256,8 @@ __all__ = (
     'PydanticAIDeprecationWarning',
     'ToolsPrepareFunc',
     'ToolDenied',
+    'WrapperToolset',
+    'ToolsetTool',
 )
 
 _ACTIVE_AGENT_LIMITERS: ContextVar[tuple[tuple[int, _concurrency.ConcurrencyLimiter], ...]] = ContextVar(
@@ -846,46 +849,6 @@ def _select_post_for_run_workspace(
             workspace,
             history_ref=history_ref,
             has_resolvers=pre_run_root._has_get_workspace or run_capability._has_get_workspace,  # pyright: ignore[reportPrivateUsage]
-        )
-
-
-@dataclasses.dataclass
-class _DisabledFunctionToolset(WrapperToolset[AgentDepsT]):
-    """Keeps function tool definitions declared for `tool_choice='none'` while refusing execution."""
-
-    normalize_for_dispatch: bool = True
-
-    async def get_tools(self, ctx: RunContext[AgentDepsT]) -> dict[str, ToolsetTool[AgentDepsT]]:
-        tools = await super().get_tools(ctx)
-        if not self.normalize_for_dispatch:
-            return tools
-        # Rebind `toolset=self` so wrapper capabilities inspecting `tool.toolset` (such as
-        # `CodeModeToolset.from_run_context` for eager/speculative streaming) stay inactive, and
-        # normalize `'external'`/`'unapproved'` tools to `'function'` (with `max_retries >= 1`) so
-        # `_collect_deferred_calls` cannot dispatch them before `call_tool()` refuses execution.
-        return {
-            name: dataclasses.replace(
-                tool,
-                toolset=self,
-                tool_def=(
-                    dataclasses.replace(tool.tool_def, kind='function')
-                    if tool.tool_def.kind != 'function'
-                    else tool.tool_def
-                ),
-                max_retries=max(tool.max_retries, 1) if tool.tool_def.kind != 'function' else tool.max_retries,
-            )
-            for name, tool in tools.items()
-        }
-
-    async def call_tool(
-        self,
-        name: str,
-        tool_args: dict[str, Any],
-        ctx: RunContext[AgentDepsT],
-        tool: ToolsetTool[AgentDepsT],
-    ) -> Any:
-        raise exceptions.ModelRetry(
-            'Tool calls are disabled for this ephemeral turn. Answer directly without calling tools.'
         )
 
 
@@ -4536,7 +4499,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         if ephemeral_tools == 'none':
             # Block execution inside wrapper capabilities too (without altering `tool_def.kind`, so
             # wrapper placement like `CodeMode` stays identical to the parent conversation).
-            toolset = _DisabledFunctionToolset(toolset, normalize_for_dispatch=False)
+            toolset = DisabledFunctionToolset(toolset, normalize_for_dispatch=False)
         elif ephemeral_tools not in (None, 'all'):
             # Applied before `PreparedToolset` and `get_wrapper_toolset` so wrapper capabilities
             # (such as `CodeMode` and `ToolSearch`) only ever see and expose the selected tools.
@@ -4565,7 +4528,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         if ephemeral_tools == 'none':
             # Keep declarations intact (for Bedrock Converse on tool-bearing histories and prompt-cache
             # stability) while blocking execution if a model without native `tool_choice='none'` calls one.
-            toolset = _DisabledFunctionToolset(toolset)
+            toolset = DisabledFunctionToolset(toolset)
 
         return toolset
 
