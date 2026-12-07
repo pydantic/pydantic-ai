@@ -1830,23 +1830,7 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
                 sent = copy.deepcopy(result)
             return _map_mcp_call_tool_result(result)
 
-        # The app gets the arguments of the model's call, from the latest response with its ID, as an ID may repeat
-        # across responses. If that response repeats it too, the call can't be told apart.
-        try:
-            history = ctx.messages
-        except exceptions.UserError:  # A durable unit's context may carry no history.
-            history = []
-        calls = next(
-            (
-                matches
-                for message in reversed(history)
-                if isinstance(message, messages.ModelResponse)
-                and (matches := [part for part in message.tool_calls if part.tool_call_id == ctx.tool_call_id])
-            ),
-            list[messages.ToolCallPart](),
-        )
-        # A copy, as the history owns the original.
-        model_args = copy.deepcopy(calls[0].args_as_dict()) if len(calls) == 1 else dict[str, Any]()
+        model_args = _app_tool_input(ctx, tool_args)
         if self.process_tool_call is not None:
             return_value = await self.process_tool_call(ctx, call_tool_func, name, tool_args)
         else:
@@ -2317,6 +2301,30 @@ def _raise_mcp_tool_error(
         raise ToolError(message) from cause
     else:
         assert_never(behavior)
+
+
+def _app_tool_input(ctx: RunContext[Any], tool_args: dict[str, Any]) -> dict[str, Any]:
+    # The app gets the arguments of the model's call, from the latest response with its ID, as an ID may repeat
+    # across responses. If that response repeats it too, the call can't be told apart.
+    try:
+        history = ctx.messages
+    except exceptions.UserError:  # A durable unit's context may carry no history.
+        history = []
+    calls = next(
+        (
+            matches
+            for message in reversed(history)
+            if isinstance(message, messages.ModelResponse)
+            and (matches := [part for part in message.tool_calls if part.tool_call_id == ctx.tool_call_id])
+        ),
+        list[messages.ToolCallPart](),
+    )
+    # Only the arguments that reach the tool as the model sent them. A copy, as the history owns the originals.
+    return {
+        key: copy.deepcopy(value)
+        for key, value in (calls[0].args_as_dict() if len(calls) == 1 else {}).items()
+        if key in tool_args and tool_args[key] == value
+    }
 
 
 def _app_resource_uri(tool_def: ToolDefinition) -> str | None:
