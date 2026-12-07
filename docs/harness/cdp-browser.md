@@ -210,9 +210,10 @@ not used.
 
 With `defer_loading=False` (default), Chrome launches at run start before the first model request and fails the run if
 it cannot start; unlike Playwright Browser, runs that never call the tool still launch Chrome. With
-`defer_loading=True`, Chrome launches lazily on the first `browser_cdp` call so unused runs start no browser, and launch
-failures return a retry instead of failing the run. In both modes, run end closes Chrome, kills its process group, and
-removes its profile directory once processes release it. Concurrent runs each get their own Chrome.
+`defer_loading=True`, Chrome launches lazily on the first `browser_cdp` call, so runs that never load or use the
+capability start no browser, and a launch failure is returned to the model as a retry instead of failing the run. In
+both modes, when the run ends, Chrome is asked to close, its process group is killed, and its profile directory is
+removed once Chrome's processes release it. Concurrent runs each get their own Chrome.
 
 An agent with a durability capability (such as [Temporal](../durable_execution/temporal.md)'s `TemporalDurability`) is
 rejected at construction, and so is wrapping the agent in a deprecated wrapper agent such as `TemporalAgent`: a live

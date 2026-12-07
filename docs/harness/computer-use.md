@@ -127,8 +127,8 @@ A Gemini agent without a way to resolve the approval fails at the first flagged 
 !!! warning "An `ApprovalReviewer` can confirm flagged actions for you"
     An [`ApprovalReviewer`](approval-reviewer.md) whose `tools` include `computer` (true for the default `'all'`) also
     answers approvals Gemini flagged for a person. If its model approves, Gemini is told the action was confirmed even
-    though no person saw it. On Gemini, pass a `tools` list excluding `computer` so flagged actions still reach a
-    person.
+    though no person saw it. On Gemini, give the `ApprovalReviewer` a `tools` list that excludes `computer`, so flagged
+    actions still reach a person.
 
 A read-only workspace gets no `computer` tool, since actions on the screen can change anything the workspace holds.
 
