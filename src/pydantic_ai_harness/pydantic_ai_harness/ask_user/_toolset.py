@@ -113,9 +113,9 @@ class AskUserToolset(FunctionToolset[AgentDepsT]):
             request = AskUserRequest(questions=tuple(questions))
         else:
             request = AskUserRequest(questions=tuple(questions), id=ctx.tool_call_id or '')
-        # Inside a durable unit, such as a Temporal or Azure Durable Task activity, the tool can't emit events
-        # yet (#7971), so the question is still deferred and answered, without the event.
-        if (events := event_ctx(ctx, 'AskUser')) is not None:
+        # Inside a durable unit, such as a Temporal or Azure Durable Task activity, the unit's result can't carry
+        # this event, which is dispatched immediately, so the question is still deferred and answered, without it.
+        if (events := event_ctx(ctx, 'AskUser', immediate=True)) is not None:
             await events.emit(AskUserRequestedEvent(request=request))
         # The questions as the tool received them, so `AskUser` asks those even when a hook such as an
         # argument guard rewrote the call's arguments, and the request's ID, journaled with the deferral

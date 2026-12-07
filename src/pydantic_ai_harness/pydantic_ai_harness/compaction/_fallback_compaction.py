@@ -12,7 +12,7 @@ from opentelemetry.trace import NoOpTracer
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.exceptions import FallbackExceptionGroup, ModelAPIError, UnexpectedModelBehavior, UserError
 from pydantic_ai.messages import ModelMessage
-from pydantic_ai.models import AbstractModel, Model
+from pydantic_ai.models import AbstractModel, KnownModelName, Model
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.usage import RunUsage
 from pydantic_ai_harness._durable import in_durable_context
@@ -131,7 +131,7 @@ class FallbackCompaction(AbstractCapability[AgentDepsT]):
         self,
         messages: list[ModelMessage],
         *,
-        model: Model | str,
+        model: Model | KnownModelName | str,
         conversation_id: str | None,
         tracer: Tracer | None = None,
     ) -> list[ModelMessage] | None:
