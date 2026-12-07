@@ -26,9 +26,9 @@ from pydantic_ai.durable_exec import (
     JSON_CODEC,
     BaseDurabilityCapability,
     DurabilityEngineSpec,
-    UnitRunner,
     conversation_id_from_run_id,
 )
+from pydantic_ai.durable_exec._base import UnitRunner
 from pydantic_ai.external_events import external_event_scope
 from pydantic_ai.models import Model
 from pydantic_ai.run import AgentRunResult
