@@ -33,7 +33,7 @@ def native_result(part: NativeToolReturnPart) -> ToolReturnPart:
     """`part` as a function tool return, its content a short summary."""
     failed = _fields(part.content).get('is_error') is True
     name = _provider_marked(part.tool_name.removeprefix('mcp_server:'), part.provider_name)
-    return ToolReturnPart(name, _summary(part), part.tool_call_id, outcome='failed' if failed else 'success')
+    return ToolReturnPart(name, _summary(part), part.tool_call_id, outcome='failed' if failed else part.outcome)
 
 
 def native_tool_event(part: NativeToolCallPart | NativeToolReturnPart) -> NativeToolCallEvent | NativeToolResultEvent:
@@ -60,7 +60,7 @@ def _summary(part: NativeToolReturnPart) -> str:
     """The number of sources and their domains for a search, an MCP tool's text, or the result as the model got it."""
     urls = list(dict.fromkeys(_urls(part.content)))
     if urls:
-        domains = list(dict.fromkeys(urlsplit(url).hostname or url for url in urls))
+        domains = list(dict.fromkeys(_host(url) for url in urls))
         return f'{len(urls)} result{"s" if len(urls) != 1 else ""}: {", ".join(domains)}'
     texts = [
         text
@@ -68,6 +68,13 @@ def _summary(part: NativeToolReturnPart) -> str:
         if isinstance(text := _fields(item).get('text'), str)
     ]
     return '\n'.join(texts) if texts else part.model_response_str()
+
+
+def _host(url: str) -> str:
+    try:
+        return urlsplit(url).hostname or url
+    except ValueError:
+        return url
 
 
 def _fields(value: object) -> dict[str, object]:

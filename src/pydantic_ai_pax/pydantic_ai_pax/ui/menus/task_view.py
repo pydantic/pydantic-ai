@@ -33,7 +33,15 @@ from termflow.live.console import default_console_io
 from termflow.tui.keys import Key
 from termflow.tui.terminal import terminal_size
 
-from pydantic_ai.messages import ModelMessage, NativeToolCallPart, TextPart, ToolCallPart, UserPromptPart
+from pydantic_ai.messages import (
+    ModelMessage,
+    ModelRequestPart,
+    ModelResponsePart,
+    NativeToolCallPart,
+    TextPart,
+    ToolCallPart,
+    UserPromptPart,
+)
 from pydantic_ai_harness.sub_agents import DelegationTask
 from pydantic_ai_pax.plugins import TaskInfo
 from pydantic_ai_pax.runtime.native_tool_calls import native_call
@@ -121,18 +129,22 @@ def transcript_blocks(task: DelegationTask, messages: Sequence[ModelMessage] | N
     blocks = [f'*Directory: {task.working_directory}*'] if task.working_directory is not None else []
     if not any(isinstance(part, UserPromptPart) for part in parts):
         blocks.append(_quote(task.prompt))
-    for part in parts:
-        if isinstance(part, UserPromptPart):
-            blocks.append(_quote(prompt_text(part)))
-        elif isinstance(part, TextPart):
-            blocks.append(part.content)
-        elif isinstance(part, ToolCallPart | NativeToolCallPart):
-            tool = part if isinstance(part, ToolCallPart) else native_call(part)
-            call = _clip(f'{tool.tool_name} {tool.args_as_json_str()}', 96).replace('`', "'")
-            blocks.append(f'- `{call}`')
+    blocks.extend(_part_block(part) for part in parts)
     if task.status == 'finished' and task.outcome != 'ok' and task.output:
         blocks.append(f'**{task.outcome}:** {task.output}')
     return [terminal_text(block) for block in blocks if block.strip()]
+
+
+def _part_block(part: ModelRequestPart | ModelResponsePart) -> str:
+    if isinstance(part, UserPromptPart):
+        return _quote(prompt_text(part))
+    if isinstance(part, TextPart):
+        return part.content
+    if isinstance(part, ToolCallPart | NativeToolCallPart):
+        tool = part if isinstance(part, ToolCallPart) else native_call(part)
+        call = _clip(f'{tool.tool_name} {tool.args_as_json_str()}', 96).replace('`', "'")
+        return f'- `{call}`'
+    return ''
 
 
 def _quote(text: str) -> str:

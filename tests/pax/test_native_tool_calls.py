@@ -60,6 +60,13 @@ def test_other_results_show_as_the_model_got_them() -> None:
     assert native_result(code).tool_name == 'code_execution (provider)'
 
 
+def test_results_keep_a_failed_outcome_and_survive_malformed_urls() -> None:
+    failed = NativeToolReturnPart('web_search', {'error_code': 'unavailable'}, 'ws2', outcome='failed')
+    assert native_result(failed).outcome == 'failed'
+    malformed = NativeToolReturnPart('mcp_server:docs', {'structuredContent': {'url': 'http://[oops'}}, 'm2')
+    assert native_result(malformed).content == '1 result: http://[oops'
+
+
 def test_task_view_lists_native_calls() -> None:
     record = task()
     record.messages = [ModelResponse(parts=[MCP])]
