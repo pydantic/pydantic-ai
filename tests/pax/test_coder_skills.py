@@ -24,9 +24,9 @@ from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, TextPart, ToolReturnPart, UserPromptPart
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
-from pydantic_ai.workspaces import WorkspaceRef
+from pydantic_ai.workspaces import LocalWorkspaceBackend, WorkspaceRef
 from pydantic_ai_harness.coder import Coder
-from pydantic_ai_harness.skills import Skills
+from pydantic_ai_harness.skills import SkillCatalog, Skills
 from pydantic_ai_harness.warn_on_cache_busts import WarnOnCacheBusts
 from pydantic_ai_harness.wrap_up_at_limits import WrapUpAtLimits
 from pydantic_ai_pax import Session, chat
@@ -570,21 +570,34 @@ class TestSkillCatalog:
         assert [command.name for command in loaded.commands] == ['deploy']
         assert output.getvalue() == f'Skipping {skill.resolve()}: it is not readable.\n'
 
-    async def test_a_skill_folder_that_fails_to_load_turns_skills_off_but_keeps_coder(
-        self, project: Path, monkeypatch: pytest.MonkeyPatch
+    async def test_a_skill_folder_that_fails_to_load_turns_skills_off_there_but_keeps_coder(
+        self, tmp_path: Path, project: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        # Not a VCR test: no model request. `Skills` skips what it can't read, so an OS error it doesn't
-        # expect is simulated to reach the guard that keeps the file and shell tools loading.
+        # `Skills` skips what it can't read, so an OS error it doesn't expect is simulated to reach the guard
+        # that keeps the file and shell tools loading.
         write_skill(project / '.agents' / 'skills', 'review')
+        other, broken = tmp_path / 'other', tmp_path / 'broken'
+        write_skill(other / '.agents' / 'skills', 'deploy', description='Other deploy.')
+        write_skill(broken / '.agents' / 'skills', 'release')
+        load = Skills[None].load
 
-        async def fail(self: Skills[None], workspace: object) -> None:
-            raise PermissionError(13, 'Permission denied')
+        async def fail(self: Skills[None], workspace: LocalWorkspaceBackend) -> SkillCatalog:
+            if Path(await workspace.working_dir()) in (project.resolve(), broken.resolve()):
+                raise PermissionError(13, 'Permission denied')
+            return await load(self, workspace)
 
         monkeypatch.setattr(Skills, 'load', fail)
         loaded, output = await load_coder()
 
-        assert bound_types(loaded) == [Coder, WrapUpAtLimits, WarnOnCacheBusts]
         assert output.getvalue().startswith('Skills are off: [Errno 13] Permission denied')
+        assert list(loaded.commands) == []
+        seen = await run_once(loaded, project)
+        assert 'review' not in seen.instructions
+        assert {'read_file', 'shell'} <= set(seen.tools)
+        # A run in another directory, such as an ACP session's, still reads its own skills.
+        assert '- deploy: Other deploy.' in (await run_once(loaded, other)).instructions
+        with pytest.warns(UserWarning, match=r'Skills are off: \[Errno 13\] Permission denied \(in .*broken\)'):
+            assert 'release' not in (await run_once(loaded, broken)).instructions
 
     async def test_skills_are_off_where_clai_has_no_local_workspace(
         self, project: Path, monkeypatch: pytest.MonkeyPatch

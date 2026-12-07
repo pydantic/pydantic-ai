@@ -4547,10 +4547,8 @@ What it serves:
   non-chain models through ACP's `model` config option; a saved model that depends on
   `/model settings`, a `/keys` entry, or a plugin's provider fails once picked.
 - **Each session works in the folder the client opens**: its file and shell tools, and the
-  instruction files `repo_context` reads, are that folder's, not the one `pax acp` started in. Agent
-  Skills in that folder are too, but those in the folders above it, up to the repository root, still
-  come from the folder `pax acp` started in
-  ([#15146](https://github.com/pydantic/pydantic-ai/issues/15146)).
+  instruction files `repo_context` reads, are that folder's, not the one `pax acp` started in. So are its
+  Agent Skills, read there and in each folder above it up to its own repository root.
 - **Every file write and shell command asks the client first**, as under `/permissions read-only`, and
   the client shows each one as a permission request. An "always allow" answer covers the same call for
   the rest of that session. Your saved `run.permissions` does not apply.

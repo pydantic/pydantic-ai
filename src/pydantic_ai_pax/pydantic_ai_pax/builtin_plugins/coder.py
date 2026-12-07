@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import json
 import unicodedata
-from collections.abc import Sequence
+import warnings
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field, replace
 from functools import partial
 from itertools import groupby
@@ -46,7 +47,7 @@ from pydantic_ai_harness.compaction import (
 from pydantic_ai_harness.file_system import FileSystem
 from pydantic_ai_harness.repo_context import RepoContext
 from pydantic_ai_harness.require_verification import RequireVerification
-from pydantic_ai_harness.skills import SkillDefinition, Skills
+from pydantic_ai_harness.skills import SkillCatalog, SkillDefinition, Skills
 from pydantic_ai_harness.sub_agents import ModelOption, SubAgent, SubAgents, TaskControl
 from pydantic_ai_harness.warn_on_cache_busts import CacheBustDetectedEvent, WarnOnCacheBusts
 from pydantic_ai_harness.wrap_up_at_limits import WrapUpAtLimits
@@ -407,7 +408,11 @@ class CoderSource(ModelFieldSource[CoderSettings], Generic[DepsT]):
 
 @dataclass
 class _ProjectSkills(WrapperCapability[DepsT]):
-    """Harness `Skills` that read the project directory when the run has no workspace.
+    """Harness `Skills` that read the run's directory and its repository, or the project directory without a workspace.
+
+    A run in another directory on this machine, such as an ACP session's folder, reads the skill folders there and
+    in its parents up to its own git root in place of the project directory's. A workspace elsewhere, whose paths
+    are not this machine's, keeps the project directory's folders.
 
     Core attaches the run's workspace before `for_run`, even one a capability function supplies, so
     `Skills` reads its catalog from the workspace the run works in. A run with none at all, such as an
@@ -423,10 +428,24 @@ class _ProjectSkills(WrapperCapability[DepsT]):
     project: LocalWorkspaceBackend = field(kw_only=True)
     """The session's directory (`PluginHost.workspace`), where the commands' skills are read."""
 
+    skills: Skills[DepsT] = field(kw_only=True)
+    """`coder`'s `Skills` for the project directory, as the group holds it until another `Skills` combines with it."""
+
+    skills_in: Callable[[Path], Awaitable[Skills[DepsT] | None]] = field(kw_only=True)
+    """The model's `Skills` for a directory, or `None` where its folders fail to load."""
+
     async def for_run(self, ctx: RunContext[DepsT]) -> AbstractCapability[DepsT]:
         if not ctx.workspace.attached:
             ctx = replace(ctx, workspace=Workspace(self.project))
-        return await super().for_run(ctx)
+        # Combined with another `Skills`, the group serves that one's libraries too, so it is kept as it is.
+        held = self.wrapped.capabilities if isinstance(self.wrapped, CombinedCapability) else ()
+        if len(held) != 1 or held[0] is not self.skills or not isinstance(ctx.workspace.backend, LocalWorkspaceBackend):
+            return await super().for_run(ctx)
+        skills = await self.skills_in(Path(await ctx.workspace.working_dir()))
+        if skills is None:
+            return CombinedCapability([])
+        run = self if skills is self.skills else replace(self, wrapped=CombinedCapability([skills]))
+        return await super(_ProjectSkills, run).for_run(ctx)
 
 
 @dataclass
@@ -462,6 +481,7 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
     def __init__(self, host: PluginHost[DepsT], settings: CoderSettings) -> None:
         super().__init__(host, settings)
         self._skills: Skills[DepsT] | None = None
+        self._skills_by_directory: dict[Path, Skills[DepsT] | None] = {}
         self._skill_workspace: LocalWorkspaceBackend | None = None
         self._skill_definitions: tuple[SkillDefinition, ...] = ()
         self._skill_notices: tuple[str, ...] = ()
@@ -479,13 +499,29 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
         its command arrives when the plugin loads again.
         """
         self._saved_models = await self._offered_models()
-        directory = self.host.workspace
-        # The session's directory itself stays relative, resolved by the workspace as before.
-        _, *parents = await anyio.to_thread.run_sync(repository_directories, directory)
-        libraries = self.settings.skill_libraries(home=Path(await anyio.Path.home()), parents=parents)
         # Without a local workspace (Windows), the folders cannot be read here or by the run.
-        if not libraries or not supports_local_workspace():
+        if not self.settings.skill_folders or not supports_local_workspace():
             return
+        directory = self.host.workspace
+        self._skills, catalog = await self._read_skills(directory)
+        self._skill_workspace = LocalWorkspaceBackend(directory)
+        if isinstance(catalog, str):
+            self._skill_notices = (catalog,)
+            return
+        self._skill_definitions = catalog.skills
+        # Only skipped skills are reported. Fields such as `allowed-tools` belong to other clients that share
+        # the skill folders, so naming them at every launch would be a warning nobody can act on.
+        self._skill_notices = tuple(skipped.message for skipped in catalog.skipped)
+
+    async def _read_skills(self, directory: Path) -> tuple[Skills[DepsT], SkillCatalog | str]:
+        """The model's `Skills` for `directory` and its parents up to the git root, and every skill they hold.
+
+        A misconfigured or unreadable folder would otherwise fail every turn there, so the catalog is then why
+        skills are off, and runs in `directory` leave them out while the file and shell tools still load.
+        """
+        # The directory itself stays relative, resolved by the run's workspace.
+        here, *parents = await anyio.to_thread.run_sync(repository_directories, directory)
+        libraries = self.settings.skill_libraries(home=Path(await anyio.Path.home()), parents=parents)
         # The model's skills leave out the ones turned off. The setting is the same in every project, so a
         # name this project lacks is skipped. The commands and the settings menu read every skill.
         skills = Skills[DepsT](
@@ -496,20 +532,21 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
             unknown_names='skip',
         )
         listed = Skills[DepsT](libraries, missing_directories='skip', duplicate_names='keep_first')
-        workspace = LocalWorkspaceBackend(directory)
         try:
-            catalog = await listed.load(workspace)
+            catalog: SkillCatalog | str = await listed.load(LocalWorkspaceBackend(directory))
         except (UserError, ValueError, OSError) as exc:
-            # A misconfigured or unreadable folder would otherwise fail every turn, or the whole plugin, so
-            # skills are left out and the file and shell tools still load.
-            self._skill_notices = (f'Skills are off: {exc}',)
-            return
-        self._skills = skills
-        self._skill_workspace = workspace
-        self._skill_definitions = catalog.skills
-        # Only skipped skills are reported. Fields such as `allowed-tools` belong to other clients that share
-        # the skill folders, so naming them at every launch would be a warning nobody can act on.
-        self._skill_notices = tuple(skipped.message for skipped in catalog.skipped)
+            catalog = f'Skills are off: {exc}'
+        self._skills_by_directory[here] = None if isinstance(catalog, str) else skills
+        return skills, catalog
+
+    async def _skills_in(self, directory: Path) -> Skills[DepsT] | None:
+        """The model's `Skills` for a run in `directory`, read once per directory; `None` where they fail to load."""
+        here = Path(await anyio.Path(directory).resolve())
+        if here not in self._skills_by_directory:
+            _, catalog = await self._read_skills(here)
+            if isinstance(catalog, str):
+                warnings.warn(f'{catalog} (in {here})', UserWarning, stacklevel=2)
+        return self._skills_by_directory[here]
 
     async def _offered_models(self) -> tuple[str, ...]:
         """What `/model` lists, for delegation to offer, when it holds a model besides the active one.
@@ -611,7 +648,12 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
             capabilities.append(RequireVerification[DepsT]())
         if self._skills is not None and self._skill_workspace is not None:
             capabilities.append(
-                _ProjectSkills[DepsT](CombinedCapability([self._skills]), project=self._skill_workspace)
+                _ProjectSkills[DepsT](
+                    CombinedCapability([self._skills]),
+                    project=self._skill_workspace,
+                    skills=self._skills,
+                    skills_in=self._skills_in,
+                )
             )
         if settings.session_recall:
             capabilities.extend(

@@ -604,6 +604,42 @@ async def test_coding_tools_present_as_execute_and_search_cards(tmp_path: Path) 
     }
 
 
+async def test_a_session_reads_skills_from_its_own_repository(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A session's skills come from its folder and its repository's root, never the launch folder's repository."""
+    for name in ('launch', 'opened'):
+        repository = tmp_path / name
+        (repository / '.git').mkdir(parents=True)
+        skill = repository / '.agents' / 'skills' / f'{name}-skill'
+        skill.mkdir(parents=True)
+        (skill / 'SKILL.md').write_text(f'---\ndescription: From {name}.\n---\n\nDo it.\n')
+        (repository / 'sub').mkdir()
+    monkeypatch.chdir(tmp_path / 'launch' / 'sub')
+    listed: list[str] = []
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+        if (answer := _answered(messages)) is not None:
+            listed.append(answer)
+            yield 'done'
+            return
+        yield {0: DeltaToolCall(name='list_skills', json_args='{}', tool_call_id='c-skills')}
+
+    store = SettingsStore(tmp_path / 'config.db')
+    async with open_acp_agent(
+        workspace=tmp_path / 'launch' / 'sub',
+        model=FunctionModel(stream_function=stream),
+        store=store,
+        usage_limits=UsageLimits(),
+    ) as adapter:
+        async with wire_agent(adapter, ApprovingClient()) as (conn, _client):
+            await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
+            session = await conn.new_session(cwd=str(tmp_path / 'opened' / 'sub'), mcp_servers=[])
+            await conn.prompt(session_id=session.session_id, prompt=[acp.text_block('skills?')])
+
+    [answer] = listed
+    assert 'opened-skill' in answer
+    assert 'launch-skill' not in answer
+
+
 async def test_untrusted_acp_session_still_loads_user_global_instructions(tmp_path: Path) -> None:
     """An untrusted ACP folder loads saved `repo_context.global_file_paths` as operator instructions, not repo `AGENTS.md`."""
     claude = Path.home() / '.claude' / 'CLAUDE.md'
