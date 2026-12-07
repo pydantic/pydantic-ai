@@ -383,7 +383,11 @@ async def sign_out_account(store: SettingsStore, item: Account, dialogs: Dialogs
         title=f'Sign out of {item.login}?',
         yes='Sign out',
         no='Keep account',
-        description='Deletes the saved login. Models naming this account stop working.',
+        description=(
+            'Deletes the saved login. Models naming this account stop working.'
+            if item.plugin_login is None
+            else 'Removes it from the list. The sign-in itself stays; Pax then says how to end it.'
+        ),
     ):
         return ''
     return await to_thread.run_sync(sign_out, store, item)

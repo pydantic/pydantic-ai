@@ -6,6 +6,7 @@ never opens, reads or copies anything in the directory. It only asks `claude aut
 """
 
 import os
+import shlex
 import shutil
 import subprocess
 from collections.abc import Callable, Mapping, Sequence
@@ -39,6 +40,11 @@ _ELSEWHERE_LOGINS = dict.fromkeys(
         'CLAUDE_CODE_OAUTH_TOKEN',
         'CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR',
         'CLAUDE_CODE_OAUTH_REFRESH_TOKEN',
+        'CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR',
+        'ANTHROPIC_PROFILE',
+        'ANTHROPIC_IDENTITY_TOKEN',
+        'ANTHROPIC_IDENTITY_TOKEN_FILE',
+        'ANTHROPIC_FEDERATION_RULE_ID',
     ),
     '',
 )
@@ -76,9 +82,23 @@ def executable() -> str:
     bundled = Path(claude_agent_sdk.__file__).parent / '_bundled' / ('claude.exe' if os.name == 'nt' else 'claude')
     if bundled.is_file():
         return str(bundled)
-    if (found := shutil.which('claude')) is not None:
+    if (found := _on_path()) is not None:
         return found
     raise UserError('Claude Code was not found. Install it from https://code.claude.com, then run /login again.')
+
+
+def _on_path() -> str | None:
+    """`claude` on `PATH`, looked up as `claude-agent-sdk` does.
+
+    On Windows, only a native `claude.exe` in an absolute `PATH` entry: `shutil.which` would search the working
+    directory first.
+    """
+    if os.name != 'nt':
+        return shutil.which('claude')
+    for directory in os.environ.get('PATH', '').split(os.pathsep):
+        if os.path.isabs(directory) and os.path.isfile(exe := os.path.join(directory, 'claude.exe')):
+            return exe
+    return None
 
 
 async def login(*, profile: str, store: SettingsStore | None, execute: Execute | None = None) -> str:
@@ -128,7 +148,7 @@ def sign_out_message(profile: str) -> str:
     directory = profile_dir(profile)
     return (
         f'Removed {account(ACCOUNT, profile)} from the list. Claude Code keeps the sign-in in {directory}; '
-        f'to end it, run `CLAUDE_CONFIG_DIR={directory} claude auth logout`.'
+        f'to end it, run `CLAUDE_CONFIG_DIR={shlex.quote(str(directory))} claude auth logout`.'
     )
 
 

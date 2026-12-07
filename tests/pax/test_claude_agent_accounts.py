@@ -3,6 +3,7 @@
 import io
 import json
 import os
+import shlex
 import sys
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -18,6 +19,8 @@ from pydantic_ai_pax.models import claude_agent
 from pydantic_ai_pax.models.accounts import accounts, login_choices, pool, sign_out
 from pydantic_ai_pax.models.resolver import ModelResolver
 from pydantic_ai_pax.paths import config_dir
+from pydantic_ai_pax.ui.menus.accounts_menu import sign_out_account
+from tests.pax.dialog_script import Confirm, ScriptedDialogs
 
 CLI = '/opt/claude'
 
@@ -59,6 +62,7 @@ async def test_login_runs_claude_codes_own_sign_in_in_the_profile_directory(
     # A login in the environment would win over the directory's, and `auth status` would report it signed in.
     monkeypatch.setenv('CLAUDE_CODE_OAUTH_TOKEN', 'sk-ant-oat-from-the-environment')
     monkeypatch.setenv('ANTHROPIC_API_KEY', 'sk-ant-from-the-environment')
+    monkeypatch.setenv('ANTHROPIC_PROFILE', 'another-org')
     store = SettingsStore(tmp_path / 'config.db')
     message = await login_command(['claude-agent@work'], codex=codex(), store=store)
     directory = config_dir() / 'claude-agent' / 'work'
@@ -69,7 +73,7 @@ async def test_login_runs_claude_codes_own_sign_in_in_the_profile_directory(
     assert login_env['CLAUDE_CONFIG_DIR'] == status_env['CLAUDE_CONFIG_DIR'] == str(directory)
     assert login_env['PATH'] == os.environ['PATH']
     for env in (login_env, status_env):
-        assert (env['CLAUDE_CODE_OAUTH_TOKEN'], env['ANTHROPIC_API_KEY']) == ('', '')
+        assert (env['CLAUDE_CODE_OAUTH_TOKEN'], env['ANTHROPIC_API_KEY'], env['ANTHROPIC_PROFILE']) == ('', '', '')
     assert directory.is_dir()
     [item] = accounts(store)
     assert (item.provider, item.profile, item.label, item.signed_in) == (
@@ -148,6 +152,42 @@ def test_executable_prefers_the_bundled_cli(tmp_path: Path, monkeypatch: pytest.
         claude_agent.executable()
 
 
+def test_windows_looks_for_claude_exe_only_in_absolute_path_entries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # `shutil.which` would search the working directory first on Windows, where a checkout could plant one.
+    planted, installed = tmp_path / 'checkout', tmp_path / 'bin'
+    for directory in (planted, installed):
+        directory.mkdir()
+        (directory / 'claude.exe').touch()
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(claude_agent.os, 'name', 'nt')
+    monkeypatch.setenv('PATH', os.pathsep.join(['checkout', str(installed)]))
+    assert claude_agent._on_path() == os.path.join(installed, 'claude.exe')  # pyright: ignore[reportPrivateUsage]
+    monkeypatch.setenv('PATH', 'checkout')
+    assert claude_agent._on_path() is None  # pyright: ignore[reportPrivateUsage]
+
+
+def test_the_logout_command_quotes_the_directory(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(claude_agent, 'profile_dir', lambda profile: Path('/home/me/My Config') / profile)
+    assert "run `CLAUDE_CONFIG_DIR='/home/me/My Config/work' claude auth logout`." in claude_agent.sign_out_message(
+        'work'
+    )
+
+
+async def test_signing_out_from_the_menu_says_the_sign_in_stays(tmp_path: Path, claude: FakeClaude) -> None:
+    store = SettingsStore(tmp_path / 'config.db')
+    await login_command(['claude-agent@work'], codex=codex(), store=store)
+    [item] = accounts(store)
+    dialogs = ScriptedDialogs([Confirm(yes=True)])
+    message = await sign_out_account(store, item, dialogs)
+    assert (
+        dialogs.asked[0].description
+        == 'Removes it from the list. The sign-in itself stays; Pax then says how to end it.'
+    )
+    assert message.startswith('Removed claude-agent@work from the list.')
+
+
 def test_execute_runs_the_command_with_the_given_environment() -> None:
     code, output = claude_agent._execute(  # pyright: ignore[reportPrivateUsage]
         ['true'], {'PATH': os.environ['PATH']}, True
@@ -193,7 +233,7 @@ async def test_signing_out_only_forgets_the_account(tmp_path: Path, claude: Fake
     message = sign_out(store, item)
     directory = config_dir() / 'claude-agent' / 'work'
     assert message.startswith('Removed claude-agent@work from the list.')
-    assert f'CLAUDE_CONFIG_DIR={directory} claude auth logout' in message
+    assert f'CLAUDE_CONFIG_DIR={shlex.quote(str(directory))} claude auth logout' in message
     assert accounts(store) == []
     assert directory.is_dir()
 
