@@ -43,7 +43,7 @@ uvicorn my_module:app --host 127.0.0.1 --port 7932
 
 ## From the CLI with `clai web` {#clai-web}
 
-The legacy [`clai`](cli.md) CLI serves this same UI, with no Python file to write. It needs `clai`
+The deprecated [`clai`](cli.md) CLI serves this same UI, with no Python file to write. It needs `clai`
 installed; see [its installation](cli.md#installation).
 
 ```bash
