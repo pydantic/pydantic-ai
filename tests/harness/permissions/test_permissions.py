@@ -1681,6 +1681,11 @@ class TestProtectedCommandWords:
         commands = ['cat a' + '*' * 65 + 'a > out', 'cat a' + '*' * 64 + 'a > out']
         assert await _held(*map(_command, commands)) == commands[:1]
 
+    async def test_a_command_naming_the_folder_that_holds_a_protected_path_asks(self) -> None:
+        """`cp staged/config .git/` overwrites `.git/config` without naming it."""
+        commands = ['cp staged/config .git/', 'mv hook repo/.git/hooks', 'cp staged/config git/']
+        assert await _held(*map(_command, commands), paths=['.git/config', '.git/hooks/*']) == commands[:2]
+
     async def test_a_quoted_bracket_is_matched_as_written(self) -> None:
         """Quoted, `[work]` is literal to the shell, so it names the protected folder as written, not as a pattern."""
         commands = ["cp x '/repo/[work]/config.db'", "cp x '/repo/[other]/config.db'"]
@@ -1755,8 +1760,8 @@ class TestProtectedCommandWords:
         assert await _held(*map(_command, commands), paths=[*PROTECTED, '.git/hooks']) == []
 
     async def test_a_quoted_path_is_one_word(self) -> None:
-        commands = ['echo x > "my dir/.pax/x"', 'echo x > my dir/.pax/x', 'tool --out=my/a']
-        assert await _held(*map(_command, commands), paths=['my dir/.pax/*', 'my/a']) == [commands[0], commands[2]]
+        commands = ['echo x > "my dir/.pax/x"', 'echo x > my dir/.pax/x', 'tool --out=out/a']
+        assert await _held(*map(_command, commands), paths=['my dir/.pax/*', 'out/a']) == [commands[0], commands[2]]
 
     async def test_windows_paths_resolve_against_the_working_directory(self) -> None:
         command = 'Set-Content ".pax\\my settings.json"'

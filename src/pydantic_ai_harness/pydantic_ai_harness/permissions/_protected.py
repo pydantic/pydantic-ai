@@ -123,7 +123,8 @@ def matches(location: str, globs: Sequence[str], *, posix: bool, pattern: bool =
     `/` for separators. This only adds asks: on a case-sensitive file system, `.PAX/x` asks like `.pax/x`.
 
     With `pattern`, as for a command's word, `location` is a pattern the shell expands, read by `_shell_pattern`: it
-    matches when a path it could expand to does, as `.git/hook?/x` does `.git/hooks/*`.
+    matches when a path it could expand to does, as `.git/hook?/x` does `.git/hooks/*`, and the folder holding a
+    protected path matches too, as a copy into it may land on that path.
     """
     if len(location) > _LENGTH_LIMIT or (pattern and location.count('[') > _WILDCARD_LIMIT):
         return True
@@ -135,11 +136,12 @@ def matches(location: str, globs: Sequence[str], *, posix: bool, pattern: bool =
     # A trailing `/` names a folder, as in `.gitignore`; locations never end in one, so it is dropped.
     folded = [(glob if posix else glob.replace('\\', '/')).lower().rstrip('/') or '/' for glob in globs]
     # `*` crosses `/` in a glob, so `{glob}/*` covers everything in a matching folder, as `.gitignore` does.
-    return any(
-        _matches_glob(location, wildcards, form)
-        for glob in folded
-        for form in (glob, f'{glob.rstrip("/")}/*', f'*/{glob}', f'*/{glob}/*')
-    )
+    forms = [form for glob in folded for form in (glob, f'{glob.rstrip("/")}/*', f'*/{glob}', f'*/{glob}/*')]
+    if pattern:
+        # A command naming the folder that holds a protected path, as `cp x .git/` does, may put a file there.
+        parents = {parent for glob in folded if (parent := glob.rpartition('/')[0].rstrip('/'))}
+        forms += [form for parent in parents for form in (parent, f'*/{parent}')]
+    return any(_matches_glob(location, wildcards, form) for form in forms)
 
 
 def _windows_path(location: str) -> str:
