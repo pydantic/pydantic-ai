@@ -283,6 +283,8 @@ async def _wait_counted(job: Job, output: _CommandOutput[AgentDepsT], timeout: f
         await anyio.sleep(pause)
         waited += pause
         interval = POLL_MIN if emitted else min(interval * 2, POLL_MAX)
+
+
 async def _wait_on_clock(job: Job, output: _CommandOutput[AgentDepsT], timeout: float, time_left: float) -> None:
     """Wait for the job to exit for up to `timeout` seconds on the clock, ending in time for a unit with `time_left`.
 

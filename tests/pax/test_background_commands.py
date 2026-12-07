@@ -7,7 +7,7 @@ import io
 import json
 import os
 import signal
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterable, AsyncIterator, Mapping
 from pathlib import Path
 
 import anyio
@@ -15,7 +15,7 @@ import pytest
 from rich.console import Console
 from rich.text import Text
 
-from pydantic_ai import Agent
+from pydantic_ai import Agent, AgentStreamEvent, RunContext
 from pydantic_ai.messages import ModelMessage, ModelRequest, ToolReturnPart, UserPromptPart
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
@@ -29,7 +29,6 @@ from pydantic_ai.workspaces import (
 )
 from pydantic_ai_harness.coder import Coder
 from pydantic_ai_harness.shell import CommandFinishedEvent, CommandHandle, CommandStatus, Shell
-from pydantic_ai_harness.shell._jobs import Job
 from pydantic_ai_harness.sub_agents import DelegationTask, DelegationTaskEvent, TaskProgressEvent
 from pydantic_ai_pax.app import create_stock_agent
 from pydantic_ai_pax.config import DEFAULT_FOOTER_FIELDS, Settings
@@ -54,11 +53,13 @@ from tests.pax.test_live_prompt import editor
 pytestmark = [pytest.mark.skipif(os.name == 'nt', reason='POSIX shell commands and process groups')]
 
 
-async def _kill_job_group(job: Job) -> None:
-    assert job.pgid is not None
+async def _kill_job_dir(directory: str | Path, *, sig: signal.Signals = signal.SIGKILL) -> None:
+    pid_s, pgid_s = (Path(directory) / 'handle').read_text(encoding='utf-8').split()
+    pid = int(pid_s)
+    pgid = int(pgid_s) if pgid_s.isdigit() else pid
     with contextlib.suppress(ProcessLookupError):
-        os.killpg(job.pgid, signal.SIGKILL)
-    await wait_for_exit(job.pid)
+        os.killpg(pgid, sig)
+    await wait_for_exit(pid)
 
 
 def _shell_call_model(calls: list[dict[str, object]]) -> FunctionModel:
@@ -107,24 +108,22 @@ class _ControllableWorkspace(LocalWorkspaceBackend):
         return await super().run(command, shell=shell, env=env, timeout=timeout)
 
 
-async def _launch_detached(workspace: Workspace, command: str) -> tuple[Job, CommandFinishedEvent]:
-    base = str(Path(await workspace.working_dir()) / '.pydantic-ai-harness' / 'shell')
-    job = await Job.launch(
-        workspace,
-        command,
-        base=base,
-        cwd=await workspace.working_dir(),
-        env=None,
-        combined=True,
+async def _launch_detached(workspace: Workspace, command: str) -> tuple[Path, CommandFinishedEvent]:
+    captured: list[CommandFinishedEvent] = []
+
+    async def capture(ctx: RunContext[object], events: AsyncIterable[AgentStreamEvent]) -> None:
+        async for event in events:
+            if isinstance(event, CommandFinishedEvent):
+                captured.append(event)
+
+    agent = Agent(
+        _shell_call_model([{'command': command, 'mode': 'background'}]),
+        capabilities=[Shell(denied_commands=[], allow_interactive=True, tools=['shell'])],
     )
-    event = CommandFinishedEvent(
-        pid=job.pid,
-        output_path=job.output_path,
-        status_path=job.status_path,
-        exit_code=None,
-        truncated=False,
-    )
-    return job, event
+    await agent.run('go', workspace=workspace.backend, event_stream_handler=capture)
+    assert len(captured) == 1
+    event = captured[0]
+    return Path(event.status_path).parent, event
 
 
 async def test_counts_unique_logical_jobs_for_background_and_foreground_timeouts(tmp_path: Path) -> None:
@@ -155,7 +154,7 @@ async def test_counts_unique_logical_jobs_for_background_and_foreground_timeouts
         headless=True,
         load_plugins=False,
     )
-    jobs: list[Job] = []
+    job_dirs: list[str] = []
     try:
         # Headless `run_turn` outside `opened()` records surviving jobs without blocking on liveness probes.
         result = await shell.run_turn(TurnStart(text='run commands'), headless=True)
@@ -169,26 +168,21 @@ async def test_counts_unique_logical_jobs_for_background_and_foreground_timeouts
         statuses = shell.process.background_commands.statuses(cid)
         assert len(statuses) == 2
         assert all(status == CommandStatus(state='running') for status in statuses.values())
-
-        workspace = Workspace(LocalWorkspaceBackend(work))
-        for _, directory in statuses:
-            attached = await Job.attach(workspace, directory, combined=True)
-            assert attached is not None
-            jobs.append(attached)
+        job_dirs = [directory for _, directory in statuses]
 
         # Cleanly stop one job -> count drops to 1; abruptly SIGKILL the other -> count drops to 0 and entries are released.
-        await jobs[0].kill()
+        await _kill_job_dir(job_dirs[0], sig=signal.SIGTERM)
         await shell.background_commands.refresh()
         assert shell.status.text() == 'ready | bg cmds: 1'
         assert len(shell.process.background_commands.statuses(cid)) == 1
 
-        await _kill_job_group(jobs[1])
+        await _kill_job_dir(job_dirs[1])
         await shell.background_commands.refresh()
         assert shell.status.text() == 'ready'
         assert shell.process.background_commands.statuses(cid) == {}
     finally:
-        for job in jobs:
-            await _kill_job_group(job)
+        for directory in job_dirs:
+            await _kill_job_dir(directory)
         await shell.close('exit')
 
 
@@ -223,8 +217,8 @@ async def test_missing_exit_code_does_not_assume_liveness_and_failed_probe_stays
         # Failed probe on a running job must turn into unknown, never false zero or confirmed death.
         backend.fail_probe = True
         assert await observer.refresh() == BackgroundCommandCounts(running=0, unknown=1)
-        key1 = CommandHandle.from_event(workspace, event1).key
-        assert key1 is not None
+        assert workspace.ref is not None
+        key1 = (workspace.ref, CommandHandle.from_event(workspace, event1).directory)
         assert store.statuses('conv-1')[key1] == CommandStatus(state='unknown')
 
         # Recovery restores running count; second job with failed probe yields mixed (running=1, unknown=1).
@@ -235,8 +229,8 @@ async def test_missing_exit_code_does_not_assume_liveness_and_failed_probe_stays
         assert await observer.refresh() == BackgroundCommandCounts(running=2, unknown=0)
     finally:
         observer.close()
-        await _kill_job_group(job1)
-        await _kill_job_group(job2)
+        await _kill_job_dir(job1)
+        await _kill_job_dir(job2)
 
 
 async def test_descendant_tasks_are_included_and_sessions_sharing_directory_are_isolated(tmp_path: Path) -> None:
@@ -306,7 +300,7 @@ async def test_descendant_tasks_are_included_and_sessions_sharing_directory_are_
 
     unrelated_workspace = Workspace(LocalWorkspaceBackend(work))
     unrelated_job, _ = await _launch_detached(unrelated_workspace, 'sleep 60')
-    child_jobs: list[Job] = []
+    child_dirs: list[str] = []
     try:
         async with shell_a.tasks.router.opened(view=shell_a.tasks):
             shell_a.session.delegations = shell_a.tasks.owner
@@ -319,12 +313,11 @@ async def test_descendant_tasks_are_included_and_sessions_sharing_directory_are_
         assert shell_b.status.text() == 'ready'
 
         conv_a = shell_a.session.summary.id
-        for _, directory in process.background_commands.statuses(conv_a):
-            attached = await Job.attach(unrelated_workspace, directory, combined=True)
-            assert attached is not None
-            child_jobs.append(attached)
-        assert len(child_jobs) == 1
-        child_handle = CommandHandle(workspace=unrelated_workspace, status_path=child_jobs[0].status_path)
+        child_dirs = [directory for _, directory in process.background_commands.statuses(conv_a)]
+        assert len(child_dirs) == 1
+        child_handle = CommandHandle(
+            workspace=unrelated_workspace, status_path=str(Path(child_dirs[0]) / 'status.json')
+        )
 
         # Conversation switch (/clear) hides conv_a's job without killing it; resuming conv_a restores it.
         await shell_a.session.clear()
@@ -342,9 +335,9 @@ async def test_descendant_tasks_are_included_and_sessions_sharing_directory_are_
         assert await child_handle.status() == CommandStatus(state='running')
     finally:
         shell_a.session.delegations = None
-        await _kill_job_group(unrelated_job)
-        for job in child_jobs:
-            await _kill_job_group(job)
+        await _kill_job_dir(unrelated_job)
+        for directory in child_dirs:
+            await _kill_job_dir(directory)
         await shell_a.close('exit')
         await shell_b.close('exit')
 
@@ -392,9 +385,9 @@ async def test_replay_deduplication_stale_probe_guard_and_forwarded_events(tmp_p
         # Finishing one of two jobs keeps the other tracked; finishing the last drops the conversation entry.
         store.record('conv-1', workspace, event2)
         finished2 = CommandFinishedEvent(
-            pid=job2.pid,
-            output_path=job2.output_path,
-            status_path=job2.status_path,
+            pid=event2.pid,
+            output_path=event2.output_path,
+            status_path=event2.status_path,
             exit_code=0,
             truncated=False,
         )
@@ -405,9 +398,9 @@ async def test_replay_deduplication_stale_probe_guard_and_forwarded_events(tmp_p
         backend.probe_started = anyio.Event()
         backend.release_probe = anyio.Event()
         finished_event = CommandFinishedEvent(
-            pid=job.pid,
-            output_path=job.output_path,
-            status_path=job.status_path,
+            pid=event.pid,
+            output_path=event.output_path,
+            status_path=event.status_path,
             exit_code=0,
             truncated=False,
         )
@@ -459,12 +452,13 @@ async def test_replay_deduplication_stale_probe_guard_and_forwarded_events(tmp_p
     finally:
         observer.close()
         observer.close()
-        await _kill_job_group(job)
-        await _kill_job_group(job2)
+        await _kill_job_dir(job)
+        await _kill_job_dir(job2)
 
 
 async def test_background_observer_refreshes_outside_rendering_and_stops_without_killing_jobs(tmp_path: Path) -> None:
-    workspace = Workspace(LocalWorkspaceBackend(tmp_path))
+    backend = _ControllableWorkspace(tmp_path)
+    workspace = Workspace(backend)
     store = BackgroundCommandStore()
     enabled = [True]
     observed_running = anyio.Event()
@@ -497,9 +491,15 @@ async def test_background_observer_refreshes_outside_rendering_and_stops_without
                 assert observer.counts() == BackgroundCommandCounts(running=1)
 
                 # Hiding the field pauses polling; exiting `opened()` while running stops observation without killing the job.
+                reads_before, runs_before = backend.read_calls, backend.run_calls
+                probed_while_hidden = anyio.Event()
+                backend.probe_started = probed_while_hidden
                 enabled[0] = False
                 observer.wake()
-                await anyio.lowlevel.checkpoint()
+                with anyio.move_on_after(observer.poll_interval * 3):
+                    await probed_while_hidden.wait()
+                backend.probe_started = None
+                assert (backend.read_calls, backend.run_calls) == (reads_before, runs_before)
                 assert observer.counts() == BackgroundCommandCounts(running=1)
 
                 # Exit `opened()` while the job is STILL running: observation stops without killing the job!
@@ -510,14 +510,14 @@ async def test_background_observer_refreshes_outside_rendering_and_stops_without
         enabled[0] = True
         with no_leaked_tasks():
             async with observer.opened():
-                await _kill_job_group(job)
+                await _kill_job_dir(job)
                 with anyio.fail_after(READINESS_WAIT_TIMEOUT):
                     await observed_stopped.wait()
                 assert observer.counts() == BackgroundCommandCounts()
     finally:
         observer.close()
         observer.close()
-        await _kill_job_group(job)
+        await _kill_job_dir(job)
 
 
 async def test_footer_menu_visibility_ordering_and_layout_reset(tmp_path: Path) -> None:
@@ -565,6 +565,6 @@ async def test_footer_menu_visibility_ordering_and_layout_reset(tmp_path: Path) 
                 assert 'bg cmds: 1' in Text.from_ansi(live.frame()[-1]).plain
                 shell.editor = None
         finally:
-            await _kill_job_group(job)
+            await _kill_job_dir(job)
     finally:
         await shell.close('exit')

@@ -6,6 +6,7 @@ import contextlib
 import json
 import os
 import shlex
+import shutil
 import signal
 from collections.abc import Mapping
 from pathlib import Path
@@ -27,7 +28,6 @@ from pydantic_ai_harness.shell import (
     CommandHandle,
     CommandStatus,
 )
-from pydantic_ai_harness.shell._jobs import Job
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 
 from .test_persistent import Recorder, shell, wait_for_exit
@@ -35,16 +35,22 @@ from .test_persistent import Recorder, shell, wait_for_exit
 pytestmark = [pytest.mark.skipif(os.name == 'nt', reason='POSIX shell commands and process groups')]
 
 
-async def _kill_job_group(job: Job) -> None:
-    """Force-kill `job` and wait for its wrapper PID to disappear."""
-    assert job.pgid is not None
+def _read_handle(directory: str | Path) -> tuple[int, int]:
+    """Read `(pid, pgid)` from a job directory's `handle` file."""
+    pid_s, pgid_s = (Path(directory) / 'handle').read_text(encoding='utf-8').split()
+    pid = int(pid_s)
+    return pid, int(pgid_s) if pgid_s.isdigit() else pid
+
+
+async def _kill_job(pid: int, pgid: int, *, sig: signal.Signals = signal.SIGKILL) -> None:
+    """Signal a detached job's process group and wait for its wrapper PID to disappear."""
     with contextlib.suppress(ProcessLookupError):
-        os.killpg(job.pgid, signal.SIGKILL)
-    await wait_for_exit(job.pid)
+        os.killpg(pgid, sig)
+    await wait_for_exit(pid)
 
 
 class _RaceWorkspace(LocalWorkspaceBackend):
-    """Completes the job and removes its wrapper during `alive()`, simulating a completion race."""
+    """Completes the job and removes its wrapper during `Job.alive()`, simulating a completion race."""
 
     def __init__(
         self, working_dir: Path, *, finish_on_probe: Path, pid: int, pgid: int, fail_recheck: bool = False
@@ -74,9 +80,7 @@ class _RaceWorkspace(LocalWorkspaceBackend):
         # Publish exit_code right before reporting the process gone, matching the wrapper's publish-then-exit order.
         if not self.fail_recheck:
             await self.write_bytes(str(self.finish_on_probe), json.dumps({'pid': self.pid, 'exit_code': 0}).encode())
-        with contextlib.suppress(ProcessLookupError):
-            os.killpg(self.pgid, signal.SIGKILL)
-        await wait_for_exit(self.pid)
+        await _kill_job(self.pid, self.pgid)
         return await super().run(command, shell=shell, env=env, timeout=timeout)
 
 
@@ -90,18 +94,12 @@ class _FaultyWorkspace(LocalWorkspaceBackend):
         fail_read: str | None = None,
         fail_run: Exception | CommandResult | None = None,
         hang_run: bool = False,
-        no_ref: bool = False,
     ) -> None:
         super().__init__(working_dir)
         self.fail_read = fail_read
         self.fail_run = fail_run
         self.hang_run = hang_run
-        self._no_ref = no_ref
         self.run_calls = 0
-
-    @property
-    def ref(self) -> WorkspaceRef | None:  # pyright: ignore[reportIncompatibleMethodOverride]
-        return None if self._no_ref else super().ref
 
     async def read_bytes(self, path: str) -> bytes:
         if self.fail_read is not None and Path(path).name == self.fail_read:
@@ -126,15 +124,13 @@ class _FaultyWorkspace(LocalWorkspaceBackend):
 
 
 class _FakeWindowsBackend:
-    """Minimal Windows backend to exercise `CommandHandle` Windows branches on POSIX CI."""
+    """Minimal Windows backend to verify `CommandHandle` delegates to `Job.alive()` on Windows."""
 
     workspace_platform = 'windows'
     ref = WorkspaceRef(provider='windows', id='C:\\work')
 
-    def __init__(self, files: dict[str, bytes], answer: str) -> None:
+    def __init__(self, files: dict[str, bytes]) -> None:
         self.files = files
-        self.answer = answer
-        self.scripts: list[str] = []
 
     async def working_dir(self) -> str:
         raise NotImplementedError
@@ -170,9 +166,7 @@ class _FakeWindowsBackend:
         env: Mapping[str, str] | None = None,
         timeout: float | None = None,
     ) -> CommandResult:
-        assert isinstance(command, str) and shell
-        self.scripts.append(command)
-        return CommandResult(exit_code=0, stdout=self.answer, stderr='')
+        raise NotImplementedError
 
 
 async def test_running_background_job_foreground_timeout_and_clean_finish(tmp_path: Path) -> None:
@@ -188,19 +182,14 @@ async def test_running_background_job_foreground_timeout_and_clean_finish(tmp_pa
     workspace = Workspace(LocalWorkspaceBackend(tmp_path))
     handle = CommandHandle.from_event(workspace, event)
     assert handle.directory == str(Path(event.status_path).parent)
-    assert handle.job_id == Path(event.status_path).parent.name
-    # A second Workspace for the same directory produces the same deduplication key.
-    other = CommandHandle.from_event(Workspace(LocalWorkspaceBackend(tmp_path)), event)
-    assert handle.key == other.key
 
-    job = await Job.attach(workspace, handle.directory, combined=True)
-    assert job is not None
+    pid, pgid = _read_handle(handle.directory)
     try:
         assert await handle.status() == CommandStatus(state='running')
-        await job.kill()
+        await _kill_job(pid, pgid, sig=signal.SIGTERM)
         assert await handle.status() == CommandStatus(state='finished', exit_code=143)
     finally:
-        await _kill_job_group(job)
+        await _kill_job(pid, pgid)
 
     # A foreground call that times out also survives its wait and reports running until it finishes.
     recorder = Recorder()
@@ -213,15 +202,14 @@ async def test_running_background_job_foreground_timeout_and_clean_finish(tmp_pa
     timeout_event = recorder.finished
     assert timeout_event.exit_code is None
     timeout_handle = CommandHandle.from_event(workspace, timeout_event)
-    timeout_job = await Job.attach(workspace, timeout_handle.directory, combined=True)
-    assert timeout_job is not None
+    t_pid, t_pgid = _read_handle(timeout_handle.directory)
     try:
         assert await timeout_handle.status() == CommandStatus(state='running')
         marker.write_text('go', encoding='utf-8')
-        await wait_for_exit(timeout_job.pid)
+        await wait_for_exit(t_pid)
         assert await timeout_handle.status() == CommandStatus(state='finished', exit_code=7)
     finally:
-        await _kill_job_group(timeout_job)
+        await _kill_job(t_pid, t_pgid)
 
 
 async def test_finished_status_uses_fast_path_without_running_probe(tmp_path: Path) -> None:
@@ -241,14 +229,13 @@ async def test_abrupt_loss_and_pid_reuse_report_lost(tmp_path: Path) -> None:
     await shell(tmp_path, {'command': 'sleep 60', 'mode': 'background'}, capabilities=[recorder])
     workspace = Workspace(LocalWorkspaceBackend(tmp_path))
     handle = CommandHandle.from_event(workspace, recorder.finished)
-    job = await Job.attach(workspace, handle.directory, combined=True)
-    assert job is not None
+    pid, pgid = _read_handle(handle.directory)
     try:
         assert await handle.status() == CommandStatus(state='running')
-        await _kill_job_group(job)
+        await _kill_job(pid, pgid)
         assert await handle.status() == CommandStatus(state='lost')
     finally:
-        await _kill_job_group(job)
+        await _kill_job(pid, pgid)
 
     # A different live process holding the handle's PID/PGID does not match the recorded identity -> lost.
     reused_dir = tmp_path / 'reused'
@@ -272,37 +259,35 @@ async def test_leaderless_process_group_legacy_identity_and_deleted_directory(tm
     )
     workspace = Workspace(LocalWorkspaceBackend(tmp_path))
     handle = CommandHandle.from_event(workspace, recorder.finished)
-    job = await Job.attach(workspace, handle.directory, combined=True)
-    assert job is not None and job.pgid is not None
+    pid, pgid = _read_handle(handle.directory)
     try:
         with anyio.fail_after(READINESS_WAIT_TIMEOUT):
             assert await run_sync(ready.read_bytes) == b'x'
         assert await handle.status() == CommandStatus(state='running')
         # Kill only the wrapper; the sleep child stays in the process group with no leader.
-        os.kill(job.pid, signal.SIGKILL)
-        await wait_for_exit(job.pid)
+        os.kill(pid, signal.SIGKILL)
+        await wait_for_exit(pid)
         assert await handle.status() == CommandStatus(state='running')
-        # Deleting the job directory after the first probe still probes with the cached identity.
-        await job.cleanup()
+        # Deleting the job directory after attach keeps probing the surviving group via `Job.alive()`.
+        shutil.rmtree(handle.directory)
         assert await handle.status() == CommandStatus(state='running')
-        await _kill_job_group(job)
+        await _kill_job(pid, pgid)
         assert await handle.status() == CommandStatus(state='lost')
     finally:
-        await _kill_job_group(job)
+        await _kill_job(pid, pgid)
 
     # A legacy job without an identity file falls back to `kill -0`.
     recorder = Recorder()
     await shell(tmp_path, {'command': 'sleep 60', 'mode': 'background'}, capabilities=[recorder])
     legacy = CommandHandle.from_event(workspace, recorder.finished)
-    legacy_job = await Job.attach(workspace, legacy.directory, combined=True)
-    assert legacy_job is not None
+    l_pid, l_pgid = _read_handle(legacy.directory)
     try:
         (Path(legacy.directory) / 'identity').unlink()
         assert await legacy.status() == CommandStatus(state='running')
-        await _kill_job_group(legacy_job)
+        await _kill_job(l_pid, l_pgid)
         assert await legacy.status() == CommandStatus(state='lost')
     finally:
-        await _kill_job_group(legacy_job)
+        await _kill_job(l_pid, l_pgid)
 
 
 async def test_completion_race_resolves_finished_and_recheck_error_reports_unknown(tmp_path: Path) -> None:
@@ -313,23 +298,21 @@ async def test_completion_race_resolves_finished_and_recheck_error_reports_unkno
         recorder = Recorder()
         await shell(tmp_path, {'command': 'sleep 60', 'mode': 'background'}, capabilities=[recorder])
         event = recorder.finished
-        base_workspace = Workspace(LocalWorkspaceBackend(tmp_path))
-        job = await Job.attach(base_workspace, str(Path(event.status_path).parent), combined=True)
-        assert job is not None and job.pgid is not None
+        pid, pgid = _read_handle(Path(event.status_path).parent)
         try:
             race_workspace = Workspace(
                 _RaceWorkspace(
                     tmp_path,
                     finish_on_probe=Path(event.status_path),
-                    pid=job.pid,
-                    pgid=job.pgid,
+                    pid=pid,
+                    pgid=pgid,
                     fail_recheck=fail_recheck,
                 )
             )
             handle = CommandHandle.from_event(race_workspace, event)
             assert await handle.status() == expected
         finally:
-            await _kill_job_group(job)
+            await _kill_job(pid, pgid)
 
 
 async def test_probe_failures_timeouts_and_missing_handles_do_not_falsely_report_dead(tmp_path: Path) -> None:
@@ -337,13 +320,11 @@ async def test_probe_failures_timeouts_and_missing_handles_do_not_falsely_report
     await shell(tmp_path, {'command': 'sleep 60', 'mode': 'background'}, capabilities=[recorder])
     event = recorder.finished
     base_workspace = Workspace(LocalWorkspaceBackend(tmp_path))
-    job = await Job.attach(base_workspace, str(Path(event.status_path).parent), combined=True)
-    assert job is not None
+    pid, pgid = _read_handle(Path(event.status_path).parent)
     try:
         for backend in (
             _FaultyWorkspace(tmp_path, fail_read='status.json'),
             _FaultyWorkspace(tmp_path, fail_read='handle'),
-            _FaultyWorkspace(tmp_path, fail_read='identity'),
             _FaultyWorkspace(tmp_path, fail_run=WorkspaceError('probe failed')),
             _FaultyWorkspace(tmp_path, fail_run=CommandResult(exit_code=1, stdout='', stderr='boom')),
             _FaultyWorkspace(tmp_path, fail_run=CommandResult(exit_code=0, stdout='wat', stderr='')),
@@ -351,13 +332,8 @@ async def test_probe_failures_timeouts_and_missing_handles_do_not_falsely_report
         ):
             handle = CommandHandle.from_event(Workspace(backend), event)
             assert await handle.status(timeout=0.05) == CommandStatus(state='unknown')
-
-        # Workspace with ref=None has no stable deduplication key.
-        refless = _FaultyWorkspace(tmp_path, no_ref=True)
-        refless_handle = CommandHandle.from_event(Workspace(refless), event)
-        assert refless_handle.key is None
     finally:
-        await _kill_job_group(job)
+        await _kill_job(pid, pgid)
 
     # Missing both status.json and handle before first attach -> lost.
     gone = CommandHandle(workspace=base_workspace, status_path=str(tmp_path / 'gone' / 'status.json'))
@@ -392,15 +368,15 @@ async def test_probe_failures_timeouts_and_missing_handles_do_not_falsely_report
     )
 
 
-async def test_windows_workspace_alive_probe() -> None:
-    files = {
-        'C:\\work\\job\\status.json': b'{"pid": 42, "exit_code": null}',
-        'C:\\work\\job\\handle': b'42 -',
-        'C:\\work\\job\\wrapper.started': b'133500000000000000\r\n',
-    }
-    alive_backend = _FakeWindowsBackend(files, 'alive')
-    alive_handle = CommandHandle.from_event(
-        Workspace(alive_backend),
+async def test_windows_workspace_delegates_to_job_alive() -> None:
+    pending_backend = _FakeWindowsBackend(
+        {
+            'C:\\work\\job\\status.json': b'{"pid": 42, "exit_code": null}',
+            'C:\\work\\job\\handle': b'42 -',
+        }
+    )
+    pending_handle = CommandHandle.from_event(
+        Workspace(pending_backend),
         CommandFinishedEvent(
             pid=42,
             output_path='C:\\work\\job\\output.log',
@@ -409,28 +385,12 @@ async def test_windows_workspace_alive_probe() -> None:
             truncated=False,
         ),
     )
-    assert await alive_handle.status() == CommandStatus(state='running')
-    assert 'Get-Process -Id 42' in alive_backend.scripts[0]
-    assert '133500000000000000' in alive_backend.scripts[0]
+    assert await pending_handle.status() == CommandStatus(state='running')
 
-    gone_backend = _FakeWindowsBackend(files, 'gone')
+    finished_backend = _FakeWindowsBackend({'C:\\work\\job\\status.json': b'{"pid": 42, "exit_code": 0}'})
+    finished_handle = CommandHandle(workspace=Workspace(finished_backend), status_path='C:\\work\\job\\status.json')
+    assert await finished_handle.status() == CommandStatus(state='finished', exit_code=0)
+
+    gone_backend = _FakeWindowsBackend({})
     gone_handle = CommandHandle(workspace=Workspace(gone_backend), status_path='C:\\work\\job\\status.json')
     assert await gone_handle.status() == CommandStatus(state='lost')
-
-    # Legacy Windows job without wrapper.started falls back to checking the wrapper PID.
-    legacy_files = {
-        'C:\\work\\job\\status.json': b'{"pid": 42, "exit_code": null}',
-        'C:\\work\\job\\handle': b'42 -',
-    }
-    legacy_backend = _FakeWindowsBackend(legacy_files, 'alive')
-    legacy_handle = CommandHandle(workspace=Workspace(legacy_backend), status_path='C:\\work\\job\\status.json')
-    assert await legacy_handle.status() == CommandStatus(state='running')
-    assert "$started = ''" in legacy_backend.scripts[0]
-
-    # Tampered or blank wrapper.started (including Unicode smart quotes) reports unknown without running PowerShell.
-    for bad_started in (b'\xe2\x80\x99; Write-Output injected; #', b'   \r\n'):
-        bad_files = {**legacy_files, 'C:\\work\\job\\wrapper.started': bad_started}
-        bad_backend = _FakeWindowsBackend(bad_files, 'alive')
-        bad_handle = CommandHandle(workspace=Workspace(bad_backend), status_path='C:\\work\\job\\status.json')
-        assert await bad_handle.status() == CommandStatus(state='unknown')
-        assert bad_backend.scripts == []

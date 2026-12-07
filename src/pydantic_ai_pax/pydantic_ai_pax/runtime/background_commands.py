@@ -41,7 +41,7 @@ class _TrackedCommand:
 class BackgroundCommandStore:
     """Process-level registry of conversation-owned detached shell jobs.
 
-    Jobs are keyed per conversation by harness `CommandHandle.key`, isolating unrelated sessions sharing
+    Jobs are keyed per conversation by `(workspace.ref, handle.directory)`, isolating unrelated sessions sharing
     a working directory and deduplicating replays and reattachments without scanning the workspace.
     Finished or lost jobs are dropped immediately, releasing their workspace handles, and conversations
     are cleared on deletion.
@@ -73,12 +73,11 @@ class BackgroundCommandStore:
         workspace carries a stable `WorkspaceRef`). `exit_code=None` never assumes liveness: new entries
         start in `'unknown'` until probed.
         """
-        if workspace is None:
+        if workspace is None or (ref := workspace.ref) is None:
             return False
 
         handle = CommandHandle.from_event(workspace, event)
-        if (key := handle.key) is None:
-            return False
+        key: CommandKey = (ref, handle.directory)
         if event.exit_code is not None:
             return self._record_finished(conversation_id, key)
 

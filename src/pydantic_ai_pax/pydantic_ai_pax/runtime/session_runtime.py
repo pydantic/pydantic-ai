@@ -723,6 +723,7 @@ def create_shell(
         spinners=spinners,
         updates=updates,
     )
+
     def on_switch() -> None:
         shell.plan_mode.reset()
         shell.background_commands.wake()

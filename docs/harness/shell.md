@@ -398,17 +398,13 @@ and await `handle.status()`. It returns a [`CommandStatus`][pydantic_ai_harness.
 whose `state` ([`CommandState`][pydantic_ai_harness.shell.CommandState]) is one of
 `'running'`, `'finished'`, `'lost'`, or `'unknown'`, plus `exit_code` when finished.
 
-`status()` checks `status.json` first, re-reads it if a liveness probe reports the process
-gone to resolve completion races, and returns `'unknown'` when a probe fails, times out, or
-encounters missing or invalid job metadata. When the launcher recorded a wrapper process
-identity (`identity` on POSIX, `wrapper.started` on Windows), the probe compares it against
-the running process; for a job launched without a recorded identity (such as one started
-before identity recording), the probe falls back to checking the PID or process group directly
-(`kill -0` on POSIX, `Get-Process` on Windows), which cannot distinguish a reused PID. On
-Windows, only the wrapper PID is checked, so a command that outlives a killed wrapper reads as
-`'lost'`. `handle.key` returns `(workspace.ref, handle.directory)` when `workspace.ref` is not
-`None`, or `None` otherwise, for deduplicating replays and reattachments across workspaces
-that carry a stable `WorkspaceRef`.
+`status()` delegates to the same status read and liveness check as `check_command`,
+`stop_command`, and `shell`: it reads `status.json` first, checks liveness when `exit_code`
+is still null, re-reads `status.json` after a negative check to resolve completion races, and
+returns `'unknown'` when a probe fails, times out, or encounters missing or invalid job
+metadata. The same liveness limits apply: jobs without a recorded start-time identity fall
+back to `kill -0` on POSIX, and a `'windows'` workspace's jobs count as `'running'` while
+their handle and status files remain without an exit code.
 
 ```python {names="defined"}
 from collections.abc import AsyncIterable
@@ -417,15 +413,15 @@ from pydantic_ai import Agent, AgentStreamEvent, RunContext
 from pydantic_ai.capabilities import LocalWorkspace
 from pydantic_ai_harness.shell import CommandFinishedEvent, CommandHandle, Shell
 
-handles: dict[object, CommandHandle] = {}
+handles: dict[tuple[object, str], CommandHandle] = {}
 
 
 async def track_background(ctx: RunContext[None], events: AsyncIterable[AgentStreamEvent]) -> None:
     async for event in events:
         if isinstance(event, CommandFinishedEvent) and event.exit_code is None:
             handle = CommandHandle.from_event(ctx.workspace, event)
-            if handle.key is not None:
-                handles[handle.key] = handle
+            if ctx.workspace.ref is not None:
+                handles[(ctx.workspace.ref, handle.directory)] = handle
 
 
 agent = Agent(
@@ -438,7 +434,7 @@ async def main() -> None:
     await agent.run('Start a local dev server in the background.', event_stream_handler=track_background)
     for handle in handles.values():
         status = await handle.status()
-        print(handle.job_id, status.state, status.exit_code)
+        print(handle.directory, status.state, status.exit_code)
 ```
 
 ## Working directory
