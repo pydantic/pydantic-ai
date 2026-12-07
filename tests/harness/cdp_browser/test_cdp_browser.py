@@ -1223,7 +1223,6 @@ class TestCDPBrowserProfile:
             'Default': json.dumps({**kept, **reset}),
             'Profile 1': json.dumps(kept),
             'Profile 2': '[]',
-            'Profile 3': '{',
         }
         for name, text in preferences.items():
             (profile / name).mkdir(parents=True)
@@ -1231,6 +1230,8 @@ class TestCDPBrowserProfile:
         (profile / 'Default' / 'Service Worker' / 'Database').mkdir(parents=True)
         (profile / 'Default' / 'Reporting and NEL').write_text('reports')
         (profile / 'Default' / 'Reporting and NEL-journal').symlink_to(tmp_path / 'elsewhere')
+        (profile / 'Default' / 'Network').mkdir()
+        (profile / 'Default' / 'Network' / 'Reporting and NEL').write_text('reports')
         (profile / 'Default' / 'Cookies').write_text('kept')
         (profile / 'Default' / 'Sessions').mkdir()
         (profile / 'Default' / 'Secure Preferences').write_text(json.dumps(reset))
@@ -1242,16 +1243,26 @@ class TestCDPBrowserProfile:
         }
         assert sorted(path.name for path in (profile / 'Default').iterdir()) == [
             'Cookies',
+            'Network',
             'Preferences',
             'Secure Preferences',
             'Sessions',
         ]
+        assert not any((profile / 'Default' / 'Network').iterdir())
         assert json.loads((profile / 'Default' / 'Secure Preferences').read_text()) == {
             'profile': {'content_settings': {}},
             'protocol_handler': {},
         }
-        for name in ('Profile 1', 'Profile 2', 'Profile 3'):
+        for name in ('Profile 1', 'Profile 2'):
             assert (profile / name / 'Preferences').read_text() == preferences[name]
+
+    async def test_a_profile_whose_preferences_cannot_be_read_is_refused(self, chrome: FakeChrome, tmp_path: Path):
+        profile = claimed_profile(tmp_path / 'profile')
+        (profile / 'Default').mkdir()
+        (profile / 'Default' / 'Preferences').write_text('{')
+        with pytest.raises(RuntimeError, match='Preferences is not valid JSON'):
+            await Agent(calls_then_reply(), capabilities=[CDPBrowser(user_data_dir=profile)]).run('hi')
+        assert chrome.launches == []
 
     async def test_a_profile_cdp_browser_did_not_create_is_refused(self, chrome: FakeChrome, tmp_path: Path):
         """Such as a person's own Chrome profile, whose site settings a launch would reset."""

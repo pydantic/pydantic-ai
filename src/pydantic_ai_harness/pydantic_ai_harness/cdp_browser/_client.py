@@ -84,7 +84,7 @@ SITE_STATE = (
 """Preferences reset at each launch on a kept profile: site permissions and their defaults, remembered approvals to open
 desktop apps, and the pages to open at startup."""
 
-STARTUP_STATE = ('Service Worker', 'Download Service', 'Reporting and NEL')
+STARTUP_STATE = ('Service Worker', 'Download Service', 'Reporting and NEL', 'Network/Reporting and NEL')
 """Sub-profile files removed at each launch on a kept profile, since Chrome would send their requests outside the egress
 guard: stored service workers and their Background Fetch jobs, and pending downloads and reports."""
 
@@ -347,11 +347,18 @@ def reset_site_state(profile: Path) -> None:
                 else:
                     state.unlink()
         for path in prefs_files:
-            with suppress(OSError, ValueError):
+            try:
                 prefs: object = json.loads(path.read_text(encoding='utf-8'))
-                dropped = [dict_at(prefs, *keys[:-1]).pop(keys[-1], None) for keys in SITE_STATE]
-                if any(value is not None for value in dropped):
-                    write_replacing(path, json.dumps(prefs))
+            except FileNotFoundError:
+                continue
+            except ValueError:
+                raise RuntimeError(
+                    f'{path} is not valid JSON, so CDPBrowser cannot reset its site settings: remove it, or use '
+                    'another user_data_dir.'
+                ) from None
+            dropped = [dict_at(prefs, *keys[:-1]).pop(keys[-1], None) for keys in SITE_STATE]
+            if any(value is not None for value in dropped):
+                write_replacing(path, json.dumps(prefs))
 
 
 def dict_at(value: object, *keys: str) -> dict[str, object]:
