@@ -2106,7 +2106,7 @@ The user wants you to delete X.\
         """A background call whose task is cancelled before it first runs doesn't leave `tool_calls` over-counted."""
 
         @dataclass
-        class CancelRightAway(AbstractCapability[None]):
+        class CancelRightAway(AbstractCapability[object]):
             """Wraps `BackgroundTools` and cancels the call's work as soon as it is started, before its task runs."""
 
             def get_ordering(self) -> CapabilityOrdering:
@@ -2114,7 +2114,7 @@ The user wants you to delete X.\
 
             async def wrap_tool_execute(
                 self,
-                ctx: RunContext[None],
+                ctx: RunContext[object],
                 *,
                 call: ToolCallPart,
                 tool_def: ToolDefinition,
@@ -2127,7 +2127,7 @@ The user wants you to delete X.\
                 return reply
 
         ran = False
-        agent = Agent(_model_calling('slow'), capabilities=[BackgroundTools[None](), CancelRightAway()])
+        agent = Agent(_model_calling('slow'), capabilities=[BackgroundTools(), CancelRightAway()])
 
         @agent.tool_plain(metadata={'background': True})
         async def slow() -> str:
@@ -2146,9 +2146,9 @@ The user wants you to delete X.\
         replies: list[Any] = []
 
         @dataclass
-        class Delegate(AbstractCapability[None]):
+        class Delegate(AbstractCapability[object]):
             async def before_model_request(
-                self, ctx: RunContext[None], request_context: ModelRequestContext
+                self, ctx: RunContext[object], request_context: ModelRequestContext
             ) -> ModelRequestContext:
                 if not replies:
                     assert ctx.tool_manager is not None
@@ -2163,7 +2163,7 @@ The user wants you to delete X.\
             done = _follow_up_seen(messages, '<tool_result tool_name="delegate"')
             return ModelResponse(parts=[TextPart(content='done' if done else 'waiting')])
 
-        agent = Agent(FunctionModel(model_fn), capabilities=[BackgroundTools[None](), Delegate()])
+        agent = Agent(FunctionModel(model_fn), capabilities=[BackgroundTools(), Delegate()])
 
         @agent.tool_plain(metadata={'background': True})
         async def delegate() -> str:

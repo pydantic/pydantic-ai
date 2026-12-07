@@ -5,13 +5,14 @@ from __future__ import annotations
 import asyncio
 from collections.abc import AsyncIterator
 from datetime import timedelta
+from pathlib import Path
 
 import anyio
 import pytest
 
 try:
     from temporalio import workflow
-    from temporalio.client import Client
+    from temporalio.client import Client, WorkflowHistory
     from temporalio.common import RetryPolicy
     from temporalio.testing import WorkflowEnvironment
     from temporalio.worker import Replayer, Worker
@@ -348,3 +349,35 @@ async def test_result_arriving_during_a_foreground_sibling_gets_its_own_request_
 
     assert replay.replay_failure is None
     assert _tool_calls == 1
+
+
+HISTORIES = Path(__file__).parent / 'histories'
+
+
+@pytest.mark.parametrize(
+    ('workflow_id', 'workflow_cls'),
+    [
+        ('main_background_only', BackgroundToolsWorkflow),
+        ('main_background_with_foreground_sibling', BackgroundToolsSiblingWorkflow),
+    ],
+)
+async def test_histories_recorded_before_the_in_flight_registry_replay(
+    workflow_id: str, workflow_cls: type[BackgroundToolsWorkflow | BackgroundToolsSiblingWorkflow]
+) -> None:
+    """Workflows that started before `BackgroundTools` moved onto `ctx.in_flight` replay on the current code.
+
+    Each history was recorded with the previous `BackgroundTools`, running these workflows and agents: one with only
+    a background call, and one whose background result arrives while a foreground call of the same step still runs.
+    A workflow in flight across the upgrade replays its history on the new code, so the new code must make the same
+    model requests and tool calls, in the same order.
+    """
+    history = WorkflowHistory.from_json(workflow_id, (HISTORIES / f'{workflow_id}.json').read_text())
+    # `debug_mode=True` for the reason given in `test_background_result_survives_temporal_history_replay`.
+    replay = await Replayer(
+        workflows=[workflow_cls],
+        plugins=[PydanticAIPlugin()],
+        workflow_runner=_workflow_runner(),
+        debug_mode=True,
+    ).replay_workflow(history)
+
+    assert replay.replay_failure is None
