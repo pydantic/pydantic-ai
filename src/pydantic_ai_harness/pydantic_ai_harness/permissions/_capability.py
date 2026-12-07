@@ -388,7 +388,7 @@ async def _written_paths(
 async def _cased(workspace: Workspace, root: str, path: str) -> str:
     """`path` under `root` with each existing part named as its folder lists it, as a case-insensitive volume finds it."""
     paths = workspace.paths
-    folder, cased = root, []
+    folder, cased = root, list[str]()
     for part in paths.normpath(path).split(paths.sep):
         try:
             names = [entry.name for entry in await workspace.list_dir(folder)]
