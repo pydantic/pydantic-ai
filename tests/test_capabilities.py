@@ -3342,8 +3342,20 @@ def test_ordering_requires_present():
 
 
 def test_ordering_requires_missing():
+    from pydantic_ai.capabilities._ordering import sort_capabilities
+
     with pytest.raises(UserError, match='`RequiresOutermostCap` requires `OutermostCap`'):
         CombinedCapability([RequiresOutermostCap(), PlainCapA()])
+
+    with pytest.raises(UserError, match='`RequiresOutermostCap` requires `OutermostCap`'):
+        sort_capabilities([RequiresOutermostCap()])
+
+    with pytest.raises(UserError, match='`RequiresOutermostCap` requires `OutermostCap`'):
+        CombinedCapability([RequiresOutermostCap()])
+
+    # A single capability with no missing requirement still passes unchanged.
+    plain = PlainCapA()
+    assert sort_capabilities([plain]) == [plain]
 
 
 def test_ordering_preserves_user_order():

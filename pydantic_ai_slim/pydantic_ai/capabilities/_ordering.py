@@ -23,8 +23,7 @@ def sort_capabilities(
     Raises `UserError` on conflicts (missing requirements, cycles).
     """
     caps = list(capabilities)
-    n = len(caps)
-    if n <= 1:
+    if not caps:
         return caps
 
     cap_leaves: list[list[AbstractCapability[Any]]] = [collect_leaves(cap) for cap in caps]
@@ -32,6 +31,9 @@ def sort_capabilities(
     leaf_types: list[set[type]] = [{type(leaf) for leaf in leaves} for leaves in cap_leaves]
 
     _validate_requires(caps, orderings, leaf_types)
+
+    if len(caps) == 1:
+        return caps
 
     return _topo_sort(caps, orderings, leaf_types, cap_leaves)
 
