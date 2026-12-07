@@ -51,7 +51,7 @@ invisible here.
 """
 
 SKIP = re.compile(r'\btest="skip(?:[ \t]*-[ \t]*(?P<inline>[^"]*))?[^"]*"')
-"""A `test` value that skips the example (the runner skips any value starting with `skip`), with its `skip - <reason>`."""
+"""A `test` value the runner skips (any value starting with `skip`), with its `skip - <reason>`."""
 
 UNEXPLAINED: dict[str, int] = {
     'durable_execution/temporal.md': 20,
@@ -156,12 +156,13 @@ UNEXPLAINED: dict[str, int] = {
 }
 """Pages with `test="skip"` fences that predate the reason rule, with how many each still has.
 
-Only shrink these. A new skip on any page needs a reason comment instead.
+Only shrink these. A new skip on any page needs a reason instead: inline `skip - <reason>`, or a
+comment above the fence.
 """
 
 
 def _unexplained_skips(path: Path) -> list[int]:
-    """The 1-based line numbers of `test="skip"` fences on this page with no reason above them."""
+    """The 1-based line numbers of `test="skip"` fences on this page with no reason."""
     text = path.read_text(encoding='utf-8', errors='replace')
     lines: list[int] = []
     for match in FENCE.finditer(text):
@@ -206,9 +207,9 @@ def test_allowlist_has_no_slack(rel: str) -> None:
     # One assert, so the message branches without leaving a statement that a green run never reaches.
     # The gained case must never advise raising the number: that is the edit this check exists to prevent.
     assert found == allowed, (
-        f'{rel} has gained an unexplained `test="skip"`: {found} now, {allowed} allowed. Give the new one a '
-        'reason comment, or drop its `test="skip"`. Do not raise the number in UNEXPLAINED, which is what '
-        'this check is here to stop.'
+        f'{rel} has gained an unexplained `test="skip"`: {found} now, {allowed} allowed. Give the new one '
+        'a reason (inline `skip - <reason>` or a comment above the fence), or drop its `test="skip"`. '
+        'Do not raise the number in UNEXPLAINED, which is what this check is here to stop.'
         if found > allowed
         else f'{rel} is down to {found} unexplained `test="skip"` fences but UNEXPLAINED still says {allowed}. '
         + ('Remove its entry.' if found == 0 else f'Lower it to {found}.')
