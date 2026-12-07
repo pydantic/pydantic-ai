@@ -1489,11 +1489,12 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
         return tool if isinstance(tool, _RunCodeTool) else None
 
     def _persistent_repl(self, ctx: RunContext[AgentDepsT]) -> PersistentRepl[AgentDepsT] | None:
-        """The run's link to `repl_store`, or `None` without one or under durable execution.
+        """The run's link to `repl_store`, or `None` without one, under durable execution or in a side turn.
 
-        A durable workflow replays its code, so store I/O there would need to be deterministic.
+        A durable workflow replays its code, so store I/O there would need to be deterministic. An ephemeral side turn
+        writes nothing durable, so it gets a fresh REPL that isn't saved.
         """
-        return None if in_durable_execution(ctx) else self._repl
+        return None if in_durable_execution(ctx) or ctx.ephemeral_turn is not None else self._repl
 
     def _capability_id(self, ctx: RunContext[AgentDepsT]) -> str | None:
         """The id `capability` is registered under this run, so `run_code` is attributed to it."""
