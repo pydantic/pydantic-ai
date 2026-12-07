@@ -903,6 +903,8 @@ class TestWriteRules:
             ('cp -rt .pax a', ['.pax/a']),
             ('cp -t', []),
             ('cp a -t', ['a']),
+            ("perl -pi -e 's/a/b/' -t AGENTS.md", ['s/a/b/', 'AGENTS.md']),
+            ('cp a .pax/settings.json # why', None),
             ('printf x | X=/bin/sed tee AGENTS.md', ['AGENTS.md']),
             ('ln -s', []),
             ('cp -- --target-directory=tmp .agents/x', ['.agents/x', '.agents/x/--target-directory=tmp']),

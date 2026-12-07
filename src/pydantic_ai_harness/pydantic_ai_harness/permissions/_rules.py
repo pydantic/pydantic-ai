@@ -384,8 +384,8 @@ _WRITERS = _WRITE_EVERY_OPERAND | _WRITE_DESTINATION | _WRITE_IN_PLACE
 _TARGET_DIRECTORY = re.compile(r'--target-directory(?:=(.*))?|-[A-Za-z]*t(.*)')
 
 
-def _split_options(args: Sequence[str]) -> tuple[list[str], list[str]]:
-    """`args`' options and operands, a `-t` option holding its directory; every argument after `--` is an operand."""
+def _split_options(args: Sequence[str], *, target: bool) -> tuple[list[str], list[str]]:
+    """`args`' options and operands, with `target` a `-t` option holding its directory; all after `--` are operands."""
     options: list[str] = []
     operands: list[str] = []
     words = iter(args)
@@ -394,7 +394,7 @@ def _split_options(args: Sequence[str]) -> tuple[list[str], list[str]]:
             operands += words
         elif not arg.startswith('-'):
             operands.append(arg)
-        elif (match := _TARGET_DIRECTORY.fullmatch(arg)) and not (match[1] or match[2]):
+        elif target and (match := _TARGET_DIRECTORY.fullmatch(arg)) and not (match[1] or match[2]):
             options.append(f'--target-directory={next(words, "")}')
         else:
             options.append(arg)
@@ -416,13 +416,14 @@ def _destinations(options: Sequence[str], operands: Sequence[str]) -> list[str]:
 def shell_write_targets(command: str) -> list[str] | None:
     """Best effort: the files a POSIX command writes, or `None` when it can't tell.
 
-    `None` is for a command too complex or too long to split, or naming its program with a pattern. Otherwise it is
+    `None` is for a command too complex or too long to split, holding a `#`, or naming its program with a pattern. Otherwise it is
     the target of a `>`, `>>` or `>&` redirection, the operands of `tee`, `rm`, `truncate`, `mv`, `ln`, and of
     `sed -i` or `perl -i`, and the destination of `cp`, `install`, `ln` and `mv`: a `-t` directory, or the last
     operand, also joined with each source's name, as for a directory. Scripts, `cd`, and commands that run other
     commands, such as `git apply` or `python x.py`, are not seen through.
     """
-    segments = None if len(command) > _COMMAND_LIMIT else _segments(command)
+    # A `#` may start a comment, which the lexer would read as operands.
+    segments = None if len(command) > _COMMAND_LIMIT or '#' in command else _segments(command)
     if segments is None or _globbed_name(segments):
         return None
     targets: list[str] = []
@@ -439,7 +440,7 @@ def shell_write_targets(command: str) -> list[str] | None:
         if found is None:
             continue
         index, name = found
-        options, operands = _split_options(segment.words[index + 1 :])
+        options, operands = _split_options(segment.words[index + 1 :], target=name in _WRITE_DESTINATION)
         if name in _WRITE_DESTINATION:
             # `mv` empties its sources, and a hard link from `ln` lets a later write reach its source.
             targets += [*(operands if name in ('mv', 'ln') else ()), *_destinations(options, operands)]
