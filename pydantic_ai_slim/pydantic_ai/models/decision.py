@@ -2224,16 +2224,19 @@ def _marked_rubric(prop: dict[str, Any], options: dict[Any, str | None] | None) 
     on a described whole-number field does too. Whole numbers without those bounds are a pick-one, and so are bounded
     ones that are not all described: `{'enum': [1, 2, 3], 'minimum': 1, 'maximum': 3}` is a common way to write a
     bounded choice by hand, in a tool's parameters from MCP or AG-UI as much as anywhere, and it says nothing a rubric
-    needs about its levels. `Rubric()` and `UseAsRubric` refuse to build a rubric with a level left undescribed. A
+    needs about its levels. `Rubric()` and `UseAsRubric` refuse to build a rubric with a level left undescribed, and
+    one with a gap or a single level, so a described set of that shape was written by hand and stays a pick-one. A
     `type: number` field that also allows the range between its lowest and highest level is a rubric whose value is
     the position between the levels, `Annotated[float, MyRubric]`.
     """
+    if not (options and _whole_numbers(options) and all(options.values())):
+        return False
+    levels = sorted(options)
     return (
-        bool(options)
-        and _whole_numbers(options)
-        and all(options.values())
-        and prop.get('minimum') == min(options)
-        and prop.get('maximum') == max(options)
+        len(levels) >= 2
+        and levels[-1] - levels[0] + 1 == len(levels)
+        and prop.get('minimum') == levels[0]
+        and prop.get('maximum') == levels[-1]
     )
 
 
@@ -2242,19 +2245,12 @@ def _rubric(name: str, prop: dict[str, Any], options: dict[Any, str | None], lim
 
     A rubric is marked as one, and a marked rubric the model cannot score is an error, not a pick-one: the field was
     said to be ordered levels, and asking it as unrelated labels would answer a different question than the one
-    written. It needs two or more levels, from its lowest number to its highest without a gap, and no more of them
-    than the model scores against. Every one is described, or it would not be marked.
+    written. A marked rubric is two or more described levels without a gap, so the only way the model cannot score it
+    is having more levels than the model scores against.
     """
     if not _marked_rubric(prop, options):
         return _inferred_rubric(options, limits)
     levels = sorted(options)
-    if levels[-1] - levels[0] + 1 != len(levels):
-        raise UserError(
-            f'Output field {name!r} is a rubric, but its levels {levels} have a gap: a rubric is whole numbers '
-            'with none missing between the lowest and the highest.'
-        )
-    if len(levels) < 2:
-        raise UserError(f'Output field {name!r} is a rubric, but it has one level: a rubric needs at least two.')
     if limits.score_levels is not None and len(levels) > limits.score_levels:
         raise UserError(
             f'Output field {name!r} is a rubric of {len(levels)} levels, and this model scores at most '
