@@ -28,7 +28,16 @@ __all__ = 'InstrumentedTranscriptionModel', 'instrument_transcription_model'
 _SHARED_NON_CONTENT_SETTINGS = frozenset({'languages', 'timestamps', 'diarize', 'timeout'})
 """Shared `TranscriptionSettings` keys known to carry no user/transcript content."""
 
-_SHARED_SECRET_SETTINGS = frozenset({'extra_headers', 'extra_body', 'extra_query'})
+_SHARED_SECRET_SETTINGS = frozenset(
+    {
+        'extra_headers',
+        'extra_body',
+        'extra_query',
+        'assemblyai_webhook_url',
+        'assemblyai_webhook_auth_header_name',
+        'assemblyai_webhook_auth_header_value',
+    }
+)
 """Shared `TranscriptionSettings` keys that may carry credentials or tokens and are always stripped."""
 
 

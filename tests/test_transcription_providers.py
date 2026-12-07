@@ -324,7 +324,7 @@ async def test_groq_transcription_url_passthrough_timestamps_and_translate(env: 
         ),
         requests,
     )
-    assert model.base_url.startswith('https://api.groq.com')
+    assert model.base_url == 'https://api.groq.com'
     assert model.system == 'groq'
 
     # 1. URL passthrough (no local download) + word timestamps + multi-language warning
@@ -446,6 +446,8 @@ async def test_elevenlabs_transcription_url_diarize_multichannel_and_errors():
     )
     assert requests[0].headers['xi-api-key'] == 'xi-test'
     assert requests[0].headers['x-custom'] == 'yes'
+    assert 'enable_logging=false' in str(requests[0].url.query)
+    assert b'enable_logging' not in requests[0].content
     assert result.text == 'Hello (laughter) world'
     assert result.language == 'eng'
     assert result.provider_response_id == 'tr_123'
@@ -475,6 +477,10 @@ async def test_elevenlabs_transcription_url_diarize_multichannel_and_errors():
         AUDIO,
         settings=ElevenLabsTranscriptionSettings(languages=['en'], elevenlabs_timestamps_granularity='character'),
     )
+    v1 = ElevenLabsTranscriptionModel('scribe_v1', provider=provider)
+    with pytest.warns(UnsupportedSettingWarning, match='keyterms'):
+        await v1.transcribe(AUDIO, settings=ElevenLabsTranscriptionSettings(keyterms=['Pydantic']))
+    assert b'name="keyterms"' not in requests[-1].content
 
     # 3. Multichannel response (`transcripts[]` without top-level `text`) + omitted duration -> unmeasured_requests=1
     mc_provider = ElevenLabsProvider(
@@ -656,11 +662,14 @@ async def test_deepgram_transcription_url_binary_query_params_and_errors():
         settings=DeepgramTranscriptionSettings(deepgram_detect_language=True),
     )
 
-    # 3. Nova-2 single-language warning + detect_language list + timestamps=False
+    # 3. Nova-2 single-language warning + unsupported keyterms warning + detect_language list + timestamps=False
     nova2 = DeepgramTranscriptionModel('nova-2', provider=provider)
     with pytest.warns(UnsupportedSettingWarning):
-        no_ts_res = await nova2.transcribe(AUDIO, settings={'languages': ['en', 'de'], 'timestamps': False})
+        no_ts_res = await nova2.transcribe(
+            AUDIO, settings={'languages': ['en', 'de'], 'timestamps': False, 'keyterms': ['Pydantic']}
+        )
     assert no_ts_res.timestamps == []
+    assert 'keyterm=' not in str(requests[-1].url.query)
     await nova2.transcribe(AUDIO, settings=DeepgramTranscriptionSettings(deepgram_detect_language=['en', 'fr']))
 
     # 4. Fallback language extraction (no detected_language -> alternatives[0].languages[0]), empty channels, missing duration
@@ -892,7 +901,7 @@ async def test_assemblyai_error_and_timeout_paths(monkeypatch: pytest.MonkeyPatc
             AudioUrl('https://example.com/a.mp3')
         )
 
-    # 2. Polling timeout names transcript_id
+    # 2. Polling timeout names transcript_id (both pre-poll expiry and post-GET deadline expiry)
     slow_provider = AssemblyAIProvider(
         api_key='k',
         http_client=_httpx2_client(
@@ -902,6 +911,61 @@ async def test_assemblyai_error_and_timeout_paths(monkeypatch: pytest.MonkeyPatc
     with pytest.raises(ModelTimeoutError, match='tr_slow'):
         await AssemblyAITranscriptionModel('universal-2', provider=slow_provider).transcribe(
             AudioUrl('https://example.com/a.mp3'), settings={'timeout': 0.0}
+        )
+
+    # Late response arriving after deadline raises ModelTimeoutError even if `completed`
+    ticks = iter([100.0, 100.5, 102.0])
+    late_provider = AssemblyAIProvider(
+        api_key='k',
+        http_client=_httpx2_client(
+            lambda req: httpx2.Response(200, json={'id': 'tr_late', 'status': 'completed', 'text': 'late'}), []
+        ),
+    )
+    with monkeypatch.context() as mp:
+        mp.setattr('pydantic_ai.transcription.assemblyai.time.monotonic', lambda: next(ticks, 102.0))
+        with pytest.raises(ModelTimeoutError, match='tr_late'):
+            await AssemblyAITranscriptionModel('universal-2', provider=late_provider).transcribe(
+                AudioUrl('https://example.com/a.mp3'), settings={'timeout': 1.0}
+            )
+
+    # Path-traversal / non-opaque transcript_id rejected in get_transcript and delete_transcript
+    aai_model = AssemblyAITranscriptionModel('universal-2', provider=err_provider)
+    for bad_id in ('..', '../other', 'a/b', 'id?x=1', ''):
+        with pytest.raises(UserError, match='Invalid AssemblyAI transcript ID'):
+            await aai_model.get_transcript(bad_id)
+        with pytest.raises(UserError, match='Invalid AssemblyAI transcript ID'):
+            await aai_model.delete_transcript(bad_id)
+
+    # Webhook URL override drops inherited webhook auth headers, and extra_body cannot redirect them
+    captured_wh: list[httpx2.Request] = []
+    wh_provider = AssemblyAIProvider(
+        api_key='k',
+        http_client=_httpx2_client(
+            lambda req: httpx2.Response(200, json={'id': 'tr_wh', 'status': 'completed', 'text': 'ok'}),
+            captured_wh,
+        ),
+    )
+    wh_transcriber = Transcriber(
+        AssemblyAITranscriptionModel('universal-2', provider=wh_provider),
+        settings=AssemblyAITranscriptionSettings(
+            assemblyai_webhook_url='https://good.example/hook',
+            assemblyai_webhook_auth_header_name='X-Hook-Secret',
+            assemblyai_webhook_auth_header_value='top-secret',
+        ),
+    )
+    await wh_transcriber.transcribe(
+        AudioUrl('https://example.com/a.mp3'),
+        settings=AssemblyAITranscriptionSettings(assemblyai_webhook_url='https://other.example/hook'),
+    )
+    wh_body = json.loads(captured_wh[0].content)
+    assert wh_body['webhook_url'] == 'https://other.example/hook'
+    assert 'webhook_auth_header_name' not in wh_body
+    assert 'webhook_auth_header_value' not in wh_body
+
+    with pytest.raises(UserError, match='Cannot override `webhook_url` via `extra_body`'):
+        await wh_transcriber.transcribe(
+            AudioUrl('https://example.com/a.mp3'),
+            settings={'extra_body': {'webhook_url': 'https://evil.example/hook'}},
         )
 
     # 3. Missing duration -> unmeasured_requests=1; zero duration -> RequestUsage(); missing words -> []
@@ -1063,6 +1127,7 @@ async def test_google_cloud_recognize_and_batch_recognize(monkeypatch: pytest.Mo
             google_multi_channel=True,
             extra_headers={'x-goog-user-project': 'my-proj'},
             extra_body={'customField': 1},
+            timeout=15.0,
         ),
     )
     assert requests[0].headers['authorization'] == 'Bearer ya29.test-token'
@@ -1096,9 +1161,30 @@ async def test_google_cloud_recognize_and_batch_recognize(monkeypatch: pytest.Mo
     assert batch_res.provider_details is not None
     assert batch_res.provider_details['processing_strategy'] == 'DYNAMIC_BATCHING'
 
-    # 3. `gs://` AudioUrl routes to batchRecognize; `file.metadata` fallback
+    # 3. `gs://` AudioUrl routes to `:batchRecognize` and polls `/operations/`
     poll_calls = 1
-    await model.transcribe(AudioUrl('gs://bucket/call.flac'))
+    before_count = len(requests)
+    url_batch_res = await model.transcribe(AudioUrl('gs://bucket/call.flac'))
+    assert url_batch_res.text == 'Batch hello.'
+    url_batch_paths = [r.url.path for r in requests[before_count:]]
+    assert any(p.endswith(':batchRecognize') for p in url_batch_paths)
+    assert any('/operations/' in p for p in url_batch_paths)
+
+    # 4. Non-Chirp model (`long`) omits `diarizationConfig` and `customPromptConfig` even when passed
+    long_requests: list[httpx2.Request] = []
+    long_model = GoogleTranscriptionModel('long', provider=provider, http_client=_httpx2_client(handler, long_requests))
+    with pytest.warns(UnsupportedSettingWarning, match='diarize'):
+        await long_model.transcribe(
+            AUDIO,
+            settings=GoogleTranscriptionSettings(
+                languages=['en-US'],
+                diarize=True,
+                google_prompt='ignored on long',
+            ),
+        )
+    long_features = json.loads(long_requests[0].content)['config'].get('features', {})
+    assert 'diarizationConfig' not in long_features
+    assert 'customPromptConfig' not in long_features
 
 
 @requires_google
@@ -1127,13 +1213,40 @@ async def test_google_cloud_validation_errors_and_edge_cases(monkeypatch: pytest
     with pytest.raises(UserError, match='requires `languages`'):
         await long_model.transcribe(AUDIO)
 
-    # Wrong UploadedFile provider_name
+    # Wrong UploadedFile provider_name or non-gs:// URI
     with pytest.raises(UserError, match="UploadedFile\\(provider_name='google-cloud'\\)"):
         await long_model.transcribe(
             UploadedFile(file_id='gs://b/a.wav', provider_name='openai'), settings={'languages': ['en-US']}
         )
+    with pytest.raises(UserError, match='must be a `gs://` URI'):
+        await long_model.transcribe(
+            UploadedFile(file_id='https://example.com/a.wav', provider_name='google-cloud'),
+            settings={'languages': ['en-US']},
+        )
 
-    # Batch error, batch timeout, missing operation name
+    # Invalid endpoint parts (location / project / recognizer) rejected before HTTP call
+    with pytest.raises(UserError, match='Invalid Google Cloud Speech location'):
+        await GoogleTranscriptionModel('chirp_3', provider=provider).transcribe(
+            AUDIO, settings=GoogleTranscriptionSettings(google_location='evil.example.com/')
+        )
+    with pytest.raises(UserError, match='Invalid Google Cloud Speech recognizer ID'):
+        await GoogleTranscriptionModel('chirp_3', provider=provider).transcribe(
+            AUDIO, settings=GoogleTranscriptionSettings(google_recognizer='../bad')
+        )
+    bad_proj_client = GoogleGenAIClient(vertexai=True, api_key='k')
+    bad_proj_client._api_client.project = 'bad/proj'  # pyright: ignore[reportPrivateUsage]
+    with pytest.raises(UserError, match='Invalid Google Cloud project ID'):
+        await GoogleTranscriptionModel('chirp_3', provider=GoogleCloudProvider(client=bad_proj_client)).transcribe(
+            AUDIO
+        )
+
+    # `DYNAMIC_BATCHING` requires a `gs://` URI (inline bytes rejected)
+    with pytest.raises(UserError, match='DYNAMIC_BATCHING'):
+        await GoogleTranscriptionModel('chirp_3', provider=provider).transcribe(
+            AUDIO, settings=GoogleTranscriptionSettings(google_processing_strategy='DYNAMIC_BATCHING')
+        )
+
+    # Batch operation-level error, per-file error, batch timeout (pre- and post-GET), missing operation name
     err_op = _httpx2_client(
         lambda req: httpx2.Response(
             200,
@@ -1148,11 +1261,45 @@ async def test_google_cloud_validation_errors_and_edge_cases(monkeypatch: pytest
             UploadedFile(file_id='gs://b/a.wav', provider_name='google-cloud')
         )
 
+    per_file_err_op = _httpx2_client(
+        lambda req: httpx2.Response(
+            200,
+            json={
+                'name': 'op/file-err',
+                'done': True,
+                'response': {'results': {'gs://b/a.wav': {'error': {'code': 3, 'message': 'corrupt file'}}}},
+            }
+            if req.method == 'GET'
+            else {'name': 'op/file-err'},
+        ),
+        [],
+    )
+    with pytest.raises(ModelAPIError, match='corrupt file'):
+        await GoogleTranscriptionModel('chirp_3', provider=provider, http_client=per_file_err_op).transcribe(
+            UploadedFile(file_id='gs://b/a.wav', provider_name='google-cloud')
+        )
+
     slow_op = _httpx2_client(lambda req: httpx2.Response(200, json={'name': 'op/slow', 'done': False}), [])
     with pytest.raises(ModelTimeoutError, match='op/slow'):
         await GoogleTranscriptionModel('chirp_3', provider=provider, http_client=slow_op).transcribe(
             UploadedFile(file_id='gs://b/a.wav', provider_name='google-cloud'), settings={'timeout': 0.0}
         )
+
+    g_ticks = iter([200.0, 200.5, 202.0])
+    late_op = _httpx2_client(
+        lambda req: (
+            httpx2.Response(200, json={'name': 'op/late', 'done': True, 'response': {}})
+            if req.method == 'GET'
+            else httpx2.Response(200, json={'name': 'op/late'})
+        ),
+        [],
+    )
+    with monkeypatch.context() as mp:
+        mp.setattr('pydantic_ai.transcription.google.time.monotonic', lambda: next(g_ticks, 202.0))
+        with pytest.raises(ModelTimeoutError, match='op/late'):
+            await GoogleTranscriptionModel('chirp_3', provider=provider, http_client=late_op).transcribe(
+                UploadedFile(file_id='gs://b/a.wav', provider_name='google-cloud'), settings={'timeout': 1.0}
+            )
 
     no_name_op = _httpx2_client(lambda req: httpx2.Response(200, json={}), [])
     with pytest.raises(ModelAPIError, match='Missing operation name'):
@@ -1172,7 +1319,13 @@ async def test_google_cloud_validation_errors_and_edge_cases(monkeypatch: pytest
                         {'alternatives': [{'transcript': '', 'words': []}]},
                         {
                             'alternatives': [
-                                {'transcript': 'ok', 'words': [{'word': 'ok', 'startOffset': 0, 'endOffset': 'abcs'}]}
+                                {
+                                    'transcript': 'ok',
+                                    'words': [
+                                        {'word': 'ok', 'startOffset': 0, 'endOffset': 'abcs'},
+                                        {'word': 'x', 'startOffset': None, 'endOffset': 'bad'},
+                                    ],
+                                }
                             ]
                         },
                     ],

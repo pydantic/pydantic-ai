@@ -236,6 +236,11 @@ Inline audio bytes are sent to `:recognize`; `gs://` URIs (via `AudioUrl`, `Vide
 resulting long-running operation. `chirp_3` and `chirp_2` default to automatic language detection when `languages` is
 omitted; legacy models (`long`, `short`) require explicit BCP-47 `languages` such as `['en-US']`.
 
+!!! warning "Cloud Storage authorization"
+    `gs://` URIs are read server-side using your Google Cloud project's service agent credentials. Validate and
+    authorize any caller-supplied `gs://` URI before submitting it — see
+    [user-side download vs. direct file URL](input.md#user-side-download-vs-direct-file-url).
+
 ## Settings
 
 [`TranscriptionSettings`][pydantic_ai.transcription.TranscriptionSettings] holds the settings shared across providers:
@@ -384,10 +389,10 @@ Each call opens a span named `transcription {model}` carrying `gen_ai.operation.
 operation name: the OpenTelemetry GenAI conventions enumerate no value for speech-to-text. When
 [`include_content`][pydantic_ai.models.instrumented.InstrumentationSettings] is disabled, the transcript is omitted and
 only settings listed in the shared allowlist (`languages`, `timestamps`, `diarize`, `timeout`) or the model profile's
-`non_content_settings` are recorded. Settings listed in `profile['secret_settings']` (such as webhook auth headers) as
-well as audio bytes, request URLs, `extra_headers`, `extra_body`, and `extra_query` are excluded from transcription span
-attributes even when `include_content` is enabled; an uncaught error's message (such as a failed URL download) is
-recorded only when `include_content` is enabled.
+`non_content_settings` are recorded. Settings listed in `profile['secret_settings']` or the shared secret denylist (such as webhook URLs and webhook auth
+headers), as well as audio bytes, request URLs, `extra_headers`, `extra_body`, and `extra_query`, are excluded from
+transcription span attributes even when `include_content` is enabled; an uncaught error's message (such as a failed URL
+download) is recorded only when `include_content` is enabled.
 
 See the [Debugging and Monitoring guide](logfire.md) for more details on using Logfire with Pydantic AI.
 

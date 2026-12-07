@@ -16,6 +16,7 @@ from pydantic_ai.usage import RequestUsage
 
 from ._helpers import (
     download_audio_bytes,
+    merge_extra_query,
     normalize_media_type,
     warn_dropped_languages,
     warn_unsupported_common_settings,
@@ -178,15 +179,18 @@ class ElevenLabsTranscriptionModel(TranscriptionModel):
         if extra_headers := settings.get('extra_headers'):
             headers.update(extra_headers)
 
+        params = _build_query_params(settings)
         timeout = settings.get('timeout')
         url = f'{self.base_url}/v1/speech-to-text'
         try:
             if timeout is not None:
                 response = await self._provider.client.post(
-                    url, headers=headers, data=form_fields, files=files, timeout=timeout
+                    url, headers=headers, params=params, data=form_fields, files=files, timeout=timeout
                 )
             else:
-                response = await self._provider.client.post(url, headers=headers, data=form_fields, files=files)
+                response = await self._provider.client.post(
+                    url, headers=headers, params=params, data=form_fields, files=files
+                )
         except httpx2.HTTPStatusError as e:
             raise _model_errors.transport_status_error(self.model_name, e.response) from e
         except httpx2.TransportError as e:
@@ -225,6 +229,14 @@ class ElevenLabsTranscriptionModel(TranscriptionModel):
             provider_response_id=response_id if isinstance(response_id, str) else None,
             provider_details=provider_details or None,
         )
+
+
+def _build_query_params(settings: ElevenLabsTranscriptionSettings) -> tuple[tuple[str, str], ...] | None:
+    query_params: list[tuple[str, str]] = []
+    if isinstance((enable_logging := settings.get('elevenlabs_enable_logging')), bool):
+        query_params.append(('enable_logging', 'true' if enable_logging else 'false'))
+    query_params = merge_extra_query(query_params, settings.get('extra_query'))
+    return tuple(query_params) if query_params else None
 
 
 def _extract_channel_payload(
@@ -304,7 +316,6 @@ def _append_optional_fields(fields: dict[str, str | list[str]], settings: Eleven
     bool_map = (
         ('elevenlabs_tag_audio_events', 'tag_audio_events'),
         ('elevenlabs_use_multi_channel', 'use_multi_channel'),
-        ('elevenlabs_enable_logging', 'enable_logging'),
     )
     fields.update(
         {wire: 'true' if val else 'false' for key, wire in bool_map if isinstance((val := settings.get(key)), bool)}

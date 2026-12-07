@@ -1261,6 +1261,31 @@ async def test_instrumentation_records_token_metrics(capfire: CaptureLogfire):
     } == {'input': 50, 'output': 2}
 
 
+@pytest.mark.skipif(not logfire_imports_successful(), reason='logfire not installed')
+async def test_instrumentation_strips_webhook_secrets_across_models(capfire: CaptureLogfire):
+    """Webhook URLs and auth headers are stripped from spans even with `include_content=True` and another model."""
+    transcriber = Transcriber(
+        TestTranscriptionModel(text='ok'),
+        settings=cast(
+            TranscriptionSettings,
+            {
+                'languages': ['en'],
+                'assemblyai_webhook_url': 'https://hook.example/cb?token=secret',
+                'assemblyai_webhook_auth_header_name': 'X-Secret',
+                'assemblyai_webhook_auth_header_value': 'super-secret',
+            },
+        ),
+        instrument=InstrumentationSettings(include_content=True),
+    )
+    await transcriber.transcribe(AUDIO)
+
+    span = capfire.exporter.exported_spans_as_dict()[0]
+    recorded = span['attributes'].get('model_request_parameters', '')
+    assert 'super-secret' not in str(recorded)
+    assert 'hook.example' not in str(recorded)
+    assert 'X-Secret' not in str(recorded)
+
+
 @requires_openai
 @pytest.mark.vcr
 async def test_openai_gpt_transcribe_vcr(openai_api_key: str, audio_content: BinaryContent):

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 import time
 from dataclasses import dataclass, field
 from typing import Any, Literal, cast
@@ -34,6 +35,8 @@ LatestAssemblyAITranscriptionModelNames = Literal[
 AssemblyAITranscriptionModelName = str | LatestAssemblyAITranscriptionModelNames
 """Possible AssemblyAI transcription model names."""
 
+_TRANSCRIPT_ID_RE = re.compile(r'^[A-Za-z0-9_-]+$')
+
 _ASSEMBLYAI_NON_CONTENT_SETTINGS = frozenset(
     {
         'assemblyai_fallback_models',
@@ -44,12 +47,16 @@ _ASSEMBLYAI_NON_CONTENT_SETTINGS = frozenset(
         'assemblyai_redact_pii_policies',
         'assemblyai_poll_interval',
         'assemblyai_delete_after_transcribe',
-        'assemblyai_webhook_url',
-        'assemblyai_webhook_auth_header_name',
     }
 )
 
-_ASSEMBLYAI_SECRET_SETTINGS = frozenset({'assemblyai_webhook_auth_header_value'})
+_ASSEMBLYAI_SECRET_SETTINGS = frozenset(
+    {
+        'assemblyai_webhook_url',
+        'assemblyai_webhook_auth_header_name',
+        'assemblyai_webhook_auth_header_value',
+    }
+)
 
 
 class AssemblyAITranscriptionSettings(TranscriptionSettings, total=False):
@@ -169,52 +176,81 @@ class AssemblyAITranscriptionModel(TranscriptionModel):
         warn_unsupported_common_settings(self.model_name, typed_settings, profile)
 
         headers = self._headers(typed_settings)
-        audio_url = await self._resolve_audio_url(audio, headers)
+        timeout = typed_settings.get('timeout')
+        audio_url = await self._resolve_audio_url(audio, headers, timeout=timeout)
         body = _build_submit_body(self.model_name, audio_url, typed_settings, profile)
-        payload = await self._request_json('POST', f'{self.base_url}/v2/transcript', headers=headers, json_body=body)
+        payload = await self._request_json(
+            'POST', f'{self.base_url}/v2/transcript', headers=headers, json_body=body, timeout=timeout
+        )
         transcript_id = payload.get('id')
         if not isinstance(transcript_id, str) or not transcript_id:
             raise ModelAPIError(model_name=self.model_name, message=f'Missing transcript id in response: {payload!r}')
         return transcript_id
 
     async def get_transcript(
-        self, transcript_id: str, *, extra_headers: dict[str, str] | None = None
+        self,
+        transcript_id: str,
+        *,
+        extra_headers: dict[str, str] | None = None,
+        timeout: float | None = None,
     ) -> dict[str, Any]:
         """Fetch the raw transcript job payload for `transcript_id`."""
+        _validate_transcript_id(transcript_id)
         headers = self._headers({'extra_headers': extra_headers} if extra_headers else {})
-        return await self._request_json('GET', f'{self.base_url}/v2/transcript/{transcript_id}', headers=headers)
+        return await self._request_json(
+            'GET', f'{self.base_url}/v2/transcript/{transcript_id}', headers=headers, timeout=timeout
+        )
 
-    async def delete_transcript(self, transcript_id: str, *, extra_headers: dict[str, str] | None = None) -> None:
+    async def delete_transcript(
+        self,
+        transcript_id: str,
+        *,
+        extra_headers: dict[str, str] | None = None,
+        timeout: float | None = None,
+    ) -> None:
         """Delete a completed transcript and any temporary upload from AssemblyAI."""
+        _validate_transcript_id(transcript_id)
         headers = self._headers({'extra_headers': extra_headers} if extra_headers else {})
-        await self._request_json('DELETE', f'{self.base_url}/v2/transcript/{transcript_id}', headers=headers)
+        await self._request_json(
+            'DELETE', f'{self.base_url}/v2/transcript/{transcript_id}', headers=headers, timeout=timeout
+        )
 
     async def transcribe(
         self, audio: TranscriptionInput, *, settings: TranscriptionSettings | None = None
     ) -> TranscriptionResult:
         """Submit and poll an AssemblyAI transcription job until completion."""
         typed_settings = cast(AssemblyAITranscriptionSettings, self.prepare_transcribe(audio, settings))
-        transcript_id = await self.submit(audio, settings=typed_settings)
-        poll_interval = typed_settings.get('assemblyai_poll_interval', 3.0)
         timeout = typed_settings.get('timeout')
         deadline = time.monotonic() + timeout if timeout is not None else None
-        extra_headers = typed_settings.get('extra_headers')
+        transcript_id = await self.submit(audio, settings=typed_settings)
+        payload = await self._poll_transcript(transcript_id, typed_settings, deadline=deadline)
+        if typed_settings.get('assemblyai_delete_after_transcribe'):
+            await self.delete_transcript(transcript_id, extra_headers=typed_settings.get('extra_headers'))
+        return self._map_response(payload, typed_settings)
 
+    async def _poll_transcript(
+        self,
+        transcript_id: str,
+        settings: AssemblyAITranscriptionSettings,
+        *,
+        deadline: float | None,
+    ) -> dict[str, Any]:
+        poll_interval = settings.get('assemblyai_poll_interval', 3.0)
+        extra_headers = settings.get('extra_headers')
         while True:
-            payload = await self.get_transcript(transcript_id, extra_headers=extra_headers)
-            status = payload.get('status')
-            if status == 'completed':
-                if typed_settings.get('assemblyai_delete_after_transcribe'):
-                    await self.delete_transcript(transcript_id, extra_headers=extra_headers)
-                return self._map_response(payload, typed_settings)
-            if status == 'error':
-                error_msg = payload.get('error') or 'AssemblyAI transcription failed'
-                raise ModelAPIError(model_name=self.model_name, message=str(error_msg))
+            remaining = _remaining_timeout(deadline, self.model_name, f'AssemblyAI transcript {transcript_id!r}')
+            payload = await self.get_transcript(transcript_id, extra_headers=extra_headers, timeout=remaining)
             if deadline is not None and time.monotonic() >= deadline:
                 raise ModelTimeoutError(
                     model_name=self.model_name,
                     message=f'Timed out waiting for AssemblyAI transcript {transcript_id!r}',
                 )
+            status = payload.get('status')
+            if status == 'completed':
+                return payload
+            if status == 'error':
+                error_msg = payload.get('error') or 'AssemblyAI transcription failed'
+                raise ModelAPIError(model_name=self.model_name, message=str(error_msg))
             sleep_for = poll_interval if deadline is None else min(poll_interval, max(0.0, deadline - time.monotonic()))
             await anyio.sleep(sleep_for)
 
@@ -224,7 +260,9 @@ class AssemblyAITranscriptionModel(TranscriptionModel):
             headers.update(extra_headers)
         return headers
 
-    async def _resolve_audio_url(self, audio: TranscriptionInput, headers: dict[str, str]) -> str:
+    async def _resolve_audio_url(
+        self, audio: TranscriptionInput, headers: dict[str, str], *, timeout: float | None = None
+    ) -> str:
         if isinstance(audio, UploadedFile):
             if audio.provider_name != 'assemblyai':
                 raise UserError(
@@ -236,7 +274,9 @@ class AssemblyAITranscriptionModel(TranscriptionModel):
             return audio.url
         data, _ = await download_audio_bytes(audio)
         upload_headers = {**headers, 'Content-Type': 'application/octet-stream'}
-        uploaded = await self._request_json('POST', f'{self.base_url}/v2/upload', headers=upload_headers, content=data)
+        uploaded = await self._request_json(
+            'POST', f'{self.base_url}/v2/upload', headers=upload_headers, content=data, timeout=timeout
+        )
         upload_url = uploaded.get('upload_url')
         if not isinstance(upload_url, str) or not upload_url:
             raise ModelAPIError(model_name=self.model_name, message=f'Missing upload_url in response: {uploaded!r}')
@@ -250,11 +290,17 @@ class AssemblyAITranscriptionModel(TranscriptionModel):
         headers: dict[str, str],
         json_body: dict[str, Any] | None = None,
         content: bytes | None = None,
+        timeout: float | None = None,
     ) -> dict[str, Any]:
         try:
-            response = await self._provider.client.request(
-                method, url, headers=headers, json=json_body, content=content
-            )
+            if timeout is not None:
+                response = await self._provider.client.request(
+                    method, url, headers=headers, json=json_body, content=content, timeout=timeout
+                )
+            else:
+                response = await self._provider.client.request(
+                    method, url, headers=headers, json=json_body, content=content
+                )
         except httpx2.HTTPStatusError as e:
             raise _model_errors.transport_status_error(self.model_name, e.response) from e
         except httpx2.TransportError as e:
@@ -296,6 +342,20 @@ class AssemblyAITranscriptionModel(TranscriptionModel):
         )
 
 
+def _validate_transcript_id(transcript_id: str) -> None:
+    if not _TRANSCRIPT_ID_RE.fullmatch(transcript_id):
+        raise UserError(f'Invalid AssemblyAI transcript ID {transcript_id!r}.')
+
+
+def _remaining_timeout(deadline: float | None, model_name: str, label: str) -> float | None:
+    if deadline is None:
+        return None
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise ModelTimeoutError(model_name=model_name, message=f'Timed out waiting for {label}')
+    return remaining
+
+
 def _build_submit_body(
     model_name: str,
     audio_url: str,
@@ -310,7 +370,17 @@ def _build_submit_body(
     _apply_language_body(body, model_name, settings, profile)
     _apply_feature_body(body, settings)
     if isinstance(extra_body := settings.get('extra_body'), dict):
-        body.update(cast(dict[str, Any], extra_body))
+        extra = cast(dict[str, Any], extra_body)
+        if (
+            'webhook_url' in extra
+            and extra['webhook_url'] != settings.get('assemblyai_webhook_url')
+            and ('webhook_auth_header_value' in body or 'webhook_auth_header_name' in body)
+            and 'webhook_auth_header_value' not in extra
+        ):
+            raise UserError(
+                'Cannot override `webhook_url` via `extra_body` while inheriting `assemblyai_webhook_auth_header_*`.'
+            )
+        body.update(extra)
     return body
 
 

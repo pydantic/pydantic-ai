@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import re
 import time
 from dataclasses import dataclass, field
 from typing import Any, Literal, cast
@@ -41,6 +42,10 @@ LatestGoogleTranscriptionModelNames = Literal[
 
 GoogleTranscriptionModelName = str | LatestGoogleTranscriptionModelNames
 """Possible Google Cloud Speech-to-Text v2 model names."""
+
+_LOCATION_RE = re.compile(r'^[a-z0-9-]+$')
+_PROJECT_RE = re.compile(r'^[a-z0-9][a-z0-9.:-]*$')
+_RECOGNIZER_RE = re.compile(r'^[A-Za-z0-9_-]+$')
 
 _GOOGLE_NON_CONTENT_SETTINGS = frozenset(
     {
@@ -188,6 +193,7 @@ class GoogleTranscriptionModel(TranscriptionModel):
             )
         location = typed_settings.get('google_location') or self._provider.location or 'us'
         recognizer = typed_settings.get('google_recognizer', '_')
+        _validate_google_endpoint_parts(project, location, recognizer)
         base_url = f'https://{location}-speech.googleapis.com/v2'
         recognizer_path = f'projects/{project}/locations/{location}/recognizers/{recognizer}'
 
@@ -202,7 +208,6 @@ class GoogleTranscriptionModel(TranscriptionModel):
                 recognizer_path=recognizer_path,
                 config=config,
                 gcs_uri=gcs_uri,
-                raw_bytes=raw_bytes,
                 headers=headers,
                 settings=typed_settings,
             )
@@ -212,7 +217,11 @@ class GoogleTranscriptionModel(TranscriptionModel):
         if isinstance(extra_body := typed_settings.get('extra_body'), dict):
             body.update(cast(dict[str, Any], extra_body))
         payload = await self._request_json(
-            'POST', f'{base_url}/{recognizer_path}:recognize', headers=headers, json_body=body
+            'POST',
+            f'{base_url}/{recognizer_path}:recognize',
+            headers=headers,
+            json_body=body,
+            timeout=typed_settings.get('timeout'),
         )
         return self._map_recognize_payload(payload, base_url=base_url, response_id=None, settings=typed_settings)
 
@@ -223,16 +232,17 @@ class GoogleTranscriptionModel(TranscriptionModel):
         recognizer_path: str,
         config: dict[str, Any],
         gcs_uri: str | None,
-        raw_bytes: bytes | None,
         headers: dict[str, str],
         settings: GoogleTranscriptionSettings,
     ) -> TranscriptionResult:
-        file_entry: dict[str, Any] = (
-            {'uri': gcs_uri} if gcs_uri is not None else {'content': base64.b64encode(raw_bytes or b'').decode('ascii')}
-        )
+        if gcs_uri is None:
+            raise UserError(
+                'Google Cloud Speech batch recognition (`DYNAMIC_BATCHING`) requires audio in a Google Cloud '
+                'Storage bucket (`gs://` URI).'
+            )
         body: dict[str, Any] = {
             'config': config,
-            'files': [file_entry],
+            'files': [{'uri': gcs_uri}],
             'recognitionOutputConfig': {'inlineResponseConfig': {}},
         }
         if (strategy := settings.get('google_processing_strategy')) is not None:
@@ -240,23 +250,21 @@ class GoogleTranscriptionModel(TranscriptionModel):
         if isinstance(extra_body := settings.get('extra_body'), dict):
             body.update(cast(dict[str, Any], extra_body))
 
+        timeout = settings.get('timeout')
+        deadline = time.monotonic() + timeout if timeout is not None else None
         op = await self._request_json(
-            'POST', f'{base_url}/{recognizer_path}:batchRecognize', headers=headers, json_body=body
+            'POST',
+            f'{base_url}/{recognizer_path}:batchRecognize',
+            headers=headers,
+            json_body=body,
+            timeout=timeout,
         )
         op_name = op.get('name')
         if not isinstance(op_name, str) or not op_name:
             raise ModelAPIError(model_name=self.model_name, message=f'Missing operation name in response: {op!r}')
 
-        completed = await self._poll_operation(base_url, op_name, headers, settings)
-        batch_response = cast(dict[str, Any], completed.get('response') or {})
-        results_map = cast(dict[str, Any], batch_response.get('results') or {})
-        first_file: dict[str, Any] = cast(dict[str, Any], next(iter(results_map.values()))) if results_map else {}
-        inline_result = cast(dict[str, Any], first_file.get('inlineResult') or {})
-        transcript_payload = cast(dict[str, Any], inline_result.get('transcript') or {})
-        if 'metadata' not in transcript_payload and 'metadata' in first_file:
-            transcript_payload['metadata'] = first_file['metadata']
-        if 'metadata' not in transcript_payload and 'totalBilledDuration' in batch_response:
-            transcript_payload['metadata'] = {'totalBilledDuration': batch_response['totalBilledDuration']}
+        completed = await self._poll_operation(base_url, op_name, headers, settings, deadline=deadline)
+        transcript_payload = _extract_batch_transcript(completed, self.model_name)
         return self._map_recognize_payload(
             transcript_payload, base_url=base_url, response_id=op_name, settings=settings
         )
@@ -267,22 +275,23 @@ class GoogleTranscriptionModel(TranscriptionModel):
         op_name: str,
         headers: dict[str, str],
         settings: GoogleTranscriptionSettings,
+        *,
+        deadline: float | None,
     ) -> dict[str, Any]:
         poll_interval = settings.get('google_poll_interval', 3.0)
-        timeout = settings.get('timeout')
-        deadline = time.monotonic() + timeout if timeout is not None else None
         op_url = f'{base_url}/{op_name}'
         while True:
-            payload = await self._request_json('GET', op_url, headers=headers)
-            if payload.get('done'):
-                if error := payload.get('error'):
-                    raise ModelAPIError(model_name=self.model_name, message=str(error))
-                return payload
+            remaining = _remaining_timeout(deadline, self.model_name, f'Google Speech operation {op_name!r}')
+            payload = await self._request_json('GET', op_url, headers=headers, timeout=remaining)
             if deadline is not None and time.monotonic() >= deadline:
                 raise ModelTimeoutError(
                     model_name=self.model_name,
                     message=f'Timed out waiting for Google Speech operation {op_name!r}',
                 )
+            if payload.get('done'):
+                if error := payload.get('error'):
+                    raise ModelAPIError(model_name=self.model_name, message=str(error))
+                return payload
             sleep_for = poll_interval if deadline is None else min(poll_interval, max(0.0, deadline - time.monotonic()))
             await anyio.sleep(sleep_for)
 
@@ -307,9 +316,15 @@ class GoogleTranscriptionModel(TranscriptionModel):
         *,
         headers: dict[str, str],
         json_body: dict[str, Any] | None = None,
+        timeout: float | None = None,
     ) -> dict[str, Any]:
         try:
-            response = await self._http_client.request(method, url, headers=headers, json=json_body)
+            if timeout is not None:
+                response = await self._http_client.request(
+                    method, url, headers=headers, json=json_body, timeout=timeout
+                )
+            else:
+                response = await self._http_client.request(method, url, headers=headers, json=json_body)
         except httpx2.HTTPStatusError as e:
             raise _model_errors.transport_status_error(self.model_name, e.response) from e
         except httpx2.TransportError as e:
@@ -363,12 +378,51 @@ class GoogleTranscriptionModel(TranscriptionModel):
         )
 
 
+def _extract_batch_transcript(completed: dict[str, Any], model_name: str) -> dict[str, Any]:
+    batch_response = cast(dict[str, Any], completed.get('response') or {})
+    results_map = cast(dict[str, Any], batch_response.get('results') or {})
+    first_file: dict[str, Any] = cast(dict[str, Any], next(iter(results_map.values()))) if results_map else {}
+    if error := first_file.get('error'):
+        raise ModelAPIError(model_name=model_name, message=str(error))
+    inline_result = cast(dict[str, Any], first_file.get('inlineResult') or {})
+    transcript_payload = cast(dict[str, Any], inline_result.get('transcript') or {})
+    if 'metadata' not in transcript_payload and 'metadata' in first_file:
+        transcript_payload['metadata'] = first_file['metadata']
+    if 'metadata' not in transcript_payload and 'totalBilledDuration' in batch_response:
+        transcript_payload['metadata'] = {'totalBilledDuration': batch_response['totalBilledDuration']}
+    return transcript_payload
+
+
+def _validate_google_endpoint_parts(project: str, location: str, recognizer: str) -> None:
+    if not _LOCATION_RE.fullmatch(location):
+        raise UserError(
+            f'Invalid Google Cloud Speech location {location!r}; expected lowercase letters, digits, and hyphens.'
+        )
+    if not _PROJECT_RE.fullmatch(project) or '..' in project:
+        raise UserError(f'Invalid Google Cloud project ID {project!r}.')
+    if not _RECOGNIZER_RE.fullmatch(recognizer):
+        raise UserError(f'Invalid Google Cloud Speech recognizer ID {recognizer!r}.')
+
+
+def _remaining_timeout(deadline: float | None, model_name: str, label: str) -> float | None:
+    if deadline is None:
+        return None
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise ModelTimeoutError(model_name=model_name, message=f'Timed out waiting for {label}')
+    return remaining
+
+
 async def _resolve_google_audio(audio: TranscriptionInput) -> tuple[str | None, bytes | None]:
     if isinstance(audio, UploadedFile):
         if audio.provider_name not in {'google-cloud', 'google-vertex'}:
             raise UserError(
                 "Google Cloud transcription requires `UploadedFile(provider_name='google-cloud')`, "
                 f'got {audio.provider_name!r}'
+            )
+        if not audio.file_id.startswith('gs://'):
+            raise UserError(
+                f'Google Cloud transcription `UploadedFile.file_id` must be a `gs://` URI, got {audio.file_id!r}'
             )
         return audio.file_id, None
     if isinstance(audio, (AudioUrl, VideoUrl)) and audio.url.startswith('gs://') and not audio.force_download:
