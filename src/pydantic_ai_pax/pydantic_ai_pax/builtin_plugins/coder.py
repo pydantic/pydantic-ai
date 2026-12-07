@@ -433,21 +433,21 @@ class _ProjectSkills(WrapperCapability[DepsT]):
     failed to load."""
 
     skills_in: Callable[[Path], Awaitable[Skills[DepsT] | None]] = field(kw_only=True)
-    """The model's `Skills` for a directory: `skills` in the project's repository, its own elsewhere."""
+    """The model's `Skills` for a directory: `skills` in the project directory, its own elsewhere."""
 
     async def for_run(self, ctx: RunContext[DepsT]) -> AbstractCapability[DepsT]:
         if not ctx.workspace.attached:
             ctx = replace(ctx, workspace=Workspace(self.project))
         # Combined with another `Skills`, the group serves that one's libraries too, so it is kept as it is.
         held = self.wrapped.capabilities if isinstance(self.wrapped, CombinedCapability) else [self.wrapped]
-        alone = [id(capability) for capability in held] == ([] if self.skills is None else [id(self.skills)])
+        alone = len(held) == (self.skills is not None) and all(capability is self.skills for capability in held)
         if not alone or not isinstance(ctx.workspace.backend, LocalWorkspaceBackend):
             return await super().for_run(ctx)
         skills = await self.skills_in(Path(await ctx.workspace.working_dir()))
         if skills is self.skills or skills is None:
             return await super().for_run(ctx)
         try:
-            return await super(_ProjectSkills, replace(self, wrapped=CombinedCapability([skills]))).for_run(ctx)
+            return await WrapperCapability[DepsT].for_run(replace(self, wrapped=CombinedCapability([skills])), ctx)
         except (UserError, ValueError, OSError) as exc:
             # As at load: a folder that fails there leaves skills out of this run, not the file and shell tools.
             warnings.warn(terminal_text(f'Skills are off: {exc}', keep=''), UserWarning)
@@ -551,7 +551,7 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
         )
 
     async def _skills_in(self, directory: Path) -> Skills[DepsT] | None:
-        """The model's `Skills` for a run in `directory`: the project's, or another repository's, such as an ACP session's.
+        """The model's `Skills` for a run in `directory`: the project directory's, or another's, such as an ACP session's.
 
         The git root is found again each run, as launching Pax there would. The run's workspace gives each skill
         file its authority, as for the session's own folder.

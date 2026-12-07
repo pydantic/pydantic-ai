@@ -600,12 +600,11 @@ class TestSkillCatalog:
         other, broken = tmp_path / 'other', tmp_path / 'broken'
         write_skill(other / '.agents' / 'skills', 'deploy', description='Other deploy.')
         write_skill(broken / '.agents' / 'skills', 'release')
-        load, for_run = Skills[None].load, Skills[None].for_run
+        for_run = Skills[None].for_run
 
         async def fail_at_load(self: Skills[None], workspace: LocalWorkspaceBackend) -> SkillCatalog:
-            if Path(await workspace.working_dir()) == project.resolve():
-                raise PermissionError(13, 'Permission denied')
-            return await load(self, workspace)
+            assert Path(await workspace.working_dir()) == project.resolve()
+            raise PermissionError(13, 'Permission denied')
 
         async def fail_in_broken(self: Skills[None], ctx: RunContext[None]) -> AbstractCapability[None]:
             if Path(await ctx.workspace.working_dir()) == broken.resolve():
