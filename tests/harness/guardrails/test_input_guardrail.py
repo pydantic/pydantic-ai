@@ -1803,6 +1803,17 @@ class TestFindPromptPart:
         assert part is copied
         assert original is prompt
 
+    def test_a_copied_delegated_task_is_found_with_its_history_original(self):
+        """A sub-agent's task is held as a `ParentMessagePart`, so its copy is found like a user prompt's."""
+        task = ParentMessagePart(content='the task', source=ModelSource('agent that delegated your task to you'))
+        copied = dataclasses.replace(task)
+        history: list[ModelMessage] = [ModelRequest(parts=[task])]
+        request: list[ModelMessage] = [ModelRequest(parts=[copied])]
+        run_ctx, _ = _build_ctx_and_req(prompt=None, messages=history)
+        (part,), original = _find_prompt_part(run_ctx, request)
+        assert part is copied
+        assert original is task
+
     def test_a_copied_prompt_is_found_before_a_part_appended_after_it(self):
         prompt = UserPromptPart(content='the prompt')
         copied = dataclasses.replace(prompt)

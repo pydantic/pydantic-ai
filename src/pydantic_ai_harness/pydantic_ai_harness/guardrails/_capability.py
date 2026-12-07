@@ -151,7 +151,7 @@ def _find_prompt_part(
         (
             message
             for message in reversed(messages)
-            if any(isinstance(part, UserPromptPart) and part.timestamp == prompt.timestamp for part in message.parts)
+            if any(isinstance(part, type(prompt)) and part.timestamp == prompt.timestamp for part in message.parts)
         ),
         None,
     )
