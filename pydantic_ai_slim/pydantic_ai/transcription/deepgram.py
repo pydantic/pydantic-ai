@@ -58,6 +58,8 @@ _DEEPGRAM_NON_CONTENT_SETTINGS = frozenset(
         'deepgram_sample_rate',
     }
 )
+_NUMBER_ONLY_REDACT_VALUES = frozenset({'numbers', 'aggressive_numbers'})
+_RESERVED_EXTRA_QUERY_KEYS = frozenset({'callback', 'callback_method'})
 
 
 class DeepgramTranscriptionSettings(TranscriptionSettings, total=False):
@@ -308,9 +310,48 @@ def _build_query_params(
 
     _append_provider_params(params, settings)
     extra_query = settings.get('extra_query')
-    if settings.get('deepgram_mip_opt_out') is not None and extra_query and 'mip_opt_out' in extra_query:
+    _validate_extra_query(settings, extra_query)
+    merged = merge_extra_query(params, extra_query)
+    _validate_entity_redaction_languages(merged)
+    return merged
+
+
+def _validate_extra_query(
+    settings: DeepgramTranscriptionSettings,
+    extra_query: dict[str, Any] | None,
+) -> None:
+    if not extra_query:
+        return
+    extra_keys_lower = {k.lower() for k in extra_query}
+    if not _RESERVED_EXTRA_QUERY_KEYS.isdisjoint(extra_keys_lower):
+        raise UserError(
+            'Deepgram `callback` and `callback_method` query parameters are not supported by `transcribe()`, '
+            'which expects an inline transcript response.'
+        )
+    if settings.get('deepgram_mip_opt_out') is not None and 'mip_opt_out' in extra_keys_lower:
         raise UserError('Cannot set both `deepgram_mip_opt_out` and `extra_query["mip_opt_out"]`.')
-    return merge_extra_query(params, extra_query)
+
+
+def _is_english_tag(tag: str) -> bool:
+    lower = tag.lower()
+    return lower == 'en' or lower.startswith('en-')
+
+
+def _validate_entity_redaction_languages(params: list[tuple[str, str]]) -> None:
+    if not any(key.lower() == 'redact' and val.lower() not in _NUMBER_ONLY_REDACT_VALUES for key, val in params):
+        return
+    for key, val in params:
+        key_lower = key.lower()
+        if key_lower == 'language' and not _is_english_tag(val):
+            raise UserError(
+                f'Deepgram entity redaction only supports English, not `language={val!r}`; '
+                'use number-only redaction (`["numbers"]`) for multilingual or non-English audio.'
+            )
+        if key_lower == 'detect_language' and val.lower() != 'false' and not _is_english_tag(val):
+            raise UserError(
+                'Deepgram entity redaction only supports English and cannot be combined with unrestricted '
+                'or non-English `detect_language`; use number-only redaction (`["numbers"]`) instead.'
+            )
 
 
 def _append_language_params(

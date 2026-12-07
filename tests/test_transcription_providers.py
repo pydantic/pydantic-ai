@@ -712,7 +712,7 @@ async def test_deepgram_transcription_url_binary_query_params_and_errors(monkeyp
             deepgram_punctuate=True,
             deepgram_paragraphs=True,
             deepgram_multichannel=True,
-            deepgram_redact=['pii'],
+            deepgram_redact=['numbers'],
             deepgram_redact_usage=True,
             deepgram_mip_opt_out=True,
             deepgram_encoding='linear16',
@@ -789,6 +789,27 @@ async def test_deepgram_transcription_url_binary_query_params_and_errors(monkeyp
         await model.transcribe(
             AudioUrl('https://example.com/approved.wav'),
             settings={'extra_body': {'url': 'https://other.example/steal.wav'}},
+        )
+    with pytest.raises(UserError, match='callback'):
+        await model.transcribe(
+            AudioUrl('https://example.com/approved.wav'),
+            settings={'extra_query': {'callback': 'https://user:secret@hook.example/cb'}},
+        )
+    # Deepgram entity redaction (`pii`) works on English, rejected on multilingual / non-English / detect_language
+    await model.transcribe(
+        AudioUrl('https://example.com/en.wav'),
+        settings=DeepgramTranscriptionSettings(languages=['en-US'], deepgram_redact=['pii']),
+    )
+    assert 'redact=pii' in str(requests[-1].url.query)
+    with pytest.raises(UserError, match='Deepgram entity redaction only supports English'):
+        await model.transcribe(
+            AudioUrl('https://example.com/multi.wav'),
+            settings=DeepgramTranscriptionSettings(languages=['en', 'es'], deepgram_redact=['pii']),
+        )
+    with pytest.raises(UserError, match='Deepgram entity redaction only supports English'):
+        await model.transcribe(
+            AudioUrl('https://example.com/auto.wav'),
+            settings=DeepgramTranscriptionSettings(deepgram_detect_language=True, deepgram_redact=['pii']),
         )
 
     # 3. Nova-2 single-language warning + unsupported keyterms warning + detect_language list + timestamps=False
