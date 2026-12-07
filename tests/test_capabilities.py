@@ -5246,7 +5246,10 @@ async def test_a_result_hook_rejecting_an_answer_raises_raw_from_handle_call_whe
 
 
 async def test_for_run_sees_root_capability_without_workspace_capability() -> None:
-    """`ctx.root_capability` holds the agent's and the run's capabilities in `for_run`, workspace or not."""
+    """`ctx.root_capability` holds the agent's and the run's capabilities in `for_run` when no capability supplies a workspace.
+
+    Unit test rather than VCR: the root capability only exists on the run context, not in any request body.
+    """
 
     @dataclass
     class Sibling(AbstractCapability[Any]):
