@@ -156,9 +156,10 @@ When the tool finishes, the run enqueues a `BackgroundToolResultPart` (from
 - **Framing and return values:** Each follow-up wraps returned text, files, and
   `ToolReturn.content` (adjacent text joined on separate lines) in
   `<tool_result tool_name="..." tool_call_id="...">` (adding `outcome="failed"` on handled
-  failures), with a note that the tool wrote it so the model does not read it as user or application
-  text. Text imitating `<tool_result>` or an application frame such as `<system>` is left in place
-  with the same authorship note, so it cannot close the frame or spoof the application.
+  failures), with a note that the tool wrote it, so the model can tell it apart from user or
+  application text. Text imitating `<tool_result>` or an application frame such as `<system>` is
+  left in place with the same authorship note, so it cannot close the frame or spoof the
+  application.
   `ToolReturn.metadata` is discarded.
 - **Errors and retries:** `ModelRetry`, `ToolFailed`, `ApprovalRequired`, and `CallDeferred` (from
   the tool or a `before_tool_execute` or `after_tool_execute` hook), plus a `ValidationError` from
