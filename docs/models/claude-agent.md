@@ -166,7 +166,7 @@ Compared with the same agent on the [`anthropic` provider](anthropic.md), a requ
 
 Both [tool output](../output.md#tool-output) and [native output](../output.md#native-output) work. Tool output is the default. With [`NativeOutput`][pydantic_ai.output.NativeOutput], Claude Code is started with your schema and gives the model a `StructuredOutput` tool to answer with. Its call comes back as the model's text response, which Pydantic AI validates as it does any native output, and Claude Code ends the turn there.
 
-The schema is fixed when Claude Code starts, so a run with a different output type than the conversation's last one gets a new Claude Code process, like one with different instructions or tools.
+The schema is fixed when Claude Code starts, so a run with a different output type than the conversation's last one gets a new Claude Code process, like one with different instructions or tools. Claude Code takes the schema on its command line, where other users of the machine can see it, unlike your instructions: keep secrets out of a native output schema's descriptions and values, or use tool output.
 
 ## Limitations
 
