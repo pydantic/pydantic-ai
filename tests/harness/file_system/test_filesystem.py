@@ -3616,3 +3616,70 @@ def test_posix_double_slash_roots_are_not_read_as_windows_drives(roots: tuple[st
     """`//srv/repo/..` is `/srv` and `//srv/repo/` is `/srv/repo` for POSIX, so neither contains the other."""
     with pytest.raises(UserError, match='only be compared'):
         _combined_file_system(*(FileSystem[None](root_dir=root) for root in roots))
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize('order', ['wide_first', 'wide_last'])
+async def test_a_wider_root_does_not_lift_the_read_only_protection_of_a_git_directory(
+    tmp_path: Path, order: str
+) -> None:
+    """With the working directory inside `.git`, the default `**/.git` protection of `root_dir='..'` still holds."""
+    git = tmp_path / '.git'
+    git.mkdir()
+    (git / 'config').write_text('[core]\n')
+    wide, narrow = FileSystem[None](root_dir='..'), FileSystem[None]()
+    capabilities: list[AbstractCapability[None]] = [wide, narrow] if order == 'wide_first' else [narrow, wide]
+    result = await call_tool(
+        capabilities, 'write_file', {'path': 'config', 'content': 'x'}, workspace=LocalWorkspaceBackend(git)
+    )
+    assert (git / 'config').read_text() == '[core]\n', result
+    assert 'protected' in str(result)
+
+
+@pytest.mark.anyio
+async def test_a_wider_root_still_hides_denied_paths_from_listings(tmp_path: Path) -> None:
+    """A wider root's protection also gates walks and reads, not only writes."""
+    git = tmp_path / '.git'
+    git.mkdir()
+    (git / 'config').write_text('[core]\n')
+    (git / 'sub').mkdir()
+    (git / 'sub' / 'inner.txt').write_text('x')
+    combined = _combined_file_system(FileSystem[None](root_dir='..'), FileSystem[None]())
+    assert combined.root_dir is None
+    read = await call_tool([combined], 'read_file', {'path': 'config'}, workspace=LocalWorkspaceBackend(git))
+    assert '[core]' in str(read)
+    found = await call_tool([combined], 'find_files', {'pattern': '**/*.txt'}, workspace=LocalWorkspaceBackend(git))
+    assert 'inner.txt' in str(found)
+
+
+@pytest.mark.anyio
+async def test_a_protection_matching_under_both_roots_applies(tmp_path: Path) -> None:
+    (tmp_path / '.env').write_text('SECRET=1\n')
+    combined = _combined_file_system(FileSystem[None](root_dir='..'), FileSystem[None]())
+    result = await call_tool(
+        [combined], 'write_file', {'path': '.env', 'content': 'x'}, workspace=LocalWorkspaceBackend(tmp_path)
+    )
+    assert (tmp_path / '.env').read_text() == 'SECRET=1\n', result
+    assert 'protected' in str(result)
+
+
+@pytest.mark.anyio
+async def test_the_innermost_root_alone_still_writes_ordinary_files(tmp_path: Path) -> None:
+    sub = tmp_path / 'sub'
+    sub.mkdir()
+    combined = _combined_file_system(FileSystem[None](root_dir='..'), FileSystem[None]())
+    await call_tool([combined], 'write_file', {'path': 'a.txt', 'content': 'x'}, workspace=LocalWorkspaceBackend(sub))
+    assert (sub / 'a.txt').read_text() == 'x'
+
+
+@pytest.mark.anyio
+async def test_a_combined_filesystem_that_was_itself_combined_keeps_every_original(tmp_path: Path) -> None:
+    git = tmp_path / '.git'
+    git.mkdir()
+    (git / 'config').write_text('[core]\n')
+    inner = _combined_file_system(FileSystem[None](root_dir='..'), FileSystem[None]())
+    combined = _combined_file_system(inner, FileSystem[None](root_dir='/'))
+    result = await call_tool(
+        [combined], 'write_file', {'path': 'config', 'content': 'x'}, workspace=LocalWorkspaceBackend(git)
+    )
+    assert (git / 'config').read_text() == '[core]\n', result

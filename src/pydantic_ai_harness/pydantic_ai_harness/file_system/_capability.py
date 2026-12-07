@@ -22,6 +22,7 @@ from pydantic_ai_harness._warn import (
 )
 from pydantic_ai_harness._workspace import require_workspace, workspace_path
 from pydantic_ai_harness.announce_working_directory import AnnounceWorkingDirectory
+from pydantic_ai_harness.file_system._access import AccessPatterns
 from pydantic_ai_harness.file_system._content import MAX_MEDIA_BYTES, require_pillow
 from pydantic_ai_harness.file_system._toolset import (
     DEFAULT_TOOL_NAMES,
@@ -201,6 +202,13 @@ class FileSystem(RecordsStated, AbstractCapability[AgentDepsT]):
     _toolset: FileSystemToolset[AgentDepsT] | None = field(default=None, init=False, repr=False, compare=False)
     """The one toolset, built on first use; it resolves the boundary per workspace on its first operation there."""
 
+    _also_within: tuple[tuple[str, AccessPatterns], ...] = field(default=(), init=False, repr=False, compare=False)
+    """Set by `combine`: the root and patterns of each combined instance whose root is not this one's.
+
+    Patterns match paths relative to their own root, so a protection written for a wider root (the default
+    `**/.git`, say) can match a path that the narrower combined root sees under another name.
+    """
+
     def __post_init__(self) -> None:
         if self.cwd is not None:
             warn_argument_ignored('FileSystem', 'cwd', SET_WORKING_DIR_ON_THE_WORKSPACE)
@@ -291,6 +299,7 @@ class FileSystem(RecordsStated, AbstractCapability[AgentDepsT]):
             tools=tools,
             max_retries=agreed([fs.max_retries for fs in file_systems], owner='FileSystem', field='max_retries'),
         )
+        merged._also_within = _also_within(file_systems, root_dir)
         # `replace` resets the `init=False` authority ceiling; lowering authority is a restriction, so all apply.
         for fs in file_systems:
             if fs._authority_ceiling is not None:
@@ -336,6 +345,7 @@ class FileSystem(RecordsStated, AbstractCapability[AgentDepsT]):
                 max_image_side=self.max_image_side,
                 max_media_bytes=self.max_media_bytes,
             )
+            self._toolset._also_within = self._also_within  # pyright: ignore[reportPrivateUsage]
         return self._toolset
 
 
@@ -378,6 +388,26 @@ def _innermost_root(roots: Sequence[str | Path | None]) -> str | Path | None:
         )
     # Only `.` and `..` chains are left: the fewest `..` is innermost.
     return distinct[min(distinct, key=lambda spelling: spelling.count('..'))]
+
+
+def _also_within(
+    file_systems: Sequence[FileSystem[AgentDepsT]], root_dir: str | Path | None
+) -> tuple[tuple[str, AccessPatterns], ...]:
+    """The root and patterns of each combined instance whose root is not `root_dir`, so each still applies.
+
+    Patterns match paths relative to their own root, so the combined root's patterns cannot stand in for them:
+    the default `**/.git` of `root_dir='..'` matches `.git/config` from `/repo`, which `.` calls `config`.
+    """
+    combined_root = _spelling(root_dir)
+    pairs = [
+        (
+            _spelling(fs.root_dir),
+            AccessPatterns(*map(tuple, (fs.allowed_patterns, fs.denied_patterns, fs.read_only_patterns))),
+        )
+        for fs in file_systems
+    ]
+    pairs += [pair for fs in file_systems for pair in fs._also_within]  # pyright: ignore[reportPrivateUsage]
+    return tuple(dict.fromkeys(pair for pair in pairs if pair[1] and pair[0] != combined_root))
 
 
 def _require_patterns_on_their_root(roots: Sequence[str | Path | None], root_dir: str | Path | None) -> None:

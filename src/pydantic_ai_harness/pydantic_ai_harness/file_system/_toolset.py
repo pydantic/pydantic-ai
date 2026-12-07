@@ -215,6 +215,8 @@ class _Bounds:
     """Set once `rg` is found missing, so later searches skip the rg probe."""
     ripgrep_checked: bool = False
     """Whether a `'windows'` workspace was checked for `rg`, which it has no fallback for."""
+    outer: tuple[tuple[str, AccessPatterns], ...] = ()
+    """The resolved roots of combined `FileSystem`s that were wider, with the patterns each applies to its own root."""
 
 
 @dataclass
@@ -623,6 +625,9 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
         self._patterns = AccessPatterns(
             allowed=tuple(allowed_patterns), denied=tuple(denied_patterns), read_only=tuple(read_only_patterns or ())
         )
+        # Set by `FileSystem.combine`: the roots (workspace spellings) and patterns of combined instances whose
+        # root is not this one. Patterns match relative to their own root, so each still checks every path.
+        self._also_within: tuple[tuple[str, AccessPatterns], ...] = ()
         self._max_read_lines = max_read_lines
         self._max_read_chars = max_read_chars
         self._max_list_results = max_list_results
@@ -706,8 +711,17 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
                     f'To work in {root!r}, attach the workspace there, such as `LocalWorkspace({root!r})` on this '
                     'machine; otherwise set `root_dir` to a directory that contains the working directory.'
                 )
+        outer: list[tuple[str, AccessPatterns]] = []
+        for spelling, patterns in self._also_within:
+            outer_root = await facade.resolve(spelling)
+            outer.append(
+                (outer_root if _is_filesystem_root(paths, outer_root) else await facade.realpath(outer_root), patterns)
+            )
         bounds = _Bounds(
-            root=root, cwd=cwd, checks_realpath=not _is_filesystem_root(paths, root) or bool(self._patterns)
+            root=root,
+            cwd=cwd,
+            checks_realpath=not _is_filesystem_root(paths, root) or bool(self._patterns) or bool(outer),
+            outer=tuple(outer),
         )
         try:
             # The entry goes when the workspace does, before its identity can be reused.
@@ -784,20 +798,17 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
             # Walks start inside the root and `rg` prints paths below its cwd; this guards a
             # backend or `rg` build that reports an entry elsewhere.
             return None
-        relative = scope.relative(path, scope.bounds.root)
         # The caller explicitly named `start`; only hidden components below it are omitted.
-        if (not include_hidden and _is_hidden(scope.relative(path, start))) or not self._patterns.readable(relative):
+        if (not include_hidden and _is_hidden(scope.relative(path, start))) or not self._readable(scope, path):
             return None
-        return relative
+        return scope.relative(path, scope.bounds.root)
 
     async def _readable_entry(self, scope: _Scope, path: str) -> bool:
         """Whether a walked file's real path is inside the root and passes the read-level patterns."""
         if not scope.bounds.checks_realpath:
             return True
         real = await scope.workspace.realpath(path)
-        return scope.contains(scope.bounds.root, real) and self._patterns.readable(
-            scope.relative(real, scope.bounds.root)
-        )
+        return scope.contains(scope.bounds.root, real) and self._readable(scope, real)
 
     def _event_location(self, scope: _Scope, resolved: str) -> _EventLocation:
         """Path fields for an event about `resolved`.
@@ -828,8 +839,26 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
         """`_safe_resolve`, also returning the real path (the same spelling when real paths go unchecked)."""
         resolved, real = await self._resolve_path(scope, path)
         for spelling in dict.fromkeys((resolved, real)):
-            self._patterns.check(scope.relative(spelling, scope.bounds.root), write=write, check_allowed=check_allowed)
+            self._check_patterns(scope, spelling, write=write, check_allowed=check_allowed)
         return resolved, real
+
+    def _check_patterns(self, scope: _Scope, path: str, *, write: bool, check_allowed: bool) -> None:
+        """Raise `PermissionError` unless the patterns of the root and of every wider combined root permit `path`."""
+        self._patterns.check(scope.relative(path, scope.bounds.root), write=write, check_allowed=check_allowed)
+        for root, patterns in scope.bounds.outer:
+            patterns.check(scope.relative(path, root), write=write, check_allowed=check_allowed)
+
+    def _readable(self, scope: _Scope, path: str) -> bool:
+        """Whether every set of patterns that applies to `path` allows reading it."""
+        return self._patterns.readable(scope.relative(path, scope.bounds.root)) and all(
+            patterns.readable(scope.relative(path, root)) for root, patterns in scope.bounds.outer
+        )
+
+    def _denied(self, scope: _Scope, path: str) -> bool:
+        """Whether a denied pattern of the root or of a wider combined root matches `path` or an ancestor."""
+        return self._patterns.denied_by(scope.relative(path, scope.bounds.root)) is not None or any(
+            patterns.denied_by(scope.relative(path, root)) is not None for root, patterns in scope.bounds.outer
+        )
 
     def _too_large_to_read(self, path: str, size: int) -> str:
         """What `read_file` returns for a file over `_MAX_READ_FILE_BYTES` instead of its lines."""
@@ -919,7 +948,7 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
             if (
                 real not in seen_dirs
                 and scope.contains(scope.bounds.root, real)
-                and not self._patterns.denied_by(scope.relative(child.path, scope.bounds.root))
+                and not self._denied(scope, child.path)
             ):
                 seen_dirs.add(real)
                 descended.append(child.path)
@@ -2106,7 +2135,7 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
                 for record in records
                 if record.real_path is not None
                 and scope.contains(scope.bounds.root, record.real_path)
-                and self._patterns.readable(scope.relative(record.real_path, scope.bounds.root))
+                and self._readable(scope, record.real_path)
             )
             return
         # Resolve all candidates in the workspace in one command; never trust a lexical
@@ -2117,8 +2146,7 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
             allowed.update(
                 path
                 for path, real in zip(chunk, realpaths)
-                if scope.contains(scope.bounds.root, real)
-                and self._patterns.readable(scope.relative(real, scope.bounds.root))
+                if scope.contains(scope.bounds.root, real) and self._readable(scope, real)
             )
 
     async def _real_paths(self, scope: _Scope, paths: list[str]) -> list[str]:

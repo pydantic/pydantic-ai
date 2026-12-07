@@ -185,7 +185,9 @@ states, so adding one only ever narrows:
   tool lists intersect, and limits take the smaller value. Two `tools` lists with nothing in common raise a `UserError`.
 - `read_only` applies if either sets it, and `content_hashes` only if both do.
 - `root_dir` is the innermost of `.` and `..` chains, and `/` gives way to any other root. Any other absolute
-  `root_dir` beside a different root raises, since only the workspace can compare them.
+  `root_dir` beside a different root raises, since only the workspace can compare them. A path must also pass each
+  combined instance's own patterns, matched relative to that instance's own root, so a wider root's default
+  `.git` protection still holds when the innermost root is inside `.git`.
 - Two different `allowed_patterns` lists raise, as do patterns written for a `root_dir` other than the combined one,
   and two different `max_retries`.
 
