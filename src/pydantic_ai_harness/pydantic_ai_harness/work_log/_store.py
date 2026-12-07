@@ -168,9 +168,6 @@ class _RecentLogs(Generic[_T]):
     def __init__(self) -> None:
         self._items: OrderedDict[str, _T] = OrderedDict()
 
-    def __len__(self) -> int:
-        return len(self._items)
-
     def get(self, log_id: str) -> _T | None:
         if (value := self._items.get(log_id)) is not None:
             self._items.move_to_end(log_id)
