@@ -74,7 +74,7 @@ If the application already stores what the agent needs to remember about an acco
 ```python {test="skip" lint="skip"}
 from dataclasses import dataclass
 
-from myapp.db import Database, InvoiceSummary  # your own database client, and a summary with only what the model needs
+from myapp.db import Database, InvoiceSummary  # your own client and summary type
 
 from pydantic_ai import Agent, RunContext
 
