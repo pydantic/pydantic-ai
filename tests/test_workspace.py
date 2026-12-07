@@ -2560,23 +2560,52 @@ async def test_a_refused_write_leaves_a_symlink_at_the_destination(tmp_path: Pat
         async def write_bytes(self, path: str, data: bytes) -> None:
             raise WorkspaceReadOnlyError(f'no writes to {path!r}')
 
-    class NoWritesToTheLink(WrapperWorkspace):
-        """Allows the staged file beside the link, refusing only the link's own path."""
+    blocked = NoWrites(Workspace(LocalWorkspaceBackend(tmp_path)))
+    for operation in (blocked.copy, blocked.move):
+        with pytest.raises(WorkspaceReadOnlyError, match='no writes'):
+            await operation('a.txt', 'to_b')
+    assert _local_tree(tmp_path) == before
 
-        async def write_bytes(self, path: str, data: bytes) -> None:
-            if path.endswith('to_b'):
-                raise WorkspaceReadOnlyError(f'no writes to {path!r}')
-            await self.wrapped.write_bytes(path, data)
 
-    for blocked in (
-        NoWrites(Workspace(LocalWorkspaceBackend(tmp_path))),
-        NoWritesToTheLink(Workspace(LocalWorkspaceBackend(tmp_path))),
-    ):
-        for operation in (blocked.copy, blocked.move):
-            with pytest.raises(WorkspaceReadOnlyError, match='no writes'):
-                await operation('a.txt', 'to_b')
-        assert _local_tree(tmp_path) == before
+class _RecordingBackend(LocalWorkspaceBackend):
+    """A local backend that records every move and removal it is asked for."""
 
-    # Allowed, the link itself is replaced, and nothing is left beside it.
-    await _LoggedWrites(Workspace(LocalWorkspaceBackend(tmp_path))).copy('a.txt', 'to_b')
+    def __init__(self, root: Path) -> None:
+        super().__init__(root)
+        self.calls: list[tuple[str, str]] = []
+
+    async def move(self, src: str, dst: str) -> None:
+        self.calls.append(('move', dst))
+        await super().move(src, dst)
+
+    async def remove(self, path: str) -> None:
+        self.calls.append(('remove', path))
+        await super().remove(path)
+
+
+@posix_only
+async def test_a_wrapper_replaces_a_symlink_only_through_its_own_methods(tmp_path: Path) -> None:
+    """A wrapper such as a sandbox may see other files at a path, so the backend is never asked directly."""
+    (tmp_path / 'a.txt').write_text('a')
+    (tmp_path / 'b.txt').write_text('b')
+    (tmp_path / 'to_b').symlink_to('b.txt')
+    backend = _RecordingBackend(tmp_path)
+
+    class RecordedWrapper(_LoggedWrites):
+        def __init__(self, wrapped: Workspace) -> None:
+            super().__init__(wrapped)
+            self.removed: list[str] = []
+
+        async def remove(self, path: str) -> None:
+            self.removed.append(path)
+            await self.wrapped.remove(path)
+
+    wrapper = RecordedWrapper(Workspace(backend))
+    await wrapper.copy('a.txt', 'to_b')
+
+    root = tmp_path.resolve()
     assert _local_tree(tmp_path) == {'a.txt': 'a', 'b.txt': 'b', 'to_b': 'a'}
+    # Every backend call came through the wrapper's own methods.
+    assert [path for kind, path in backend.calls if kind == 'remove'] == wrapper.removed
+    assert [kind for kind, _ in backend.calls] == ['remove', 'remove']
+    assert wrapper.removed[0] == str(root / 'to_b')

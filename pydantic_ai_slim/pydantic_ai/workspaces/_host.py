@@ -338,7 +338,10 @@ class HostWorkspaceBackend(
         await run_in_executor(remove)
 
     async def move(self, src: str, dst: str) -> None:
-        """Move with `os.replace`, which is atomic within one filesystem, or else `shutil.move`, which copies and removes."""
+        """Move with `os.replace`, which is atomic within one filesystem, or else copy, keeping the group, and remove.
+
+        A move across filesystems whose group can't be kept raises `PermissionError` and leaves `src` in place.
+        """
 
         def move() -> None:
             source, destination = self._path(src), self._path(dst)
@@ -351,7 +354,7 @@ class HostWorkspaceBackend(
                     raise
                 # Across filesystems, copy beside `dst` and replace it, as `copy` does, so a symlink at `dst` is
                 # replaced rather than written through; only then is `src` removed.
-                _replace_with_copy(source, destination)
+                _replace_with_copy(source, destination, keep_groups=True)
                 if source.is_dir() and not source.is_symlink():
                     shutil.rmtree(source)
                 else:
@@ -613,12 +616,29 @@ def _clear_special_bits(copy: Path) -> None:
             os.chmod(entry, stat_module.S_IMODE(mode) & ~special)
 
 
-def _replace_with_copy(source: Path, destination: Path) -> None:
+def _keep_groups(source: Path, copy: Path) -> None:
+    """Give each entry at or inside `copy` the group of its counterpart in `source`.
+
+    A moved file keeps its access: `copy2` keeps the mode but not the group, so a `0640` file copied into a
+    setgid directory would be readable by that directory's group. A group this process can't set raises
+    `PermissionError`.
+    """
+    pairs = [(source, copy)]
+    if copy.is_dir() and not copy.is_symlink():
+        copied_entries = [Path(root, name) for root, dirs, files in os.walk(copy) for name in (*dirs, *files)]
+        pairs += [(source / entry.relative_to(copy), entry) for entry in copied_entries]
+    for original, copied in pairs:
+        group = original.lstat().st_gid
+        if copied.lstat().st_gid != group:
+            os.chown(copied, -1, group, follow_symlinks=False)
+
+
+def _replace_with_copy(source: Path, destination: Path, *, keep_groups: bool = False) -> None:
     """Copy `source` beside `destination`, then `os.replace` it into place, so `destination` changes at once.
 
     The copy is made in a fresh `0700` directory, so no one else can open it before its mode is copied from
-    `source`, less setuid and setgid. A symlink is copied as a symlink, at the top and inside a tree, and a
-    symlink at `destination` is replaced rather than written through.
+    `source`, less setuid and setgid, and with `keep_groups`, as for a move, its group. A symlink is copied as a
+    symlink, at the top and inside a tree, and a symlink at `destination` is replaced rather than written through.
     """
     _refuse_non_regular_files(source)
     staging = Path(tempfile.mkdtemp(prefix='.pydantic-ai-', suffix='.tmp', dir=destination.parent))
@@ -631,6 +651,8 @@ def _replace_with_copy(source: Path, destination: Path) -> None:
             shutil.copytree(source, temporary, symlinks=True)
         else:
             shutil.copy2(source, temporary)
+        if keep_groups:
+            _keep_groups(source, temporary)
         _clear_special_bits(temporary)
         os.replace(temporary, destination)
     finally:

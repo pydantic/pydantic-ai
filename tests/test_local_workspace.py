@@ -946,6 +946,64 @@ async def test_a_copy_drops_setuid_and_setgid(tmp_path: Path, monkeypatch: pytes
     assert modes == {'tool-copy': 0o755, 'dir-copy/sub': 0o755, 'dir-copy/sub/tool': 0o755}
 
 
+def _other_group() -> int | None:
+    """A group of this process other than its own, which it may give its files."""
+    return next((group for group in os.getgroups() if group != os.getgid()), None)
+
+
+@pytest.mark.skipif(os.name != 'posix' or _other_group() is None, reason='needs a second group')
+@pytest.mark.parametrize('source', ['a.txt', 'dir'])
+async def test_a_move_across_filesystems_keeps_the_group(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, source: str
+) -> None:
+    """A copy gets this process's group, which could let another group read a `0640` file once it's moved."""
+    group = _other_group()
+    assert group is not None
+    (tmp_path / 'a.txt').write_text('a')
+    (tmp_path / 'dir' / 'sub').mkdir(parents=True)
+    (tmp_path / 'dir' / 'sub' / 'x.txt').write_text('x')
+    for path in (tmp_path / 'a.txt', tmp_path / 'dir', tmp_path / 'dir' / 'sub', tmp_path / 'dir' / 'sub' / 'x.txt'):
+        os.chown(path, -1, group)
+    _cross_device_for(monkeypatch, tmp_path / source)
+
+    await Workspace(LocalWorkspaceBackend(tmp_path)).move(source, 'moved')
+
+    moved = tmp_path / 'moved'
+    entries = [moved, *moved.rglob('*')]
+    assert {entry.lstat().st_gid for entry in entries} == {group}
+
+
+@pytest.mark.skipif(not hasattr(os, 'chown'), reason='needs POSIX groups')
+async def test_a_move_across_filesystems_that_cannot_keep_the_group_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / 'a.txt').write_text('a')
+    _cross_device_for(monkeypatch, tmp_path / 'a.txt')
+    lstat = Path.lstat
+    copied: list[Path] = []
+
+    def other_group(self: Path) -> os.stat_result:
+        # The source's group differs from the copy's, as when a file of another group is moved.
+        result = lstat(self)
+        if self == tmp_path / 'a.txt':
+            fields = list(result)
+            fields[stat.ST_GID] = result.st_gid + 1
+            return os.stat_result(fields)
+        return result
+
+    def refuse(path: Path, uid: int, gid: int, *, follow_symlinks: bool = True) -> None:
+        copied.append(Path(path))
+        raise PermissionError(errno.EPERM, 'Operation not permitted', str(path))
+
+    monkeypatch.setattr(Path, 'lstat', other_group)
+    monkeypatch.setattr(os, 'chown', refuse)
+    with pytest.raises(PermissionError):
+        await Workspace(LocalWorkspaceBackend(tmp_path)).move('a.txt', 'moved.txt')
+
+    assert len(copied) == 1
+    assert _tree(tmp_path) == {'a.txt': 'a'}
+
+
 async def test_a_copied_directory_symlink_stays_a_directory_symlink(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

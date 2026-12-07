@@ -873,10 +873,13 @@ class Workspace(WorkspaceBackend):
             if await self.realpath(destination) == paths.join(real_parent, paths.basename(destination)):
                 return await self.write_bytes(destination, data)
             # Stage the data beside the link first, so a write this workspace refuses fails while the link is
-            # still there.
+            # still there. The link is then removed through this workspace's own methods, never the backend's, so a
+            # wrapper's policy and view of the filesystem apply; a write allowed beside the link but refused at
+            # `destination` therefore leaves no link there.
             try:
                 await self.write_bytes(temporary, data)
-                await self._replace_link_with_file(destination, temporary, data)
+                await self.remove(destination)
+                await self.write_bytes(destination, data)
             finally:
                 # Shield only this bounded removal of the staged copy, as the shell filesystem does.
                 with anyio.move_on_after(_SHELL_CLEANUP_TIMEOUT, shield=True), suppress(Exception):
@@ -890,28 +893,6 @@ class Workspace(WorkspaceBackend):
             with anyio.move_on_after(_SHELL_CLEANUP_TIMEOUT, shield=True), suppress(Exception):
                 await self.remove(temporary)
             raise
-
-    async def _replace_link_with_file(self, destination: str, temporary: str, data: bytes) -> None:
-        """Replace the symlink at `destination` with a file holding `data`, using `temporary`, which this call wrote.
-
-        When the backend can move, the link is first moved onto `temporary`, so if this workspace refuses the
-        write at `destination`, the link is moved back.
-        """
-        backend = self._backend
-        while isinstance(backend, Workspace):
-            backend = backend._backend
-        if not isinstance(backend, SupportsMove):
-            await self.remove(destination)
-            return await self.write_bytes(destination, data)
-        await backend.move(destination, temporary)
-        try:
-            await self.write_bytes(destination, data)
-        except BaseException:
-            # Shield only this bounded restore of the link, as the shell filesystem does.
-            with anyio.move_on_after(_SHELL_CLEANUP_TIMEOUT, shield=True):
-                await backend.move(temporary, destination)
-            raise
-        await backend.remove(temporary)
 
     async def exists(self, path: str) -> bool:
         """Whether a file or directory exists at the path."""
