@@ -80,10 +80,11 @@ RULE_FILE_UNANSWERED = (
     "`{path}` is a rule file, and editing one needs a person's approval, which no one could give in this session. "
     'Say what you would change instead.'
 )
-RuleFileKind = Literal['instruction', 'skill', 'config']
+RuleFileKind = Literal['instruction', 'skill', 'agent', 'config']
 _RULE_FILE_KINDS: dict[RuleFileKind, str] = {
     'instruction': 'instructs every future session in this project',
     'skill': 'is a skill the agent can load',
+    'agent': 'defines a sub-agent the agent can delegate to',
     'config': "is Pax's project config",
 }
 _RULE_FILE_REASONS: dict[str, RuleFileKind] = {
@@ -155,7 +156,8 @@ class DenyUnansweredInSession(DenyUnanswered[AgentDepsT]):
 def _glob_kind(glob: str) -> RuleFileKind:
     if glob.startswith(tuple(f'{file.parts[0]}/' for file in PROJECT_FILES)):
         return 'config'
-    return 'skill' if '/skills/' in f'/{glob}' else 'instruction'
+    folder = f'/{glob}'
+    return 'skill' if '/skills/' in folder else 'agent' if '/agents/' in folder else 'instruction'
 
 
 def rule_file_rules(globs: Sequence[str], mode: Callable[[], PermissionMode]) -> list[PermissionRule[Any]]:
@@ -204,27 +206,33 @@ class RuleFilePermissions(Permissions[AgentDepsT]):
             kind = _RULE_FILE_REASONS.get(held_requests[0].reason) if held_requests else None
             if kind is None:
                 raise
-            note = await _note(ctx, held_requests[0], kind, self.saved())
             unattended = isinstance(find_deny_unanswered(ctx), DenyUnansweredInSession)
+            note = await _note(ctx, held_requests[0], kind, self.saved(), preview=not unattended)
             if note.widening == [] and unattended and self.mode_for(ctx) == 'auto':
                 return args
             raise ApprovalRequired(metadata={**metadata, _RULE_FILE_KEY: note.model_dump()}) from None
 
 
-async def _note(ctx: RunContext[Any], request: PermissionRequest, kind: RuleFileKind, saved: Settings) -> _RuleFileNote:
+async def _note(
+    ctx: RunContext[Any], request: PermissionRequest, kind: RuleFileKind, saved: Settings, *, preview: bool
+) -> _RuleFileNote:
+    """What a question about a held rule-file write shows; the diff only with `preview`, and when small enough.
+
+    Only an edit of an existing settings file is classified: a new one could shadow another settings file.
+    """
     if request.action == 'command':
         return _RuleFileNote(kind=kind, paths=', '.join(shell_write_targets(request.subject) or ()))
     path = request.subject
     current = await _read_inside(ctx, path)
     write = _write(request)
-    written = None if write is None or current is None else write.applied(current)
+    written = None if write is None or not current else write.applied(current)
     settings = PurePosixPath(path.replace('\\', '/')).parts[-2:] in _SETTINGS_PARTS
-    widening = (
-        _widening(current, written, saved)
-        if kind == 'config' and settings and current is not None and written is not None
-        else None
-    )
-    return _RuleFileNote(kind=kind, paths=path, diff=_diff(request, current or ''), widening=widening)
+    widening = None
+    if kind == 'config' and settings and current and written is not None:
+        widening = _widening(current, written, saved)
+    small = len(current or '') + len(request.call.args_as_json_str()) <= _PREVIEW_LIMIT
+    diff = _diff(request, current or '') if preview and small else None
+    return _RuleFileNote(kind=kind, paths=path, diff=diff, widening=widening)
 
 
 async def _read_inside(ctx: RunContext[Any], path: str) -> str | None:
@@ -232,7 +240,7 @@ async def _read_inside(ctx: RunContext[Any], path: str) -> str | None:
     workspace = ctx.workspace
     try:
         root = await workspace.realpath(await workspace.working_dir())
-        real = await workspace.realpath(path)
+        real = await workspace.realpath(await workspace.resolve(path, base=root))
         if real != root and not real.startswith(workspace.paths.join(root, '')):
             return None
         return await workspace.read_text(real) if await workspace.exists(real) else ''
@@ -241,6 +249,8 @@ async def _read_inside(ctx: RunContext[Any], path: str) -> str | None:
 
 
 _SETTINGS_PARTS = tuple(file.parts for file in PROJECT_FILES)
+_PREVIEW_LIMIT = 100_000
+"""Characters of file and arguments past which a rule-file question shows the path instead of a diff."""
 _SETTINGS_FILE: TypeAdapter[dict[str, JsonValue]] = TypeAdapter(dict[str, JsonValue])
 
 
@@ -250,7 +260,7 @@ def _widening(current: str, written: str, saved: Settings) -> list[str] | None:
     That is a removed key, an unknown one, or a value `widens` over your `saved` settings or over the file's own.
     """
     try:
-        old = _SETTINGS_FILE.validate_json(current) if current.strip() else {}
+        old = _SETTINGS_FILE.validate_json(current)
         new = _SETTINGS_FILE.validate_json(written)
         before, _ = (_known(values) for values in (old, new))
     except ValueError:

@@ -375,7 +375,8 @@ async def _written_paths(
         return [path]
     workspace = ctx.workspace
     try:
-        root, real = await workspace.realpath(await workspace.working_dir()), await workspace.realpath(path)
+        root = await workspace.realpath(await workspace.working_dir())
+        real = await workspace.realpath(await workspace.resolve(path, base=root))
     except (OSError, WorkspaceError):
         return [path, '']
     inside = real.startswith(workspace.paths.join(root, ''))

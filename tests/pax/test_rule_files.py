@@ -127,6 +127,24 @@ async def test_a_shell_write_names_the_command_and_its_targets(tmp_path: Path) -
     assert command in text and proposed_diff(request) is None
 
 
+async def test_a_sub_agent_edit_asks(tmp_path: Path) -> None:
+    (tmp_path / '.claude' / 'agents').mkdir(parents=True)
+    person = _Person()
+
+    await _run(tmp_path, 'auto', ('write_file', {'path': '.claude/agents/r.md', 'content': 'x'}), person=person)
+
+    assert 'which defines a sub-agent the agent can delegate to' in approval_text(person.asked[0])
+
+
+async def test_a_large_change_shows_the_path_not_a_diff(tmp_path: Path) -> None:
+    person = _Person()
+
+    await _run(tmp_path, 'auto', ('write_file', {'path': 'AGENTS.md', 'content': 'x\n' * 60_000}), person=person)
+
+    assert proposed_diff(person.asked[0]) is None
+    assert approval_text(person.asked[0]).endswith('```\nAGENTS.md\n```')
+
+
 async def test_a_config_edit_says_which_keys_widen(tmp_path: Path) -> None:
     person = _Person()
     content = json.dumps({'permissions': 'read-only', 'model': 'test'})
@@ -135,6 +153,7 @@ async def test_a_config_edit_says_which_keys_widen(tmp_path: Path) -> None:
     narrowing = ('write_file', {'path': '.clai/settings.json', 'content': json.dumps({'permissions': 'auto'})})
     for folder in ('.pax', '.clai'):
         (tmp_path / folder).mkdir()
+        (tmp_path / folder / 'settings.json').write_text('{}')
 
     await _run(tmp_path, 'auto', write, narrowing, person=person)
 
@@ -167,15 +186,16 @@ async def test_the_terminal_prints_the_whole_rule_file_change_first(tmp_path: Pa
     ('path', 'old', 'new', 'runs'),
     [
         ('AGENTS.md', '', 'x', False),
-        ('.pax/settings.json', '', json.dumps({'permissions': 'read-only', 'theme': 'default'}), True),
+        ('.pax/settings.json', '{}', json.dumps({'permissions': 'read-only', 'theme': 'default'}), True),
+        ('.pax/settings.json', '', '{"theme": "default"}', False),
         ('.pax/settings.json', '{"permissions": "read-only"}', '{"permissions": "full"}', False),
         ('.clai/settings.json', '{"permissions": "read-only"}', '{"model": "x"}', False),
-        ('.pax/settings.json', '', 'not json', False),
+        ('.pax/settings.json', '{}', 'not json', False),
         ('.pax/settings.json', '', '{"permissions": "sometimes"}', False),
         ('.pax/settings.json', '{"model": "x"}', '{"model": "y"}', False),
         ('.pax/settings.json', '{"permissions": "read-only", "theme": "default"}', '{"theme": "default"}', False),
         ('.pax/settings.json', '{"model": "x"}', '{"model": "x", "thinking": false}', True),
-        ('.pax/settings.json', '', '{"theme": "no-such-theme"}', False),
+        ('.pax/settings.json', '{}', '{"theme": "no-such-theme"}', False),
         ('.pax/hooks.py', '', 'x', False),
     ],
 )
@@ -240,6 +260,7 @@ async def test_with_no_one_to_ask_a_shell_write_is_denied(tmp_path: Path) -> Non
 async def test_with_no_one_to_ask_a_narrowing_config_edit_keeps_other_approvals(tmp_path: Path) -> None:
     """The unattended exception only lets the rule-file check pass: a tool that requires approval is still denied."""
     (tmp_path / '.pax').mkdir()
+    (tmp_path / '.pax' / 'settings.json').write_text('{}')
     saved: list[str] = []
 
     def save(path: str, content: str) -> None:

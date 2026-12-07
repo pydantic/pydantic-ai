@@ -987,6 +987,25 @@ class TestWriteRules:
         assert isinstance(result.output, DeferredToolRequests)
         assert [request.remember for request in permission_requests(result.output)] == [False]
 
+    async def test_a_write_is_resolved_as_the_file_tools_open_it(self, tmp_path: Path) -> None:
+        """`..` is collapsed before symlinks are followed, so `jump/../notes.md` is `notes.md`, a link to `AGENTS.md`."""
+        (tmp_path / 'nested' / 'dir').mkdir(parents=True)
+        (tmp_path / 'jump').symlink_to(tmp_path / 'nested' / 'dir')
+        (tmp_path / 'AGENTS.md').write_text('old')
+        (tmp_path / 'notes.md').symlink_to(tmp_path / 'AGENTS.md')
+        rules = [PermissionRule('ask', writes=['AGENTS.md'])]
+        agent = Agent[None, 'str | DeferredToolRequests'](
+            _calls(('write_file', {'path': 'jump/../notes.md', 'content': 'x'})),
+            deps_type=type(None),
+            output_type=[str, DeferredToolRequests],
+            capabilities=[LocalWorkspace(tmp_path), FileSystem(), Permissions('auto', rules=rules)],
+        )
+
+        result = await agent.run('go')
+
+        assert isinstance(result.output, DeferredToolRequests)
+        assert (tmp_path / 'AGENTS.md').read_text() == 'old'
+
     async def test_an_allow_write_rule_needs_the_symlink_target_to_match(self, tmp_path: Path) -> None:
         (tmp_path / 'notes').mkdir()
         (tmp_path / 'notes' / 'link').symlink_to(tmp_path / 'app.py')

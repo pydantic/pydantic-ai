@@ -66,10 +66,14 @@ DEFAULT_RULE_FILES: tuple[str, ...] = (
     'CLAUDE.md',
     '.agents/skills/*',
     '.claude/skills/*',
+    '.agents/agents/*',
+    '.claude/agents/*',
+    '.codex/agents/*',
     '.clai/*',
     '.pax/*',
 )
-"""Globs for the workspace files that steer future sessions: instruction files, skills, and Pax's project config."""
+"""Globs for the workspace files that steer future sessions: instruction files, skills, sub-agents, and Pax's
+project config."""
 
 
 def _validate_user_path(value: str) -> str:
@@ -192,7 +196,7 @@ class Settings(BaseModel):
     rule_files: list[Annotated[str, Field(min_length=1)]] = Field(
         default=list(DEFAULT_RULE_FILES),
         description=(
-            'User-only JSON list of globs for rule files (instruction files, skills, project config), matched at any '
+            'User-only JSON list of globs for rule files (instruction files, skills, sub-agents, project config), matched at any '
             'depth. Outside full, every edit of one asks, and the approval is never remembered. Applies at next start.'
         ),
     )
