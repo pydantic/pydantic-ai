@@ -70,9 +70,10 @@ class HandleDeferredToolCalls(AbstractCapability[AgentDepsT]):
       The wait is [`wait_for_external_event`][pydantic_ai.external_events.wait_for_external_event]:
       in a plain run it happens in this process, and in a durable run on an engine that supports it,
       currently Temporal with [`TemporalDurability`][pydantic_ai.durable_exec.temporal.TemporalDurability],
-      and AWS Lambda durable functions and Absurd with Pydantic AI Harness's `AWSLambdaDurability` and
-      `AbsurdDurability`, the engine records the handler's answer and suspends the run while it waits.
-      Other durable engines refuse the wait with a [`UserError`][pydantic_ai.exceptions.UserError].
+      DBOS with [`DBOSDurability`][pydantic_ai.durable_exec.dbos.DBOSDurability], and AWS Lambda durable
+      functions and Absurd with Pydantic AI Harness's `AWSLambdaDurability` and `AbsurdDurability`, the
+      engine records the handler's answer and suspends the run while it waits. Other durable engines
+      refuse the wait with a [`UserError`][pydantic_ai.exceptions.UserError].
 
     See [Handle Deferred Tool Calls](../capabilities/handle-deferred-tool-calls.md).
 
@@ -141,6 +142,7 @@ class HandleDeferredToolCalls(AbstractCapability[AgentDepsT]):
     summarizes the timer that bounds the wait and, without an `id`, the local activity that calls the handler
     (`ask: {name}`). With an `id`, the handler runs as the capability's activity
     `agent__{agent}__capability__{id}__ask` on the worker's copy of the capability; keep the `id` stable too.
+    On DBOS, it names the step that draws the token and the step that calls the handler, as on AWS Lambda.
     """
 
     if TYPE_CHECKING:
