@@ -47,7 +47,7 @@ with TemporaryDirectory() as workspace:
             FileSystem(read_only=True),
             RepoContext(),
             Skills('skills'),
-            SubAgents(agents=[SubAgent(worker, max_calls=1)], agent_folders=None),
+            SubAgents(agents=[SubAgent(worker, max_calls=1)]),
             CompactionThreshold(tokens=100_000),
             SlidingWindowCompaction(keep_messages=10),
         ],
