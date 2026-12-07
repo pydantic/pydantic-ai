@@ -19,9 +19,12 @@ from pydantic_ai import (
     Choices,
     RunContext,
 )
+from pydantic_ai._instrumentation import model_request_parameters_attributes
 from pydantic_ai.capabilities import AbstractCapability, durable_operation
+from pydantic_ai.durable_exec import ModelCompactMessagesParams, ModelRequestParams
 from pydantic_ai.messages import (
     ModelMessage,
+    ModelRequest,
     ModelResponse,
     TextPart,
     ToolCallPart,
@@ -30,6 +33,7 @@ from pydantic_ai.messages import (
 from pydantic_ai.models import ModelRequestContext, ModelRequestParameters
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
+from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.toolsets import AbstractToolset, FunctionToolset, ToolsetTool
 from pydantic_ai.usage import RunUsage
 from pydantic_ai.workspaces import WorkspaceBackend, WorkspaceRef
@@ -664,11 +668,6 @@ async def test_model_request_transport_carries_the_attempt() -> None:
 
 async def test_model_request_transport_carries_mcp_telemetry_redaction_fields() -> None:
     """The activity redacts a URL-derived MCP identity on the model unit's span, as in-process runs do."""
-    from pydantic_ai._instrumentation import model_request_parameters_attributes
-    from pydantic_ai.durable_exec import ModelCompactMessagesParams, ModelRequestParams
-    from pydantic_ai.messages import ModelRequest
-    from pydantic_ai.tools import ToolDefinition
-
     identity = 'mcp.example.test'
     agent = Agent(TestModel(), name='telemetry-transport', capabilities=[AzureDurableTaskDurability()])
     capability = AzureDurableTaskDurability.from_agent(agent)
