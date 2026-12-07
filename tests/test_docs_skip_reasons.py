@@ -183,15 +183,14 @@ def test_allowlist_has_no_slack(rel: str) -> None:
     assert page.exists(), f'{rel} is in UNEXPLAINED but does not exist; remove the entry.'
     found = len(_unexplained_skips(page))
     allowed = UNEXPLAINED[rel]
-    if found > allowed:
-        # Never tell anyone to raise the allowance: that is the edit this check exists to prevent.
-        raise AssertionError(
-            f'{rel} has gained an unexplained `test="skip"`: {found} now, {allowed} allowed. '
-            'Give the new one a reason comment, or drop its `test="skip"`. '
-            'Do not raise the number in UNEXPLAINED, which is what this check is here to stop.'
-        )
+    # One assert, so the message branches without leaving a statement that a green run never reaches.
+    # The gained case must never advise raising the number: that is the edit this check exists to prevent.
     assert found == allowed, (
-        f'{rel} is down to {found} unexplained `test="skip"` fences but UNEXPLAINED still says {allowed}. '
+        f'{rel} has gained an unexplained `test="skip"`: {found} now, {allowed} allowed. Give the new one a '
+        'reason comment, or drop its `test="skip"`. Do not raise the number in UNEXPLAINED, which is what '
+        'this check is here to stop.'
+        if found > allowed
+        else f'{rel} is down to {found} unexplained `test="skip"` fences but UNEXPLAINED still says {allowed}. '
         + ('Remove its entry.' if found == 0 else f'Lower it to {found}.')
         + ' Leaving the higher number is room for a new skip to slip in.'
     )
