@@ -23,7 +23,7 @@ This package does not define an agent capability.
 
 ## Why content-addressing
 
-A conversation with images, audio, other `BinaryContent`, or large text parts (such as big tool returns) inlines those payloads into every persisted snapshot. Content-addressed stores derive each URI from the payload's SHA-256 hash, so identical bytes are written once no matter how many messages or snapshots reference them. Moving to a different store backend is a one-line swap because the URI does not change.
+A conversation with images, audio, other `BinaryContent`, or large text parts (such as large tool returns) inlines those payloads into every persisted snapshot. Content-addressed stores derive each URI from the payload's SHA-256 hash, so identical bytes are written once no matter how many messages or snapshots reference them. Moving to a different store backend is a one-line swap because the URI does not change.
 
 ## Stores
 
@@ -37,7 +37,7 @@ Every store implements the `MediaStore` protocol (`put`, `get`, `exists`, `publi
 | `MongoMediaStore(...)` | MongoDB (sha256-addressed chunking) | A MongoDB deployment; blobs larger than one BSON document, split so no chunk hits the 16 MiB cap |
 | `PostgresMediaStore(...)` | PostgreSQL (one `BYTEA` row per blob) | A PostgreSQL deployment; blobs up to 1 GB |
 
-`SqliteMediaStore` accepts `connection=` instead of `database=` to share a `sqlite3.Connection`. On that connection, `put` commits its insert when no transaction is open and otherwise leaves the commit to you; a Python 3.12+ `autocommit=False` connection always has one open. The store's first call creates its table without committing, so inside your transaction the table lands when you commit. A connection the store opens from `database=` waits up to 30 seconds for another writer before raising `database is locked`; a `connection=` keeps whatever timeout the caller set.
+`S3MediaStore` uses path-style URLs plus handrolled SigV4, so it is compatible with AWS S3, Cloudflare R2 (`region='auto'`), MinIO, and other S3-compatible providers. It uses PUT/GET/HEAD only: no multipart, lifecycle, or listing. `SqliteMediaStore` accepts `connection=` instead of `database=` to share a `sqlite3.Connection`. On that connection, `put` commits its insert when no transaction is open and otherwise leaves the commit to you; a Python 3.12+ `autocommit=False` connection always has one open. The store's first call creates its table without committing, so inside your transaction the table lands when you commit. A connection the store opens from `database=` waits up to 30 seconds for another writer before raising `database is locked`; a `connection=` keeps whatever timeout the caller set.
 
 `MongoMediaStore` needs the `mongodb` extra (`pymongo>=4.17.0`) and is imported the same way (`from pydantic_ai_harness.media import MongoMediaStore`). Pass a shared `AsyncMongoClient` as `client=`, or a connection string as `db_url=` (the store then owns the client; call `await store.aclose()` to release it). `database=` is always required.
 
@@ -86,9 +86,9 @@ async def build_media_store() -> tuple[PostgresMediaStore, asyncpg.Pool]:
 
 Close the returned pool during application shutdown. The store does not manage it.
 
-A `KeyStrategy` controls the on-store layout for `FileMediaStore` and `S3MediaStore` (`SqliteMediaStore`, `MongoMediaStore`, and `PostgresMediaStore` key on the digest itself, so they take `table=` / `collection=` instead), and a `PublicUrlResolver` (or `make_static_public_url`) turns a stored URI into a public URL when the store is served over HTTP. `FileMediaStore` rejects a URI that is not `media+sha256://<hex>` before calling the strategy.
+A `KeyStrategy` controls the on-store layout for `FileMediaStore` and `S3MediaStore` (`SqliteMediaStore`, `MongoMediaStore`, and `PostgresMediaStore` key on the digest itself, so they take `table=` / `collection=` instead), and a `PublicUrlResolver` (or `make_static_public_url`) turns a stored URI into a public URL when the store is served over HTTP. If the target model doesn't accept that URL type, Pydantic AI providers download the bytes, so a URL costs a download, not a failed request. `FileMediaStore` rejects a URI that is not `media+sha256://<hex>` before calling the strategy.
 
-`get_metadata(uri)` round-trips the user-supplied `metadata` mapping on all five stores (S3 lowercases keys) and raises `FileNotFoundError` for a blob that was never stored. On `FileMediaStore` a later `put` of the same bytes with metadata replaces it; on `S3MediaStore` every `put` replaces it, so one without metadata clears it; the SQLite, MongoDB, and PostgreSQL stores keep the first. On Disk and S3 this holds for puts that resolve to the same key, which a custom `key_strategy` may not. `get_metadata` never returns `media_type`, which S3 sends as `Content-Type` and the database stores keep in a column.
+`get_metadata(uri)` round-trips the user-supplied `metadata` mapping on all five stores (S3 sends metadata as signed `x-amz-meta-*` headers read back from HEAD; keys must match `[A-Za-z0-9-]+` and come back lowercased) and raises `FileNotFoundError` for a blob that was never stored. On `FileMediaStore` a later `put` of the same bytes with metadata replaces it; on `S3MediaStore` every `put` replaces it, so one without metadata clears it; the SQLite, MongoDB, and PostgreSQL stores keep the first. On Disk and S3 this holds for puts that resolve to the same key, which a custom `key_strategy` may not. `get_metadata` never returns `media_type`, which S3 sends as `Content-Type` and the database stores keep in a column.
 
 ## Walker helpers
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import re
 import threading
+import warnings
 from collections.abc import AsyncGenerator, AsyncIterator, Callable, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -21,6 +22,7 @@ from pydantic_ai import (
     CancellationToken,
     RequestUsage,
     RunCancelled,
+    ToolAnnotations,
     ToolOutput,
     UsageLimits,
 )
@@ -889,21 +891,51 @@ The user wants you to delete X.\
         assert not _follow_up_seen(result.all_messages(), '<tool_result')
 
     async def test_run_scoped_sequential_mode_uses_normal_execution(self) -> None:
-        agent = Agent(TestModel(), capabilities=[BackgroundTools()])
+        instructions: list[str | None] = []
+
+        def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            instructions.append(info.instructions)
+            if sum(isinstance(message, ModelResponse) for message in messages) < 2:
+                return ModelResponse(parts=[ToolCallPart('selected', '{}'), ToolCallPart('barrier', '{}')])
+            return ModelResponse(parts=[TextPart(content='done')])
+
+        agent = Agent(FunctionModel(model_fn), capabilities=[BackgroundTools()])
 
         @agent.tool_plain(metadata={'background': True})
         async def selected() -> str:
             return 'normal result'
 
-        with ToolManager.parallel_execution_mode('sequential'):
+        # A tool that asks to run sequentially makes that choice itself, so the warning leaves it out.
+        @agent.tool_plain(metadata={'background': True}, sequential=True)
+        async def barrier() -> str:
+            return 'barrier result'
+
+        with ToolManager.parallel_execution_mode('sequential'), pytest.warns(UserWarning) as warned:
             result = await agent.run('go')
 
-        assert any(
-            isinstance(part, ToolReturnPart) and part.tool_name == 'selected' and part.content == 'normal result'
+        assert [str(warning.message) for warning in warned] == snapshot(
+            [
+                "`BackgroundTools` runs 'selected' in the foreground because this run executes tools sequentially (parallel execution mode `sequential`, which a durable engine such as AWS Lambda, Absurd or pgtask sets), and does not tell the model about background calls."
+            ]
+        )
+        # Attributed to the capability's module, so it can be filtered by module as well as by message.
+        assert warned[0].filename.endswith('background_tools/_capability.py')
+        assert instructions == [None, None, None]
+        assert [
+            (part.tool_name, part.content)
             for message in result.all_messages()
             if isinstance(message, ModelRequest)
             for part in message.parts
+            if isinstance(part, ToolReturnPart)
+        ] == snapshot(
+            [
+                ('selected', 'normal result'),
+                ('barrier', 'barrier result'),
+                ('selected', 'normal result'),
+                ('barrier', 'barrier result'),
+            ]
         )
+        assert not _ack_seen(result.all_messages())
 
     async def test_sync_tool_can_enqueue_from_its_worker_thread(self) -> None:
         agent = Agent(_model_calling('sync_bg'), capabilities=[BackgroundTools()])
@@ -1117,8 +1149,17 @@ The user wants you to delete X.\
             return ModelResponse(parts=[TextPart(content='done')])
 
         agent = Agent(FunctionModel(model_fn), capabilities=[BackgroundTools()])
-        await agent.run('go')
 
+        @agent.tool_plain(metadata={'background': True})
+        async def selected() -> str:
+            return 'result'  # pragma: no cover
+
+        # A parallel run can background the tool, so it does not warn that the tool runs in the foreground.
+        with warnings.catch_warnings(record=True) as warned:
+            warnings.simplefilter('always')
+            await agent.run('go')
+
+        assert warned == []
         assert seen == [
             'Some tools reply that a call is running in the background. This means that exact call is pending. '
             'Do not repeat or poll it. Its result will arrive automatically in a later message. Continue only '
@@ -2259,6 +2300,75 @@ The user wants you to delete X.\
         assert 'run_in_background' not in research_tool.parameters_json_schema['properties']
         assert _ack_seen(result.all_messages())
 
+    @pytest.mark.parametrize(
+        ('long_running', 'metadata', 'in_background'),
+        [
+            (True, None, True),
+            (True, {'background': False}, False),
+            (False, None, False),
+            (None, None, False),
+        ],
+        ids=['long-running', 'metadata-false-wins', 'not-long-running', 'unset'],
+    )
+    async def test_default_selector_runs_long_running_tools_in_background(
+        self, long_running: bool | None, metadata: dict[str, object] | None, in_background: bool
+    ) -> None:
+        def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts):
+                return ModelResponse(parts=[TextPart(content='done')])
+            return ModelResponse(parts=[ToolCallPart(tool_name='research', args='{}')])
+
+        agent = Agent(FunctionModel(model_fn), capabilities=[BackgroundTools()])
+
+        @agent.tool_plain(annotations=ToolAnnotations(long_running=long_running), metadata=metadata)
+        async def research() -> str:
+            return 'researched'
+
+        result = await agent.run('go')
+
+        assert _ack_seen(result.all_messages()) == in_background
+
+    @pytest.mark.parametrize('run_in_background', [True, False])
+    async def test_optional_metadata_lets_the_model_decide_for_a_long_running_tool(
+        self, run_in_background: bool
+    ) -> None:
+        seen: list[ToolDefinition] = []
+
+        def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            seen.extend(info.function_tools)
+            if any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts):
+                return ModelResponse(parts=[TextPart(content='done')])
+            return ModelResponse(
+                parts=[ToolCallPart(tool_name='research', args={'run_in_background': run_in_background})]
+            )
+
+        agent = Agent(FunctionModel(model_fn), capabilities=[BackgroundTools()])
+
+        @agent.tool_plain(annotations=ToolAnnotations(long_running=True), metadata={'background': 'optional'})
+        async def research() -> str:
+            return 'researched'
+
+        result = await agent.run('go')
+
+        assert all('run_in_background' in tool.parameters_json_schema['properties'] for tool in seen)
+        assert _ack_seen(result.all_messages()) == run_in_background
+
+    async def test_custom_selector_ignores_long_running_annotation(self) -> None:
+        def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts):
+                return ModelResponse(parts=[TextPart(content='done')])
+            return ModelResponse(parts=[ToolCallPart(tool_name='research', args='{}')])
+
+        agent = Agent(FunctionModel(model_fn), capabilities=[BackgroundTools(tools=['other'])])
+
+        @agent.tool_plain(annotations=ToolAnnotations(long_running=True))
+        async def research() -> str:
+            return 'researched'
+
+        result = await agent.run('go')
+
+        assert not _ack_seen(result.all_messages())
+
     async def test_optional_tool_with_existing_run_in_background_parameter_is_rejected(self) -> None:
         def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
             return ModelResponse(parts=[ToolCallPart(tool_name='research', args='{}')])  # pragma: no cover
@@ -2390,9 +2500,15 @@ The user wants you to delete X.\
         async def research() -> str:
             return 'researched'  # pragma: no cover
 
-        with ToolManager.parallel_execution_mode('sequential'):
+        # Each run warns once: the run's own copy of the capability starts without the warning recorded.
+        with (
+            ToolManager.parallel_execution_mode('sequential'),
+            pytest.warns(UserWarning, match="runs 'research'") as warned,
+        ):
             await agent.run('go')
+            await agent.run('go again')
 
+        assert len(warned) == 2
         assert 'run_in_background' not in seen[0].parameters_json_schema['properties']
 
 

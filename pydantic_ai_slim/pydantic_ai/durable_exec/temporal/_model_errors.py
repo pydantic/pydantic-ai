@@ -15,17 +15,17 @@ encoded, fails as Temporal's `ActivityError` as before.
 
 from __future__ import annotations
 
-from collections.abc import Generator
+from collections.abc import Generator, Sequence
 from contextlib import contextmanager
 from datetime import timedelta
 from typing import Any, cast
 
 from pydantic import TypeAdapter
-from pydantic_core import to_jsonable_python
 from temporalio import activity
 from temporalio.common import RetryPolicy
 from temporalio.exceptions import ActivityError, ApplicationError
 
+from ..._model_request_attempts import AttemptTiming, attempt_timing, mark_attempt_timing
 from ..._unsupported_settings import raised_for_fallback
 from ...exceptions import (
     ModelAPIError,
@@ -40,11 +40,16 @@ from ...exceptions import (
     UnexpectedModelBehavior,
     UnsupportedSettingWarning,
     UserError,
-    _CategorizedHTTPError,  # pyright: ignore[reportPrivateUsage]
 )
 from ...messages import ModelResponse
+from .._model_error_codec import decode_model_error as _decode, encode_model_error as _encode
 from .._retry_after import model_error_retry_after
-from .._utils import mark_streamed_before_failing, streamed_before_failing
+from .._utils import (
+    mark_resolved_output_mode,
+    mark_streamed_before_failing,
+    resolved_output_mode,
+    streamed_before_failing,
+)
 
 _DETAILS_KEY = 'pydantic_ai_model_error'
 """Marks the `ApplicationError` detail that holds an encoded model error."""
@@ -54,85 +59,19 @@ _STREAMED_KEY = 'pydantic_ai_streamed_before_failing'
 
 _response_adapter: TypeAdapter[ModelResponse] = TypeAdapter(ModelResponse)
 
+_OUTPUT_MODE_KEY = 'pydantic_ai_resolved_output_mode'
+"""The optional detail that holds the output mode a failed stream resolved `'auto'` to; see `mark_resolved_output_mode`."""
+
+_ATTEMPT_TIMING_KEY = 'pydantic_ai_attempt_timing'
+"""The detail that holds when the activity's model request started and how long it ran; see `mark_attempt_timing`."""
+
+_attempt_timing_adapter: TypeAdapter[AttemptTiming] = TypeAdapter(AttemptTiming)
+
 _RETRY_MODEL_REQUEST_KEY = 'pydantic_ai_retry_model_request'
 """Marks the `ApplicationError` detail that holds a `RetryModelRequest`'s model name."""
 
 _UNSUPPORTED_SETTING_KEY = 'pydantic_ai_unsupported_setting'
 """Marks the `ApplicationError` detail that holds the message of an `UnsupportedSettingWarning` raised for `fallback_on`."""
-
-
-def _encode(error: ModelAPIError) -> dict[str, Any] | None:
-    """The JSON-compatible form of `error`, or `None` if it can't be rebuilt in the workflow."""
-    error_type = type(error)
-    if not error_type.__module__.startswith('pydantic_ai.'):
-        # Only Pydantic AI's own error classes are rebuilt. `pydantic_ai` is passed through the workflow
-        # sandbox, so each of its classes is one class on both sides; an application module is re-imported
-        # per sandbox, so its classes can't be relied on to resolve to the one the activity raised.
-        return None
-    # An HTTP error with a category is named after its category, so it's marked to be rebuilt as the HTTP class with
-    # that name rather than the category itself, from the arguments it takes as a `ModelHTTPError`.
-    categorized_http = isinstance(error, _CategorizedHTTPError)
-    reduced = ModelHTTPError.__reduce__(error) if categorized_http else error.__reduce__()
-    if not isinstance(reduced, tuple) or len(reduced) < 2 or reduced[0] is not error_type:
-        return None
-    args = reduced[1]
-    state = reduced[2] if len(reduced) > 2 else None
-    if isinstance(state, dict):
-        # What Pydantic AI attached to the error isn't JSON: what has to cross is carried separately below.
-        state = {
-            key: value for key, value in cast(dict[str, Any], state).items() if not key.startswith('_pydantic_ai_')
-        }
-    encoded: dict[str, Any] = {
-        'module': error_type.__module__,
-        'qualname': error_type.__qualname__,
-        # A response body can hold anything the provider sent; whatever isn't JSON crosses as a string.
-        'args': to_jsonable_python(list(args), fallback=str),
-        'state': to_jsonable_python(state, fallback=str) if state is not None else None,
-    }
-    if categorized_http:
-        encoded['categorized_http'] = True
-    return encoded
-
-
-def _model_error_class(module_name: object, qualname: object, *, categorized_http: bool) -> type[ModelAPIError] | None:
-    """The loaded Pydantic AI model error class with this name, if any.
-
-    Looked up among the subclasses already loaded rather than imported by name, so details that came
-    off the wire never decide what gets imported. An HTTP error with a category has its category's name,
-    so `categorized_http` says which of the two to find.
-    """
-    pending: list[type[ModelAPIError]] = [ModelAPIError]
-    while pending:
-        error_type = pending.pop()
-        if (
-            error_type.__module__ == module_name
-            and error_type.__qualname__ == qualname
-            and issubclass(error_type, _CategorizedHTTPError) == categorized_http
-        ):
-            return error_type
-        pending.extend(error_type.__subclasses__())
-    return None
-
-
-def _decode(encoded: dict[str, Any]) -> ModelAPIError | None:
-    """Rebuild the model error `_encode` encoded, or `None` if its class can't be found."""
-    module_name = encoded.get('module')
-    if not isinstance(module_name, str) or not module_name.startswith('pydantic_ai.'):
-        return None
-    categorized_http = encoded.get('categorized_http') is True
-    if (
-        error_type := _model_error_class(module_name, encoded.get('qualname'), categorized_http=categorized_http)
-    ) is None:
-        return None
-    args: list[Any] = encoded.get('args') or []
-    try:
-        error = error_type(*args)
-        if (state := encoded.get('state')) is not None:
-            error.__setstate__(state)
-    except Exception:
-        # A subclass whose constructor doesn't take what its `__reduce__` returns can't be rebuilt.
-        return None
-    return error
 
 
 @contextmanager
@@ -174,7 +113,7 @@ def model_errors_as_application_errors(
         # at the same model would raise it again.
         raise ApplicationError(
             str(warning),
-            {_UNSUPPORTED_SETTING_KEY: str(warning)},
+            {_UNSUPPORTED_SETTING_KEY: str(warning), **_timing_detail(warning)},
             type=UnsupportedSettingWarning.__name__,
             non_retryable=True,
         ) from warning
@@ -196,7 +135,22 @@ def _crossing_details(error: ModelAPIError) -> tuple[dict[str, Any], ...]:
     detail: dict[str, Any] = {_DETAILS_KEY: encoded}
     if (streamed := streamed_before_failing(error)) is not None:
         detail[_STREAMED_KEY] = _response_adapter.dump_python(streamed, mode='json')
-    return (detail,)
+    if (output_mode := resolved_output_mode(error)) is not None:
+        detail[_OUTPUT_MODE_KEY] = output_mode
+    return ({**detail, **_timing_detail(error)},)
+
+
+def _timing_detail(error: BaseException) -> dict[str, Any]:
+    """The detail that carries the timing `mark_attempt_timing` put on `error`, if any."""
+    if (timing := attempt_timing(error)) is None:
+        return {}
+    return {_ATTEMPT_TIMING_KEY: _attempt_timing_adapter.dump_python(timing, mode='json')}
+
+
+def _restore_timing(error: BaseException, detail: dict[str, Any]) -> None:
+    """Mark `error` with the timing the activity measured, if `detail` carries it."""
+    if (timing := detail.get(_ATTEMPT_TIMING_KEY)) is not None:
+        mark_attempt_timing(error, _attempt_timing_adapter.validate_python(timing))
 
 
 def _next_retry_delay(error: ModelAPIError) -> timedelta | None:
@@ -213,6 +167,21 @@ def _next_retry_delay(error: ModelAPIError) -> timedelta | None:
     return None if delay is None else timedelta(seconds=delay)
 
 
+def shortest_next_retry_delay(errors: Sequence[BaseException]) -> timedelta | None:
+    """The delay before retrying a failure made up of `errors`, all retryable: the shortest any provider asked for.
+
+    Only when every error is a model error with a `retry_after`, as an error without one, like a 503 with no
+    `Retry-After`, might not recur on the retry policy's own backoff. Each delay is capped as `_next_retry_delay` caps it.
+    """
+    delays: list[timedelta] = []
+    for error in errors:
+        delay = _next_retry_delay(error) if isinstance(error, ModelAPIError) else None
+        if delay is None:
+            return None
+        delays.append(delay)
+    return min(delays, default=None)
+
+
 _ERROR_CATEGORIES = (
     ModelRateLimitError,
     ModelQuotaExceededError,
@@ -222,6 +191,15 @@ _ERROR_CATEGORIES = (
     # Also covers its subclasses, like `ModelContextWindowExceededError`.
     ModelRequestRejectedError,
 )
+
+
+def retry_policy_type(error: BaseException) -> str:
+    """The `ApplicationError` type a retry policy's `non_retryable_error_types` matches for `error` from an activity.
+
+    That's `_retry_policy_type` for a model error, which `model_errors_as_application_errors` stamps, and the class name
+    Temporal uses for any other exception.
+    """
+    return _retry_policy_type(error) if isinstance(error, ModelAPIError) else type(error).__name__
 
 
 def _retry_policy_type(error: ModelAPIError) -> str:
@@ -242,11 +220,17 @@ def _retry_policy_type(error: ModelAPIError) -> str:
     `UnexpectedModelBehavior`, and reports that name, which `with_non_retryable_errors` adds to every retry policy.
     So Temporal doesn't retry it as often as the policy allows (by default, without limit), and the workflow rebuilds
     it for the agent's `ModelFallback` or retry capability to handle, as they run in the workflow.
+
+    Likewise, a [`ModelFeatureUnsupportedError`][pydantic_ai.exceptions.ModelFeatureUnsupportedError], which the
+    model raises before sending a request it can't serve, is also a `UserError` and reports that name, so it stays
+    non-retryable whatever `non_retryable_model_errors` says, as it was when it was a plain `UserError`.
     """
     if type(error).__module__ != ModelAPIError.__module__:
         return type(error).__name__
     if isinstance(error, UnexpectedModelBehavior):
         return UnexpectedModelBehavior.__name__
+    if isinstance(error, UserError):
+        return UserError.__name__
     if isinstance(error, ModelHTTPError):
         return 'ModelHTTPError'
     if isinstance(error, _ERROR_CATEGORIES):
@@ -277,13 +261,20 @@ def _rebuild(application_error: ApplicationError) -> ModelAPIError | Unsupported
         return None
     detail = cast(dict[str, Any], details[0])
     if isinstance(message := detail.get(_UNSUPPORTED_SETTING_KEY), str):
-        return UnsupportedSettingWarning(message)
+        warning = UnsupportedSettingWarning(message)
+        _restore_timing(warning, detail)
+        return warning
     encoded = detail.get(_DETAILS_KEY)
     if not isinstance(encoded, dict):
         return None
     error = _decode(cast(dict[str, Any], encoded))
-    if error is not None and (streamed := detail.get(_STREAMED_KEY)) is not None:
+    if error is None:
+        return None
+    if (streamed := detail.get(_STREAMED_KEY)) is not None:
         mark_streamed_before_failing(error, _response_adapter.validate_python(streamed))
+    if (output_mode := detail.get(_OUTPUT_MODE_KEY)) in ('tool', 'native', 'prompted'):
+        mark_resolved_output_mode(error, output_mode)
+    _restore_timing(error, detail)
     return error
 
 
