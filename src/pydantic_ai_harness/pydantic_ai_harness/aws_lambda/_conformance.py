@@ -42,12 +42,6 @@ SUPPORT: Mapping[str, Support] = {
         match=r'the run recorded 1 `model\.request` units',
         issue=15912,
     ),
-    'PydanticAIDocs': Support(
-        'broken',
-        'its `for_run` copy builds a new toolset, which AWS Lambda refuses as one added at run time',
-        match='cannot be added at runtime with AWS Lambda',
-        issue=14403,
-    ),
     'Timers': Support(
         'refused',
         'in-process timers cannot survive replay or worker restart',

@@ -68,12 +68,6 @@ SUPPORT: Mapping[str, Support] = {
         match=r'the run recorded 1 `model\.request` units',
         issue=15912,
     ),
-    'PydanticAIDocs': Support(
-        'broken',
-        'its `for_run` copy builds a new toolset, which Absurd refuses as one added at run time',
-        match='cannot be added at runtime with Absurd',
-        issue=14403,
-    ),
     'RunContext.emit_from_tool': Support(
         'broken', _SIDE_EFFECTS_DROPPED, match=r"recovery lost \['event:tool'\]", issue=16204
     ),
