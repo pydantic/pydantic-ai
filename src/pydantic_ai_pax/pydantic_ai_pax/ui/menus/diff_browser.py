@@ -225,7 +225,7 @@ def _run_editor_command(command: Sequence[str]) -> int:  # pragma: no cover
 
 def _hides_content(file: ReviewedFile) -> bool:
     """Whether `file` is shown without all of its changed content: cut short, binary, filtered, or too large."""
-    return file.truncated or (not file.lines and file.note not in ('Empty file.', 'Mode changed.'))
+    return file.truncated or file.hides_content
 
 
 def checkout_file(root: Path, path: str) -> Path | None:

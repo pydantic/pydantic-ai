@@ -16,7 +16,7 @@ import re
 import stat
 from collections.abc import AsyncGenerator, Iterable, Sequence
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
 from typing import Literal
@@ -25,6 +25,7 @@ from anyio import to_thread
 
 from pydantic_ai_pax.runtime import git_diff
 from pydantic_ai_pax.runtime.git_diff import FileStatus, GitDiffFile, GitError
+from pydantic_ai_pax.runtime.temporary_directory import temporary_directory
 
 DiffScope = Literal['all', 'uncommitted', 'since_review']
 DiffLineKind = Literal['hunk', 'add', 'remove', 'context', 'meta']
@@ -67,6 +68,8 @@ class ReviewedFile:
     lines: tuple[DiffEntry, ...] = ()
     truncated: bool = False
     note: str | None = None
+    hides_content: bool = False
+    """True when the changed content is not shown at all: binary, filtered, or too large to diff."""
     uncommitted: bool = False
 
 
@@ -449,6 +452,7 @@ async def _snapshot_working_tree(root: Path) -> tuple[str, tuple[ReviewedFile, .
                     path=path.decode(errors='replace'),
                     status=candidates[path],
                     note='Filtered file, not diffed.' if path in filtered else 'Too large to diff.',
+                    hides_content=True,
                     uncommitted=True,
                 )
                 for path in filtered | oversized
@@ -456,7 +460,9 @@ async def _snapshot_working_tree(root: Path) -> tuple[str, tuple[ReviewedFile, .
             key=lambda item: item.path,
         )
     )
-    staged = [path for path in candidates if path not in filtered and path not in oversized]
+    placeholders = await to_thread.run_sync(_placeholders, root, filtered | oversized)
+    # Skipped paths that vanished are removed: `update-index` runs no filter on a missing file.
+    staged = [path for path in candidates if path not in placeholders]
     async with git_diff.temp_index(root, intent_to_add=False, isolated=True) as index:
         if staged:
             # `update-index` takes exact paths and skips ones that vanished, so nothing unchecked is staged.
@@ -472,8 +478,49 @@ async def _snapshot_working_tree(root: Path) -> tuple[str, tuple[ReviewedFile, .
                 index=index,
                 isolated=True,
             )
+        if placeholders:
+            await git_diff.run_git(
+                root,
+                'update-index',
+                '-z',
+                '--index-info',
+                input=await _placeholder_index_info(root, placeholders),
+                index=index,
+                isolated=True,
+            )
         tree_oid = (await git_diff.git(root, *filter_args, 'write-tree', index=index, isolated=True)).strip()
     return tree_oid, skipped
+
+
+def _placeholders(root: Path, paths: Iterable[bytes]) -> dict[bytes, bytes]:
+    """Stand-in content (size and mtime) for each skipped path still present, so checkpoints notice when it changes."""
+    placeholders: dict[bytes, bytes] = {}
+    for rel in paths:
+        try:
+            st = (root / os.fsdecode(rel)).lstat()
+        except FileNotFoundError:
+            continue
+        placeholders[rel] = f'Not diffed by Pax: {st.st_size} bytes, mtime {st.st_mtime_ns}\n'.encode()
+    return placeholders
+
+
+async def _placeholder_index_info(root: Path, placeholders: dict[bytes, bytes]) -> bytes:
+    """Write each placeholder as a blob and return `update-index -z --index-info` input staging them."""
+    async with temporary_directory(prefix='pax-review-') as folder:
+        files = [folder / str(idx) for idx in range(len(placeholders))]
+        await to_thread.run_sync(lambda: [f.write_bytes(c) for f, c in zip(files, placeholders.values())])
+        oids = (
+            await git_diff.git(
+                root,
+                'hash-object',
+                '-w',
+                '--no-filters',
+                '--stdin-paths',
+                input=''.join(f'{f}\n' for f in files).encode(),
+                isolated=True,
+            )
+        ).split()
+    return b''.join(b'100644 %s\t%s\0' % (oid.encode(), path) for oid, path in zip(oids, placeholders))
 
 
 async def write_checkpoint_ref(workspace: Path, *, conversation_id: str, tree_oid: str) -> None:
@@ -527,21 +574,10 @@ async def _toplevel(workspace: Path) -> Path:
     return Path((await git_diff.git(workspace, 'rev-parse', '--show-toplevel', isolated=True)).removesuffix('\n'))
 
 
-def _merge_skipped(
-    files: Sequence[ReviewedFile],
-    omitted: int,
-    skipped: Sequence[ReviewedFile],
-    *,
-    max_files: int,
-) -> tuple[tuple[ReviewedFile, ...], int]:
-    if not skipped:
-        return tuple(files), omitted
-    by_path = {item.path: item for item in files}
-    for item in skipped:
-        by_path[item.path] = item
-    combined = sorted(by_path.values(), key=lambda item: item.path)
-    kept = combined[:max_files]
-    return tuple(kept), omitted + (len(combined) - len(kept))
+def _merge_skipped(files: Sequence[ReviewedFile], skipped: Sequence[ReviewedFile]) -> tuple[ReviewedFile, ...]:
+    """Show each skipped path's row in place of its placeholder diff."""
+    by_path = {item.path: item for item in skipped}
+    return tuple(replace(by_path[f.path], status=f.status) if f.path in by_path else f for f in files)
 
 
 async def _load_views(
@@ -556,22 +592,12 @@ async def _load_views(
     uncommitted_files, uncommitted_omitted, uncommitted_paths = await _diff_view(
         root, uncommitted_target, right=snapshot_oid
     )
-    uncommitted_marked, uncommitted_omitted = _merge_skipped(
-        _mark_uncommitted(uncommitted_files, uncommitted_paths),
-        uncommitted_omitted,
-        skipped,
-        max_files=git_diff.MAX_FILES,
-    )
+    uncommitted_marked = _merge_skipped(_mark_uncommitted(uncommitted_files, uncommitted_paths), skipped)
     if all_target == uncommitted_target:
         all_files, all_omitted = uncommitted_marked, uncommitted_omitted
     else:
         raw_all, all_omitted, _ = await _diff_view(root, all_target, right=snapshot_oid)
-        all_files, all_omitted = _merge_skipped(
-            _mark_uncommitted(raw_all, uncommitted_paths),
-            all_omitted,
-            skipped,
-            max_files=git_diff.MAX_FILES,
-        )
+        all_files = _merge_skipped(_mark_uncommitted(raw_all, uncommitted_paths), skipped)
     since_snapshot = await _since_review_snapshot(
         root,
         checkpoint_oid=checkpoint_oid,
@@ -610,12 +636,7 @@ async def _since_review_snapshot(
             has_checkpoint=False,
         )
     raw_since, since_omitted, _ = await _diff_view(root, checkpoint_oid, right=snapshot_oid)
-    since_files, since_omitted = _merge_skipped(
-        _mark_uncommitted(raw_since, uncommitted_paths),
-        since_omitted,
-        skipped,
-        max_files=git_diff.MAX_FILES,
-    )
+    since_files = _merge_skipped(_mark_uncommitted(raw_since, uncommitted_paths), skipped)
     return DiffSnapshot(
         scope='since_review',
         files=since_files,
@@ -626,19 +647,7 @@ async def _since_review_snapshot(
 
 
 def _mark_uncommitted(files: Sequence[ReviewedFile], uncommitted_paths: frozenset[str]) -> list[ReviewedFile]:
-    return [
-        ReviewedFile(
-            path=file.path,
-            status=file.status,
-            added=file.added,
-            removed=file.removed,
-            lines=file.lines,
-            truncated=file.truncated,
-            note=file.note,
-            uncommitted=file.path in uncommitted_paths,
-        )
-        for file in files
-    ]
+    return [replace(file, uncommitted=file.path in uncommitted_paths) for file in files]
 
 
 async def _resolve_all_target(root: Path, *, head: str | None, fallback: str) -> tuple[str | None, str]:
@@ -680,13 +689,16 @@ async def _repo_root(workspace: Path) -> Path:
 
 
 async def _diff_view(root: Path, target: str, *, right: str) -> tuple[list[ReviewedFile], int, frozenset[str]]:
-    result = await git_diff.diff_against(root, target, right=right, isolated=True)
+    # Reports submodule commits even when `.gitmodules` ignores them.
+    result = await git_diff.diff_against(
+        root, target, right=right, isolated=True, options=('--ignore-submodules=dirty',)
+    )
     return [_build_reviewed_file(entry) for entry in result.files], result.omitted, result.all_paths
 
 
 def _build_reviewed_file(entry: GitDiffFile) -> ReviewedFile:
     if entry.binary:
-        return ReviewedFile(path=entry.path, status=entry.status, note='Binary file.')
+        return ReviewedFile(path=entry.path, status=entry.status, note='Binary file.', hides_content=True)
     if not entry.diff:
         if entry.truncated:
             return ReviewedFile(

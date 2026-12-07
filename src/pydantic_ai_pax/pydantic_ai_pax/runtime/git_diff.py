@@ -41,12 +41,10 @@ DIFF_OPTIONS = (
     '--no-ext-diff',
     '--no-textconv',
     '--no-renames',
-    '--ignore-submodules=dirty',
     '--src-prefix=a/',
     '--dst-prefix=b/',
 )
-"""Git diff flags pinning plain unified output, disabling external/textconv helpers, reporting submodule commits
-even when `.gitmodules` ignores them, and fixing `a/`/`b/` prefixes."""
+"""Git diff flags pinning plain unified output, disabling external/textconv helpers, and fixing `a/`/`b/` prefixes."""
 
 _MAX_STDERR_BYTES = 65_536
 _PATHSPEC_BATCH_CHARS = 8_000
@@ -298,12 +296,14 @@ async def diff_against(
     max_patch_bytes: int | None = None,
     timeout: float | None = None,
     isolated: bool = False,
+    options: Sequence[str] = (),
 ) -> DiffResult:
     """Changed files between `target` and `right` (or the working tree when `right` is `None`).
 
     Sorted by path and capped at `max_files`. Patch generation is restricted to the selected
     non-binary literal paths and streamed under a `max_patch_bytes` memory budget.
     `DiffResult.all_paths` always holds every changed path before applying `max_files`.
+    `options` are extra `git diff` flags added after `DIFF_OPTIONS`.
     """
     if right is not None and target == right:
         return DiffResult(files=())
@@ -319,6 +319,7 @@ async def diff_against(
         '--numstat',
         '-z',
         *DIFF_OPTIONS,
+        *options,
         *targets,
         index=index,
         timeout=cmd_timeout,
@@ -343,6 +344,7 @@ async def diff_against(
         max_patch_bytes=byte_limit,
         timeout=cmd_timeout,
         isolated=isolated,
+        options=options,
     )
     files = tuple(
         GitDiffFile(
@@ -390,6 +392,7 @@ async def _fetch_patches(
     max_patch_bytes: int,
     timeout: float,
     isolated: bool,
+    options: Sequence[str],
 ) -> tuple[dict[str, str], set[str]]:
     bodies: dict[str, str] = {}
     truncated_paths: set[str] = set()
@@ -400,6 +403,7 @@ async def _fetch_patches(
             workspace,
             'diff',
             *DIFF_OPTIONS,
+            *options,
             *targets,
             '--',
             *(f':(top,literal){path}' for path in batch),

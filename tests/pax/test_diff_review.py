@@ -337,7 +337,8 @@ async def test_isolated_review_operations_do_not_execute_git_hooks_or_filters(re
     await delete_checkpoint(repo, 'hook-1')
     assert not marker.exists()
 
-    for view in (bundle.uncommitted, bundle.all, after_cp.since_review):
+    assert after_cp.since_review.files == ()
+    for view in (bundle.uncommitted, bundle.all):
         by_path = {f.path: f for f in view.files}
         assert 'clean.enc' not in by_path
         assert (by_path['dirty.enc'].status, by_path['dirty.enc'].note) == ('M', 'Filtered file, not diffed.')
@@ -374,6 +375,16 @@ async def test_oversized_untracked_files_appear_in_all_views_without_hashing_int
         assert by_path['huge.dat'].status == 'A' and by_path['huge.dat'].note == 'Too large to diff.'
         assert by_path['huge.dat'].uncommitted is True
     assert initial_scope(bundle) == 'since_review'
+
+    # A checkpoint remembers the skipped file until it changes again.
+    await save_checkpoint(repo, conversation_id='big-1', persistent=True, tree_oid=bundle.snapshot_oid)
+    reviewed = await load_review_bundle(repo, conversation_id='big-1', persistent=True)
+    assert reviewed.since_review.files == ()
+    assert initial_scope(reviewed) == 'all'
+    with (repo / 'huge.dat').open('a') as handle:
+        handle.write('more\n')
+    changed = await load_review_bundle(repo, conversation_id='big-1', persistent=True)
+    assert [(f.path, f.status, f.note) for f in changed.since_review.files] == [('huge.dat', 'M', 'Too large to diff.')]
     # Confirm `huge.dat`'s blob was never written into `.git/objects`.
     check = subprocess.run(['git', '-C', str(repo), 'cat-file', '-e', huge_oid], capture_output=True, check=False)
     assert check.returncode != 0
