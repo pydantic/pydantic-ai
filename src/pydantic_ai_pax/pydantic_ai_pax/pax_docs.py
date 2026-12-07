@@ -41,6 +41,7 @@ _HARNESS_DOCS = (
     'ask_user',
     'boxd_sandbox',
     'boxlite_sandbox',
+    'cdp_browser',
     'code_mode',
     'coder',
     'compaction',
@@ -64,6 +65,7 @@ _HARNESS_DOCS = (
     'opensandbox_sandbox',
     'ordinal',
     'permissions',
+    'plan_mode',
     'planning',
     'posthog',
     'pylon',
@@ -79,7 +81,9 @@ _HARNESS_DOCS = (
     'sprites_sandbox',
     'step_persistence',
     'sub_agents',
+    'timers',
     'tool_call_judge',
+    'warn_on_cache_busts',
     'wrap_up_at_limits',
 )
 """The harness capabilities Pax uses, whose READMEs ship in the `pydantic-ai-harness` package."""

@@ -12,9 +12,11 @@ from typing import TYPE_CHECKING
 
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.exceptions import UserError
+from pydantic_ai.models import KnownModelName, Model
 from pydantic_ai.tools import AgentDepsT
 from pydantic_ai_harness._browser_egress import EgressPolicy
 from pydantic_ai_harness._combine import one_per_id
+from pydantic_ai_harness.cdp_browser._driver_config import CDPDriver
 from pydantic_ai_harness.cdp_browser._toolset import DEFAULT_ALLOWED_CDP_METHODS, CDPBrowserToolset
 
 if TYPE_CHECKING:
@@ -27,9 +29,9 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
 
     Protocol reference: <https://chromedevtools.github.io/devtools-protocol/>.
 
-    Adds one tool, `browser_cdp`. Each run launches its own Chrome with a throwaway profile and closes it when the
-    run ends. Raw CDP is a low-level API, so models do best with it when they write code that calls the tool in
-    loops: combine it with `CodeMode`.
+    Adds the `browser_cdp` tool, and `browser_drive` when `driver` is set. Each run launches its own Chrome with a
+    throwaway profile and closes it when the run ends. Raw CDP is a low-level API, so models do best with it when they
+    write code that calls the tool in loops: combine it with `CodeMode`.
 
     ```python
     from pydantic_ai import Agent
@@ -100,6 +102,20 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
     policy subclass can carry arbitrary code.
     """
 
+    overlay: bool = False
+    """Show a moving cursor and a labelled box on the element each interaction acts on, for someone watching.
+
+    Needs `headless=False`, since only a window shows it. The overlay is a script added to every page in the tab, and
+    each interaction waits briefly so it can be seen.
+    """
+
+    driver: CDPDriver | Model | KnownModelName | str | None = None
+    """A decision model that drives the page toward a goal, adding the `browser_drive` tool next to `browser_cdp`.
+
+    Pass a model or model name for the defaults, or a `CDPDriver` to set the text and tiebreak models or the step
+    limits. `None` (default) adds only `browser_cdp`.
+    """
+
     id: str | None = 'cdp_browser'
     """Stable capability ID, so its instructions are addressable and `defer_loading=True` needs none.
 
@@ -109,6 +125,7 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
     """
 
     _policy: EgressPolicy = field(init=False, repr=False, compare=False)
+    _driver: CDPDriver | None = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if self.policy is not None and (self.allowed_domains is not None or not self.block_private_addresses):
@@ -116,10 +133,21 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
                 'Pass either policy or the allowed_domains/block_private_addresses shorthands, not both: '
                 'set those fields on the policy instead, so one object decides.'
             )
+        if self.overlay and self.headless:
+            raise UserError(
+                'overlay shows a person watching the browser where it acts, which needs a window: set headless=False.'
+            )
         # A tuple, so the same commands given as a list and as a tuple compare equal in `combine`.
         self.allowed_methods = tuple(self.allowed_methods)
         self._policy = self.policy or EgressPolicy(
             allowed_domains=self.allowed_domains, block_private_addresses=self.block_private_addresses
+        )
+        self._driver = (
+            None
+            if self.driver is None
+            else self.driver
+            if isinstance(self.driver, CDPDriver)
+            else CDPDriver(self.driver)
         )
 
     @classmethod
@@ -135,15 +163,19 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
         return f'a live Chrome cannot survive {spec.durable_unit_noun} replay or worker restart'
 
     def get_toolset(self) -> CDPBrowserToolset[AgentDepsT]:
-        """Provide the `browser_cdp` tool."""
-        return CDPBrowserToolset(
+        """Provide the `browser_cdp` tool, and `browser_drive` when `driver` is set."""
+        toolset = CDPBrowserToolset[AgentDepsT](
             headless=self.headless,
             chrome_path=self.chrome_path,
             chrome_sandbox=self.chrome_sandbox,
             allowed_methods=self.allowed_methods,
             policy=self._policy,
+            overlay=self.overlay,
+            driver=self._driver,
             id=self.id,
         )
+        toolset._lazy = self.defer_loading  # pyright: ignore[reportPrivateUsage]
+        return toolset
 
     @classmethod
     def from_spec(
@@ -155,6 +187,8 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
         allowed_methods: list[str] | None = None,
         allowed_domains: list[str] | None = None,
         block_private_addresses: bool = True,
+        overlay: bool = False,
+        driver: str | None = None,
         id: str | None = 'cdp_browser',
         description: str | None = None,
         defer_loading: bool = False,
@@ -167,6 +201,8 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
             allowed_methods=DEFAULT_ALLOWED_CDP_METHODS if allowed_methods is None else allowed_methods,
             allowed_domains=allowed_domains,
             block_private_addresses=block_private_addresses,
+            overlay=overlay,
+            driver=driver,
             id=id,
             description=description,
             defer_loading=defer_loading,

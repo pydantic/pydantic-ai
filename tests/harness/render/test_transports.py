@@ -13,7 +13,7 @@ from render.workflows import TaskContext, Workflows
 from typing_extensions import TypedDict
 
 from pydantic_ai import Agent, RunContext, Tool, capture_run_messages
-from pydantic_ai.capabilities import Hooks
+from pydantic_ai.capabilities import AbstractCapability, Hooks
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
     ImageUrl,
@@ -666,6 +666,40 @@ async def test_worker_context_keeps_availability_validation_and_queue_guards() -
     assert [part.content for message in messages for part in message.parts if isinstance(part, UserPromptPart)] == [
         'go',
         'carried to the parent',
+    ]
+
+
+async def test_in_flight_works_in_workflow_code_and_raises_in_child_tasks() -> None:
+    """`ctx.in_flight` works in workflow code, such as a capability hook, and raises in a child task."""
+    errors: list[str] = []
+    live: list[int] = []
+
+    class InFlightInWorkflowCode(AbstractCapability[None]):
+        async def before_run(self, ctx: RunContext[None]) -> None:
+            live.append(len(ctx.in_flight.live()))
+
+    runtime = RenderWorkflows[None](Workflows())
+    agent = Agent[None, str](
+        TestModel(call_tools=['in_task']),
+        name='in-flight-contract',
+        deps_type=type(None),
+        capabilities=[InFlightInWorkflowCode(), runtime],
+    )
+
+    @agent.tool
+    async def in_task(ctx: RunContext[None]) -> str:
+        with pytest.raises(UserError) as exc_info:
+            _ = ctx.in_flight
+        errors.append(str(exc_info.value))
+        return 'checked'
+
+    context = RecordingTaskContext()
+    assert 'checked' in await run_agent_in_task(agent, runtime, context)
+    assert 'in-flight-contract__function_toolset__<agent>.call_tool' in context.task_names
+    assert live == [0]
+    assert errors == [
+        "`ctx.in_flight` is not supported inside a durable task: the durable runtime replays the task's recorded "
+        'result without re-running your code, so work it started or registered would be lost.'
     ]
 
 

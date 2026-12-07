@@ -89,7 +89,7 @@ def test_has_write(permissions: dict[str, str] | str | None, has_write: bool):
         pytest.param(Step(uses='actions/cache@sha'), id='cache'),
         pytest.param(Step(uses='actions/cache/restore@sha'), id='cache restore'),
         pytest.param(Step(uses='CodSpeedHQ/action@sha'), id='instruments default'),
-        pytest.param(Step(uses='./.github/actions/build-clai2-web-ui'), id='local action default'),
+        pytest.param(Step(uses='./.github/actions/build-pax-web-ui'), id='local action default'),
         pytest.param(Step(uses='./.github/actions/setup-douwebot-tools'), id='local action with a cache step'),
         pytest.param(
             Step.model_validate({'uses': './.github/actions/setup-uv', 'with': {'enable-cache': 'false'}}),
