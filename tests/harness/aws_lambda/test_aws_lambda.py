@@ -7,7 +7,7 @@ import gc
 import re
 import threading
 import time
-from collections.abc import AsyncGenerator, AsyncIterator, Callable, Mapping
+from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Callable, Mapping
 from contextlib import asynccontextmanager, suppress
 from typing import Any, assert_type
 
@@ -173,6 +173,26 @@ class TestDurableRun:
             run_durable(lambda: agent.run('go'), context=ctx)
 
         assert [op.status for op in ctx.failed] == ['failed']
+
+    def test_in_flight_is_refused_in_handler_level_code(self) -> None:
+        """Lambda identifies each step by the order it starts in, so no work can run alongside the run."""
+        errors: list[str] = []
+
+        class StartsWork(AbstractCapability[None]):
+            async def before_run(self, ctx: RunContext[None]) -> None:
+                with pytest.raises(UserError) as exc_info:
+                    _ = ctx.in_flight
+                errors.append(str(exc_info.value))
+
+        agent = Agent(TestModel(), name='a', deps_type=type(None), capabilities=[StartsWork(), AWSLambdaDurability()])
+
+        run_durable(lambda: agent.run('go'), context=FakeDurableContext())
+
+        assert errors == snapshot(
+            [
+                '`ctx.in_flight` is not supported in AWS Lambda runs yet: AWS Lambda identifies each recorded step by the order it starts in, so on recovery work running alongside the run could start its steps in a different order and read the recorded result of another step (https://github.com/pydantic/pydantic-ai/issues/14500). Run the work in the tool call itself instead.'
+            ]
+        )
 
 
 class TestDurableAgentHandler:
@@ -2098,7 +2118,7 @@ class TestExecutionAttempt:
 
         origins: list[ModelResponseOrigin | None] = []
 
-        async def handler(ctx: RunContext[object], events: Any) -> None:
+        async def handler(ctx: RunContext[object], events: AsyncIterable[AgentStreamEvent]) -> None:
             async for event in events:
                 if isinstance(event, PartStartEvent):
                     origins.append(event.origin)

@@ -241,6 +241,9 @@ Keep the default if another capability's `before_tool_execute` or `wrap_tool_exe
 something before the tool runs. With tools running at the same time, that wait can change which
 call of a tool gets which number, so after a crash a call could get another call's saved result.
 
+Inside a task, [`BackgroundTools`](background-tools.md) refuses this mode with a `UserError`: a
+suspension ends the run, which would cancel background tasks and lose their results.
+
 ## Code Mode
 
 With [Code Mode](code-mode.md), each tool call made from `run_code` is saved as its own step. After a

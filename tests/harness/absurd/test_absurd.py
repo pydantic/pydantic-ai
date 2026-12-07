@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterable, AsyncIterator
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import Any, Literal
 
 import anyio
 import pytest
@@ -51,6 +51,7 @@ from pydantic_ai.messages import (
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.tools import RunContext, ToolDefinition
 from pydantic_ai.toolsets import AbstractToolset, DynamicToolset, ExternalToolset, FunctionToolset
+from pydantic_ai_harness import BackgroundTools
 from pydantic_ai_harness.absurd import AbsurdDurability
 from pydantic_ai_harness.absurd._operation_backend import (
     _RAW_RESULT_KINDS,  # pyright: ignore[reportPrivateUsage]
@@ -851,6 +852,31 @@ class TestParallelExecutionMode:
 
         assert returned(second.all_messages()) == returned(first.all_messages()) == [('r1', 'first'), ('r2', 'second')]
 
+    async def test_background_tools_are_refused_when_tools_run_concurrently(self, absurd: AsyncAbsurd) -> None:
+        # Suspending ends the run, which would cancel a background task and lose its result
+        # (https://github.com/pydantic/pydantic-ai/issues/14493), so the run refuses before its first request.
+        requests = {'calls': 0}
+        agent = Agent(
+            _tool_calling_model(ToolCallPart('research', {}), counter=requests),
+            name='bg',
+            capabilities=[AbsurdDurability(parallel_execution_mode='parallel_ordered_events'), BackgroundTools()],
+        )
+
+        @agent.tool_plain(metadata={'background': True})
+        async def research() -> str:
+            return 'findings'  # pragma: no cover
+
+        async with running_task_context(absurd) as ctx:
+            with pytest.raises(UserError) as error:
+                await agent.run('go')
+        assert requests == {'calls': 0}
+        assert await checkpoints(absurd, ctx.task_id) == {}
+        assert str(error.value) == snapshot(
+            "`BackgroundTools` cannot run 'research' in the background under Absurd with tools running concurrently: "
+            'suspending the run ends it, which would cancel background tasks and lose their results. Use the '
+            "engine's default `parallel_execution_mode='sequential'`, where background tools run in the foreground."
+        )
+
 
 class TestMcpSessions:
     async def test_replay_opens_no_mcp_session(self, absurd: AsyncAbsurd) -> None:
@@ -1164,7 +1190,9 @@ class TestExecutionAttempt:
                 if isinstance(event, PartStartEvent):
                     origins.append(event.origin)
 
-        return Agent(model, name='attempts', capabilities=[AbsurdDurability(event_stream_handler=handler)])
+        return Agent(
+            model, name='attempts', deps_type=type(None), capabilities=[AbsurdDurability(event_stream_handler=handler)]
+        )
 
     @staticmethod
     def _assert_later_execution(origins: list[ModelResponseOrigin | None]) -> None:
@@ -1199,3 +1227,35 @@ class TestExecutionAttempt:
 
     async def test_outside_a_task_is_the_first_execution(self) -> None:
         assert AbsurdOperationBackend(agent_name='a', default_model_id=None).execution_attempt() == 1
+
+
+@pytest.mark.parametrize('mode', ['sequential', 'parallel_ordered_events'])
+async def test_in_flight_is_refused(
+    absurd: AsyncAbsurd, mode: Literal['sequential', 'parallel_ordered_events']
+) -> None:
+    """Absurd identifies each step by the order it starts in, so either mode refuses."""
+    errors: list[str] = []
+
+    class StartsWork(AbstractCapability[None]):
+        async def before_run(self, ctx: RunContext[None]) -> None:
+            with pytest.raises(UserError) as exc_info:
+                _ = ctx.in_flight
+            errors.append(str(exc_info.value))
+
+    agent = Agent(
+        FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart('done')])),
+        name='in_flight',
+        deps_type=type(None),
+        capabilities=[StartsWork(), AbsurdDurability(parallel_execution_mode=mode)],
+    )
+
+    async with running_task_context(absurd):
+        assert (await agent.run('go')).output == 'done'
+
+    assert errors == [IN_FLIGHT_REFUSALS[mode]]
+
+
+IN_FLIGHT_REFUSALS = {
+    'sequential': '`ctx.in_flight` is not supported in Absurd runs yet: Absurd identifies each recorded step by the order it starts in, so on recovery work running alongside the run could start its steps in a different order and read the recorded result of another step (https://github.com/pydantic/pydantic-ai/issues/14500). Run the work in the tool call itself instead.',
+    'parallel_ordered_events': '`ctx.in_flight` is not supported in Absurd runs yet: Absurd identifies each recorded step by the order it starts in, so on recovery work running alongside the run could start its steps in a different order and read the recorded result of another step (https://github.com/pydantic/pydantic-ai/issues/14500). Run the work in the tool call itself instead.',
+}
