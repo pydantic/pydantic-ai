@@ -33,6 +33,7 @@ from pydantic_ai.exceptions import (
     UnexpectedModelBehavior,
     UserError,
 )
+from pydantic_ai.in_flight import InFlightWork
 from pydantic_ai.messages import ModelResponse, ToolCallPart, ToolReturn, ToolReturnPart, UserContent
 from pydantic_ai.output import PendingModelResponse
 from pydantic_ai.tools import (
@@ -49,7 +50,7 @@ from pydantic_ai_harness._background_completion import BackgroundToolResultPart,
 if TYPE_CHECKING:
     from pydantic_ai._instructions import AgentInstructions
     from pydantic_ai.capabilities import WrapToolExecuteHandler
-    from pydantic_ai.in_flight import InFlightWork
+    from pydantic_ai.run import AgentRunResult
     from pydantic_ai.tool_manager import ToolManager
 
 
@@ -96,7 +97,9 @@ def _foreground_reason(ctx: RunContext[Any]) -> str | None:
             'this run executes tools sequentially (parallel execution mode `sequential`, which a durable engine such '
             'as AWS Lambda, Absurd or pgtask sets)'
         )
-    if (error := _in_flight_unavailable(ctx)) is not None:
+    # A context with no run, like `agent.system_prompt_parts()`'s, has no registry but keeps the instructions: only
+    # the durable engines that refuse `ctx.in_flight` mean calls can't run in the background.
+    if ctx.in_durable_context and (error := _in_flight_unavailable(ctx)) is not None:
         return f'`ctx.in_flight` is unavailable in this run: {str(error).rstrip(".")}'
     return None
 
@@ -336,12 +339,10 @@ class BackgroundTools(AbstractCapability[AgentDepsT]):
     )
     _started: bool = field(default=False, init=False, repr=False, compare=False)
     """Whether this run has started a background call, so it has live work to wait for."""
-    _reserved: set[str] = field(default_factory=set[str], init=False, repr=False, compare=False)
-    """Calls whose `tool_calls` reservation has not been released yet."""
-    _releasers: set[asyncio.Future[None]] = field(
-        default_factory=set[asyncio.Future[None]], init=False, repr=False, compare=False
+    _works: dict[str, InFlightWork[None]] = field(
+        default_factory=dict[str, InFlightWork[None]], init=False, repr=False, compare=False
     )
-    """Tasks that release a call's reservation once its work settles, kept referenced until they do."""
+    """Calls whose `tool_calls` reservation has not been released yet, by the ID of their in-flight work."""
     _completed: list[_Completion] = field(default_factory=list[_Completion], init=False, repr=False, compare=False)
     """Finished calls in completion order, not delivered yet: `after_node_run` takes them at the node boundary."""
     _warned_foreground: bool = field(default=False, init=False, repr=False, compare=False)
@@ -477,28 +478,34 @@ class BackgroundTools(AbstractCapability[AgentDepsT]):
         tool_name = call.tool_name
         dispatched = (ctx.run_step, _position_in_response(ctx, call))
 
-        run = self._background_run(ctx, call, args, handler, dispatched)
-
+        # The model-visible task ID stays the call's, but the work needs an ID no live work has, as a call ID can repeat.
+        live_ids = {work.id for work in ctx.in_flight.live()}
+        work_id, repeats = task_id, 0
+        while work_id in live_ids:
+            repeats += 1
+            work_id = f'{task_id}#{repeats}'
+        run = self._background_run(ctx, call, args, handler, dispatched, work_id)
+        work = ctx.in_flight.start(run, kind=_KIND, name=tool_name, id=work_id, on_end='drain')
         ctx.usage.tool_calls += 1
-        self._reserved.add(task_id)
+        self._works[work_id] = work
         self._receipts.add(tool_name)
         self._started = True
-        work = ctx.in_flight.start(run, kind=_KIND, name=tool_name, id=task_id, on_end='drain')
-        # A task cancelled before it first runs never reaches its `finally`, so its reservation is released here.
-        releaser = asyncio.ensure_future(work.wait())
-        self._releasers.add(releaser)
-        releaser.add_done_callback(lambda done: (self._releasers.discard(done), self._release(ctx, task_id)))
         return (
             f"Tool '{tool_name}' is running in background (task {task_id}). This call is pending. "
             'Do not repeat or poll it; its result will arrive automatically. '
             'Continue independent work, or end your response.'
         )
 
-    def _release(self, ctx: RunContext[AgentDepsT], task_id: str) -> None:
+    def _release(self, ctx: RunContext[AgentDepsT], work_id: str) -> None:
         """Release the `tool_calls` reservation of a call, once."""
-        if task_id in self._reserved:
-            self._reserved.discard(task_id)
+        if self._works.pop(work_id, None) is not None:  # pragma: no branch -- only an eager task factory runs it first
             ctx.usage.tool_calls -= 1
+
+    def _release_settled(self, ctx: RunContext[AgentDepsT]) -> None:
+        """Release the reservations of calls whose work has settled, including a task cancelled before it ran."""
+        for work_id, work in [*self._works.items()]:
+            if work.state != 'running':
+                self._release(ctx, work_id)
 
     def _background_run(
         self,
@@ -507,6 +514,7 @@ class BackgroundTools(AbstractCapability[AgentDepsT]):
         args: dict[str, Any],
         handler: WrapToolExecuteHandler,
         dispatched: tuple[int, int],
+        work_id: str,
     ) -> Callable[[], Awaitable[None]]:
         """The coroutine function that runs `call` in the background and hands its outcome to `after_node_run`."""
         task_id = call.tool_call_id
@@ -569,7 +577,7 @@ class BackgroundTools(AbstractCapability[AgentDepsT]):
                     raise errors[0]
             finally:
                 # Core counts a successful call when the tool body returns, replacing this reservation.
-                self._release(ctx, task_id)
+                self._release(ctx, work_id)
 
         return _run
 
@@ -584,11 +592,7 @@ class BackgroundTools(AbstractCapability[AgentDepsT]):
 
         # A finished call is delivered at the node boundary, so that its retry is charged before the next step
         # carries the counts over, and its result is queued where a replay queues it.
-        if (
-            self._started
-            and isinstance(result, End)
-            and isinstance(result.data.output, (DeferredToolRequests, PendingModelResponse))
-        ):
+        if self._started and isinstance(result, End) and isinstance(result.data.output, DeferredToolRequests):
             # A pause ends the run without another model request, so no later step would take a result that arrives
             # after it: wait for every live call, so the request recorded at the pause carries all their results, in
             # the order the calls were dispatched. A failure ends the run first: the registry raises it once this
@@ -598,14 +602,30 @@ class BackgroundTools(AbstractCapability[AgentDepsT]):
                 self._requeue_in_dispatch_order(ctx)
                 # No later node will settle them, so a retry that exhausts its budget ends the run here.
                 self._settle(ctx)
+            self._release_settled(ctx)
             return result
         self._deliver_completed(ctx)
-        if self._started and isinstance(result, End) and not ctx.pending_messages:
-            # The model is ending the run while calls are still live: wait for the next result, so that the run's
-            # end-of-run drain turns its follow-up into another model request.
-            await self._wait(ctx, until='first')
-            self._deliver_completed(ctx)
+        if self._started and isinstance(result, End):
+            if isinstance(result.data.output, PendingModelResponse):
+                # The run ends once its request is submitted, and no request would carry a later result: cancel the
+                # calls still live, so the run doesn't wait for them.
+                for work in ctx.in_flight.live(kind=_KIND):
+                    work.cancel()
+            elif not ctx.pending_messages:
+                # The model is ending the run while calls are still live: wait for the next result, so that the run's
+                # end-of-run drain turns its follow-up into another model request.
+                await self._wait(ctx, until='first')
+                self._deliver_completed(ctx)
+        self._release_settled(ctx)
         return result
+
+    async def after_run(self, ctx: RunContext[AgentDepsT], *, result: AgentRunResult[Any]) -> AgentRunResult[Any]:
+        self._release_settled(ctx)
+        return result
+
+    async def on_run_error(self, ctx: RunContext[AgentDepsT], *, error: BaseException) -> AgentRunResult[Any]:
+        self._release_settled(ctx)
+        raise error
 
     async def _wait(self, ctx: RunContext[AgentDepsT], *, until: Literal['first', 'all']) -> bool:
         """Wait until a call has finished (`'first'`) or all have (`'all'`), or one has failed, which ends the run.
@@ -642,6 +662,7 @@ class BackgroundTools(AbstractCapability[AgentDepsT]):
     async def before_node_run(
         self, ctx: RunContext[AgentDepsT], *, node: AgentNode[AgentDepsT]
     ) -> AgentNode[AgentDepsT]:
+        self._release_settled(ctx)
         self._settle(ctx)
         # Keep only the results a pause could still take back, so a long run doesn't hold every delivered one.
         still_queued = {message.enqueue_id for message in ctx.pending_messages or ()}

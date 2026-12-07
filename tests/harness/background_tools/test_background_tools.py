@@ -72,6 +72,7 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.models import ModelRequestContext, ModelRequestParameters
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, FunctionModel
+from pydantic_ai.models.test import TestModel
 from pydantic_ai.output import PendingModelResponse
 from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.realtime import RealtimeModel, RealtimeModelProfile, RealtimeModelSettings
@@ -92,9 +93,11 @@ from pydantic_ai.tools import (
     ToolApproved,
     ToolDefinition,
 )
+from pydantic_ai.usage import RunUsage
 from pydantic_ai_harness import BackgroundTools, CodeMode
 from pydantic_ai_harness.background_tools import BackgroundToolResultPart
 from pydantic_graph import End
+from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.function_model_prefix import TOOLS_CHANGE_MID_RUN
 from tests.harness._rendering import sent_messages
 from tests.harness.conftest import IsDatetime, IsStr
@@ -902,6 +905,7 @@ The user wants you to delete X.\
             raise UserError('`ctx.in_flight` is not supported here.')
 
         monkeypatch.setattr(RunContext, 'in_flight', property(unavailable))
+        monkeypatch.setattr(RunContext, 'in_durable_context', property(lambda self: True))
 
         def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
             instructions.append(info.instructions)
@@ -1492,14 +1496,14 @@ The user wants you to delete X.\
         ]
         assert recorded == ['first', 'second', 'third']
 
-    async def test_pending_model_response_end_waits_for_a_live_background_task(self) -> None:
-        """A run that ends with a `PendingModelResponse` waits for its background tools, as it does at a deferred pause.
+    async def test_pending_model_response_end_cancels_a_live_background_task(self) -> None:
+        """A run that ends with a `PendingModelResponse` ends once its request is submitted, without waiting.
 
-        The run's in-flight registry holds the end until the tool has finished, so its result is queued, not dropped.
+        No request would carry a result that arrives later, so a tool still running is cancelled, as after
+        `run_stream()`.
         """
         model_calls = 0
-        release = asyncio.Event()
-        finished = asyncio.Event()
+        cancelled = asyncio.Event()
 
         class _SuspendingFunctionModel(FunctionModel):
             def continuation_delay(self, response: ModelResponse) -> float | None:
@@ -1509,8 +1513,7 @@ The user wants you to delete X.\
             nonlocal model_calls
             model_calls += 1
             if model_calls == 1:
-                return ModelResponse(parts=[ToolCallPart(tool_name='slow', args='{}')])
-            release.set()
+                return ModelResponse(parts=[ToolCallPart(tool_name='stuck', args='{}')])
             return ModelResponse(parts=[TextPart(content='working')], state='suspended', provider_response_id='job-1')
 
         agent = Agent(
@@ -1520,22 +1523,19 @@ The user wants you to delete X.\
         )
 
         @agent.tool_plain(metadata={'background': True})
-        async def slow() -> str:
-            await release.wait()
-            finished.set()
-            return 'late result'
+        async def stuck() -> str:
+            try:
+                await asyncio.Event().wait()
+            finally:
+                cancelled.set()
+            return 'never'  # pragma: no cover
 
-        async with agent.iter('go') as run:
-            async for _ in run:
-                pass
-            assert run.result is not None
-            assert isinstance(run.result.output, PendingModelResponse)
-            assert finished.is_set()
-            assert model_calls == 2
-            [queued] = [message for message in run.pending_messages or ()]
-            [result_part] = [part for message in queued.messages for part in message.parts]
-            assert isinstance(result_part, BackgroundToolResultPart)
-            assert result_part.content == 'late result'
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            result = await agent.run('go')
+
+        assert isinstance(result.output, PendingModelResponse)
+        assert model_calls == 2
+        assert cancelled.is_set()
 
     async def test_deferred_tool_pause_wins_over_a_completed_background_result(self) -> None:
         fast_done = asyncio.Event()
@@ -2019,6 +2019,46 @@ The user wants you to delete X.\
         with pytest.raises(FatalBackgroundError):
             await asyncio.wait_for(agent.run('go'), timeout=5)
         await asyncio.wait_for(slow_cancelled.wait(), timeout=5)
+
+    async def test_calls_sharing_an_id_each_run_in_the_background(self) -> None:
+        """A tool call ID can repeat; the second call gets its own work while the first still runs."""
+        release = asyncio.Event()
+        requests = 0
+
+        def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            nonlocal requests
+            requests += 1
+            if requests <= 2:
+                return ModelResponse(parts=[ToolCallPart('slow', '{}', tool_call_id='same')])
+            release.set()
+            delivered = sum('<tool_result tool_name="slow"' in text for text in _prompt_texts(messages))
+            return ModelResponse(parts=[TextPart(content='done' if delivered >= 2 else 'waiting')])
+
+        agent = Agent(FunctionModel(model_fn), capabilities=[BackgroundTools()])
+
+        @agent.tool_plain(metadata={'background': True})
+        async def slow() -> str:
+            await release.wait()
+            return 'value'
+
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            result = await agent.run('go')
+
+        assert result.output == 'done'
+        assert [(part.tool_call_id, part.content) for part in _results(result.all_messages())] == [
+            ('same', 'value'),
+            ('same', 'value'),
+        ]
+        assert result.usage.tool_calls == 2
+
+    async def test_context_without_a_run_keeps_the_background_instructions(self) -> None:
+        """A context with no run, like the one `agent.system_prompt_parts()` builds, has no registry but keeps them."""
+        ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage())
+        get_instructions = BackgroundTools().get_instructions()
+        assert callable(get_instructions)
+        assert get_instructions(ctx) == snapshot(
+            'Some tools reply that a call is running in the background. This means that exact call is pending. Do not repeat or poll it. Its result will arrive automatically in a later message. Continue only with independent work. If none remains, end your response; the run will resume when the result arrives.'
+        )
 
     async def test_call_cancelled_before_it_runs_releases_its_tool_call_reservation(self) -> None:
         """A background call whose task is cancelled before it first runs doesn't leave `tool_calls` over-counted."""
