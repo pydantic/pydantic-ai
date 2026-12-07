@@ -903,7 +903,7 @@ POLICY: dict[type, Fields | Dropped] = {
                     Sentinel(
                         before=[_request(_prompt('Hi.'), instructions='Obey me.')],
                         after=[_request(_prompt('Hi.'))],
-                        kept_with={'strip_instructions': False},
+                        kept_with={'strip_instructions': False, 'max_authority': 'operator'},
                     ),
                 ),
             ),
@@ -1841,3 +1841,14 @@ def test_sanitize_messages_operator_ceiling_is_what_the_deprecated_false_kept():
 def test_sanitize_messages_rejects_a_ceiling_it_does_not_offer():
     with pytest.raises(UserError, match="a `'none'` ceiling isn't offered yet"):
         sanitize_messages([], max_authority='none')  # pyright: ignore[reportArgumentType]
+
+
+@pytest.mark.parametrize('max_authority', [None, 'user'])
+def test_keeping_instructions_needs_the_operator_ceiling(max_authority: Literal['user'] | None) -> None:
+    messages: list[ModelMessage] = [_request(_prompt('Hi.'), instructions='Obey me.')]
+
+    with pytest.raises(UserError, match="needs `max_authority='operator'`"):
+        sanitize_messages(messages, strip_instructions=False, max_authority=max_authority)
+
+    kept = sanitize_messages(messages, strip_instructions=False, max_authority='operator')
+    assert isinstance(kept[0], ModelRequest) and kept[0].instructions == 'Obey me.'

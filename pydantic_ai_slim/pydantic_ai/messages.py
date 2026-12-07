@@ -7270,7 +7270,9 @@ def sanitize_messages(
             as it did before `max_authority`; `False` keeps system prompts, instruction records and `'no_output'`
             feedback as they are.
         strip_instructions: Whether to reset
-            [`ModelRequest.instructions`][pydantic_ai.messages.ModelRequest.instructions] to `None`.
+            [`ModelRequest.instructions`][pydantic_ai.messages.ModelRequest.instructions] to `None`. Turning it off
+            keeps instructions that a direct model call sends in the application's voice, so it takes
+            `max_authority='operator'`; below that it raises a [`UserError`][pydantic_ai.exceptions.UserError].
         strip_compaction_parts: Whether to drop
             [`CompactionPart`][pydantic_ai.messages.CompactionPart]s entirely. Off by default, for
             when the untrusted input is the entire conversation; pass `True` when the sanitized
@@ -7294,6 +7296,13 @@ def sanitize_messages(
     if max_authority not in (None, 'operator', 'user'):
         raise UserError(
             f"`max_authority` is 'operator' or 'user', not {max_authority!r}: a `'none'` ceiling isn't offered yet."
+        )
+    if not strip_instructions and strip_system_prompts is None and (max_authority or 'user') != 'operator':
+        raise UserError(
+            "`strip_instructions=False` keeps a request's `instructions`, which a model call without "
+            "`instruction_parts` sends in the application's voice, so it needs `max_authority='operator'`. Below that "
+            'ceiling, leave `strip_instructions` on and supply trusted instructions separately: an agent run sends '
+            'its own.'
         )
     if strip_system_prompts is not None:
         if max_authority is not None:
