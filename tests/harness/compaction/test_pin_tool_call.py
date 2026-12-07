@@ -314,6 +314,13 @@ class TestPinToolCall:
         assert isinstance(restored[0], ModelResponse)
         assert restored[0].parts == [thinking, call]
 
+        boundary = replace(
+            response, parts=[ThinkingPart('before'), CompactionPart('', provider_name='openai'), thinking, call]
+        )
+        restored = reinject_pinned([_user('start'), boundary, request, _user('latest')], [_user('latest')])
+        assert isinstance(restored[0], ModelResponse)
+        assert restored[0].parts == [thinking, call]
+
     def test_reinjected_pair_follows_the_standing_system_prompt(self) -> None:
         call, ret = pin_tool_call(
             ToolCallPart('read', {}, tool_call_id='c1'), ToolReturnPart('read', 'body', tool_call_id='c1')

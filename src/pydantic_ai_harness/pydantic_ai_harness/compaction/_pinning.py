@@ -19,6 +19,7 @@ from pydantic_core import PydanticSerializationError, to_json
 from pydantic_ai._utils import is_str_dict
 from pydantic_ai.framing import register_tag, wrap
 from pydantic_ai.messages import (
+    CompactionPart,
     LoadCapabilityCallPart,
     ModelMessage,
     ModelRequest,
@@ -256,10 +257,12 @@ def _restored_response_parts(response: ModelResponse, pairs: Sequence[ToolPair])
     """The pinned calls, with the thinking that came before them: a provider may refuse a call without its reasoning."""
     calls = {pair.call_position[1] for pair in pairs}
     last = max(calls)
+    # Thinking from before a provider compaction in the same response stays dropped, as the adapter would trim it.
+    start = max((i + 1 for i, part in enumerate(response.parts[:last]) if isinstance(part, CompactionPart)), default=0)
     return [
         part
         for index, part in enumerate(response.parts)
-        if index in calls or (index < last and isinstance(part, ThinkingPart))
+        if index in calls or (start <= index < last and isinstance(part, ThinkingPart))
     ]
 
 
