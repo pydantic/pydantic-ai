@@ -48,7 +48,6 @@ from pydantic_ai.toolsets import AbstractToolset, PreparedToolset
 from pydantic_ai_harness._background_completion import BackgroundToolResultPart, make_background_result
 
 if TYPE_CHECKING:
-    from pydantic_ai._instructions import AgentInstructions
     from pydantic_ai.capabilities import WrapToolExecuteHandler
     from pydantic_ai.run import AgentRunResult
     from pydantic_ai.tool_manager import ToolManager
@@ -354,7 +353,7 @@ class BackgroundTools(AbstractCapability[AgentDepsT]):
     _warned_foreground: bool = field(default=False, init=False, repr=False, compare=False)
     """Whether this run has warned that its tools run in the foreground, because it can't run them in the background."""
 
-    def get_instructions(self) -> AgentInstructions[AgentDepsT] | None:
+    def get_instructions(self) -> Callable[[RunContext[AgentDepsT]], str | None]:
         return _instructions
 
     def _realtime_uncalled_hooks(self) -> tuple[str, ...]:

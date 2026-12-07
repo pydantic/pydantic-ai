@@ -1,3 +1,4 @@
+# pyright: reportPrivateUsage=false
 """TEMPORARY: records Temporal histories with `main`'s `BackgroundTools`, to commit as replay fixtures.
 
 Removed in the next commit, which adds the recorded histories and replays them on this branch's code.

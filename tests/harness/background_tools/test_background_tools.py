@@ -2097,8 +2097,7 @@ The user wants you to delete X.\
     async def test_context_without_a_run_keeps_the_background_instructions(self) -> None:
         """A context with no run, like the one `agent.system_prompt_parts()` builds, has no registry but keeps them."""
         ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage())
-        get_instructions = BackgroundTools().get_instructions()
-        assert callable(get_instructions)
+        get_instructions = BackgroundTools[None]().get_instructions()
         assert get_instructions(ctx) == snapshot(
             'Some tools reply that a call is running in the background. This means that exact call is pending. Do not repeat or poll it. Its result will arrive automatically in a later message. Continue only with independent work. If none remains, end your response; the run will resume when the result arrives.'
         )
@@ -2128,7 +2127,7 @@ The user wants you to delete X.\
                 return reply
 
         ran = False
-        agent = Agent(_model_calling('slow'), capabilities=[BackgroundTools(), CancelRightAway()])
+        agent = Agent(_model_calling('slow'), capabilities=[BackgroundTools[None](), CancelRightAway()])
 
         @agent.tool_plain(metadata={'background': True})
         async def slow() -> str:
@@ -2164,7 +2163,7 @@ The user wants you to delete X.\
             done = _follow_up_seen(messages, '<tool_result tool_name="delegate"')
             return ModelResponse(parts=[TextPart(content='done' if done else 'waiting')])
 
-        agent = Agent(FunctionModel(model_fn), capabilities=[BackgroundTools(), Delegate()])
+        agent = Agent(FunctionModel(model_fn), capabilities=[BackgroundTools[None](), Delegate()])
 
         @agent.tool_plain(metadata={'background': True})
         async def delegate() -> str:
