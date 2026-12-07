@@ -177,7 +177,14 @@ A refusal of one of these raises `ModelFeatureUnsupportedError`, so `ModelFallba
 """
 
 DECISION_MODELS = frozenset(
-    {'TypeSafeModel', 'SystemOneModel', 'OpenAIDecisionsModel', 'GoogleDecisionsModel', 'CloudflareDecisionsModel'}
+    {
+        'TypeSafeModel',
+        'SystemOneModel',
+        'OpenAIDecisionsModel',
+        'OpenRouterDecisionsModel',
+        'GoogleDecisionsModel',
+        'CloudflareDecisionsModel',
+    }
 )
 """Decision models judge a conversation through one output tool rather than answer it, so these features don't apply."""
 
