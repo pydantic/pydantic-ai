@@ -246,6 +246,7 @@ permissions = Permissions(lambda ctx: current)
 | `permissions.decision` | `allow`, `ask`, or `deny` |
 | `permissions.source` | what decided: `rule`, `protected` (a call that changes a protected path or runs a protected command), `mode`, `approved` (a held call a person approved), or `remembered` (an approval given with `remember=True`) |
 | `permissions.mode` | the permission mode in effect |
+| `permissions.managed` | `true` when `managed_rules` or `max_mode` decided the call (including a managed hold a person approved), `false` otherwise |
 | `permissions.reason` | the rule's reason, or why the mode asks, only when `trace_include_content` is on |
 
 A held call also shows up in the run's deferred tool requests and results, which carry the request's `subject` and `reason` as metadata. A call a rule denies shows up in the history as a `ToolReturnPart` with `outcome='denied'`.
