@@ -48,6 +48,7 @@ GoogleTranscriptionModelName = str | LatestGoogleTranscriptionModelNames
 _LOCATION_RE = re.compile(r'^[a-z0-9-]+$')
 _PROJECT_RE = re.compile(r'^[a-z0-9][a-z0-9.:-]*$')
 _RECOGNIZER_RE = re.compile(r'^[A-Za-z0-9_-]+$')
+_OPERATION_NAME_RE = re.compile(r'^projects/[a-z0-9][a-z0-9.:-]*/locations/[a-z0-9-]+/operations/[A-Za-z0-9_-]+$')
 
 _GOOGLE_NON_CONTENT_SETTINGS = frozenset(
     {
@@ -260,8 +261,10 @@ class GoogleTranscriptionModel(TranscriptionModel):
             timeout=timeout,
         )
         op_name = op.get('name')
-        if not isinstance(op_name, str) or not op_name:
-            raise ModelAPIError(model_name=self.model_name, message=f'Missing operation name in response: {op!r}')
+        if not isinstance(op_name, str) or not _OPERATION_NAME_RE.fullmatch(op_name) or '..' in op_name:
+            raise ModelAPIError(
+                model_name=self.model_name, message=f'Invalid or missing operation name in response: {op!r}'
+            )
 
         completed = await self._poll_operation(base_url, op_name, settings, deadline=deadline)
         transcript_payload = _extract_batch_transcript(completed, self.model_name)

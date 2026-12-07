@@ -114,7 +114,7 @@ def test_infer_transcription_model_native_providers(env: TestEnv):
 
 
 @requires_mistral
-async def test_mistral_transcription_diarize_url_and_uploaded_file(env: TestEnv):
+async def test_mistral_transcription_diarize_url_and_uploaded_file(env: TestEnv, monkeypatch: pytest.MonkeyPatch):
     """Not a VCR test: live Mistral balance is depleted; pins Voxtral multipart, `file_url`, `file_id`, diarization, and billing."""
     requests: list[httpx2.Request] = []
     client = Mistral(
@@ -185,15 +185,28 @@ async def test_mistral_transcription_diarize_url_and_uploaded_file(env: TestEnv)
     assert 'name="temperature"' in mistral_body and '0.0' in mistral_body
     assert 'name="language"' in mistral_body and '\r\n\r\nen\r\n' in mistral_body
 
-    # 2. Remote URL passthrough (`force_download=False`) + single-language path + string provider init
+    # 2. Remote URL passthrough (`force_download=False`) + `supports_url_passthrough=False` local download + string provider init
     await model.transcribe(AudioUrl('https://example.com/clip.mp3'), settings={'languages': ['en']})
     assert b'https%3A%2F%2Fexample.com%2Fclip.mp3' in requests[1].content
+    no_pt_model = MistralTranscriptionModel(
+        'voxtral-mini-transcribe-3-0',
+        provider=MistralProvider(mistral_client=client),
+        profile={'supports_url_passthrough': False},
+    )
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            'pydantic_ai.transcription.mistral.download_audio_bytes',
+            AsyncMock(return_value=(b'downloaded-mistral-audio', 'audio/ogg')),
+        )
+        await no_pt_model.transcribe(AudioUrl('https://example.com/clip.mp3'))
+    assert b'downloaded-mistral-audio' in requests[2].content
+    assert b'file_url' not in requests[2].content
     env.set('MISTRAL_API_KEY', 'test-key')
     assert MistralTranscriptionModel('voxtral-mini-transcribe-3-0', provider='mistral').system == 'mistral'
 
     # 3. `UploadedFile` (`file_id`)
     await model.transcribe(UploadedFile(file_id='file-abc', provider_name='mistral'))
-    assert b'file-abc' in requests[2].content
+    assert b'file-abc' in requests[3].content
 
     # Wrong provider_name on UploadedFile raises UserError
     with pytest.raises(UserError, match="UploadedFile\\(provider_name='mistral'\\)"):
@@ -305,7 +318,9 @@ def _groq_model(
 
 
 @requires_groq
-async def test_groq_transcription_url_passthrough_timestamps_and_translate(env: TestEnv):
+async def test_groq_transcription_url_passthrough_timestamps_and_translate(
+    env: TestEnv, monkeypatch: pytest.MonkeyPatch
+):
     """Not a VCR test: `GROQ_API_KEY` is not yet configured; pins `url=` passthrough, `verbose_json` billing, `x_groq.id`, and translations."""
     env.set('GROQ_API_KEY', 'test-key')
     assert GroqTranscriptionModel('whisper-large-v3-turbo', provider='groq').system == 'groq'
@@ -360,6 +375,31 @@ async def test_groq_transcription_url_passthrough_timestamps_and_translate(env: 
     # 3. `groq_task='translate'` routes to `/openai/v1/audio/translations`
     await model.transcribe(AUDIO, settings=GroqTranscriptionSettings(groq_task='translate', timestamps=False))
     assert requests[2].url.path == '/openai/v1/audio/translations'
+
+    # 3b. `profile={'supports_url_passthrough': False}` downloads and uploads bytes instead of forwarding `url`
+    groq_no_pt_reqs: list[httpx.Request] = []
+    groq_no_pt_client = AsyncGroq(
+        api_key='test-key',
+        max_retries=0,
+        http_client=httpx.AsyncClient(
+            transport=httpx.MockTransport(
+                lambda req: (groq_no_pt_reqs.append(req), httpx.Response(200, json={'text': 'ok', 'duration': 1.0}))[1]
+            )
+        ),
+    )
+    groq_no_pt = GroqTranscriptionModel(
+        'whisper-large-v3-turbo',
+        provider=GroqProvider(groq_client=groq_no_pt_client),
+        profile={'supports_url_passthrough': False},
+    )
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            'pydantic_ai.transcription.groq.download_audio_bytes',
+            AsyncMock(return_value=(b'downloaded-groq-audio', 'audio/ogg')),
+        )
+        await groq_no_pt.transcribe(AudioUrl('https://example.com/long.mp3'))
+    assert b'downloaded-groq-audio' in groq_no_pt_reqs[0].content
+    assert b'name="url"' not in groq_no_pt_reqs[0].content
 
     # 4. Explicit `groq_response_format='json'` + single language + omitted duration -> unmeasured_requests=1
     json_model = _groq_model('whisper-large-v3-turbo', lambda req: httpx.Response(200, json={'text': 'Hi.'}), [])
@@ -1131,6 +1171,21 @@ async def test_assemblyai_error_and_timeout_paths(monkeypatch: pytest.MonkeyPatc
     assert 'webhook_auth_header_value' not in extra_wh_body
     assert base_extra['webhook_auth_header_value'] == 'raw-secret'
 
+    # Inherited `extra_body` webhook credentials do NOT overwrite a replacement typed auth value
+    before_replace_wh = len(captured_wh)
+    await wh_extra_transcriber.transcribe(
+        AudioUrl('https://example.com/a.mp3'),
+        settings=AssemblyAITranscriptionSettings(
+            assemblyai_webhook_url='https://new.example/hook',
+            assemblyai_webhook_auth_header_name='X-New',
+            assemblyai_webhook_auth_header_value='new-secret',
+        ),
+    )
+    replace_wh_body = json.loads(captured_wh[before_replace_wh].content)
+    assert replace_wh_body['webhook_url'] == 'https://new.example/hook'
+    assert replace_wh_body['webhook_auth_header_name'] == 'X-New'
+    assert replace_wh_body['webhook_auth_header_value'] == 'new-secret'
+
     before_evil = len(captured_wh)
     with pytest.raises(UserError, match='Cannot override `webhook_url` via `extra_body`'):
         await wh_transcriber.transcribe(
@@ -1452,13 +1507,14 @@ async def test_google_cloud_validation_errors_and_edge_cases(monkeypatch: pytest
             AUDIO, settings=GoogleTranscriptionSettings(google_processing_strategy='DYNAMIC_BATCHING')
         )
 
-    # Batch operation-level error, per-file error, batch timeout (pre- and post-GET), missing operation name
+    # Batch operation-level error, per-file error, batch timeout (pre- and post-GET), missing/invalid operation name
+    op1 = 'projects/p/locations/us/operations/op-1'
     err_op = _httpx2_client(
         lambda req: httpx2.Response(
             200,
-            json={'name': 'op/1', 'done': True, 'error': {'code': 3, 'message': 'bad audio'}}
+            json={'name': op1, 'done': True, 'error': {'code': 3, 'message': 'bad audio'}}
             if req.method == 'GET'
-            else {'name': 'op/1'},
+            else {'name': op1},
         ),
         [],
     )
@@ -1467,16 +1523,17 @@ async def test_google_cloud_validation_errors_and_edge_cases(monkeypatch: pytest
             UploadedFile(file_id='gs://b/a.wav', provider_name='google-cloud')
         )
 
+    op_file_err = 'projects/p/locations/us/operations/op-file-err'
     per_file_err_op = _httpx2_client(
         lambda req: httpx2.Response(
             200,
             json={
-                'name': 'op/file-err',
+                'name': op_file_err,
                 'done': True,
                 'response': {'results': {'gs://b/a.wav': {'error': {'code': 3, 'message': 'corrupt file'}}}},
             }
             if req.method == 'GET'
-            else {'name': 'op/file-err'},
+            else {'name': op_file_err},
         ),
         [],
     )
@@ -1485,34 +1542,37 @@ async def test_google_cloud_validation_errors_and_edge_cases(monkeypatch: pytest
             UploadedFile(file_id='gs://b/a.wav', provider_name='google-cloud')
         )
 
-    slow_op = _httpx2_client(lambda req: httpx2.Response(200, json={'name': 'op/slow', 'done': False}), [])
-    with pytest.raises(ModelTimeoutError, match='op/slow'):
+    op_slow = 'projects/p/locations/us/operations/op-slow'
+    slow_op = _httpx2_client(lambda req: httpx2.Response(200, json={'name': op_slow, 'done': False}), [])
+    with pytest.raises(ModelTimeoutError, match='op-slow'):
         await GoogleTranscriptionModel('chirp_3', provider=provider, http_client=slow_op).transcribe(
             UploadedFile(file_id='gs://b/a.wav', provider_name='google-cloud'), settings={'timeout': 0.0}
         )
 
     now = 200.0
+    op_late = 'projects/p/locations/us/operations/op-late'
 
     def _late_handler(req: httpx2.Request) -> httpx2.Response:
         nonlocal now
         if req.method == 'GET':
             now = 202.0
-            return httpx2.Response(200, json={'name': 'op/late', 'done': True, 'response': {}})
-        return httpx2.Response(200, json={'name': 'op/late'})
+            return httpx2.Response(200, json={'name': op_late, 'done': True, 'response': {}})
+        return httpx2.Response(200, json={'name': op_late})
 
     late_op = _httpx2_client(_late_handler, [])
     with monkeypatch.context() as mp:
         mp.setattr('pydantic_ai.transcription.google.time.monotonic', lambda: now)
-        with pytest.raises(ModelTimeoutError, match='op/late'):
+        with pytest.raises(ModelTimeoutError, match='op-late'):
             await GoogleTranscriptionModel('chirp_3', provider=provider, http_client=late_op).transcribe(
                 UploadedFile(file_id='gs://b/a.wav', provider_name='google-cloud'), settings={'timeout': 1.0}
             )
 
-    no_name_op = _httpx2_client(lambda req: httpx2.Response(200, json={}), [])
-    with pytest.raises(ModelAPIError, match='Missing operation name'):
-        await GoogleTranscriptionModel('chirp_3', provider=provider, http_client=no_name_op).transcribe(
-            UploadedFile(file_id='gs://b/a.wav', provider_name='google-cloud')
-        )
+    for bad_op_body in ({}, {'name': '../recognizers'}):
+        bad_op_client = _httpx2_client(lambda req, b=bad_op_body: httpx2.Response(200, json=b), [])
+        with pytest.raises(ModelAPIError, match='Invalid or missing operation name'):
+            await GoogleTranscriptionModel('chirp_3', provider=provider, http_client=bad_op_client).transcribe(
+                UploadedFile(file_id='gs://b/a.wav', provider_name='google-cloud')
+            )
 
     # Unmeasured duration, numeric duration, bad duration string, empty transcript, timestamps=False, credentials=None
     empty_res = await GoogleTranscriptionModel(
@@ -1598,11 +1658,12 @@ async def test_google_cloud_validation_errors_and_edge_cases(monkeypatch: pytest
     assert adc_requests[1].headers['authorization'] == 'Bearer custom-hdr'
 
     # Batch with metadata inside file entry
+    op2 = 'projects/p/locations/us/operations/op-2'
     file_meta_op = _httpx2_client(
         lambda req: httpx2.Response(
             200,
             json={
-                'name': 'op/2',
+                'name': op2,
                 'done': True,
                 'response': {
                     'results': {
@@ -1614,7 +1675,7 @@ async def test_google_cloud_validation_errors_and_edge_cases(monkeypatch: pytest
                 },
             }
             if req.method == 'GET'
-            else {'name': 'op/2'},
+            else {'name': op2},
         ),
         [],
     )
