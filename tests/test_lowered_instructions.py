@@ -12,17 +12,18 @@ from __future__ import annotations as _annotations
 
 import json
 import warnings
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 import pytest
 
 from pydantic_ai import Agent, RunContext
 from pydantic_ai.capabilities import Capability, CombinedCapability, Hooks, ModelFallback, PrefixTools
-from pydantic_ai.exceptions import ModelAPIError
+from pydantic_ai.exceptions import ModelAPIError, UserError
 from pydantic_ai.messages import (
     Authority,
     CapabilityInstructionSource,
+    CapabilitySource,
     CompactionPart,
     InstructionDeltaPart,
     InstructionId,
@@ -30,6 +31,7 @@ from pydantic_ai.messages import (
     ModelMessagesTypeAdapter,
     ModelRequest,
     ModelResponse,
+    OperatorSource,
     SystemPromptPart,
     TextContent,
     TextPart,
@@ -335,20 +337,43 @@ async def test_hooks_see_lowered_instructions_as_delivered_through_history():
     ]
 
 
-async def test_a_statement_round_trips_and_older_history_is_operator():
+async def test_a_statement_round_trips_and_older_history_loads_unchanged():
     result = await scripted_agent(received=Received(), authority='none').run('Hi', deps=Notes())
     messages = result.all_messages()
 
     dumped = ModelMessagesTypeAdapter.dump_json(messages)
-    assert b'"authority":"none"' in dumped
+    assert b'"source":{"capability_id":' in dumped
     assert ModelMessagesTypeAdapter.validate_json(dumped) == messages
 
+    # A history stored before `source` existed has `authority` on the part instead, and nothing else about it changed.
     stored = ModelMessagesTypeAdapter.dump_python(messages, mode='json')
-    for message in stored:
-        for part in message['parts']:
-            if part['part_kind'] == 'instruction-delta':
-                del part['authority']
+    deltas = [part for message in stored for part in message['parts'] if part['part_kind'] == 'instruction-delta']
+    assert deltas
+    for part in deltas:
+        part['authority'] = part.pop('source')['authority']
+    loaded = ModelMessagesTypeAdapter.validate_python(stored)
+    assert loaded == messages
+    assert {delta.authority for delta in statements(loaded)} == {'none'}
+    assert ModelMessagesTypeAdapter.dump_python(loaded, mode='json') != stored, 'it dumps in the new shape'
+
+    # And one stored with no authority at all is the operator's.
+    for part in deltas:
+        del part['authority']
     assert {delta.authority for delta in statements(ModelMessagesTypeAdapter.validate_python(stored))} == {'operator'}
+
+
+def test_instruction_delta_authority_and_source_are_one_fact():
+    instruction_id = InstructionId(CapabilityInstructionSource('mcp'))
+    lowered = InstructionDeltaPart(id=instruction_id, content='Note.', authority='user')
+    assert lowered.source == CapabilitySource(capability_id='mcp', authority='user')
+    assert lowered.authority == 'user'
+    assert replace(lowered, content='Other.').source == lowered.source
+    assert InstructionDeltaPart(id=instruction_id, content='Note.').source == OperatorSource()
+    assert InstructionDeltaPart(id=instruction_id, content='Note.', authority='operator').authority == 'operator'
+    with pytest.raises(UserError, match='not both'):
+        InstructionDeltaPart(id=instruction_id, content='Note.', authority='user', source=OperatorSource())
+    with pytest.raises(AttributeError):
+        lowered.authority = 'operator'  # pyright: ignore[reportAttributeAccessIssue]
 
 
 @pytest.mark.skipif(not temporal_imports_successful(), reason='temporalio not installed')

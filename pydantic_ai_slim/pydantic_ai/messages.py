@@ -16,7 +16,7 @@ from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import KW_ONLY, InitVar, dataclass, field, replace
 from datetime import datetime, timedelta
-from functools import cached_property
+from functools import cached_property, wraps
 from mimetypes import MimeTypes
 from os import PathLike
 from pathlib import Path
@@ -3664,17 +3664,21 @@ class InstructionDeltaPart:
     the hashes differ and the model sends `content` in full instead.
     """
 
-    authority: Authority = 'operator'
-    """The [authority][pydantic_ai.messages.Authority] the block's text carries, stored when the change is recorded.
+    source: CapabilityPartSource = field(default_factory=lambda: OperatorSource())
+    """Who wrote the block's text, which gives it its [authority][pydantic_ai.messages.Authority], stored when the change is recorded.
 
-    `'operator'` for the agent's own instructions and those of capabilities at operator authority: the block is part of
-    the instruction prefix, and its changes reach the model in the application's voice. Below `'operator'`, the
-    block is the instructions of a capability whose authority is lowered, by
+    An [`OperatorSource`][pydantic_ai.messages.OperatorSource] for the agent's own instructions and those of
+    capabilities at operator authority: the block is part of the instruction prefix, and its changes reach the model in
+    the application's voice. A [`CapabilitySource`][pydantic_ai.messages.CapabilitySource] when the block is the
+    instructions of a capability whose authority is lowered, by
     [`with_authority`][pydantic_ai.capabilities.AbstractCapability.with_authority] or its class's `authority`, such as
     an MCP server you don't trust. Such a block never enters the prefix: every statement of it is a change like this
     one, keyed `capability:<id>`, rendered as framed data at this authority the way a
     [`CapabilityPart`][pydantic_ai.messages.CapabilityPart] at that authority is, never in the application's voice.
     A compaction ends it.
+
+    The constructor also takes `authority=`, which stands for the matching source; a history stored before `source`
+    existed, with `authority` in place of it, loads the same way.
     """
 
     part_kind: Literal['instruction-delta'] = 'instruction-delta'
@@ -3711,7 +3715,55 @@ class InstructionDeltaPart:
         """Render the replacement in traces only when content capture is enabled."""
         return [_otel_messages.TextPart(type='text', content=self.render())] if settings.include_content else []
 
+    @property
+    def authority(self) -> Authority:
+        """The [authority][pydantic_ai.messages.Authority] the block's text carries, derived from its `source`."""
+        return self.source.authority
+
     __repr__ = _utils.dataclasses_no_defaults_repr
+
+
+def _delta_source_for_authority(
+    instruction_id: InstructionId | str | None, authority: Authority
+) -> CapabilityPartSource:
+    """The `source` a stored `authority` stands for: the operator's, or the capability whose block `instruction_id` is."""
+    if authority == 'operator':
+        return OperatorSource()
+    id_text = str(instruction_id) if instruction_id is not None else ''
+    return CapabilitySource(
+        capability_id=id_text.removeprefix('capability:') if id_text.startswith('capability:') else '',
+        authority=authority,
+    )
+
+
+_instruction_delta_init = InstructionDeltaPart.__init__
+
+
+@wraps(_instruction_delta_init)
+def _init_instruction_delta(self: InstructionDeltaPart, *, authority: Authority | None = None, **kwargs: Any) -> None:
+    # A wrapped `__init__`, not an `InitVar`: `authority` is a read-only property, which `replace()` must not pass back.
+    if authority is not None:
+        if 'source' in kwargs:
+            raise UserError(
+                'Pass `source` or `authority` to `InstructionDeltaPart`, not both: `authority` is derived from `source`.'
+            )
+        kwargs['source'] = _delta_source_for_authority(kwargs.get('id'), authority)
+    _instruction_delta_init(self, **kwargs)
+
+
+InstructionDeltaPart.__init__ = _init_instruction_delta
+
+
+def _translate_stored_instruction_delta(part: Any) -> Any:
+    """Load a history stored with `authority` in place of `source`, as the matching source."""
+    if isinstance(part, Mapping) and 'authority' in part and 'source' not in part:
+        stored = dict(cast(Mapping[str, Any], part))
+        authority = stored.pop('authority')
+        if authority != 'operator':
+            id_value = stored.get('id')
+            stored['source'] = _delta_source_for_authority(id_value, authority)
+        return stored
+    return part
 
 
 def _instruction_text_hash(text: str) -> str:
@@ -5828,7 +5880,11 @@ ModelRequestPart = Annotated[
     | Annotated[ToolAvailabilityDeltaPart, pydantic.Tag('tool-availability-delta')]
     | Annotated[CapabilityLoadDeltaPart, pydantic.Tag('capability-load-delta')]
     | Annotated[ModelSettingsDeltaPart, pydantic.Tag('model-settings-delta')]
-    | Annotated[InstructionDeltaPart, pydantic.Tag('instruction-delta')]
+    | Annotated[
+        InstructionDeltaPart,
+        pydantic.BeforeValidator(_translate_stored_instruction_delta),
+        pydantic.Tag('instruction-delta'),
+    ]
     | Annotated[InstructionBaselinePart, pydantic.Tag('instruction-baseline')]
     | Annotated[CompactionPart, pydantic.Tag('compaction')]
     | Annotated[CapabilityPart, pydantic.Tag('capability')]
