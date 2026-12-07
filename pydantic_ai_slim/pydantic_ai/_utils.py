@@ -1364,6 +1364,9 @@ def is_google_files_api_url(url: str) -> bool:
     return url.startswith('https://generativelanguage.googleapis.com/v1beta/files')
 
 
+_MAX_HOST_LENGTH = 253
+"""The longest a DNS name can be; `is_provider_file_url` matches a URL whose host is longer."""
+
 _PROVIDER_FILE_HOSTS = ('generativelanguage.googleapis.com', 'storage.googleapis.com')
 """Hosts whose `http(s)` URLs name files that Google, rather than a public fetch, resolves with the application's
 credentials: the Gemini Files API and Cloud Storage."""
@@ -1385,7 +1388,7 @@ def is_provider_file_url(url: str) -> bool:
 
     So this matches every URL whose scheme isn't `http` or `https`, every string without a scheme or host, and every
     `http(s)` URL on a host in `_PROVIDER_FILE_HOSTS` or a subdomain of one, compared case-insensitively in its IDNA
-    form. A URL that can't be parsed, or whose host has no IDNA form, matches too.
+    form. A URL that can't be parsed, or whose host has no IDNA form or is longer than a DNS name can be, matches too.
     """
     try:
         parsed = urlparse(url)
@@ -1394,10 +1397,14 @@ def is_provider_file_url(url: str) -> bool:
         return True
     if parsed.scheme.lower() not in ('http', 'https') or not host or '\\' in parsed.netloc:
         return True
+    host = unquote(host)
+    if len(host) > _MAX_HOST_LENGTH:
+        # No longer than a DNS name can be, and the IDNA codec's time grows faster than the host's length.
+        return True
     try:
         # The IDNA form, so a host written with full-width letters or an ideographic full stop compares as the
         # host it resolves to.
-        host = unquote(host).encode('idna').decode('ascii')
+        host = host.encode('idna').decode('ascii')
     except UnicodeError:
         return True
     host = host.rstrip('.').lower()
