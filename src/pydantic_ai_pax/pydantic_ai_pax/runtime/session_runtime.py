@@ -133,7 +133,7 @@ from pydantic_ai_pax.runtime.sessions import Sessions
 from pydantic_ai_pax.runtime.speculation import Speculation
 from pydantic_ai_pax.runtime.strict_schemas import NON_STRICT_SCHEMAS
 from pydantic_ai_pax.runtime.tasks import Tasks, question_row, resume_prompt
-from pydantic_ai_pax.runtime.workspace_trust import WorkspaceTrust, needs_folder_trust
+from pydantic_ai_pax.runtime.workspace_trust import WorkspaceTrust, folder_pax_picked, needs_folder_trust
 from pydantic_ai_pax.ui import telemetry
 from pydantic_ai_pax.ui.menus.dialogs import run_settings_menu
 from pydantic_ai_pax.ui.menus.fork import fork_conversation
@@ -289,7 +289,7 @@ def _attach_trust(
     the authority the agent declared, nobody is asked, and nothing says the folder is untrusted.
     """
     session.resolve_trust = process.resolve_trust
-    if not needs_folder_trust(agent_capabilities(session.agent) or (), Path(session.workspace)):
+    if not needs_folder_trust(agent_capabilities(session.agent) or (), folder_pax_picked(Path(session.workspace))):
         return
     session.trust = process.trust_for(Path(session.workspace), initial=trust)
     status.trust = lambda: None if session.trust is None else session.trust.level

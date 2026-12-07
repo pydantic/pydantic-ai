@@ -20,11 +20,11 @@ plugin, which doesn't take this decision yet.
 import contextlib
 import os
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any, Self, cast
+from typing import Any, Self
 
-from pydantic_ai.capabilities import AbstractCapability, LocalWorkspace
+from pydantic_ai.capabilities import AbstractCapability, AgentCapability, LocalWorkspace, WrapperCapability
 from pydantic_ai.messages import Authority
 from pydantic_ai_pax.config import TrustLevel
 from pydantic_ai_pax.config.project_settings import PROJECT_FILES, repository_directories
@@ -48,7 +48,50 @@ When `prompt label` is `None`, the matched candidate's POSIX path is shown.
 _PROJECT_FILE_LABELS = frozenset(path.as_posix() for path in PROJECT_FILES)
 
 
-def needs_folder_trust(capabilities: Sequence[object], launch_directory: Path) -> bool:
+_AGENT_IMPORT_DIRECTORY: Path | None = None
+
+
+def record_agent_import_directory(*, imported: bool) -> None:
+    """Record the current directory as where `--agent` was imported, which a `LocalWorkspace('.')` it builds pins to.
+
+    `imported=False` when no agent is imported, as for the stock agent or a launcher that passes its own to `chat`.
+    """
+    global _AGENT_IMPORT_DIRECTORY
+    _AGENT_IMPORT_DIRECTORY = Path.cwd().resolve() if imported else None
+
+
+def folder_pax_picked(session_folder: Path) -> Path:
+    """The folder a `LocalWorkspace` must have for Pax to have picked it: where `--agent` was imported, else the session's.
+
+    `LocalWorkspace('.')` pins its root when the agent is imported, before `--worktree` or `--resume` moves Pax to
+    another folder, so the session's folder is the wrong one to compare it with.
+    """
+    return session_folder if _AGENT_IMPORT_DIRECTORY is None else _AGENT_IMPORT_DIRECTORY
+
+
+def _local_workspaces(
+    capabilities: Sequence[AgentCapability[Any]],
+) -> list[tuple[AbstractCapability[Any], LocalWorkspace[Any]]]:
+    """Each `LocalWorkspace` in `capabilities`, with the capability that registers it: itself, or its plain wrapper."""
+    registered: list[AbstractCapability[Any]] = []
+    for capability in capabilities:
+        if isinstance(capability, AbstractCapability):
+            capability.apply(registered.append)
+    found: list[tuple[AbstractCapability[Any], LocalWorkspace[Any]]] = []
+    for capability in registered:
+        inner = capability
+        while isinstance(inner, WrapperCapability):
+            inner = inner.wrapped
+        if isinstance(inner, LocalWorkspace):
+            found.append((capability, inner))
+    return found
+
+
+def _is_pax_pick(workspace: LocalWorkspace[Any], launch_directory: Path) -> bool:
+    return workspace.authority == 'operator' and Path(workspace.working_dir).resolve() == launch_directory.resolve()
+
+
+def needs_folder_trust(capabilities: Sequence[AgentCapability[Any]], launch_directory: Path) -> bool:
     """Whether a run with these agent `capabilities` gets the "Trust this folder?" question for `launch_directory`.
 
     Authority follows whoever chose the path. Pax asks only when it picked the folder: a `LocalWorkspace` whose
@@ -59,15 +102,35 @@ def needs_folder_trust(capabilities: Sequence[object], launch_directory: Path) -
     than the launch directory is what makes a path "explicit", as an explicit `authority='operator'` can't be
     told from the default. With several `LocalWorkspace`s Pax asks if any of them needs it.
     """
-    leaves: list[AbstractCapability[Any]] = []
-    for capability in capabilities:
-        if isinstance(capability, AbstractCapability):
-            cast('AbstractCapability[Any]', capability).apply(leaves.append)
-    local = [leaf for leaf in leaves if isinstance(leaf, LocalWorkspace)]
-    launch = launch_directory.resolve()
-    return not local or any(
-        leaf.authority == 'operator' and Path(leaf.working_dir).resolve() == launch for leaf in local
-    )
+    local = _local_workspaces(capabilities)
+    return not local or any(_is_pax_pick(workspace, launch_directory) for _, workspace in local)
+
+
+def lowered_folder_workspaces(
+    capabilities: Sequence[AgentCapability[Any]], launch_directory: Path, authority: Authority
+) -> list[AbstractCapability[Any]]:
+    """Copies of the agent's `LocalWorkspace`s that Pax picked (see `needs_folder_trust`), at `authority`.
+
+    The copies keep their `id`, so adding them to a run replaces the agent's own: answering "No" reaches a workspace
+    the agent supplies, as it does Pax's. It only lowers: nothing for `'operator'`, and a workspace the agent chose
+    keeps what it declared.
+    """
+    if authority == 'operator':
+        return []
+    return [
+        _rebuilt(registered, workspace, replace(workspace, authority=authority))
+        for registered, workspace in _local_workspaces(capabilities)
+        if _is_pax_pick(workspace, launch_directory)
+    ]
+
+
+def _rebuilt(
+    registered: AbstractCapability[Any], workspace: LocalWorkspace[Any], lowered: LocalWorkspace[Any]
+) -> AbstractCapability[Any]:
+    """`registered` with `lowered` in place of the `workspace` its plain wrappers wrap."""
+    if isinstance(registered, WrapperCapability):
+        return replace(registered, wrapped=_rebuilt(registered.wrapped, workspace, lowered))  # pyright: ignore[reportUnknownVariableType]
+    return lowered
 
 
 @dataclass(frozen=True, kw_only=True)

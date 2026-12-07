@@ -316,17 +316,21 @@ Where the decision is kept:
   sits inside a repository or worktree, so Pax asks again next time, and a decision there never
   covers the folders below.
 
-With your own agent (`pax -a`), Pax asks only when it picked the folder: when the agent
-brings no workspace, so Pax gives it one in the launch directory, or its `LocalWorkspace`
-works in the launch directory (`LocalWorkspace('.')`) and leaves its `authority` alone. A
-`LocalWorkspace` with any other root, such as `LocalWorkspace(ROOT)`, is a folder your
-agent's code chose, so Pax does not ask and shows no `trusted` or `untrusted` marker, and
-`/trust` does not exist for that session. The workspace keeps the `authority` it declares,
-`'operator'` by default, exactly as it does outside Pax, and your saved decision for the
-launch directory never lowers it. A `LocalWorkspace` on the launch directory with a lower
-`authority` also keeps its own. With several `LocalWorkspace`s, Pax asks if any of them
-needs it. To be asked about the folder again, use `LocalWorkspace('.')`; to lower what its
-files may say, set `authority=` on the `LocalWorkspace`.
+With your own agent (`pax -a`), Pax asks only about a folder it picked:
+
+- When the agent brings no workspace, Pax gives it one in the launch directory, so it asks.
+- When the agent's `LocalWorkspace` works in the launch directory (`LocalWorkspace('.')`) and leaves its
+  `authority` alone, Pax asks, and your answer applies to that workspace: "No" gives its files `'none'`
+  authority, as it does Pax's own workspace, and `/trust` changes it from the next prompt.
+- A `LocalWorkspace` with any other root, such as `LocalWorkspace(ROOT)`, is a folder your agent's code chose.
+  Pax does not ask, shows no `trusted` or `untrusted` marker, and `/trust` does not exist for that session. The
+  workspace keeps the `authority` it declares, `'operator'` by default, exactly as it does outside Pax, and your
+  saved decision for the launch directory never lowers it.
+- A `LocalWorkspace` on the launch directory with a lower `authority` keeps its own; trust only ever lowers.
+- With several `LocalWorkspace`s, Pax asks if any of them is on the launch directory.
+
+To be asked about the folder, use `LocalWorkspace('.')`; to lower what a workspace's files may say, set
+`authority=` on the `LocalWorkspace`.
 
 `pax -p`, `pax --web`, and sessions the web UI opens never ask: they use the decision you made
 before, and a folder you never decided about stays untrusted. `pax -p` says so on stderr and
@@ -4418,10 +4422,13 @@ for isolation, add [`Permissions`](https://pydantic.dev/docs/ai/harness/permissi
 without [`Shell`](https://pydantic.dev/docs/ai/harness/shell/) to limit the agent to file
 tools scoped to `root`.
 
-Pax asks "Trust this folder?" for your own agent only when it chose the folder: the
-agent has no workspace, or its `LocalWorkspace` is the launch directory. A workspace whose
-root your agent's code names is yours, and keeps the authority it declares; see
-[Folder trust](#folder-trust).
+Pax asks "Trust this folder?" for your own agent only about a folder it picked:
+
+- The agent has no workspace, or its `LocalWorkspace` is the launch directory (`'.'`); your answer sets that
+  workspace's authority.
+- A workspace whose root your agent's code names is yours, and keeps the authority it declares.
+
+See [Folder trust](#folder-trust).
 
 To pass deps or plugins, write a launcher that calls `chat` (see
 `customization.md`).

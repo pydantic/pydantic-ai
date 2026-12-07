@@ -14,7 +14,7 @@ from rich.console import Console
 from rich.text import Text
 
 from pydantic_ai import Agent, RunContext
-from pydantic_ai.capabilities import AbstractCapability, LocalWorkspace
+from pydantic_ai.capabilities import AbstractCapability, LocalWorkspace, WrapperCapability
 from pydantic_ai.messages import Authority
 from pydantic_ai.models.test import TestModel
 from pydantic_ai_pax.app import _decide_trust  # pyright: ignore[reportPrivateUsage]
@@ -33,6 +33,7 @@ from pydantic_ai_pax.runtime.workspace_trust import (
     display_path,
     needs_folder_trust,
     prompt_detail,
+    record_agent_import_directory,
     repository_files,
     repository_git_dirs,
     trust_command,
@@ -139,9 +140,7 @@ def agent_shell(
     return shell, probe
 
 
-async def test_a_workspace_the_agent_pinned_elsewhere_is_not_asked_about(
-    tmp_path: Path, terminal: Console, monkeypatch: pytest.MonkeyPatch
-) -> None:
+async def test_a_workspace_the_agent_pinned_elsewhere_is_not_asked_about(tmp_path: Path, terminal: Console) -> None:
     """Authority follows whoever chose the path: an explicit root that isn't the launch directory keeps its authority."""
     launch, pinned = tmp_path / 'launch', tmp_path / 'pinned'
     launch.mkdir()
@@ -217,6 +216,67 @@ async def test_a_launch_directory_workspace_is_asked_about(
         await shell.close('exit')
 
 
+async def test_no_lowers_the_agents_own_launch_directory_workspace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Answering "No" reaches a supplied `LocalWorkspace('.')`, which keeps its other settings; `/trust` follows."""
+    launch = tmp_path / 'launch'
+    launch.mkdir()
+    monkeypatch.chdir(launch)
+    shell, probe = agent_shell(launch, SettingsStore(tmp_path / 'config.db'), LocalWorkspace('.'))
+    try:
+        await shell.session.prompt('undecided')
+        await shell.commands.execute_async('/trust yes')
+        await shell.session.prompt('yes')
+        await shell.commands.execute_async('/trust no')
+        await shell.session.prompt('no')
+        assert probe.seen == ['none', 'operator', 'none']
+    finally:
+        await shell.close('exit')
+
+
+async def test_a_wrapped_launch_directory_workspace_takes_the_answer_too(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    launch = tmp_path / 'launch'
+    launch.mkdir()
+    monkeypatch.chdir(launch)
+    shell, probe = agent_shell(launch, SettingsStore(tmp_path / 'config.db'), WrapperCapability(LocalWorkspace('.')))
+    try:
+        await shell.session.prompt('undecided')
+        await shell.commands.execute_async('/trust yes')
+        await shell.session.prompt('yes')
+        assert probe.seen == ['none', 'operator']
+    finally:
+        await shell.close('exit')
+
+
+async def test_a_workspace_pinned_at_import_is_compared_with_where_the_agent_was_imported(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`--worktree` or `--resume` moves Pax after `LocalWorkspace('.')` pinned its root: it is still Pax's pick."""
+    imported, moved = tmp_path / 'imported', tmp_path / 'moved'
+    imported.mkdir()
+    moved.mkdir()
+    monkeypatch.chdir(imported)
+    workspace = LocalWorkspace('.')
+    monkeypatch.chdir(moved)
+    assert not needs_folder_trust([workspace], moved), 'compared with the session folder, it looks pinned elsewhere'
+    monkeypatch.chdir(imported)
+    await anyio.to_thread.run_sync(lambda: record_agent_import_directory(imported=True))
+    monkeypatch.chdir(moved)
+    try:
+        shell, probe = agent_shell(moved, SettingsStore(tmp_path / 'config.db'), workspace)
+        try:
+            assert shell.session.trust is not None
+            await shell.session.prompt('go')
+            assert probe.seen == ['none']
+        finally:
+            await shell.close('exit')
+    finally:
+        record_agent_import_directory(imported=False)
+
+
 async def test_an_agent_without_a_workspace_is_asked_about(tmp_path: Path, terminal: Console) -> None:
     """Pax adds the launch directory's workspace to an agent that brings none, so it asks."""
     shell, probe = agent_shell(tmp_path, SettingsStore(tmp_path / 'config.db'))
@@ -241,6 +301,9 @@ def test_needs_folder_trust_decides_from_the_workspace_roots(tmp_path: Path, mon
     assert needs_folder_trust([LocalWorkspace('.')], launch)
     assert needs_folder_trust([LocalWorkspace(link)], launch)
     assert not needs_folder_trust([LocalWorkspace(pinned)], launch)
+    # A plain wrapper stands in for the workspace it wraps, so it is read through.
+    assert not needs_folder_trust([WrapperCapability(LocalWorkspace(pinned))], launch)
+    assert needs_folder_trust([WrapperCapability(LocalWorkspace('.'))], launch)
     # An authority below `'operator'` on the launch directory is declared, so it applies without a question.
     assert not needs_folder_trust([LocalWorkspace('.', authority='none')], launch)
     assert not needs_folder_trust([LocalWorkspace('.', authority='user')], launch)
@@ -250,7 +313,7 @@ def test_needs_folder_trust_decides_from_the_workspace_roots(tmp_path: Path, mon
         [LocalWorkspace(pinned, id='a'), LocalWorkspace(launch, authority='none', id='b')], launch
     )
     # Not a capability, such as a capability function: nothing to read, so today's question stays.
-    assert needs_folder_trust([lambda ctx: None], launch)  # pyright: ignore[reportUnknownLambdaType]
+    assert needs_folder_trust([lambda ctx: None], launch)
 
 
 async def test_trust_shows_what_it_covers(repository: Path) -> None:

@@ -236,6 +236,7 @@ def _launch(args: argparse.Namespace, parser: argparse.ArgumentParser, splash: S
             from pydantic_ai_pax.cli.self_update import Relaunch, hold_environment
             from pydantic_ai_pax.config.project_settings import load_project_settings
             from pydantic_ai_pax.config.settings_store import SettingsStore
+            from pydantic_ai_pax.runtime.workspace_trust import record_agent_import_directory
             from pydantic_ai_pax.runtime.worktrees import offer_worktree_cleanup
     finally:
         if splash is not None:
@@ -261,6 +262,7 @@ def _launch(args: argparse.Namespace, parser: argparse.ArgumentParser, splash: S
                 load_project_settings(Path.cwd(), store=store)
             )
             raise SystemExit(asyncio.run(_update(settings.update_channel)))
+        record_agent_import_directory(imported=args.agent is not None)
         agent, spec_model = import_agent(args.agent) if args.agent is not None else (None, None)
         worktree = _enter_launch_directory(args, store=store, moved_to=moved_to)
         project = load_project_settings(Path.cwd(), store=store)

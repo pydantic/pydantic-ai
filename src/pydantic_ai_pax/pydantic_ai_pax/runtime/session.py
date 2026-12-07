@@ -81,7 +81,7 @@ from pydantic_ai_pax.runtime.project_identity import ProjectIdentity, git_checko
 from pydantic_ai_pax.runtime.project_instructions import ProjectInstructions
 from pydantic_ai_pax.runtime.repl_state import ReplStates
 from pydantic_ai_pax.runtime.task_prompts import TASK_PROMPT, TaskPrompt
-from pydantic_ai_pax.runtime.workspace_trust import WorkspaceTrust
+from pydantic_ai_pax.runtime.workspace_trust import WorkspaceTrust, folder_pax_picked, lowered_folder_workspaces
 from pydantic_ai_pax.ui import telemetry
 
 DepsT = TypeVar('DepsT')
@@ -1402,6 +1402,12 @@ class Session(Generic[DepsT, OutputT]):
                 configured, self.workspace, self._messages, authority=authority, path_authority=path_authority
             )
         ) is None:
+            # The agent's own `LocalWorkspace` on the folder Pax picked takes the answer too, for this run.
+            capabilities.extend(
+                lowered_folder_workspaces(
+                    agent_capabilities(self.agent) or (), folder_pax_picked(Path(self.workspace)), authority
+                )
+            )
             return False
         capabilities.append(local)
         return True
