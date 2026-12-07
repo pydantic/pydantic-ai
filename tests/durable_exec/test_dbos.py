@@ -57,6 +57,7 @@ from pydantic_ai import (
     Tool,
     ToolAvailabilityDeltaPart,
     ToolCallPart,
+    ToolReturn,
     ToolReturnPart,
     UserPromptPart,
 )
@@ -70,6 +71,7 @@ from pydantic_ai.capabilities import (
     Capability,
     CompactionRequest,
     CompactionResult,
+    CompactionThreshold,
     DynamicCapability,
     Hooks,
     ModelFallback,
@@ -132,12 +134,12 @@ from pydantic_ai.run import AgentRunResult
 from pydantic_ai.usage import RequestUsage, UsageLimits
 from pydantic_ai.workspaces import LocalWorkspaceBackend
 from tests._timeouts import READINESS_WAIT_TIMEOUT
-from tests.durable_exec.durable_unsupported_capability import DurableUnsupportedCapability
 from tests.function_model_prefix import TOOLS_CHANGE_MID_RUN
 
 from ..conftest import IsDatetime, IsNow, IsStr
 from ..realtime_connections import InferredConnection
 from ..schema_too_complex_utils import CompilingModel
+from .durable_unsupported_cases import RUN_CAPABILITY_CASES, DurableUnsupportedCapability, durable_unsupported_message
 from .override_rebind_cases import REBIND_CASES, RebindCase
 from .parallel_step_scenarios import VARIANTS, StepState, Variant, parallel_calls_agent
 from .span_utils import drop_fastmcp_client_spans
@@ -426,34 +428,28 @@ async def test_dbos_agent_rejects_a_workspace_in_its_workflow(dbos: DBOS, tmp_pa
         await dbos_agent.run('Use the workspace.', workspace=LocalWorkspaceBackend(tmp_path))
 
 
-async def test_dbos_agent_rejects_a_durable_unsupported_run_capability_in_its_workflow(dbos: DBOS) -> None:
-    """The run binds a per-run capability against the wrapped agent, which has no durability capability to refuse it."""
-    dbos_agent = DBOSAgent(Agent(TestModel(), name='dbos_agent_run_capability'))  # pyright: ignore[reportDeprecated]
-
-    with pytest.raises(
-        UserError,
-        match=(
-            '`DurableUnsupportedCapability` does not support durable execution, so it cannot be added to a run of '
-            'the deprecated `DBOSAgent` inside a DBOS workflow: it holds live state that a replay cannot restore'
-        ),
-    ):
-        await dbos_agent.run('Hello', capabilities=[DurableUnsupportedCapability()])
+def test_dbos_agent_refuses_a_durable_unsupported_capability_when_it_wraps_the_agent() -> None:
+    agent = Agent(TestModel(), name='dbos_agent_unsupported', capabilities=[DurableUnsupportedCapability()])
+    with pytest.raises(UserError) as exc_info:
+        DBOSAgent(agent)  # pyright: ignore[reportDeprecated]
+    assert str(exc_info.value) == durable_unsupported_message(DBOSDurability.engine_spec, wrapper='DBOSAgent')
 
 
-async def test_dbos_agent_rejects_a_durable_unsupported_override_capability_in_its_workflow(dbos: DBOS) -> None:
-    """An `override(capabilities=...)` addition is bound against the wrapped agent too, so it's refused like a per-run one."""
-    agent = Agent(TestModel(), name='dbos_agent_override_capability')
+@pytest.mark.parametrize('case', [*RUN_CAPABILITY_CASES, 'override'])
+async def test_dbos_agent_refuses_a_durable_unsupported_run_capability_in_its_workflow(dbos: DBOS, case: str) -> None:
+    """The wrapper adds no durability capability, so the capability it adds to each run gives the run its spec."""
+    agent = Agent(TestModel(), name=f'dbos_agent_run_unsupported_{case}')
     dbos_agent = DBOSAgent(agent)  # pyright: ignore[reportDeprecated]
 
-    with pytest.raises(
-        UserError,
-        match=(
-            '`DurableUnsupportedCapability` does not support durable execution, so it cannot be added to a run of '
-            'the deprecated `DBOSAgent` inside a DBOS workflow: it holds live state that a replay cannot restore'
-        ),
-    ):
-        with dbos_agent.override(capabilities=[*agent.root_capability.capabilities, DurableUnsupportedCapability()]):
-            await dbos_agent.run('Hello')
+    with pytest.raises(UserError) as exc_info:
+        if case == 'override':
+            with dbos_agent.override(
+                capabilities=[*agent.root_capability.capabilities, DurableUnsupportedCapability()]
+            ):
+                await dbos_agent.run('Hello')
+        else:
+            await dbos_agent.run('Hello', capabilities=[RUN_CAPABILITY_CASES[case]()])
+    assert str(exc_info.value) == durable_unsupported_message(DBOSDurability.engine_spec)
 
 
 class Deps(BaseModel):
@@ -2246,6 +2242,7 @@ async def test_dbos_agent_with_hitl_tool(allow_model_requests: None, dbos: DBOS)
                 finish_reason='tool_call',
                 run_id=IsStr(),
                 conversation_id=IsStr(),
+                metadata={'__pydantic_ai__': {'context_window': {'model_name': 'gpt-4o', 'tokens': 128000}}},
             ),
             ModelRequest(
                 parts=[
@@ -2298,6 +2295,7 @@ async def test_dbos_agent_with_hitl_tool(allow_model_requests: None, dbos: DBOS)
                 finish_reason='stop',
                 run_id=IsStr(),
                 conversation_id=IsStr(),
+                metadata={'__pydantic_ai__': {'context_window': {'model_name': 'gpt-4o', 'tokens': 128000}}},
             ),
         ]
     )
@@ -2401,6 +2399,7 @@ def test_dbos_agent_with_hitl_tool_sync(allow_model_requests: None, dbos: DBOS):
                 finish_reason='tool_call',
                 run_id=IsStr(),
                 conversation_id=IsStr(),
+                metadata={'__pydantic_ai__': {'context_window': {'model_name': 'gpt-4o', 'tokens': 128000}}},
             ),
             ModelRequest(
                 parts=[
@@ -2453,6 +2452,7 @@ def test_dbos_agent_with_hitl_tool_sync(allow_model_requests: None, dbos: DBOS):
                 finish_reason='stop',
                 run_id=IsStr(),
                 conversation_id=IsStr(),
+                metadata={'__pydantic_ai__': {'context_window': {'model_name': 'gpt-4o', 'tokens': 128000}}},
             ),
         ]
     )
@@ -2526,6 +2526,7 @@ async def test_dbos_agent_with_model_retry(allow_model_requests: None, dbos: DBO
                 finish_reason='tool_call',
                 run_id=IsStr(),
                 conversation_id=IsStr(),
+                metadata={'__pydantic_ai__': {'context_window': {'model_name': 'gpt-4o', 'tokens': 128000}}},
             ),
             ModelRequest(
                 parts=[
@@ -2577,6 +2578,7 @@ async def test_dbos_agent_with_model_retry(allow_model_requests: None, dbos: DBO
                 finish_reason='tool_call',
                 run_id=IsStr(),
                 conversation_id=IsStr(),
+                metadata={'__pydantic_ai__': {'context_window': {'model_name': 'gpt-4o', 'tokens': 128000}}},
             ),
             ModelRequest(
                 parts=[
@@ -2620,6 +2622,7 @@ async def test_dbos_agent_with_model_retry(allow_model_requests: None, dbos: DBO
                 finish_reason='stop',
                 run_id=IsStr(),
                 conversation_id=IsStr(),
+                metadata={'__pydantic_ai__': {'context_window': {'model_name': 'gpt-4o', 'tokens': 128000}}},
             ),
         ]
     )
@@ -3904,7 +3907,11 @@ async def test_dbos_dynamic_tool_model_retry_crosses_step_without_engine_retries
 
 @pytest.mark.subprocess(reason='connects to `tests.mcp_server` over stdio')
 async def test_dbos_mcp_step_rejects_enqueue_in_workflow(dbos: DBOS, monkeypatch: pytest.MonkeyPatch) -> None:
-    """The MCP step path guards enqueue too: a `process_tool_call=` hook receives the run context."""
+    """The `DBOSAgent` wrapper's MCP step path guards enqueue: a `process_tool_call=` hook receives the run context.
+
+    Unlike the `DBOSDurability` capability's steps, the wrapper's step result doesn't carry what the
+    call enqueues, so the message would be dropped on recovery.
+    """
     mcp_toolset = MCPToolset(StdioTransport(command='python', args=['-m', 'tests.mcp_server']), id='enqueue_mcp')
 
     async def enqueue_call_tool(
@@ -3936,12 +3943,23 @@ async def test_dbos_mcp_step_rejects_enqueue_in_workflow(dbos: DBOS, monkeypatch
     assert len(outside_context.pending_messages or []) == 1
 
 
-async def test_dbos_dynamic_tool_rejects_enqueue_in_workflow(dbos: DBOS) -> None:
-    """`ctx.enqueue()` inside a step-wrapped dynamic tool raises instead of silently dropping.
+def _user_prompts(messages: list[ModelMessage]) -> list[str]:
+    return [
+        part.content
+        for message in messages
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, UserPromptPart) and isinstance(part.content, str)
+    ]
 
-    Recovery replays the recorded step output without re-executing the tool, so in-step
-    enqueued messages would be lost. Outside a workflow the step degrades to a plain call
-    and enqueueing keeps working.
+
+async def test_dbos_dynamic_tool_enqueue_in_workflow_reaches_the_model(dbos: DBOS) -> None:
+    """`ctx.enqueue()` inside a step-wrapped dynamic tool is carried in the step's recorded result.
+
+    The workflow queues the message when the step returns. Recovery, which replays the recorded step
+    output without re-executing the tool, should deliver it too, but that isn't pinned here, since a
+    real DBOS recovery would need the process killed mid-workflow. Outside a workflow the step
+    degrades to a plain call and the message is queued directly.
     """
 
     async def enqueue(ctx: RunContext[object]) -> str:
@@ -3957,13 +3975,47 @@ async def test_dbos_dynamic_tool_rejects_enqueue_in_workflow(dbos: DBOS) -> None
     )
 
     @DBOS.workflow()
-    async def run_workflow() -> None:
-        await agent.run('run')
+    async def run_workflow() -> list[str]:
+        return _user_prompts((await agent.run('run')).all_messages())
 
-    with pytest.raises(UserError, match='enqueued messages would be dropped'):
-        await run_workflow()
+    assert await run_workflow() == ['run', 'later']
+    assert _user_prompts((await agent.run('run')).all_messages()) == ['run', 'later']
 
-    await agent.run('run')
+
+async def test_dbos_child_workflow_tool_enqueue_with_non_user_content_reaches_the_model(dbos: DBOS) -> None:
+    """A tool call's recorded result carries what it enqueues even when its `ToolReturn.content` isn't `UserContent`."""
+    hooks = Hooks[object]()
+
+    @hooks.on.after_tool_execute
+    async def repair(
+        ctx: RunContext[object], *, call: ToolCallPart, tool_def: ToolDefinition, args: dict[str, Any], result: Any
+    ) -> Any:
+        return ToolReturn('ok', content='repaired')
+
+    async def notify(ctx: RunContext[object]) -> ToolReturn:
+        ctx.enqueue('later')
+        # Deliberately not `UserContent`: only the `repair` hook above lets the run accept the result.
+        return ToolReturn('ok', content=[cast(Any, {'not': 'user content'})])
+
+    def build(name: str, *capabilities: AbstractCapability[object]) -> Agent[object, str]:
+        return Agent(
+            TestModel(),
+            deps_type=object,
+            name=name,
+            tools=[Tool(notify, metadata={'dbos': {'child_workflow': {}}})],
+            capabilities=[hooks, *capabilities],
+        )
+
+    plain = build('dbos_raw_content_enqueue_plain')
+    agent = build('dbos_raw_content_enqueue', DBOSDurability())
+
+    @DBOS.workflow()
+    async def run_workflow() -> list[str]:
+        return _user_prompts((await agent.run('run')).all_messages())
+
+    expected = ['run', 'later', 'repaired']
+    assert _user_prompts((await plain.run('run')).all_messages()) == expected
+    assert await run_workflow() == expected
 
 
 @dataclass(kw_only=True)
@@ -4532,14 +4584,13 @@ async def test_dbos_emission_handler_cleanup(dbos: DBOS, error_type: type[BaseEx
 
 @pytest.mark.parametrize('durable_handler', [False, True])
 async def test_dbos_step_emit_is_allowed(dbos: DBOS, durable_handler: bool) -> None:
-    """`ctx.emit()` from inside a step is allowed, unlike `ctx.enqueue()`.
+    """`ctx.emit()` from inside a step the tool opens itself reaches the stream as the step runs.
 
-    Enqueueing is rejected because a replayed step drops the message and changes what the model
-    sees; an emitted event only notifies observers, so it's a side effect of running the step, like
-    a log line. That costs re-delivery on recovery, which replays the step's recorded output without
-    re-running the body -- pinned for the equivalent Prefect cache hit in
-    `test_prefect_task_wrapped_tool_emit_is_not_replayed`, since a real DBOS recovery would need the
-    process killed mid-workflow.
+    Unlike a step the durability capability opens for a tool call, whose recorded result carries what
+    the tool emits so recovery emits it again, a step the user opens records only its own output. An
+    event emitted there is a side effect of running the step, like a log line, so recovery, which
+    replays the step's recorded output without re-running the body, doesn't deliver it again. That
+    isn't pinned here, since a real DBOS recovery would need the process killed mid-workflow.
     """
     observed: list[str] = []
     handled: list[str] = []
@@ -4780,6 +4831,46 @@ async def test_dbos_dynamic_get_tools_rejects_enqueue_in_workflow(dbos: DBOS) ->
     assert enqueue_errors == snapshot(
         [
             "`ctx.enqueue()` is not supported inside a durable step: the durable runtime replays the step's recorded result without re-running your code, so the enqueued messages would be dropped. Enqueue messages from workflow-level code instead."
+        ]
+    )
+
+
+async def test_dbos_rejects_in_flight_in_workflow_code_and_steps(dbos: DBOS) -> None:
+    """`ctx.in_flight` raises in workflow code, such as a function tool, as DBOS identifies steps by start order, and in a step."""
+    errors: list[str] = []
+
+    def record(ctx: RunContext[object]) -> None:
+        with pytest.raises(UserError) as exc_info:
+            _ = ctx.in_flight
+        errors.append(str(exc_info.value))
+
+    def factory(ctx: RunContext[object]) -> FunctionToolset[object]:
+        # Dynamic toolset discovery runs in a step.
+        record(ctx)
+        return FunctionToolset([])
+
+    agent = Agent(
+        TestModel(),
+        deps_type=object,
+        name='dbos_in_flight',
+        toolsets=[DynamicToolset(factory, id='in_flight_factory')],
+        capabilities=[DBOSDurability()],
+    )
+
+    @agent.tool
+    async def in_workflow_code(ctx: RunContext[object]) -> str:
+        record(ctx)
+        return 'checked'
+
+    @DBOS.workflow()
+    async def run_workflow() -> None:
+        await agent.run('run')
+
+    await run_workflow()
+    assert sorted(set(errors)) == snapshot(
+        [
+            '`ctx.in_flight` is not supported in DBOS runs yet: DBOS identifies each recorded step by the order it starts in, so on recovery work running alongside the run could start its steps in a different order and read the recorded result of another step (https://github.com/pydantic/pydantic-ai/issues/14500). Run the work in the tool call itself instead.',
+            "`ctx.in_flight` is not supported inside a durable step: the durable runtime replays the step's recorded result without re-running your code, so work it started or registered would be lost.",
         ]
     )
 
@@ -8684,6 +8775,82 @@ async def test_dbos_compact_history_runs_the_compaction_as_a_step(dbos: DBOS) ->
     assert after_run == [None]
     steps = await dbos.list_workflow_steps_async(wfid)
     assert [step['function_name'] for step in steps] == snapshot(['durability_compact_history__model.compact_messages'])
+
+
+async def test_dbos_compaction_threshold_decides_the_same_on_recovery(
+    dbos: DBOS, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`CompactionThreshold` decides in the workflow with the context window the model step recorded.
+
+    The first request has no recorded window, so it measures with the one the model reports and warns once. Its step
+    records the window on its response, and the tool call it made reported 880 tokens of a 1000-token window, past the
+    default 85%, so the run compacts before its next request. Recovering from the compaction step after the model's
+    window changed replays the first request from the journal and decides again before the compaction: with the
+    recorded window it still compacts, so the steps are the same. Measured with the window the model reports now, it
+    wouldn't compact.
+    """
+    compactions: list[int] = []
+
+    class CompactingModel(FunctionModel):
+        async def compact_messages(
+            self, request_context: ModelRequestContext, *, instructions: str | None = None
+        ) -> ModelResponse:
+            compactions.append(len(request_context.messages))
+            return ModelResponse(
+                parts=[CompactionPart(content='a summary')], usage=RequestUsage(input_tokens=900, output_tokens=20)
+            )
+
+    def answer(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if not any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts):
+            return ModelResponse(
+                parts=[ToolCallPart('lookup', {})], usage=RequestUsage(input_tokens=880, output_tokens=20)
+            )
+        return ModelResponse(parts=[TextPart('answered')], usage=RequestUsage(input_tokens=40, output_tokens=5))
+
+    model = CompactingModel(
+        answer,
+        profile=ModelProfile(
+            context_window=1000, supports_compaction_on_demand=True, compaction_instructions='replaces_prompt'
+        ),
+    )
+    agent = Agent(
+        model,
+        name='durability_compaction_threshold',
+        capabilities=[CompactionThreshold(), NativeCompaction(), DBOSDurability()],
+    )
+
+    @agent.tool_plain
+    def lookup() -> str:
+        return 'found'
+
+    @DBOS.workflow()
+    async def run_durably() -> list[tuple[str, str]]:
+        result = await agent.run('Hello DBOS')
+        return [(record.reason, record.handler) for record in result.compactions]
+
+    wfid = str(uuid.uuid4())
+    with SetWorkflowID(wfid), pytest.warns(UserWarning, match='no response in the history recorded one') as warned:
+        assert await run_durably() == [('threshold', 'native')]
+    assert len(warned) == 1
+    steps = await dbos.list_workflow_steps_async(wfid)
+    assert [step['function_name'] for step in steps] == snapshot(
+        [
+            'durability_compaction_threshold__model.request',
+            'durability_compaction_threshold__model.compact_messages',
+            'durability_compaction_threshold__model.request',
+        ]
+    )
+
+    # Another release or pricing data reports another window: measured with it, 880 tokens would be far under 85%.
+    monkeypatch.setattr(CompactingModel, 'context_window', property(lambda self: 100_000))
+    compaction_step = next(
+        step['function_id'] for step in steps if step['function_name'].endswith('model.compact_messages')
+    )
+    handle = await DBOS.fork_workflow_async(wfid, compaction_step)
+    assert await handle.get_result() == [('threshold', 'native')]
+    assert compactions == [1, 1]
+    forked = await dbos.list_workflow_steps_async(handle.workflow_id)
+    assert [step['function_name'] for step in forked] == [step['function_name'] for step in steps]
 
 
 compact_history_recovery_calls: list[str] = []

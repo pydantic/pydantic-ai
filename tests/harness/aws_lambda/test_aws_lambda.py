@@ -56,6 +56,7 @@ from pydantic_ai.messages import (
     TextPart,
     ToolCallPart,
     ToolReturn,
+    UserPromptPart,
 )
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
@@ -96,6 +97,16 @@ def build_agent(tool: Any, *, output_type: Any = None, **kwargs: Any) -> Agent[A
     tool.__name__ = 'act'
     agent.tool_plain(tool)
     return agent
+
+
+def user_prompts(messages: list[ModelMessage]) -> list[str]:
+    """The text of every user prompt in `messages`, in order."""
+    return [
+        part.content
+        for message in messages
+        for part in message.parts
+        if isinstance(part, UserPromptPart) and isinstance(part.content, str)
+    ]
 
 
 class TestDurableRun:
@@ -160,6 +171,26 @@ class TestDurableRun:
             run_durable(lambda: agent.run('go'), context=ctx)
 
         assert [op.status for op in ctx.failed] == ['failed']
+
+    def test_in_flight_is_refused_in_handler_level_code(self) -> None:
+        """Lambda identifies each step by the order it starts in, so no work can run alongside the run."""
+        errors: list[str] = []
+
+        class StartsWork(AbstractCapability[None]):
+            async def before_run(self, ctx: RunContext[None]) -> None:
+                with pytest.raises(UserError) as exc_info:
+                    _ = ctx.in_flight
+                errors.append(str(exc_info.value))
+
+        agent = Agent(TestModel(), name='a', deps_type=type(None), capabilities=[StartsWork(), AWSLambdaDurability()])
+
+        run_durable(lambda: agent.run('go'), context=FakeDurableContext())
+
+        assert errors == snapshot(
+            [
+                '`ctx.in_flight` is not supported in AWS Lambda runs yet: AWS Lambda identifies each recorded step by the order it starts in, so on recovery work running alongside the run could start its steps in a different order and read the recorded result of another step (https://github.com/pydantic/pydantic-ai/issues/14500). Run the work in the tool call itself instead.'
+            ]
+        )
 
 
 class TestDurableAgentHandler:
@@ -1676,32 +1707,55 @@ class TestRealtime:
 
 
 class TestEnqueueGuard:
-    def test_enqueue_inside_a_checkpointed_tool_raises(self) -> None:
+    def test_enqueue_inside_a_checkpointed_tool_is_carried_by_its_checkpoint(self) -> None:
+        """The tool step's checkpoint carries the message, so a replay, where the tool doesn't run
+        again, still delivers it to the run."""
+        calls: list[str] = []
+
         def act(ctx: RunContext[object]) -> None:
+            calls.append('tool')
             ctx.enqueue('later')
 
         agent = Agent(tool_then_text(), name='a', capabilities=[AWSLambdaDurability()])
         agent.tool(act)
-        ctx = FakeDurableContext()
+        first = FakeDurableContext()
 
-        with pytest.raises(UserError, match='enqueue'):
-            run_durable(lambda: agent.run('go'), context=ctx)
+        result = run_durable(lambda: agent.run('go'), context=first)
 
-    def test_enqueue_via_the_ambient_run_context_inside_a_step_raises(self) -> None:
-        """Guarding only the context handed to user code leaves the ambient getter as a way around
-        the guard, and a message enqueued through it is dropped just as silently on replay."""
+        assert user_prompts(result.all_messages()) == ['go', 'later']
+
+        resumed = FakeDurableContext(journal=first.operations)
+        replayed = run_durable(lambda: agent.run('go'), context=resumed)
+
+        assert resumed.invoked == []
+        assert calls == ['tool']
+        assert user_prompts(replayed.all_messages()) == ['go', 'later']
+
+    def test_enqueue_via_the_ambient_run_context_inside_a_step_is_carried(self) -> None:
+        """The ambient getter returns the same guarded context as the one handed to user code, so a
+        message enqueued through it is carried by the step's checkpoint too, and a replay delivers it."""
+        calls: list[str] = []
 
         def act() -> None:
+            calls.append('tool')
             ambient = get_current_run_context()
             assert ambient is not None
             ambient.enqueue('later')
 
         agent = Agent(tool_then_text(), name='a', capabilities=[AWSLambdaDurability()])
         agent.tool_plain(act)
-        ctx = FakeDurableContext()
+        first = FakeDurableContext()
 
-        with pytest.raises(UserError, match='enqueue'):
-            run_durable(lambda: agent.run('go'), context=ctx)
+        result = run_durable(lambda: agent.run('go'), context=first)
+
+        assert user_prompts(result.all_messages()) == ['go', 'later']
+
+        resumed = FakeDurableContext(journal=first.operations)
+        replayed = run_durable(lambda: agent.run('go'), context=resumed)
+
+        assert resumed.invoked == []
+        assert calls == ['tool']
+        assert user_prompts(replayed.all_messages()) == ['go', 'later']
 
     def test_enqueue_from_a_streaming_model_body_raises(self) -> None:
         """The model body runs inside the model step too, so a custom streaming model that enqueues
