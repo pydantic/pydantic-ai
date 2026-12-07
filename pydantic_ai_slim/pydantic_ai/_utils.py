@@ -1384,8 +1384,8 @@ def is_provider_file_url(url: str) -> bool:
     - `BedrockConverseModel` sends `s3://` URLs as an S3 location.
 
     So this matches every URL whose scheme isn't `http` or `https`, every string without a scheme or host, and every
-    `http(s)` URL on a host in `_PROVIDER_FILE_HOSTS` or a subdomain of one, compared case-insensitively. A URL that
-    can't be parsed matches too.
+    `http(s)` URL on a host in `_PROVIDER_FILE_HOSTS` or a subdomain of one, compared case-insensitively in its IDNA
+    form. A URL that can't be parsed, or whose host has no IDNA form, matches too.
     """
     try:
         parsed = urlparse(url)
@@ -1394,7 +1394,13 @@ def is_provider_file_url(url: str) -> bool:
         return True
     if parsed.scheme.lower() not in ('http', 'https') or not host or '\\' in parsed.netloc:
         return True
-    host = unquote(host).rstrip('.').lower()
+    try:
+        # The IDNA form, so a host written with full-width letters or an ideographic full stop compares as the
+        # host it resolves to.
+        host = unquote(host).encode('idna').decode('ascii')
+    except UnicodeError:
+        return True
+    host = host.rstrip('.').lower()
     return any(host == known or host.endswith(f'.{known}') for known in _PROVIDER_FILE_HOSTS)
 
 
