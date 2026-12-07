@@ -3,12 +3,13 @@ import inspect
 import json
 import re
 import sys
+import threading
 from collections import defaultdict
 from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Callable, Iterator, Sequence
 from contextlib import AbstractContextManager, asynccontextmanager, nullcontext
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
-from types import SimpleNamespace
+from types import FrameType, SimpleNamespace
 from typing import TYPE_CHECKING, Annotated, Any, Final, Generic, Literal, NewType, Optional, Self, TypeVar, Union
 
 import anyio
@@ -3998,6 +3999,33 @@ def test_structured_dict_validate_allows_property_names_that_look_like_keywords(
     StructuredDict(schema, validate=True)
 
 
+def test_output_type_structured_dict_checks_patterns_in_linear_time_through_a_root_reference():
+    """A `$ref` to the schema's root keeps the linear-time `pattern` engine, even with a top-level `$schema`.
+
+    `jsonschema` used to switch to its stock validator, which uses Python's backtracking `re`, on following such a
+    reference. The engines differ on `$`: Python's also matches before a trailing newline, the linear-time engine's
+    doesn't, so `'a\\n'` against `^a$` shows which one checked a value. It validates directly, as a model request can't
+    carry a schema that references its own root, so this is a unit test.
+    """
+    adapter = TypeAdapter(
+        StructuredDict(
+            {
+                '$schema': 'https://json-schema.org/draft/2020-12/schema',
+                'type': 'object',
+                'properties': {'child': {'$ref': '#'}, 'value': {'type': 'string', 'pattern': '^a$'}},
+            },
+            validate=True,
+        )
+    )
+
+    assert adapter.validate_python({'child': {'value': 'a'}}) == {'child': {'value': 'a'}}
+    with pytest.raises(ValidationError, match='does not match'):
+        adapter.validate_python({'value': 'a\n'})
+    # Through the reference, the same engine checks it.
+    with pytest.raises(ValidationError, match='does not match'):
+        adapter.validate_python({'child': {'value': 'a\n'}})
+
+
 def test_output_type_structured_dict_explains_any_of_mismatches():
     """For an `anyOf` mismatch, the retry message names the closest branch's error, so the model can fix it.
 
@@ -7406,6 +7434,46 @@ def test_infer_name_keeps_name_already_set():
 
     entry_point()
     assert my_agent.name == 'fig_tree'
+
+
+def test_infer_name_keeps_first_name_of_racing_threads(monkeypatch: pytest.MonkeyPatch):
+    """A run keeps the name another thread's run inferred while this run read its caller's frame.
+
+    Thread A's run passes the `name` checks, then waits while thread B's run infers the name `b_agent`, then
+    finds its own name `a_agent`. Not a public-API test: the race needs B to name the agent while A's
+    `_infer_name` reads its caller's frame, and no public hook runs there.
+    """
+    shared = Agent('test')
+    a_checked = threading.Event()
+    b_named = threading.Event()
+    entry_point_caller = AbstractAgent._entry_point_caller  # pyright: ignore[reportPrivateUsage]
+
+    def gated_entry_point_caller(self: AbstractAgent[object, str], function_frame: FrameType) -> FrameType | None:
+        if threading.current_thread().name == 'A':
+            a_checked.set()
+            b_named.wait(READINESS_WAIT_TIMEOUT)
+        return entry_point_caller(self, function_frame)
+
+    monkeypatch.setattr(AbstractAgent, '_entry_point_caller', gated_entry_point_caller)
+
+    def run_a() -> None:
+        a_agent = shared
+        a_agent.run_sync('Hello')
+
+    def run_b() -> None:
+        a_checked.wait(READINESS_WAIT_TIMEOUT)
+        b_agent = shared
+        try:
+            b_agent.run_sync('Hello')
+        finally:
+            b_named.set()
+
+    threads = [threading.Thread(target=run_a, name='A'), threading.Thread(target=run_b, name='B')]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(READINESS_WAIT_TIMEOUT)
+    assert shared.name == 'b_agent'
 
 
 async def test_agent_name_changes():
@@ -11248,6 +11316,7 @@ def test_binary_content_serializable():
                 'provider_details': None,
                 'provider_response_id': None,
                 'provider_url': None,
+                'pricing_provider': None,
                 'canonical_system': None,
                 'timestamp': IsStr(),
                 'kind': 'response',
@@ -11334,6 +11403,7 @@ def test_image_url_serializable_missing_media_type():
                 'provider_name': 'test',
                 'provider_details': None,
                 'provider_url': None,
+                'pricing_provider': None,
                 'canonical_system': None,
                 'provider_response_id': None,
                 'kind': 'response',
@@ -11426,6 +11496,7 @@ def test_image_url_serializable():
                 'provider_name': 'test',
                 'provider_details': None,
                 'provider_url': None,
+                'pricing_provider': None,
                 'canonical_system': None,
                 'provider_response_id': None,
                 'kind': 'response',

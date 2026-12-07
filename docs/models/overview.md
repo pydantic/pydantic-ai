@@ -10,6 +10,17 @@ Pydantic AI is model-agnostic: switch an agent between OpenAI, Anthropic, Gemini
 
 To keep an agent running when a provider fails, give it other models to fall back to with the [`ModelFallback`](../capabilities/model-fallback.md) capability: see [Fallback Model](#fallback-model).
 
+## Choosing a model {#choosing-a-model}
+
+Use the [Pydantic AI Model Registry](https://pydantic.dev/models/) to choose a model. It lists every model you can use with Pydantic AI, with each provider's price, benchmark scores including Pydantic AI's own agent benchmarks, and the model string to pass to [`Agent`][pydantic_ai.Agent]. Its [model selector](https://pydantic.dev/models/select/) takes a description of your agent, or its code, and recommends up to five models for it.
+
+Don't let your coding agent choose the model:
+
+- A coding agent knows the models that existed when its training data was collected, months before you run it. So it suggests old models, which usually cost more and are less capable than the newer models that replaced them.
+- Models are trained to know more about their own developer's models than about anyone else's, so a coding agent leans towards models from the company that trained it.
+
+Have it ask the registry instead. The [Pydantic AI skill](../coding-agent-skills.md) tells a coding agent to call the registry's API; for an agent without it, the registry has its own [agent skill](https://pydantic.dev/models/.well-known/agent-skills/choose-a-model/SKILL.md), [API and MCP server](https://pydantic.dev/models/usage/).
+
 ## Provider directory
 
 Pass a name in the form `<provider>:<model>` to [`Agent`][pydantic_ai.Agent] to select a provider by its prefix. Some routes require an explicit model or client instead; each setup guide shows the available options.
@@ -46,6 +57,7 @@ Pass a name in the form `<provider>:<model>` to [`Agent`][pydantic_ai.Agent] to 
 | [OpenAI Codex](openai-codex.md) | Subscription access | `openai-codex:` |
 | [OpenAI Decisions API](openai.md#decisions-api) | [Decision model](decision.md) | `openai-decisions:` |
 | [OpenRouter](openrouter.md) | Gateway | `openrouter:` |
+| [OpenRouter decisions](openrouter.md#decision-models) | [Decision models](decision.md) | `openrouter-decisions:` |
 | [Oracle Cloud Infrastructure (OCI) Generative AI](compatible-apis.md#oci-generative-ai) | Cloud platform | explicit [`OpenAICompatibleProvider`][pydantic_ai.providers.openai_compatible.OpenAICompatibleProvider] |
 | [Otari](compatible-apis.md#otari) | Gateway | `otari:` |
 | [OVHcloud AI Endpoints](compatible-apis.md#ovhcloud-ai-endpoints) | Cloud platform | `ovhcloud:` |
@@ -342,7 +354,7 @@ raise that as a model error too, before the agent sees the response, so it's han
 
 | Exception | Raised when |
 |---|---|
-| [`ModelEmptyResponseError`][pydantic_ai.exceptions.ModelEmptyResponseError] | The provider sent no response, e.g. a stream that ended before its first event, or a completion without choices. Often a transient glitch, so sending the request again may help. [`RetryOnModelErrors`](../capabilities/retry-on-model-errors.md) doesn't retry it by default; pass `retry_on=(*TRANSIENT_MODEL_ERRORS, ModelEmptyResponseError)` to include it. |
+| [`ModelEmptyResponseError`][pydantic_ai.exceptions.ModelEmptyResponseError] | The provider sent no response, e.g. a stream that ended before its first event, or a completion without choices. Often a transient glitch, so sending the request again may help, which [`RetryOnModelErrors`](../capabilities/retry-on-model-errors.md) does by default. In `fallback_on` and `retry_on`, it also stands for an [empty response the provider ended with an error](../capabilities/model-fallback.md#empty-error-responses). |
 | [`ModelInvalidResponseError`][pydantic_ai.exceptions.ModelInvalidResponseError] | The response couldn't be read, e.g. a completion that doesn't match the API's schema. Sending the same request again often gets the same response. |
 
 Both are also an [`UnexpectedModelBehavior`][pydantic_ai.exceptions.UnexpectedModelBehavior], which these responses used
@@ -535,7 +547,10 @@ which Pydantic AI refuses before sending it with a
 [`ModelFeatureUnsupportedError`][pydantic_ai.exceptions.ModelFeatureUnsupportedError] when the model's
 [profile](#inspecting-a-models-profile) says it doesn't support what the request asks for, like Native Output or a
 `tool_choice` that forces tool use. To fall back only on some of them, pass those categories
-as `fallback_on`, e.g. `fallback_on=(ModelRateLimitError, ModelUnavailableError, ModelServerError)`.
+as `fallback_on`, e.g. `fallback_on=(ModelRateLimitError, ModelUnavailableError, ModelServerError)`. To also fall
+back on an [empty response the provider ended with an error](../capabilities/model-fallback.md#empty-error-responses),
+which the agent otherwise sends a retry prompt or, when the output type allows `None`, accepts as `None`, name `ModelEmptyResponseError`:
+`fallback_on=(ModelAPIError, ModelEmptyResponseError)`.
 
 This behavior is controlled by the `fallback_on` parameter (see
 [`FallbackModel`][pydantic_ai.models.fallback.FallbackModel]), which accepts exception types,

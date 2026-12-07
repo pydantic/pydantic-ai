@@ -231,7 +231,10 @@ async def ask(ctx: RunContext, requests: DeferredToolRequests, token: str) -> No
 agent = Agent(
     '{{ openai:medium }}',
     name='support',
-    capabilities=[TemporalDurability(), HandleDeferredToolCalls(ask, timeout=timedelta(days=1))],
+    capabilities=[
+        TemporalDurability(),
+        HandleDeferredToolCalls(ask, id='approvals', timeout=timedelta(days=1)),  # (2)!
+    ],
 )
 
 
@@ -240,13 +243,14 @@ def issue_refund(order_id: str, amount: int) -> str:
     return f'Refunded ${amount} for order {order_id}'
 
 
-async def decide(client: Client, token: str, tool_call_ids: list[str], approved: bool) -> None:  # (2)!
+async def decide(client: Client, token: str, tool_call_ids: list[str], approved: bool) -> None:  # (3)!
     decision = {'approvals': {tool_call_id: approved for tool_call_id in tool_call_ids}}
     await resolve_external_event(client, token, decision)
 ```
 
-1. Write the token and `requests` to where the approver will see them, such as a database table your admin UI lists, or a Slack message whose buttons carry the token. The handler runs in a local activity on the worker running the workflow, so it can do I/O, and it gets the run's own context, so `ctx.deps` doesn't have to be serializable.
-2. Runs in your approval endpoint, with a client connected with [`PydanticAIPlugin`][pydantic_ai.durable_exec.temporal.PydanticAIPlugin] to the workflow's namespace.
+1. Write the token and `requests` to where the approver will see them, such as a database table your admin UI lists, or a Slack message whose buttons carry the token. The handler runs in an activity on the worker, from the worker's own agent, so it can do I/O with the worker's clients. It gets the worker-side context a tool gets: `ctx.deps` is serialized for it, and `ctx.messages` and `ctx.prompt` aren't on it.
+2. The `id` runs the handler as the capability's own activity, `agent__support__capability__approvals__ask`. Without one it runs in a local activity, from the agent the workflow runs. The history records the `id`, so keep it stable.
+3. Runs in your approval endpoint, with a client connected with [`PydanticAIPlugin`][pydantic_ai.durable_exec.temporal.PydanticAIPlugin] to the workflow's namespace.
 
 The workflow lives in its own module and imports the agent under `workflow.unsafe.imports_passed_through()`:
 
@@ -265,9 +269,6 @@ class SupportWorkflow:
         return result.output
 ```
 
-!!! warning "Import the agent with `imports_passed_through()`"
-    Temporal's workflow sandbox re-imports the workflow's modules, and the handler comes from the agent the workflow runs. Imported without `imports_passed_through()`, or defined in the workflow module, the handler is the sandbox's copy, with the sandbox's own copies of the clients and state it uses, not the worker's. See [Waiting for approvals and answers](../durable_execution/temporal.md#waiting-for-approvals-and-answers).
-
 A token handler that answers in place works the same on Temporal: its answer is recorded, and the workflow continues without waiting. See [Waiting for approvals and answers](../durable_execution/temporal.md#waiting-for-approvals-and-answers) for what the workflow history records.
 
 ## Engines
@@ -279,6 +280,7 @@ How a handler that takes a token waits depends on where the run executes. A hand
 | A plain process | In the process; resolve the token with `resolve_external_event` |
 | [Temporal](../durable_execution/temporal.md#waiting-for-approvals-and-answers) | A workflow condition; resolve the token with `resolve_external_event` from `pydantic_ai.durable_exec.temporal`, which signals the workflow |
 | [AWS Lambda durable functions](../harness/aws-lambda.md#approvals) | A Lambda callback; resolve it with `SendDurableExecutionCallbackSuccess` |
+| [Absurd](../harness/absurd.md#waiting-for-approvals-and-answers) | An Absurd event; resolve the token with `resolve_external_event` from `pydantic_ai_harness.absurd`, which emits it |
 | DBOS, Prefect, and other durable engines | Not supported yet: the engine refuses the wait, so a call that needs an answer fails the run with a `UserError`. Use a handler without a token, or end the run with `DeferredToolRequests` output instead |
 
 The engine refuses rather than waiting in process because the wait has to be recorded. When the engine replays the run, for example after a worker restart, an unrecorded handler would run again: the person would be asked a second time and could answer differently than the answer the run already acted on. The replay would then diverge from the engine's recorded history (on DBOS, for example, steps recorded after the wait would no longer match). And when the process restarts, the wait and any answer sent to it would be lost.
@@ -337,9 +339,9 @@ An answer doesn't have to cover every pending call. The calls it leaves out stay
 
 `timeout` and `name` configure the wait, so they need a handler that takes a token. Passing them with a handler that doesn't raises a [`UserError`][pydantic_ai.exceptions.UserError].
 
-`timeout` bounds the wait. The wait can end without an answer in two ways: the timeout elapses, or the token is resolved with a failure. Either way, every pending approval is denied and every pending external call fails, with the message `No decision on this tool call arrived: <reason>`. The run then continues, so the model can tell the user what happened. In process, the timeout also bounds the handler: an async handler still running when it elapses is cancelled. Without a `timeout`, an in-process wait has no limit, and a durable one lasts as long as the engine allows, which on Temporal is the workflow's execution timeout and on AWS Lambda the execution timeout.
+`timeout` bounds the wait. The wait can end without an answer in two ways: the timeout elapses, or the token is resolved with a failure. Either way, every pending approval is denied and every pending external call fails, with the message `No decision on this tool call arrived: <reason>`. The run then continues, so the model can tell the user what happened. In process, the timeout also bounds the handler: an async handler still running when it elapses is cancelled. Without a `timeout`, an in-process wait has no limit, and a durable one lasts as long as the engine allows, which on Temporal is the workflow's execution timeout, on AWS Lambda the execution timeout and on Absurd until the event arrives.
 
-`name` names the wait in a durable engine's history, `'deferred_tool_calls'` by default. On AWS Lambda, `HandleDeferredToolCalls(ask, name='approve_refund')` names the callback `{agent}__external_event.approve_refund` and the step that calls `ask` `{agent}__external_event.approve_refund.ask`. Keep it stable across deployments. On Temporal, it summarizes the local activity that calls the handler and the timer that bounds the wait.
+`name` names the wait in a durable engine's history, `'deferred_tool_calls'` by default. On AWS Lambda, `HandleDeferredToolCalls(ask, name='approve_refund')` names the callback `{agent}__external_event.approve_refund` and the step that calls `ask` `{agent}__external_event.approve_refund.ask`. Keep it stable across deployments. On Temporal, it summarizes the timer that bounds the wait and, for a handler without an `id`, the local activity that calls it. On Absurd, it names the event step `{agent}__external_event.approve_refund`, as the [Absurd page](../harness/absurd.md#waiting-for-approvals-and-answers) describes.
 
 ## Composition
 
