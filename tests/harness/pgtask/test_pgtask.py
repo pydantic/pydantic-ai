@@ -24,7 +24,7 @@ from inline_snapshot import snapshot
 from pgtask import Task, get_current_task
 
 from pydantic_ai import Agent, ToolReturn
-from pydantic_ai.capabilities import AbstractCapability, durable_operation
+from pydantic_ai.capabilities import AbstractCapability, Capability, durable_operation
 from pydantic_ai.exceptions import ModelRetry, RunCancelled, ToolFailed, UserError
 from pydantic_ai.mcp import MCPToolset
 from pydantic_ai.messages import (
@@ -107,6 +107,37 @@ def _dynamic_toolset(tool_calls: dict[str, int], *, id: str | None) -> DynamicTo
         return inner
 
     return DynamicToolset(build, id=id)
+
+
+class _EnterCountingToolset(FunctionToolset[object]):
+    """A toolset of one tool that counts how often a run enters it."""
+
+    def __init__(self) -> None:
+        super().__init__(id='billing-tools')
+        self.enters = 0
+
+        @self.tool_plain
+        def invoice_status() -> str:
+            return 'Invoice paid.'
+
+    async def __aenter__(self) -> Self:
+        self.enters += 1
+        return await super().__aenter__()
+
+
+def _load_then_invoice_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    """Loads `billing`, calls `invoice_status` once it's visible, then answers with its result."""
+    returns = {
+        part.tool_name: part.content
+        for message in messages
+        for part in message.parts
+        if isinstance(part, ToolReturnPart)
+    }
+    if 'invoice_status' in returns:
+        return ModelResponse(parts=[TextPart(str(returns['invoice_status']))])
+    if 'invoice_status' in {tool.name for tool in info.function_tools}:
+        return ModelResponse(parts=[ToolCallPart('invoice_status', {}, tool_call_id='invoice')])
+    return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'billing'}, tool_call_id='load')])
 
 
 _RUNTIME_TOOLSET_ERROR = 'cannot be added at runtime with pgtask'
@@ -360,6 +391,27 @@ class TestReplay:
 
         await run_in_task(pgtask_db, body, attempts=2)
         assert tool_calls['calls'] == 1
+
+    async def test_deferred_capability_toolset_is_entered_only_once_loaded(self, pgtask_db: PGTaskDatabase) -> None:
+        toolset = _EnterCountingToolset()
+        billing = Capability[object](id='billing', description='Billing.', toolsets=[toolset], defer_loading=True)
+        quiet: Agent[object, str] = Agent(
+            _make_model(text='Nothing to bill.'), name='quiet', capabilities=[billing, PGTaskDurability()]
+        )
+        loading: Agent[object, str] = Agent(
+            FunctionModel(_load_then_invoice_model), name='loading', capabilities=[billing, PGTaskDurability()]
+        )
+
+        async def run_quiet(attempt: int) -> None:
+            assert (await quiet.run('Was my invoice paid?')).output == 'Nothing to bill.'
+
+        async def run_loading(attempt: int) -> None:
+            assert (await loading.run('Was my invoice paid?')).output == 'Invoice paid.'
+
+        await run_in_task(pgtask_db, run_quiet)
+        assert toolset.enters == 0
+        await run_in_task(pgtask_db, run_loading)
+        assert toolset.enters > 0
 
     async def test_dynamic_toolset_is_durable(self, pgtask_db: PGTaskDatabase) -> None:
         tool_calls = {'calls': 0}
