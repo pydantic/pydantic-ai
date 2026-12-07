@@ -611,6 +611,8 @@ class _MappingImage(BinaryImage, Mapping[str, Any]):
 async def test_image_that_is_a_mapping_is_redacted(capfire: CaptureLogfire) -> None:
     """An image is redacted even when it is also a mapping, which the walk would otherwise recurse into."""
     image = _MappingImage(data=IMAGE.data, media_type='image/png')
+    assert len(image) == 1
+    assert dict(image) == {'data': IMAGE.data}
     await output_agent(lambda: [image]).run('make an image')
 
     spans = capfire.exporter.exported_spans_as_dict(parse_json_attributes=True)
