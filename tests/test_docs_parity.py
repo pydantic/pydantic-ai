@@ -65,13 +65,14 @@ def test_mirrored_examples_are_code_identical():
 def test_front_page_coder_examples_name_a_workspace():
     """A `Coder` example without a workspace is broken: the run fails at its start.
 
-    The front pages' agent example runs in CI, but it ends in `agent.to_cli_sync()`, which hits EOF
-    with no stdin and returns before any run happens, so a missing workspace never surfaces there.
-    The parity test above only checks the two surfaces agree, and they agreed while both were wrong.
+    Nothing else catches it. `find_filter_examples` in `tests/test_examples.py` drops every README
+    fence whose source mentions `pydantic_ai_harness`, so these snippets are never executed there,
+    and their `docs/index.md` twins carry `test="skip"`. The parity test above compares the two
+    surfaces against each other, and they agreed while both were wrong.
     """
     for path in FRONT_PAGES:
         for block in _python_blocks(path.read_text(encoding='utf-8')):
-            if 'Coder()' not in block and 'FileSystem()' not in block:
+            if 'Coder(' not in block and 'FileSystem(' not in block:
                 continue
             assert 'Workspace(' in block, (
                 f'{path.relative_to(ROOT)} has a capabilities example with `Coder()` or its blocks but no '
