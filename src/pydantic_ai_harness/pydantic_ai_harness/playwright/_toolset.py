@@ -357,7 +357,10 @@ keeps only the last one, so a second list would replace Playwright's.
 """
 
 _ENFORCED_POLICY_CHILD_SCRIPT = 'delete self.WebSocket; delete self.WebSocketStream; delete self.WebTransport;'
-"""Run in each script context a page starts, before its own script, under an enforced policy."""
+"""Run in each dedicated script context, nested ones included, before its own script under an enforced policy.
+
+A page's init script and socket guard do not reach these contexts, so the APIs are removed there.
+"""
 
 _AUTO_ATTACH: dict[str, object] = {'autoAttach': True, 'waitForDebuggerOnStart': True, 'flatten': False}
 """Pause each new child target until the session has set it up.
@@ -1445,7 +1448,11 @@ class PlaywrightBrowserSession:
         await self._check_every_request()
 
     async def _check_every_request(self) -> None:
-        """Ask the policy about HTTP requests at the browser target, alongside the route guard."""
+        """Ask the policy about HTTP requests at the browser target, alongside the route guard.
+
+        The route handler covers only what Playwright asks it about, while interception at the
+        browser target pauses each URL Chromium loads through it.
+        """
         assert self._browser is not None
         cdp = await self._open_cdp_session(self._browser.new_browser_cdp_session())
         cdp.on('Fetch.requestPaused', partial(self._on_paused_request, cdp))
@@ -1577,7 +1584,7 @@ class PlaywrightBrowserSession:
         await cdp.send('Fetch.failRequest', {'requestId': request_id, 'errorReason': 'Failed'})
 
     async def _continue_response(self, cdp: _CDPSession, event: dict[str, object]) -> None:
-        """Pass a document on with only the headers an enforced policy allows."""
+        """Pass a document on without its `speculation-rules` header, which names URLs for Chromium to load itself."""
         headers = event.get('responseHeaders', [])
         assert is_object_list(headers)
         kept = [h for h in headers if is_str_keyed_dict(h) and str(h['name']).lower() != 'speculation-rules']

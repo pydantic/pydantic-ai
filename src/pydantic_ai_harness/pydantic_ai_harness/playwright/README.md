@@ -544,13 +544,14 @@ How far the allowlist reaches depends on what the request is for:
 | Sub-frame documents | no |
 
 Data requests are included because a script on a permitted page can otherwise
-read from, or post to, anywhere; passive subresources and sub-frame documents are
-not, because a page whose assets are aborted renders as a broken page and a
+read from, or post to, anywhere; passive subresources and sub-frame documents
+are not, because a page whose assets are aborted renders as a broken page and a
 permitted site's identity-provider and payment steps live in frames. The
 private-address block ignores that split entirely: it applies to every frame and
-every resource type. WebSocket connections, which a network route never sees, get
-their own guard, applying the same policy the table above describes. The policy
-also decides on the URLs a server redirects to, apart from the gaps listed below. A [`refuse` override](#rules-the-two-fields-cannot-express) is
+every resource type. WebSocket connections, which a network route never sees,
+get their own guard, applying the same policy the table above describes. The
+policy also decides on the URLs a server redirects to, apart from the gaps
+listed below. A [`refuse` override](#rules-the-two-fields-cannot-express) is
 enforced the same way, even with no other restriction set.
 
 Some page APIs open connections or send requests that neither guard sees: WebRTC
@@ -591,12 +592,12 @@ still refused until you opt out of `block_private_addresses`.
 
 Enforcement is at two layers: a network route guard aborts a refused request
 before it leaves (covering clicks, `execute_js`, and history moves, not just
-`navigate`), and `get_text`,
-`snapshot`, `screenshot` and the tools that act on the page re-check the resulting URL and bounces to
-`about:blank` so disallowed content never reaches the model. Service workers are
-blocked in a new browser context so their traffic cannot slip past the route
-guard; [Reusing the default context](#reusing-the-default-context) covers what an
-inherited context leaves outside it.
+`navigate`), and `get_text`, `snapshot`, `screenshot` and the navigation and
+interaction tools re-check the resulting URL and bounce to `about:blank` so
+disallowed content never reaches the model. Service workers are blocked in a new
+browser context so their traffic cannot slip past the route guard; [Reusing the
+default context](#reusing-the-default-context) covers what an inherited context
+leaves outside it.
 
 ### Rules the two fields cannot express
 

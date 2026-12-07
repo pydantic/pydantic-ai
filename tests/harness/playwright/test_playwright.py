@@ -5948,6 +5948,7 @@ class TestBrowserWideRequestCheck:
     ) -> None:
         async with _cdp_browser(monkeypatch) as (_, browser):
             await browser.cdp.emit('Fetch.requestPaused', _paused(url))
+            assert browser.cdp.sent[-1][0] == method
             await browser.cdp.emit('Fetch.requestPaused', _paused(url, resource_type='Document'))
 
         assert browser.cdp.sent[-1][0] == method

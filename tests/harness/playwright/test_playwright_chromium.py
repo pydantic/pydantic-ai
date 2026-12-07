@@ -266,6 +266,8 @@ async def test_refuse_override_is_guarded(script: str, server: _Server, monkeypa
         await toolset.execute_js(f'(() => {{ const target = {json.dumps(target)}; {script}; }})()')
         # real-wait: Chromium gives no signal that it will not send a request
         await asyncio.sleep(1)
+        recorded = await toolset.network_requests(errors_only=True)
 
+    assert recorded.count('refused by this policy') == 1
     assert 'GET /page' in server.requests
     assert 'GET /refused' not in server.requests
