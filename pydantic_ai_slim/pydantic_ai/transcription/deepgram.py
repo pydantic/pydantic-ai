@@ -304,7 +304,10 @@ def _build_query_params(
         params.extend(('keyterm', term) for term in keyterms)
 
     _append_provider_params(params, settings)
-    return merge_extra_query(params, settings.get('extra_query'))
+    extra_query = settings.get('extra_query')
+    if settings.get('deepgram_mip_opt_out') is not None and extra_query and 'mip_opt_out' in extra_query:
+        raise UserError('Cannot set both `deepgram_mip_opt_out` and `extra_query["mip_opt_out"]`.')
+    return merge_extra_query(params, extra_query)
 
 
 def _append_language_params(

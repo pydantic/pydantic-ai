@@ -53,6 +53,7 @@ _ASSEMBLYAI_NON_CONTENT_SETTINGS = frozenset(
 )
 
 _ASSEMBLYAI_SECRET_SETTINGS = frozenset({'assemblyai_webhook'})
+_WEBHOOK_EXTRA_BODY_KEYS = frozenset({'webhook_url', 'webhook_auth_header_name', 'webhook_auth_header_value'})
 
 
 class AssemblyAIWebhook(TypedDict, total=False):
@@ -365,27 +366,6 @@ def _remaining_timeout(deadline: float | None, model_name: str, label: str) -> f
     return remaining
 
 
-def _validate_webhook_extra_body(
-    body: dict[str, Any],
-    webhook: AssemblyAIWebhook,
-    extra: dict[str, Any],
-) -> None:
-    if (
-        'webhook_url' in extra
-        and extra['webhook_url'] != webhook['url']
-        and ('webhook_auth_header_value' in body or 'webhook_auth_header_name' in body)
-        and 'webhook_auth_header_value' not in extra
-    ):
-        raise UserError(
-            'Cannot override `webhook_url` via `extra_body` while inheriting `assemblyai_webhook` auth headers.'
-        )
-    if 'webhook_url' not in extra and ('webhook_auth_header_value' in extra or 'webhook_auth_header_name' in extra):
-        raise UserError(
-            'Cannot combine `assemblyai_webhook` with `webhook_auth_header_*` in `extra_body`; '
-            'put `auth_header_name` and `auth_header_value` inside `assemblyai_webhook`.'
-        )
-
-
 def _build_submit_body(
     model_name: str,
     audio_url: str,
@@ -401,8 +381,11 @@ def _build_submit_body(
     _apply_feature_body(body, settings)
     if isinstance(extra_body := settings.get('extra_body'), dict):
         extra = cast(dict[str, Any], extra_body)
-        if webhook := settings.get('assemblyai_webhook'):
-            _validate_webhook_extra_body(body, webhook, extra)
+        if settings.get('assemblyai_webhook') is not None and not _WEBHOOK_EXTRA_BODY_KEYS.isdisjoint(extra):
+            raise UserError(
+                'Cannot combine `assemblyai_webhook` with raw `webhook_*` fields in `extra_body`; '
+                'configure the webhook URL and auth headers together in `assemblyai_webhook`.'
+            )
         body.update(extra)
     return body
 

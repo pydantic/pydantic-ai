@@ -12,7 +12,8 @@ import httpx
 import httpx2
 import pytest
 
-from pydantic_ai import AudioUrl, BinaryContent, SpeechTimestamp, Transcriber, UploadedFile
+from pydantic_ai import AudioUrl, BinaryContent, SpeechTimestamp, Transcriber, UploadedFile, VideoUrl
+from pydantic_ai._ssrf import DownloadTooLargeError
 from pydantic_ai.exceptions import (
     ModelAPIError,
     ModelAuthenticationError,
@@ -776,6 +777,15 @@ async def test_deepgram_transcription_url_binary_query_params_and_errors(monkeyp
     )
     assert 'detect_language=true' in str(requests[-1].url.query)
 
+    with pytest.raises(UserError, match='deepgram_mip_opt_out'):
+        await model.transcribe(
+            AudioUrl('https://example.com/no-extra.wav'),
+            settings=DeepgramTranscriptionSettings(
+                deepgram_mip_opt_out=True,
+                extra_query={'mip_opt_out': False},
+            ),
+        )
+
     # 3. Nova-2 single-language warning + unsupported keyterms warning + detect_language list + timestamps=False
     nova2 = DeepgramTranscriptionModel('nova-2', provider=provider)
     with pytest.warns(UnsupportedSettingWarning) as dg_warnings:
@@ -1187,27 +1197,29 @@ async def test_assemblyai_error_and_timeout_paths(monkeypatch: pytest.MonkeyPatc
     )
     assert json.loads(captured_wh[before_extra_only].content)['custom_opt'] is True
 
-    # Combining `assemblyai_webhook` with `webhook_auth_header_*` in `extra_body` without `webhook_url` is rejected
-    wh_extra_transcriber = Transcriber(
-        AssemblyAITranscriptionModel('universal-2', provider=wh_provider),
-        settings=AssemblyAITranscriptionSettings(
-            extra_body={'webhook_auth_header_name': 'X-Raw', 'webhook_auth_header_value': 'raw-secret'}
-        ),
-    )
-    with pytest.raises(UserError, match='Cannot combine `assemblyai_webhook`'):
-        await wh_extra_transcriber.transcribe(
-            AudioUrl('https://example.com/a.mp3'),
-            settings=AssemblyAITranscriptionSettings(
-                assemblyai_webhook=AssemblyAIWebhook(url='https://other.example/hook')
-            ),
+    # Combining `assemblyai_webhook` with any raw `webhook_*` fields in `extra_body` (even inherited) is rejected
+    for raw_extra in [
+        {'webhook_auth_header_name': 'X-Raw', 'webhook_auth_header_value': 'raw-secret'},
+        {'webhook_url': 'https://old.example/hook', 'webhook_auth_header_value': 'old-secret'},
+    ]:
+        wh_extra_transcriber = Transcriber(
+            AssemblyAITranscriptionModel('universal-2', provider=wh_provider),
+            settings=AssemblyAITranscriptionSettings(extra_body=raw_extra),
         )
+        with pytest.raises(UserError, match='Cannot combine `assemblyai_webhook`'):
+            await wh_extra_transcriber.transcribe(
+                AudioUrl('https://example.com/a.mp3'),
+                settings=AssemblyAITranscriptionSettings(
+                    assemblyai_webhook=AssemblyAIWebhook(url='https://other.example/hook')
+                ),
+            )
 
     wh_transcriber = Transcriber(
         AssemblyAITranscriptionModel('universal-2', provider=wh_provider),
         settings=wh_base,
     )
     before_evil = len(captured_wh)
-    with pytest.raises(UserError, match='Cannot override `webhook_url` via `extra_body`'):
+    with pytest.raises(UserError, match='Cannot combine `assemblyai_webhook`'):
         await wh_transcriber.transcribe(
             AUDIO,
             settings={'extra_body': {'webhook_url': 'https://evil.example/hook'}},
@@ -1730,6 +1742,35 @@ async def test_google_cloud_validation_errors_and_edge_cases(monkeypatch: pytest
         await GoogleTranscriptionModel(
             'chirp_3', provider=provider, http_client=_httpx2_client(raise_connect, [])
         ).transcribe(AUDIO)
+
+    # Sync Google inline audio enforces the 10 MiB limit before base64 encoding and during URL download
+    sync_model = GoogleTranscriptionModel(
+        'chirp_3',
+        provider=provider,
+        http_client=_httpx2_client(
+            lambda req: httpx2.Response(200, json={'results': [{'alternatives': [{'transcript': 'ok'}]}]}), []
+        ),
+    )
+    with pytest.raises(UserError, match='synchronous recognition accepts at most'):
+        await sync_model.transcribe(BinaryContent(data=b'x' * (10 * 1024 * 1024 + 1), media_type='audio/ogg'))
+    with pytest.raises(UserError, match='YouTube'):
+        await sync_model.transcribe(VideoUrl('https://www.youtube.com/watch?v=dQw4w9WgXcQ'))
+
+    seen_limits: list[int | None] = []
+
+    async def fake_safe_download(url: str, *, allow_local: bool = False, max_bytes: int | None = None, **_: Any):
+        seen_limits.append(max_bytes)
+        if 'big' in url:
+            raise DownloadTooLargeError('too big')
+        return httpx2.Response(200, content=b'small audio')
+
+    with monkeypatch.context() as mp:
+        mp.setattr('pydantic_ai._ssrf.safe_download', fake_safe_download)
+        url_res = await sync_model.transcribe(AudioUrl('https://example.com/small.ogg'))
+        assert url_res.text == 'ok'
+        with pytest.raises(UserError, match='synchronous recognition accepts at most'):
+            await sync_model.transcribe(AudioUrl('https://example.com/big.ogg'))
+    assert seen_limits == [10 * 1024 * 1024, 10 * 1024 * 1024]
 
 
 # ---------------------------------------------------------------------------

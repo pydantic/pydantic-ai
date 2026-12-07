@@ -11,14 +11,18 @@ import httpx2
 
 from pydantic_ai import _model_errors
 from pydantic_ai._http import AsyncHTTPClient, create_async_httpx2_client
+from pydantic_ai._ssrf import DownloadTooLargeError
 from pydantic_ai.exceptions import ModelAPIError, ModelTimeoutError, UserError
-from pydantic_ai.messages import AudioUrl, SpeechTimestamp, UploadedFile, VideoUrl
-from pydantic_ai.models import check_allow_model_requests
+from pydantic_ai.messages import AudioUrl, BinaryContent, SpeechTimestamp, UploadedFile, VideoUrl
+from pydantic_ai.models import (
+    _download_within_request_budget,  # pyright: ignore[reportPrivateUsage]
+    check_allow_model_requests,
+)
 from pydantic_ai.providers import Provider, infer_provider
 from pydantic_ai.providers.google_cloud import GoogleCloudProvider
 from pydantic_ai.usage import RequestUsage
 
-from ._helpers import download_audio_bytes, merge_headers, warn_unsupported_common_settings
+from ._helpers import merge_headers, warn_unsupported_common_settings
 from .base import TranscriptionInput, TranscriptionModel
 from .profiles import TranscriptionModelProfile, TranscriptionModelProfileSpec
 from .result import TranscriptionResult
@@ -49,6 +53,8 @@ _LOCATION_RE = re.compile(r'^[a-z0-9-]+$')
 _PROJECT_RE = re.compile(r'^[a-z0-9][a-z0-9.:-]*$')
 _RECOGNIZER_RE = re.compile(r'^[A-Za-z0-9_-]+$')
 _OPERATION_NAME_RE = re.compile(r'^projects/[a-z0-9][a-z0-9.:-]*/locations/[a-z0-9-]+/operations/[A-Za-z0-9_-]+$')
+_MAX_SYNC_AUDIO_BYTES = 10 * 1024 * 1024
+"""Google Cloud Speech-to-Text v2 synchronous `Recognize` inline payload limit (10 MiB)."""
 
 _GOOGLE_NON_CONTENT_SETTINGS = frozenset(
     {
@@ -202,7 +208,7 @@ class GoogleTranscriptionModel(TranscriptionModel):
         recognizer_path = f'projects/{project}/locations/{location}/recognizers/{recognizer}'
 
         config = _build_recognition_config(self.model_name, typed_settings, profile)
-        gcs_uri, raw_bytes = await _resolve_google_audio(audio, profile)
+        gcs_uri = _extract_gcs_uri(audio, profile)
 
         use_batch = gcs_uri is not None or typed_settings.get('google_processing_strategy') == 'DYNAMIC_BATCHING'
         if use_batch:
@@ -214,7 +220,8 @@ class GoogleTranscriptionModel(TranscriptionModel):
                 settings=typed_settings,
             )
 
-        assert raw_bytes is not None
+        assert not isinstance(audio, UploadedFile)
+        raw_bytes = await _load_sync_audio_bytes(audio)
         body: dict[str, Any] = {'config': config, 'content': base64.b64encode(raw_bytes).decode('ascii')}
         if isinstance(extra_body := typed_settings.get('extra_body'), dict):
             body.update(cast(dict[str, Any], extra_body))
@@ -428,9 +435,7 @@ def _remaining_timeout(deadline: float | None, model_name: str, label: str) -> f
     return remaining
 
 
-async def _resolve_google_audio(
-    audio: TranscriptionInput, profile: TranscriptionModelProfile
-) -> tuple[str | None, bytes | None]:
+def _extract_gcs_uri(audio: TranscriptionInput, profile: TranscriptionModelProfile) -> str | None:
     if isinstance(audio, UploadedFile):
         if audio.provider_name not in {'google-cloud', 'google-vertex'}:
             raise UserError(
@@ -441,16 +446,39 @@ async def _resolve_google_audio(
             raise UserError(
                 f'Google Cloud transcription `UploadedFile.file_id` must be a `gs://` URI, got {audio.file_id!r}'
             )
-        return audio.file_id, None
+        return audio.file_id
     if isinstance(audio, (AudioUrl, VideoUrl)) and audio.url.startswith('gs://') and not audio.force_download:
         if not profile.get('supports_url_passthrough'):
             raise UserError(
                 'Google Cloud `gs://` URL passthrough is disabled by this model profile '
                 '(`supports_url_passthrough=False`).'
             )
-        return audio.url, None
-    data, _ = await download_audio_bytes(audio)
-    return None, data
+        return audio.url
+    return None
+
+
+async def _load_sync_audio_bytes(audio: AudioUrl | VideoUrl | BinaryContent) -> bytes:
+    if isinstance(audio, BinaryContent):
+        data = audio.data
+    else:
+        if isinstance(audio, VideoUrl) and audio.is_youtube:
+            raise UserError('Downloading YouTube videos is not supported.')
+        try:
+            response = await _download_within_request_budget(
+                audio.url, allow_local=audio.force_download == 'allow-local', max_bytes=_MAX_SYNC_AUDIO_BYTES
+            )
+        except DownloadTooLargeError as e:
+            raise UserError(
+                f'Google Cloud Speech synchronous recognition accepts at most {_MAX_SYNC_AUDIO_BYTES} bytes of '
+                'inline audio; pass a `gs://` URI for larger files.'
+            ) from e
+        data = response.content
+    if len(data) > _MAX_SYNC_AUDIO_BYTES:
+        raise UserError(
+            f'Google Cloud Speech synchronous recognition accepts at most {_MAX_SYNC_AUDIO_BYTES} bytes of '
+            f'inline audio (got {len(data)} bytes); pass a `gs://` URI for larger files.'
+        )
+    return data
 
 
 def _build_recognition_config(
