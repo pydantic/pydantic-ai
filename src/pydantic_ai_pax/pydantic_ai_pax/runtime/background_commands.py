@@ -22,6 +22,9 @@ DEFAULT_POLL_INTERVAL = 2.0
 DEFAULT_PROBE_TIMEOUT = 5.0
 """Deadline in seconds for one background liveness probe."""
 
+DEFAULT_MAX_CONCURRENT_PROBES = 8
+"""Maximum concurrent liveness probes per observer refresh pass."""
+
 CommandKey = tuple[WorkspaceRef, str]
 
 
@@ -204,11 +207,14 @@ class BackgroundCommandObserver:
     on_change: Callable[[], None] = lambda: None
     poll_interval: float = DEFAULT_POLL_INTERVAL
     probe_timeout: float = DEFAULT_PROBE_TIMEOUT
+    max_concurrent_probes: int = DEFAULT_MAX_CONCURRENT_PROBES
     _wake: anyio.Event = field(default_factory=anyio.Event, init=False, repr=False)
     _probe_lock: anyio.Lock | None = field(default=None, init=False, repr=False)
+    _limiter: anyio.CapacityLimiter = field(init=False, repr=False)
     _running: bool = field(default=False, init=False, repr=False)
 
     def __post_init__(self) -> None:
+        self._limiter = anyio.CapacityLimiter(self.max_concurrent_probes)
         self.join()
 
     def join(self) -> None:
@@ -246,7 +252,11 @@ class BackgroundCommandObserver:
         return self._probe_lock
 
     async def _probe_into(self, results: list[CommandStatus], index: int, entry: _TrackedCommand) -> None:
-        results[index] = await entry.handle.status(timeout=self.probe_timeout)
+        async with self._limiter:
+            try:
+                results[index] = await entry.handle.status(timeout=self.probe_timeout)
+            except Exception:  # noqa: BLE001 -- backend-specific probe errors must not cancel the session loop
+                results[index] = CommandStatus(state='unknown')
 
     async def refresh(self) -> BackgroundCommandCounts:
         """Run one probe pass over all active jobs of the current conversation."""

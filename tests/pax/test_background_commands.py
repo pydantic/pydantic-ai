@@ -650,3 +650,80 @@ async def test_rejects_status_paths_outside_workspace_shell_directory(tmp_path: 
         store.record('conv-remote', remote_ws, _event(f'/work\x00/.pydantic-ai-harness/shell/{job_id}/status.json'))
         is False
     )
+
+
+async def test_observer_contains_backend_exceptions_and_caps_probe_concurrency(tmp_path: Path) -> None:
+    class _ProviderRateLimit(Exception):
+        pass
+
+    class _RateLimitedBackend(LocalWorkspaceBackend):
+        async def read_bytes(self, path: str) -> bytes:
+            raise _ProviderRateLimit('429')
+
+    store = BackgroundCommandStore()
+    observer = BackgroundCommandObserver(store=store, conversation_id=lambda: 'conv-1')
+    workspace = Workspace(_RateLimitedBackend(tmp_path))
+    event = CommandFinishedEvent(
+        pid=1,
+        output_path=str(tmp_path / f'.pydantic-ai-harness/shell/{"a" * 32}/output.log'),
+        status_path=str(tmp_path / f'.pydantic-ai-harness/shell/{"a" * 32}/status.json'),
+        exit_code=None,
+        truncated=False,
+    )
+    try:
+        assert store.record('conv-1', workspace, event) is True
+        assert await observer.refresh() == BackgroundCommandCounts(unknown=1)
+    finally:
+        observer.close()
+
+    # Probe concurrency is capped by `max_concurrent_probes` across many active jobs.
+    cap = 2
+    active = 0
+    peak = 0
+    reached_cap = anyio.Event()
+    release = anyio.Event()
+
+    class _CappedBackend(LocalWorkspaceBackend):
+        async def read_bytes(self, path: str) -> bytes:
+            nonlocal active, peak
+            active += 1
+            peak = max(peak, active)
+            if active == cap:
+                reached_cap.set()
+            try:
+                await release.wait()
+                return b'{"pid": 1, "exit_code": 0}'
+            finally:
+                active -= 1
+
+    cap_store = BackgroundCommandStore()
+    cap_observer = BackgroundCommandObserver(
+        store=cap_store, conversation_id=lambda: 'conv-cap', max_concurrent_probes=cap
+    )
+    cap_ws = Workspace(_CappedBackend(tmp_path))
+    for i in range(5):
+        jid = f'{i:032x}'
+        cap_store.record(
+            'conv-cap',
+            cap_ws,
+            CommandFinishedEvent(
+                pid=i + 1,
+                output_path=str(tmp_path / f'.pydantic-ai-harness/shell/{jid}/output.log'),
+                status_path=str(tmp_path / f'.pydantic-ai-harness/shell/{jid}/status.json'),
+                exit_code=None,
+                truncated=False,
+            ),
+        )
+    try:
+        async with anyio.create_task_group() as group:
+            group.start_soon(cap_observer.refresh)
+            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                await reached_cap.wait()
+            for _ in range(5):
+                await anyio.lowlevel.checkpoint()
+            assert peak == cap
+            release.set()
+        assert peak == cap
+        assert cap_observer.counts() == BackgroundCommandCounts()
+    finally:
+        cap_observer.close()
