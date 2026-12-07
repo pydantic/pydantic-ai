@@ -125,7 +125,7 @@ class AccountSettings(BaseModel):
         if value:
             from pydantic_ai_pax.models.model_settings import ModelSettingsForm
 
-            ModelSettingsForm.model_validate(value)
+            ModelSettingsForm.model_validate(value, extra='ignore')
         return value
 
     @property

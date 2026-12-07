@@ -151,8 +151,8 @@ def remember(store: SettingsStore, *, login: str, profile: str | None, plugin: P
 
 def sign_out(store: SettingsStore, item: Account) -> str:
     """Delete Pax's copy of the credentials and forget the account; a plugin keeps its own tokens."""
-    if not item.signed_in:
-        return f'{item.login} is not signed in.'
+    if not any((row.provider, row.profile) == (item.provider, item.profile) for row in store.accounts()):
+        return f'{item.login} is only listed in accounts.list; there is nothing to sign out of.'
     store.remove_account(provider=item.provider, profile=item.profile)
     if item.plugin_login is not None:
         return f'Removed {item.login} from the list. Its plugin keeps the sign-in; use its own logout to end it.'
