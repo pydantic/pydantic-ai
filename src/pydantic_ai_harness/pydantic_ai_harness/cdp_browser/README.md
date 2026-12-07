@@ -204,10 +204,10 @@ so keep it private to the user the agent runs as.
 Chrome runs with extensions turned off, since an extension's proxy setting would take precedence over the egress
 guard's. Each launch resets the profile's site settings: permissions and their defaults, remembered approvals to open
 desktop apps, and the pages to open at startup. It also removes the stored service workers (with the sites' offline
-data and Background Fetch jobs) and pending downloads and reports, whose requests Chrome would send outside the
-egress guard. A linked sub-profile such as `Default` fails the run. Tabs also skip service workers, which takes the
-`Network` domain, whose events can carry cookies, so `wait_for_event` then takes only events of a domain
-`allowed_methods` has commands for.
+data and Background Fetch jobs), pending downloads and reports, and learned preconnects, whose requests Chrome
+would send outside the egress guard. A linked sub-profile such as `Default` fails the run. Tabs also skip service
+workers, which takes the `Network` domain, whose events can carry cookies, so `wait_for_event` then takes only events
+of a domain `allowed_methods` has commands for.
 
 ## Showing the window and keeping it open
 

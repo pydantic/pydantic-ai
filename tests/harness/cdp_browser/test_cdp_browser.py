@@ -163,7 +163,7 @@ class TestCDPBrowser:
 
     async def test_chrome_launches_with_the_guard_flags(self, chrome: FakeChrome):
         await Agent(calls_then_reply(), capabilities=[CDPBrowser()]).run('hi')
-        assert {'--disable-features=FedCm', '--disable-extensions'} <= set(chrome.launches[0])
+        assert '--disable-features=FedCm' in chrome.launches[0] and '--disable-extensions' not in chrome.launches[0]
 
     async def test_devtools_skips_a_proxy_from_the_environment(
         self, chrome: FakeChrome, monkeypatch: pytest.MonkeyPatch
@@ -1206,7 +1206,7 @@ class TestCDPBrowserProfile:
         assert tool_returns(result.all_messages()) == [{'result': {'type': 'string', 'value': 'Example Domain'}}]
         assert chrome.port_file_at_launch == [False]
         args = chrome.launches[0]
-        assert f'--user-data-dir={profile}' in args
+        assert f'--user-data-dir={profile}' in args and '--disable-extensions' in args
         assert args.index('--window-size=1280,900') > args.index('--disable-features=FedCm')
         assert (profile / 'Cookies').read_text() == 'kept'
         assert 'Browser.close' in commands(chrome, None)
@@ -1232,6 +1232,7 @@ class TestCDPBrowserProfile:
         (profile / 'Default' / 'Reporting and NEL-journal').symlink_to(tmp_path / 'elsewhere')
         (profile / 'Default' / 'Network').mkdir()
         (profile / 'Default' / 'Network' / 'Reporting and NEL').write_text('reports')
+        (profile / 'Default' / 'Network Action Predictor').write_text('preconnects')
         (profile / 'Default' / 'Cookies').write_text('kept')
         (profile / 'Default' / 'Sessions').mkdir()
         (profile / 'Default' / 'Secure Preferences').write_text(json.dumps(reset))
@@ -1864,6 +1865,24 @@ class TestCDPBrowserWindow:
         chrome.write_port, chrome.exit_on_start, chrome.exit_code = False, True, 21
         with pytest.raises(RuntimeError, match='close that window and try again'):
             await Agent(calls_then_reply(), capabilities=[CDPBrowser(user_data_dir=tmp_path / 'profile')]).run('hi')
+
+    async def test_a_profile_a_running_chrome_holds_is_left_untouched(self, chrome: FakeChrome, tmp_path: Path):
+        """Its files are that Chrome's live state, so the launch fails before resetting any."""
+        profile = tmp_path / 'profile'
+        await Agent(calls_then_reply(), capabilities=[CDPBrowser(user_data_dir=profile)]).run('first')
+        (profile / 'Default' / 'Service Worker').mkdir(parents=True)
+        (profile / 'SingletonLock').symlink_to(f'{socket.gethostname()}-{os.getpid()}')
+        with pytest.raises(RuntimeError, match='close that window and try again'):
+            await Agent(calls_then_reply(), capabilities=[CDPBrowser(user_data_dir=profile)]).run('hi')
+        assert len(chrome.launches) == 1 and (profile / 'Default' / 'Service Worker').exists()
+
+    @pytest.mark.parametrize('lock', ['elsewhere.example-1', 'HOST-not-a-pid', 'HOST-999999999'])
+    async def test_a_stale_singleton_lock_does_not_stop_a_launch(self, chrome: FakeChrome, tmp_path: Path, lock: str):
+        profile = tmp_path / 'profile'
+        await Agent(calls_then_reply(), capabilities=[CDPBrowser(user_data_dir=profile)]).run('first')
+        (profile / 'SingletonLock').symlink_to(lock.replace('HOST', socket.gethostname()))
+        await Agent(calls_then_reply(), capabilities=[CDPBrowser(user_data_dir=profile)]).run('hi')
+        assert len(chrome.launches) == 2
 
     async def test_keep_open_alone_is_offered_without_headless(self, chrome: FakeChrome, tmp_path: Path):
         seen: list[tuple[str | None, list[str]]] = []

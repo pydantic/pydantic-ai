@@ -20,6 +20,20 @@ fake of the protocol, so these are what it cannot show. Re-check them against a 
 - A page target's main frame id is its target id.
 - Chrome's child processes (renderer, GPU, utility) join its process group, and can still be writing to the profile
   after the browser process exits.
+
+A kept profile (`user_data_dir`) relies on more, checked on Chrome for Testing 159:
+
+- `SystemInfo.getProcessInfo` lists one `type: 'browser'` entry, whose `id` is the browser process's PID.
+- A sub-profile's `Preferences`, and on macOS and Windows its `Secure Preferences`, hold the `SITE_STATE` keys:
+  site permissions in `profile.content_settings.exceptions`, their defaults in
+  `profile.default_content_setting_values`, external-app approvals in
+  `protocol_handler.allowed_origin_protocol_pairs`, and startup pages in `session`. Source:
+  <https://chromium.googlesource.com/chromium/src/+/main/chrome/common/pref_names.h>.
+- The `STARTUP_STATE` names are the sub-profile's stores for service workers (with their Background Fetch jobs),
+  the download service, Reporting and NEL (also under `Network/`), and the network action predictor.
+- `Network.setBypassServiceWorker` takes effect only while the target's `Network` domain is enabled, and
+  `Network.disable` lifts it; with it, a navigation a stored service worker would preload is paused by `Fetch`.
+- `--disable-extensions` keeps an installed extension's proxy setting from replacing `--proxy-server`.
 """
 
 from __future__ import annotations
@@ -75,6 +89,11 @@ DEVTOOLS_PATH = re.compile(r'/devtools/browser/[0-9A-Za-z-]+')
 PROCESS_NOTIFIED = 21
 """Chrome's exit code when it hands its launch to a Chrome already running on the profile."""
 
+PROFILE_IN_USE = (
+    'A Chrome window is already open on this profile, such as one a run left open with keep_open: close that window '
+    'and try again.'
+)
+
 OWNER_FILE = 'pydantic-ai-cdp-browser.json'
 """Written to a kept profile at launch: the Chrome's DevTools address, and who launched it with which settings."""
 
@@ -87,9 +106,15 @@ SITE_STATE = (
 """Preferences reset at each launch on a kept profile: site permissions and their defaults, remembered approvals to open
 desktop apps, and the pages to open at startup."""
 
-STARTUP_STATE = ('Service Worker', 'Download Service', 'Reporting and NEL', 'Network/Reporting and NEL')
+STARTUP_STATE = (
+    'Service Worker',
+    'Download Service',
+    'Reporting and NEL',
+    'Network/Reporting and NEL',
+    'Network Action Predictor',
+)
 """Sub-profile files removed at each launch on a kept profile, since Chrome would send their requests outside the egress
-guard: stored service workers and their Background Fetch jobs, and pending downloads and reports."""
+guard: stored service workers and their Background Fetch jobs, pending downloads and reports, and learned preconnects."""
 
 PROFILE_LOCKS: dict[Path, anyio.Lock] = {}
 """One lock per kept profile, held while a run finds or launches its Chrome."""
@@ -135,6 +160,9 @@ async def launch_chrome(
         profile = Path(user_data_dir).expanduser()
         # Only the user can read the sign-ins it will hold.
         await anyio.Path(profile).mkdir(mode=0o700, parents=True, exist_ok=True)
+        # Before any file is changed, as they are that Chrome's live state.
+        if await anyio.to_thread.run_sync(profile_in_use, profile):
+            raise RuntimeError(PROFILE_IN_USE)
         with suppress(FileNotFoundError):
             await anyio.Path(profile / 'DevToolsActivePort').unlink()
         await anyio.to_thread.run_sync(reset_site_state, profile)
@@ -269,6 +297,15 @@ async def _attach_or_launch(
     record = json.dumps({'devtools': await existing_devtools_url(profile), 'owner': owner, 'launcher': os.getpid()})
     await anyio.to_thread.run_sync(write_replacing, profile / OWNER_FILE, record)
     return client, False
+
+
+def profile_in_use(profile: Path) -> bool:
+    """Whether a running Chrome on this host holds `profile`, as its `SingletonLock` link, `<host>-<pid>`, names."""
+    try:
+        host, _, pid = os.readlink(profile / 'SingletonLock').rpartition('-')
+    except OSError:
+        return False
+    return host == socket.gethostname() and pid.isdigit() and process_alive(int(pid))
 
 
 def process_alive(pid: int) -> bool:
@@ -541,10 +578,7 @@ async def read_devtools_url(profile: Path, process: Process) -> str:
                 if await port_file.exists() and (url := devtools_url((await port_file.read_text()).splitlines())):
                     return url
                 if process.returncode == PROCESS_NOTIFIED:
-                    raise RuntimeError(
-                        'Chrome handed this launch to a Chrome window already open on its profile, such as one a run '
-                        'left open with keep_open: close that window and try again.'
-                    )
+                    raise RuntimeError(PROFILE_IN_USE)
                 if process.returncode is not None:
                     raise RuntimeError(f'Chrome exited with code {process.returncode} before opening its DevTools port')
                 await anyio.sleep(0.05)
