@@ -286,6 +286,7 @@ Look up the session's transcript, duration, and billing details afterwards via
   cleanly; error reasons (`conversation_timeout`, `internal_error`, or any other non-clean reason)
   emit a non-recoverable
   [`RealtimeSessionErrorEvent`][pydantic_ai.realtime.RealtimeSessionErrorEvent] and raise a
-  [`RealtimeError`][pydantic_ai.realtime.RealtimeError]. Fish Audio provides no REST endpoint to cancel a
-  pending session before joining, so if the LiveKit join fails or is cancelled mid-setup, the reserved
-  concurrency slot is released when Fish Audio's server-side join timeout expires.
+  [`RealtimeError`][pydantic_ai.realtime.RealtimeError]. If the LiveKit room join fails or is
+  cancelled mid-setup, Pydantic AI sends a best-effort `POST /v1/agent/sessions/{session_id}/end`
+  request so the reserved concurrency slot is released immediately rather than waiting for the
+  server-side join timeout.

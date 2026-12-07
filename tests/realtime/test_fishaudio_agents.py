@@ -1,15 +1,14 @@
 """Offline unit and mock-room integration tests for `FishAudioAgentsRealtimeModel`.
 
-LiveKit WebRTC sessions require a live media server and single-use room JWTs, and `FISH_API_KEY` is not
-provisioned for CI cassette playback. REST calls therefore run against an in-process `httpx2.MockTransport`
-(`FakeFishRest`) and LiveKit room traffic runs against an injectable `_LiveKitTransport` double
-(`FakeLiveKitTransport`) plus a patched SDK fake room (`_FakeRoom`) that exercises `_LiveKitRoomTransport`
-without sockets. Hand-built REST payloads and LiveKit `agent-event` / `client-event` / `lk.transcription` /
-`lk.agent.state` frames mirror the Fish Audio OpenAPI spec (`https://api.fish.audio/openapi.json`) and
-Agents wire protocol (`https://docs.fish.audio/agents/deploy/protocol.md`). Direct assertions on internal
-helpers (`_schemas_match`, `_recorded_model_settings`, `_map_rest_errors`) isolate edge cases (nested
-`const: null` / `anyOf` normalization, dataclass span scrubbing, header-error redaction) that are awkward to
-trigger unambiguously through the public session API alone.
+Real Fish Audio REST preflight, tool sync, publish, and session-creation interactions are recorded
+with `cassetter` in `test_fishaudio_agents_http.py`. This module covers the remaining REST edge cases,
+LiveKit room transport, and wire codec deterministically offline: REST calls run against an in-process
+`httpx2.MockTransport` (`FakeFishRest`), and LiveKit room traffic runs against an injectable
+`_LiveKitTransport` double (`FakeLiveKitTransport`) plus a patched SDK fake room (`_FakeRoom`) that
+exercises `_LiveKitRoomTransport` without sockets. Direct assertions on internal helpers
+(`_schemas_match`, `_recorded_model_settings`, `_map_rest_errors`) isolate edge cases (nested
+`const: null` / `anyOf` normalization, dataclass span scrubbing, header-error redaction) that are
+awkward to trigger unambiguously through the public session API alone.
 """
 
 from __future__ import annotations as _annotations
@@ -194,6 +193,8 @@ class FakeFishRest:
             return self._handle_tool_request(request.method, path, body)
         if request.method == 'POST' and path == '/v1/agent/sessions':
             return httpx2.Response(201, json=self.session_response)
+        if request.method == 'POST' and path.startswith('/v1/agent/sessions/') and path.endswith('/end'):
+            return httpx2.Response(204)
         raise AssertionError(f'unhandled {request.method} {path}')  # pragma: no cover
 
     def _handle_agent_request(self, method: str, path: str, body: dict[str, Any] | None) -> httpx2.Response:
@@ -2066,6 +2067,7 @@ async def test_connection_remaining_state_and_error_branches() -> None:
 
     transport2 = FakeLiveKitTransport()
     conn2 = FishAudioAgentsRealtimeConnection(transport2, session_id='sess_open', text_output=False)
+    transport2.push(_AgentStateEvent(state='speaking'))
     transport2.push(_AudioChunkEvent(data=PCM_CHUNK))
     transport2.push_agent_event({'type': 'session.ended', 'reason': 'inactivity_timeout'})
     flat2 = [ev for frame in [f async for f in conn2.frames()] for ev in frame]
@@ -2719,3 +2721,233 @@ async def test_livekit_connect_cancellation_settles_join_without_leaking_tasks(
         assert room_err.join_settled is True
         assert room_err.disconnected is True
         assert room_err.disconnect_saw_settled is True
+
+
+async def test_idle_audio_silence_dropped_when_not_speaking() -> None:
+    """Continuous silent PCM frames from LiveKit while not in `speaking` state must not open a response."""
+    transport = FakeLiveKitTransport()
+    conn = FishAudioAgentsRealtimeConnection(transport, session_id='sess_silence')
+    silence = b'\x00' * 480
+    # Before any state, initializing, listening, and thinking: all audio chunks dropped.
+    transport.push(_AudioChunkEvent(data=silence))
+    for state in ('initializing', 'listening', 'thinking'):
+        transport.push(_AgentStateEvent(state=state))
+        transport.push(_AudioChunkEvent(data=silence))
+    # Once speaking, audio flows normally; once back to listening, trailing silence is dropped again.
+    transport.push(_AgentStateEvent(state='speaking'))
+    transport.push(_AudioChunkEvent(data=PCM_CHUNK))
+    transport.push(_AgentStateEvent(state='listening'))
+    transport.push(_AudioChunkEvent(data=silence))
+    transport.push_agent_event({'type': 'session.ended', 'reason': 'user_hangup'})
+
+    flat = [ev for frame in [f async for f in conn.frames()] for ev in frame]
+    audio_deltas = [ev for ev in flat if isinstance(ev, rt_fish.AudioDelta)]
+    assert [ev.data for ev in audio_deltas] == [PCM_CHUNK]
+    done_events = [ev for ev in flat if isinstance(ev, rt_fish.ResponseDone)]
+    assert len(done_events) == 1 and done_events[0].interrupted is False
+
+
+async def test_agent_transcription_eof_with_false_header_attr_is_final(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Agent `lk.transcription` streams with `lk.transcription_final='false'` in header finalize on clean EOF."""
+    fake_room = _FakeRoom()
+    _patch_livekit_sdk(monkeypatch, fake_room)
+    transport = _LiveKitRoomTransport(input_sample_rate=24000, output_sample_rate=24000, publish_audio=False)
+    await transport.connect('wss://lk.test', 'tok', connect_timeout=5.0)
+    try:
+        # Non-empty stream whose header keeps `lk.transcription_final='false'` (real Fish Audio behavior).
+        fake_room.text_handlers['lk.transcription'](
+            _FakeReader(['Hello', ' world.'], {'lk.segment_id': 'a_eof', 'lk.transcription_final': 'false'}),
+            'agent_1',
+        )
+        ev1 = await transport.next_event()
+        ev2 = await transport.next_event()
+        ev3 = await transport.next_event()
+        assert ev1 == _TranscriptionEvent(
+            participant_identity='agent_1',
+            segment_id='a_eof',
+            text='Hello',
+            is_final=False,
+            is_delta=True,
+            stream_started=True,
+        )
+        assert ev2 == _TranscriptionEvent(
+            participant_identity='agent_1',
+            segment_id='a_eof',
+            text=' world.',
+            is_final=False,
+            is_delta=True,
+        )
+        assert ev3 == _TranscriptionEvent(
+            participant_identity='agent_1',
+            segment_id='a_eof',
+            text='Hello world.',
+            is_final=True,
+            is_delta=False,
+            stream_closed=True,
+        )
+
+        # Empty stream with `lk.transcription_final='false'` stays `is_final=False`.
+        fake_room.text_handlers['lk.transcription'](
+            _FakeReader([], {'lk.segment_id': 'a_empty', 'lk.transcription_final': 'false'}),
+            'agent_1',
+        )
+        empty_ev = await transport.next_event()
+        assert empty_ev == _TranscriptionEvent(
+            participant_identity='agent_1',
+            segment_id='a_empty',
+            text='',
+            is_final=False,
+            is_delta=False,
+            stream_started=True,
+            stream_closed=True,
+        )
+    finally:
+        await transport.close()
+
+
+async def test_client_tool_call_mid_filler_keeps_speech_part_and_waits_for_post_tool_answer() -> None:
+    """A `client_tool.call` arriving mid-filler keeps the filler `SpeechPart` intact and defers turn-complete."""
+    rest = FakeFishRest()
+    transport = FakeLiveKitTransport()
+    agent = Agent()
+
+    @agent.tool_plain
+    def get_weather(city: str) -> str:
+        """Look up the weather for a city."""
+        return f'Sunny and 22C in {city}.'
+
+    model = _make_model(rest, transport, settings={'fishaudio_agents_tool_sync': 'off'})
+    turn_completes = 0
+    async with agent.realtime(model).session(audio_retention='output_audio') as session:
+        await session.send('What is the weather in Tokyo?')
+        # Agent begins speaking filler and fires `client_tool.call` mid-sentence (real Fish Audio wire order).
+        transport.push(_AgentStateEvent(state='thinking'))
+        transport.push(_AgentStateEvent(state='speaking'))
+        transport.push(_AudioChunkEvent(data=PCM_CHUNK))
+        transport.push(
+            _TranscriptionEvent(
+                participant_identity='agent_1',
+                segment_id='seg_filler',
+                text='Let',
+                is_final=False,
+                is_delta=True,
+                stream_started=True,
+            )
+        )
+        transport.push_agent_event(
+            {
+                'type': 'client_tool.call',
+                'callId': 'call_mid_filler',
+                'toolName': 'get_weather',
+                'params': {'city': 'Tokyo'},
+                'expectsResponse': True,
+            }
+        )
+        # Filler finishes speaking after `client_tool.call`, then agent enters `thinking` to process tool result.
+        transport.push(_AudioChunkEvent(data=PCM_CHUNK))
+        transport.push(
+            _TranscriptionEvent(
+                participant_identity='agent_1',
+                segment_id='seg_filler',
+                text=' me check.',
+                is_final=False,
+                is_delta=True,
+            )
+        )
+        transport.push(
+            _TranscriptionEvent(
+                participant_identity='agent_1',
+                segment_id='seg_filler',
+                text='Let me check.',
+                is_final=True,
+                is_delta=False,
+                stream_closed=True,
+            )
+        )
+        transport.push(_AgentStateEvent(state='thinking'))
+        # Agent speaks the actual weather answer after thinking, then returns to `listening`.
+        transport.push(_AgentStateEvent(state='speaking'))
+        transport.push(_AudioChunkEvent(data=PCM_CHUNK))
+        transport.push(
+            _TranscriptionEvent(
+                participant_identity='agent_1',
+                segment_id='seg_answer',
+                text='Sunny and 22C in Tokyo.',
+                is_final=True,
+                is_delta=False,
+                stream_started=True,
+                stream_closed=True,
+            )
+        )
+        transport.push(_AgentStateEvent(state='listening'))
+        transport.push_agent_event({'type': 'session.ended', 'reason': 'agent_hangup'})
+
+        async for event in session:
+            if isinstance(event, RealtimeTurnCompleteEvent):
+                turn_completes += 1
+
+        messages = session.all_messages()
+
+    assert turn_completes == 1
+    assert len(messages) == 4
+    tool_response = messages[1]
+    assert isinstance(tool_response, ModelResponse)
+    assert tool_response.finish_reason == 'tool_call'
+    speech_parts = [p for p in tool_response.parts if isinstance(p, SpeechPart)]
+    tool_calls = [p for p in tool_response.parts if isinstance(p, ToolCallPart)]
+    assert len(speech_parts) == 1 and speech_parts[0].transcript == 'Let me check.'
+    assert len(tool_calls) == 1 and tool_calls[0].tool_name == 'get_weather'
+    final_response = messages[3]
+    assert isinstance(final_response, ModelResponse)
+    assert [p.transcript for p in final_response.parts if isinstance(p, SpeechPart)] == ['Sunny and 22C in Tokyo.']
+
+
+async def test_failed_or_cancelled_livekit_join_ends_pending_session() -> None:
+    """Failed or cancelled LiveKit joins call best-effort `POST /v1/agent/sessions/{id}/end`."""
+    rest = FakeFishRest()
+    model = FishAudioAgentsRealtimeModel(
+        AGENT_ID,
+        provider=FishAudioProvider(api_key='fish_test_key', http_client=rest.make_client()),
+        settings=FishAudioAgentsRealtimeModelSettings(fishaudio_agents_tool_sync='off'),
+    )
+    agent = Agent()
+
+    @asynccontextmanager
+    async def _fail_transport(*_args: Any, **_kwargs: Any) -> AsyncGenerator[_LiveKitTransport]:
+        raise _LiveKitTransportError('join boom')
+        yield  # pragma: no cover
+
+    model._open_transport = _fail_transport  # pyright: ignore[reportPrivateUsage]
+    with pytest.raises(RealtimeError, match='join boom'):
+        async with agent.realtime(model).session():
+            pass  # pragma: no cover
+    assert ('POST', '/v1/agent/sessions/sess_123/end') in [(m, p) for m, p, _, _ in rest.requests]
+
+    @asynccontextmanager
+    async def _cancel_transport(*_args: Any, **_kwargs: Any) -> AsyncGenerator[_LiveKitTransport]:
+        raise asyncio.CancelledError()
+        yield  # pragma: no cover
+
+    rest.requests.clear()
+    model._open_transport = _cancel_transport  # pyright: ignore[reportPrivateUsage]
+    with pytest.raises(asyncio.CancelledError):
+        async with agent.realtime(model).session():
+            pass  # pragma: no cover
+    assert ('POST', '/v1/agent/sessions/sess_123/end') in [(m, p) for m, p, _, _ in rest.requests]
+
+    # Transport error during cleanup POST must be swallowed so the original join error propagates.
+    def _fail_end(request: httpx2.Request) -> httpx2.Response | None:
+        if request.method == 'POST' and request.url.path.endswith('/end'):
+            raise httpx2.ConnectError('cleanup unreachable')
+        return None
+
+    rest_flaky = FakeFishRest(custom_handler=_fail_end)
+    model_flaky = FishAudioAgentsRealtimeModel(
+        AGENT_ID,
+        provider=FishAudioProvider(api_key='fish_test_key', http_client=rest_flaky.make_client()),
+        settings=FishAudioAgentsRealtimeModelSettings(fishaudio_agents_tool_sync='off'),
+    )
+    model_flaky._open_transport = _fail_transport  # pyright: ignore[reportPrivateUsage]
+    with pytest.raises(RealtimeError, match='join boom'):
+        async with agent.realtime(model_flaky).session():
+            pass  # pragma: no cover

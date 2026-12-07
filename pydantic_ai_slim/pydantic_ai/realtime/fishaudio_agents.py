@@ -741,7 +741,10 @@ class _LiveKitRoomTransport:
             return
         attrs = reader.info.attributes or {}
         final_segment_id = attrs.get(_SEGMENT_ID_ATTR, segment_id)
-        is_final = attrs.get(_TRANSCRIPTION_FINAL_ATTR) == 'true'
+        # LiveKit populates `reader.info.attributes` from the opening stream header, where Fish Audio
+        # sets `lk.transcription_final='false'` on agent TTS streams even after normal EOF. Treat a
+        # cleanly completed stream with non-empty chunks as final.
+        is_final = bool(chunks) or attrs.get(_TRANSCRIPTION_FINAL_ATTR) == 'true'
         self._enqueue(
             _TranscriptionEvent(
                 participant_identity=participant_identity,
@@ -1531,6 +1534,14 @@ class FishAudioAgentsRealtimeModel(RealtimeModel):
                 return candidate.tool_id
         return await self._create_client_tool(owned_payload)
 
+    async def _end_pending_session(self, session_id: str) -> None:
+        """Best-effort release of a reserved session slot when the LiveKit join fails or is cancelled."""
+        with anyio.CancelScope(shield=True), contextlib.suppress(*_REST_TRANSPORT_ERRORS):
+            await self._http_client.post(
+                f'{self._provider.base_url}/v1/agent/sessions/{session_id}/end',
+                headers=self._rest_headers(),
+            )
+
     def _open_transport(
         self,
         url: str,
@@ -1588,7 +1599,11 @@ class FishAudioAgentsRealtimeModel(RealtimeModel):
         try:
             transport = await opening.__aenter__()
         except (_LiveKitTransportError, OSError) as e:
+            await self._end_pending_session(session.session_id)
             raise RealtimeError(model_name=self.agent_id, message=str(e)) from e
+        except BaseException:
+            await self._end_pending_session(session.session_id)
+            raise
         try:
             yield FishAudioAgentsRealtimeConnection(
                 transport,
@@ -1684,6 +1699,12 @@ class FishAudioAgentsRealtimeConnection(RealtimeConnection):
     def reconnect_restores_in_flight_state(self) -> bool:
         """`False`: LiveKit reconnects at transport level, but Fish Audio does not replay dropped data-channel frames."""
         return False
+
+    @property
+    def _speech_spans_tool_calls(self) -> bool:
+        # Fish Audio emits `client_tool.call` while still streaming a filler sentence (checked live),
+        # so a tool call must not split the active `SpeechPart` mid-sentence.
+        return True
 
     async def send(self, content: RealtimeInput) -> Sequence[LifecycleEvent]:
         """Send audio, text turns, interrupts, or client tool results to the Fish Audio agent."""
@@ -1798,18 +1819,18 @@ class FishAudioAgentsRealtimeConnection(RealtimeConnection):
                 await _utils.cancel_and_drain(read)
 
     def _next_timeout(self) -> float | None:
-        if self._calls_open:
+        if self._calls_open and not self._response_open:
             return _TOOL_CALL_BATCH_WINDOW
         if self._transcript_tail_deadline is not None:
             return max(0.0, self._transcript_tail_deadline - asyncio.get_running_loop().time())
         return None
 
     def _on_timeout(self) -> list[RealtimeCodecEvent]:
-        if self._calls_open:
+        if self._calls_open and not self._response_open:
             return self._end_calls()
         self._transcript_tail_deadline = None
         self._active_agent_segments.clear()
-        return self._finalize_response(interrupted=self._turn_interrupted)
+        return self._finish_open_turn(interrupted=self._turn_interrupted)
 
     def _handle_transport_event(self, event: _TransportEvent) -> tuple[RealtimeFrame, bool]:
         if isinstance(event, _DisconnectEvent):
@@ -1867,7 +1888,11 @@ class FishAudioAgentsRealtimeConnection(RealtimeConnection):
             # Fish Audio emits `tool.*` alongside `client_tool.call` when `tool_events=True`;
             # ignore client-sourced lifecycle events before flushing parallel `_calls_open`.
             return [], False
-        ended = self._end_calls() if self._calls_open and not isinstance(parsed, _ClientToolCallEvent) else []
+        ended = (
+            self._end_calls()
+            if self._calls_open and not self._response_open and not isinstance(parsed, _ClientToolCallEvent)
+            else []
+        )
         mapped = self._apply_agent_event(parsed)
         return (self._frame([*ended, *mapped]) if ended or mapped else []), False
 
@@ -1915,7 +1940,10 @@ class FishAudioAgentsRealtimeConnection(RealtimeConnection):
         assert_never(event)
 
     def _map_client_tool_call(self, call: _ClientToolCallEvent) -> list[RealtimeCodecEvent]:
-        self._response_open = False
+        # Keep `_response_open` when the agent is mid-filler (`speaking`) so the rest of the filler
+        # stays in this same tool-calling response instead of starting a premature post-tool reply.
+        if self._agent_state != 'speaking':
+            self._response_open = False
         self._turn_interrupted = False
         self._suppress_interrupted_audio = False
         self._transcript_tail_deadline = None
@@ -1985,9 +2013,11 @@ class FishAudioAgentsRealtimeConnection(RealtimeConnection):
         return [PartStartEvent(index=index, part=part), PartEndEvent(index=index, part=part)]
 
     def _handle_audio_chunk(self, event: _AudioChunkEvent) -> RealtimeFrame:
-        if self._text_output or self._suppress_interrupted_audio or not event.data:
+        # LiveKit's remote agent audio track continuously emits silent PCM frames while idle, listening,
+        # or thinking; gate playback on `lk.agent.state == 'speaking'` so idle silence never opens a turn.
+        if self._text_output or self._suppress_interrupted_audio or self._agent_state != 'speaking' or not event.data:
             return []
-        ended = self._end_calls() if self._calls_open else []
+        ended = self._end_calls() if self._calls_open and not self._response_open else []
         self._response_open = True
         return self._frame([*ended, AudioDelta(data=event.data)])
 
@@ -1998,7 +2028,7 @@ class FishAudioAgentsRealtimeConnection(RealtimeConnection):
 
     def _handle_user_transcription(self, event: _TranscriptionEvent) -> RealtimeFrame:
         ended: list[RealtimeCodecEvent] = []
-        if self._calls_open:
+        if self._calls_open and not self._response_open:
             ended.extend(self._end_calls())
         # User speaking while the agent is actively speaking indicates a barge-in.
         # Close the interrupted response immediately and suppress straggling audio/transcript frames
@@ -2007,6 +2037,7 @@ class FishAudioAgentsRealtimeConnection(RealtimeConnection):
             self._interrupted_segments.update(self._active_agent_segments)
             self._active_agent_segments.clear()
             self._suppress_interrupted_audio = True
+            self._calls_open = False
             ended.append(RealtimeResponseInterruptedEvent())
             ended.extend(self._finalize_response(interrupted=True))
         transcript = InputTranscript(
@@ -2024,7 +2055,7 @@ class FishAudioAgentsRealtimeConnection(RealtimeConnection):
                 self._interrupted_segments.discard(segment_key)
             return []
         self._suppress_interrupted_audio = False
-        ended = self._end_calls() if self._calls_open else []
+        ended = self._end_calls() if self._calls_open and not self._response_open else []
         if event.stream_started:
             self._active_agent_segments.add(segment_key)
         if event.stream_closed:
@@ -2051,7 +2082,7 @@ class FishAudioAgentsRealtimeConnection(RealtimeConnection):
         if not event.is_final:
             if event.stream_closed and self._transcript_tail_deadline is not None and not self._active_agent_segments:
                 self._transcript_tail_deadline = None
-                return self._finalize_response(interrupted=self._turn_interrupted)
+                return self._finish_open_turn(interrupted=self._turn_interrupted)
             return []
         events: list[RealtimeCodecEvent] = []
         if event.text:
@@ -2072,7 +2103,7 @@ class FishAudioAgentsRealtimeConnection(RealtimeConnection):
         )
         if should_finalize:
             self._transcript_tail_deadline = None
-            events.extend(self._finalize_response(interrupted=self._turn_interrupted))
+            events.extend(self._finish_open_turn(interrupted=self._turn_interrupted))
         return events
 
     def _starting_new_reply(self, state: str) -> bool:
@@ -2088,33 +2119,33 @@ class FishAudioAgentsRealtimeConnection(RealtimeConnection):
         self._agent_state = event.state
         if event.state != 'speaking':
             self._suppress_interrupted_audio = False
-        ended = self._end_calls() if self._calls_open and event.state == 'speaking' else []
+        ended = self._end_calls() if self._calls_open and not self._response_open and event.state == 'speaking' else []
         if self._transcript_tail_deadline is not None and self._starting_new_reply(event.state):
             # New reply starting before an earlier hung transcript segment closed: close the previous turn now
             # so the old deadline cannot fire mid-speech and split the new turn.
             self._active_agent_segments.clear()
-            ended.extend(self._finalize_response(interrupted=self._turn_interrupted))
+            ended.extend(self._finish_open_turn(interrupted=self._turn_interrupted))
         if self._response_open and self._finished_reply(previous, event.state):
             if self._active_agent_segments and not self._starting_new_reply(event.state):
                 self._transcript_tail_deadline = asyncio.get_running_loop().time() + _TRANSCRIPT_TAIL_GRACE
                 return self._frame(ended) if ended else []
             self._active_agent_segments.clear()
-            ended.extend(self._finalize_response(interrupted=self._turn_interrupted))
+            ended.extend(self._finish_open_turn(interrupted=self._turn_interrupted))
         return self._frame(ended) if ended else []
 
     def _handle_session_ended(self, event: _SessionEndedEvent) -> RealtimeFrame:
         self._session_ended = True
         self._end_reason = event.reason
         ended: list[RealtimeCodecEvent] = []
-        if self._calls_open:
-            ended.extend(self._end_calls())
         if self._response_open:
             ended.extend(
-                self._finalize_response(
+                self._finish_open_turn(
                     interrupted=self._turn_interrupted or event.reason not in _CLEAN_END_REASONS,
                     provider_details={'end_reason': event.reason},
                 )
             )
+        elif self._calls_open:
+            ended.extend(self._end_calls())
         self._reset_turn_state()
         frame: RealtimeFrame = [
             *(self._lifecycle.frame_for(ended) if ended else []),
@@ -2129,8 +2160,21 @@ class FishAudioAgentsRealtimeConnection(RealtimeConnection):
             )
         return self._name_session(frame)
 
+    def _finish_open_turn(
+        self, *, interrupted: bool, provider_details: dict[str, Any] | None = None
+    ) -> list[RealtimeCodecEvent]:
+        """Close the active spoken turn, ending it with `SessionUsage` if it also made client tool calls."""
+        if self._calls_open and not interrupted:
+            return self._end_calls()
+        self._calls_open = False
+        return self._finalize_response(interrupted=interrupted, provider_details=provider_details)
+
     def _end_calls(self) -> list[RealtimeCodecEvent]:
         self._calls_open = False
+        self._response_open = False
+        self._turn_interrupted = False
+        self._transcript_tail_deadline = None
+        self._native_part_index = 0
         return [SessionUsage(usage=RequestUsage(), response_scoped=True)]
 
     def _finalize_response(
