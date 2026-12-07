@@ -25,6 +25,7 @@ from pydantic_ai.usage import RunUsage, UsageLimits
 from pydantic_ai_harness._message_text import CHARS_PER_TOKEN
 from pydantic_ai_harness._usage import reserved_usage_limits
 from pydantic_ai_harness.compaction import (
+    CompactOnRequest,
     FallbackCompaction,
     RelevanceCompaction,
     ResetCompaction,
@@ -153,6 +154,7 @@ class WrapUpAtLimits(AbstractCapability[AgentDepsT]):
                 TieredCompaction,
                 FallbackCompaction,
                 ResetCompaction,
+                CompactOnRequest,
             ]
         )
 

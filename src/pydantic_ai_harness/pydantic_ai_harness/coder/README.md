@@ -390,7 +390,7 @@ second `WrapUpAtLimits()` listed after `Coder` [combines into one](https://pydan
 (keeping the later custom `prompt` and the larger `timeout_margin`; pass `Coder(wrap_up_at_limits=...)` or
 `wrap_up_at_limits=False` to turn off timeout wrap-up with `timeout_margin=None`). `WrapUpAtLimits` runs inside
 the compactions that can make model requests (`SummarizingCompaction`, `RelevanceCompaction`, `TieredCompaction`,
-`FallbackCompaction` and `ResetCompaction`), wherever they are listed, so a summary they spend is counted before it
+`FallbackCompaction`, `ResetCompaction` and `CompactOnRequest`), wherever they are listed, so a summary they spend is counted before it
 decides:
 
 ```python
@@ -432,6 +432,12 @@ To compact like Pax, bind the chain next to `Coder`:
 ```python
 from pydantic_ai import Agent
 from pydantic_ai.capabilities import LocalWorkspace
+from pydantic_ai.exceptions import (
+    FallbackExceptionGroup,
+    ModelAPIError,
+    UnexpectedModelBehavior,
+    UsageLimitExceeded,
+)
 from pydantic_ai_harness.coder import Coder
 from pydantic_ai_harness.compaction import FallbackCompaction, SlidingWindowCompaction, SummarizingCompaction
 
@@ -446,6 +452,7 @@ agent = Agent(
                 SlidingWindowCompaction(max_messages=1, keep_tokens=50_000),
             ],
             max_fraction=0.85,
+            fallback_on=(ModelAPIError, FallbackExceptionGroup, UsageLimitExceeded, UnexpectedModelBehavior),
         ),
     ],
 )
