@@ -9,8 +9,9 @@ from contextlib import AsyncExitStack, asynccontextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from functools import partial
+from inspect import isawaitable
 from pathlib import Path
-from typing import Any, Literal, TypeAlias
+from typing import Literal, TypeAlias, TypedDict, Unpack
 
 import acp
 from acp import schema
@@ -56,7 +57,7 @@ from pydantic_ai_pax.models.chains import chain_name
 from pydantic_ai_pax.models.context_window import saved_context_window
 from pydantic_ai_pax.models.model_settings import family_model_defaults, live_model_overrides
 from pydantic_ai_pax.models.resolver import ModelResolver
-from pydantic_ai_pax.plugins import ACPSurface, SessionEndReason, SessionStart
+from pydantic_ai_pax.plugins import ACPSurface, ACPUsageFunc, SessionEndReason, SessionStart
 from pydantic_ai_pax.plugins.loader import SessionPlugins
 from pydantic_ai_pax.plugins.process_plugins import LiveRuntime, ProcessPlugins, handling
 from pydantic_ai_pax.runtime.permissions import KeepDelegatesChecked, without_interactive_handlers
@@ -340,6 +341,19 @@ class PaxACPAgent(PydanticAIACPAgent[None, str]):
         return response.model_copy(update={'auth_methods': [method]})
 
 
+class _AdapterOptions(TypedDict):
+    """The `PydanticAIACPAgent` options `pax acp` sets on both of its adapters."""
+
+    session_config: Callable[[ACPSession], Awaitable[ACPSessionConfig[None]]]
+    usage_limits: UsageLimits
+    prompt_capabilities: schema.PromptCapabilities
+    mcp_capabilities: schema.McpCapabilities | None
+    tool_presenter: ToolCallPresenter
+    models: _AdvertisedModels
+    commands: Sequence[ACPCommand]
+    usage_update: Callable[[str, RunUsage], Awaitable[schema.UsageUpdate | None]]
+
+
 class _ManagedPaxACPAgent(PaxACPAgent):
     """`PaxACPAgent` that dispatches each prompt to its session's bound agent and live-session context."""
 
@@ -350,7 +364,7 @@ class _ManagedPaxACPAgent(PaxACPAgent):
         on_close: Callable[[str], Awaitable[None]],
         name: str,
         version: str,
-        **kwargs: Any,
+        **kwargs: Unpack[_AdapterOptions],
     ) -> None:
         self._current_agent: ContextVar[AbstractAgent[None, str] | None] = ContextVar('pax_acp_agent', default=None)
         super().__init__(
@@ -487,7 +501,6 @@ def _plugin_loader(
     session_settings: Settings,
     template: StockAgent[None, str],
     model_name: str | None,
-    session_events: bool = True,
 ) -> tuple[SessionPlugins[None], ModelResolver, ModelDefaults[None]]:
     """A `SessionPlugins` rooted at `folder`, with `coder`'s `sub_agents` following `acp.sub_agents`."""
     models = ModelResolver(console=console, store=store, pool_accounts=lambda: effective.pool_accounts)
@@ -504,7 +517,6 @@ def _plugin_loader(
         resolve_model=models.resolve,
         model_settings=model_defaults.defaults,
         settings_overrides=None if effective.acp_sub_agents else {'coder': {'sub_agents': False}},
-        session_events=session_events,
     )
     models.plugins = loader.model_providers
     return loader, models, model_defaults
@@ -516,7 +528,7 @@ class _Session:
     loader: SessionPlugins[None]
     stack: AsyncExitStack
     commands: Commands
-    usage: Callable[[RunUsage], schema.UsageUpdate] | None
+    usage: ACPUsageFunc | None
 
 
 async def _open_session_agent(
@@ -569,31 +581,48 @@ async def _open_session_agent(
     return _Session(session_agent, loader, stack, _surface_commands(surfaces), usage), config
 
 
-def _surface_kwargs(
+async def _context_usage(
+    adapter: PydanticAIACPAgent[None, str],
+    session_id: str,
+    usage: RunUsage,
+    *,
+    store: SettingsStore,
+    model: Model | str | None,
+) -> schema.UsageUpdate | None:
+    """The default `usage_update`: the last response's tokens against the session model's context window."""
+    option = adapter.session_model_option(session_id)
+    size = await _context_window(store, (option.current_value if option is not None else None) or model)
+    if size is None or size <= 0:
+        return None
+    history = adapter.session_history(session_id) or ()
+    last = next((msg for msg in reversed(history) if isinstance(msg, ModelResponse)), None)
+    counted = last.usage if last is not None else usage
+    return schema.UsageUpdate(
+        session_update='usage_update', used=max(0, counted.input_tokens + counted.output_tokens), size=size
+    )
+
+
+def _adapter_options(
     composed: _ComposedSurface,
     *,
     store: SettingsStore,
     model: Model | str | None,
+    usage_limits: UsageLimits,
+    session_config: Callable[[ACPSession], Awaitable[ACPSessionConfig[None]]],
     adapter: Callable[[], PydanticAIACPAgent[None, str]],
     session: Callable[[str], _Session | None],
-) -> dict[str, Any]:
+) -> _AdapterOptions:
     """The harness adapter options the composed surface sets; commands and `usage` run on the session's own plugins."""
 
     async def usage_update(session_id: str, usage: RunUsage) -> schema.UsageUpdate | None:
         if (entry := session(session_id)) is not None and entry.usage is not None:
-            return entry.usage(usage)
-        option = adapter().session_model_option(session_id)
-        size = await _context_window(store, (option.current_value if option is not None else None) or model)
-        if size is None or size <= 0:
-            return None
-        history = adapter().session_history(session_id) or ()
-        last = next((msg for msg in reversed(history) if isinstance(msg, ModelResponse)), None)
-        counted = last.usage if last is not None else usage
-        return schema.UsageUpdate(
-            session_update='usage_update', used=max(0, counted.input_tokens + counted.output_tokens), size=size
-        )
+            result = entry.usage(usage)
+            return await result if isawaitable(result) else result
+        return await _context_usage(adapter(), session_id, usage, store=store, model=model)
 
     return {
+        'session_config': session_config,
+        'usage_limits': usage_limits,
         'prompt_capabilities': composed.prompt_capabilities,
         'mcp_capabilities': composed.mcp_capabilities,
         'tool_presenter': composed.tool_presenter,
@@ -612,7 +641,7 @@ def _reject_excluded(launch_plugins: Sequence[str]) -> None:
 
 
 async def _launch_surfaces(loader: SessionPlugins[None]) -> tuple[ACPSurface, ...]:
-    """Load plugins only to read their `ACPSurface`s, then unload them."""
+    """Load plugins as a brief launch-folder session only to read their `ACPSurface`s, then unload them."""
     try:
         await loader.load_all(exclude=tuple(_EXCLUDED_PLUGINS))
         return tuple(loader.acp_surfaces().values())
@@ -652,9 +681,15 @@ async def _open_stock_acp_agent(
             agent,
             name=agent_name(),
             version=installed().version,
-            session_config=lambda session: _session_config(session, store=store, effective=effective),
-            usage_limits=usage_limits,
-            **_surface_kwargs(composed, store=store, model=model, adapter=lambda: adapter, session=lambda _: None),
+            **_adapter_options(
+                composed,
+                store=store,
+                model=model,
+                usage_limits=usage_limits,
+                session_config=lambda session: _session_config(session, store=store, effective=effective),
+                adapter=lambda: adapter,
+                session=lambda _: None,
+            ),
         )
         async with _serving(adapter):
             yield adapter
@@ -681,8 +716,8 @@ async def open_acp_agent(
     out and serve `open_configured_stock_agent` alone.
 
     ACP fixes its surface at `initialize`, before any session exists, so the plugins' `ACPSurface`s come from a
-    launch-scoped load rooted at `workspace` that fires no session events; `commands` and `usage` then run on
-    the invoking session's own plugins.
+    brief launch session rooted at `workspace`, closed before serving; `commands` and `usage` then run on the
+    invoking session's own plugins.
     """
     # The agent's identity, which a distribution of Pax replaces; the command that opens it may differ.
     name, version = agent_name(), installed().version
@@ -763,11 +798,7 @@ async def open_acp_agent(
             raise acp.RequestError.invalid_params({'session_id': f'Unknown session: {session_id}'})
         return entry.agent, entry.loader.live_session
 
-    surface_loader, _models, _defaults = open_loader(
-        workspace.resolve(),
-        process=ProcessPlugins[None](store=store, builtin=STOCK_PLUGINS, launch=launch_plugins),
-        session_events=False,
-    )
+    surface_loader, _models, _defaults = open_loader(workspace.resolve())
     composed = compose(await _launch_surfaces(surface_loader))
     reason: SessionEndReason = 'error'
     try:
@@ -777,9 +808,15 @@ async def open_acp_agent(
                 session_context=get_session_context,
                 name=name,
                 version=version,
-                session_config=build_session,
-                usage_limits=usage_limits,
-                **_surface_kwargs(composed, store=store, model=model, adapter=lambda: adapter, session=sessions.get),
+                **_adapter_options(
+                    composed,
+                    store=store,
+                    model=model,
+                    usage_limits=usage_limits,
+                    session_config=build_session,
+                    adapter=lambda: adapter,
+                    session=sessions.get,
+                ),
             )
         ) as adapter:
             yield adapter

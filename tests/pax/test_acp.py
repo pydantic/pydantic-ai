@@ -1438,7 +1438,10 @@ async def test_acp_scopes_plugins_to_session_cwd_and_closes_on_session_close(tmp
 
     assert 'opened-only' in seen_instructions[0]
     assert 'launch-only' not in seen_instructions[0]
+    # The launch session that reads ACP surfaces opens and closes first, at the launch folder.
+    launch_pair = [f'start:{launch.resolve()}', f'end:exit:{launch.resolve()}']
     assert log_file.read_text(encoding='utf-8').splitlines() == [
+        *launch_pair,
         f'start:{opened.resolve()}',
         f'end:exit:{opened.resolve()}',
         f'start:{second.resolve()}',
@@ -1457,6 +1460,7 @@ async def test_acp_scopes_plugins_to_session_cwd_and_closes_on_session_close(tmp
                 raise RuntimeError('boom')
 
     assert log_file.read_text(encoding='utf-8').splitlines() == [
+        *launch_pair,
         f'start:{opened.resolve()}',
         f'end:error:{opened.resolve()}',
     ]
@@ -1725,10 +1729,13 @@ async def test_loaded_user_plugin_contributes_acp_surface_end_to_end(tmp_path: P
         'from acp import schema\n'
         'from pydantic_ai_pax.commands import Command\n'
         'from pydantic_ai_pax.plugins import ACPSurface, Plugin\n'
+        'async def _no_usage(_usage):\n'
+        '    return None\n'
         'class ACPExt(Plugin):\n'
         '    def get_acp_surface(self) -> ACPSurface:\n'
         '        return ACPSurface(\n'
         '            prompt_capabilities=schema.PromptCapabilities(image=True),\n'
+        '            usage=_no_usage,\n'
         '            commands=(Command(name="hello", description="Say hi", handler=lambda _: "hi from plugin"),),\n'
         '        )\n',
         encoding='utf-8',
@@ -1736,11 +1743,16 @@ async def test_loaded_user_plugin_contributes_acp_surface_end_to_end(tmp_path: P
     store.save_plugin(PluginSettings(id='acp_ext', factory='acp_ext:ACPExt', path=str(plugin_file)))
     store.approve_files({plugin_file.resolve(): file_sha256(plugin_file)})
 
-    async with open_acp_agent(workspace=workspace, model='test', store=store, usage_limits=UsageLimits()) as adapter:
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        yield 'ok'
+
+    model = FunctionModel(stream_function=stream)
+    async with open_acp_agent(workspace=workspace, model=model, store=store, usage_limits=UsageLimits()) as adapter:
         async with wire_agent(adapter, ApprovingClient()) as (conn, client):
             init = await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
             session = await conn.new_session(cwd=str(workspace), mcp_servers=[])
             resp = await conn.prompt(session_id=session.session_id, prompt=[acp.text_block('/hello')])
+            await conn.prompt(session_id=session.session_id, prompt=[acp.text_block('hi')])
 
     assert init.agent_capabilities is not None
     assert init.agent_capabilities.prompt_capabilities == schema.PromptCapabilities(image=True, embedded_context=True)
@@ -1749,10 +1761,12 @@ async def test_loaded_user_plugin_contributes_acp_surface_end_to_end(tmp_path: P
     assert [(c.name, c.description) for c in cmd_updates[0].available_commands] == [('hello', 'Say hi')]
     assert resp.stop_reason == 'end_turn'
     assert 'hi from plugin' in client.text()
+    # An async `usage` returning `None` sends no update.
+    assert not any(isinstance(u, schema.UsageUpdate) for u in client.updates)
 
 
-async def test_launch_surface_load_fires_no_session_events(tmp_path: Path) -> None:
-    """Reading `ACPSurface`s at launch fires no `session_start`/`session_end`, even for a plugin failing `prepare`."""
+async def test_launch_surface_load_is_a_brief_session(tmp_path: Path) -> None:
+    """Reading `ACPSurface`s at launch is a normal load and unload: each plugin gets its start and end pair."""
     log_file = tmp_path / 'events.log'
     store = SettingsStore(tmp_path / 'config.db')
     store.plugins_dir.mkdir(parents=True)
@@ -1773,16 +1787,19 @@ async def test_launch_surface_load_fires_no_session_events(tmp_path: Path) -> No
             '    def get_acp_surface(self) -> ACPSurface:\n'
             '        return ACPSurface(models=("openai:gpt-5.2",))\n'
             '    async def on_session_start(self, event):\n'
-            f'        await to_thread.run_sync(_append, "start:{name}")\n'
+            f'        await to_thread.run_sync(_append, f"start:{name}:{{self.host.workspace.name}}")\n'
             '    async def on_session_end(self, event):\n'
             f'        await to_thread.run_sync(_append, f"end:{name}:{{event.reason}}")\n',
             encoding='utf-8',
         )
 
-    async with open_acp_agent(workspace=tmp_path, model='test', store=store, usage_limits=UsageLimits()) as adapter:
+    launch, opened = tmp_path / 'launch', tmp_path / 'opened'
+    launch.mkdir()
+    opened.mkdir()
+    async with open_acp_agent(workspace=launch, model='test', store=store, usage_limits=UsageLimits()) as adapter:
         async with wire_agent(adapter, ApprovingClient()) as (conn, _client):
             await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
-            session = await conn.new_session(cwd=str(tmp_path), mcp_servers=[])
+            session = await conn.new_session(cwd=str(opened), mcp_servers=[])
 
     assert session.config_options is not None
     [option] = session.config_options
@@ -1791,7 +1808,14 @@ async def test_launch_surface_load_fires_no_session_events(tmp_path: Path) -> No
         'test',
         'openai:gpt-5.2',
     ]
-    assert log_file.read_text(encoding='utf-8').splitlines() == ['start:a_ok', 'end:b_broken:error', 'end:a_ok:exit']
+    assert log_file.read_text(encoding='utf-8').splitlines() == [
+        'start:a_ok:launch',
+        'end:b_broken:error',
+        'end:a_ok:exit',
+        'start:a_ok:opened',
+        'end:b_broken:error',
+        'end:a_ok:exit',
+    ]
 
 
 async def test_slash_command_usage_error_returns_message_chunk(tmp_path: Path) -> None:

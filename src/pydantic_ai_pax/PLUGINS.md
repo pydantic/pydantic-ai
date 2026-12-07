@@ -4093,9 +4093,9 @@ class Docs(Plugin):
 
 Return an `ACPSurface` to describe how a plugin's tools, models, prompt capabilities, commands, or
 usage updates appear in `pax acp`. ACP fixes these at `initialize`, before any session opens, so
-`open_acp_agent` reads them from a launch-scoped load of your plugins (rooted at the folder `pax acp`
-started in, firing no `on_session_start` or `on_session_end`, and closed before serving). It composes
-those surfaces in load order with Pax's `acp.*` settings and validates the result:
+`open_acp_agent` reads them from a brief launch session of your plugins (rooted at the folder `pax acp`
+started in, with the usual `on_session_start`/`on_session_end` pair, and closed before serving). It
+composes those surfaces in load order with Pax's `acp.*` settings and validates the result:
 
 - `tool_presenter`s chain in load order ahead of `default_coding_presenter`.
 - `prompt_capabilities`: explicit `acp.prompt.*` user overrides win; unset keys are OR-merged
@@ -4107,7 +4107,7 @@ those surfaces in load order with Pax's `acp.*` settings and validates the resul
   `get_commands()`) are advertised via `availableCommandsUpdate`; each runs on the invoking session's
   own plugin.
 - `usage`: the first non-`None` value of the session's own plugins wins and receives the turn's full
-  `RunUsage`.
+  `RunUsage`; it may be async and return `None` to send no update.
 
 Keep `tool_presenter` free of per-session state: it comes from the launch-scoped load.
 

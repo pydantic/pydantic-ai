@@ -205,7 +205,6 @@ class SessionPlugins(Generic[DepsT]):
         model_settings: Callable[[str], ModelSettings | None] | None = None,
         composer: ComposerAnswerer | None = None,
         settings_overrides: Mapping[str, Mapping[str, JsonValue]] | None = None,
-        session_events: bool = True,
     ) -> None:
         """Join `process`, the plugins every live session of this Pax shares.
 
@@ -215,8 +214,6 @@ class SessionPlugins(Generic[DepsT]):
 
         `enabled=False` lists and loads no plugins at all, without changing anything saved, except those named
         in `kept`, which a host sets after construction, as `pax --web --agent` keeps `web`.
-        `session_events=False` loads and unloads plugins without `session_start` or `session_end`, as
-        `pax acp` does to read their ACP surfaces before any session opens.
 
         `full_screen` is handed to every host; the shell binds it to the live renderer per prompt.
         `conversation`, `status`, `submit_prompt`, `send_input`, `wake`, `can_wake`, `interrupt`, `sessions`,
@@ -235,7 +232,6 @@ class SessionPlugins(Generic[DepsT]):
         self._console = console
         self._commands = commands
         self._session_start = session_start
-        self._session_events = session_events
         self._full_screen = full_screen
         self._conversation = conversation
         self._session_id = session_id
@@ -569,9 +565,8 @@ class SessionPlugins(Generic[DepsT]):
             self._loaded[name] = loaded
             if process:
                 self._process.register_shared(name, loaded=loaded)
-            if self._session_events:
-                with handling(self.live_session):
-                    await loaded.dispatch(self._session_start())
+            with handling(self.live_session):
+                await loaded.dispatch(self._session_start())
         except asyncio.CancelledError:
             await self._failed_load(entry, plugin, loaded)
             raise
@@ -754,7 +749,7 @@ class SessionPlugins(Generic[DepsT]):
     ) -> None:
         """Give a plugin that was built the `session_end` it would get on unload, then drop it."""
         try:
-            if plugin is not None and self._session_events:
+            if plugin is not None:
                 # Its own task keeps the handler's `CancelledError` apart from ours: the former is
                 # reported, the latter propagates. The shield defers scope cancellation until cleanup
                 # finishes; the `checkpoint()` below delivers it.
@@ -802,7 +797,7 @@ class SessionPlugins(Generic[DepsT]):
 
     async def end(self, name: str, loaded: LoadedPlugin[DepsT], *, reason: SessionEndReason) -> None:
         """Fire `session_end` on an unloaded plugin, reporting a failure, unless another session's turn still holds it."""
-        if not self._process.last_end(loaded) or not self._session_events:
+        if not self._process.last_end(loaded):
             return
         try:
             with handling(self.live_session):

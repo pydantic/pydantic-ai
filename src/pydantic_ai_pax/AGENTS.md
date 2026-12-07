@@ -138,6 +138,10 @@ Plugins load and unload while Pax runs. The rules that make that safe:
   `LiveSession`/`LiveSessions` protocols are public: `PLUGINS.md`'s "Several live
   sessions" is their contract, with the six rules every plugin follows. Change them
   as public API, and update that section in the same PR.
+- **`pax acp` loads plugins once more at launch.** ACP fixes its surface at
+  `initialize`, so `open_acp_agent` loads them as a brief session rooted at the
+  launch folder, reads `get_acp_surface()`, and closes it before serving, with the
+  usual `on_session_start`/`on_session_end` pair; each ACP session then loads its own.
 - **A process holds many live sessions; a conversation is live in one.**
   `ClaiProcess.live` (`runtime/live_runtimes.py`) is `host.live`. `create_shell`
   adds each `SessionRuntime` and `SessionRuntime.close` removes it; close a

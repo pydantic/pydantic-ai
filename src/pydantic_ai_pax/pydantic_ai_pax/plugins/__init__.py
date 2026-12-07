@@ -9,7 +9,20 @@ from dataclasses import dataclass, replace
 from datetime import datetime
 from itertools import islice
 from pathlib import Path
-from typing import TYPE_CHECKING, ClassVar, Generic, Literal, Never, Protocol, Self, TypeVar, cast, get_args, get_origin
+from typing import (
+    TYPE_CHECKING,
+    ClassVar,
+    Generic,
+    Literal,
+    Never,
+    Protocol,
+    Self,
+    TypeAlias,
+    TypeVar,
+    cast,
+    get_args,
+    get_origin,
+)
 from uuid import uuid4
 
 from anyio import to_thread
@@ -74,6 +87,8 @@ if TYPE_CHECKING:
 
 __all__ = (
     'COMPLETION_LIMIT',
+    'ACPSurface',
+    'ACPUsageFunc',
     'AccountUsage',
     'Action',
     'AuxiliaryUsage',
@@ -347,25 +362,31 @@ class SidePanel:
     icon: PanelIcon = 'panel'
 
 
+ACPUsageFunc: TypeAlias = Callable[
+    [RunUsage], 'acp_schema.UsageUpdate | None | Awaitable[acp_schema.UsageUpdate | None]'
+]
+"""Builds `pax acp`'s `usage_update` after each turn, sync or async; `None` sends none."""
+
+
 @dataclass(frozen=True, kw_only=True)
 class ACPSurface:
     """What a plugin contributes to `pax acp`; return it from `Plugin.get_acp_surface`.
 
-    `open_acp_agent` reads surfaces from a launch-scoped load (no session events) and composes them in load order
-    with `acp.*` settings; `commands` and `usage` run on the invoking session's own plugin:
+    `open_acp_agent` reads surfaces from a brief launch session and composes them in load order with `acp.*`
+    settings; `commands` and `usage` run on the invoking session's own plugin:
 
     - `tool_presenter`s chain ahead of `default_coding_presenter`.
     - `prompt_capabilities`: explicit `acp.prompt.*` user overrides win; unset keys are OR-merged field-by-field across defaults and every plugin surface.
     - `models`: an explicit `acp.models` user override wins; otherwise the first non-`None` plugin list wins.
     - `commands`: concatenated in load order across all plugin surfaces (duplicate names raise `ValueError`).
-    - `usage`: the first non-`None` value wins.
+    - `usage`: the first non-`None` value wins; it may be async and return `None` to skip a turn.
     """
 
     prompt_capabilities: 'acp_schema.PromptCapabilities | None' = None
     tool_presenter: 'ToolCallPresenter | None' = None
     models: Sequence[str] | None = None
     commands: Sequence[Command] | None = None
-    usage: 'Callable[[RunUsage], acp_schema.UsageUpdate] | None' = None
+    usage: 'ACPUsageFunc | None' = None
 
 
 PluginOrigin = Literal['built-in', 'project', 'drop-in', 'installed']
