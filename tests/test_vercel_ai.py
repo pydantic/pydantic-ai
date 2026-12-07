@@ -5661,7 +5661,10 @@ async def test_adapter_dump_messages():
 
 
 async def test_adapter_dump_messages_when_a_response_reuses_a_tool_call_id():
-    """A `tool_call_id` is unique within a response, not within a conversation, so each call keeps its own result."""
+    """A `tool_call_id` is unique within a response, not within a conversation, so each call keeps its own result.
+
+    Not VCR-backed: this pins local adapter serialization and makes no model request.
+    """
     messages: list[ModelMessage] = [
         ModelRequest(parts=[UserPromptPart(content='first')]),
         ModelResponse(parts=[ToolCallPart(tool_name='lookup', args={'q': 1}, tool_call_id='call_0')]),
@@ -5682,7 +5685,10 @@ async def test_adapter_dump_messages_when_a_response_reuses_a_tool_call_id():
 
 
 async def test_adapter_dump_messages_when_results_span_two_requests():
-    """One response's returns can ride in more than one consecutive request, so the dump keeps all of them."""
+    """One response's returns can ride in more than one consecutive request, so the dump keeps all of them.
+
+    Not VCR-backed: this pins local adapter serialization and makes no model request.
+    """
     messages: list[ModelMessage] = [
         ModelRequest(parts=[UserPromptPart(content='first')]),
         ModelResponse(
