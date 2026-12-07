@@ -31,11 +31,10 @@ flowchart TB
 ## Usage
 
 `KeenableSearch` adds `web_search` and `get_page`, caps what each returns, and
-puts short research guidance in the system prompt. Keenable's endpoints are
-keyless by default, and the capability talks to them over `httpx2` (already a
-dependency of `pydantic-ai-harness`), so nothing extra needs to be installed or
-configured. The examples use an Anthropic model, so set `ANTHROPIC_API_KEY` for
-them.
+adds short research guidance to the system prompt. Keenable's endpoints are
+keyless by default, and the capability uses `httpx2` (already a
+`pydantic-ai-harness` dependency), so nothing extra needs to be installed or
+configured. The examples use an Anthropic model, so set `ANTHROPIC_API_KEY`.
 
 ```python
 from pydantic_ai import Agent
@@ -46,10 +45,10 @@ agent = Agent('anthropic:claude-sonnet-4-6', capabilities=[KeenableSearch()])
 
 The capability adds two tools:
 
-- `web_search(query)`: returns the matching pages with title, URL, and a short
-  excerpt of each. Titles are cut at 300 characters, and a result whose URL is
-  longer than 2,048 characters or has whitespace inside is left out.
-- `get_page(url)`: retrieves one page as markdown.
+- `web_search(query)`: the matching pages, each with title, URL, and a short
+  excerpt. Titles are cut at 300 characters, and a result whose URL is longer
+  than 2,048 characters or has whitespace inside is left out.
+- `get_page(url)`: one page as markdown.
 
 Both return a `ToolReturn` whose `metadata['sources']` lists the URLs and
 titles behind the result, so an application can render citations from

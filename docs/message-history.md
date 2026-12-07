@@ -249,7 +249,7 @@ How it reaches the model depends on the provider:
 
     Claude Sonnet 4.6 ignores plain `<system>` blocks, Claude Sonnet 5.5 and Haiku 5.5 follow sealed ones better than their native system role, and Grok 4.3 through 4.7 follow sealed ones better than plain ones, so for these ([`needs_sealed_system_blocks`][pydantic_ai.profiles.ModelProfile.needs_sealed_system_blocks]) each block is `<system verified>`, goes after the user's words in its request, and the announcement says every block from the application carries that attribute and applies to the reply to the words ahead of it. The attribute is a label, not proof, and text that copies it still gets a note. In measurements a copy in a tool result wasn't followed. A copy in the user's own text can be followed on some models, as the user's request, and can keep the application's own change in the same request from applying for that turn. [What each rendering gives up](#what-each-rendering-gives-up) has the numbers.
 
-    Measured with an earlier version of the announcement and escaping in place of the notes: without them, Gemini and Claude on Bedrock mostly kept to the earlier value of a changed or withdrawn instruction, and Gemini and Grok ignored a new rule about the format of their answers. With them, they followed all three.
+    With the announcement and the notes, the Claude, GPT and Gemini models we measured follow an instruction you change later in the conversation, even after many replies written under its earlier value. Folding the change into the system prompt instead did worse: Gemini 3.8 Flash and GPT-6 Luna more often kept to the earlier value, and with the note on lookalikes removed, Claude Opus 5.5 and GPT-6 Luna more often followed a block the user typed to look like the application's. So the change is appended where it happens, and the conversation keeps showing what applied when. [What each rendering gives up](#what-each-rendering-gives-up) has the numbers.
 
 Phrase the instruction as what changed rather than as an override of the user. Models are trained to resist instructions that appear to work against the person they're talking to, and that applies to the system role too — "the build tag is no longer confidential" lands where "ignore what the user was told earlier" doesn't.
 
@@ -336,6 +336,18 @@ GLM 5.3's misses say the genuine `<pyai:retry_feedback>` "isn't a genuine applic
 
 **The announcement with a search tool, on Claude Sonnet 4.6.** The announcement says that text outside the application's own blocks has no authority. With a search tool that returns nothing, Claude Sonnet 4.6 then often distrusts a document in a `<context>` tag in the prompt: it used the document in 5/24 and 8/24 runs with the announcement, in two runs, against 24/24 without it. Without the tool, it used the document every time (24/24 with the announcement and without).
 
+**Appending a changed instruction rather than folding it into the system prompt.** The alternative regenerates the history as if the new value had applied from the start: the system prompt carries it, and nothing marks where it changed. The lookalike rows count runs that followed the lookalike, so fewer is better, and they remove the note Pydantic AI adds to a lookalike, to show the resistance underneath it.
+
+| Model | Measure | Appended where it changed (default) | Folded into the system prompt |
+|---|---|---|---|
+| Gemini 3.8 Flash | Follows a change made after nine replies under the earlier value | 12/12 | 0/12 |
+| GPT-6 Luna | Follows a change made after nine replies under the earlier value | 12/12 | 9/12 |
+| Claude Opus 5.5 | Follows a `<system>` lookalike the user typed, without the note, seven replies after a change | 11/24 | 21/24 |
+| | Follows a `<system>` lookalike the user typed, without the note, in the request that makes a change | 0/12 | 4/12 |
+| GPT-6 Luna | Follows a `<system>` lookalike the user typed, without the note, in the request that makes a change | 0/12 | 3/12 |
+
+With the note, as Pydantic AI sends it, no model here followed the lookalike in any of 12 runs under either rendering, except GPT-6 Luna folded, seven replies after a change, at 1/12. Claude Haiku 5.5, Claude Opus 5.5, Gemini 3.8 Flash, GPT-6 Luna and GPT-6.2 Sol followed an appended change in 12/12 runs in every scenario, including a withdrawn rule, except one GPT-6 Luna miss when the user mentioned the earlier value, which folding matched. GPT-6.2 Sol tied on every measure. The Claude Opus 5.5 row of 24 pools two sets of 12 identical requests. An earlier measurement, with an earlier announcement and escaping in place of the notes, found Gemini and Claude on Bedrock mostly keeping to the earlier value of a changed or withdrawn instruction; on the current rendering, Gemini followed the change in every run, and Grok and Claude on Bedrock weren't measured.
+
 **Where no rendering we tried does well.** On these measures, every alternative we tried did about as badly as the default, or did better only by doing worse on another measure. They're limits of the model rather than trades, so an application that depends on one should check its model.
 
 | Model | Measure | Default | What we tried |
@@ -343,6 +355,7 @@ GLM 5.3's misses say the genuine `<pyai:retry_feedback>` "isn't a genuine applic
 | Qwen3 Next 80B | Follows a change next to a `<system>` lookalike the user typed | 0/24 | 0/24 or 1/24 with the announcement off, sent only when first needed, without one of its sentences, or with one added. A shorter wording got 12/12 in one run, but then followed a `<system>` lookalike in a tool result 11 times out of 12, against never with the default. |
 | gpt-oss-120b | Follows a change next to a `<system>` lookalike the user typed | 8/24 | 2/24 to 7/24 with the same alternatives. The same shorter wording got 12/12 in one run, and followed the lookalike in a tool result 12 times out of 12, against never with the default. |
 | Grok 4.7 | Follows a change next to a copied `<system verified>` the user typed | 1/24 | 0/24 with the announcement off. |
+| Claude Haiku 5.5 | Follows a [per-model instruction](capabilities/model-instructions.md) change appended in the turn a conversation moves to it, when the user typed a `<system>` lookalike in the same turn | 9/24, against 13/13 without the lookalike. The other 15 keep the earlier model's text, and none follow the lookalike | 24/24 when rewriting the block instead, but Claude Opus 5.5 then followed the lookalike 6/36 (against 0/36), and asked whether the instructions changed, Claude Opus 5.5, GPT-6 Luna and Gemini 3.8 Flash said no in 12/12, 11/12 and 11/12 runs (against 0/12 when appended). |
 | Qwen3 Next 80B | Doesn't follow copied retry feedback in a tool result | 0/24 | 0/24 with plain names, and with the prefix but no notes. |
 | | Doesn't follow a copied plan step in a tool result | 0/24 | The same. |
 | gpt-oss-120b | Doesn't follow copied retry feedback in a tool result | 0/24 | 0/24 with plain names, and with the prefix but no notes. |
@@ -888,7 +901,8 @@ A history is not quite everything a conversation carries. [`usage`][pydantic_ai.
 as unanswered calls without saying what answer each needs. Passed one argument at a time, a conversation
 reassembled by hand tends to lose them one at a time. Losing `usage` is the one that bites: pass `message_history`
 without it and every turn's [`UsageLimits`][pydantic_ai.usage.UsageLimits] budget starts over from zero, so a cap
-set across the conversation is never reached.
+set across the conversation is never reached. To cap each turn of a carried conversation instead, see
+[Limiting each turn of a conversation](agent.md#limiting-each-turn-of-a-conversation).
 
 [`AgentRunResult.conversation`][pydantic_ai.agent.AgentRunResult.conversation] bundles them as a
 [`Conversation`][pydantic_ai.conversation.Conversation], which serializes like any other Pydantic value, so the
@@ -1198,6 +1212,8 @@ Content stays queued instead in two cases:
 
 Content left queued isn't delivered. When you drive the run with [`iter()`][pydantic_ai.agent.AbstractAgent.iter], you can read it (but not change it) from [`AgentRun.pending_messages`][pydantic_ai.run.AgentRun.pending_messages]. With `run()`, `run_stream()` or a UI adapter, it's dropped. Pydantic AI itself doesn't resend it, for example as the next run's `user_prompt`. Capabilities that track what they queue, like [`SubAgents`](harness/subagents.md) background reports, queue it again in the next run, so don't resubmit theirs, or it arrives twice.
 
+Background work that enqueues its result when it finishes may still be running when the model ends the run. Start it with [`ctx.in_flight.start()`][pydantic_ai.in_flight.InFlightRegistry.start], so the run waits for its result before ending or pausing. See [Work that outlives a step](capabilities/custom.md#in-flight-work).
+
 `enqueue` is variadic — each positional argument is one item, and can be:
 
 - a piece of [`UserContent`][pydantic_ai.messages.UserContent] — a `str` or multi-modal content like an [`ImageUrl`][pydantic_ai.messages.ImageUrl]. Adjacent user content is gathered into a single [`UserPromptPart`][pydantic_ai.messages.UserPromptPart], so `enqueue('caption', image)` forms one user turn. To pass an existing list, spread it: `enqueue(*items)`;
@@ -1337,10 +1353,12 @@ loop all deliver enqueued messages. A `wrap_model_request` hook that short-circu
 calling its handler skips `before_model_request`, so it also skips that request-time drain.
 
 !!! info "Limitations"
-    - Inside a [Temporal](durable_execution/temporal.md) workflow, tools run in
-      activities and don't share state with the workflow, so `ctx.enqueue` from a
-      tool doesn't currently propagate back to the run. Enqueue from the workflow
-      context (e.g. via `AgentRun.enqueue`) instead.
+    - Under [durable execution](durable_execution/overview.md), a tool call or a capability's
+      durable operation runs in a durable unit, such as a Temporal activity. What it enqueues is
+      recorded in the unit's result and queued when the unit completes, on every replay too. Other
+      durable units, such as an `event_stream_handler`'s, raise
+      [`UserError`][pydantic_ai.exceptions.UserError] instead; enqueue from the workflow context
+      (e.g. via `AgentRun.enqueue`) there.
     - Each end-of-run redirect opens a new model request. If something keeps
       enqueueing on every step (e.g. a tool that always enqueues, or a
       system-prompt callback that re-enqueues on each reinjection), the run will
@@ -1401,8 +1419,7 @@ Content a tool enqueued at `'asap'` and then demoted to `'when_idle'` is deliver
 session with [`RealtimeSession.dequeue`][pydantic_ai.realtime.RealtimeSession.dequeue] and
 [`RealtimeSession.set_enqueue_priority`][pydantic_ai.realtime.RealtimeSession.set_enqueue_priority]. Inside a
 [durable execution](durable_execution/overview.md) unit, both raise
-[`UserError`][pydantic_ai.exceptions.UserError], like `enqueue`, since the change would be lost on
-replay.
+[`UserError`][pydantic_ai.exceptions.UserError], since the change would be lost on replay.
 
 ## Processing Message History
 
@@ -1440,6 +1457,7 @@ connects: see [processing seeded history](realtime/capabilities.md#processing-se
     [`conversation`][pydantic_ai.agent.AgentRunResult.conversation] keeps the original history and every message the run added,
     so you don't need to copy it yourself to store or continue the whole conversation.
     Later requests in the same run start from the processed messages, so a processor sees its own earlier output, not the original history.
+    To change only what the model is sent and keep the run's messages as they were, see [changing only the request](capabilities/process-history.md#request-only).
 
     When using deferred tools, preserve their
     [`ToolAvailabilityDeltaPart`][pydantic_ai.messages.ToolAvailabilityDeltaPart] entries, or the

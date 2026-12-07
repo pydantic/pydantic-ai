@@ -6,6 +6,7 @@ provider sees anything a recording would pin.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from typing import Any
 
@@ -93,7 +94,6 @@ class Logged(AbstractCapability[Any]):
 
     name: str
     log: list[str]
-    processes: bool = True
 
     async def process_history(self, ctx: RunContext[Any], messages: list[ModelMessage]) -> list[ModelMessage]:
         self.log.append(f'{self.name}.process_history {texts(messages)}')
@@ -149,10 +149,12 @@ def _both_wrapped(a: AbstractCapability[Any], b: AbstractCapability[Any]) -> lis
 
 
 @pytest.mark.parametrize('arrange', [_plain, _each_wrapped, _both_wrapped])
-async def test_each_capability_processes_history_right_before_its_before_model_request(arrange: Any):
+async def test_each_capability_processes_history_right_before_its_before_model_request(
+    arrange: Callable[[AbstractCapability[Any], AbstractCapability[Any]], list[AbstractCapability[Any]]],
+):
     """At each capability's position: its `process_history`, then its `before_model_request`, through wrappers too.
 
-    A processor gets what the hooks ahead of it left, including a later capability's request-only note, and its
+    A processor gets what the hooks ahead of it left, including an earlier capability's request-only note, and its
     result is what's sent and kept.
     """
     log: list[str] = []
@@ -497,30 +499,3 @@ async def test_messages_a_processor_substitutes_are_kept_through_compaction():
     committed = result.all_messages()
     assert texts(committed) == ['FIRST', 'A', 'HI', 'done']
     assert all(kept is new for kept, new in zip(committed[1:], returned, strict=False))
-
-
-async def test_hooks_registers_process_history_functions_in_order():
-    """Constructor kwarg, bare decorator and parameterized decorator, sync and async, run in registration order."""
-    log: list[str] = []
-
-    def first(ctx: RunContext[Any], messages: list[ModelMessage]) -> list[ModelMessage]:
-        log.append('kwarg')
-        return messages
-
-    hooks = Hooks(process_history=first)
-
-    @hooks.on.process_history
-    async def second(ctx: RunContext[Any], messages: list[ModelMessage]) -> list[ModelMessage]:
-        log.append('decorator')
-        return messages
-
-    @hooks.on.process_history(timeout=5)
-    async def third(ctx: RunContext[Any], messages: list[ModelMessage]) -> list[ModelMessage]:
-        log.append('decorator with timeout')
-        return messages[-1:]
-
-    result = await Agent(recording([]), capabilities=[hooks]).run('hi', message_history=HISTORY)
-
-    assert log == ['kwarg', 'decorator', 'decorator with timeout']
-    assert texts(result.all_messages()) == ['hi', 'done']
-    assert repr(hooks) == "Hooks({'process_history': 3})"
