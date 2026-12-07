@@ -30,6 +30,7 @@ from pydantic_ai.capabilities import (
     AbstractCapability,
     AgentNode,
     Capability,
+    CapabilityOrdering,
     Hooks,
     NodeResult,
     SetToolMetadata,
@@ -2018,6 +2019,45 @@ The user wants you to delete X.\
         with pytest.raises(FatalBackgroundError):
             await asyncio.wait_for(agent.run('go'), timeout=5)
         await asyncio.wait_for(slow_cancelled.wait(), timeout=5)
+
+    async def test_call_cancelled_before_it_runs_releases_its_tool_call_reservation(self) -> None:
+        """A background call whose task is cancelled before it first runs doesn't leave `tool_calls` over-counted."""
+
+        @dataclass
+        class CancelRightAway(AbstractCapability[None]):
+            """Wraps `BackgroundTools` and cancels the call's work as soon as it is started, before its task runs."""
+
+            def get_ordering(self) -> CapabilityOrdering:
+                return CapabilityOrdering(wraps=[BackgroundTools])
+
+            async def wrap_tool_execute(
+                self,
+                ctx: RunContext[None],
+                *,
+                call: ToolCallPart,
+                tool_def: ToolDefinition,
+                args: dict[str, Any],
+                handler: WrapToolExecuteHandler,
+            ) -> Any:
+                reply = await handler(args)
+                [work] = ctx.in_flight.live(kind='background_tool')
+                work.cancel()
+                return reply
+
+        ran = False
+        agent = Agent(_model_calling('slow'), capabilities=[BackgroundTools(), CancelRightAway()])
+
+        @agent.tool_plain(metadata={'background': True})
+        async def slow() -> str:
+            nonlocal ran
+            ran = True  # pragma: no cover -- the task is cancelled before it first runs
+            return 'unreachable'  # pragma: no cover
+
+        async with agent.iter('go') as run:
+            async for _ in run:
+                pass
+        assert not ran
+        assert run.usage.tool_calls == 0
 
     async def test_call_the_model_did_not_make_still_runs_in_the_background(self) -> None:
         """A call a capability builds and runs itself isn't in the response, and still runs in the background."""
