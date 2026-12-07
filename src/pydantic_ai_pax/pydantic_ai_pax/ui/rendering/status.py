@@ -75,6 +75,8 @@ class Status:
     updates: Callable[[], str] = lambda: ''
     live: Callable[[], str] = lambda: ''
     queued: Callable[[], int] = lambda: 0
+    queued_at: Callable[[], float | None] = lambda: None
+    """When the oldest queued input was entered; its wait shows in whole minutes once it reaches one."""
     _text_response: ModelResponse | None = field(default=None, init=False, repr=False)
     _streamed_text: bool = field(default=False, init=False, repr=False)
     model: str = 'agent default'
@@ -241,7 +243,10 @@ class Status:
             if self.last_text_at is not None
             else ''
         )
-        queued = self.queued()
+        count = self.queued()
+        queued = f'queued: {count}' if count else ''
+        if queued and (queued_at := self.queued_at()) is not None and (waited := self.clock() - queued_at) >= 60:
+            queued += f', oldest waiting {format_duration(waited // 60 * 60)}'
         # A POSIX path can contain terminal controls; sanitize it on every painter.
         path = _short_path(terminal_text(shown.workspace, keep=''))
         folder = f'…/{PurePath(path).name}'
@@ -263,7 +268,7 @@ class Status:
             'plugins': self._plugin_fragments(),
             'updates': [(theme.MUTED, self.updates())],
             'live': [(theme.MUTED, self.live())],
-            'queued': [(theme.MUTED, f'queued: {queued}' if queued else '')],
+            'queued': [(theme.MUTED, queued)],
             'assistant_age': [(theme.MUTED, age)],
             'permissions': _permission_fragments(self.permissions(), plan_mode=self.plan_mode()),
         }, shorter

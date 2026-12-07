@@ -1542,7 +1542,7 @@ slash commands labeled `Command:`; in next-checkpoint mode they read
 execution order and disappear as each submission starts. Long or multiline messages
 have a single-line preview; large queues show a `+N more queued` summary to leave
 room for the editor. The original message text is unchanged. The footer also shows
-the number waiting when the `queued` footer field is visible, excluding the entry held for editing. Press F4 for visible
+the number waiting when the `queued` footer field is visible, excluding the entry held for editing, and, once the oldest has waited a minute, how long (`queued: 3, oldest waiting 21m`). Press F4 for visible
 **Edit**, **Remove**, **Steer**, and **Delivery** controls.
 Up/Down chooses an entry; `e` edits, `d` removes, `s` steers, and Esc closes without
 interrupting. Any other key closes the panel and acts as it would without it, so typing keeps its letters. Edit shows **Editing - won't send while you edit it**.
@@ -2143,7 +2143,7 @@ Every field is independently selectable and reorderable:
 | `plugins` | All plugin status fragments as one group, in registration order; hidden when empty |
 | `updates` | Available-update notice; hidden when none is available |
 | `live` | Live-session indicator; hidden with only one live session |
-| `queued` | Queued-input count; hidden when zero |
+| `queued` | Queued-input count and, after a minute, the oldest's wait; hidden when zero |
 | `assistant_age` | Time since the main assistant last emitted nonempty text; hidden until text exists, and off by default |
 
 Reordering preserves each field's colours and conditional visibility. Plugin
