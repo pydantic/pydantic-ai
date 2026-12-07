@@ -962,6 +962,9 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
     # Bumped by each tools `list_changed` notification, so a `tools/list` response that was in flight
     # when it arrived isn't cached.
     _tools_cache_generation: int = 0
+    # Same guard for the resource and prompt listings, bumped by their matching `list_changed` notifications.
+    _resources_cache_generation: int = 0
+    _prompts_cache_generation: int = 0
     # The tool list given as `tools=`: `get_tools` builds from it without connecting, and the session opens at
     # the first request that needs it. Defaulted at class level for the same reason as `_client_source`.
     _kept_tools: list[mcp_types.Tool] | None = None
@@ -1410,9 +1413,11 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
         self._cached_tools = None
 
     def _invalidate_resources_cache(self) -> None:
+        self._resources_cache_generation += 1
         self._cached_resources = None
 
     def _invalidate_prompts_cache(self) -> None:
+        self._prompts_cache_generation += 1
         self._cached_prompts = None
 
     def _server_metadata(
@@ -1868,12 +1873,14 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
         async with self._connected():
             if not self.capabilities.prompts:
                 return []
+            generation = self._prompts_cache_generation
             try:
                 mcp_prompts = await self.client.list_prompts()
             except McpError as e:
                 raise MCPError.from_mcp_sdk(e) from e
             prompts = [Prompt.from_mcp_sdk(p) for p in mcp_prompts]
-            if self.cache_prompts:
+            # A `list_changed` notification that arrived while the request was in flight makes this list stale.
+            if self.cache_prompts and generation == self._prompts_cache_generation:
                 self._cached_prompts = prompts
             return prompts
 
@@ -1923,12 +1930,14 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
         async with self._connected():
             if not self.capabilities.resources:
                 return []
+            generation = self._resources_cache_generation
             try:
                 mcp_resources = await self.client.list_resources()
             except McpError as e:
                 raise MCPError.from_mcp_sdk(e) from e
             resources = [Resource.from_mcp_sdk(r) for r in mcp_resources]
-            if self.cache_resources:
+            # A `list_changed` notification that arrived while the request was in flight makes this list stale.
+            if self.cache_resources and generation == self._resources_cache_generation:
                 self._cached_resources = resources
             return resources
 

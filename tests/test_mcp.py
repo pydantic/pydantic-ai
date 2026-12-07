@@ -98,7 +98,8 @@ with try_import() as imports_successful:
     )
     from fastmcp.client.transports.config import MCPConfigTransport
     from fastmcp.exceptions import McpError, ToolError
-    from fastmcp.prompts import Message
+    from fastmcp.prompts import Message, Prompt as FastMCPPrompt
+    from fastmcp.resources import Resource as FastMCPResource
     from fastmcp.server.dependencies import get_http_request
     from fastmcp.server.middleware import CallNext, Middleware, MiddlewareContext
     from fastmcp.tools import Tool as FastMCPTool
@@ -1323,6 +1324,129 @@ class TestMCPToolsetIntegration:
             assert in_flight == [['add_tool']]
 
             assert [tool.name for tool in await toolset.list_tools()] == ['add_tool', 'added_tool']
+
+    async def test_prompts_list_changed_during_list_prompts_is_not_lost(self):
+        """A prompts `list_changed` notification that arrives while `prompts/list` is in flight isn't lost.
+
+        The response was produced before the change, so caching it would keep the old prompt list until
+        the next notification. The in-flight caller still gets that response, and the next `list_prompts()`
+        fetches the changed list.
+        """
+        server: FastMCP[None] = FastMCP('list_changed_prompts_server')
+        list_produced = anyio.Event()
+        release_list = anyio.Event()
+
+        class HoldListPrompts(Middleware):
+            async def on_list_prompts(
+                self,
+                context: MiddlewareContext[mcp_types.ListPromptsRequest],
+                call_next: CallNext[mcp_types.ListPromptsRequest, Sequence[FastMCPPrompt]],
+            ) -> Sequence[FastMCPPrompt]:
+                prompts = await call_next(context)
+                # Hold only the first listing: the server also lists its prompts to handle the tool call below.
+                if not list_produced.is_set():
+                    list_produced.set()
+                    await release_list.wait()
+                return prompts
+
+        server.add_middleware(HoldListPrompts())
+
+        @server.prompt
+        def initial_prompt() -> str:
+            return 'initial'
+
+        @server.tool()
+        async def add_prompt(ctx: Context) -> str:
+            @server.prompt
+            async def added_prompt() -> str:
+                """Added while the first listing is in flight."""
+                return 'added'
+
+            await ctx.send_notification(mcp_types.PromptListChangedNotification())
+            return 'done'
+
+        toolset = MCPToolset(server)
+        in_flight: list[list[str]] = []
+
+        async def list_prompts_in_flight() -> None:
+            in_flight.append([prompt.name for prompt in await toolset.list_prompts()])
+
+        async with toolset:
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(list_prompts_in_flight)
+                try:
+                    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                        await list_produced.wait()
+                    assert await toolset.direct_call_tool('add_prompt', {}) == 'done'
+                finally:
+                    # Unblock the held listing even when the test fails, so the task group can drain.
+                    release_list.set()
+            assert in_flight == [['initial_prompt']]
+
+            assert [prompt.name for prompt in await toolset.list_prompts()] == ['initial_prompt', 'added_prompt']
+
+    async def test_resources_list_changed_during_list_resources_is_not_lost(self):
+        """A resources `list_changed` notification that arrives while `resources/list` is in flight isn't lost.
+
+        The response was produced before the change, so caching it would keep the old resource list until
+        the next notification. The in-flight caller still gets that response, and the next `list_resources()`
+        fetches the changed list.
+        """
+        server: FastMCP[None] = FastMCP('list_changed_resources_server')
+        list_produced = anyio.Event()
+        release_list = anyio.Event()
+
+        class HoldListResources(Middleware):
+            async def on_list_resources(
+                self,
+                context: MiddlewareContext[mcp_types.ListResourcesRequest],
+                call_next: CallNext[mcp_types.ListResourcesRequest, Sequence[FastMCPResource]],
+            ) -> Sequence[FastMCPResource]:
+                resources = await call_next(context)
+                # Hold only the first listing: the server also lists its resources to handle the tool call below.
+                if not list_produced.is_set():
+                    list_produced.set()
+                    await release_list.wait()
+                return resources
+
+        server.add_middleware(HoldListResources())
+
+        @server.resource('memory://initial_resource')
+        async def initial_resource() -> str:
+            return 'initial content'
+
+        @server.tool()
+        async def add_resource(ctx: Context) -> str:
+            @server.resource('memory://added_resource')
+            async def added_resource() -> str:
+                """Added while the first listing is in flight."""
+                return 'added content'
+
+            await ctx.send_notification(mcp_types.ResourceListChangedNotification())
+            return 'done'
+
+        toolset = MCPToolset(server)
+        in_flight: list[list[str]] = []
+
+        async def list_resources_in_flight() -> None:
+            in_flight.append([resource.name for resource in await toolset.list_resources()])
+
+        async with toolset:
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(list_resources_in_flight)
+                try:
+                    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                        await list_produced.wait()
+                    assert await toolset.direct_call_tool('add_resource', {}) == 'done'
+                finally:
+                    # Unblock the held listing even when the test fails, so the task group can drain.
+                    release_list.set()
+            assert in_flight == [['initial_resource']]
+
+            assert [resource.name for resource in await toolset.list_resources()] == [
+                'initial_resource',
+                'added_resource',
+            ]
 
     async def test_get_tools_hides_app_only_tools(self, run_context: RunContext):
         """MCP Apps (SEP-1865) tools whose `_meta.ui.visibility` leaves out `"model"` are hidden from the model."""
