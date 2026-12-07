@@ -12,7 +12,7 @@ import difflib
 import inspect
 import unicodedata
 from collections.abc import Awaitable, Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Literal, TypeGuard
 
 from pydantic import BaseModel, ValidationError
@@ -288,7 +288,10 @@ def _strip_interactive(capability: AbstractCapability[AgentDepsT]) -> AbstractCa
         if _is_approval_handler(cap) or _is_ask_user(cap):
             return None
         if isinstance(cap, DynamicCapability):
-            return DynamicCapability(_filter_callable_capability(cap.capability_func))
+            authority = cap._effective_authority  # pyright: ignore[reportPrivateUsage]
+            return replace(cap, capability_func=_filter_callable_capability(cap.capability_func)).with_authority(
+                authority
+            )
         return cap
 
     return capability.visit_and_replace(visit)
