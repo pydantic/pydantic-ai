@@ -517,7 +517,7 @@ async def test_auto_asks_the_runs_model_before_the_user(command: str, answer: st
             return ModelResponse(parts=[ToolCallPart('run_command', {'command': command})])
         return ModelResponse(parts=[TextPart('done')])
 
-    def run_command(command: str) -> str:
+    def run_command(command: str, timeout: float | None = None) -> str:
         ran.append(command)
         return 'ran'
 

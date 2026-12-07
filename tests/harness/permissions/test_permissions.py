@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from pathlib import Path
 
 import pytest
@@ -874,6 +874,7 @@ async def _decisions(
     *calls: tuple[str, Mapping[str, object]],
     include_content: bool = False,
     person: _Person | None = None,
+    review: Callable[[RunContext[None], ToolCallPart], Awaitable[bool]] | None = None,
 ) -> list[dict[str, object]]:
     """Run `calls` with core instrumentation on, and return the `permissions.*` attributes of each tool span."""
     exporter = InMemorySpanExporter()
@@ -886,7 +887,7 @@ async def _decisions(
         deps_type=type(None),
         output_type=[str, DeferredToolRequests],
         tools=[_SHELL_TOOL, Tool(_lookup, name='lookup')],
-        capabilities=[Instrumentation(settings), Permissions(mode, rules=rules), *handler],
+        capabilities=[Instrumentation(settings), Permissions(mode, rules=rules, review=review), *handler],
     )
     await agent.run('go', conversation_id='c')
     return [
@@ -897,6 +898,14 @@ async def _decisions(
 
 
 class TestPermissionsTelemetry:
+    async def test_a_reviewed_call_records_the_review_without_a_reason(self) -> None:
+        async def review(ctx: RunContext[None], part: ToolCallPart) -> bool:
+            return True
+
+        assert await _decisions(
+            [], 'auto', ('run_command', {'command': 'ls'}), include_content=True, review=review
+        ) == [{'permissions.decision': 'allow', 'permissions.source': 'reviewed', 'permissions.mode': 'auto'}]
+
     @pytest.mark.parametrize('include_content', [False, True])
     async def test_a_denied_call_records_the_decision_and_the_reason_only_with_content(
         self, include_content: bool
@@ -1090,6 +1099,23 @@ class TestPermissionsReview:
 
         assert isinstance(output, DeferredToolRequests)
         assert [part.tool_name for part in output.approvals] == ['change']
+
+    async def test_a_shell_command_with_defaults_the_model_left_out_is_reviewed_and_runs(self, tmp_path: Path) -> None:
+        reviewed: list[object] = []
+
+        async def review(ctx: RunContext[None], part: ToolCallPart) -> bool:
+            reviewed.append(part.args)
+            return True
+
+        agent = Agent[None, 'str | DeferredToolRequests'](
+            _calls(('run_command', {'command': 'echo hi'})),
+            deps_type=type(None),
+            output_type=[str, DeferredToolRequests],
+            capabilities=[LocalWorkspace(tmp_path), Shell(denied_commands=[]), Permissions('auto', review=review)],
+        )
+
+        assert 'hi' in str((await agent.run('go')).output)
+        assert reviewed == [{'command': 'echo hi'}]
 
     async def test_a_command_the_review_does_not_clear_goes_to_the_person(self, tmp_path: Path) -> None:
         async def review(ctx: RunContext[None], part: ToolCallPart) -> bool:

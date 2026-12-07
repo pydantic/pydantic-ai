@@ -260,12 +260,10 @@ class Permissions(AbstractCapability[AgentDepsT]):
             decision.verdict == 'ask'
             and decision.review
             and self.review is not None
-            # A call whose arguments validation or a hook changed goes to the person: the review would otherwise
-            # judge arguments other than those that run, or send ones the model never saw.
-            and call.args_as_dict() == args
+            and _as_sent(call, tool_def, args)
             and await self.review(ctx, call)
         ):
-            decision = decision._replace(verdict='allow', source='reviewed')
+            decision = decision._replace(verdict='allow', source='reviewed', reason=None)
         _trace(ctx, mode, decision)
         if decision.verdict == 'allow':
             return args
@@ -372,6 +370,22 @@ class Permissions(AbstractCapability[AgentDepsT]):
                 reason=f'{label} mode asks before commands that delete, push, install, or reach the network.',
             )
         return None
+
+
+_NO_DEFAULT = object()
+
+
+def _as_sent(call: ToolCallPart, tool_def: ToolDefinition, args: dict[str, Any]) -> bool:
+    """Whether `args` are the model's own arguments plus parameter defaults, so a review of `call` judges what runs.
+
+    A call whose arguments validation coerced or a hook changed is not, and goes to the person unreviewed.
+    """
+    sent = call.args_as_dict()
+    properties: dict[str, Any] = tool_def.parameters_json_schema.get('properties', {})
+    return sent.keys() <= args.keys() and all(
+        value == sent[key] if key in sent else value == properties.get(key, {}).get('default', _NO_DEFAULT)
+        for key, value in args.items()
+    )
 
 
 def _subject(
