@@ -432,7 +432,7 @@ def _check_reset(merged: ResetCompaction[None]) -> None:
 def _reset_compaction(_: Path) -> list[AbstractCapability[None]]:
     # The reset requires the `WorkLog` it points the model at to be registered on the agent.
     work_log = WorkLog[None](InMemoryWorkLogStore())
-    return [work_log, ResetCompaction[None](work_log, max_messages=6, keep_messages=2)]
+    return [work_log, ResetCompaction[None](work_log, keep_messages=2)]
 
 
 def _check_tool_output_limits(merged: ToolOutputLimits[None]) -> None:
@@ -700,23 +700,23 @@ CASES: dict[str, CapabilityCase] = {
         Combines(
             'two would each judge every step, the second judging what the first already compacted',
             lambda: (
-                RelevanceCompaction[None](TestModel(), max_tokens=50, keep_tokens=3),
-                RelevanceCompaction[None](TestModel(), max_tokens=50, keep_tokens=7),
+                RelevanceCompaction[None](TestModel(), keep_tokens=3),
+                RelevanceCompaction[None](TestModel(), keep_tokens=7),
             ),
             _check_relevance,
         ),
-        build=lambda _: RelevanceCompaction(TestModel(), max_tokens=20, keep_tokens=1),
+        build=lambda _: RelevanceCompaction(TestModel(), keep_tokens=1),
     ),
     'SummarizingCompaction': CapabilityCase(
         Combines(
             'two would each make a model call, the second summarizing the first summary',
             lambda: (
-                SummarizingCompaction[None](max_messages=50, keep_messages=3),
-                SummarizingCompaction[None](max_messages=50, keep_messages=7),
+                SummarizingCompaction[None](keep_messages=3),
+                SummarizingCompaction[None](keep_messages=7),
             ),
             _check_summarizing,
         ),
-        build=lambda _: SummarizingCompaction(TestModel(), max_messages=6, keep_messages=2),
+        build=lambda _: SummarizingCompaction(TestModel(), keep_messages=2),
     ),
     'ComputerUse': CapabilityCase(
         Combines(
@@ -741,19 +741,22 @@ CASES: dict[str, CapabilityCase] = {
     ),
     'CompactOnRequest': CapabilityCase(
         Combines(
-            'one `compact_context` tool per agent, and two strategies for one request would compact twice',
-            lambda: (
-                CompactOnRequest[None](SlidingWindowCompaction[None](max_messages=1), max_per_run=1),
-                CompactOnRequest[None](SlidingWindowCompaction[None](max_messages=1), max_per_run=2),
-            ),
+            'one `compact_context` tool per agent, which requests compaction once per call',
+            lambda: (CompactOnRequest[None](max_per_run=1), CompactOnRequest[None](max_per_run=2)),
             _check_compact_on_request,
         ),
-        build=lambda _: CompactOnRequest(SlidingWindowCompaction(max_messages=1, keep_messages=2)),
+        build=lambda _: CompactOnRequest(),
         calls=Calls(
-            (('compact_context', {}),),
-            lambda _: CompactOnRequest(SlidingWindowCompaction(max_messages=1, keep_messages=2)),
-            # Temporal refuses its per-run toolset (`DURABLE_TEMPORAL` exempts it), so it records nothing there.
-            durable_steps=DurableSteps(dbos=('capability__compact_on_request.compact',)),
+            (('compact_context', {'focus': 'the plan'}),),
+            # It only requests compaction: the agent's summarizer compacts, in the run's own compaction step.
+            lambda _: [
+                SummarizingCompaction(TestModel(custom_output_text='summary'), keep_messages=2),
+                CompactOnRequest(),
+            ],
+            durable_steps=DurableSteps(
+                dbos=('capability__summarizing_compaction.summarize',),
+                temporal=('toolset__compact_on_request__call_tool', 'capability__summarizing_compaction__summarize'),
+            ),
             moves_cache_prefix=COMPACTION_REWRITES_HISTORY,
         ),
     ),
@@ -975,7 +978,7 @@ CASES: dict[str, CapabilityCase] = {
     ),
     'ClearToolResults': CapabilityCase(
         Anonymous('several form an escalation ladder, like `TieredCompaction` tiers'),
-        build=lambda _: ClearToolResults(max_messages=6, keep_pairs=1),
+        build=lambda _: ClearToolResults(keep_pairs=1),
     ),
     'DenyUnanswered': CapabilityCase(Anonymous('a second instance would deny what the first already denied')),
     'DeduplicateFileReads': CapabilityCase(
@@ -997,7 +1000,7 @@ CASES: dict[str, CapabilityCase] = {
     ),
     'FallbackCompaction': CapabilityCase(
         Anonymous('drives a fallback chain; several independent chains compose'),
-        build=lambda _: FallbackCompaction(fallback_chain=[SlidingWindowCompaction(max_messages=6, keep_messages=2)]),
+        build=lambda _: FallbackCompaction(fallback_chain=[SlidingWindowCompaction(keep_messages=2)]),
     ),
     'InputGuardrail': CapabilityCase(
         Anonymous('several guards is the design'),
@@ -1087,8 +1090,8 @@ CASES: dict[str, CapabilityCase] = {
         Combines(
             'two would each clear the history, the second clearing what the first just kept',
             lambda: (
-                ResetCompaction[None](WorkLog[None](InMemoryWorkLogStore()), max_messages=50, keep_messages=3),
-                ResetCompaction[None](WorkLog[None](InMemoryWorkLogStore()), max_messages=50, keep_messages=7),
+                ResetCompaction[None](WorkLog[None](InMemoryWorkLogStore()), keep_messages=3),
+                ResetCompaction[None](WorkLog[None](InMemoryWorkLogStore()), keep_messages=7),
             ),
             _check_reset,
             # The reset requires the `WorkLog` it names to be registered beside it.
@@ -1098,7 +1101,7 @@ CASES: dict[str, CapabilityCase] = {
     ),
     'SlidingWindowCompaction': CapabilityCase(
         Anonymous('composes as a tier under `TieredCompaction`'),
-        build=lambda _: SlidingWindowCompaction(max_messages=6, keep_messages=2),
+        build=lambda _: SlidingWindowCompaction(keep_messages=2),
     ),
     'GoogleWorkspace': CapabilityCase(
         Anonymous('one per set of products, and `services` is what names it'),
@@ -1115,7 +1118,7 @@ CASES: dict[str, CapabilityCase] = {
     ),
     'TieredCompaction': CapabilityCase(
         Anonymous('drives other strategies; one per tier list'),
-        build=lambda _: TieredCompaction(tiers=[ClearToolResults(max_messages=6, keep_pairs=1)], target_tokens=10),
+        build=lambda _: TieredCompaction(tiers=[ClearToolResults(keep_pairs=1)], target_tokens=10),
     ),
     'WarnNearLimits': CapabilityCase(
         Anonymous('a passive observer; several thresholds compose'),

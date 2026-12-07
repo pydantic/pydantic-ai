@@ -1,4 +1,9 @@
-"""Under Temporal, failed summary operations still arrive as `ActivityError` (#12291), so automatic recovery cannot catch them yet."""
+"""Harness compaction under Temporal.
+
+Failed summary operations still arrive as `ActivityError` (#12291), so automatic recovery cannot catch them yet. A
+compaction the model requests with `CompactOnRequest` runs in workflow code, where `SummarizingCompaction` can read the
+run's capabilities (#16016).
+"""
 
 from __future__ import annotations
 
@@ -8,8 +13,17 @@ from uuid import uuid4
 import pytest
 
 from pydantic_ai import Agent
+from pydantic_ai.capabilities import CompactionThreshold
 from pydantic_ai.exceptions import ModelAPIError, UnexpectedModelBehavior
-from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, TextPart, UserPromptPart
+from pydantic_ai.messages import (
+    ModelMessage,
+    ModelRequest,
+    ModelResponse,
+    TextPart,
+    ToolCallPart,
+    ToolReturnPart,
+    UserPromptPart,
+)
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 
 pytest.importorskip('temporalio')
@@ -23,7 +37,7 @@ from temporalio.worker import Worker
 from temporalio.worker.workflow_sandbox import SandboxedWorkflowRunner, SandboxRestrictions
 
 from pydantic_ai.durable_exec.temporal import PydanticAIPlugin, PydanticAIWorkflow, TemporalDurability
-from pydantic_ai_harness.compaction import SummarizingCompaction
+from pydantic_ai_harness.compaction import CompactOnRequest, SummarizingCompaction
 from tests.harness._temporal import ignore_source_reads_left_open, skip_temporal_sandbox_on_314
 from tests.temporal_utils import temporal_dev_server_cache_dir
 
@@ -49,9 +63,8 @@ agent = Agent(
     FunctionModel(_answer),
     name='failed_summary',
     capabilities=[
-        SummarizingCompaction(
-            model=FunctionModel(_summary), max_messages=1, keep_messages=1, preserve_first_user_message=False
-        ),
+        CompactionThreshold(tokens=1),
+        SummarizingCompaction(model=FunctionModel(_summary), keep_messages=1),
         TemporalDurability(
             activity_config={
                 'start_to_close_timeout': timedelta(seconds=10),
@@ -99,3 +112,58 @@ async def test_temporal_summary_failures_still_propagate_as_activity_errors() ->
                 assert isinstance(caught.value.cause, ActivityError)
                 assert isinstance(caught.value.cause.cause, ApplicationError)
                 assert caught.value.cause.cause.type == error_type
+
+
+def _requested_summary(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    return ModelResponse(parts=[TextPart('the summary')])
+
+
+def _request_compaction(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    if any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts):
+        return ModelResponse(parts=[TextPart('done')])
+    return ModelResponse(parts=[ToolCallPart('compact_context', {'focus': 'the plan'}, tool_call_id='c1')])
+
+
+requesting_agent = Agent(
+    FunctionModel(_request_compaction),
+    name='requested_compaction',
+    capabilities=[
+        # `receipts=True` reads the run's capabilities, which an activity's context doesn't carry (#16016).
+        SummarizingCompaction(model=FunctionModel(_requested_summary), keep_messages=2, receipts=True),
+        CompactOnRequest(),
+        TemporalDurability(activity_config={'start_to_close_timeout': timedelta(seconds=10)}),
+    ],
+)
+
+
+@workflow.defn
+class RequestedCompactionWorkflow(PydanticAIWorkflow):
+    __pydantic_ai_agents__ = [requesting_agent]
+
+    @workflow.run
+    async def run(self) -> list[str]:
+        history: list[ModelMessage] = [
+            ModelRequest(parts=[UserPromptPart('explore')]),
+            ModelResponse(parts=[TextPart('explored the repository ' * 50)]),
+        ]
+        result = await requesting_agent.run('continue', message_history=history)
+        return [record.handler for record in result.compactions]
+
+
+async def test_temporal_compacts_when_the_model_asks_with_a_summarizer_that_reads_capabilities() -> None:
+    """#16016: the summary ran in a `compact` activity without the run's capabilities; now it's workflow code."""
+    runner = SandboxedWorkflowRunner(
+        restrictions=SandboxRestrictions.default.with_passthrough_modules(__name__, 'annotated_types', 'coverage')
+    )
+    async with await WorkflowEnvironment.start_local(download_dest_dir=temporal_dev_server_cache_dir()) as env:  # pyright: ignore[reportUnknownMemberType]
+        client = await Client.connect(env.client.service_client.config.target_host, plugins=[PydanticAIPlugin()])
+        async with Worker(
+            client, task_queue='requested-compaction', workflows=[RequestedCompactionWorkflow], workflow_runner=runner
+        ):
+            handlers = await client.execute_workflow(
+                RequestedCompactionWorkflow.run,
+                id=uuid4().hex,
+                task_queue='requested-compaction',
+                execution_timeout=timedelta(seconds=30),
+            )
+    assert handlers == ['summarizing']

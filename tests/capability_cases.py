@@ -944,9 +944,6 @@ DURABLE_TEMPORAL = Contract(
         'BrowserUse': Exempt(
             'it needs `browser_use`, which only the browser-use CI job installs, and that job runs no durable suite'
         ),
-        'CompactOnRequest': Exempt(
-            f'its `for_run` copy builds a new toolset, which Temporal refuses as one added at run time: {_ISSUES}14403'
-        ),
         'Timers': Exempt(
             'in-process timers cannot survive replay or worker restart; `Timers.durable_unsupported_reason` refuses every durable engine'
         ),
