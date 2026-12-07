@@ -2305,6 +2305,110 @@ A later <pyai:context> element with the same id replaces the earlier one and sta
         )
         assert toolset._cached_prompts is None  # pyright: ignore[reportPrivateUsage]
 
+    @pytest.mark.parametrize('cache_prompts', [True, False])
+    async def test_list_prompts_does_not_cache_stale_response_after_list_changed(self, cache_prompts: bool):
+        server = FastMCP('prompt-cache-race')
+        produced = anyio.Event()
+        release = anyio.Event()
+        invalidated = anyio.Event()
+
+        @server.prompt()
+        def initial_prompt() -> str:
+            return 'initial'
+
+        @server.tool()
+        async def add_prompt(ctx: Context) -> str:
+            @server.prompt()
+            def added_prompt() -> str:
+                return 'added'
+
+            await ctx.send_notification(mcp_types.PromptListChangedNotification())
+            return 'ok'
+
+        async def user_handler(message: Any) -> None:
+            if isinstance(getattr(message, 'root', message), mcp_types.PromptListChangedNotification):
+                invalidated.set()
+
+        toolset = MCPToolset(server, cache_prompts=cache_prompts, message_handler=user_handler)
+        async with toolset:
+            orig_list_prompts = toolset.client.list_prompts
+
+            async def held_list_prompts():
+                result = await orig_list_prompts()
+                if not produced.is_set():
+                    produced.set()
+                    await release.wait()
+                return result
+
+            toolset.client.list_prompts = held_list_prompts  # type: ignore[method-assign]
+            async with anyio.create_task_group() as tg:
+                inflight_names: list[str] = []
+
+                async def run_first() -> None:
+                    inflight_names.extend(p.name for p in await toolset.list_prompts())
+
+                tg.start_soon(run_first)
+                await produced.wait()
+                await toolset.direct_call_tool('add_prompt', {})
+                await invalidated.wait()
+                release.set()
+
+            assert inflight_names == ['initial_prompt']
+            next_names = [p.name for p in await toolset.list_prompts()]
+            assert next_names == ['initial_prompt', 'added_prompt']
+
+    @pytest.mark.parametrize('cache_resources', [True, False])
+    async def test_list_resources_does_not_cache_stale_response_after_list_changed(self, cache_resources: bool):
+        server = FastMCP('resource-cache-race')
+        produced = anyio.Event()
+        release = anyio.Event()
+        invalidated = anyio.Event()
+
+        @server.resource('test://initial')
+        def initial_resource() -> str:
+            return 'initial'
+
+        @server.tool()
+        async def add_resource(ctx: Context) -> str:
+            @server.resource('test://added')
+            def added_resource() -> str:
+                return 'added'
+
+            await ctx.send_notification(mcp_types.ResourceListChangedNotification())
+            return 'ok'
+
+        async def user_handler(message: Any) -> None:
+            if isinstance(getattr(message, 'root', message), mcp_types.ResourceListChangedNotification):
+                invalidated.set()
+
+        toolset = MCPToolset(server, cache_resources=cache_resources, message_handler=user_handler)
+        async with toolset:
+            orig_list_resources = toolset.client.list_resources
+
+            async def held_list_resources():
+                result = await orig_list_resources()
+                if not produced.is_set():
+                    produced.set()
+                    await release.wait()
+                return result
+
+            toolset.client.list_resources = held_list_resources  # type: ignore[method-assign]
+            async with anyio.create_task_group() as tg:
+                inflight_names: list[str] = []
+
+                async def run_first() -> None:
+                    inflight_names.extend(r.name for r in await toolset.list_resources())
+
+                tg.start_soon(run_first)
+                await produced.wait()
+                await toolset.direct_call_tool('add_resource', {})
+                await invalidated.wait()
+                release.set()
+
+            assert inflight_names == ['initial_resource']
+            next_names = [r.name for r in await toolset.list_resources()]
+            assert next_names == ['initial_resource', 'added_resource']
+
     async def test_prompts_without_capability(self, fastmcp_server: FastMCP[None]):
         """`list_prompts` returns `[]` and `get_prompt` raises `MCPError` when prompts capability is absent."""
         toolset = MCPToolset(fastmcp_server)
