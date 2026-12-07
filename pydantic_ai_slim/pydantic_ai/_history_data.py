@@ -19,7 +19,7 @@ from .messages import (
     NativeToolCallPart,
     NativeToolReturnPart,
     RetryFeedbackPart,
-    RetryPromptPart,
+    RetryPromptPart,  # pyright: ignore[reportDeprecated]  # TODO(v3): remove RetryPromptPart
     SpeechPart,
     SystemPromptPart,
     TextContent,
@@ -173,9 +173,10 @@ def _prefix(elements: Sequence[str], budget: int) -> list[str]:
     kept: list[str] = []
     used = 0
     for element in elements:  # pragma: no branch
-        used += len(element) + 1
-        if used > budget:
+        cost = len(element) + (1 if kept else 0)  # the newline joins an element to the one before it
+        if used + cost > budget:
             break
+        used += cost
         kept.append(element)
     return kept
 
@@ -184,9 +185,10 @@ def _suffix(elements: Sequence[str], budget: int) -> list[str]:
     kept: list[str] = []
     used = 0
     for element in reversed(elements):  # pragma: no branch
-        used += len(element) + 1
-        if used > budget:
+        cost = len(element) + (1 if kept else 0)
+        if used + cost > budget:
             break
+        used += cost
         kept.append(element)
     kept.reverse()
     return kept
@@ -201,16 +203,17 @@ def _truncated(element: str, max_chars: int, *, from_end: bool) -> str:
     if room <= 0:
         return ''
     if from_end:
-        return f'{opening}{_cut_entity_safe(body[-room:])}{_TRUNCATION}{closing}'
+        return f'{opening}{_cut_entity_safe(body, body[-room:])}{_TRUNCATION}{closing}'
     return f'{opening}{body[:room]}{_TRUNCATION}{closing}'
 
 
-def _cut_entity_safe(text: str) -> str:
-    """`text` without a partial `&lt;` at its start, which a cut inside an escape would leave behind."""
-    for partial in ('lt;', 't;', ';'):
-        if text.startswith(partial):
-            return text[len(partial) :]
-    return text
+def _cut_entity_safe(body: str, kept: str) -> str:
+    """`kept`, the end of `body`, without the rest of an `&lt;` the cut went through, which would read as plain text."""
+    before = body[: len(body) - len(kept)]
+    for partial, opening in (('lt;', '&'), ('t;', '&l'), (';', '&lt')):
+        if kept.startswith(partial) and before.endswith(opening):
+            return kept[len(partial) :]
+    return kept
 
 
 def _text(content: str | TextContent | Sequence[UserContent]) -> str:
@@ -229,7 +232,7 @@ def _describe(
     # Only the parts that speak for someone carry an `authority`: how the reader tells the user's words from a tool's
     # or the model's, which on those would only read as a reason for suspicion.
     plain: dict[str, str | None] = {}
-    base: dict[str, str | None] = {'authority': effective_authority(part)}
+    base: dict[str, str | None] = {'authority': effective_authority(part)}  # pyright: ignore[reportArgumentType]
     match part:
         case UserPromptPart() if text := _text(part.content):
             return 'user', text, base
@@ -304,7 +307,7 @@ def _relabeled(
     describe: PartDescriber | None,
 ) -> tuple[str, str, dict[str, str | None]]:
     """`described`, relabeled by `describe` when it returns a label, which can only lower the part's authority."""
-    role, text, attributes = described
+    _, text, attributes = described
     if describe is None or (label := describe(part)) is None:
         return described
     new_role, new_authority, extra = label
@@ -315,4 +318,6 @@ def _relabeled(
         )
     own = effective_authority(part)  # pyright: ignore[reportArgumentType]
     authority = new_authority if _AUTHORITY_RANK[new_authority] <= _AUTHORITY_RANK[own] else own
-    return new_role, text, {**attributes, 'authority': authority, **extra}
+    if reserved := {'role', 'step'} & extra.keys():
+        raise UserError(f'`describe` returned the reserved attributes {sorted(reserved)}: the helper sets them itself.')
+    return new_role, text, {**attributes, **extra, 'authority': authority}

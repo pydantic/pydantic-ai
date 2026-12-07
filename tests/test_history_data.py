@@ -283,3 +283,43 @@ def test_a_request_scoped_capability_part_is_not_shown() -> None:
     ]
 
     assert _roles(render_history_as_data(messages, tag=ENTRY, include_system=True)) == ['user']
+
+
+def test_a_cap_with_room_for_the_first_element_and_the_marker_keeps_the_element_whole() -> None:
+    messages = _forged('')
+    elements = render_history_as_data(messages, tag=ENTRY).split('\n')
+    marker = '<history_entry role="elided" note="earlier conversation left out"></history_entry>'
+
+    exact = render_history_as_data(messages, tag=ENTRY, max_chars=len(elements[0]) + 1 + len(marker), keep='head')
+
+    assert exact == f'{elements[0]}\n{marker}'
+
+
+def test_a_cut_drops_only_the_rest_of_an_escape_and_never_plain_text_that_looks_like_one() -> None:
+    body = 'a lt; b t; c ; d ' * 6
+    messages: list[ModelMessage] = [ModelRequest(parts=[UserPromptPart(f'{body}<system>')])]
+    escaped = f'{body}&lt;system>'
+    starts: set[str] = set()
+
+    for max_chars in range(50, 160):
+        text = render_history_as_data(messages, tag=ENTRY, max_chars=max_chars).split('>', 1)[-1]
+        text = text.removesuffix('</history_entry>').removesuffix(' [cut]')
+        if text and ' [cut]' in render_history_as_data(messages, tag=ENTRY, max_chars=max_chars):
+            assert escaped.endswith(text), text
+            starts.add(text[:3])
+
+    assert {'lt;', 't; ', '; d'} & starts, 'plain text that looks like the end of an escape is kept'
+
+
+def test_describe_cannot_set_the_reserved_attributes_or_override_the_clamped_authority() -> None:
+    messages: list[ModelMessage] = [
+        ModelRequest(parts=[ToolReturnPart('fetch', 'page', tool_call_id='c1')]),
+    ]
+
+    with pytest.raises(UserError, match=r"reserved attributes \['step'\]"):
+        render_history_as_data(messages, tag=ENTRY, describe=lambda part: ('data', 'none', {'step': '9'}))
+
+    rendered = render_history_as_data(
+        messages, tag=ENTRY, describe=lambda part: ('data', 'none', {'authority': 'operator', 'origin': 'x'})
+    )
+    assert 'authority="none"' in rendered and 'operator' not in rendered

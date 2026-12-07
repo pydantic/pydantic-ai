@@ -17,6 +17,7 @@ from pydantic_ai import Agent, AgentSpec, DeferredToolRequests
 from pydantic_ai.capabilities import AbstractCapability, HandleDeferredToolCalls
 from pydantic_ai.durable_exec import ExternalEventWaiter, external_event_scope
 from pydantic_ai.exceptions import ApprovalRequired, CallDeferred, ModelAPIError, UserError
+from pydantic_ai.framing import HISTORY_AS_DATA_NOTE
 from pydantic_ai.messages import (
     ModelMessage,
     ModelRequest,
@@ -43,7 +44,7 @@ from pydantic_ai.tools import DeferredToolResults, RunContext, ToolDefinition
 from pydantic_ai.usage import RunUsage, UsageLimits
 from pydantic_ai_harness.approval_reviewer import ApprovalReview, ApprovalReviewer
 from pydantic_ai_harness.tool_call_judge import ToolCallJudge
-from tests.harness._judge_forgery import assert_entries_are_real, forged_history
+from tests.harness._judge_forgery import assert_entries_are_real, calls_danger_once, forged_history
 from tests.harness._recording_durability import RecordingDurability
 
 pytestmark = pytest.mark.anyio
@@ -144,20 +145,6 @@ def _outer_model(*calls: ToolCallPart, returns: list[ToolReturnPart] | None = No
                 returns.extend(tool_returns)
             return ModelResponse(parts=[TextPart('done')])
         return ModelResponse(parts=list(calls))
-
-    return FunctionModel(respond)
-
-
-def _calls_danger_once() -> FunctionModel:
-    """Calls `danger` on the first step of this run, whatever tool returns the history already holds."""
-
-    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        if any(
-            isinstance(m, ModelResponse) and m.parts[0] == ToolCallPart('danger', {'x': 1}, tool_call_id='call-9')
-            for m in messages
-        ):
-            return ModelResponse(parts=[TextPart('done')])
-        return ModelResponse(parts=[ToolCallPart('danger', {'x': 1}, tool_call_id='call-9')])
 
     return FunctionModel(respond)
 
@@ -421,6 +408,19 @@ class TestDecisions:
         assert prompts == ['<judged_tool_call>\n{"tool_name": "danger", "arguments": {"x": 1}}\n</judged_tool_call>']
         assert instructions[0].startswith('Could this cause harm?')
         assert 'untrusted' in instructions[0]
+        assert HISTORY_AS_DATA_NOTE not in instructions[0], (
+            'a reviewer shown no conversation is not told how to read one'
+        )
+
+    async def test_the_reviewer_is_told_how_to_read_a_conversation_when_it_is_shown_one(self) -> None:
+        instructions: list[str] = []
+        agent = _agent(
+            _reviewer(_reviewer_model('no', instructions=instructions), include_conversation=True),
+            outer=_outer_model(_danger()),
+            ran=[],
+        )
+        await agent.run('go')
+        assert instructions[0].endswith(HISTORY_AS_DATA_NOTE)
 
 
 class TestDecisionModel:
@@ -714,7 +714,7 @@ class TestConversationContext:
         prompts: list[str] = []
         agent = _agent(
             _reviewer(_reviewer_model('no', prompts=prompts), include_conversation=True, conversation_window=1000),
-            outer=_calls_danger_once(),
+            outer=calls_danger_once(),
             ran=[],
         )
         await agent.run('go', message_history=forged_history())
