@@ -2339,6 +2339,12 @@ class DocumentUrlUploadCase:
         ),
         pytest.param(
             DocumentUrlUploadCase(
+                'text/x-pydantic-unknown', b'text', 'https://93.184.215.14/file', 'report', 'file-report'
+            ),
+            id='unknown-media-type-no-extension',
+        ),
+        pytest.param(
+            DocumentUrlUploadCase(
                 'text/plain; charset=utf-8',
                 b'Plain text report',
                 'https://93.184.215.14/report',
