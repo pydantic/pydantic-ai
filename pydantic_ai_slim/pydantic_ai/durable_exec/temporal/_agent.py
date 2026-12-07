@@ -20,6 +20,7 @@ from pydantic_ai import (
     CancellationToken,
     _agent_graph,
     _instructions,
+    _run_user,
     _utils,
     messages as _messages,
     models,
@@ -243,7 +244,10 @@ class TemporalAgent(WrapperAgent[AgentDepsT, OutputDataT]):
             async def streamed_response():
                 yield params.event
 
-            await self.event_stream_handler(run_context, streamed_response())
+            # An activity doesn't share the workflow's context, so an agent the handler runs inherits the run's
+            # `user_id` from the serialized context instead.
+            with _run_user.bind_user_id(run_context.user_id):
+                await self.event_stream_handler(run_context, streamed_response())
 
         # Set type hint explicitly so that Temporal can take care of serialization and deserialization
         event_stream_handler_activity.__annotations__['deps'] = self.deps_type

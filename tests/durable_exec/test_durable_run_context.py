@@ -7,7 +7,7 @@ import contextvars
 import copy
 import json
 import warnings
-from collections.abc import Callable, Sequence
+from collections.abc import AsyncIterable, Callable, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Annotated, Any, Literal, cast
 
@@ -53,8 +53,9 @@ from pydantic_ai.durable_exec import (
     revalidate_function_call,
 )
 from pydantic_ai.durable_exec._engine_support import dump_json_function_args
+from pydantic_ai.durable_exec._operation import EventStreamHandlerParams
 from pydantic_ai.exceptions import UserError
-from pydantic_ai.messages import CustomEvent
+from pydantic_ai.messages import AgentStreamEvent, CustomEvent
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.tools import ToolDefinition
@@ -171,6 +172,47 @@ async def test_tool_run_context_scope_provides_user_id_to_nested_runs():
 
     await contextvars.Context().run(asyncio.ensure_future, nested())
     assert seen == ['u-9']
+
+
+async def test_event_stream_handler_unit_provides_user_id_to_nested_runs():
+    """A handler a durable unit runs outside the run's own context starts nested runs as the run's user.
+
+    The unit runs in a fresh context with nothing bound, as a worker does, so an agent the handler runs can only
+    inherit `user_id` from the serialized run context.
+    """
+    seen: list[str | None] = []
+    inner = Agent(TestModel(), name='inner')
+
+    @inner.instructions
+    def record(ctx: RunContext[object]) -> str:
+        seen.append(ctx.user_id)
+        return ''
+
+    async def handler(ctx: RunContext[object], events: AsyncIterable[AgentStreamEvent]) -> None:
+        async for _ in events:
+            await inner.run('from the handler')
+
+    payloads: list[dict[str, Any]] = []
+    outer = Agent(TestModel(), name='outer')
+
+    @outer.instructions
+    def capture(ctx: RunContext[object]) -> str:
+        payloads.append(_round_trip(ctx))
+        return ''
+
+    await outer.run('hi', user_id='u-7')
+    [payload] = payloads
+    ctx = DurableRunContext.restore(payload, deps=None, agent=outer, engine_spec=SPEC)
+    durability = ThirdPartyJsonDurability()
+    durability._event_stream_handler = handler  # pyright: ignore[reportPrivateUsage]
+
+    async def unit() -> None:
+        await durability._event_stream_handler_operation(  # pyright: ignore[reportPrivateUsage]
+            EventStreamHandlerParams(Progress(), run_context=ctx)
+        )
+
+    await contextvars.Context().run(asyncio.ensure_future, unit())
+    assert seen == ['u-7']
 
 
 async def test_subclass_carries_extra_fields():

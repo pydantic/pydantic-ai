@@ -31,6 +31,7 @@ from .. import (
     _agent_graph,
     _display,
     _instructions,
+    _run_user,
     _system_prompt,
     _utils,
     exceptions,
@@ -1308,7 +1309,9 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
                 # happens before any model call, avoiding double execution.
                 run_ctx = _agent_graph.build_run_context(graph_ctx)
                 cap = graph_ctx.deps.root_capability
-                node = await cap.before_node_run(run_ctx, node=node)
+                # Hooks run while the consumer drives the stream, so bind the run's user around each one.
+                with _run_user.bind_user_id(run_ctx.user_id):
+                    node = await cap.before_node_run(run_ctx, node=node)
 
                 if self.is_model_request_node(node):
                     async with node.stream(graph_ctx) as stream:
@@ -2272,12 +2275,13 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
         """Hand a node's events to `handler`, if any, then drain whatever it left unconsumed.
 
         The drain lets the node finish through any stream wrappers. Cancellation paths interrupt the handler and do not
-        reach it.
+        reach it. Both run with the run's `user_id` bound, released before control returns to the consumer.
         """
-        if handler is not None:
-            await handler(run_ctx, events)
-        async for _ in events:
-            pass
+        with _run_user.bind_user_id(run_ctx.user_id):
+            if handler is not None:
+                await handler(run_ctx, events)
+            async for _ in events:
+                pass
 
     @staticmethod
     async def _complete_streamed_run(

@@ -7,7 +7,7 @@ import gc
 import io
 import warnings
 import wave
-from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Sequence
+from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
 from decimal import Decimal
@@ -39,6 +39,7 @@ from pydantic_ai.exceptions import (
     UserError,
 )
 from pydantic_ai.messages import (
+    AgentStreamEvent,
     BinaryAudio,
     BinaryContent,
     BinaryImage,
@@ -11312,6 +11313,48 @@ async def test_runs_started_by_realtime_setup_hooks_are_for_the_session_user_not
 
     await caller.run('go', user_id='bob')
     assert sorted(seen) == [('capability for_run', 'alice'), ('toolset for_run', 'alice')]
+
+
+async def test_realtime_event_listeners_start_runs_as_the_session_user_not_the_consumers() -> None:
+    """`on_event` and `wrap_run_event_stream` run as the consumer iterates the session; they act for the session's user."""
+    seen: list[tuple[str, str | None]] = []
+    inner: Agent[object, str] = Agent(TestModel(), name='inner')
+
+    @inner.instructions
+    def record(ctx: RunContext) -> str:
+        seen.append((str(ctx.prompt), ctx.user_id))
+        return ''
+
+    @dataclass
+    class StartsRunOnEvent(AbstractCapability[object]):
+        async def on_event(self, ctx: RunContext[object], *, event: AgentStreamEvent) -> None:
+            await inner.run('on_event')
+
+    @dataclass
+    class StartsRunsInWrapper(AbstractCapability[object]):
+        async def wrap_run_event_stream(
+            self, ctx: RunContext[object], *, stream: AsyncIterable[AgentStreamEvent]
+        ) -> AsyncIterable[AgentStreamEvent]:
+            try:
+                async for event in stream:
+                    await inner.run('wrap_run_event_stream')
+                    yield event
+            finally:
+                await inner.run('wrap_run_event_stream cleanup')
+
+    session_agent: Agent[object, str] = Agent(capabilities=[StartsRunOnEvent(), StartsRunsInWrapper()])
+    caller: Agent[object, str] = Agent(TestModel(call_tools=['open_session']))
+
+    @caller.tool
+    async def open_session(ctx: RunContext) -> str:
+        conn = FakeRealtimeConnection([InputTranscript(text='hi', is_final=True), ResponseDone()])
+        async with session_agent.realtime(FakeRealtimeModel(conn), user_id='alice').session() as session:
+            _ = [e async for e in session]
+        return 'done'
+
+    await caller.run('go', user_id='bob')
+    assert {prompt for prompt, _ in seen} == {'on_event', 'wrap_run_event_stream', 'wrap_run_event_stream cleanup'}
+    assert {user for _, user in seen} == {'alice'}
 
 
 async def test_run_started_from_a_realtime_tool_inherits_the_session_user_id() -> None:

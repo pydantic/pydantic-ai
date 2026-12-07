@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import AsyncGenerator, Callable
+from collections.abc import AsyncGenerator, AsyncIterable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import Any
@@ -20,7 +20,7 @@ import pytest
 from pydantic_ai import Agent, RunContext
 from pydantic_ai.agent import WrapperAgent
 from pydantic_ai.capabilities import AbstractCapability, ValidatedToolArgs
-from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart
+from pydantic_ai.messages import AgentStreamEvent, ModelMessage, ModelResponse, TextPart, ToolCallPart
 from pydantic_ai.models import ModelRequestContext, ModelRequestParameters, StreamedResponse
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
@@ -587,3 +587,45 @@ async def test_streamed_continuation_segments_open_as_the_runs_user():
     after: list[str | None] = []
     await _recording_agent(after).run('after the stream')
     assert after == [None]
+
+
+@pytest.mark.parametrize('callback', ['before_node_run', 'event_stream_handler', 'output_validator'])
+async def test_run_stream_callbacks_start_nested_runs_as_the_streamed_runs_user_not_the_callers(callback: str):
+    """`run_stream()` runs `before_node_run`, the event stream handler and output validators as the consumer drives it."""
+    seen: list[str | None] = []
+    recorder = _recording_agent(seen)
+
+    @dataclass
+    class StartsRunBeforeNode(AbstractCapability[object]):
+        async def before_node_run(self, ctx: RunContext[object], *, node: Any) -> Any:
+            await recorder.run('from before_node_run')
+            return node
+
+    async def handler(ctx: RunContext[object], events: AsyncIterable[AgentStreamEvent]) -> None:
+        async for _ in events:
+            pass
+        await recorder.run('from the event stream handler')
+
+    bobs = Agent(
+        TestModel(custom_output_text='streamed'),
+        capabilities=[StartsRunBeforeNode()] if callback == 'before_node_run' else [],
+    )
+
+    @bobs.output_validator
+    async def validate(output: str) -> str:
+        if callback == 'output_validator':
+            await recorder.run('from the output validator')
+        return output
+
+    caller = Agent(TestModel(call_tools=['stream_for_bob']))
+
+    @caller.tool_plain
+    async def stream_for_bob() -> str:
+        async with bobs.run_stream(
+            'hi', user_id='bob', event_stream_handler=handler if callback == 'event_stream_handler' else None
+        ) as result:
+            await result.get_output()
+        return 'ok'
+
+    await caller.run('go', user_id='alice')
+    assert seen and set(seen) == {'bob'}
