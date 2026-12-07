@@ -233,6 +233,9 @@ A subclass with dataclass equality, including one that inherits it, compares its
 
 The best place to start is to review the source code for existing implementations, e.g. [`OpenAIChatModel`](https://github.com/pydantic/pydantic-ai/blob/main/pydantic_ai_slim/pydantic_ai/models/openai/_chat_model.py).
 
+!!! warning
+    The built-in models also call private methods and attributes of `Model` (those whose names start with `_`, such as `_get_instruction_parts`). Those can change in any release without a deprecation period, so a custom model that calls them can break on a minor upgrade. A minor release can also add a request or response part kind, which a custom model then has to handle, so don't make it fail on a part it doesn't know. Check the [upgrade guide](../changelog.md) for notes on custom models before upgrading.
+
 For details on when we'll accept contributions adding new models to Pydantic AI, see the [contributing guidelines](../contributing.md#new-model-rules).
 
 ## HTTP Request Concurrency
