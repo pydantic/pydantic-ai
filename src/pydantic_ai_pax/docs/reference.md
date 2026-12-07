@@ -2478,8 +2478,8 @@ While the model writes:
 
 - **Eager execution** runs each complete statement as soon as it has streamed,
   so a slow `shell` build or test starts before the snippet is finished. A
-  `Permissions` ask or deny rule, managed or not, that may select `run_code`
-  turns it and speculation off, so no nested call runs before `run_code` is checked.
+  managed `Permissions` ask or deny rule that may select `run_code` turns it
+  and speculation off, so no nested call runs before `run_code` is checked.
 - **Speculation**, only while its switch is on, starts `list_files`, `read_file`, `grep`,
   `search_pax_docs`, and `read_pax_docs` calls whose arguments are all literals the
   moment their line has streamed. Only these

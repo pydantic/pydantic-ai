@@ -30,7 +30,7 @@ the guidance says so only to runs whose state is kept.
 from collections import deque
 from collections.abc import AsyncIterable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, Any, Literal, TypeAlias, TypeGuard
+from typing import TYPE_CHECKING, Literal, TypeAlias, TypeGuard
 
 from pydantic_monty import MountDir, OSAccess
 
@@ -63,7 +63,7 @@ from pydantic_ai_harness.code_mode import (
 )
 from pydantic_ai_harness.file_system import FileSystem
 from pydantic_ai_harness.guardrails import ToolGuardrail
-from pydantic_ai_harness.permissions import Permissions
+from pydantic_ai_harness.permissions import PermissionRule, Permissions
 from pydantic_ai_harness.sub_agents import DelegationTasks
 from pydantic_ai_harness.tool_call_judge import ToolCallJudge
 from pydantic_ai_pax.clai_docs import ClaiDocs
@@ -356,9 +356,12 @@ def _rule_matches(permission: Permissions[AgentDepsT], names: frozenset[str]) ->
 
     Rules with a `command` filter only match shell commands, not file tools.
     """
+    return _holds((*permission.managed_rules, *permission.rules), names)
+
+
+def _holds(rules: Sequence[PermissionRule[AgentDepsT]], names: frozenset[str]) -> bool:
     return any(
-        rule.verdict != 'allow' and rule.command is None and _selector_matches(rule.tools, names)
-        for rule in (*permission.managed_rules, *permission.rules)
+        rule.verdict != 'allow' and rule.command is None and _selector_matches(rule.tools, names) for rule in rules
     )
 
 
@@ -712,13 +715,13 @@ def speculative_capabilities(
 
     `granted` is every other capability the run binds, or `None` when they are not all known; the
     sandbox mount follows their `FileSystem` and guardrails. `repl_states` keeps each session's REPL
-    between prompts; without it the REPL ends with the run. A `Permissions` rule that may ask about or deny
-    `run_code` turns eager execution and speculation off, as they would run its nested calls before it is checked.
+    between prompts; without it the REPL ends with the run. A managed `Permissions` rule that may ask about or
+    deny `run_code` turns eager execution and speculation off, as they would run its nested calls before it is checked.
     """
     leaves = _leaves(granted)
     mode = _mount_mode(leaves)
     permissions = tuple(leaf for leaf in leaves or () if isinstance(leaf, Permissions)) or None
-    eager = not any(_rule_matches(permission, _RUN_CODE) for permission in permissions or ())
+    eager = not any(_holds(permission.managed_rules, _RUN_CODE) for permission in permissions or ())
     speculate = speculate and eager
     return [
         WorkspaceCodeMode(

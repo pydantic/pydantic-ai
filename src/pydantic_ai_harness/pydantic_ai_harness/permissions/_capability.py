@@ -10,7 +10,7 @@ from typing import Any, Literal, NamedTuple, cast
 from opentelemetry.trace import NoOpTracer, get_current_span
 from pydantic import BaseModel, ValidationError
 
-from pydantic_ai.capabilities import AbstractCapability, ValidatedToolArgs, WrapperCapability
+from pydantic_ai.capabilities import AbstractCapability, ValidatedToolArgs
 from pydantic_ai.exceptions import ApprovalRequired, SkipToolExecution, UserError
 from pydantic_ai.messages import ModelMessage, ToolCallPart, ToolReturn, ToolReturnPart
 from pydantic_ai.tools import (
@@ -111,24 +111,19 @@ class _AskedMetadata(BaseModel):
     permissions: _Asked
 
 
-class _Answered(BaseModel):
-    remember: bool
+ApprovedBy = Literal['person', 'agent']
+"""Who gave an approval: a person, or an agent, such as an `ApprovalReviewer`'s model or code answering on its own."""
 
 
-class _AnsweredMetadata(BaseModel):
-    """What `ask_permissions` attaches to an approved call, read back by `Permissions`."""
-
-    permissions: _Answered
-
-
-class _Reviewed(BaseModel):
-    approved: bool
+class _Approval(BaseModel):
+    approved_by: ApprovedBy
+    remember: bool = False
 
 
-class _ReviewedMetadata(BaseModel):
-    """What an `ApprovalReviewer` attaches to a call it approved, so `Permissions` can tell it from a person's approval."""
+class _ApprovalMetadata(BaseModel):
+    """What an approval records in its call's metadata, read back by `Permissions` and `approved_by`."""
 
-    approval_reviewer: _Reviewed
+    approval: _Approval
 
 
 class _Remembered(BaseModel):
@@ -393,8 +388,8 @@ class Permissions(AbstractCapability[AgentDepsT]):
             return decision
         person_only = decision.person_only
         if ctx.tool_call_approved:
-            if person_only and _reviewed(ctx.tool_call_metadata):
-                # An `ApprovalReviewer` approved a protected call whose request did not say so: ask a person.
+            if person_only and approved_by(ctx.tool_call_metadata) != 'person':
+                # Only a person may approve it, and this approval doesn't record that one did: ask a person.
                 return decision
             if (
                 asked is not None
@@ -663,27 +658,6 @@ def person_only_request(metadata: object) -> bool:
         return False
 
 
-def marks_reviewer_approvals(ctx: RunContext[Any]) -> bool:
-    """Whether an `ApprovalReviewer` must mark its approvals in this run, as `Permissions` holds calls for a person.
-
-    The run's own capability tree is searched, so a per-run copy, such as one a delegate inherits, counts. A run
-    without such a `Permissions` gets no marker, so its tool calls' metadata stays as it was.
-    """
-    found = False
-
-    def visit(capability: AbstractCapability[Any]) -> None:
-        nonlocal found
-        while isinstance(capability, WrapperCapability):
-            capability = capability.wrapped
-        if isinstance(capability, Permissions):
-            found |= _holds_for_a_person(capability)
-
-    # A run always has one; only a context built by hand, as for calling the reviewer directly, has none.
-    if ctx.root_capability is not None:  # pragma: no branch
-        ctx.root_capability.apply(visit)
-    return found
-
-
 def _holds_for_a_person(permissions: Permissions[Any]) -> bool:
     """Whether `permissions` can hold a call that only a person may approve.
 
@@ -695,23 +669,31 @@ def _holds_for_a_person(permissions: Permissions[Any]) -> bool:
     )
 
 
-def reviewed_approval_metadata() -> dict[str, Any]:
-    """The metadata an `ApprovalReviewer` attaches to a call it approves, so `Permissions` won't take it for a person's."""
-    return _ReviewedMetadata(approval_reviewer=_Reviewed(approved=True)).model_dump()
+def approval_metadata(approved_by: ApprovedBy, *, remember: bool = False) -> dict[str, Any]:
+    """The `DeferredToolResults.metadata` entry for an approved call, recording who approved it.
+
+    A `person_only` call runs only on an approval recorded as `'person'`. With `remember`, `Permissions` also runs
+    the same tool on the same subject without asking, for the rest of the conversation.
+    """
+    return _ApprovalMetadata(approval=_Approval(approved_by=approved_by, remember=remember)).model_dump()
 
 
-def _reviewed(metadata: object) -> bool:
+def approved_by(metadata: object) -> ApprovedBy | None:
+    """Who approved a call, from its metadata, such as `ctx.tool_call_metadata`; `None` when it doesn't record it."""
+    approval = _approval(metadata)
+    return None if approval is None else approval.approved_by
+
+
+def _approval(metadata: object) -> _Approval | None:
     try:
-        return _ReviewedMetadata.model_validate(metadata).approval_reviewer.approved
+        return _ApprovalMetadata.model_validate(metadata).approval
     except ValidationError:
-        return False
+        return None
 
 
 def _remember(metadata: object) -> bool:
-    try:
-        return _AnsweredMetadata.model_validate(metadata).permissions.remember
-    except ValidationError:
-        return False
+    approval = _approval(metadata)
+    return approval is not None and approval.remember
 
 
 def permission_requests(requests: DeferredToolRequests) -> list[PermissionRequest]:
@@ -739,7 +721,7 @@ async def ask_permissions(requests: DeferredToolRequests, approver: Approver) ->
 
     Call it from the handler of a [`HandleDeferredToolCalls`][pydantic_ai.capabilities.HandleDeferredToolCalls]
     capability, or pass `approval_ask(approver)` to one as its handler. Approvals other capabilities asked
-    for are left for the next handler.
+    for are left for the next handler. Each approval is recorded as the person's: see `approval_metadata`.
     """
     asked = permission_requests(requests)
     if not asked:
@@ -753,8 +735,7 @@ async def ask_permissions(requests: DeferredToolRequests, approver: Approver) ->
             approvals[call_id] = ToolDenied(denial_message(request, reason=decision.reason))
             continue
         approvals[call_id] = ToolApproved()
-        if decision.remember:
-            metadata[call_id] = _AnsweredMetadata(permissions=_Answered(remember=True)).model_dump()
+        metadata[call_id] = approval_metadata('person', remember=decision.remember)
     return DeferredToolResults(approvals=approvals, metadata=metadata)
 
 

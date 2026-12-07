@@ -39,6 +39,7 @@ from pydantic_ai_harness.permissions import (
     PermissionMode,
     PermissionRequest,
     Permissions,
+    approval_metadata,
     ask_permissions,
     permission_requests,
 )
@@ -277,7 +278,15 @@ async def _ask_tool_calls(requests: DeferredToolRequests, approve: Approver) -> 
         approvals[request.call.tool_call_id] = (
             ToolApproved() if chosen.approved else ToolDenied(_tool_call_denial(chosen.reason))
         )
-    return DeferredToolResults(approvals=approvals)
+    return _answered(approvals)
+
+
+def _answered(approvals: dict[str, bool | DeferredToolApprovalResult]) -> DeferredToolResults:
+    """`approvals`, each one given recorded as the person's."""
+    approved = [call_id for call_id, answer in approvals.items() if isinstance(answer, ToolApproved)]
+    return DeferredToolResults(
+        approvals=approvals, metadata={call_id: approval_metadata('person') for call_id in approved}
+    )
 
 
 def approval_handler(approve: Approver, *, approve_plan: PlanApprover | None = None) -> ApprovalHandler[AgentDepsT]:
@@ -416,7 +425,7 @@ async def ask_call_approvals(
         approvals[call.tool_call_id] = ToolDenied(
             f'{message} Their reason: {answer.reason}' if answer.reason else message
         )
-    return DeferredToolResults(approvals=approvals)
+    return _answered(approvals)
 
 
 def shown_in_full(request: PermissionRequest) -> bool:

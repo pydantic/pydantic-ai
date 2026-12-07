@@ -2,12 +2,10 @@
 
 from __future__ import annotations
 
-import importlib.util
 import re
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from pathlib import Path
-from unittest.mock import MagicMock
 
 import pytest
 from inline_snapshot import snapshot
@@ -51,6 +49,8 @@ from pydantic_ai_harness.permissions import (
     PermissionVerdict,
     RememberedApproval,
     approval_ask,
+    approval_metadata,
+    approved_by,
     ask_permissions,
     permission_requests,
 )
@@ -430,7 +430,7 @@ class TestPermissions:
 
     async def test_remember_inside_durable_execution_ignores_calls_it_does_not_hold(self) -> None:
         async def approve_remembering(ctx: RunContext[None], requests: DeferredToolRequests) -> DeferredToolResults:
-            remember = {'permissions': {'remember': True}}
+            remember = approval_metadata('person', remember=True)
             return DeferredToolResults(
                 approvals={call.tool_call_id: ToolApproved() for call in requests.approvals},
                 metadata={call.tool_call_id: remember for call in requests.approvals},
@@ -1160,21 +1160,6 @@ async def _reviewer_approved_call(*capabilities: AbstractCapability[None]) -> Ru
     return ctx
 
 
-@pytest.fixture(scope='module')
-def prefect_key() -> Callable[[RunContext[None]], str | None] | None:
-    """The key Prefect caches a tool call under, from its `RunContext` and arguments; `None` without `prefect`.
-
-    `prefect` is heavy and only one check needs it, so it is imported here, before the test's event loop runs.
-    """
-    if importlib.util.find_spec('prefect') is None:  # pragma: lax no cover
-        return None
-    from pydantic_ai.durable_exec.prefect._cache_policies import PrefectAgentInputs
-
-    return lambda ctx: PrefectAgentInputs().compute_key(
-        task_ctx=MagicMock(), inputs={'ctx': ctx, 'args': {'command': 'echo x > notes.md'}}, flow_parameters={}
-    )
-
-
 class _DefersFirst(AbstractCapability[None]):
     """Defers every call from `after_tool_validate`, before `Permissions` sees it, without saying it is protected."""
 
@@ -1282,30 +1267,24 @@ class TestProtectedCallsDeferredBeforePermissions:
         [
             pytest.param([], id='no-permissions'),
             pytest.param([Permissions[None]('auto')], id='nothing-protected'),
+            pytest.param([Permissions[None]('auto', protected_paths=['.git/hooks/*'])], id='protected-paths'),
         ],
     )
-    async def test_without_protection_a_reviewer_approval_leaves_the_call_as_it_was(
-        self, permissions: list[AbstractCapability[None]], prefect_key: Callable[[RunContext[None]], str | None] | None
+    async def test_a_reviewer_approval_is_recorded_as_an_agents(
+        self, permissions: list[AbstractCapability[None]]
     ) -> None:
-        """No marker in its `tool_call_metadata`, so neither the tool nor a durable cache key sees a change."""
         seen = await _reviewer_approved_call(*permissions)
-        assert seen.tool_call_approved and seen.tool_call_metadata is None
-        if prefect_key is not None:  # pragma: no branch
-            assert prefect_key(seen) == prefect_key(replace(seen, tool_call_metadata=None))
+        assert seen.tool_call_approved and approved_by(seen.tool_call_metadata) == 'agent'
 
     @pytest.mark.parametrize(
-        'permissions',
-        [
-            pytest.param(Permissions[None]('auto', protected_paths=['.git/hooks/*']), id='protected-paths'),
-            pytest.param(Permissions[None]('auto', protected_commands=['pax config']), id='protected-commands'),
-            pytest.param(Permissions[None]('auto', protected_paths=['.git/hooks/*']).prefix_tools('p'), id='wrapped'),
-        ],
+        ('metadata', 'runs'),
+        [(approval_metadata('person'), True), ({}, False), (approval_metadata('agent'), False)],
+        ids=['person', 'unrecorded', 'agent'],
     )
-    async def test_with_protection_a_reviewer_approval_is_marked(self, permissions: AbstractCapability[None]) -> None:
-        seen = await _reviewer_approved_call(permissions)
-        assert seen.tool_call_metadata == {'approval_reviewer': {'approved': True}}
-
-    async def test_a_person_approval_on_resume_runs_it(self, tmp_path: Path) -> None:
+    async def test_only_a_persons_approval_on_resume_runs_it(
+        self, tmp_path: Path, metadata: dict[str, object], runs: bool
+    ) -> None:
+        """An approval that doesn't record a person leaves the call held for one: it fails closed."""
         ran: list[str] = []
         command = 'echo x > .pax/settings.json'
         agent = Agent[None, 'str | DeferredToolRequests'](
@@ -1318,11 +1297,10 @@ class TestProtectedCallsDeferredBeforePermissions:
         held = await agent.run('go')
         assert isinstance(held.output, DeferredToolRequests)
         assert [r.person_only for r in permission_requests(held.output)] == [True]
-        resumed = await agent.run(
-            message_history=held.all_messages(), deferred_tool_results=DeferredToolResults(approvals={'call0': True})
-        )
-        assert resumed.output == 'ran'
-        assert ran == [command]
+        results = DeferredToolResults(approvals={'call0': True}, metadata={'call0': metadata} if metadata else {})
+        resumed = await agent.run(message_history=held.all_messages(), deferred_tool_results=results)
+        assert (resumed.output == 'ran', isinstance(resumed.output, DeferredToolRequests)) == (runs, not runs)
+        assert ran == [command] * runs
 
 
 class _Remembering:
@@ -1879,7 +1857,11 @@ ASKED_FROM: dict[str, PermissionMode] = {'notes.txt': 'read-only', 'echo hi': 'r
 
 
 async def _approve_all(ctx: RunContext[None], requests: DeferredToolRequests) -> DeferredToolResults:
-    return DeferredToolResults(approvals={call.tool_call_id: ToolApproved() for call in requests.approvals})
+    """Approve every call as the person."""
+    ids = [call.tool_call_id for call in requests.approvals]
+    return DeferredToolResults(
+        approvals={id: ToolApproved() for id in ids}, metadata={id: approval_metadata('person') for id in ids}
+    )
 
 
 def _returns(messages: list[ModelMessage]) -> list[ToolReturnPart]:
@@ -2173,7 +2155,9 @@ class TestManagedRules:
 
         resumed = await agent.run(
             message_history=held.all_messages(),
-            deferred_tool_results=DeferredToolResults(approvals={call.tool_call_id: True}),
+            deferred_tool_results=DeferredToolResults(
+                approvals={call.tool_call_id: True}, metadata={call.tool_call_id: approval_metadata('person')}
+            ),
         )
         assert resumed.output == 'deployed prod'
 
@@ -2194,7 +2178,9 @@ class TestManagedRules:
         [first] = held.output.approvals
         resumed = await agent.run(
             message_history=held.all_messages(),
-            deferred_tool_results=DeferredToolResults(approvals={first.tool_call_id: True}),
+            deferred_tool_results=DeferredToolResults(
+                approvals={first.tool_call_id: True}, metadata={first.tool_call_id: approval_metadata('person')}
+            ),
         )
         assert isinstance(resumed.output, DeferredToolRequests)
         assert [request.subject for request in permission_requests(resumed.output)] == ['echo bye']
@@ -2261,10 +2247,10 @@ class TestManagedRules:
         async def approve_delegations(ctx: RunContext[None], requests: DeferredToolRequests) -> DeferredToolResults:
             """Approves the plain approval of the delegate call, and asks the person about what `Permissions` holds."""
             asked = await ask_permissions(requests, person)
-            approvals = {call.tool_call_id: ToolApproved() for call in requests.approvals}
-            if asked is None:
-                return DeferredToolResults(approvals=dict(approvals))
-            return DeferredToolResults(approvals={**approvals, **asked.approvals}, metadata=asked.metadata)
+            approved = await _approve_all(ctx, requests)
+            if asked is not None:
+                approved.update(asked)
+            return approved
 
         handler = HandleDeferredToolCalls[None](handler=approve_delegations)
         agent = Agent[None, str](
@@ -2392,19 +2378,27 @@ class TestReviewerApprovals:
         assert (await agent.run('go')).output == 'ran'
         assert [(request.subject, request.person_only) for request in person.asked] == [('echo hi', True)]
 
-    async def test_an_approval_from_any_other_handler_counts_as_the_persons(self, tmp_path: Path) -> None:
-        """Only `ApprovalReviewer` marks its approvals; a handler that approves in code is trusted as the person."""
-        agent = Agent[None, str](
+    async def test_an_approval_that_records_no_person_leaves_a_person_only_call_held(self, tmp_path: Path) -> None:
+        """A handler that approves in code without recording who did fails closed: the call stays held for a person."""
+
+        async def approve(ctx: RunContext[None], requests: DeferredToolRequests) -> DeferredToolResults:
+            return DeferredToolResults(approvals={call.tool_call_id: True for call in requests.approvals})
+
+        agent = Agent[None, 'str | DeferredToolRequests'](
             _calls(ECHO),
             deps_type=type(None),
+            output_type=[str, DeferredToolRequests],
             capabilities=[
                 LocalWorkspace(tmp_path),
                 Shell(denied_commands=[]),
                 Permissions(managed_rules=[PermissionRule('ask', command='echo')]),
-                HandleDeferredToolCalls[None](handler=_approve_all),
+                HandleDeferredToolCalls[None](handler=approve),
             ],
         )
-        assert (await agent.run('go')).output == '[stdout]\nhi\n'
+        held = await agent.run('go')
+        assert isinstance(held.output, DeferredToolRequests)
+        assert [(r.subject, r.person_only) for r in permission_requests(held.output)] == [('echo hi', True)]
+        assert _returns(held.all_messages()) == []
 
     async def test_a_quoted_managed_deny_refuses_a_protected_command_instead_of_holding_it(
         self, tmp_path: Path

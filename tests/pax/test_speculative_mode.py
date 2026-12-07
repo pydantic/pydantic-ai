@@ -145,12 +145,15 @@ def test_code_mode_and_speculation_switches(
     ('permissions', 'eager'),
     [
         pytest.param(Permissions[object]('full', managed_rules=[PermissionRule('deny', tools=['run_code'])]), False),
-        pytest.param(Permissions[object]('full', rules=[PermissionRule('ask', tools=['run_code'])]), False),
+        pytest.param(Permissions[object]('full', managed_rules=[PermissionRule('ask')]), False),
+        pytest.param(Permissions[object]('full', rules=[PermissionRule('deny', tools=['run_code'])]), True),
         pytest.param(Permissions[object]('full', managed_rules=[PermissionRule('deny', command='curl')]), True),
         pytest.param(Permissions[object]('full'), True),
     ],
 )
-def test_a_rule_holding_run_code_turns_eager_execution_off(permissions: Permissions[object], eager: bool) -> None:
+def test_a_managed_rule_holding_run_code_turns_eager_execution_off(
+    permissions: Permissions[object], eager: bool
+) -> None:
     """Eager execution would run a nested call, such as a shell command, before the enclosing `run_code` is checked."""
     sandbox, *_, execution, _ = speculative_capabilities(SpeculationCounters(), (FileSystem[object](), permissions))
     assert isinstance(sandbox, WorkspaceCodeMode) and isinstance(execution, SpeculativeExecution)
