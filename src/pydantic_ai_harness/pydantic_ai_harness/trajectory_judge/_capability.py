@@ -92,7 +92,8 @@ _STEERING_ORIGIN = 'pydantic-ai-harness.trajectory_judge.steering.v1'
 """The `origin` in the `metadata` of the parts an earlier version delivered a judge's steering as.
 
 A `SystemPromptPart` note and a `TextContent` message, both carrying `{'origin': _STEERING_ORIGIN, 'judge': name,
-'ref': ref}`. Still recognized in a saved history; steering is now a `JudgeSteeringPart` and a `JudgeFeedbackPart`.
+'ref': ref}`. Still recognized in a saved history; steering is now two `JudgeSteeringPart`s (the note naming the
+feedback, and the scope line) around a `JudgeFeedbackPart`.
 """
 
 _JUDGE_SOURCE = ModelSource('trajectory judge')
@@ -101,17 +102,20 @@ _JUDGE_SOURCE = ModelSource('trajectory judge')
 
 @dataclass(kw_only=True)
 class JudgeSteeringPart(InstructionCapabilityPart, namespace='trajectory_judge', name='steering'):
-    """The application's note that a trajectory judge sent a course correction, naming the feedback it's in by `ref`.
+    """An application-voice note delivered with a trajectory judge's course correction.
 
-    The operator configured the judge, so this note is in the application's voice; the judge's own words are the
-    `JudgeFeedbackPart` that follows it. Find them in history by this type.
+    A steer carries two of these. One says the judge sent a course correction and names the feedback it's in by
+    `ref`; the other is the scope line, saying tool calls still need the user's request even when the feedback asks
+    for one (its `ref` is the feedback's, too). The operator configured the judge, so both are in the application's
+    voice; the judge's own words are the `JudgeFeedbackPart` between them. Find them in history by this type.
     """
 
     judge: str
     """The judge's name. Never sent to the model."""
 
     ref: str
-    """The random id the note names the feedback's frame by, and that frame carries."""
+    """The random id of the feedback this note belongs to: the steering note names the feedback's frame by it, and
+    the frame carries it. The scope line carries the same `ref` so both notes group with their feedback."""
 
 
 _JUDGE_FEEDBACK_SCOPE = (
