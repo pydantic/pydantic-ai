@@ -823,7 +823,7 @@ def keep_standing_system_prompt(
     one of *kept_tail*, which are kept as they were.
     """
     present = {id(part) for message in compacted if isinstance(message, ModelRequest) for part in message.parts}
-    missing = [part for part in _standing_system_prompts(original) if id(part) not in present]
+    missing = [part for part in _standing_system_prompts(original, present) if id(part) not in present]
     if not missing:
         return compacted
     first = compacted[0] if compacted else None
@@ -850,12 +850,13 @@ def _with_latest_statements(
     return out
 
 
-def _standing_system_prompts(messages: Sequence[ModelMessage]) -> list[SystemPromptPart]:
+def _standing_system_prompts(messages: Sequence[ModelMessage], present: set[int]) -> list[SystemPromptPart]:
     """The system prompt a history opens with, before its first response or other request part, as it stands now.
 
     A prompt for one request only, or a summary an earlier release stored as a system prompt, isn't standing. A
     dynamic prompt appended to as it changes (with a `context_id`) is its latest statement, so a compaction doesn't
-    send superseded or withdrawn text again; an empty one sends nothing but keeps its function running.
+    send superseded or withdrawn text again; an empty one sends nothing but keeps its function running. One whose
+    latest statement is *present* without its opening is an empty statement, to open it again once that's dropped.
     """
     requests = takewhile(lambda message: isinstance(message, ModelRequest), messages)
     opening = takewhile(
@@ -869,17 +870,22 @@ def _standing_system_prompts(messages: Sequence[ModelMessage]) -> list[SystemPro
         for part in message.parts
         if isinstance(part, SystemPromptPart) and part.context_id is not None and part.scope != 'request'
     }
-    standing = (standing for part in opening if (standing := _as_standing(part, latest)) is not None)
-    return list({id(part): part for part in standing}.values())
+    standing = (standing for part in opening if (standing := _as_standing(part, latest, present)) is not None)
+    return list({part.context_id or id(part): part for part in standing}.values())
 
 
-def _as_standing(part: ModelRequestPart, latest: Mapping[str, SystemPromptPart]) -> SystemPromptPart | None:
+def _as_standing(
+    part: ModelRequestPart, latest: Mapping[str, SystemPromptPart], present: set[int]
+) -> SystemPromptPart | None:
     """*part* as the standing system prompt has it now, given each appended prompt's `latest` statement."""
     if not isinstance(part, SystemPromptPart) or part.scope == 'request' or is_legacy_summary(part):
         return None
     if part.context_id is None:
         return part
-    return latest[part.context_id]
+    current = latest[part.context_id]
+    if id(current) in present and id(part) not in present:
+        return replace(current, content='')
+    return current
 
 
 def prepend_first_user_message(

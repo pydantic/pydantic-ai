@@ -15,9 +15,8 @@ from pydantic_ai.messages import (
     UserPromptPart,
 )
 from pydantic_ai.models.function import AgentInfo, FunctionModel
-from pydantic_ai_harness.compaction import ResetCompaction, SlidingWindowCompaction
-from pydantic_ai_harness.compaction._shared import keep_standing_system_prompt
-from pydantic_ai_harness.compaction._summary import SUMMARY_PREFIX
+from pydantic_ai.models.test import TestModel
+from pydantic_ai_harness.compaction import ResetCompaction, SlidingWindowCompaction, compact_now
 from pydantic_ai_harness.work_log import InMemoryWorkLogStore, WorkLog
 from tests.function_model_prefix import COMPACTION_REWRITES_HISTORY
 
@@ -149,39 +148,48 @@ async def test_a_window_that_drops_the_first_user_message_keeps_the_system_promp
     assert system_prompts == [opening.parts[0]]
 
 
-def _restored(opening: list[SystemPromptPart], later: list[ModelMessage] | None = None) -> list[SystemPromptPart]:
+async def _compact(history: list[ModelMessage], *, keep: int = 1, first: bool = False) -> list[ModelMessage]:
+    strategy = SlidingWindowCompaction(keep_messages=keep, preserve_first_user_message=first)
+    return await compact_now(strategy, history, model=TestModel())
+
+
+def _system_prompts(message: ModelMessage) -> list[SystemPromptPart]:
+    assert isinstance(message, ModelRequest)
+    return [part for part in message.parts if isinstance(part, SystemPromptPart)]
+
+
+async def _restored(opening: list[SystemPromptPart], later: list[ModelMessage] | None = None) -> list[SystemPromptPart]:
     """The system prompt parts a compaction keeping only the last request puts back ahead of it."""
-    last = ModelRequest(parts=[UserPromptPart('latest')])
-    original: list[ModelMessage] = [
+    history: list[ModelMessage] = [
         ModelRequest(parts=[*opening, UserPromptPart('first')]),
         ModelResponse(parts=[TextPart('ok')]),
         *(later or []),
-        last,
+        ModelRequest(parts=[UserPromptPart('latest')]),
     ]
-    compacted = keep_standing_system_prompt(original, [last], [last])
-    return [part for part in compacted[0].parts if isinstance(part, SystemPromptPart)]
+    return _system_prompts((await _compact(history))[0])
 
 
-def test_a_prompt_for_one_request_isnt_restored():
+async def test_a_prompt_for_one_request_isnt_restored():
     standing = SystemPromptPart(SYSTEM_PROMPT)
-    assert _restored([standing, SystemPromptPart('Only for this request.', scope='request')]) == [standing]
+    assert await _restored([standing, SystemPromptPart('Only for this request.', scope='request')]) == [standing]
 
 
-def test_a_summary_an_earlier_release_stored_as_a_system_prompt_isnt_restored():
+async def test_a_summary_an_earlier_release_stored_as_a_system_prompt_isnt_restored():
     standing = SystemPromptPart(SYSTEM_PROMPT)
-    assert _restored([standing, SystemPromptPart(f'{SUMMARY_PREFIX}The user asked about X.')]) == [standing]
+    legacy = SystemPromptPart('Summary of previous conversation:\n\nThe user asked about X.')
+    assert await _restored([standing, legacy]) == [standing]
 
 
-def test_an_appended_prompt_is_restored_as_its_latest_statement():
+async def test_an_appended_prompt_is_restored_as_its_latest_statement():
     """A dynamic prompt appended to as it changes is put back as it now reads, an empty statement once withdrawn."""
     opening = SystemPromptPart('Use the staging database.', context_id='system_prompt:db')
     changed = SystemPromptPart('Use the production database.', context_id='system_prompt:db')
     withdrawn = SystemPromptPart('', context_id='system_prompt:db')
-
-    assert _restored([opening], [ModelRequest(parts=[changed, UserPromptPart('go')])]) == [changed]
-    assert _restored([opening], [ModelRequest(parts=[withdrawn, UserPromptPart('go')])]) == [withdrawn]
     one_off = SystemPromptPart('Use a scratch database.', context_id='system_prompt:db', scope='request')
-    assert _restored([opening], [ModelRequest(parts=[one_off, UserPromptPart('go')])]) == [opening]
+
+    assert await _restored([opening], [ModelRequest(parts=[changed, UserPromptPart('go')])]) == [changed]
+    assert await _restored([opening], [ModelRequest(parts=[withdrawn, UserPromptPart('go')])]) == [withdrawn]
+    assert await _restored([opening], [ModelRequest(parts=[one_off, UserPromptPart('go')])]) == [opening]
 
 
 async def test_an_appended_prompt_that_opened_empty_still_reaches_the_model_after_a_compaction():
@@ -214,25 +222,49 @@ async def test_an_appended_prompt_that_opened_empty_still_reaches_the_model_afte
     assert any('Mode: careful.' in content for content in model_saw), model_saw
 
 
-def test_a_kept_opening_request_has_its_appended_prompt_swapped_for_the_latest_statement():
+async def test_a_kept_opening_request_has_its_appended_prompt_swapped_for_the_latest_statement():
     """The kept first request holds one statement per appended prompt, its latest, and a second compaction keeps it."""
+    standing = SystemPromptPart(SYSTEM_PROMPT)
     opening = SystemPromptPart('Use the staging database.', context_id='system_prompt:db')
     restated = SystemPromptPart('Use the test database.', context_id='system_prompt:db')
     changed = SystemPromptPart('Use the production database.', context_id='system_prompt:db')
-    first_request = ModelRequest(parts=[SystemPromptPart(SYSTEM_PROMPT), opening, restated, UserPromptPart('first')])
-    last = ModelRequest(parts=[UserPromptPart('latest')])
-    original: list[ModelMessage] = [
-        first_request,
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[standing, opening, restated, UserPromptPart('first')]),
         ModelResponse(parts=[TextPart('ok')]),
         ModelRequest(parts=[changed, UserPromptPart('go')]),
         ModelResponse(parts=[TextPart('ok')]),
-        last,
+        ModelRequest(parts=[UserPromptPart('latest')]),
     ]
 
-    compacted = keep_standing_system_prompt(original, [last], [first_request, last])
-    again = keep_standing_system_prompt(compacted, [last], [compacted[0], last])
+    compacted = await _compact(history, first=True)
+    again = await _compact(
+        [*compacted, ModelResponse(parts=[TextPart('ok')]), ModelRequest(parts=[UserPromptPart('next')])], first=True
+    )
 
-    for history in (compacted, again):
-        head = history[0]
-        assert isinstance(head, ModelRequest)
-        assert head.parts == [first_request.parts[0], changed, first_request.parts[3]]
+    assert _system_prompts(compacted[0]) == [standing, changed]
+    assert _system_prompts(again[0]) == [standing, changed]
+
+
+async def test_an_appended_prompt_whose_latest_statement_is_kept_keeps_an_empty_opening():
+    """When only the latest statement survives, an empty opening marks the prompt, so a later compaction restores it."""
+    standing = SystemPromptPart(SYSTEM_PROMPT)
+    opening = SystemPromptPart('Use the staging database.', dynamic_ref='db', context_id='system_prompt:db')
+    changed = SystemPromptPart('Use the production database.', dynamic_ref='db', context_id='system_prompt:db')
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[standing, opening, UserPromptPart('first')]),
+        ModelResponse(parts=[TextPart('ok')]),
+        ModelRequest(parts=[changed, UserPromptPart('go')]),
+        ModelResponse(parts=[TextPart('ok')]),
+        ModelRequest(parts=[UserPromptPart('latest')]),
+    ]
+
+    compacted = await _compact(history, keep=3)
+    again = await _compact(
+        [*compacted, ModelResponse(parts=[TextPart('ok')]), ModelRequest(parts=[UserPromptPart('next')])]
+    )
+
+    assert [(part.content, part.dynamic_ref) for part in _system_prompts(compacted[0])] == [
+        (SYSTEM_PROMPT, None),
+        ('', 'db'),
+    ]
+    assert _system_prompts(again[0]) == [standing, changed]
