@@ -1,14 +1,19 @@
 """The `/model` commands and menus, the catalog behind it, and per-model settings."""
 
 import sys
+from dataclasses import replace
 from io import StringIO
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
+from genai_prices.data_snapshot import get_snapshot
+from genai_prices.types import Provider
 from pydantic import JsonValue, ValidationError
 from rich.console import Console
 from termflow.tui import MenuItem
 from termflow.tui.completion import CompleteEvent, Document
+from termflow.tui.keys import Key
 from termflow.tui.menu import Menu, MenuResult
 
 from pydantic_ai import Agent, ModelRequestContext, RunContext
@@ -60,6 +65,37 @@ def test_catalog_merges_sources_and_only_lists_runnable_providers() -> None:
     assert astra.provider == 'openai-codex' and astra.context_window is None and astra.prices is None
     sonnet = next(model for model in merged if model.name.startswith('anthropic:claude') and model.prices)
     assert sonnet.context_window and 'MTok' in (sonnet.prices or '')
+
+
+def test_catalog_only_suggests_supported_cloudflare_models(monkeypatch: pytest.MonkeyPatch) -> None:
+    snapshot = get_snapshot()
+    cloudflare = next(provider for provider in snapshot.providers if provider.id == 'cloudflare')
+    openai = next(provider for provider in snapshot.providers if provider.id == 'openai')
+    cloudflare_ids = (
+        '@cf/cloudflare/clef',
+        '@cf/cloudflare/clef-flash',
+        '@cf/meta/llama-4-scout-17b-16e-instruct',
+        '@cf/cloudflare/clef-omni',
+        '@cf/meta/llama-3.1-8b-instruct-fp8',
+        '@cf/baai/bge-base-en-v1.5',
+    )
+    providers: list[Provider] = [
+        replace(cloudflare, models=[replace(cloudflare.models[0], id=name) for name in cloudflare_ids]),
+        replace(openai, models=[replace(openai.models[0], id='catalog-only')]),
+    ]
+    monkeypatch.setattr(
+        'pydantic_ai_pax.models.model_catalog.get_snapshot', lambda: replace(snapshot, providers=providers)
+    )
+    decisions = {'cloudflare-decisions:@cf/cloudflare/clef', 'cloudflare-decisions:@cf/cloudflare/clef-flash'}
+    supported = {'cloudflare:@cf/meta/llama-4-scout-17b-16e-instruct'}
+    priced = genai_prices_models()
+    assert {model.name for model in priced if model.provider == 'cloudflare'} == supported
+    assert {model.name for model in priced if model.provider == 'cloudflare-decisions'} == decisions
+    assert 'openai:catalog-only' in {model.name for model in priced}
+    suggested = supported | {'cloudflare:@cf/openai/gpt-oss-20b'}
+    assert {model.name for model in catalog() if model.provider == 'cloudflare'} == suggested
+    custom = 'cloudflare:custom-model'
+    assert {model.name for model in catalog(include=[custom]) if model.provider == 'cloudflare'} == suggested | {custom}
 
 
 def test_settings_form_validates_and_converts() -> None:
@@ -152,16 +188,22 @@ def test_provider_catalog_and_back_navigation(tmp_path: Path) -> None:
     assert run_model_flow(menu, Script(lists=[pick('openai-codex'), pick(0)], choices=[], texts=[]).runners) == []
 
 
-def test_settings_shortcut_does_not_consume_search(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize('shortcut', [Key.TAB, 'ctrl-s'])
+def test_settings_shortcut_does_not_consume_search(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], shortcut: str
+) -> None:
     context, _ = make_context(tmp_path)
     menu = ModelMenu(context)
-    keys = iter(['s', 'ctrl-s'])
+    keys = iter(['s', shortcut])
     monkeypatch.setattr('pydantic_ai_pax.ui.menus.model_menu.menu_key', lambda: next(keys))
     widget = menu.build()
     result = widget.run()
+    output = capsys.readouterr().out
     assert widget.highlighted is not None
     assert 's' in str(widget.highlighted.value).lower()
     assert result == menu.settings_marker(widget, widget.highlighted)
+    assert 'Tab settings' in output
+    assert 'Ctrl+S' not in output
     with pytest.raises(StopIteration):
         next(keys)
 
@@ -183,7 +225,7 @@ async def test_model_menu_rows_details_and_flow(tmp_path: Path) -> None:
     assert menu.details(MenuItem('stray', value='nope')) == ''
     assert menu.build() is not None
     marker = menu.settings_marker(object(), priced)
-    # `Ctrl+S` closes the list for the model's settings menu, then the list opens again on that model.
+    # `Tab` closes the list for the model's settings menu, then the list opens again on that model.
     script = Script(
         lists=[pick('anthropic'), marker, pick('max_tokens'), MenuResult(cancelled=True), pick(priced.value)],
         choices=[],
@@ -260,7 +302,7 @@ async def test_saved_model_picker_and_completion(tmp_path: Path) -> None:
     original = context.settings.model
     assert original is not None
     context.store.add_model(name='test')
-    assert model_completions(context, ['']) == ['add', 'settings', 'chains', *sorted([original, 'test'])]
+    assert model_completions(context, ['']) == ['add', 'decision', 'settings', 'chains', *sorted([original, 'test'])]
     assert model_completions(context, ['settings', '']) == sorted([original, 'test'])
     assert 'openai-codex:' in model_completions(context, ['add', ''])
     assert model_completions(context, ['test', 'extra']) == []
@@ -326,7 +368,7 @@ def test_empty_model_picker(tmp_path: Path) -> None:
         store=SettingsStore(tmp_path / 'empty.db'),
         apply_setting=lambda key, settings: None,
     )
-    assert model_completions(context, []) == ['add', 'settings', 'chains']
+    assert model_completions(context, []) == ['add', 'decision', 'settings', 'chains']
     widget = build_model_picker(context)
     assert widget.highlighted is not None
     assert not widget.highlighted.disabled
@@ -636,6 +678,33 @@ def test_missing_sdk_without_a_pax_extra_reports_core_error(monkeypatch: pytest.
     assert str(exc_info.value) == f'Cannot use groq:llama with the Python Pax runs on ({sys.executable}): {error}'
 
 
+def test_cloudflare_chat_checks_optional_sdk(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Cloudflare keeps native decision imports independent from the optional chat SDK, which chat still needs.
+
+    A unit test, not a VCR test: `check_installed` makes no request, and a missing SDK can only be produced by
+    raising its import error here.
+    """
+
+    def missing_sdk(module: str):
+        assert module == 'pydantic_ai.models.cloudflare'
+        raise ImportError('Please install the OpenAI SDK')
+
+    monkeypatch.setattr('pydantic_ai_pax.models.model_catalog.import_module', missing_sdk)
+    with pytest.raises(ValueError, match='OpenAI SDK'):
+        model_catalog.check_installed('cloudflare:@cf/meta/llama-4-scout-17b-16e-instruct')
+
+
+def test_cloudflare_clef_does_not_require_chat_sdk(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Cloudflare keeps native decision imports independent from the optional chat SDK: Clef imports no chat module.
+
+    A unit test, not a VCR test: `check_installed` makes no request.
+    """
+    no_chat_import = Mock()
+    monkeypatch.setattr('pydantic_ai_pax.models.model_catalog.import_module', no_chat_import)
+    model_catalog.check_installed('cloudflare-decisions:@cf/cloudflare/clef-flash')
+    no_chat_import.assert_not_called()
+
+
 async def test_shell_registers_model_subcommands_and_deprecated_aliases(tmp_path: Path) -> None:
     store = SettingsStore(tmp_path / 'config.db')
     shell = create_shell(
@@ -659,7 +728,7 @@ async def test_shell_registers_model_subcommands_and_deprecated_aliases(tmp_path
     assert '/add_model: Deprecated: use /model add' in help_text
     assert '/model_settings: Deprecated: use /model settings' in help_text
     assert '/chain: Alias of /model chains' in help_text
-    assert completions('/model ') == ['add', 'settings', 'chains', 'test']
+    assert completions('/model ') == ['add', 'decision', 'settings', 'chains', 'test']
     assert completions('/model settings ') == completions('/model_settings ') == ['test']
     assert 'openai-codex:' in completions('/model add ') and completions('/model add ') == completions('/add_model ')
     mid_turn = ('/model', '/model add', '/model settings', '/model chains', '/add_model', '/model_settings', '/chain')

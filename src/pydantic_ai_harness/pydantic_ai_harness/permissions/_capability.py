@@ -26,7 +26,7 @@ from pydantic_ai.tools import (
 )
 from pydantic_ai_harness._durable import in_durable_context
 from pydantic_ai_harness._shell_command import shell_command, shell_command_arg
-from pydantic_ai_harness.file_system._tool_kinds import CREATE_DIRECTORY_KIND, EDIT_FILE_KIND, WRITE_FILE_KIND
+from pydantic_ai_harness.file_system._tool_kinds import WRITE_TOOL_KINDS
 from pydantic_ai_harness.permissions._protected import command_locations, matches_any, write_locations
 from pydantic_ai_harness.permissions._rules import (
     COMMAND_LIMIT,
@@ -66,8 +66,6 @@ DEFAULT_ASK_COMMANDS: tuple[str, ...] = (
 )
 """Regular expressions for the commands `'auto'` asks about: forced or recursive deletes, `git push` and
 history rewrites, `sudo`, network clients, and package installs. Each is searched for anywhere in the command."""
-
-_WRITE_KINDS = frozenset({WRITE_FILE_KIND.id, EDIT_FILE_KIND.id, CREATE_DIRECTORY_KIND.id})
 
 _PROTECTED_REASONS: dict[PermissionAction, str] = {
     'command': 'This command may change a protected path, so only a person can approve it.',
@@ -540,7 +538,7 @@ class Permissions(AbstractCapability[AgentDepsT]):
         if mode == 'full':
             return None
         label = f'The maximum permission mode, {mode!r},' if ceiling else f'{mode.capitalize()} mode'
-        if tool_def.tool_kind in _WRITE_KINDS:
+        if tool_def.tool_kind in WRITE_TOOL_KINDS:
             # The file tools only reach files inside their root, so `'auto'` lets them write.
             path = args.get('path')
             if mode == 'read-only' and not allowed and isinstance(path, str):
@@ -592,7 +590,7 @@ def _subject(
     if command is not None:
         return 'command', command
     path = args.get('path')
-    if tool_def.tool_kind in _WRITE_KINDS and isinstance(path, str):
+    if tool_def.tool_kind in WRITE_TOOL_KINDS and isinstance(path, str):
         return 'write', path
     return None
 
