@@ -1156,13 +1156,14 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
         """Reject capabilities added per-run inside a durable workflow or flow."""
         if not self.in_durable_context:
             return
-        # A durability capability added by the run validates the run's other additions.
-        capabilities = [capability for capability in capabilities if capability is not self]
         prefix = (
             f'Capabilities added per-run inside a {self.engine_name} {self.durable_container_noun} are not supported'
         )
         if isinstance(self.get_durable_operation_backend(), RegisteredOperationBackend):
-            if names := _type_names(capability for capability in capabilities if not capability._safe_at_runtime):
+            # A durability capability added by the run validates the run's other additions.
+            if names := _type_names(
+                capability for capability in capabilities if capability is not self and not capability._safe_at_runtime
+            ):
                 raise UserError(
                     f'{prefix}: {names}. {self.engine_name} registers durable {self.durable_unit_plural} when a '
                     f'capability is bound to the agent, before the {self.durable_container_noun} starts. A '
@@ -1193,7 +1194,12 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
             # An id-less capability that opts out of binding rejects its own durable runs.
             unbound = bool(operations) and capability._durable_operations_need_id
         else:
-            unbound = any((capability_id, name) not in self._bound_capability_operations for name in operations)
+            # A replacement dispatches through the bound declaration's method, so it must implement the same one.
+            unbound = any(
+                (bound := self._capability_declarations.get((capability_id, name))) is None
+                or bound.function.__name__ != declaration.function.__name__
+                for name, declaration in operations.items()
+            )
         wrapped: list[AbstractCapability[AgentDepsT]] = []
         while isinstance(capability, WrapperCapability):
             capability = capability.wrapped

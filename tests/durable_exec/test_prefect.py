@@ -19,7 +19,7 @@ from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any, Literal, Self, cast
+from typing import Any, ClassVar, Literal, Self, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
@@ -4807,9 +4807,45 @@ class _AuditingWrapper(WrapperCapability[object]):
         self.calls.append(TaskRunContext.get() is not None)
 
 
+@dataclass
+class _RenamedAudit(AbstractCapability[object]):
+    id: str | None = 'audit'
+    calls: list[bool] = field(default_factory=list[bool])
+
+    async def before_run(self, ctx: RunContext[object]) -> None:
+        await self.log(ctx)
+
+    @durable_operation(name='record')
+    async def log(self, ctx: RunContext[object]) -> None:
+        self.calls.append(TaskRunContext.get() is not None)
+
+
+@dataclass(init=False, kw_only=True)
+class _AuditingPrefectDurability(PrefectDurability):
+    calls: ClassVar[list[bool]] = []
+
+    async def before_run(self, ctx: RunContext[object]) -> None:
+        await super().before_run(ctx)
+        await self.record(ctx)
+
+    @durable_operation(name='record')
+    async def record(self, ctx: RunContext[object]) -> None:
+        self.calls.append(TaskRunContext.get() is not None)
+
+
 @pytest.mark.parametrize('blockbuster_enabled', [False])
 @pytest.mark.parametrize(
-    'case', ['unbound', 'id_less', 'wrapped', 'wrapped_replacement', 'wrapper_operations', 'engine_added_by_run']
+    'case',
+    [
+        'unbound',
+        'id_less',
+        'wrapped',
+        'wrapped_replacement',
+        'renamed_replacement',
+        'wrapper_operations',
+        'engine_added_by_run',
+        'engine_operations',
+    ],
 )
 async def test_prefect_durability_rejects_unbound_durable_operations_from_per_run_capability(
     blockbuster_enabled: bool, case: str
@@ -4825,8 +4861,15 @@ async def test_prefect_durability_rejects_unbound_durable_operations_from_per_ru
     elif case == 'wrapper_operations':
         audit = _AuditingWrapper(wrapped=AbstractCapability[object]())
         run_capabilities = [audit]
+    elif case == 'renamed_replacement':
+        agent_capabilities.insert(0, _PerRunAudit())
+        audit = _RenamedAudit()
+        run_capabilities = [audit]
     elif case == 'engine_added_by_run':
         agent_capabilities, run_capabilities = [], [PrefectDurability(), audit]
+    elif case == 'engine_operations':
+        _AuditingPrefectDurability.calls.clear()
+        agent_capabilities, run_capabilities = [], [_AuditingPrefectDurability()]
     agent = Agent(TestModel(), name=f'durability_per_run_operation_{case}', capabilities=agent_capabilities)
 
     @flow
@@ -4835,7 +4878,7 @@ async def test_prefect_durability_rejects_unbound_durable_operations_from_per_ru
 
     with pytest.raises(UserError, match=r'Prefect flow are not supported when they have .* not bind: '):
         await run_agent()
-    assert audit.calls == []
+    assert audit.calls == _AuditingPrefectDurability.calls == []
 
 
 @pytest.mark.parametrize('blockbuster_enabled', [False])
