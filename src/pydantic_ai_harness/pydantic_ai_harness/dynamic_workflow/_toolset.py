@@ -1089,7 +1089,8 @@ class DynamicWorkflowToolset(AbstractToolset[AgentDepsT]):
         branches = _LambdaBranches(bridge, self.tool_name) if bridge is not None else None
         sequential = any(_runs_under_dbos(w.agent) for w in self._by_name.values())
         scheduled_dispatch, flush = self._schedule(ctx, dispatch, branches, sequential=sequential)
-        limits = replay_safe_limits(_resolve_resource_limits(self.resource_limits), replayed=in_temporal)
+        configured = _resolve_resource_limits(self.resource_limits)
+        limits = replay_safe_limits(configured, replayed=in_temporal)
         capture = PrintCapture()
         type_check_stubs = self._build_type_check_stubs()
         in_workflow_token = _in_workflow.set(True)
@@ -1107,7 +1108,7 @@ class DynamicWorkflowToolset(AbstractToolset[AgentDepsT]):
                 flush=flush,
                 global_sequential=sequential,
                 portal=monty.portal,
-                max_sleep_seconds=limits.get('max_feed_duration_secs'),
+                max_sleep_seconds=configured.get('max_feed_duration_secs'),
             )
             try:
                 completed = await executor.run(partial(session.feed_start, code, print_callback=capture.callback))

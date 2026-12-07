@@ -130,6 +130,21 @@ time_limited_orchestrator_agent = Agent(
 )
 
 
+# Sleep budgets sum requested delays, so they stay deterministic and still apply in workflow code.
+SLEEPY_SCRIPT = (
+    "import asyncio\nawait summarize(task='alpha')\ntry:\n    await asyncio.sleep(3600)\n    r = 'slept'\n"
+    "except TimeoutError:\n    r = 'sleep capped'\nr"
+)
+sleep_limited_orchestrator_agent = Agent(
+    FunctionModel(partial(_orchestrator_model, script=SLEEPY_SCRIPT)),
+    name='dynamic_workflow_temporal_sleep_limited_agent',
+    capabilities=[
+        DynamicWorkflow(agents=[summarize_agent], resource_limits={'max_duration_seconds': 1}),
+        TemporalDurability(activity_config=ACTIVITY_CONFIG),
+    ],
+)
+
+
 @workflow.defn
 class DynamicWorkflowWorkflow:
     @workflow.run
@@ -178,6 +193,32 @@ async def test_dynamic_workflow_time_limit_does_not_apply_in_temporal_workflow(c
         workflows=[TimeLimitedDynamicWorkflowWorkflow], plugins=[PydanticAIPlugin()], workflow_runner=_workflow_runner()
     ).replay_workflow(history)
     assert replay_result.replay_failure is None
+
+
+@workflow.defn
+class SleepLimitedDynamicWorkflowWorkflow:
+    @workflow.run
+    async def run(self, prompt: str) -> str:
+        result = await sleep_limited_orchestrator_agent.run(prompt)
+        return str(result.output)
+
+
+async def test_dynamic_workflow_sleep_budget_applies_in_temporal_workflow(client: Client) -> None:
+    """The configured duration still caps sleeps in workflow code, where the time limit itself is dropped."""
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[SleepLimitedDynamicWorkflowWorkflow],
+        plugins=[AgentPlugin(sleep_limited_orchestrator_agent), AgentPlugin(summarize_agent)],
+        workflow_runner=_workflow_runner(),
+    ):
+        output = await client.execute_workflow(
+            SleepLimitedDynamicWorkflowWorkflow.run,
+            args=['Summarize alpha'],
+            id='test_dynamic_workflow_temporal_sleep_limit',
+            task_queue=TASK_QUEUE,
+        )
+    assert output == 'done: sleep capped'
 
 
 async def test_dynamic_workflow_runs_in_temporal_workflow(client: Client) -> None:
