@@ -3010,21 +3010,6 @@
         "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_agent.py::TemporalAgent.override"
       ]
     },
-    "WrapperAgent.run_ephemeral": {
-      "engines": [
-        "dbos",
-        "prefect",
-        "temporal"
-      ],
-      "kinds": [
-        "override"
-      ],
-      "sites": [
-        "pydantic_ai_slim/pydantic_ai/durable_exec/dbos/_agent.py::DBOSAgent.run_ephemeral",
-        "pydantic_ai_slim/pydantic_ai/durable_exec/prefect/_agent.py::PrefectAgent.run_ephemeral",
-        "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_agent.py::TemporalAgent.run_ephemeral"
-      ]
-    },
     "WrapperAgent.toolsets": {
       "engines": [
         "dbos",
