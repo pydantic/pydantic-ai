@@ -912,6 +912,8 @@ class TestWriteRules:
             ('cp -t', []),
             ('cp a -t', ['a', 'a']),
             ('cp --target-dir=.pax a', ['a', '.pax/a']),
+            ('cp -toutput a/b', ['a/b', 'output/b']),
+            ("sed --in-p 's/a/b/' f", ['s/a/b/', 'f']),
             ('sed -n p /dev/null;>/dev/null cp a AGENTS.md', None),
             ("perl -pi -e 's/a/b/' -t AGENTS.md", ['s/a/b/', 'AGENTS.md']),
             ('cp a .pax/settings.json # why', None),

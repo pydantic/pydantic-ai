@@ -380,12 +380,12 @@ def _arg_matches(rule: PermissionRule[Any], value: object, glob: str, *, posix: 
 _WRITE_EVERY_OPERAND = frozenset({'tee', 'rm', 'truncate'})
 _WRITE_DESTINATION = frozenset({'cp', 'install', 'ln', 'mv'})
 _WRITE_IN_PLACE = frozenset({'sed', 'perl'})
-_IN_PLACE_OPTION = re.compile(r'-[A-Za-z]*i(.*)|--in-place=?(.*)')
+_IN_PLACE_OPTION = re.compile(r'-[A-Za-z]*i(.*)|--(?:i|in|in-|in-p|in-pl|in-pla|in-plac|in-place)(?:=(.*))?')
 """`sed -i` or `perl -i`, with the backup suffix, if any, as its group."""
 _WRITERS = _WRITE_EVERY_OPERAND | _WRITE_DESTINATION | _WRITE_IN_PLACE
 _BACKUP_OPTION = re.compile(r'--b|--su|-[A-Za-z]*[bS]')
 """A `cp`, `install`, `ln` or `mv` option that makes or names a backup of the destination."""
-_SHORT_TARGET_DIRECTORY = re.compile(r'-[A-Za-z]*t(.*)')
+_SHORT_TARGET_DIRECTORY = re.compile(r'-[A-Za-z]*?t(.*)')
 
 
 def _target_directory(arg: str) -> str | None:
