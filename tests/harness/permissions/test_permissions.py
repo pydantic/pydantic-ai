@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import shutil
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 
@@ -197,10 +198,10 @@ class TestPermissions:
 
         await agent.run('go')
 
-        assert [(request.action, request.subject) for request in person.asked] == [
-            ('write', 'a.txt'),
-            ('write', '"a.txt" -> "b.txt"'),
-            ('write', '"a.txt" -> "c.txt"'),
+        assert [(request.action, request.operation, request.subject) for request in person.asked] == [
+            ('write', 'delete', 'a.txt'),
+            ('write', 'move', '"a.txt" -> "b.txt"'),
+            ('write', 'copy', '"a.txt" -> "c.txt"'),
         ]
         assert sorted(path.name for path in tmp_path.iterdir()) == ['a.txt']
 
@@ -291,8 +292,91 @@ class TestPermissions:
             # Asked once: the second write's parent exists by then.
             assert sorted(path.name for path in (tmp_path / 'out' / 'sub').iterdir()) == ['note.txt', 'other.txt']
             assert [(request.call.tool_name, request.subject, request.reason) for request in person.asked] == [
-                ('write_file', 'out/sub/note.txt', "A permission rule applies to creating 'out'.")
+                (
+                    'write_file',
+                    'out/sub/note.txt (creates "out", "out/sub")',
+                    "A permission rule applies to creating 'out'.",
+                )
             ]
+
+    async def test_a_remembered_write_does_not_approve_recreating_its_parent(self, tmp_path: Path) -> None:
+        """Approved while `out` existed, the write said nothing about creating it, so that is asked about again."""
+        (tmp_path / 'out').mkdir()
+        person = _Person(PermissionDecision(approved=True, remember=True), PermissionDecision(approved=False))
+        write = ('write_file', {'path': 'out/report.txt', 'content': 'x'})
+        agent = Agent[None, 'str | DeferredToolRequests'](
+            _calls(write),
+            deps_type=type(None),
+            output_type=[str, DeferredToolRequests],
+            capabilities=[
+                LocalWorkspace(tmp_path),
+                FileSystem(create_parents=True),
+                Permissions('read-only', rules=[PermissionRule('ask', tools=['create_directory'])]),
+                HandleDeferredToolCalls[None](approval_ask(person)),
+            ],
+        )
+
+        await agent.run('go', conversation_id='c')
+        shutil.rmtree(tmp_path / 'out')
+        await agent.run('go', conversation_id='c', model=_calls(write))
+
+        assert [request.subject for request in person.asked] == ['out/report.txt', 'out/report.txt (creates "out")']
+        assert not (tmp_path / 'out').exists()
+
+    @pytest.mark.parametrize(
+        ('create_parents', 'path', 'output'),
+        [
+            (False, 'out/note.txt', "Parent directory 'out' does not exist"),
+            (True, '../outside/note.txt', 'is outside the project root'),
+        ],
+    )
+    async def test_a_directory_rule_never_probes_a_parent_the_file_system_would_not_create(
+        self, tmp_path: Path, create_parents: bool, path: str, output: str
+    ) -> None:
+        """Without `create_parents`, or outside the root, the file system's own refusal is what the model sees.
+
+        A denial instead would tell the model whether a directory it can't reach exists.
+        """
+        (tmp_path / 'project').mkdir()
+        agent = Agent[None, 'str | DeferredToolRequests'](
+            _calls(('write_file', {'path': path, 'content': 'x'})),
+            deps_type=type(None),
+            output_type=[str, DeferredToolRequests],
+            capabilities=[
+                LocalWorkspace(tmp_path / 'project'),
+                FileSystem(create_parents=create_parents),
+                Permissions(rules=[PermissionRule('deny', tools=['create_directory'])]),
+            ],
+        )
+
+        result = await agent.run('go')
+
+        assert isinstance(result.output, str)
+        assert output in result.output
+        assert 'permission rule' not in result.output
+        assert not (tmp_path / 'project' / 'out').exists()
+
+    async def test_a_directory_rule_applies_to_the_file_system_making_the_parent(self, tmp_path: Path) -> None:
+        """With two `FileSystem`s, the rules for the writing one's `create_directory` apply, not the other's."""
+        agent = Agent[None, 'str | DeferredToolRequests'](
+            _calls(
+                ('repo_write_file', {'path': 'repo/note.txt', 'content': 'x'}),
+                ('scratch_write_file', {'path': 'scratch/note.txt', 'content': 'y'}),
+            ),
+            deps_type=type(None),
+            output_type=[str, DeferredToolRequests],
+            capabilities=[
+                LocalWorkspace(tmp_path),
+                FileSystem(create_parents=True).prefix_tools('scratch'),
+                FileSystem(create_parents=True).prefix_tools('repo'),
+                Permissions(rules=[PermissionRule('deny', tools=['repo_create_directory'])]),
+            ],
+        )
+
+        await agent.run('go')
+
+        assert not (tmp_path / 'repo').exists()
+        assert (tmp_path / 'scratch' / 'note.txt').read_text() == 'y'
 
     async def test_remember_skips_asking_again_in_the_conversation_only(self, tmp_path: Path) -> None:
         person = _Person(PermissionDecision(approved=True, remember=True), PermissionDecision(approved=False))

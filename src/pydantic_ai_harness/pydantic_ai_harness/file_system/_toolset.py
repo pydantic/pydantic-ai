@@ -1241,6 +1241,27 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
                 return refusal
         return None
 
+    async def _parents_to_create(self, workspace: WorkspaceBackend, path: str) -> list[str]:
+        """The missing parents a write to `path` would create, relative to the root, outermost first.
+
+        None without `create_parents`, and none for a path the tools refuse, which is never probed beyond
+        those checks, so nothing about a path outside the root or the patterns is learned from the answer.
+        """
+        if not self._create_parents:
+            return []
+        scope = await self._scope(workspace)
+        try:
+            resolved = await self._safe_resolve(scope, path, write=True)
+        except PermissionError:
+            return []
+        missing: list[str] = []
+        current = scope.paths.dirname(resolved)
+        # The root exists, so the walk ends inside it.
+        while (await self._stat(scope, current)) is None:
+            missing.append(scope.relative(current, scope.bounds.root))
+            current = scope.paths.dirname(current)
+        return missing[::-1]
+
     async def _create_parent(
         self, scope: _Scope, ctx: RunContext[AgentDepsT] | None, directory: str, path: str
     ) -> str | None:
@@ -2510,8 +2531,7 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
                 await self._recheck_source(
                     scope, source, (source_resolved, source_real), moving=moving, guards=(expected_hash,)
                 )
-                if await self._safe_resolve_real(scope, destination, write=True) != (resolved, real):
-                    raise ModelRetry(f'Path {destination!r} was replaced while the change was announced. Retry.')
+                await self._recheck_destination(scope, destination, (resolved, real))
             if (
                 ctx is not None
                 and (
@@ -2523,7 +2543,7 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
                         destination,
                         source_entry,
                         (source_resolved, source_real),
-                        resolved,
+                        (resolved, real),
                         expected_hash=expected_hash,
                     )
                 )
@@ -2552,12 +2572,12 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
         destination: str,
         source_entry: FileEntry,
         source_resolution: tuple[str, str],
-        resolved: str,
+        resolution: tuple[str, str],
         *,
         expected_hash: str | None,
     ) -> str | None:
         """Announce a move or copy, then recheck it once approved; return a listener's refusal, or `None`."""
-        source_resolved = source_resolution[0]
+        source_resolved, resolved = source_resolution[0], resolution[0]
         change, source_guard, destination_guard = await self._transfer_change(
             scope, operation, source_entry, source_resolved, resolved
         )
@@ -2568,9 +2588,16 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
         await self._recheck_source(
             scope, source, source_resolution, moving=operation == 'move', guards=(expected_hash, source_guard)
         )
+        # The real destination too: a parent symlink retargeted meanwhile would lead the write to another file.
+        await self._recheck_destination(scope, destination, resolution)
         if destination_guard is not None:
             await self._check_guard(scope, resolved, destination, destination_guard)
         return None
+
+    async def _recheck_destination(self, scope: _Scope, destination: str, resolution: tuple[str, str]) -> None:
+        """Refuse a move or copy whose destination no longer resolves, through its symlinks, as it was checked."""
+        if await self._safe_resolve_real(scope, destination, write=True) != resolution:
+            raise ModelRetry(f'Path {destination!r} was replaced while the change was announced. Retry.')
 
     async def _recheck_source(
         self,

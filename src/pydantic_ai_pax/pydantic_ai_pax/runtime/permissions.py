@@ -31,6 +31,7 @@ from pydantic_ai.tools import (
 )
 from pydantic_ai_harness.ask_user import AskUserRequest, AskUserResponse, Question, QuestionOption
 from pydantic_ai_harness.deny_unanswered import DenyUnanswered
+from pydantic_ai_harness.file_system import FileOperation
 from pydantic_ai_harness.permissions import (
     Approver,
     PermissionDecision,
@@ -360,7 +361,12 @@ def _question_text(request: PermissionRequest) -> str:
         return printable(f'{request.reason} Allow this tool call?\n{request.subject}')
     if request.action == 'command':
         return printable(f'{request.reason} Run this command?\n{request.subject}')
-    return printable(f'{request.reason} Write {request.subject}?')
+    verb = _FILE_VERBS.get(request.operation, 'Write')
+    return printable(f'{request.reason} {verb} {request.subject}?')
+
+
+_FILE_VERBS: dict[FileOperation | None, str] = {'delete': 'Delete', 'move': 'Move', 'copy': 'Copy'}
+"""How the prompt names a file change other than a write, which removes a file or takes another's content."""
 
 
 def decision(response: AskUserResponse) -> PermissionDecision:

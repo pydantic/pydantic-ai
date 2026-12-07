@@ -127,7 +127,7 @@ A `PermissionRule` matches a call when every field it sets matches:
 
 When several rules match, `'deny'` beats `'ask'`, which beats `'allow'`, whatever their order, so a broad allow rule cannot override a deny rule.
 
-With `FileSystem(create_parents=True)`, `write_file`, `move_file`, and `copy_file` create missing parent directories without a `create_directory` call, so the ask and deny rules for `create_directory` are also checked against each missing parent, matched as its `path`: one that asks holds the call and one that denies refuses it, with a reason naming the directory.
+With `FileSystem(create_parents=True)`, `write_file`, `move_file`, and `copy_file` create missing parent directories without a `create_directory` call, so the ask and deny rules for that `FileSystem`'s own `create_directory` tool, whatever it is named, are also checked against each parent it would create, matched as its `path` relative to its root: one that asks holds the call and one that denies refuses it, with a reason naming the directory. Only a destination the `FileSystem` accepts is checked, so a path outside its root or denied by its patterns gets its usual error. Such a call's subject also names the directories, as in `out/report.txt (creates "out")`, so a remembered approval of the file alone does not cover creating them.
 
 - **`'allow'`** runs the call without the `'read-only'` mode asking. A command that matches `ask_commands` still asks in `'auto'` and `'read-only'`: remove a pattern from `ask_commands` to let it run.
 - **`'ask'`** holds the call like the mode does. A file write or command goes to the approver of `approval_ask` or `ask_permissions` with the rule's `reason`. A call to any other tool is held with a plain `ApprovalRequired`, like `requires_approval=True`, with the rule's `reason` in its metadata. The approver is not asked about it, which is left for another handler, so add one, as shown below.
@@ -194,7 +194,7 @@ permissions = Permissions(lambda ctx: current)
 | `permissions.mode` | the permission mode in effect |
 | `permissions.reason` | the rule's reason, or why the mode asks, only when `trace_include_content` is on |
 
-A held call also shows up in the run's deferred tool requests and results, which carry the request's `subject` and `reason` as metadata. A call a rule denies shows up in the history as a `ToolReturnPart` with `outcome='denied'`.
+A held file write's `PermissionRequest.operation` says which change it makes, such as `'delete'`, `'move'`, or `'copy'`, so an approver can ask "Delete report.txt?" rather than presenting every change as a write. A held call also shows up in the run's deferred tool requests and results, which carry the request's `subject` and `reason` as metadata. A call a rule denies shows up in the history as a `ToolReturnPart` with `outcome='denied'`.
 
 ## Related
 

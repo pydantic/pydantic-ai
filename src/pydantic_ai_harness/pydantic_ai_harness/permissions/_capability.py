@@ -25,16 +25,21 @@ from pydantic_ai.tools import (
     ToolDenied,
     matches_tool_selector,
 )
+from pydantic_ai.toolsets import AbstractToolset, ToolsetTool
 from pydantic_ai_harness._durable import in_durable_context
 from pydantic_ai_harness._shell_command import shell_command, shell_command_arg
+from pydantic_ai_harness.file_system._events import FileOperation
 from pydantic_ai_harness.file_system._tool_kinds import (
     COPY_FILE_KIND,
     CREATE_DIRECTORY_KIND,
+    DELETE_FILE_KIND,
+    EDIT_FILE_KIND,
     MOVE_FILE_KIND,
     WRITE_FILE_KIND,
     WRITE_TOOL_KINDS,
     written_paths,
 )
+from pydantic_ai_harness.file_system._toolset import FileSystemToolset
 from pydantic_ai_harness.permissions._rules import PermissionRule, PermissionRuleSpec, PermissionVerdict, decide
 
 PermissionMode = Literal['full', 'auto', 'read-only']
@@ -68,6 +73,7 @@ class _Asked(BaseModel):
     action: PermissionAction
     subject: str
     reason: str
+    operation: FileOperation | None = None
 
 
 class _Decision(NamedTuple):
@@ -135,6 +141,10 @@ class PermissionRequest:
 
     reason: str
     """Why the current mode or a rule asks about this call, for the person deciding."""
+
+    operation: FileOperation | None = None
+    """The change a `'write'` makes, such as `'delete'`, `'move'` or `'copy'`, so a prompt can name it; `None` for a
+    command."""
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -307,13 +317,13 @@ class Permissions(AbstractCapability[AgentDepsT]):
         rules = [rule for rule in self.rules if await matches_tool_selector(rule.tools, ctx, tool_def)]
         posix = ctx.workspace.platform != 'windows'
         rule = decide(rules, command=command, command_arg=shell_command_arg(tool_def), args=args, posix=posix)
+        subject = _subject(tool_def, args, command)
         parent = await self._parent_rule(ctx, tool_def, args, posix=posix)
-        if parent is not None and (rule is None or _VERDICT_RANK[parent.verdict] > _VERDICT_RANK[rule.verdict]):
-            rule = parent
+        if parent is not None and (rule is None or _VERDICT_RANK[parent[0].verdict] > _VERDICT_RANK[rule.verdict]):
+            rule, subject = parent[0], _creating(subject, parent[1])
         if rule is not None and rule.verdict != 'allow':
-            subject = _subject(tool_def, args, command)
             if rule.verdict == 'ask':
-                return _Decision('ask', 'rule', _rule_asks(rule, subject), rule.reason)
+                return _Decision('ask', 'rule', _rule_asks(rule, subject, tool_def), rule.reason)
             return _Decision('deny', 'rule', reason=rule.reason, action=None if subject is None else subject[0])
         asked = self._mode_asks(mode, tool_def=tool_def, args=args, command=command, allowed=rule is not None)
         if asked is not None:
@@ -322,22 +332,19 @@ class Permissions(AbstractCapability[AgentDepsT]):
 
     async def _parent_rule(
         self, ctx: RunContext[AgentDepsT], tool_def: ToolDefinition, args: dict[str, Any], *, posix: bool
-    ) -> PermissionRule[AgentDepsT] | None:
+    ) -> tuple[PermissionRule[AgentDepsT], list[str]] | None:
         """The rule that denies or asks about creating a missing parent of the file a write, move or copy makes.
 
         With `create_parents`, `FileSystem` creates those directories without a `create_directory` call, so that
-        tool's rules are applied to each of them here, with a reason naming the directory. The workspace is only
-        checked when such a rule could apply.
+        tool's rules are applied to each of them here, with a reason naming the directory. Returns the rule and
+        the parents the call would create. The workspace is only checked when such a rule could apply.
         """
         name = _PARENT_CREATING_ARGS.get(tool_def.tool_kind)
         if name is None or not isinstance(path := args.get(name), str):
             return None
-        directory_tool = ctx.tool_name_for_kind(CREATE_DIRECTORY_KIND)
-        directory_def = (
-            ctx.tools[directory_tool]
-            if directory_tool is not None
-            else ToolDefinition(name='create_directory', tool_kind=CREATE_DIRECTORY_KIND.id)
-        )
+        if (found := _calling_file_system(ctx, tool_def)) is None:
+            return None
+        file_system, directory_def = found
         rules = [
             rule
             for rule in self.rules
@@ -345,17 +352,10 @@ class Permissions(AbstractCapability[AgentDepsT]):
         ]
         if not rules:
             return None
-        paths = ctx.workspace.paths
-        asked: PermissionRule[AgentDepsT] | None = None
-        parent = paths.dirname(path)
-        while parent and parent != paths.dirname(parent) and not await ctx.workspace.exists(parent):
-            if (rule := decide(rules, command=None, command_arg=None, args={'path': parent}, posix=posix)) is not None:
-                rule = replace(rule, reason=rule.reason or f'A permission rule applies to creating {parent!r}.')
-                if rule.verdict == 'deny':
-                    return rule
-                asked = asked or rule
-            parent = paths.dirname(parent)
-        return asked
+        # Only the parents `FileSystem` would create: none without `create_parents`, or for a path it refuses.
+        parents = await file_system._parents_to_create(ctx.workspace, path)  # pyright: ignore[reportPrivateUsage]
+        rule = _strictest_parent_rule(rules, parents, posix=posix)
+        return None if rule is None else (rule, parents)
 
     def _mode_asks(
         self,
@@ -373,7 +373,12 @@ class Permissions(AbstractCapability[AgentDepsT]):
             # The file tools only reach files inside their root, so `'auto'` lets them write.
             subject = _written(tool_def, args)
             if mode == 'read-only' and not allowed and subject is not None:
-                return _Asked(action='write', subject=subject, reason='Read-only mode asks before every file write.')
+                return _Asked(
+                    action='write',
+                    subject=subject,
+                    reason='Read-only mode asks before every file write.',
+                    operation=_OPERATIONS.get(tool_def.tool_kind),
+                )
             return None
         if command is None:
             return None
@@ -397,6 +402,74 @@ _PARENT_CREATING_ARGS: dict[str | None, str] = {
 """The argument naming the file written, for each `FileSystem` tool that can create missing parent directories."""
 
 _VERDICT_RANK: dict[PermissionVerdict, int] = {'allow': 0, 'ask': 1, 'deny': 2}
+
+_OPERATIONS: dict[str | None, FileOperation] = {
+    WRITE_FILE_KIND.id: 'write',
+    EDIT_FILE_KIND.id: 'edit',
+    CREATE_DIRECTORY_KIND.id: 'create_directory',
+    DELETE_FILE_KIND.id: 'delete',
+    MOVE_FILE_KIND.id: 'move',
+    COPY_FILE_KIND.id: 'copy',
+}
+"""The change each `FileSystem` write tool makes, for the approval prompt."""
+
+
+def _strictest_parent_rule(
+    rules: Sequence[PermissionRule[AgentDepsT]], parents: Sequence[str], *, posix: bool
+) -> PermissionRule[AgentDepsT] | None:
+    """The first rule denying any of `parents`, else the first asking about one, with a reason naming it."""
+    asked: PermissionRule[AgentDepsT] | None = None
+    for parent in parents:
+        rule = decide(rules, command=None, command_arg=None, args={'path': parent}, posix=posix)
+        if rule is None:
+            continue
+        rule = replace(rule, reason=rule.reason or f'A permission rule applies to creating {parent!r}.')
+        if rule.verdict == 'deny':
+            return rule
+        asked = asked or rule
+    return asked
+
+
+def _creating(
+    subject: tuple[PermissionAction, str] | None, parents: Sequence[str]
+) -> tuple[PermissionAction, str] | None:
+    """`subject` naming the directories the call creates too, so remembering the file alone doesn't approve them."""
+    created = ', '.join(json.dumps(parent, ensure_ascii=False) for parent in parents)
+    return None if subject is None else (subject[0], f'{subject[1]} (creates {created})')
+
+
+def _calling_file_system(
+    ctx: RunContext[Any], tool_def: ToolDefinition
+) -> tuple[FileSystemToolset[Any], ToolDefinition] | None:
+    """The `FileSystem` toolset handling a call, with its own `create_directory` tool; `None` for another tool.
+
+    That tool, whatever it is named, not another `FileSystem`'s: its rules are the ones for the directories the
+    call creates. A `FileSystem` without one gets a definition named `create_directory`.
+    """
+    tools = {} if ctx.tool_manager is None else ctx.tool_manager.tools or {}
+    if (calling := tools.get(tool_def.name)) is None or (file_system := _file_system_of(calling)) is None:
+        return None
+    directory_def = next(
+        (
+            tool.tool_def
+            for tool in tools.values()
+            if tool.tool_def.tool_kind == CREATE_DIRECTORY_KIND.id and _file_system_of(tool) is file_system
+        ),
+        ToolDefinition(name='create_directory', tool_kind=CREATE_DIRECTORY_KIND.id),
+    )
+    return file_system, directory_def
+
+
+def _file_system_of(tool: ToolsetTool[Any]) -> FileSystemToolset[Any] | None:
+    """The `FileSystem` toolset a tool comes from, through any wrapper, such as a prefix; `None` for another tool."""
+    found: list[FileSystemToolset[Any]] = []
+
+    def visit(toolset: AbstractToolset[Any]) -> None:
+        if isinstance(toolset, FileSystemToolset):
+            found.append(toolset)
+
+    tool.toolset.apply(visit)
+    return found[0] if found else None
 
 
 def _subject(
@@ -427,12 +500,15 @@ def _written(tool_def: ToolDefinition, args: dict[str, Any]) -> str | None:
     return ' -> '.join(json.dumps(path, ensure_ascii=False) for path in paths)
 
 
-def _rule_asks(rule: PermissionRule[Any], subject: tuple[PermissionAction, str] | None) -> _Asked | None:
+def _rule_asks(
+    rule: PermissionRule[Any], subject: tuple[PermissionAction, str] | None, tool_def: ToolDefinition
+) -> _Asked | None:
     """What a rule asks about a call that runs a command or writes a file; `None` for any other call."""
     if subject is None:
         return None
     reason = rule.reason or f'A permission rule asks before this {_WHAT[subject[0]]}.'
-    return _Asked(action=subject[0], subject=subject[1], reason=reason)
+    operation = _OPERATIONS.get(tool_def.tool_kind) if subject[0] == 'write' else None
+    return _Asked(action=subject[0], subject=subject[1], reason=reason, operation=operation)
 
 
 def _refusal(decision: _Decision) -> SkipToolExecution | ApprovalRequired:
@@ -492,7 +568,15 @@ def permission_requests(requests: DeferredToolRequests) -> list[PermissionReques
             asked = _AskedMetadata.model_validate(requests.metadata.get(call.tool_call_id)).permissions
         except ValidationError:
             continue
-        found.append(PermissionRequest(call=call, action=asked.action, subject=asked.subject, reason=asked.reason))
+        found.append(
+            PermissionRequest(
+                call=call,
+                action=asked.action,
+                subject=asked.subject,
+                reason=asked.reason,
+                operation=asked.operation,
+            )
+        )
     return found
 
 

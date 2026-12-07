@@ -393,6 +393,29 @@ class TestTransferGuardedAfterApproval:
             meddled: content,
         }
 
+    @pytest.mark.parametrize('name', ['move_file', 'copy_file'])
+    async def test_a_destination_retargeted_during_approval_is_refused(self, root: Path, name: str) -> None:
+        """The same bytes behind another symlink target pass the hash check, so the real path is checked too."""
+        for directory in ('public', 'other'):
+            (root / directory).mkdir()
+            (root / directory / 'b.txt').write_text('same\n')
+        (root / 'link').symlink_to('public')
+
+        def retarget() -> None:
+            (root / 'link').unlink()
+            (root / 'link').symlink_to('other')
+
+        results = await call_tools(
+            [_capability(root), Meddler('link/b.txt', retarget)],
+            [(name, {'source': 'a.txt', 'destination': 'link/b.txt'})],
+            workspace=LocalWorkspaceBackend(root),
+        )
+
+        assert "Path 'link/b.txt' was replaced while the change was announced" in results[0]
+        assert (root / 'other' / 'b.txt').read_text() == 'same\n'
+        assert (root / 'public' / 'b.txt').read_text() == 'same\n'
+        assert (root / 'a.txt').read_text() == 'alpha\n'
+
     async def test_an_unreadable_destination_is_replaced_unguarded(self, root: Path) -> None:
         """As `write_file` replaces a file it can't read: there is no hash to guard it with."""
         (root / 'unreadable.txt').write_text('old\n')
