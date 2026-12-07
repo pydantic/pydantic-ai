@@ -3214,10 +3214,10 @@ def _output_submitted(ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[Any, 
 
 
 async def _deliver_requested_cancellation(ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[Any, Any]]) -> None:
-    """Let a cancellation requested by a `before_model_request` hook land before the request is dispatched.
+    """Let a cancellation a request hook asked for land before the request attempt is dispatched.
 
-    A hook that calls `ctx.cancel()` and returns without awaiting would otherwise reach the model before the run's
-    task, or the hook's own, next suspends.
+    A `before_model_request` or `prepare_model_request` hook that calls `ctx.cancel()` and returns without awaiting
+    would otherwise reach a model that answers without suspending.
     """
     if ctx.deps.cancellation.cancel_requested:
         await anyio.lowlevel.checkpoint()
@@ -3523,7 +3523,6 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
                 before_model_request_context[:] = _context_changes(context_before_hooks, context_after_hooks)
             _handler_request_context = req_ctx
             _raise_if_output_submitted(ctx)
-            await _deliver_requested_cancellation(ctx)
             baseline = _AttemptBaseline.capture(
                 req_ctx,
                 self._step_model_settings,
@@ -3959,7 +3958,6 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
                 ctx, run_context, req_ctx, original_request_context=request_context
             )
             _raise_if_output_submitted(ctx)
-            await _deliver_requested_cancellation(ctx)
             return await self._request_attempts(ctx, run_context, req_ctx, state)
 
         root_capability = ctx.deps.root_capability
@@ -4074,6 +4072,7 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
             capture_model_request_span_context(request_context)
             retry_overflow = self._overflow_retry(ctx, run_context, request_context, prepared, compaction)
             try:
+                await _deliver_requested_cancellation(ctx)
                 response = await self._request_attempt(
                     ctx, run_context, request_context, state, failed, compaction, retry_overflow
                 )
@@ -5260,6 +5259,7 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
             attempt_stack = AsyncExitStack()
             opened: _ContinuationStreamedResponse | None = None
             try:
+                await _deliver_requested_cancellation(ctx)
                 compaction.raise_error()
                 # `model_request_stream` stitches the (possibly suspended → complete) segments
                 # into one continuous stream, so the whole chain is presented as a single

@@ -3087,8 +3087,10 @@ async def test_cancel_from_before_model_request_is_delivered_at_the_hooks_next_a
             except asyncio.CancelledError:
                 hook_awaits_raised.append(True)
                 raise
-            hook_awaits_raised.append(False)  # pragma: no cover - the regression this test pins
-            return request_context  # pragma: no cover - the regression this test pins
+            # The regression this test pins: never reached once the cancellation is delivered.
+            hook_awaits_raised.append(False)  # pragma: no cover
+            # The regression this test pins: never reached once the cancellation is delivered.
+            return request_context  # pragma: no cover
 
     async def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:  # pragma: no cover
         await asyncio.sleep(0)  # stands in for the provider round trip
@@ -3121,8 +3123,10 @@ async def test_cancel_from_a_tool_is_delivered_at_the_tools_next_await():
         except asyncio.CancelledError:
             tool_awaits_raised.append(True)
             raise
-        tool_awaits_raised.append(False)  # pragma: no cover - the regression this test pins
-        return 'discarded'  # pragma: no cover - the regression this test pins
+        # The regression this test pins: never reached once the cancellation is delivered.
+        tool_awaits_raised.append(False)  # pragma: no cover
+        # The regression this test pins: never reached once the cancellation is delivered.
+        return 'discarded'  # pragma: no cover
 
     with pytest.raises(RunCancelled):
         await agent.run('go')
@@ -3130,24 +3134,38 @@ async def test_cancel_from_a_tool_is_delivered_at_the_tools_next_await():
     assert tool_awaits_raised == [True]
 
 
-async def test_cancel_from_before_model_request_without_awaiting_skips_the_request():
-    """A `before_model_request` hook that calls `RunContext.cancel()` and returns without awaiting still stops the
-    request, even when the model wouldn't suspend before answering (#16334)."""
-    model_calls: list[int] = []
+class _CancelBeforeRequest(AbstractCapability[None]):
+    async def before_model_request(
+        self, ctx: RunContext[None], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        ctx.cancel()
+        return request_context
 
-    class StopBeforeRequest(AbstractCapability[None]):
-        async def before_model_request(
-            self, ctx: RunContext[None], request_context: ModelRequestContext
-        ) -> ModelRequestContext:
-            ctx.cancel()
-            return request_context
+
+class _CancelWhilePreparingRequest(AbstractCapability[None]):
+    async def prepare_model_request(
+        self, ctx: RunContext[None], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        ctx.cancel()
+        return request_context
+
+
+@pytest.mark.parametrize(
+    'capability',
+    [_CancelBeforeRequest(), _CancelWhilePreparingRequest()],
+    ids=['before_model_request', 'prepare_model_request'],
+)
+async def test_cancel_from_a_request_hook_without_awaiting_skips_the_request(capability: AbstractCapability[None]):
+    """A request hook that calls `RunContext.cancel()` and returns without awaiting still stops the request, even
+    when the model wouldn't suspend before answering (#16334)."""
+    model_calls: list[int] = []
 
     async def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:  # pragma: no cover
         # Never suspends, so only a check before dispatch can keep it from running.
         model_calls.append(len(messages))
         return ModelResponse(parts=[TextPart('never sent')])
 
-    agent = Agent(FunctionModel(model), deps_type=type(None), capabilities=[StopBeforeRequest()])
+    agent = Agent(FunctionModel(model), deps_type=type(None), capabilities=[capability])
     with pytest.raises(RunCancelled) as exc_info:
         await agent.run('go')
 

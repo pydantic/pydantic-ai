@@ -1550,7 +1550,7 @@ class RunContext(Generic[RunContextAgentDepsT]):
                 'or capability hooks) in the same process as the run itself. '
                 'This `RunContext` has no run to cancel.'
             )
-        cancellation.cancel()
+        cancellation.cancel_from_run_work()
 
     @property
     def in_flight(self) -> InFlightRegistry:
