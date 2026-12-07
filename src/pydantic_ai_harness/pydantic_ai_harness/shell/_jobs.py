@@ -432,14 +432,17 @@ class Job:
         """The job launched into `directory`, from its `handle` file, or `None` when there is none."""
         try:
             handle = workspace.paths.join(directory, 'handle')
-            fields = (await workspace.read_bytes(handle)).decode(errors='replace').split()
+            text = _decode_metadata(await workspace.read_bytes(handle))
         except WorkspaceError:
             raise
         except OSError:  # missing, a directory, or unreadable: no job to attach to
             return None
-        if len(fields) != 2 or not fields[0].isdigit():
+        if text is None:
             return None
-        pgid = int(fields[1]) if fields[1].isdigit() else None
+        fields = text.split()
+        if len(fields) != 2 or not (fields[0].isascii() and fields[0].isdigit()):
+            return None
+        pgid = int(fields[1]) if (fields[1].isascii() and fields[1].isdigit()) else None
         return cls(workspace=workspace, directory=directory, pid=int(fields[0]), pgid=pgid, combined=combined)
 
     @property
@@ -471,7 +474,8 @@ class Job:
         """`status.json` as the wrapper published it, or `None` before the first publication."""
         if self._final_status is not None:
             return self._final_status
-        text = await _read_status_text(self.workspace, self.status_path)
+        data = await _read_status_bytes(self.workspace, self.status_path)
+        text = None if data is None else _decode_metadata(data)
         if text is None:
             return None
         # A published exit code never changes; reuse it during drain and final rendering.
@@ -730,20 +734,33 @@ class CommandHandle:
 
     async def _read_exit_code(self) -> tuple[int | None, _StatusRead]:
         try:
-            text = await _read_status_text(self.workspace, self.status_path)
+            data = await _read_status_bytes(self.workspace, self.status_path)
         except (WorkspaceError, OSError):
             return None, 'error'
-        if text is None:
+        if data is None:
             return None, 'missing'
+        if (text := _decode_metadata(data)) is None:
+            return None, 'error'
         return _parse_status(text)
 
 
-async def _read_status_text(workspace: Workspace, status_path: str) -> str | None:
+_MAX_METADATA_BYTES = 4096
+"""Upper bound on job metadata files (`status.json`, `handle`) decoded in memory (valid files are < 64 bytes)."""
+
+
+def _decode_metadata(data: bytes) -> str | None:
+    """Decode bounded job metadata bytes as UTF-8, returning `None` if `data` exceeds `_MAX_METADATA_BYTES`."""
+    if len(data) > _MAX_METADATA_BYTES:
+        return None
+    return data.decode('utf-8', errors='replace')
+
+
+async def _read_status_bytes(workspace: Workspace, status_path: str) -> bytes | None:
     """Read `status_path`, returning `None` when absent and retrying Windows sharing violations."""
     attempts = 1
     while True:
         try:
-            return (await workspace.read_bytes(status_path)).decode('utf-8', errors='replace')
+            return await workspace.read_bytes(status_path)
         except FileNotFoundError:
             return None
         # Before `PermissionError`: a `WorkspaceError` subclassing it is a backend failure, not a sharing violation.
@@ -756,14 +773,8 @@ async def _read_status_text(workspace: Workspace, status_path: str) -> str | Non
         await anyio.sleep(_STATUS_READ_DELAY)
 
 
-_MAX_STATUS_BYTES = 4096
-"""Upper bound on `status.json` size parsed as job metadata (valid files are ~35 bytes)."""
-
-
 def _parse_status(text: str) -> tuple[int | None, Literal['finished', 'pending', 'error']]:
-    """Parse `status.json` into `(exit_code, state)`, rejecting oversized or malformed JSON."""
-    if len(text) > _MAX_STATUS_BYTES:
-        return None, 'error'
+    """Parse `status.json` into `(exit_code, state)`, rejecting malformed JSON."""
     try:
         exit_code = json.loads(text)['exit_code']
     except (ValueError, KeyError, TypeError, RecursionError):

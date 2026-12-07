@@ -360,13 +360,21 @@ async def test_probe_failures_timeouts_and_missing_handles_do_not_falsely_report
     )
     assert await finishing.status() == CommandStatus(state='finished', exit_code=9)
 
-    # Malformed handle file -> unknown.
+    # Malformed, non-ASCII digit (`²`), or oversized handle file -> unknown, never raises.
     bad_handle = tmp_path / 'bad_handle'
     bad_handle.mkdir()
     (bad_handle / 'status.json').write_text('{"pid": 1, "exit_code": null}', encoding='utf-8')
-    (bad_handle / 'handle').write_text('not-a-pid\n', encoding='utf-8')
+    for handle_text in ('not-a-pid\n', '² -\n', '1 ' + '0' * 5000 + '\n'):
+        (bad_handle / 'handle').write_text(handle_text, encoding='utf-8')
+        assert await CommandHandle(workspace=base_workspace, status_path=str(bad_handle / 'status.json')).status() == (
+            CommandStatus(state='unknown')
+        )
+
+    # Non-ASCII digit in the PGID field (`²`) falls back to wrapper-PID-only rather than raising ValueError.
+    (bad_handle / 'handle').write_text(f'{os.getpid()} ²\n', encoding='utf-8')
+    (bad_handle / 'identity').write_text(f'{os.getpid()} stale-boot 0\n', encoding='utf-8')
     assert await CommandHandle(workspace=base_workspace, status_path=str(bad_handle / 'status.json')).status() == (
-        CommandStatus(state='unknown')
+        CommandStatus(state='lost')
     )
 
     # Deeply nested (RecursionError), oversized, or malformed status.json -> unknown, never raises.
