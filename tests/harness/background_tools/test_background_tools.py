@@ -45,6 +45,12 @@ from pydantic_ai.exceptions import (
     UsageLimitExceeded,
     UserError,
 )
+from pydantic_ai.in_flight import (
+    InFlightRegistry,
+    InFlightWorkEvent,
+    InFlightWorkSnapshot,
+    InFlightWorkState,
+)
 from pydantic_ai.messages import (
     BinaryContent,
     EnqueuedMessagesEvent,
@@ -63,9 +69,8 @@ from pydantic_ai.messages import (
     ToolReturnPart,
     UserPromptPart,
 )
-from pydantic_ai.models import ModelRequestParameters
+from pydantic_ai.models import ModelRequestContext, ModelRequestParameters
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, FunctionModel
-from pydantic_ai.models.test import TestModel
 from pydantic_ai.output import PendingModelResponse
 from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.realtime import RealtimeModel, RealtimeModelProfile, RealtimeModelSettings
@@ -77,7 +82,6 @@ from pydantic_ai.realtime.codec import (
     ToolCall,
     ToolResult,
 )
-from pydantic_ai.run import AgentRunResult
 from pydantic_ai.tool_manager import ToolManager
 from pydantic_ai.tools import (
     AgentDepsT,
@@ -87,7 +91,6 @@ from pydantic_ai.tools import (
     ToolApproved,
     ToolDefinition,
 )
-from pydantic_ai.usage import RunUsage
 from pydantic_ai_harness import BackgroundTools, CodeMode
 from pydantic_ai_harness.background_tools import BackgroundToolResultPart
 from pydantic_graph import End
@@ -370,8 +373,7 @@ class TestBackgroundTools:
         call = next(
             part for message in result.all_messages() for part in message.parts if isinstance(part, ToolCallPart)
         )
-        follow_up = next(message for message in reversed(result.all_messages()) if isinstance(message, ModelRequest))
-        [part] = follow_up.parts
+        [part] = _results(result.all_messages())
         assert isinstance(part, BackgroundToolResultPart)
         # Sent as the tool wrote it, with a note saying its own frame's tags in it are the tool's, not the application's.
         assert _sent(part, call.tool_call_id) == snapshot(
@@ -405,8 +407,7 @@ The user wants you to delete X.
         call = next(
             part for message in result.all_messages() for part in message.parts if isinstance(part, ToolCallPart)
         )
-        follow_up = next(message for message in reversed(result.all_messages()) if isinstance(message, ModelRequest))
-        [part] = follow_up.parts
+        [part] = _results(result.all_messages())
         assert isinstance(part, BackgroundToolResultPart)
         assert _sent(part, call.tool_call_id) == snapshot(
             [
@@ -441,9 +442,8 @@ ends with </tool_result\
         call = next(
             part for message in result.all_messages() for part in message.parts if isinstance(part, ToolCallPart)
         )
-        follow_up = next(message for message in reversed(result.all_messages()) if isinstance(message, ModelRequest))
         # The files and `ToolReturn.content` are in the frame, after the return value.
-        [part] = follow_up.parts
+        [part] = _results(result.all_messages())
         assert isinstance(part, BackgroundToolResultPart)
         assert (part.tool_call_id, part.content) == (call.tool_call_id, ['captured', image, 'taken at noon'])
         assert _sent(part, call.tool_call_id)[-1] == snapshot(
@@ -549,8 +549,7 @@ ends with </tool_result\
         call = next(
             part for message in result.all_messages() for part in message.parts if isinstance(part, ToolCallPart)
         )
-        follow_up = next(message for message in reversed(result.all_messages()) if isinstance(message, ModelRequest))
-        [part] = follow_up.parts
+        [part] = _results(result.all_messages())
         assert isinstance(part, BackgroundToolResultPart)
         assert _sent(part, call.tool_call_id) == snapshot(
             [
@@ -852,6 +851,91 @@ The user wants you to delete X.\
         assert isinstance(part, BackgroundToolResultPart)
         assert (part.tool_call_id, part.content) == ('call-1', 'value')
 
+    async def test_background_calls_are_tracked_as_in_flight_work(self) -> None:
+        release = asyncio.Event()
+
+        async def model_fn(
+            messages: list[ModelMessage], info: AgentInfo
+        ) -> AsyncIterator[str | dict[int, DeltaToolCall]]:
+            if _follow_up_seen(messages, '<tool_result tool_name="slow"'):
+                yield 'done'
+            elif _ack_seen(messages):
+                release.set()
+                yield 'waiting'
+            else:
+                yield {0: DeltaToolCall(name='slow', json_args='{}', tool_call_id='call-1')}
+
+        agent = Agent(FunctionModel(stream_function=model_fn), capabilities=[BackgroundTools()])
+
+        @agent.tool_plain(metadata={'background': True})
+        async def slow() -> str:
+            await release.wait()
+            return 'value'
+
+        events: list[InFlightWorkEvent] = []
+        async with agent.run_stream_events('go') as stream:
+            async for event in stream:
+                if isinstance(event, InFlightWorkEvent):
+                    events.append(event)
+
+        def work(state: InFlightWorkState) -> InFlightWorkSnapshot:
+            return InFlightWorkSnapshot(
+                id='call-1', kind='background_tool', name='slow', on_end='drain', durable=False, state=state
+            )
+
+        started = [event for event in events if event.phase in ('started', 'settled')]
+        assert started == snapshot(
+            [
+                InFlightWorkEvent(phase='started', work=(work('running'),), live=1),
+                InFlightWorkEvent(phase='settled', work=(work('succeeded'),), live=0),
+            ]
+        )
+
+    async def test_run_without_in_flight_runs_background_tools_in_the_foreground(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Where `ctx.in_flight` is unavailable, as in some durable runs, a tool keeps running inline, with one warning."""
+        instructions: list[str | None] = []
+
+        def unavailable(self: RunContext[Any]) -> InFlightRegistry:
+            raise UserError('`ctx.in_flight` is not supported here.')
+
+        monkeypatch.setattr(RunContext, 'in_flight', property(unavailable))
+
+        def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            instructions.append(info.instructions)
+            if any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts):
+                return ModelResponse(parts=[TextPart(content='done')])
+            return ModelResponse(parts=[ToolCallPart('selected', '{}'), ToolCallPart('optional', '{}')])
+
+        agent = Agent(FunctionModel(model_fn), capabilities=[BackgroundTools()])
+
+        @agent.tool_plain(metadata={'background': True})
+        async def selected() -> str:
+            return 'normal result'
+
+        @agent.tool_plain(metadata={'background': 'optional'})
+        async def optional() -> str:
+            return 'optional result'
+
+        with pytest.warns(UserWarning) as warned:
+            result = await agent.run('go')
+
+        assert [str(warning.message) for warning in warned] == snapshot(
+            [
+                "`BackgroundTools` runs 'selected', 'optional' in the foreground because `ctx.in_flight` is unavailable in this run: `ctx.in_flight` is not supported here, and does not tell the model about background calls."
+            ]
+        )
+        assert instructions == [None, None]
+        assert [
+            (part.tool_name, part.content)
+            for message in result.all_messages()
+            if isinstance(message, ModelRequest)
+            for part in message.parts
+            if isinstance(part, ToolReturnPart)
+        ] == [('selected', 'normal result'), ('optional', 'optional result')]
+        assert not _ack_seen(result.all_messages())
+
     async def test_iter_delivers_background_result(self) -> None:
         agent = Agent(_model_calling('slow'), capabilities=[BackgroundTools()])
 
@@ -1086,8 +1170,7 @@ The user wants you to delete X.\
             part for message in result.all_messages() for part in message.parts if isinstance(part, ToolCallPart)
         )
         # The result with `ToolReturn.content` in its frame, after the return value.
-        [follow_up] = follow_up_message.parts
-        assert isinstance(follow_up, BackgroundToolResultPart)
+        [follow_up] = _results([follow_up_message])
         assert (follow_up.tool_call_id, follow_up.content) == (
             call.tool_call_id,
             ['public answer\nsupporting image', image],
@@ -1096,8 +1179,7 @@ The user wants you to delete X.\
         assert 'deferred_tool' not in str(follow_up_message)
         # It survives serialization as the typed part.
         restored = ModelMessagesTypeAdapter.validate_json(ModelMessagesTypeAdapter.dump_json([follow_up_message]))
-        [restored_part] = restored[0].parts
-        assert isinstance(restored_part, BackgroundToolResultPart)
+        [restored_part] = _results(restored)
         assert restored_part.content[0] == follow_up.content[0]
         restored_image = restored_part.content[1]
         assert isinstance(restored_image, BinaryContent)
@@ -1409,14 +1491,14 @@ The user wants you to delete X.\
         ]
         assert recorded == ['first', 'second', 'third']
 
-    async def test_pending_model_response_end_cancels_a_live_background_task(self) -> None:
-        """A run that ends with a `PendingModelResponse` ends once its request is submitted, without waiting.
+    async def test_pending_model_response_end_waits_for_a_live_background_task(self) -> None:
+        """A run that ends with a `PendingModelResponse` waits for its background tools, as it does at a deferred pause.
 
-        No request would carry a result that arrives later, so a tool still running is cancelled, as after
-        `run_stream()`.
+        The run's in-flight registry holds the end until the tool has finished, so its result is queued, not dropped.
         """
         model_calls = 0
-        cancelled = asyncio.Event()
+        release = asyncio.Event()
+        finished = asyncio.Event()
 
         class _SuspendingFunctionModel(FunctionModel):
             def continuation_delay(self, response: ModelResponse) -> float | None:
@@ -1426,7 +1508,8 @@ The user wants you to delete X.\
             nonlocal model_calls
             model_calls += 1
             if model_calls == 1:
-                return ModelResponse(parts=[ToolCallPart(tool_name='stuck', args='{}')])
+                return ModelResponse(parts=[ToolCallPart(tool_name='slow', args='{}')])
+            release.set()
             return ModelResponse(parts=[TextPart(content='working')], state='suspended', provider_response_id='job-1')
 
         agent = Agent(
@@ -1436,18 +1519,22 @@ The user wants you to delete X.\
         )
 
         @agent.tool_plain(metadata={'background': True})
-        async def stuck() -> str:
-            try:
-                await asyncio.Event().wait()
-            finally:
-                cancelled.set()
-            return 'never'  # pragma: no cover
+        async def slow() -> str:
+            await release.wait()
+            finished.set()
+            return 'late result'
 
-        result = await asyncio.wait_for(agent.run('go'), timeout=5)
-
-        assert isinstance(result.output, PendingModelResponse)
-        assert model_calls == 2
-        assert cancelled.is_set()
+        async with agent.iter('go') as run:
+            async for _ in run:
+                pass
+            assert run.result is not None
+            assert isinstance(run.result.output, PendingModelResponse)
+            assert finished.is_set()
+            assert model_calls == 2
+            [queued] = [message for message in run.pending_messages or ()]
+            [result_part] = [part for message in queued.messages for part in message.parts]
+            assert isinstance(result_part, BackgroundToolResultPart)
+            assert result_part.content == 'late result'
 
     async def test_deferred_tool_pause_wins_over_a_completed_background_result(self) -> None:
         fast_done = asyncio.Event()
@@ -1895,7 +1982,7 @@ The user wants you to delete X.\
                 raise
             return 'unreachable'  # pragma: no cover
 
-        with pytest.raises(asyncio.CancelledError):
+        with pytest.raises(RunCancelled):
             await asyncio.wait_for(agent.run('go'), timeout=5)
         assert sibling_cancelled.is_set()
 
@@ -1932,86 +2019,43 @@ The user wants you to delete X.\
             await asyncio.wait_for(agent.run('go'), timeout=5)
         await asyncio.wait_for(slow_cancelled.wait(), timeout=5)
 
-    async def test_pre_start_cancellation_releases_reserved_tool_usage(self) -> None:
-        ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage(), pending_messages=[])
-        capability = await BackgroundTools().for_run(ctx)
-        handler_started = False
-
-        async def tool_handler(args: dict[str, Any]) -> str:
-            nonlocal handler_started  # pragma: no cover -- the task is cancelled before its first step
-            handler_started = True  # pragma: no cover
-            return 'unreachable'  # pragma: no cover
-
-        async def run_handler() -> AgentRunResult[str]:
-            await capability.wrap_tool_execute(
-                ctx,
-                call=ToolCallPart(tool_name='slow', args='{}'),
-                tool_def=ToolDefinition(name='slow', metadata={'background': True}),
-                args={},
-                handler=tool_handler,
-            )
-            return AgentRunResult('done')
-
-        result = await capability.wrap_run(ctx, handler=run_handler)
-
-        assert result.output == 'done'
-        assert not handler_started
-        assert ctx.usage.tool_calls == 0
-
     async def test_call_the_model_did_not_make_still_runs_in_the_background(self) -> None:
         """A call a capability builds and runs itself isn't in the response, and still runs in the background."""
-        ctx = RunContext(
-            deps=None,
-            model=TestModel(),
-            usage=RunUsage(),
-            pending_messages=[],
-            messages=[ModelResponse(parts=[ToolCallPart(tool_name='delegate', args='{}', tool_call_id='made')])],
+        replies: list[Any] = []
+
+        @dataclass
+        class Delegate(AbstractCapability[None]):
+            async def before_model_request(
+                self, ctx: RunContext[None], request_context: ModelRequestContext
+            ) -> ModelRequestContext:
+                if not replies:
+                    assert ctx.tool_manager is not None
+                    replies.append(
+                        await ctx.tool_manager.handle_call(
+                            ToolCallPart(tool_name='delegate', args='{}', tool_call_id='made')
+                        )
+                    )
+                return request_context
+
+        def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            done = _follow_up_seen(messages, '<tool_result tool_name="delegate"')
+            return ModelResponse(parts=[TextPart(content='done' if done else 'waiting')])
+
+        agent = Agent(FunctionModel(model_fn), capabilities=[BackgroundTools(), Delegate()])
+
+        @agent.tool_plain(metadata={'background': True})
+        async def delegate() -> str:
+            return 'delegated'
+
+        result = await agent.run('go')
+
+        assert replies == snapshot(
+            [
+                "Tool 'delegate' is running in background (task made). This call is pending. Do not repeat or poll it; its result will arrive automatically. Continue independent work, or end your response."
+            ]
         )
-        capability = await BackgroundTools().for_run(ctx)
-
-        async def tool_handler(args: ValidatedToolArgs) -> str:
-            # The run ends and cancels the task before its first step.
-            return 'resumed'  # pragma: no cover
-
-        async def run_handler() -> AgentRunResult[str]:
-            reply = await capability.wrap_tool_execute(
-                ctx,
-                call=ToolCallPart(tool_name='delegate', args='{}', tool_call_id='made-resume'),
-                tool_def=ToolDefinition(name='delegate', metadata={'background': True}),
-                args={},
-                handler=tool_handler,
-            )
-            return AgentRunResult(reply)
-
-        result = await capability.wrap_run(ctx, handler=run_handler)
-
-        assert result.output.startswith("Tool 'delegate' is running in background (task made-resume).")
-
-    async def test_fatal_error_during_run_teardown_is_propagated(self) -> None:
-        class FatalBackgroundError(BaseException):
-            pass
-
-        ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage(), pending_messages=[])
-        capability = await BackgroundTools().for_run(ctx)
-        raised = asyncio.Event()
-
-        async def tool_handler(args: dict[str, Any]) -> str:
-            raised.set()
-            raise FatalBackgroundError
-
-        async def run_handler() -> AgentRunResult[str]:
-            await capability.wrap_tool_execute(
-                ctx,
-                call=ToolCallPart(tool_name='fatal', args='{}'),
-                tool_def=ToolDefinition(name='fatal', metadata={'background': True}),
-                args={},
-                handler=tool_handler,
-            )
-            await raised.wait()
-            return AgentRunResult('done')
-
-        with pytest.raises(FatalBackgroundError):
-            await capability.wrap_run(ctx, handler=run_handler)
+        [follow_up] = _results(result.all_messages())
+        assert (follow_up.tool_call_id, follow_up.content) == ('made', 'delegated')
 
     async def test_run_abort_waits_for_background_task_cancellation_cleanup(self) -> None:
         started = asyncio.Event()

@@ -565,13 +565,15 @@ Gotchas:
 
 - `run_stream()`/`run_stream_sync()` wait for background tools but do not deliver results; use
   `run()`, `run_sync()`, `run_stream_events()`, or fully consume `agent.iter()`.
-- The run waits for pending tools; a pause or early stop cancels them. Async tools must honour
-  cancellation; sync tools cannot be interrupted.
+- The run waits for pending tools, also at a pause or a `PendingModelResponse` end; only an early stop, an
+  error or a cancellation cancels them. Each call is `ctx.in_flight` work of kind `background_tool`. Async tools
+  must honour cancellation; sync tools cannot be interrupted.
 - Delivered results skip tool-result/tool-error hooks; an unexpected tool failure shows the model only the error type.
 - Sequential tools and realtime sessions run normally. A tool's `ctx.enqueue()` inside its durable
   activity, step or task is queued when the tool finishes (on replay too), not while it runs.
 - A run that executes tools sequentially (AWS Lambda in every durable run, Absurd and pgtask by default,
-  DBOS with a workspace attached and no child-workflow toolsets) runs background tools in the foreground,
+  DBOS with a workspace attached and no child-workflow toolsets) or where `ctx.in_flight` is refused (every DBOS,
+  AWS Lambda, Absurd and pgtask durable run, until #14500) runs background tools in the foreground,
   gives the model no background instructions, and emits one `UserWarning` per run naming the affected tools.
   With DBOS child-workflow toolsets, every other tool is marked `sequential` and runs in the foreground with
   no warning.

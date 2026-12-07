@@ -2,19 +2,16 @@
 
 from __future__ import annotations
 
-import math
+import asyncio
 import warnings
-from collections.abc import Iterator, Sequence
-from contextlib import suppress
+from collections.abc import Awaitable, Callable, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Literal
 
 import anyio
-import anyio.abc
 import anyio.lowlevel
 import pydantic_core
-from anyio.streams.memory import MemoryObjectReceiveStream, MemoryObjectSendStream
 from pydantic import ValidationError
 
 from pydantic_ai.capabilities import (
@@ -25,7 +22,6 @@ from pydantic_ai.capabilities import (
     RawToolArgs,
     SetToolMetadata,
 )
-from pydantic_ai.durable_exec import BaseDurabilityCapability
 from pydantic_ai.exceptions import (
     ApprovalRequired,
     CallDeferred,
@@ -51,8 +47,8 @@ from pydantic_ai_harness._background_completion import BackgroundToolResultPart,
 
 if TYPE_CHECKING:
     from pydantic_ai._instructions import AgentInstructions
-    from pydantic_ai.capabilities import WrapRunHandler, WrapToolExecuteHandler
-    from pydantic_ai.run import AgentRunResult
+    from pydantic_ai.capabilities import WrapToolExecuteHandler
+    from pydantic_ai.in_flight import InFlightWork
     from pydantic_ai.tool_manager import ToolManager
 
 
@@ -63,6 +59,9 @@ with independent work. If none remains, end your response; the run will resume w
 """
 
 _RUN_IN_BACKGROUND = 'run_in_background'
+
+_KIND = 'background_tool'
+"""The `kind` of the in-flight work a background call is tracked as."""
 
 _RUN_IN_BACKGROUND_SCHEMA = {
     'type': 'boolean',
@@ -80,23 +79,30 @@ def _runs_tools_sequentially(ctx: RunContext[Any]) -> bool:
     return ctx.tool_manager is not None and ctx.tool_manager.get_parallel_execution_mode() == 'sequential'
 
 
-def _engine_suspending_by_ending_run(ctx: RunContext[Any]) -> str | None:
-    """The name of the durable engine running this code, if it suspends a run by ending it, which cancels its tasks."""
-    return next(
-        (
-            capability.engine_name
-            for capability in ctx.capabilities.values()
-            if isinstance(capability, BaseDurabilityCapability)
-            and capability.in_durable_context
-            and capability.engine_spec.control_flow_error_types
-        ),
-        None,
-    )
+def _in_flight_unavailable(ctx: RunContext[Any]) -> UserError | None:
+    """Why `ctx.in_flight` can't track this run's work, such as in a durable run on an engine that can't replay it."""
+    try:
+        _ = ctx.in_flight
+    except UserError as error:
+        return error
+    return None
+
+
+def _foreground_reason(ctx: RunContext[Any]) -> str | None:
+    """Why the run's tools can't run in the background, if they can't: the model is not told about background calls."""
+    if _runs_tools_sequentially(ctx):
+        return (
+            'this run executes tools sequentially (parallel execution mode `sequential`, which a durable engine such '
+            'as AWS Lambda, Absurd or pgtask sets)'
+        )
+    if (error := _in_flight_unavailable(ctx)) is not None:
+        return f'`ctx.in_flight` is unavailable in this run: {str(error).rstrip(".")}'
+    return None
 
 
 def _instructions(ctx: RunContext[Any]) -> str | None:
-    # No call runs in the background in a realtime session or a sequential run; see `_background_mode`.
-    return None if ctx.realtime or _runs_tools_sequentially(ctx) else _INSTRUCTIONS
+    # No call runs in the background in a realtime session or a run that can't track it; see `_background_mode`.
+    return None if ctx.realtime or _foreground_reason(ctx) else _INSTRUCTIONS
 
 
 def _position_in_response(ctx: RunContext[Any], call: ToolCallPart) -> int:
@@ -160,10 +166,6 @@ class _Completion:
     """The failure that counts toward the tool's `max_retries`, when the call is to be retried."""
     succeeded: bool = False
     """Whether the call returned a result, which resets the tool's retry count as for a sequential call."""
-
-
-_Outcome = _Completion | BaseException
-"""What a finished background task hands to the run: the completed call, or the error that ends the run."""
 
 
 def _raise_if_retries_exhausted(tool_manager: ToolManager[Any], completion: _Completion) -> None:
@@ -295,13 +297,6 @@ class BackgroundTools(AbstractCapability[AgentDepsT]):
 
         return replace(merged, tools=matches_any)
 
-    _task_group: anyio.abc.TaskGroup = field(init=False, repr=False, compare=False)
-    """Owns the run's background tasks. `wrap_run` opens it around the run, so no task outlives the run."""
-    _live: int = field(default=0, init=False, repr=False)
-    """Background tasks that have not handed over their outcome yet."""
-    _send: MemoryObjectSendStream[_Outcome] = field(init=False, repr=False, compare=False)
-    _outcomes: MemoryObjectReceiveStream[_Outcome] = field(init=False, repr=False, compare=False)
-    """Outcomes in completion order; `after_node_run` takes them as they arrive."""
     _receipts: set[str] = field(default_factory=set[str], init=False, repr=False, compare=False)
     """Tools whose started message core counted as a success since the last node boundary."""
     _unsettled: list[_Completion] = field(default_factory=list[_Completion], init=False, repr=False, compare=False)
@@ -313,8 +308,12 @@ class BackgroundTools(AbstractCapability[AgentDepsT]):
     _prepared_modes: dict[str, Literal['always', 'optional'] | None] = field(
         default_factory=dict[str, Literal['always', 'optional'] | None], init=False, repr=False, compare=False
     )
+    _started: bool = field(default=False, init=False, repr=False, compare=False)
+    """Whether this run has started a background call, so it has live work to wait for."""
+    _completed: list[_Completion] = field(default_factory=list[_Completion], init=False, repr=False, compare=False)
+    """Finished calls in completion order, not delivered yet: `after_node_run` takes them at the node boundary."""
     _warned_foreground: bool = field(default=False, init=False, repr=False, compare=False)
-    """Whether this run has warned that its tools run in the foreground because it executes them sequentially."""
+    """Whether this run has warned that its tools run in the foreground, because it can't run them in the background."""
 
     def get_instructions(self) -> AgentInstructions[AgentDepsT] | None:
         return _instructions
@@ -334,7 +333,7 @@ class BackgroundTools(AbstractCapability[AgentDepsT]):
         self, ctx: RunContext[AgentDepsT], tool_def: ToolDefinition
     ) -> Literal['always', 'optional'] | None:
         """Whether `tool_def` always runs in the background, may on request, or cannot in this run."""
-        return None if _runs_tools_sequentially(ctx) else await self._selected_mode(ctx, tool_def)
+        return None if _foreground_reason(ctx) else await self._selected_mode(ctx, tool_def)
 
     async def _selected_mode(
         self, ctx: RunContext[AgentDepsT], tool_def: ToolDefinition
@@ -362,30 +361,21 @@ class BackgroundTools(AbstractCapability[AgentDepsT]):
         # Core skips a deferred capability's hooks until it is loaded, but not its wrapper toolset.
         if self.defer_loading is True and self.id not in ctx.active_capability_ids:
             return tool_defs
-        sequential = _runs_tools_sequentially(ctx)
+        foreground_reason = _foreground_reason(ctx)
         prepared: list[ToolDefinition] = []
         foreground: list[str] = []
         for tool_def in tool_defs:
             mode = await self._selected_mode(ctx, tool_def)
-            if sequential and mode is not None:
+            if foreground_reason and mode is not None:
                 foreground.append(tool_def.name)
                 mode = None
             self._prepared_modes[tool_def.name] = mode
             prepared.append(_with_run_in_background(tool_def) if mode == 'optional' else tool_def)
-        background = [name for name, mode in self._prepared_modes.items() if mode is not None]
-        if background and (engine := _engine_suspending_by_ending_run(ctx)):
-            raise UserError(
-                f'`BackgroundTools` cannot run {", ".join(map(repr, background))} in the background under {engine} '
-                'with tools running concurrently: suspending the run ends it, which would cancel background tasks '
-                "and lose their results. Use the engine's default `parallel_execution_mode='sequential'`, where "
-                'background tools run in the foreground.'
-            )
         if foreground and not self._warned_foreground:
             self._warned_foreground = True
             warnings.warn(
-                f'`BackgroundTools` runs {", ".join(map(repr, foreground))} in the foreground because this run '
-                'executes tools sequentially (parallel execution mode `sequential`, which a durable engine such as '
-                'AWS Lambda, Absurd or pgtask sets), and does not tell the model about background calls.',
+                f'`BackgroundTools` runs {", ".join(map(repr, foreground))} in the foreground because '
+                f'{foreground_reason}, and does not tell the model about background calls.',
                 UserWarning,
             )
         return prepared
@@ -446,63 +436,90 @@ class BackgroundTools(AbstractCapability[AgentDepsT]):
         tool_name = call.tool_name
         dispatched = (ctx.run_step, _position_in_response(ctx, call))
 
-        def failure(error: _SignalledError, *, retry: Exception | None = None) -> _Completion:
-            result = _format_background_failure(tool_name, task_id, error)
-            return _Completion(tool_name, ctx.max_retries, result, dispatched, retry=retry)
-
-        async def _run() -> None:
-            outcome: _Outcome
-            try:
-                # A task the run cancelled before it got to start must not run the tool.
-                await anyio.lowlevel.checkpoint_if_cancelled()
-                # Set inside the task, so only this call's own handler chain sees it.
-                _backgrounded_call.set(call)
-                try:
-                    result = await handler(args)
-                except ToolRetryError as exc:
-                    # Core charged the tool body's `ModelRetry` to the issuing step, whose count the next step may
-                    # already have carried over. `_settle` charges it on delivery instead, so it counts exactly once.
-                    assert ctx.tool_manager is not None  # Set for every tool call.
-                    ctx.tool_manager.failed_tools.discard(tool_name)
-                    outcome = failure(exc, retry=exc)
-                except (ModelRetry, ValidationError) as exc:
-                    # Raised by an execute hook such as `before_tool_execute`. Core counts it outside
-                    # `wrap_tool_execute`, so `_settle` does.
-                    outcome = failure(exc, retry=exc)
-                except (ApprovalRequired, CallDeferred, ToolFailedError, ToolFailed) as exc:
-                    outcome = failure(exc)
-                except anyio.get_cancelled_exc_class() as exc:
-                    # Propagate cancellation delivered by any enclosing scope. If none is pending,
-                    # the tool raised this itself and it ends the run like a sequential tool.
-                    await anyio.lowlevel.checkpoint_if_cancelled()
-                    outcome = exc
-                except BaseException as exc:
-                    # Unexpected failures, including an exhausted retry budget, end the run as they
-                    # would for a sequential tool.
-                    outcome = exc
-                else:
-                    outcome = _Completion(
-                        tool_name,
-                        ctx.max_retries,
-                        _format_background_result(tool_name, task_id, result),
-                        dispatched,
-                        succeeded=True,
-                    )
-                self._send.send_nowait(outcome)
-            finally:
-                self._live -= 1
-                # Core counts a successful call when the tool body returns, replacing this reservation.
-                ctx.usage.tool_calls -= 1
+        run = self._background_run(ctx, call, args, handler, dispatched)
 
         ctx.usage.tool_calls += 1
-        self._live += 1
         self._receipts.add(tool_name)
-        self._task_group.start_soon(_run, name=f'background tool {tool_name} ({task_id})')
+        self._started = True
+        ctx.in_flight.start(run, kind=_KIND, name=tool_name, id=task_id, on_end='drain')
         return (
             f"Tool '{tool_name}' is running in background (task {task_id}). This call is pending. "
             'Do not repeat or poll it; its result will arrive automatically. '
             'Continue independent work, or end your response.'
         )
+
+    def _background_run(
+        self,
+        ctx: RunContext[AgentDepsT],
+        call: ToolCallPart,
+        args: dict[str, Any],
+        handler: WrapToolExecuteHandler,
+        dispatched: tuple[int, int],
+    ) -> Callable[[], Awaitable[None]]:
+        """The coroutine function that runs `call` in the background and hands its outcome to `after_node_run`."""
+        task_id = call.tool_call_id
+        tool_name = call.tool_name
+
+        def failure(error: _SignalledError, *, retry: Exception | None = None) -> _Completion:
+            result = _format_background_failure(tool_name, task_id, error)
+            return _Completion(tool_name, ctx.max_retries, result, dispatched, retry=retry)
+
+        async def _call() -> None:
+            # Set inside the task, so only this call's own handler chain sees it.
+            _backgrounded_call.set(call)
+            try:
+                result = await handler(args)
+            except ToolRetryError as exc:
+                # Core charged the tool body's `ModelRetry` to the issuing step, whose count the next step may
+                # already have carried over. `_settle` charges it on delivery instead, so it counts exactly once.
+                assert ctx.tool_manager is not None  # Set for every tool call.
+                ctx.tool_manager.failed_tools.discard(tool_name)
+                completion = failure(exc, retry=exc)
+            except (ModelRetry, ValidationError) as exc:
+                # Raised by an execute hook such as `before_tool_execute`. Core counts it outside
+                # `wrap_tool_execute`, so `_settle` does.
+                completion = failure(exc, retry=exc)
+            except (ApprovalRequired, CallDeferred, ToolFailedError, ToolFailed) as exc:
+                completion = failure(exc)
+            except anyio.get_cancelled_exc_class():
+                # Propagate cancellation delivered by any enclosing scope. If none is pending, the tool raised this
+                # itself, which a task can't report as a failure: it cancels the run, like `ctx.cancel()`.
+                await anyio.lowlevel.checkpoint_if_cancelled()
+                ctx.cancel()
+                return
+            else:
+                completion = _Completion(
+                    tool_name,
+                    ctx.max_retries,
+                    _format_background_result(tool_name, task_id, result),
+                    dispatched,
+                    succeeded=True,
+                )
+            self._completed.append(completion)
+
+        async def _run() -> None:
+            # Any other error is the work's own failure, which ends the run as it would for a sequential tool: the
+            # registry raises it. It's raised from outside the group, which would wrap it in an `ExceptionGroup`.
+            errors: list[BaseException] = []
+
+            async def guarded() -> None:
+                try:
+                    await _call()
+                except BaseException as exc:
+                    errors.append(exc)
+
+            try:
+                # The registry cancels the task natively, which the group turns into an `anyio` cancellation. That
+                # is what makes a synchronous tool's worker thread, which `anyio` shields, finish before the run ends.
+                async with anyio.create_task_group() as group:
+                    group.start_soon(guarded)
+                if errors:
+                    raise errors[0]
+            finally:
+                # Core counts a successful call when the tool body returns, replacing this reservation.
+                ctx.usage.tool_calls -= 1
+
+        return _run
 
     async def after_node_run(
         self,
@@ -513,34 +530,62 @@ class BackgroundTools(AbstractCapability[AgentDepsT]):
     ) -> NodeResult[AgentDepsT]:
         from pydantic_graph import End
 
-        if isinstance(result, End) and isinstance(result.data.output, DeferredToolRequests):
-            # A pause ends the run without another model request, so no later step would take a result that
-            # arrives after it: wait for every live task here, and the end-of-run drain records their results.
-            # An error, or a retry past the tool's budget, ends the run at once, so the run's task group cancels
-            # the tasks still live.
-            arrived = [self._completed_at_pause(ctx, outcome) for outcome in self._arrived()]
-            while self._live:
-                arrived.append(self._completed_at_pause(ctx, await self._outcomes.receive()))
-            # A task sends its outcome before it stops counting as live, so several can still be buffered here.
-            arrived.extend(self._completed_at_pause(ctx, outcome) for outcome in self._arrived())
-            self._requeue_in_dispatch_order(ctx, arrived)
-            # No later node will settle them, so a retry that exhausts its budget ends the run here.
-            self._settle(ctx)
-            return result
-
-        for outcome in self._arrived():
-            self._deliver(ctx, outcome)
+        # A finished call is delivered at the node boundary, so that its retry is charged before the next step
+        # carries the counts over, and its result is queued where a replay queues it.
         if (
-            isinstance(result, End)
-            and self._live
-            and not ctx.pending_messages
-            and not isinstance(result.data.output, PendingModelResponse)
+            self._started
+            and isinstance(result, End)
+            and isinstance(result.data.output, (DeferredToolRequests, PendingModelResponse))
         ):
-            # The model is ending the run while tasks are still live: wait for the next outcome, so
-            # that the end-of-run drain turns its follow-up into another model request. A run that ends with a
-            # `PendingModelResponse` ends once its request is submitted, so `wrap_run` cancels its live tasks.
-            self._deliver(ctx, await self._outcomes.receive())
+            # A pause ends the run without another model request, so no later step would take a result that arrives
+            # after it: wait for every live call, so the request recorded at the pause carries all their results, in
+            # the order the calls were dispatched. A failure ends the run first: the registry raises it once this
+            # hook returns.
+            if await self._wait(ctx, until='all'):
+                self._deliver_completed(ctx)
+                self._requeue_in_dispatch_order(ctx)
+                # No later node will settle them, so a retry that exhausts its budget ends the run here.
+                self._settle(ctx)
+            return result
+        self._deliver_completed(ctx)
+        if self._started and isinstance(result, End) and not ctx.pending_messages:
+            # The model is ending the run while calls are still live: wait for the next result, so that the run's
+            # end-of-run drain turns its follow-up into another model request.
+            await self._wait(ctx, until='first')
+            self._deliver_completed(ctx)
         return result
+
+    async def _wait(self, ctx: RunContext[AgentDepsT], *, until: Literal['first', 'all']) -> bool:
+        """Wait until a call has finished (`'first'`) or all have (`'all'`), or one has failed, which ends the run.
+
+        At `'all'`, a retry past its tool's budget ends the run as soon as it arrives, without waiting for the
+        other calls. Returns whether no call failed.
+        """
+        works: list[InFlightWork[None]] = [*ctx.in_flight.live(kind=_KIND)]
+        waiters = [asyncio.ensure_future(work.wait()) for work in works]
+        try:
+            while not self._done_waiting(ctx, works, until):
+                await asyncio.wait(waiters, return_when=asyncio.FIRST_COMPLETED)
+                waiters = [waiter for waiter in waiters if not waiter.done()]
+        finally:
+            for waiter in waiters:
+                waiter.cancel()
+        return not any(work.state == 'failed' for work in works)
+
+    def _done_waiting(
+        self, ctx: RunContext[AgentDepsT], works: list[InFlightWork[None]], until: Literal['first', 'all']
+    ) -> bool:
+        if until == 'all':
+            self._raise_if_retries_exhausted(ctx)
+        if any(work.state == 'failed' for work in works):
+            return True
+        return bool(until == 'first' and self._completed) or all(work.state != 'running' for work in works)
+
+    def _raise_if_retries_exhausted(self, ctx: RunContext[AgentDepsT]) -> None:
+        assert ctx.tool_manager is not None  # Set once the run has started.
+        for completion in self._completed:
+            if completion.retry is not None:
+                _raise_if_retries_exhausted(ctx.tool_manager, completion)
 
     async def before_node_run(
         self, ctx: RunContext[AgentDepsT], *, node: AgentNode[AgentDepsT]
@@ -551,26 +596,18 @@ class BackgroundTools(AbstractCapability[AgentDepsT]):
         self._queued = {enqueue_id: c for enqueue_id, c in self._queued.items() if enqueue_id in still_queued}
         return node
 
-    def _deliver(self, ctx: RunContext[AgentDepsT], outcome: _Outcome) -> None:
-        if isinstance(outcome, BaseException):
-            raise outcome
-        self._enqueue(ctx, outcome)
-        self._unsettled.append(outcome)
+    def _deliver_completed(self, ctx: RunContext[AgentDepsT]) -> None:
+        completed, self._completed = self._completed, []
+        for completion in completed:
+            self._enqueue(ctx, completion)
+        self._unsettled.extend(completed)
 
     def _enqueue(self, ctx: RunContext[AgentDepsT], completion: _Completion) -> None:
         enqueue_id = ctx.enqueue(completion.result)
         assert enqueue_id is not None  # Only an empty call queues nothing.
         self._queued[enqueue_id] = completion
 
-    def _completed_at_pause(self, ctx: RunContext[AgentDepsT], outcome: _Outcome) -> _Completion:
-        if isinstance(outcome, BaseException):
-            raise outcome
-        if outcome.retry is not None:
-            assert ctx.tool_manager is not None  # Set once the run has started.
-            _raise_if_retries_exhausted(ctx.tool_manager, outcome)
-        return outcome
-
-    def _requeue_in_dispatch_order(self, ctx: RunContext[AgentDepsT], arrived: list[_Completion]) -> None:
+    def _requeue_in_dispatch_order(self, ctx: RunContext[AgentDepsT]) -> None:
         """Queue the results no request has carried yet in the order their calls were dispatched.
 
         They arrive in whatever order the tasks finish, but the request recorded at a pause must come out the same
@@ -578,8 +615,7 @@ class BackgroundTools(AbstractCapability[AgentDepsT]):
         """
         taken_back = [completion for enqueue_id, completion in self._queued.items() if ctx.dequeue(enqueue_id)]
         self._queued.clear()
-        self._unsettled.extend(arrived)
-        for completion in sorted([*taken_back, *arrived], key=lambda completion: completion.dispatched):
+        for completion in sorted(taken_back, key=lambda completion: completion.dispatched):
             self._enqueue(ctx, completion)
 
     def _settle(self, ctx: RunContext[AgentDepsT]) -> None:
@@ -603,30 +639,3 @@ class BackgroundTools(AbstractCapability[AgentDepsT]):
                 tool_manager.failed_tools.add(completion.tool_name)
             elif completion.succeeded:
                 tool_manager.succeeded_tools.add(completion.tool_name)
-
-    def _arrived(self) -> Iterator[_Outcome]:
-        """Outcomes that have arrived so far, in completion order."""
-        with suppress(anyio.WouldBlock):
-            while True:
-                yield self._outcomes.receive_nowait()
-
-    async def wrap_run(
-        self,
-        ctx: RunContext[AgentDepsT],
-        *,
-        handler: WrapRunHandler,
-    ) -> AgentRunResult[Any]:
-        self._send, self._outcomes = anyio.create_memory_object_stream[_Outcome](math.inf)
-        result: AgentRunResult[Any] | None = None
-        with self._send, self._outcomes:
-            async with anyio.create_task_group() as self._task_group:
-                result = await handler()
-                # Tasks still live after `run_stream()`, a `PendingModelResponse` end or an early stop are dropped.
-                self._task_group.cancel_scope.cancel()
-            # An error from a task that finished after the last node boundary still ends the run.
-            errors = [outcome for outcome in self._arrived() if isinstance(outcome, BaseException)]
-            if errors:
-                raise errors[0]
-        # `result` is bound: the group re-raises the run's own exception, and no task cancels the group.
-        assert result is not None
-        return result

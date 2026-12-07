@@ -170,7 +170,12 @@ for the next [`ModelRequest`][pydantic_ai.messages.ModelRequest].
   so a model request already in progress finishes first. A tool can call `ctx.cancel()` to stop the
   run and its other background tools.
 
-A run waits for its background tools to finish, also when it pauses for deferred tools. A pending call
+Each background call is tracked as work of kind `background_tool` in the run's [in-flight registry](../capabilities/custom.md#in-flight-work),
+so the run emits an `InFlightWorkEvent` when it starts and settles, and a UI can show that the agent is
+still working.
+
+A run waits for its background tools to finish, also when it pauses for deferred tools or ends with a
+`PendingModelResponse`. A pending call
 counts toward `tool_calls_limit`. At a deferred-tool pause, the results are added to the message history
 after the paused step, in the order the calls were made, so a resumed run sees them, even after a restart.
 A failed tool still ends the run.
@@ -179,8 +184,8 @@ Results stay queued instead, and `BackgroundTools` doesn't queue them again, in 
 
 - other queued content includes a `ModelResponse` or an interrupted request;
 - the run ends with a [`PendingModelResponse`](../batch.md#ending-a-run-while-it-waits),
-  which ends it once its request is submitted: background tools still running are cancelled, and only
-  results that already arrived stay queued.
+  which ends it once its request is submitted. The run waits for background tools, as at a deferred-tool
+  pause, but no later request carries their results, so they stay queued.
 
 Results left queued aren't delivered. When you drive the run with
 [`agent.iter()`][pydantic_ai.agent.AbstractAgent.iter], you can read them from
@@ -233,20 +238,14 @@ the agent's message history.
 
 `BackgroundTools` works with Temporal.
 
-A run that executes tools sequentially runs background tools in the foreground. AWS Lambda does this
-in every durable run, and Absurd and pgtask do it by default. The model is not told about background
-calls, and a warning names the tools that run in the foreground.
-
-Absurd and pgtask suspend a run by ending it, which would cancel any background task still running
-and lose its result. So inside an Absurd or pgtask task with
-`parallel_execution_mode='parallel_ordered_events'`, a run raises `UserError` when it prepares its
-tools and one would run in the background: usually before its first model request, or later if a
-background tool only becomes available mid-run, for example through `defer_loading` or a dynamic toolset.
-
-With DBOS, put durable work in an explicit DBOS step and call that step from the background tool.
-DBOS runs tools sequentially when a workspace is attached and no toolset runs in a child workflow, so
-background tools run in the foreground there too. With child-workflow toolsets, DBOS instead marks every
-other tool `sequential`, so those background tools run in the foreground without the warning.
+Background calls are tracked with `ctx.in_flight`, which is not available in every durable run. DBOS, AWS
+Lambda, Absurd and pgtask identify each recorded step by the order it starts in, so work running beside the
+run could read another step's recorded result after a crash
+([#14500](https://github.com/pydantic/pydantic-ai/issues/14500)), and `ctx.in_flight` refuses their runs.
+A run that executes tools sequentially, which AWS Lambda does in every durable run and Absurd and pgtask do
+by default, doesn't run tools in the background either. In both cases `BackgroundTools` runs its tools in the
+foreground, doesn't tell the model about background calls, and emits one `UserWarning` per run naming the
+tools and the reason. With DBOS, put durable work in an explicit DBOS step and call that step from the tool.
 
 A background tool's `ctx.enqueue()` inside its durable activity, step or task is carried in that unit's
 recorded result and queued when the tool finishes, on replay too, not while it runs. Other durable units,
