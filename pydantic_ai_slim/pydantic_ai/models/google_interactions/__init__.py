@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import base64
-from collections.abc import AsyncGenerator, Generator, Mapping
+from collections.abc import AsyncGenerator, Generator, Mapping, Sequence
 from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass, field, replace
 from functools import cached_property
@@ -16,6 +16,7 @@ from pydantic import ConfigDict, JsonValue, TypeAdapter
 from typing_extensions import TypedDict
 
 from ... import _model_errors, _utils
+from ..._file_input import files_outside_media_types
 from ..._http import DEFAULT_HTTP_TIMEOUT
 from ..._run_context import RunContext
 from ..._thinking_part import render_replayed_thinking
@@ -65,13 +66,13 @@ from .. import (
     Model,
     ModelRequestParameters,
     StreamedResponse,
+    _download_item,  # pyright: ignore[reportPrivateUsage]
     _google_common,
     _sendable_request_parts,  # pyright: ignore[reportPrivateUsage]
     _unconverted_speech_part_error,  # pyright: ignore[reportPrivateUsage]
     _unprepared_part_error,  # pyright: ignore[reportPrivateUsage]
     _UnpreparedPart,  # pyright: ignore[reportPrivateUsage]
     check_allow_model_requests,
-    download_item,
     get_user_agent,
 )
 from .._tool_choice import resolve_tool_choice
@@ -244,8 +245,8 @@ class GoogleInteractionsModel(Model[Client]):
     def profile(self) -> GoogleModelProfile:
         """The model profile.
 
-        On the Gemini API, `gemini-3.1-flash-image` and `gemini-4-neon` get the thinking levels that API enforces for
-        them, as on `GoogleModel`, unless the provider or the `profile=` argument sets `google_thinking_levels`.
+        On the Gemini API, `gemini-3.1-flash-image` gets the thinking levels that API enforces for it, as on
+        `GoogleModel`, unless the provider or the `profile=` argument sets `google_thinking_levels`.
         `ImageGenerationTool` is only supported when `supports_image_output` is true.
         """
         profile = GoogleModelProfile(**super().profile)
@@ -739,7 +740,7 @@ class GoogleInteractionsModel(Model[Client]):
             value = {'data': base64.b64encode(item.data).decode(), 'mime_type': item.media_type}
         else:
             if item.force_download:
-                downloaded = await download_item(item, data_format='bytes')
+                downloaded = await _download_item(item, data_format='bytes')
                 value = {'data': base64.b64encode(downloaded['data']).decode(), 'mime_type': downloaded['data_type']}
             else:
                 value = {'uri': item.url, 'mime_type': item.media_type}
@@ -774,6 +775,11 @@ class GoogleInteractionsModel(Model[Client]):
             value['resolution'] = _CONTENT_RESOLUTION.validate_python(
                 video_resolution.value.removeprefix('MEDIA_RESOLUTION_').lower()
             )
+
+    def _tool_files_named_by_identifier(self, part: ToolReturnPart) -> Sequence[MultiModalContent]:
+        return files_outside_media_types(
+            part.files, self.profile.get('google_supported_mime_types_in_tool_returns', ())
+        )
 
     async def _map_tool_return(
         self, part: ToolReturnPart, context: _MapMessagesContext

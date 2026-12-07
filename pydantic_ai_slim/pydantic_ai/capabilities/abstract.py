@@ -53,6 +53,7 @@ if TYPE_CHECKING:
     from pydantic_ai.agent.abstract import AbstractAgent, AgentModelSettings
     from pydantic_ai.capabilities.compaction import CompactionRequest, CompactionResult
     from pydantic_ai.capabilities.prefix_tools import PrefixTools
+    from pydantic_ai.durable_exec import DurabilityEngineSpec
     from pydantic_ai.models import (
         KnownModelName,
         Model,
@@ -331,14 +332,6 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
     A first-class extension point that derives this from a capability's overridden
     hooks (so third-party capabilities don't need to set a flag manually) is tracked
     in [#5477](https://github.com/pydantic/pydantic-ai/issues/5477).
-    """
-
-    _durable_unsupported_reason: ClassVar[str | None] = None
-    """Why this capability cannot run under durable execution, or `None` when it can.
-
-    Internal, in-tree only. A capability that sets it refuses a durability capability in its own
-    `for_agent`. The deprecated wrapper agents (`TemporalAgent`, `DBOSAgent`, `PrefectAgent`) add no
-    durability capability for it to find, so they read this to refuse the capability when they wrap the agent.
     """
 
     @property
@@ -746,6 +739,35 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         as `_validate_runtime_capabilities`.
         """
 
+    def durable_unsupported_reason(self, spec: DurabilityEngineSpec) -> str | None:
+        """Why this capability can't run under the durable execution engine `spec` describes, or `None` when it can.
+
+        Override this when the capability can't survive durable replay, such as one that holds a live browser or
+        a background task. Decide from the capability's own options and the fields of
+        [`DurabilityEngineSpec`][pydantic_ai.durable_exec.DurabilityEngineSpec], never from `spec.engine_name`,
+        so a third-party engine gets the same answer as a bundled one with the same features.
+
+        An agent built with a durability capability, or given one by a run or `override(capabilities=...)`, asks
+        every capability in its tree, deferred ones included, before any of them binds, and asks the capabilities a
+        run adds when the run starts inside the durable container. A reason refuses the capability with a
+        [`UserError`][pydantic_ai.exceptions.UserError] that names it and the engine. Return a short clause that
+        completes "does not support durable execution with Temporal: ...", such as
+        `'a live Chrome cannot survive activity replay or worker restart'`, without a trailing period.
+
+        Default: `None`, so the capability is allowed.
+        """
+        return None
+
+    def _durable_container_spec(self) -> DurabilityEngineSpec | None:
+        """The engine spec of the durable container this capability says the run executes in, or `None`.
+
+        Internal, in-tree only. A durability capability returns its spec inside its container, and the
+        capability the deprecated wrapper agents add to a run inside theirs returns theirs, so the agent
+        checks a run's capabilities against it with
+        [`durable_unsupported_reason`][pydantic_ai.capabilities.AbstractCapability.durable_unsupported_reason].
+        """
+        return None
+
     def get_instructions(self) -> AgentInstructions[AgentDepsT] | None:
         """Return instructions to include in the system prompt, or None.
 
@@ -982,6 +1004,17 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         [`PreparedToolset`][pydantic_ai.toolsets.PreparedToolset],
         [`FilteredToolset`][pydantic_ai.toolsets.FilteredToolset],
         or custom [`WrapperToolset`][pydantic_ai.toolsets.WrapperToolset] subclasses.
+
+        Under [Temporal](../durable_execution/temporal.md) or [Prefect](../durable_execution/prefect.md), the durability
+        capability also calls this once when the agent is constructed, around an empty placeholder toolset, to register
+        the durable units of the toolsets it adds. That call is on the instance passed to the agent, before any
+        [`for_run`][pydantic_ai.capabilities.AbstractCapability.for_run], so this must work on that instance, and be
+        repeatable and free of side effects. Calls to tools in a toolset it adds are recorded only when the toolset has
+        an explicit, stable `id`, which names its durable units; any other tool it adds runs in the workflow or flow.
+        The recorded tools are those of the toolset added at construction, so it can't depend on the toolset this
+        wraps, and the toolset added for a run must match it: a `FunctionToolset` rebuilt with the same functions (or
+        methods of the same object) and the same settings, or otherwise the same instance. If it doesn't, the run
+        raises a [`UserError`][pydantic_ai.exceptions.UserError].
         """
         return None
 
@@ -1428,6 +1461,7 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         **Raise** the original `error` (or a different exception) to propagate it.
         **Return** a [`ModelResponse`][pydantic_ai.messages.ModelResponse] to suppress
         the error and use the response as if the model call succeeded.
+        Returning anything else raises [`UserError`][pydantic_ai.exceptions.UserError].
         **Raise** [`ModelRetry`][pydantic_ai.exceptions.ModelRetry] to retry the model request
         with a retry prompt instead of recovering or propagating.
         **Raise** [`RetryModelRequest`][pydantic_ai.exceptions.RetryModelRequest] to make another
@@ -1897,6 +1931,44 @@ def leaf_capabilities(capability: AbstractCapability[AgentDepsT]) -> list[Abstra
     leaves: list[AbstractCapability[AgentDepsT]] = []
     capability.apply(leaves.append)
     return leaves
+
+
+def reject_durable_unsupported(
+    capabilities: Sequence[AbstractCapability[Any]],
+    spec: DurabilityEngineSpec,
+    *,
+    where: Literal['bind', 'run'] = 'bind',
+    wrapper: str | None = None,
+) -> None:
+    """Refuse the first capability in these trees that can't run under the durable execution engine `spec` describes.
+
+    The one check behind every durable refusal of a capability, which asks each leaf its
+    [`durable_unsupported_reason`][pydantic_ai.capabilities.AbstractCapability.durable_unsupported_reason]. `where`
+    says when it's called: `'bind'` when an agent with a durability capability is built, or one is added to it,
+    before its capabilities bind, or when a deprecated wrapper agent, named by `wrapper`, wraps one; `'run'` when a
+    run starts inside a durable container, for the capabilities it adds, before they bind and again once they're
+    resolved. Both ask the same question for now: refusals that apply only at run start are tracked separately.
+    """
+    from .wrapper import WrapperCapability
+
+    for leaf in chain.from_iterable(leaf_capabilities(capability) for capability in capabilities):
+        if (reason := leaf.durable_unsupported_reason(spec)) is None:
+            continue
+        # A wrapper answers for what it wraps, so name the capability the reason comes from.
+        while isinstance(leaf, WrapperCapability) and leaf.wrapped.durable_unsupported_reason(spec) is not None:
+            leaf = leaf.wrapped
+        refused = f'`{type(leaf).__name__}` does not support durable execution with {spec.engine_name}'
+        if wrapper is not None:
+            refused += f', so the deprecated `{wrapper}` cannot wrap an agent that uses it'
+        raise UserError(f'{refused}: {reason}. Use it on an agent that runs outside the {spec.durable_container_noun}.')
+
+
+def durable_container_spec(capabilities: Sequence[AbstractCapability[Any]]) -> DurabilityEngineSpec | None:
+    """The engine spec of the durable container a run with these capabilities executes in, or `None` outside one."""
+    for leaf in chain.from_iterable(leaf_capabilities(capability) for capability in capabilities):
+        if (spec := leaf._durable_container_spec()) is not None:  # pyright: ignore[reportPrivateUsage]
+            return spec
+    return None
 
 
 def _combination_roots(capability: AbstractCapability[AgentDepsT]) -> Sequence[AbstractCapability[AgentDepsT]]:
