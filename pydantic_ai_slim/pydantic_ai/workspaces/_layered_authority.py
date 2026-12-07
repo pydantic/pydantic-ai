@@ -22,6 +22,10 @@ def layered_authority_workspace(
     views, such as the walk-up one, use it to name paths outside the working directory at the wrapped workspace's
     level. Public callers state levels with `AuthorityWorkspace(lower=..., lower_all=...)`, which can only lower.
     """
+    if not path_authority:
+        # Nothing to raise, so this is what `AuthorityWorkspace(lower_all=authority)` states, and it is the same
+        # durable policy: a run's explicit `workspace=` wrapper matches the one the capability builds.
+        return AuthorityWorkspace(wrapped, lower_all=authority)
     with warnings.catch_warnings():
         warnings.simplefilter('ignore', PydanticAIDeprecationWarning)
-        return AuthorityWorkspace(wrapped, authority=authority, path_authority=path_authority or {})
+        return AuthorityWorkspace(wrapped, authority=authority, path_authority=path_authority)

@@ -1242,7 +1242,8 @@ async def test_authority_and_path_authority_are_deprecated(authority_root: Path)
 @posix_only
 def test_path_authority_is_part_of_the_durable_policy(authority_root: Path) -> None:
     root = authority_root
-    assert _authority_workspace(root, 'user').durable_policy() == ('user', {})
+    # Without paths it is the policy of `AuthorityWorkspace(lower_all='user')`, which a run's `workspace=` can match.
+    assert _authority_workspace(root, 'user').durable_policy() == ('lower', 'user', {})
     assert _authority_workspace(root, 'user', {'vendor': 'none'}).durable_policy() == ('user', {'vendor': 'none'})
     assert (
         _authority_workspace(root, 'user', {'vendor': 'none'}).durable_policy()
