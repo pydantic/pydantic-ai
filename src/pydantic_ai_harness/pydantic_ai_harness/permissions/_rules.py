@@ -383,6 +383,8 @@ _WRITE_IN_PLACE = frozenset({'sed', 'perl'})
 _IN_PLACE_OPTION = re.compile(r'-[A-Za-z]*i(.*)|--in-place=?(.*)')
 """`sed -i` or `perl -i`, with the backup suffix, if any, as its group."""
 _WRITERS = _WRITE_EVERY_OPERAND | _WRITE_DESTINATION | _WRITE_IN_PLACE
+_BACKUP_OPTION = re.compile(r'--b|--su|-[A-Za-z]*[bS]')
+"""A `cp`, `install`, `ln` or `mv` option that makes or names a backup of the destination."""
 _SHORT_TARGET_DIRECTORY = re.compile(r'-[A-Za-z]*t(.*)')
 
 
@@ -461,6 +463,8 @@ def shell_write_targets(command: str) -> list[str] | None:
             if destinations is None:
                 return None
             targets += [*operands, *destinations]
+            if any(_BACKUP_OPTION.match(arg) for arg in options):
+                targets.append('*')  # a backup may take any name, so any file may be written
         elif name in _WRITE_EVERY_OPERAND:
             targets += operands
         elif in_place := [match for arg in options if (match := _IN_PLACE_OPTION.fullmatch(arg))]:
@@ -478,7 +482,7 @@ def _written(command: str | None, paths: Sequence[str], *, posix: bool) -> list[
         # PowerShell also passes a value as `-Name:value`, and a list as `a,b`.
         unquoted = re.sub(r'[\'"\\]' if posix else r'[\'"`]|(?<!\w)-\w+:', '', command)
         targets = _loose([re.sub(r'=' if posix else r'[=,]', ' ', unquoted)])  # also `--opt=PATH`
-        if _expands(command) and ('>' in command or not _WRITERS.isdisjoint(targets)):
+        if _expands(command) and ('>' in command or any(posixpath.basename(word) in _WRITERS for word in targets)):
             return None  # an expanded word may be the file written
     return None if any(_GLOB.search(target) for target in targets) else targets
 

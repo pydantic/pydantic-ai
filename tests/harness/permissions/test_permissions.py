@@ -946,6 +946,8 @@ class TestWriteRules:
             ('cp AGENTS.md backup.md', 'ask'),
             ('cp staging/AGENTS.md .', 'ask'),
             ('rm -f AGENT[S].md', 'ask'),
+            ('cp --backup=simple --suffix=.md scratch AGENTS', 'ask'),
+            ('name=AGENTS; printf x | /usr/bin/tee "$name.md"', 'ask'),
             ('cp --target-directory=AGENTS.md ' + 'a ' * 30000, 'ask'),
             ('cat AGENTS.md', 'allow'),
             ('echo $(date) > AGENTS.md', 'ask'),
