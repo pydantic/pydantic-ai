@@ -67,6 +67,7 @@ from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.models.wrapper import WrapperModel
 from pydantic_ai.settings import ModelSettings
+from pydantic_ai.tools import DeferredToolResults
 from pydantic_ai.usage import RequestUsage, RunUsage, UsageLimits
 from pydantic_graph import End
 
@@ -1996,7 +1997,7 @@ async def test_usage_limit_on_a_continuation_is_not_acted_on_when_resumed() -> N
     """A run resumed from a continued response a limit stopped mid-request doesn't run its tool calls.
 
     The limit stopped the request before `after_model_request` saw the response, so a run resumed with no new
-    prompt closes out its calls and sends a fresh request instead.
+    prompt closes out its calls and sends a fresh request instead, and `deferred_tool_results` can't answer them.
     """
     tools_run: list[str] = []
     calls = 0
@@ -2022,6 +2023,9 @@ async def test_usage_limit_on_a_continuation_is_not_acted_on_when_resumed() -> N
     assert isinstance(kept, ModelResponse)
     assert kept.state == 'interrupted'
     assert [call.tool_call_id for call in kept.tool_calls] == ['call-1']
+
+    with pytest.raises(UserError, match='cut off before its checks ran'):
+        await agent.run(message_history=messages, deferred_tool_results=DeferredToolResults(approvals={'call-1': True}))
 
     result = await agent.run(message_history=messages)
     assert tools_run == []

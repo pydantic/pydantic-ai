@@ -73,7 +73,7 @@ from pydantic_ai.output import ToolOutput
 from pydantic_ai.result import FinalResult
 from pydantic_ai.run import AgentRunResult, AgentRunResultEvent
 from pydantic_ai.tool_manager import ToolManager
-from pydantic_ai.tools import DeferredToolRequests, ToolDefinition
+from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults, ToolDefinition
 from pydantic_ai.toolsets import AbstractToolset, ExternalToolset, FunctionToolset
 from pydantic_ai.usage import RequestUsage, RunUsage, UsageLimits
 from pydantic_graph import End
@@ -1732,6 +1732,12 @@ class TestStreamingHooks:
 
         assert isinstance(messages[-1], ModelResponse)
         assert messages[-1].state == 'interrupted'
+        assert tools_run == []
+
+        with pytest.raises(UserError, match='cut off before its checks ran'):
+            await agent.run(
+                message_history=messages, deferred_tool_results=DeferredToolResults(approvals={'call-1': True})
+            )
         assert tools_run == []
 
         result = await agent.run(message_history=messages)
