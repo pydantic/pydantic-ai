@@ -189,7 +189,7 @@ async def test_an_appended_prompt_that_opened_empty_still_reaches_the_model_afte
     agent = _agent(_stepping_model(seen), 'sliding_window', preserve_first_user_message=False)
 
     @agent.system_prompt(on_change='append')
-    def current_mode() -> str:  # pyright: ignore[reportUnusedFunction]
+    def current_mode() -> str:
         return mode[-1] if mode else ''
 
     first = await agent.run('do the task')
@@ -198,7 +198,11 @@ async def test_an_appended_prompt_that_opened_empty_still_reaches_the_model_afte
 
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         model_saw.extend(
-            str(part.content) for message in messages if isinstance(message, ModelRequest) for part in message.parts
+            str(part.content)
+            for message in messages
+            if isinstance(message, ModelRequest)
+            for part in message.parts
+            if isinstance(part, SystemPromptPart | UserPromptPart)
         )
         return ModelResponse(parts=[TextPart('ok')])
 
