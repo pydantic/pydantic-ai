@@ -88,6 +88,11 @@ class Style(AbstractCapability[None]):
         return STYLE_INSTRUCTIONS
 
 
+def _stated(turn: _LaterTurn) -> list[str]:
+    """What the requests of *turn* stated in the user's channel, the capabilities' instructions included."""
+    return [text for request in turn.requests for text in _user_texts(request)]
+
+
 def _agent(model: Model, *capabilities: AbstractCapability[None], from_code: bool = False) -> Agent[None, str]:
     return Agent(
         model, deps_type=type(None), capabilities=list(capabilities), tools=[open_weather] if from_code else []
@@ -201,11 +206,11 @@ async def _first_turn_history(*, from_code: bool = False) -> list[ModelMessage]:
 
 
 async def _run_second_turn(
-    compaction: AbstractCapability[None], *, from_code: bool = False
+    compaction: AbstractCapability[None], *, from_code: bool = False, compact: bool = True
 ) -> tuple[_LaterTurn, list[ModelMessage]]:
     second_turn = _LaterTurn()
     second = await _agent(FunctionModel(second_turn), Weather(), compaction, from_code=from_code).run(
-        'And in Oslo?', message_history=await _first_turn_history(from_code=from_code)
+        'And in Oslo?', message_history=await _first_turn_history(from_code=from_code), compact=compact
     )
     return second_turn, second.all_messages()
 
@@ -213,13 +218,13 @@ async def _run_second_turn(
 STRATEGIES = [
     pytest.param(
         'summarizing',
-        partial(SummarizingCompaction[None], max_messages=6, keep_messages=1, model=FunctionModel(_summarize)),
+        partial(SummarizingCompaction[None], keep_messages=1, model=FunctionModel(_summarize)),
         id='summarizing',
     ),
-    pytest.param('sliding', partial(SlidingWindowCompaction[None], max_messages=6, keep_messages=1), id='sliding'),
+    pytest.param('sliding', partial(SlidingWindowCompaction[None], keep_messages=1), id='sliding'),
     pytest.param(
         'relevance-dropping',
-        partial(RelevanceCompaction[None], FunctionModel(_judge), max_tokens=1, keep_tokens=1),
+        partial(RelevanceCompaction[None], FunctionModel(_judge), target_tokens=1, keep_tokens=1),
         id='relevance-dropping',
         marks=pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY),
     ),
@@ -228,8 +233,8 @@ STRATEGIES = [
         partial(
             RelevanceCompaction[None],
             FunctionModel(_judge),
-            summarizer=SummarizingCompaction(model=FunctionModel(_summarize), max_messages=1),
-            max_tokens=1,
+            summarizer=SummarizingCompaction(model=FunctionModel(_summarize)),
+            target_tokens=1,
             keep_tokens=1,
         ),
         id='relevance-summarizing',
@@ -240,35 +245,37 @@ STRATEGIES = [
 SHAPES = snapshot(
     {
         'summarizing': [
-            "request: user 'Weather in Athens?', baseline",
             'request: compaction',
             "request: load ['weather'], reveal ['get_forecast']",
-            "request: user 'And in Oslo?', baseline, instructions capability:weather",
+            "request: user 'And in Oslo?'",
             "response: get_forecast({'city': 'Oslo'})",
-            'request: get_forecast return',
+            'request: get_forecast return, baseline, instructions capability:weather',
             "response: text 'Sunny in Oslo'",
         ],
         'sliding': [
-            "request: user 'Weather in Athens?', baseline",
+            'request: compaction',
             "request: load ['weather'], reveal ['get_forecast']",
-            "request: user 'And in Oslo?', instructions capability:weather",
+            "request: user 'Weather in Athens?', baseline",
+            "request: user 'And in Oslo?'",
             "response: get_forecast({'city': 'Oslo'})",
-            'request: get_forecast return',
+            'request: get_forecast return, instructions capability:weather',
             "response: text 'Sunny in Oslo'",
         ],
         'relevance-dropping': [
-            "request: user 'Weather in Athens?', baseline",
+            'request: compaction',
             "request: load ['weather'], reveal ['get_forecast']",
+            "request: user 'Weather in Athens?', baseline",
             "response: text 'Sunny in Athens.'",
-            "request: user 'And in Oslo?', instructions capability:weather",
+            "request: user 'And in Oslo?'",
             "response: get_forecast({'city': 'Oslo'})",
-            'request: get_forecast return',
+            'request: get_forecast return, instructions capability:weather',
             "response: text 'Sunny in Oslo'",
         ],
         'relevance-summarizing': [
-            "request: user 'Weather in Athens?', baseline",
-            "request: load ['weather'], reveal ['get_forecast']",
             'request: compaction',
+            "request: load ['weather'], reveal ['get_forecast']",
+            "response: text 'Sunny in Athens.'",
+            "request: user 'And in Oslo?'",
             "response: get_forecast({'city': 'Oslo'})",
             'request: get_forecast return, baseline, instructions capability:weather',
             "response: text 'Sunny in Oslo'",
@@ -278,76 +285,40 @@ SHAPES = snapshot(
 CODE_LOAD_SHAPES = snapshot(
     {
         'summarizing': [
-            "request: user 'Weather in Athens?', baseline",
             'request: compaction',
             "request: load ['weather'], reveal ['get_forecast']",
-            "request: user 'And in Oslo?', baseline, instructions capability:weather",
-            "response: get_forecast({'city': 'Oslo'})",
-            'request: get_forecast return',
-            "response: text 'Sunny in Oslo'",
-        ],
-        'sliding': [
-            "request: user 'Weather in Athens?', baseline",
-            "request: load ['weather'], reveal ['get_forecast']",
-            "request: user 'And in Oslo?', instructions capability:weather",
-            "response: get_forecast({'city': 'Oslo'})",
-            'request: get_forecast return',
-            "response: text 'Sunny in Oslo'",
-        ],
-        'relevance-dropping': [
-            "request: user 'Weather in Athens?', baseline",
-            "request: load ['weather'], reveal ['get_forecast']",
-            "response: text 'Sunny in Athens.'",
-            "request: user 'And in Oslo?', instructions capability:weather",
-            "response: get_forecast({'city': 'Oslo'})",
-            'request: get_forecast return',
-            "response: text 'Sunny in Oslo'",
-        ],
-        'relevance-summarizing': [
-            "request: user 'Weather in Athens?', baseline",
-            "request: load ['weather'], reveal ['get_forecast']",
-            'request: compaction',
+            "request: user 'And in Oslo?'",
             "response: get_forecast({'city': 'Oslo'})",
             'request: get_forecast return, baseline, instructions capability:weather',
             "response: text 'Sunny in Oslo'",
         ],
-    }
-)
-OPT_OUT_SHAPES = snapshot(
-    {
-        'summarizing': [
-            "request: user 'Weather in Athens?', baseline",
-            'request: compaction',
-            'request: user "Compacting the conversation unloaded these capabilities: \'weather\'. Their instructions and tools are no longer available. Call `load_capability` for any you still need before using its tools."',
-            "request: user 'And in Oslo?', baseline",
-            "response: get_forecast({'city': 'Oslo'})",
-            'request: get_forecast return',
-            "response: text \"Tool 'get_forecast' is not available yet: it belongs to capability 'weather'. Call `load_capability` for it first, then call the tool again once you've read the capability's instructions.\"",
-        ],
         'sliding': [
+            'request: compaction',
+            "request: load ['weather'], reveal ['get_forecast']",
             "request: user 'Weather in Athens?', baseline",
-            'request: user "Compacting the conversation unloaded these capabilities: \'weather\'. Their instructions and tools are no longer available. Call `load_capability` for any you still need before using its tools."',
             "request: user 'And in Oslo?'",
             "response: get_forecast({'city': 'Oslo'})",
-            'request: get_forecast return',
-            "response: text \"Tool 'get_forecast' is not available yet: it belongs to capability 'weather'. Call `load_capability` for it first, then call the tool again once you've read the capability's instructions.\"",
+            'request: get_forecast return, instructions capability:weather',
+            "response: text 'Sunny in Oslo'",
         ],
         'relevance-dropping': [
+            'request: compaction',
+            "request: load ['weather'], reveal ['get_forecast']",
             "request: user 'Weather in Athens?', baseline",
-            'request: user "Compacting the conversation unloaded these capabilities: \'weather\'. Their instructions and tools are no longer available. Call `load_capability` for any you still need before using its tools."',
             "response: text 'Sunny in Athens.'",
             "request: user 'And in Oslo?'",
             "response: get_forecast({'city': 'Oslo'})",
-            'request: get_forecast return',
-            "response: text \"Tool 'get_forecast' is not available yet: it belongs to capability 'weather'. Call `load_capability` for it first, then call the tool again once you've read the capability's instructions.\"",
+            'request: get_forecast return, instructions capability:weather',
+            "response: text 'Sunny in Oslo'",
         ],
         'relevance-summarizing': [
-            "request: user 'Weather in Athens?', baseline",
-            'request: user "Compacting the conversation unloaded these capabilities: \'weather\'. Their instructions and tools are no longer available. Call `load_capability` for any you still need before using its tools."',
             'request: compaction',
+            "request: load ['weather'], reveal ['get_forecast']",
+            "response: text 'Sunny in Athens.'",
+            "request: user 'And in Oslo?'",
             "response: get_forecast({'city': 'Oslo'})",
-            'request: get_forecast return, baseline',
-            "response: text \"Tool 'get_forecast' is not available yet: it belongs to capability 'weather'. Call `load_capability` for it first, then call the tool again once you've read the capability's instructions.\"",
+            'request: get_forecast return, baseline, instructions capability:weather',
+            "response: text 'Sunny in Oslo'",
         ],
     }
 )
@@ -360,9 +331,9 @@ class TestCapabilityLoadsAcrossCompaction:
     ) -> None:
         second_turn, messages = await _run_second_turn(make())
 
-        # The first request after the compaction offers the capability's tools and states its instructions.
+        # The first request after the compaction offers the capability's tools, and the run states its instructions.
         assert second_turn.tools[0] == ['get_forecast', 'load_capability']
-        assert STATED_INSTRUCTIONS in _user_texts(second_turn.requests[0])
+        assert STATED_INSTRUCTIONS in _stated(second_turn)
         # And the model's call to one of them runs.
         assert messages[-1].parts == [TextPart('Sunny in Oslo')]
         # The load is recorded again as a delta and its reveal, never as a `load_capability` exchange the model didn't
@@ -377,27 +348,16 @@ class TestCapabilityLoadsAcrossCompaction:
         second_turn, messages = await _run_second_turn(make(), from_code=True)
 
         assert second_turn.tools[0] == ['get_forecast', 'load_capability', 'open_weather']
-        assert STATED_INSTRUCTIONS in _user_texts(second_turn.requests[0])
+        assert STATED_INSTRUCTIONS in _stated(second_turn)
         assert messages[-1].parts == [TextPart('Sunny in Oslo')]
         # Recorded again the way it was recorded: a delta, and the reveal of its tools.
         assert _shape(messages) == CODE_LOAD_SHAPES[name]
-
-    @pytest.mark.parametrize(('name', 'make'), STRATEGIES)
-    async def test_the_opt_out_unloads_and_says_so(
-        self, name: str, make: Callable[..., AbstractCapability[None]]
-    ) -> None:
-        second_turn, messages = await _run_second_turn(make(preserve_loaded_capabilities=False))
-
-        assert second_turn.tools[0] == ['load_capability']
-        assert STATED_INSTRUCTIONS not in _user_texts(second_turn.requests[0])
-        assert UNLOADED_NOTE in _user_texts(second_turn.requests[0])
-        assert _shape(messages) == OPT_OUT_SHAPES[name]
 
     @pytest.mark.parametrize(
         'compaction',
         [
             pytest.param(
-                ClearToolResults[None](max_messages=1, keep_pairs=1, clear_tool_inputs=True),
+                ClearToolResults[None](keep_pairs=1, clear_tool_inputs=True),
                 id='clear',
                 marks=pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY),
             ),
@@ -409,7 +369,10 @@ class TestCapabilityLoadsAcrossCompaction:
     async def test_strategies_that_keep_every_message_leave_loads_alone(
         self, compaction: AbstractCapability[None]
     ) -> None:
-        second_turn, messages = await _run_second_turn(compaction)
+        # `ClampOversizedMessages` edits each request rather than compacting, so nothing asks it to compact.
+        second_turn, messages = await _run_second_turn(
+            compaction, compact=not isinstance(compaction, ClampOversizedMessages)
+        )
 
         assert second_turn.tools[0] == ['get_forecast', 'load_capability']
         assert messages[-1].parts == [TextPart('Sunny in Oslo')]
@@ -417,7 +380,7 @@ class TestCapabilityLoadsAcrossCompaction:
 
     async def test_a_recorded_load_is_recorded_again_by_the_next_compaction_and_never_summarized(self) -> None:
         summarizer = _Summarizer()
-        compaction = SummarizingCompaction[None](max_messages=6, keep_messages=1, model=FunctionModel(summarizer))
+        compaction = SummarizingCompaction[None](keep_messages=1, model=FunctionModel(summarizer))
 
         def load_both(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
             if len(messages) == 1:
@@ -434,12 +397,12 @@ class TestCapabilityLoadsAcrossCompaction:
         for city in ['Oslo', 'Paris']:
             later_turn = _LaterTurn(city)
             result = await _agent(FunctionModel(later_turn), Weather(), Style(), compaction).run(
-                f'And in {city}?', message_history=history
+                f'And in {city}?', message_history=history, compact=True
             )
             history = result.all_messages()
             # Each turn's first request compacts, and both capabilities are still loaded, in the order they loaded.
             assert later_turn.tools[0] == ['get_forecast', 'load_capability']
-            texts = _user_texts(later_turn.requests[0])
+            texts = _stated(later_turn)
             assert texts.index(STATED_INSTRUCTIONS) < texts.index(STATED_STYLE_INSTRUCTIONS)
             # Each compaction summarized the earlier records away and recorded the loads anew, right after its summary.
             assert [delta.loaded for delta in _load_deltas(history)] == [['weather'], ['style']]
@@ -466,9 +429,11 @@ class TestCapabilityLoadsAcrossCompaction:
     async def test_a_load_the_run_has_no_use_for_is_not_recorded(
         self, capabilities: list[AbstractCapability[None]]
     ) -> None:
-        compaction = SummarizingCompaction[None](max_messages=6, keep_messages=1, model=FunctionModel(_summarize))
+        compaction = SummarizingCompaction[None](keep_messages=1, model=FunctionModel(_summarize))
         model = FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart('ok')]))
-        result = await _agent(model, *capabilities, compaction).run('Hi', message_history=await _first_turn_history())
+        result = await _agent(model, *capabilities, compaction).run(
+            'Hi', message_history=await _first_turn_history(), compact=True
+        )
 
         messages = result.all_messages()
         assert not any(isinstance(part, LoadCapabilityCallPart) for message in messages for part in message.parts)
@@ -527,24 +492,10 @@ class TestCapabilityLoadsAcrossCompaction:
             ]
         )
 
-    async def test_compact_now_records_loads_without_a_run(self) -> None:
-        history = await _first_turn_history()
-        next_prompt = ModelRequest(parts=[UserPromptPart('And in Oslo?')])
-
-        compacted = await compact_now(
-            SummarizingCompaction[None](max_messages=1, keep_messages=1),
-            [*history, next_prompt],
-            model=FunctionModel(_summarize),
-        )
-
-        # There's no registry to check outside a run; the next run ignores a load of a capability it doesn't register.
-        assert [delta.loaded for delta in _load_deltas(compacted)] == [['weather']]
-        assert compacted[-1] is next_prompt
-
     async def test_a_history_holding_only_recorded_loads_and_a_summary_is_not_summarized_again(self) -> None:
         history = await _first_turn_history()
         compacted = await compact_now(
-            SummarizingCompaction[None](max_messages=1, keep_messages=1),
+            SummarizingCompaction[None](keep_messages=1),
             [*history, ModelRequest(parts=[UserPromptPart('And in Oslo?')])],
             model=FunctionModel(_summarize),
         )
@@ -554,99 +505,19 @@ class TestCapabilityLoadsAcrossCompaction:
 
         # Everything ahead of the newest message is the kept first prompt, the summary and the recorded load.
         again = await compact_now(
-            SummarizingCompaction[None](max_messages=1, keep_tokens=1),
+            SummarizingCompaction[None](keep_tokens=1),
             compacted,
             model=FunctionModel(must_not_summarize),
         )
         assert again == compacted
 
-    async def test_a_load_after_a_kept_provider_compaction_is_recorded_after_its_tool_results(self) -> None:
-        def judge(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-            needed = 1 if any('KEEP' in text for text in _user_texts(messages)) else 0
-            return ModelResponse(
-                parts=[ToolCallPart(info.output_tools[0].name, {'needed_verbatim': needed, 'still_matters': 0})]
-            )
-
-        history: list[ModelMessage] = [
-            ModelRequest(parts=[UserPromptPart('Weather in Athens?')]),
-            # A provider's compaction, in a response that also calls a tool: the judge keeps this step.
-            ModelResponse(
-                parts=[
-                    CompactionPart(content='provider summary', provider_name='anthropic'),
-                    ToolCallPart('get_forecast', {'city': 'Athens'}, tool_call_id='forecast'),
-                ],
-                provider_name='anthropic',
-            ),
-            ModelRequest(parts=[ToolReturnPart('get_forecast', 'Sunny KEEP', tool_call_id='forecast')]),
-            # The load after it is too large for the target, so it's dropped.
-            ModelResponse(
-                parts=[TextPart('x' * 4_000), LoadCapabilityCallPart(args={'id': 'weather'}, tool_call_id='load')]
-            ),
-            ModelRequest(parts=[LoadCapabilityReturnPart(content={'message': 'loaded'}, tool_call_id='load')]),
-            ModelResponse(parts=[TextPart('Sunny in Athens.')]),
-            ModelRequest(parts=[UserPromptPart('And in Oslo?')]),
-        ]
-
-        compacted = await compact_now(
-            RelevanceCompaction[None](FunctionModel(judge), max_tokens=1_000, target_tokens=500, keep_tokens=1),
-            history,
-            model=FunctionModel(_summarize),
-        )
-
-        # The recorded load goes after the kept step's tool result, so the call and its result stay together.
-        assert compacted[:3] == history[:3]
-        assert compacted[3].parts == [CapabilityLoadDeltaPart(loaded=['weather'])]
-        assert compacted[4:] == history[5:]
-
-    async def test_a_load_after_a_signed_block_opening_the_history_is_recorded_after_it(self) -> None:
-        # Anthropic's on-demand compaction leaves a signed block that must stay first in the history.
-        def judge(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-            return ModelResponse(
-                parts=[ToolCallPart(info.output_tools[0].name, {'needed_verbatim': 0, 'still_matters': 0})]
-            )
-
-        history: list[ModelMessage] = [
-            ModelResponse(
-                parts=[CompactionPart(content='signed summary', provider_name='anthropic')], provider_name='anthropic'
-            ),
-            ModelRequest(parts=[UserPromptPart('Weather in Athens?')]),
-            ModelResponse(
-                parts=[TextPart('x' * 4_000), LoadCapabilityCallPart(args={'id': 'weather'}, tool_call_id='load')]
-            ),
-            ModelRequest(parts=[LoadCapabilityReturnPart(content={'message': 'loaded'}, tool_call_id='load')]),
-            ModelResponse(parts=[TextPart('Sunny in Athens.')]),
-            ModelRequest(parts=[UserPromptPart('And in Oslo?')]),
-        ]
-
-        compacted = await compact_now(
-            RelevanceCompaction[None](FunctionModel(judge), max_tokens=1_000, target_tokens=500, keep_tokens=1),
-            history,
-            model=FunctionModel(_summarize),
-        )
-
-        assert _shape(compacted) == snapshot(
-            [
-                'response: compaction (anthropic)',
-                "request: user 'Weather in Athens?'",
-                "request: load ['weather']",
-                "response: text 'Sunny in Athens.'",
-                "request: user 'And in Oslo?'",
-            ]
-        )
-
-    @pytest.mark.parametrize('preserve', [True, False])
-    async def test_recording_again_on_its_own_result_changes_nothing(self, preserve: bool) -> None:
+    async def test_recording_again_on_its_own_result_changes_nothing(self) -> None:
         # Core's compaction step (#11454) calls this after whichever compaction ran, a strategy's included.
         original = [*await _first_turn_history(), ModelRequest(parts=[UserPromptPart('And in Oslo?')])]
-        compacted = await compact_now(
-            SummarizingCompaction[None](max_messages=1, keep_messages=1, preserve_loaded_capabilities=preserve),
-            original,
-            model=FunctionModel(_summarize),
-        )
-        # The compaction recorded the load, or noted it was unloaded, itself.
-        assert any("load ['weather']" in line or 'unloaded these capabilities' in line for line in _shape(compacted))
+        agent = _agent(FunctionModel(_summarize), Weather(), SummarizingCompaction[None](keep_messages=1))
+        compacted = (await agent.compact_history(original)).all_messages()
+        # Core recorded the load again after the compaction.
+        assert any("load ['weather']" in line for line in _shape(compacted))
 
-        again = keep_capability_loads(
-            original, compacted, kept_from=len(compacted) - 1, deferred_ids={'weather'}, preserve=preserve
-        )
+        again = keep_capability_loads(original, compacted, kept_from=len(compacted) - 1, deferred_ids={'weather'})
         assert again == compacted
