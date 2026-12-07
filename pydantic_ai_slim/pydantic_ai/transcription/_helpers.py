@@ -2,21 +2,27 @@
 
 from __future__ import annotations
 
+import re
 import warnings
 from collections.abc import Mapping, Sequence
 from typing import assert_never
 
-from pydantic_ai.exceptions import UnsupportedSettingWarning
+from pydantic_ai.exceptions import UnsupportedSettingWarning, UserError
 from pydantic_ai.messages import AudioUrl, BinaryContent, VideoUrl
 from pydantic_ai.models import _download_item  # pyright: ignore[reportPrivateUsage]
 
 from .profiles import TranscriptionModelProfile
 from .settings import TranscriptionSettings
 
+_MEDIA_TYPE_RE = re.compile(r'^[a-z0-9!#$&^_.+-]+/[a-z0-9!#$&^_.+-]+$')
+
 
 def normalize_media_type(media_type: str) -> str:
-    """Strip MIME parameters (e.g. `; codecs=opus`) and normalize case."""
-    return media_type.split(';', 1)[0].strip().lower()
+    """Strip MIME parameters (e.g. `; codecs=opus`), normalize case, and validate `type/subtype` syntax."""
+    normalized = media_type.split(';', 1)[0].strip().lower()
+    if not _MEDIA_TYPE_RE.fullmatch(normalized):
+        raise UserError(f'Invalid media type {media_type!r}.')
+    return normalized
 
 
 async def download_audio_bytes(audio: AudioUrl | VideoUrl | BinaryContent) -> tuple[bytes, str]:

@@ -278,7 +278,11 @@ class AssemblyAITranscriptionModel(TranscriptionModel):
                     f'got {audio.provider_name!r}'
                 )
             return audio.file_id
-        if isinstance(audio, (AudioUrl, VideoUrl)) and not audio.force_download:
+        if (
+            isinstance(audio, (AudioUrl, VideoUrl))
+            and not audio.force_download
+            and self.profile.get('supports_url_passthrough')
+        ):
             return audio.url
         data, _ = await download_audio_bytes(audio)
         upload_headers = {**headers, 'Content-Type': 'application/octet-stream'}
@@ -300,6 +304,7 @@ class AssemblyAITranscriptionModel(TranscriptionModel):
         content: bytes | None = None,
         timeout: float | None = None,
     ) -> dict[str, Any]:
+        check_allow_model_requests()
         try:
             if timeout is not None:
                 response = await self._provider.client.request(

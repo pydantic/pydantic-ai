@@ -23,6 +23,7 @@ from pydantic_ai.exceptions import (
     UnsupportedSettingWarning,
     UserError,
 )
+from pydantic_ai.models import override_allow_model_requests
 from pydantic_ai.providers.assemblyai import AssemblyAIProvider
 from pydantic_ai.providers.deepgram import DeepgramProvider
 from pydantic_ai.providers.elevenlabs import ElevenLabsProvider
@@ -171,7 +172,7 @@ async def test_mistral_transcription_diarize_url_and_uploaded_file(env: TestEnv)
     assert model.system == 'mistral'
 
     # 1. Binary upload + diarize + keyterms + extra_body warning + multi-language warning + word-granularity warning
-    with pytest.warns(UnsupportedSettingWarning):
+    with pytest.warns(UnsupportedSettingWarning) as mistral_warnings:
         result = await Transcriber(model).transcribe(
             AUDIO,
             settings=MistralTranscriptionSettings(
@@ -185,6 +186,10 @@ async def test_mistral_transcription_diarize_url_and_uploaded_file(env: TestEnv)
                 extra_body={'ignored': True},
             ),
         )
+    warn_texts = [str(w.message) for w in mistral_warnings]
+    assert any('extra_body' in m for m in warn_texts)
+    assert any('single language' in m for m in warn_texts)
+    assert any("timestamps='word'" in m for m in warn_texts)
     assert result.text == 'Hello Marcelo.'
     assert result.language == 'en'
     assert result.timestamps == [
@@ -470,6 +475,11 @@ async def test_elevenlabs_transcription_url_diarize_multichannel_and_errors():
     el_body = requests[0].content.decode('latin-1')
     assert 'name="cloud_storage_url"\r\n\r\nhttps://example.com/call.mp3\r\n' in el_body
     assert 'name="diarize"\r\n\r\ntrue\r\n' in el_body
+    assert 'name="secondary_language_codes"\r\n\r\nes\r\n' in el_body
+    assert 'name="keyterms"\r\n\r\nPydantic\r\n' in el_body
+    # Reject malformed/CR-LF media type before building multipart headers
+    with pytest.raises(UserError, match='Invalid media type'):
+        await model.transcribe(BinaryContent(data=b'x', media_type='audio/ogg\r\nX-Injected: 1'))
     assert result.text == 'Hello (laughter) world'
     assert result.language == 'eng'
     assert result.provider_response_id == 'tr_123'
@@ -710,10 +720,13 @@ async def test_deepgram_transcription_url_binary_query_params_and_errors(monkeyp
 
     # 3. Nova-2 single-language warning + unsupported keyterms warning + detect_language list + timestamps=False
     nova2 = DeepgramTranscriptionModel('nova-2', provider=provider)
-    with pytest.warns(UnsupportedSettingWarning):
+    with pytest.warns(UnsupportedSettingWarning) as dg_warnings:
         no_ts_res = await nova2.transcribe(
             AUDIO, settings={'languages': ['en', 'de'], 'timestamps': False, 'keyterms': ['Pydantic']}
         )
+    dg_warn_texts = [str(w.message) for w in dg_warnings]
+    assert any('single language' in m for m in dg_warn_texts)
+    assert any('keyterms' in m for m in dg_warn_texts)
     assert no_ts_res.timestamps == []
     assert 'keyterm=' not in str(requests[-1].url.query)
     await nova2.transcribe(AUDIO, settings=DeepgramTranscriptionSettings(deepgram_detect_language=['en', 'fr']))
@@ -1023,6 +1036,55 @@ async def test_assemblyai_error_and_timeout_paths(monkeypatch: pytest.MonkeyPatc
         with pytest.raises(UserError, match='Invalid AssemblyAI transcript ID'):
             await aai_model.delete_transcript(bad_id)
 
+    # `ALLOW_MODEL_REQUESTS=False` blocks standalone `get_transcript()` and `delete_transcript()`
+    with override_allow_model_requests(False):
+        with pytest.raises(RuntimeError, match='Model requests are not allowed'):
+            await aai_model.get_transcript('tr_123')
+        with pytest.raises(RuntimeError, match='Model requests are not allowed'):
+            await aai_model.delete_transcript('tr_123')
+
+    # `profile={'supports_url_passthrough': False}` forces local download instead of forwarding the URL
+    el_no_pt_reqs: list[httpx2.Request] = []
+    el_no_pt = ElevenLabsTranscriptionModel(
+        'scribe_v2',
+        provider=ElevenLabsProvider(
+            api_key='xi-test',
+            http_client=_httpx2_client(lambda req: httpx2.Response(200, json={'text': 'ok'}), el_no_pt_reqs),
+        ),
+        profile={'supports_url_passthrough': False},
+    )
+    aai_no_pt_reqs: list[httpx2.Request] = []
+    aai_no_pt = AssemblyAITranscriptionModel(
+        'universal-2',
+        provider=AssemblyAIProvider(
+            api_key='k',
+            http_client=_httpx2_client(
+                lambda req: httpx2.Response(
+                    200,
+                    json={'upload_url': 'https://cdn.assemblyai.com/upload/local'}
+                    if req.url.path == '/v2/upload'
+                    else {'id': 'tr_local', 'status': 'completed', 'text': 'ok'},
+                ),
+                aai_no_pt_reqs,
+            ),
+        ),
+        profile={'supports_url_passthrough': False},
+    )
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            'pydantic_ai.transcription.elevenlabs.download_audio_bytes',
+            AsyncMock(return_value=(b'local-audio', 'audio/ogg')),
+        )
+        mp.setattr(
+            'pydantic_ai.transcription.assemblyai.download_audio_bytes',
+            AsyncMock(return_value=(b'local-audio', 'audio/ogg')),
+        )
+        await el_no_pt.transcribe(AudioUrl('https://example.com/signed.ogg?sig=1'))
+        await aai_no_pt.transcribe(AudioUrl('https://example.com/signed.ogg?sig=1'))
+    assert b'cloud_storage_url' not in el_no_pt_reqs[0].content
+    assert b'local-audio' in el_no_pt_reqs[0].content
+    assert aai_no_pt_reqs[0].url.path == '/v2/upload'
+
     # Webhook URL override drops inherited webhook auth headers, and extra_body cannot redirect them
     captured_wh: list[httpx2.Request] = []
     wh_provider = AssemblyAIProvider(
@@ -1132,12 +1194,16 @@ async def test_google_cloud_recognize_and_batch_recognize(monkeypatch: pytest.Mo
     creds = MagicMock(spec=GoogleCredentials)
     creds.valid = False
     creds.token = None
+    before_request_calls: list[tuple[str, str]] = []
 
-    def do_refresh(_request: Any) -> None:
+    def do_before_request(_request: Any, method: str, url: str, headers: dict[str, str]) -> None:
+        before_request_calls.append((method, url))
         creds.valid = True
         creds.token = 'ya29.test-token'
+        headers['Authorization'] = f'Bearer {creds.token}'
+        headers['x-goog-rab'] = 'applied'
 
-    creds.refresh.side_effect = do_refresh
+    creds.before_request.side_effect = do_before_request
     genai_client = GoogleGenAIClient(vertexai=True, project='my-proj', location='us', credentials=creds)
     provider = GoogleCloudProvider(client=genai_client)
 
@@ -1224,6 +1290,8 @@ async def test_google_cloud_recognize_and_batch_recognize(monkeypatch: pytest.Mo
         ),
     )
     assert requests[0].headers['authorization'] == 'Bearer ya29.test-token'
+    assert requests[0].headers['x-goog-rab'] == 'applied'
+    assert before_request_calls[0][0] == 'POST' and before_request_calls[0][1].endswith(':recognize')
     req_body = json.loads(requests[0].content)
     assert req_body['config']['languageCodes'] == ['auto']
     assert req_body['config']['features']['diarizationConfig'] == {}
@@ -1298,9 +1366,17 @@ async def test_google_cloud_recognize_and_batch_recognize(monkeypatch: pytest.Mo
 async def test_google_cloud_validation_errors_and_edge_cases(monkeypatch: pytest.MonkeyPatch):
     """Not a VCR test: pins Google Speech v2 error paths, missing project, non-Chirp required languages, LRO errors/timeouts, and duration parser."""
     monkeypatch.setattr('anyio.sleep', AsyncMock())
+
+    def _make_before_request(tok: str) -> Callable[[Any, str, str, dict[str, str]], None]:
+        def _apply(_req: Any, _m: str, _u: str, h: dict[str, str]) -> None:
+            h['Authorization'] = f'Bearer {tok}'
+
+        return _apply
+
     creds = MagicMock(spec=GoogleCredentials)
     creds.valid = True
     creds.token = 'tok'
+    creds.before_request.side_effect = _make_before_request('tok')
 
     provider_no_proj = GoogleCloudProvider(client=GoogleGenAIClient(vertexai=True, api_key='k'))
     with pytest.raises(UserError, match='project'):
@@ -1392,17 +1468,18 @@ async def test_google_cloud_validation_errors_and_edge_cases(monkeypatch: pytest
             UploadedFile(file_id='gs://b/a.wav', provider_name='google-cloud'), settings={'timeout': 0.0}
         )
 
-    g_ticks = iter([200.0, 200.5, 202.0])
-    late_op = _httpx2_client(
-        lambda req: (
-            httpx2.Response(200, json={'name': 'op/late', 'done': True, 'response': {}})
-            if req.method == 'GET'
-            else httpx2.Response(200, json={'name': 'op/late'})
-        ),
-        [],
-    )
+    now = 200.0
+
+    def _late_handler(req: httpx2.Request) -> httpx2.Response:
+        nonlocal now
+        if req.method == 'GET':
+            now = 202.0
+            return httpx2.Response(200, json={'name': 'op/late', 'done': True, 'response': {}})
+        return httpx2.Response(200, json={'name': 'op/late'})
+
+    late_op = _httpx2_client(_late_handler, [])
     with monkeypatch.context() as mp:
-        mp.setattr('pydantic_ai.transcription.google.time.monotonic', lambda: next(g_ticks, 202.0))
+        mp.setattr('pydantic_ai.transcription.google.time.monotonic', lambda: now)
         with pytest.raises(ModelTimeoutError, match='op/late'):
             await GoogleTranscriptionModel('chirp_3', provider=provider, http_client=late_op).transcribe(
                 UploadedFile(file_id='gs://b/a.wav', provider_name='google-cloud'), settings={'timeout': 1.0}
@@ -1450,6 +1527,7 @@ async def test_google_cloud_validation_errors_and_edge_cases(monkeypatch: pytest
     adc_creds = MagicMock(spec=GoogleCredentials)
     adc_creds.valid = True
     adc_creds.token = 'adc-tok'
+    adc_creds.before_request.side_effect = _make_before_request('adc-tok')
     adc_requests: list[httpx2.Request] = []
     adc_model = GoogleTranscriptionModel(
         'chirp_3',

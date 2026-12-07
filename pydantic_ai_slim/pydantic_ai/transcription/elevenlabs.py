@@ -167,7 +167,7 @@ class ElevenLabsTranscriptionModel(TranscriptionModel):
         profile = self.profile
         warn_unsupported_common_settings(self.model_name, settings, profile)
         form_fields = _build_form_fields(self.model_name, settings, profile)
-        multipart = await _build_multipart(audio, form_fields)
+        multipart = await _build_multipart(audio, form_fields, profile)
 
         headers: dict[str, str] = {'xi-api-key': self._provider.api_key}
         if extra_headers := settings.get('extra_headers'):
@@ -179,10 +179,17 @@ class ElevenLabsTranscriptionModel(TranscriptionModel):
         try:
             if timeout is not None:
                 response = await self._provider.client.post(
-                    url, headers=headers, params=params, files=multipart, timeout=timeout
+                    url,
+                    headers=headers,
+                    params=params,
+                    files=multipart,
+                    timeout=timeout,
+                    follow_redirects=False,
                 )
             else:
-                response = await self._provider.client.post(url, headers=headers, params=params, files=multipart)
+                response = await self._provider.client.post(
+                    url, headers=headers, params=params, files=multipart, follow_redirects=False
+                )
         except httpx2.HTTPStatusError as e:
             raise _model_errors.transport_status_error(self.model_name, e.response) from e
         except httpx2.TransportError as e:
@@ -226,9 +233,10 @@ class ElevenLabsTranscriptionModel(TranscriptionModel):
 async def _build_multipart(
     audio: AudioUrl | VideoUrl | BinaryContent,
     form_fields: dict[str, str | list[str]],
+    profile: TranscriptionModelProfile,
 ) -> list[tuple[str, tuple[None, str] | tuple[str, bytes, str]]]:
     multipart: list[tuple[str, tuple[None, str] | tuple[str, bytes, str]]] = []
-    if isinstance(audio, (AudioUrl, VideoUrl)) and not audio.force_download:
+    if isinstance(audio, (AudioUrl, VideoUrl)) and not audio.force_download and profile.get('supports_url_passthrough'):
         form_fields['cloud_storage_url'] = audio.url
     else:
         data, media_type = await download_audio_bytes(audio)

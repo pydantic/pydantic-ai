@@ -166,7 +166,7 @@ class GroqTranscriptionModel(TranscriptionModel):
                 "Groq model 'whisper-large-v3-turbo' does not support `groq_task='translate'`; use 'whisper-large-v3'."
             )
 
-        file, url = await _prepare_groq_audio(audio)
+        file, url = await _prepare_groq_audio(audio, profile)
         timestamps_setting = settings.get('timestamps')
         response_format = _resolve_response_format(settings, timestamps_setting)
         prompt = settings.get('groq_prompt')
@@ -247,10 +247,11 @@ class GroqTranscriptionModel(TranscriptionModel):
 
 async def _prepare_groq_audio(
     audio: TranscriptionInput,
+    profile: TranscriptionModelProfile,
 ) -> tuple[tuple[str, bytes, str] | NotGiven, str | NotGiven]:
     if isinstance(audio, UploadedFile):
         raise UserError('Groq transcription does not support `UploadedFile` inputs')
-    if isinstance(audio, (AudioUrl, VideoUrl)) and not audio.force_download:
+    if isinstance(audio, (AudioUrl, VideoUrl)) and not audio.force_download and profile.get('supports_url_passthrough'):
         return NOT_GIVEN, audio.url
     data, media_type = await download_audio_bytes(audio)
     base_media_type = normalize_media_type(media_type)

@@ -201,7 +201,6 @@ class GoogleTranscriptionModel(TranscriptionModel):
         recognizer_path = f'projects/{project}/locations/{location}/recognizers/{recognizer}'
 
         config = _build_recognition_config(self.model_name, typed_settings, profile)
-        headers = await self._auth_headers(typed_settings)
         gcs_uri, raw_bytes = await _resolve_google_audio(audio)
 
         use_batch = gcs_uri is not None or typed_settings.get('google_processing_strategy') == 'DYNAMIC_BATCHING'
@@ -211,7 +210,6 @@ class GoogleTranscriptionModel(TranscriptionModel):
                 recognizer_path=recognizer_path,
                 config=config,
                 gcs_uri=gcs_uri,
-                headers=headers,
                 settings=typed_settings,
             )
 
@@ -222,7 +220,7 @@ class GoogleTranscriptionModel(TranscriptionModel):
         payload = await self._request_json(
             'POST',
             f'{base_url}/{recognizer_path}:recognize',
-            headers=headers,
+            settings=typed_settings,
             json_body=body,
             timeout=typed_settings.get('timeout'),
         )
@@ -235,7 +233,6 @@ class GoogleTranscriptionModel(TranscriptionModel):
         recognizer_path: str,
         config: dict[str, Any],
         gcs_uri: str | None,
-        headers: dict[str, str],
         settings: GoogleTranscriptionSettings,
     ) -> TranscriptionResult:
         if gcs_uri is None:
@@ -258,7 +255,7 @@ class GoogleTranscriptionModel(TranscriptionModel):
         op = await self._request_json(
             'POST',
             f'{base_url}/{recognizer_path}:batchRecognize',
-            headers=headers,
+            settings=settings,
             json_body=body,
             timeout=timeout,
         )
@@ -266,7 +263,7 @@ class GoogleTranscriptionModel(TranscriptionModel):
         if not isinstance(op_name, str) or not op_name:
             raise ModelAPIError(model_name=self.model_name, message=f'Missing operation name in response: {op!r}')
 
-        completed = await self._poll_operation(base_url, op_name, headers, settings, deadline=deadline)
+        completed = await self._poll_operation(base_url, op_name, settings, deadline=deadline)
         transcript_payload = _extract_batch_transcript(completed, self.model_name)
         return self._map_recognize_payload(
             transcript_payload, base_url=base_url, response_id=op_name, settings=settings
@@ -276,7 +273,6 @@ class GoogleTranscriptionModel(TranscriptionModel):
         self,
         base_url: str,
         op_name: str,
-        headers: dict[str, str],
         settings: GoogleTranscriptionSettings,
         *,
         deadline: float | None,
@@ -285,7 +281,7 @@ class GoogleTranscriptionModel(TranscriptionModel):
         op_url = f'{base_url}/{op_name}'
         while True:
             remaining = _remaining_timeout(deadline, self.model_name, f'Google Speech operation {op_name!r}')
-            payload = await self._request_json('GET', op_url, headers=headers, timeout=remaining)
+            payload = await self._request_json('GET', op_url, settings=settings, timeout=remaining)
             if deadline is not None and time.monotonic() >= deadline:
                 raise ModelTimeoutError(
                     model_name=self.model_name,
@@ -298,7 +294,7 @@ class GoogleTranscriptionModel(TranscriptionModel):
             sleep_for = poll_interval if deadline is None else min(poll_interval, max(0.0, deadline - time.monotonic()))
             await anyio.sleep(sleep_for)
 
-    async def _auth_headers(self, settings: GoogleTranscriptionSettings) -> dict[str, str]:
+    async def _auth_headers(self, settings: GoogleTranscriptionSettings, method: str, url: str) -> dict[str, str]:
         headers: dict[str, str] = {}
         if extra_headers := settings.get('extra_headers'):
             headers.update(extra_headers)
@@ -308,12 +304,13 @@ class GoogleTranscriptionModel(TranscriptionModel):
         if credentials is None:
             credentials = await anyio.to_thread.run_sync(_default_google_credentials)
             self._adc_credentials = credentials
-        if not credentials.valid or not credentials.token:
-            await anyio.to_thread.run_sync(
-                credentials.refresh,  # pyright: ignore[reportUnknownMemberType,reportUnknownArgumentType]
-                GoogleAuthRequest(),
-            )
-        headers['Authorization'] = f'Bearer {credentials.token}'
+        await anyio.to_thread.run_sync(
+            credentials.before_request,  # pyright: ignore[reportUnknownMemberType,reportUnknownArgumentType]
+            GoogleAuthRequest(),
+            method,
+            url,
+            headers,
+        )
         return headers
 
     async def _request_json(
@@ -321,10 +318,11 @@ class GoogleTranscriptionModel(TranscriptionModel):
         method: str,
         url: str,
         *,
-        headers: dict[str, str],
+        settings: GoogleTranscriptionSettings,
         json_body: dict[str, Any] | None = None,
         timeout: float | None = None,
     ) -> dict[str, Any]:
+        headers = await self._auth_headers(settings, method, url)
         try:
             if timeout is not None:
                 response = await self._http_client.request(

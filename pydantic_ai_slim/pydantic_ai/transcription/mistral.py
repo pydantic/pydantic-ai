@@ -152,7 +152,7 @@ class MistralTranscriptionModel(TranscriptionModel):
         if settings.get('extra_body') is not None:
             warn_unsupported_setting(self.model_name, 'extra_body')
 
-        file, file_url, file_id = await _prepare_mistral_audio(audio)
+        file, file_url, file_id = await _prepare_mistral_audio(audio, profile)
         language = _resolve_language(self.model_name, settings.get('languages'))
         diarize = bool(settings.get('diarize', False))
         timestamps = settings.get('timestamps')
@@ -218,6 +218,7 @@ class MistralTranscriptionModel(TranscriptionModel):
 
 async def _prepare_mistral_audio(
     audio: TranscriptionInput,
+    profile: TranscriptionModelProfile,
 ) -> tuple[MistralFile | None, str | None, str | None]:
     if isinstance(audio, UploadedFile):
         if audio.provider_name != 'mistral':
@@ -225,7 +226,7 @@ async def _prepare_mistral_audio(
                 f"Mistral transcription requires `UploadedFile(provider_name='mistral')`, got {audio.provider_name!r}"
             )
         return None, None, audio.file_id
-    if isinstance(audio, (AudioUrl, VideoUrl)) and not audio.force_download:
+    if isinstance(audio, (AudioUrl, VideoUrl)) and not audio.force_download and profile.get('supports_url_passthrough'):
         return None, audio.url, None
     data, media_type = await download_audio_bytes(audio)
     base_media_type = normalize_media_type(media_type)
