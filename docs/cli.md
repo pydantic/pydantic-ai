@@ -4,9 +4,10 @@ description: "Chat with LLMs from your terminal using clai, Pydantic AI's legacy
 
 # Legacy CLI
 
-**This is the reference for `clai`.** What it is, when you would still use it and how to start it are
-on [the Pax page](harness/pax.md#legacy-cli), which is where terminal work starts now. Everything
-below is the detail: every flag, choosing a model, loading MCP servers from a configuration file,
+`clai` (pronounced "clay") is Pydantic AI's legacy command line interface for chatting with LLMs from
+the terminal. **New terminal work belongs in [Pax](harness/pax.md)**, which says
+[when `clai` is still the right answer](harness/pax.md#legacy-cli). This page is the reference: how to
+install and run it, every flag, choosing a model, loading MCP servers from a configuration file,
 running a custom agent, and reusing message history.
 
 ## Installation
