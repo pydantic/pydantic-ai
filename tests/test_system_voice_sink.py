@@ -10,6 +10,7 @@ recording can observe it.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 
 import pytest
@@ -21,6 +22,7 @@ from pydantic_ai._capability_parts import (
     effective_authority,
     lowered_text_in_system_voice,
 )
+from pydantic_ai._file_input import InlinesTextFile
 from pydantic_ai.exceptions import PydanticAIDeprecationWarning
 from pydantic_ai.messages import (
     CapabilityInstructionSource,
@@ -103,7 +105,9 @@ def _history() -> list[ModelMessage]:
     ]
 
 
-def _as_system_message(part: CapabilityPart) -> RenderedCapabilityPart:
+def _as_system_message(
+    part: CapabilityPart, *, inlines_text_file: InlinesTextFile, file_texts: Callable[[UserPromptPart], list[str]]
+) -> RenderedCapabilityPart:
     """A broken renderer that sends a capability part's text as a system message."""
     content = part.model_content()
     assert isinstance(content, str)

@@ -45,6 +45,7 @@ from .capability import Capability
 from .citations import Citations
 from .combined import CombinedCapability
 from .compaction import CompactionModelRequest, CompactionRequest, CompactionResult
+from .compaction_threshold import CompactionThreshold
 from .content_filter import RaiseContentFilterError
 from .deferred_tool_handler import HandleDeferredToolCalls
 from .durable_operation import durable_operation
@@ -56,6 +57,7 @@ from .instrumentation import Instrumentation
 from .local_workspace import LocalWorkspace
 from .mcp import MCP, MCPAuthorizationTokenFunc
 from .model_fallback import ModelFallback
+from .model_instructions import ModelInstructions, ModelInstructionsFunc
 from .native_compaction import NativeCompaction
 from .native_or_local import NativeOrLocalTool
 from .native_tool import NativeTool
@@ -94,6 +96,7 @@ CAPABILITY_TYPES: dict[str, type[AbstractCapability[Any]]] = {
         Caching,
         CapabilityLoader,
         Citations,
+        CompactionThreshold,
         RaiseContentFilterError,
         FileUnderstanding,
         ImageGeneration,
@@ -102,6 +105,7 @@ CAPABILITY_TYPES: dict[str, type[AbstractCapability[Any]]] = {
         LocalWorkspace,
         MCP,
         ModelFallback,
+        ModelInstructions,
         NativeCompaction,
         PrefixTools,
         PrepareTools,
@@ -177,6 +181,8 @@ __all__ = [
     'ResolveModelId',
     'RetryOnModelErrors',
     'ModelFallback',
+    'ModelInstructions',
+    'ModelInstructionsFunc',
     'SelectModel',
     'SetToolMetadata',
     'SourcedInstruction',
@@ -198,6 +204,7 @@ __all__ = [
     'CompactionModelRequest',
     'CompactionRequest',
     'CompactionResult',
+    'CompactionThreshold',
     'NativeCompaction',
     'DynamicCapability',
     'durable_operation',
