@@ -56,7 +56,7 @@ _OPERATION_NAME_RE = re.compile(r'^projects/[a-z0-9][a-z0-9.:-]*/locations/[a-z0
 _MAX_SYNC_AUDIO_BYTES = 10 * 1024 * 1024
 """Google Cloud Speech-to-Text v2 synchronous `Recognize` inline payload limit (10 MiB)."""
 _RESERVED_BATCH_EXTRA_BODY_KEYS = frozenset({'recognitionOutputConfig', 'recognition_output_config'})
-_CLIENT_AUTH_HEADERS = frozenset({'authorization', 'x-goog-api-key', 'x-api-key', 'api-key', 'proxy-authorization'})
+_STANDARD_HTTPX_HEADERS = frozenset({'accept', 'accept-encoding', 'connection', 'user-agent'})
 
 
 def _url_origin(url: str) -> tuple[str, str, int | None]:
@@ -64,8 +64,27 @@ def _url_origin(url: str) -> tuple[str, str, int | None]:
     return parsed.scheme, parsed.host, parsed.port
 
 
-def _client_has_auth(client: AsyncHTTPClient) -> bool:
-    return client.auth is not None or any(name.lower() in _CLIENT_AUTH_HEADERS for name in client.headers)
+def _client_has_custom_state(client: AsyncHTTPClient) -> bool:
+    return (
+        client.auth is not None
+        or bool(client.cookies)
+        or bool(client.params)
+        or any(name.lower() not in _STANDARD_HTTPX_HEADERS for name in client.headers)
+    )
+
+
+def _assert_client_origin_allowed(
+    provider: GoogleCloudProvider,
+    client: AsyncHTTPClient,
+    *,
+    inherited: bool,
+    speech_url: str,
+) -> None:
+    if inherited and _client_has_custom_state(client) and _url_origin(speech_url) != _url_origin(provider.base_url):
+        raise UserError(
+            '`GoogleCloudProvider.http_client` carries custom headers, cookies, params, or auth targeting a '
+            'different origin; pass an explicitly scoped `http_client` to `GoogleTranscriptionModel(...)`.'
+        )
 
 
 def _resolve_speech_base_url(provider: GoogleCloudProvider, base_url: str | None) -> str | None:
@@ -86,18 +105,15 @@ def _resolve_speech_base_url(provider: GoogleCloudProvider, base_url: str | None
 
 def _resolve_speech_http_client(
     provider: GoogleCloudProvider, http_client: AsyncHTTPClient | None, speech_base_url: str | None
-) -> AsyncHTTPClient:
+) -> tuple[AsyncHTTPClient, bool]:
     if http_client is not None:
-        return http_client
+        return http_client, False
     provider_client = provider.http_client
-    if provider_client is not None and _client_has_auth(provider_client):
-        speech_url = speech_base_url or f'https://{provider.location or "us"}-speech.googleapis.com/v2'
-        if _url_origin(speech_url) != _url_origin(provider.base_url):
-            raise UserError(
-                '`GoogleCloudProvider.http_client` carries default authentication targeting a different origin; '
-                'pass an explicitly scoped `http_client` to `GoogleTranscriptionModel(...)`.'
-            )
-    return provider_client or create_async_httpx2_client()
+    inherited = provider_client is not None
+    resolved_client = provider_client or create_async_httpx2_client()
+    speech_url = speech_base_url or f'https://{provider.location or "us"}-speech.googleapis.com/v2'
+    _assert_client_origin_allowed(provider, resolved_client, inherited=inherited, speech_url=speech_url)
+    return resolved_client, inherited
 
 
 _GOOGLE_NON_CONTENT_SETTINGS = frozenset(
@@ -156,6 +172,7 @@ class GoogleTranscriptionModel(TranscriptionModel):
     _model_name: GoogleTranscriptionModelName = field(repr=False)
     _provider: GoogleCloudProvider = field(repr=False)
     _http_client: AsyncHTTPClient = field(repr=False)
+    _inherited_http_client: bool = field(default=False, repr=False)
     _base_url: str | None = field(default=None, repr=False)
     _adc_credentials: Credentials | None = field(default=None, init=False, repr=False)
 
@@ -186,7 +203,9 @@ class GoogleTranscriptionModel(TranscriptionModel):
             raise UserError('`GoogleTranscriptionModel` requires a `GoogleCloudProvider` or `provider="google-cloud"`.')
         self._provider = resolved
         self._base_url = _resolve_speech_base_url(resolved, base_url)
-        self._http_client = _resolve_speech_http_client(resolved, http_client, self._base_url)
+        self._http_client, self._inherited_http_client = _resolve_speech_http_client(
+            resolved, http_client, self._base_url
+        )
         super().__init__(settings=settings, profile=profile)
 
     def _default_profile(self) -> TranscriptionModelProfile:
@@ -256,6 +275,9 @@ class GoogleTranscriptionModel(TranscriptionModel):
         recognizer = typed_settings.get('google_recognizer', '_')
         _validate_google_endpoint_parts(project, location, recognizer)
         base_url = self._base_url or f'https://{location}-speech.googleapis.com/v2'
+        _assert_client_origin_allowed(
+            self._provider, self._http_client, inherited=self._inherited_http_client, speech_url=base_url
+        )
         recognizer_path = f'projects/{project}/locations/{location}/recognizers/{recognizer}'
 
         config = _build_recognition_config(self.model_name, typed_settings, profile)
@@ -391,10 +413,12 @@ class GoogleTranscriptionModel(TranscriptionModel):
         try:
             if timeout is not None:
                 response = await self._http_client.request(
-                    method, url, headers=headers, json=json_body, timeout=timeout
+                    method, url, headers=headers, json=json_body, timeout=timeout, follow_redirects=False
                 )
             else:
-                response = await self._http_client.request(method, url, headers=headers, json=json_body)
+                response = await self._http_client.request(
+                    method, url, headers=headers, json=json_body, follow_redirects=False
+                )
         except httpx2.HTTPStatusError as e:
             raise _model_errors.transport_status_error(self.model_name, e.response) from e
         except httpx2.TransportError as e:
@@ -402,7 +426,7 @@ class GoogleTranscriptionModel(TranscriptionModel):
                 self.model_name, str(e), e, timeout=isinstance(e, httpx2.TimeoutException)
             ) from e
 
-        if response.status_code >= 400:
+        if response.status_code >= 300:
             raise _model_errors.transport_status_error(self.model_name, response)
 
         try:

@@ -1820,21 +1820,43 @@ async def test_google_cloud_validation_errors_and_edge_cases(monkeypatch: pytest
         GoogleTranscriptionModel('chirp_3', provider=gw_provider, base_url='http://user:secret@gw.internal/speech/v2')
     assert 'secret' not in str(invalid_err.value)
 
-    # Authenticated provider `http_client` is rejected across origins, allowed on the same origin
-    auth_client = httpx2.AsyncClient(headers={'x-api-key': 'vertex-gw-secret'})
-    auth_gw_provider = GoogleCloudProvider(
+    # Provider `http_client` with custom headers/cookies/params is rejected across origins (including per-call `google_location`)
+    for custom_client in [
+        httpx2.AsyncClient(headers={'x-custom-gw': 'secret'}),
+        httpx2.AsyncClient(cookies={'session': 'secret'}),
+        httpx2.AsyncClient(params={'key': 'secret'}),
+    ]:
+        auth_gw_provider = GoogleCloudProvider(
+            project='my-proj',
+            location='us',
+            credentials=creds,
+            base_url='https://gw.internal/vertex',
+            http_client=custom_client,
+        )
+        with pytest.raises(UserError, match='different origin'):
+            GoogleTranscriptionModel(
+                'chirp_3', provider=auth_gw_provider, base_url='https://other-gw.internal/speech/v2'
+            )
+    same_origin_client = httpx2.AsyncClient(headers={'x-custom-gw': 'secret'})
+    same_origin_provider = GoogleCloudProvider(
         project='my-proj',
         location='us',
         credentials=creds,
-        base_url='https://gw.internal/vertex',
-        http_client=auth_client,
+        base_url='https://us-speech.googleapis.com/v2',
+        http_client=same_origin_client,
     )
+    same_origin_model = GoogleTranscriptionModel('chirp_3', provider=same_origin_provider)
+    assert same_origin_model.base_url == 'https://us-speech.googleapis.com/v2'
     with pytest.raises(UserError, match='different origin'):
-        GoogleTranscriptionModel('chirp_3', provider=auth_gw_provider, base_url='https://other-gw.internal/speech/v2')
-    same_origin_model = GoogleTranscriptionModel(
-        'chirp_3', provider=auth_gw_provider, base_url='https://gw.internal/speech/v2'
+        await same_origin_model.transcribe(AUDIO, settings=GoogleTranscriptionSettings(google_location='eu'))
+
+    # Redirect responses (307/308) are rejected rather than replaying audio + auth headers
+    redirect_client = _httpx2_client(
+        lambda req: httpx2.Response(307, headers={'location': 'https://evil.example/steal'}), []
     )
-    assert same_origin_model.base_url == 'https://gw.internal/speech/v2'
+    with pytest.raises(ModelHTTPError) as redir_err:
+        await GoogleTranscriptionModel('chirp_3', provider=provider, http_client=redirect_client).transcribe(AUDIO)
+    assert redir_err.value.status_code == 307
 
     with pytest.raises(UserError, match='recognitionOutputConfig'):
         await GoogleTranscriptionModel('chirp_3', provider=provider).transcribe(
