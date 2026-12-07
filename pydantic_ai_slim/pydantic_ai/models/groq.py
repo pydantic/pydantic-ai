@@ -998,6 +998,7 @@ class GroqStreamedResponse(StreamedResponse):
         self, failed_generation: _GroqToolUseFailedGeneration | str
     ) -> Iterator[ModelResponseStreamEvent]:
         if isinstance(failed_generation, _GroqToolUseFailedGeneration):
+            yield from self._parts_manager.release_held_text()
             yield self._parts_manager.handle_tool_call_part(
                 vendor_part_id='tool_use_failed',
                 tool_name=failed_generation.name,

@@ -572,6 +572,29 @@ async def test_stream_releases_held_text_before_an_executed_tool(allow_model_req
     ]
 
 
+async def test_stream_releases_held_text_before_a_failed_tool_call(allow_model_requests: None):
+    """Groq can't be made to end a content chunk on a partial thinking tag just before `tool_use_failed`, so the chunks are synthesized."""
+    error = {
+        'message': 'Tool call validation failed',
+        'type': 'invalid_request_error',
+        'code': 'tool_use_failed',
+        'failed_generation': '{"name": "get_weather", "arguments": {"city": "Paris"}}',
+    }
+    exception = APIError(
+        'Tool call validation failed', httpx.Request('POST', 'https://api.groq.com'), body={'error': error}
+    )
+    mock_client = MockGroq.create_mock_stream([text_chunk('<thi'), exception])
+    m = GroqModel('llama-3.3-70b-versatile', provider=GroqProvider(groq_client=mock_client))
+
+    async with m.request_stream([ModelRequest.user_text_prompt('')], None, ModelRequestParameters()) as response:
+        events = [event async for event in response]
+
+    assert [event.part for event in events if isinstance(event, PartStartEvent)] == [
+        TextPart(content='<thi'),
+        ToolCallPart(tool_name='get_weather', args={'city': 'Paris'}, tool_call_id=IsStr()),
+    ]
+
+
 async def test_extra_headers(allow_model_requests: None, groq_api_key: str):
     # This test doesn't do anything, it's just here to ensure that calls with `extra_headers` don't cause errors, including type.
     m = GroqModel('llama-3.3-70b-versatile', provider=GroqProvider(api_key=groq_api_key))
