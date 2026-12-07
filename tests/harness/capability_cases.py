@@ -25,17 +25,17 @@ merge needs something the field-by-field default cannot express, such as a budge
 from __future__ import annotations
 
 import ast
+import asyncio
 import importlib.util
 import io
 import tempfile
+import threading
 import warnings
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from functools import cache
 from pathlib import Path
 from typing import TYPE_CHECKING
-
-import anyio
 
 import pydantic_ai_harness
 from pydantic_ai import Agent, BinaryContent, RunContext
@@ -453,25 +453,38 @@ def _check_advisor(merged: Advisor[None]) -> None:
 
 class _Release:
     """Whether a run has made the model request after the one that called the background `echo`, shared by every
-    copy of the capability that tracks it, as a run can use a copy of the instance it was given."""
+    copy of the capability that tracks it, as a run can use a copy of the instance it was given.
+
+    The request and the tool can run on different threads: under Temporal, the capability's hook runs in workflow code
+    on the workflow thread's own event loop, and `echo` in its activity on the worker's. So the flag and the event
+    change under a lock, and the event is set on the loop that waits on it.
+    """
 
     def __init__(self) -> None:
-        self.released = False
-        self.event: anyio.Event | None = None
-        """Created by the tool, on the event loop that runs it, as an `Event` binds to one."""
+        self._lock = threading.Lock()
+        self._released = False
+        self._waiter: tuple[asyncio.AbstractEventLoop, asyncio.Event] | None = None
 
     def start(self) -> None:
-        self.released, self.event = False, None
+        with self._lock:
+            self._released, self._waiter = False, None
 
     def release(self) -> None:
-        self.released = True
-        if self.event is not None:
-            self.event.set()
+        with self._lock:
+            self._released = True
+            waiter = self._waiter
+        if waiter is not None:
+            loop, event = waiter
+            loop.call_soon_threadsafe(event.set)
 
     async def wait(self) -> None:
-        if not self.released:
-            self.event = self.event or anyio.Event()
-            await self.event.wait()
+        with self._lock:
+            if self._released:
+                return
+            if self._waiter is None:
+                self._waiter = (asyncio.get_running_loop(), asyncio.Event())
+            _, event = self._waiter
+        await event.wait()
 
 
 @dataclass
