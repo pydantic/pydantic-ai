@@ -42,7 +42,14 @@ Default split:
 `override` only replaces the model of the agent it is called on, so overriding the parent still sends the delegate's requests to the real provider. Keep each delegate reachable as an `Agent` (a module-level agent, or one passed in through `deps`) and override each one, giving the parent a `FunctionModel` that calls the delegating tool and each delegate a `TestModel` or `FunctionModel`.
 
 ```python
-from pydantic_ai import Agent, ModelResponse, RunContext, TextPart, ToolCallPart, ToolReturnPart
+from pydantic_ai import (
+    Agent,
+    ModelResponse,
+    RunContext,
+    TextPart,
+    ToolCallPart,
+    ToolReturnPart,
+)
 from pydantic_ai.models.function import FunctionModel
 from pydantic_ai.models.test import TestModel
 
