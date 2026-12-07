@@ -7,9 +7,11 @@ and shared client ownership are not reproducible with VCR.
 import httpx2
 import pytest
 
+from pydantic_ai import Agent
 from pydantic_ai.embeddings import infer_embedding_model
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.images import infer_image_generation_model
+from pydantic_ai.messages import BinaryContent
 from pydantic_ai.models import infer_model
 from pydantic_ai.models.cloudflare_decisions import CloudflareDecisionsModel
 from pydantic_ai.providers import infer_provider_class
@@ -168,3 +170,19 @@ async def test_embeddings_refresh_closed_owned_client(monkeypatch: pytest.Monkey
     assert result.embeddings == [[0.1, 0.2]]
     assert provider.client is not original
     await provider.client.aclose()
+
+
+@pytest.mark.skipif(not imports_successful(), reason='OpenAI SDK not installed')
+@pytest.mark.usefixtures('allow_model_requests')
+async def test_document_input_not_supported():
+    provider = CloudflareProvider(api_key='token', account_id='account')
+    model = CloudflareChatModel('@cf/openai/gpt-oss-20b', provider=provider)
+    agent = Agent(model)
+
+    with pytest.raises(UserError, match=r"'cloudflare' provider does not support document input"):
+        await agent.run(
+            [
+                'Summarize this document',
+                BinaryContent(data=b'%PDF-1.4 test', media_type='application/pdf'),
+            ]
+        )
