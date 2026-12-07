@@ -36,7 +36,7 @@ from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import AgentDepsT, RunContext
 
 from .._operation_backend import durable_unit_scope
-from .._utils import managed_model_scope, reject_serving_wrapper
+from .._utils import managed_model_scope, reject_serving_wrapper, without_compacted_history
 from ._activity_execution import execute_activity
 from ._durability import (
     IMAGE_OUTPUT_UNSUPPORTED_MESSAGE,
@@ -260,7 +260,7 @@ class TemporalModel(WrapperModel):
                 activity=self.request_activity,
                 args=[
                     _RequestParams(
-                        messages=messages,
+                        messages=without_compacted_history(self._current_model(), messages),
                         model_settings=cast(dict[str, Any] | None, model_settings),
                         model_request_parameters=model_request_parameters,
                         telemetry_mcp_url_ids=model_request_telemetry_url_ids(model_request_parameters),
@@ -309,7 +309,7 @@ class TemporalModel(WrapperModel):
                 activity=self.request_stream_activity,
                 args=[
                     _RequestParams(
-                        messages=messages,
+                        messages=without_compacted_history(self._current_model(), messages),
                         model_settings=cast(dict[str, Any] | None, model_settings),
                         model_request_parameters=model_request_parameters,
                         telemetry_mcp_url_ids=model_request_telemetry_url_ids(model_request_parameters),

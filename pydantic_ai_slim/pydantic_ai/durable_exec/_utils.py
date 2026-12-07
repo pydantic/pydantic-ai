@@ -257,6 +257,20 @@ Receives a fresh `ModelRequestContext` carrying the segment's messages/settings/
 """
 
 
+def without_compacted_history(model: Model | str, messages: list[ModelMessage]) -> list[ModelMessage]:
+    """The messages a durable unit is given for a request: from the latest compaction part the model sends on.
+
+    The model drops the history before a provider's compaction part it sends when it makes the request, so cutting
+    there first changes nothing it's sent. It changes what the engine records as the unit's input, which would
+    otherwise carry the whole conversation on every request after a compaction: the history keeps every message. A
+    model that doesn't send compaction parts, like one choosing between others, or one only known by name until the
+    unit resolves it, is given the history as it is.
+    """
+    if isinstance(model, str) or not (concrete := unwrap_model(model))._honors_compaction_boundaries:  # pyright: ignore[reportPrivateUsage]
+        return messages
+    return concrete._trim_before_compaction(messages)  # pyright: ignore[reportPrivateUsage]
+
+
 class DurableModel(WrapperModel):
     """Dispatches each model-request segment through its own durable unit.
 
@@ -296,7 +310,7 @@ class DurableModel(WrapperModel):
     ) -> ModelResponse:
         segment_context = ModelRequestContext(
             model=self.wrapped,
-            messages=messages,
+            messages=without_compacted_history(self.wrapped, messages),
             model_settings=model_settings,
             model_request_parameters=model_request_parameters,
             attempt=get_current_request_attempt(),
@@ -313,7 +327,7 @@ class DurableModel(WrapperModel):
     ) -> AsyncGenerator[CompletedStreamedResponse]:
         segment_context = ModelRequestContext(
             model=self.wrapped,
-            messages=messages,
+            messages=without_compacted_history(self.wrapped, messages),
             model_settings=model_settings,
             model_request_parameters=model_request_parameters,
             attempt=get_current_request_attempt(),
