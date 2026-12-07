@@ -403,7 +403,11 @@ _THINKING_DROPPED: dict[str, str] = {'type': 'thinking_dropped', 'reason': 'pref
 def _is_stale_thinking_block_error(profile: ModelProfile, error: ModelHTTPError) -> bool:
     """Whether Bedrock rejected a replayed thinking block, from a model that binds them, as bound to another prefix."""
     body = error.body
-    message = cast('Mapping[str, Any]', body.get('Error') or {}).get('Message') if isinstance(body, Mapping) else None
+    message = (
+        cast('Mapping[str, Any]', cast('Mapping[str, Any]', body).get('Error') or {}).get('Message')
+        if isinstance(body, Mapping)
+        else None
+    )
     return (
         error.status_code == 400
         and profile.get('anthropic_binds_thinking_blocks', False)
@@ -1530,8 +1534,7 @@ class BedrockConverseModel(Model[BaseClient]):
             _provider_url=self.base_url,
             _provider_response_id=response.get('ResponseMetadata', {}).get('RequestId', None),
         )
-        if dropped:
-            streamed_response.provider_details = {'input_transformations': [_THINKING_DROPPED]}
+        streamed_response.provider_details = {'input_transformations': [_THINKING_DROPPED]} if dropped else None
         streamed_response.canonical_system = self._canonical_system_stamp
         try:
             yield streamed_response

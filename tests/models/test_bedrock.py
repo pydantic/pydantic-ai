@@ -10183,8 +10183,8 @@ def _enforce_thinking_binding(client: BaseClient) -> Generator[list[dict[str, An
 
     def enforce(params: dict[str, Any], **_: object) -> None:
         # Copies, since botocore hands over the caller's own dicts.
-        fields = dict(params.get('additionalModelRequestFields') or {})
-        thinking = dict(fields.get('thinking') or {'type': 'adaptive'})
+        fields: dict[str, Any] = dict(params.get('additionalModelRequestFields') or {})
+        thinking: dict[str, Any] = dict(fields.get('thinking') or {'type': 'adaptive'})
         if 'block_binding' not in thinking:
             fields['anthropic_beta'] = ['thinking-binding-controls-2026-08-01']
             thinking['block_binding'] = {'prefix_mismatch_behavior': 'error'}
@@ -10246,7 +10246,9 @@ async def test_bedrock_retries_stale_thinking_block_with_drop_block(
             {'prefix_mismatch_behavior': 'drop_block'},
         ]
     )
-    assert result.all_messages()[-1].provider_details == snapshot(
+    final = result.all_messages()[-1]
+    assert isinstance(final, ModelResponse)
+    assert final.provider_details == snapshot(
         {
             'finish_reason': 'end_turn',
             'input_transformations': [{'type': 'thinking_dropped', 'reason': 'prefix_binding_mismatch'}],
