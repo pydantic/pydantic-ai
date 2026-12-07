@@ -1525,9 +1525,10 @@ Saved settings that need features absent from this build use defaults; see
 
 `repo_context` wraps harness `RepoContext` with the launch directory as the
 workspace and its default filenames: one instruction file per directory,
-`AGENTS.md` first and `CLAUDE.md` as the fallback. It also tells the model the files are
-already in its context (and, with `nested_traversal` on and `nested_inject` set to `contents`, that a
-subdirectory's are added when it works there), as `Coder` does for the `RepoContext` it bundles. Its settings:
+`AGENTS.md` first and `CLAUDE.md` as the fallback. In a trusted folder, where it loads the
+working directory's file, it also tells the model the files are already in its context (and, with
+`nested_traversal` on and `nested_inject` set to `contents`, that a subdirectory's are added when it
+works there), as `Coder` does for the `RepoContext` it bundles. Its settings:
 
 | Key | Default | Does |
 |---|---|---|
