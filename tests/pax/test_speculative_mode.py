@@ -759,11 +759,20 @@ class TestWorkspaceMount:
         assert all(f'mounted {mounted}' in (text or '') for text in instructions)
         assert secret.read_text() == ('original' if mode == 'read-only' else 'overwritten')
 
-    @pytest.mark.parametrize(('mode', 'seen'), [('auto', 'original PermissionError'), ('full', 'original')])
-    async def test_protected_paths_mount_read_only_outside_full(
-        self, tmp_path: Path, mode: PermissionMode, seen: str
+    @pytest.mark.parametrize(
+        ('permissions', 'seen'),
+        [
+            (Permissions[object]('auto', protected_paths=['.pax/*']), 'original PermissionError'),
+            (Permissions[object]('full', protected_paths=['.pax/*']), 'original'),
+            (Permissions[object]('full', max_mode=lambda ctx: 'full'), 'original PermissionError'),
+            (Permissions[object]('full', max_mode='full'), 'original'),
+        ],
+        ids=['protected-auto', 'protected-full', 'ceiling-function', 'ceiling-full'],
+    )
+    async def test_permissions_that_may_ask_before_writes_mount_read_only(
+        self, tmp_path: Path, permissions: Permissions[object], seen: str
     ) -> None:
-        """`pathlib` would write a protected path without the person-only ask the file tools make."""
+        """`pathlib` would write a protected path unasked, or past a `max_mode` function that tightens mid-turn."""
         settings = tmp_path.resolve() / '.pax' / 'settings.json'
         settings.parent.mkdir()
         settings.write_text('original')
@@ -780,13 +789,12 @@ class TestWorkspaceMount:
             return ModelResponse(parts=[next(calls, TextPart('done'))])
 
         file_system = FileSystem[object](read_only_patterns=[])
-        permissions = Permissions[object](mode, protected_paths=['.pax/*'])
         sandbox = speculative_capabilities(SpeculationCounters(), (file_system, permissions))
         await Agent(streamed(respond), capabilities=[file_system, permissions, *sandbox, LocalWorkspace(tmp_path)]).run(
             'go'
         )
         assert returned == [seen]
-        assert settings.read_text() == ('original' if mode == 'auto' else 'overwritten')
+        assert settings.read_text() == ('overwritten' if seen == 'original' else 'original')
 
     @pytest.mark.parametrize(
         ('rule', 'seen'),

@@ -2457,7 +2457,8 @@ not the filesystem the file tools act on there.
   `read_file`. Any bound `Permissions` in `read-only` mode (the session's,
   the agent's own, or a plugin's) also mounts it read-only for that run, and so does
   one with protected paths outside `full`, such as the session's under `auto`,
-  since `pathlib` could change Pax's settings without asking.
+  since `pathlib` could change Pax's settings without asking, and one whose
+  `max_mode` is a function, which could tighten it before the turn ends.
 - **Not mounted:** no `read_file`, `allowed_patterns` or `denied_patterns`, a
   `ToolGuardrail`, `ToolCallJudge`, or `Permissions` ask/deny rule, managed or
   not (without a `command` filter), that may check or hide `read_file`, an `.approval_required()`

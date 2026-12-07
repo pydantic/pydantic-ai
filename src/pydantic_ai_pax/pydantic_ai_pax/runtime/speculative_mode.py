@@ -422,7 +422,8 @@ def _permitted(
 ) -> _MountMode | None:
     """`mode`, narrowed when any of `permissions` asks before file writes or has ask/deny rules on file tools.
 
-    Writes ask in `read-only` mode, and outside `full` with `protected_paths`, which `pathlib` could change unasked.
+    Writes ask in `read-only` mode, and outside `full` with `protected_paths`, which `pathlib` could change unasked; a
+    `max_mode` function may make them ask before the turn ends, while the mount stays as the turn set it.
     """
     if mode is None:
         return None
@@ -437,8 +438,11 @@ def _permitted(
 
 
 def _asks_before_writes(permissions: Permissions[AgentDepsT], ctx: RunContext[AgentDepsT]) -> bool:
+    """Whether `permissions` may ask before a write during the turn; a `max_mode` function could tighten mid-turn."""
     mode = permissions.mode_for(ctx)
-    return mode == 'read-only' or (mode != 'full' and bool(permissions.protected_paths))
+    return (
+        mode == 'read-only' or (mode != 'full' and bool(permissions.protected_paths)) or callable(permissions.max_mode)
+    )
 
 
 @dataclass
