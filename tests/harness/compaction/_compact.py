@@ -4,11 +4,12 @@ from __future__ import annotations
 
 from typing import Any
 
-from pydantic_ai import Agent
-from pydantic_ai.capabilities import AbstractCapability
+from pydantic_ai import Agent, RunContext
+from pydantic_ai.capabilities import AbstractCapability, CompactionModelRequest, CompactionRequest
 from pydantic_ai.messages import CompactionReason, ModelMessage
-from pydantic_ai.models import Model
+from pydantic_ai.models import Model, ModelRequestParameters
 from pydantic_ai.models.test import TestModel
+from pydantic_ai.usage import RunUsage
 
 
 async def compacted(
@@ -24,3 +25,28 @@ async def compacted(
     agent = Agent[Any, str](model if model is not None else TestModel(), capabilities=[strategy])
     result = await agent.compact_history(messages, focus=focus, reason=reason, deps=deps)
     return result.all_messages() if result.compactions else messages
+
+
+async def handled(
+    strategy: AbstractCapability[Any],
+    messages: list[ModelMessage],
+    *,
+    model: Model | None = None,
+    focus: str | None = None,
+    reason: CompactionReason = 'manual',
+    usage: RunUsage | None = None,
+) -> list[ModelMessage]:
+    """*messages*, ending with the request being answered, as *strategy*'s `compact_history` hook compacts them.
+
+    The hook as core calls it, for tests of exactly which messages a strategy keeps.
+    """
+    model = model if model is not None else TestModel()
+    ctx = RunContext[Any](deps=None, model=model, usage=usage if usage is not None else RunUsage())
+    request = CompactionRequest(
+        reason=reason,
+        focus=focus,
+        messages=list(messages),
+        conversation_request=CompactionModelRequest(model=model, settings=None, parameters=ModelRequestParameters()),
+    )
+    result = await strategy.compact_history(ctx, request)
+    return messages if result is None else result.messages
