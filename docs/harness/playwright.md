@@ -305,11 +305,11 @@ profile dedicated to the agent, never your everyday browser, and set
 Existing tab and frame URLs must pass the egress policy before the session uses
 them. On refusal, Pydantic AI leaves the tab untouched; close or navigate the
 blocked tab in the provider browser and retry. Only `http(s)` pages,
-`about:blank`, and Chromium error pages are adopted. Non-web tabs (`chrome://`,
-extension pages, `file:`, `data:`, `blob:`) and tabs with non-web frames other
-than inline `srcdoc`, `data:`, or `blob:` subframes are ignored and do not count
-toward the eight-tab limit; if an adopted tab moves to one while attached, the
-session stops using it and returns a tool error.
+`about:blank`, and Chromium error pages are adopted. Non-web tabs (such as
+`chrome://`, extension pages, `file:`, `data:`, or `blob:`) and tabs with
+non-web frames other than inline `srcdoc`, `data:`, or `blob:` subframes are
+ignored and do not count toward the eight-tab limit; if an adopted tab moves to
+one while attached, the session stops using it and returns a tool error.
 
 Extensions such as password managers inject UI as a non-web frame, so use a
 profile whose extensions do not. A frame injected mid-call (such as an autofill

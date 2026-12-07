@@ -108,7 +108,7 @@ The tool allows three retries in a row, since CDP mistakes are common and the mo
 
 ## Driving toward a goal
 
-Pass `driver` a decision model, or a `CDPDriver` to configure its models and limits, to add
+Pass `driver` a decision model (or a `CDPDriver` to configure its models and limits) to add
 `browser_drive(goal, url, max_steps)` next to `browser_cdp`:
 
 ```python {test="skip"}
@@ -131,11 +131,11 @@ an option, scroll, press Enter, or stop (`done` or `stuck`). Actions run over CD
 `Runtime.callFunctionOn`, `Runtime.terminateExecution`, `Input.dispatchMouseEvent`, `Input.dispatchKeyEvent`, and
 `Input.insertText`. Its models choose only among actions those commands implement.
 
-A language model is called only to write field text and tie-break close candidates when the decision model is unsure
-(top probability under `tiebreak_below`, default `0.5`, or lead over runner-up under `tiebreak_margin`, default `0.2`;
-calibrate both for your decision model). `text_model` and `tiebreak_model` default to the run's model with its model
-settings. During a drive, `alert` is accepted, the decision model answers `confirm` and `beforeunload`, and other
-dialogs are dismissed.
+A language model is called only to write the text for a field, and to pick between close candidates when the decision
+model is unsure (top probability under `tiebreak_below`, default `0.5`, or a lead over the runner-up under
+`tiebreak_margin`, default `0.2`; calibrate both for your decision model). `text_model` and `tiebreak_model` default to
+the run's model with its model settings. During a drive, `alert` is accepted, the decision model answers `confirm` and
+`beforeunload`, and other dialogs are dismissed.
 
 `browser_drive` returns a report with its status (`done`, `stuck`, `max_steps`, or `error`), steps taken, and page text
 cut to `max_page_chars`. Unclickable or unfillable controls are noted and the drive continues. Browser or model errors

@@ -321,10 +321,10 @@ model as a structured message rather than raised, so the agent can decide how
 to proceed. Each result includes the run ID, which the model can pass back as
 `previous_run_id` to ask follow-up questions in the context of a previous run.
 
-Inline execution polls runs sequentially:
+With inline execution:
 
-- `timeout_ms` applies to each run, so a turn starting several runs can wait up
-  to `timeout_ms` per run.
+- Runs are polled sequentially and `timeout_ms` applies to each run, so a turn
+  starting several runs can wait up to `timeout_ms` per run.
 - A timed-out run keeps running on Exa, and the retry prompt gives the model its
   run ID to follow up on.
 - If the agent run is cancelled while polling, or polling fails with an
