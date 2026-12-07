@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import Any
 
 from pydantic_ai import Agent, RunContext
 from pydantic_ai.capabilities import AbstractCapability, CompactionModelRequest, CompactionRequest
 from pydantic_ai.messages import CompactionReason, ModelMessage
-from pydantic_ai.models import Model, ModelRequestParameters
+from pydantic_ai.models import Model, ModelRequestContext, ModelRequestParameters
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.usage import RunUsage
 
@@ -50,3 +51,20 @@ async def handled(
     )
     result = await strategy.compact_history(ctx, request)
     return messages if result is None else result.messages
+
+
+@dataclass
+class CompactPastMessages(AbstractCapability[Any]):
+    """Requests compaction before a request whose history holds more than `messages` messages.
+
+    A test trigger standing in for the `max_messages` the strategies no longer take, to place a compaction exactly.
+    """
+
+    messages: int
+
+    async def prepare_model_request(
+        self, ctx: RunContext[Any], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        if len(request_context.messages) > self.messages:
+            ctx.request_compaction(reason='threshold')
+        return request_context

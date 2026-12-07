@@ -280,10 +280,11 @@ class ResetCompaction(AbstractCapability[AgentDepsT]):
     async def compact_history(self, ctx: RunContext[AgentDepsT], request: CompactionRequest) -> CompactionResult | None:
         """Clear all but the first request, the notice, pins, the user's later turns and the tail. A `focus` is ignored.
 
-        Returns `None` when the model hasn't responded since the last reset, which would only clear what it kept.
+        Unless asked for by hand, returns `None` when the model hasn't responded since the last reset, which would
+        only clear what it kept.
         """
         new_responses = responses_past_kept(request.messages)
-        if new_responses is not None and new_responses <= 0:
+        if request.reason != 'manual' and new_responses is not None and new_responses <= 0:
             return None
         return await traced_compaction(
             ctx,
