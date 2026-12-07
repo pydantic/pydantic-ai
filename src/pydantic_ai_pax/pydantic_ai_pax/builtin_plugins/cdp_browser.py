@@ -16,14 +16,14 @@ from pathlib import Path
 from typing import Generic
 
 import anyio
-from pydantic import BaseModel, ConfigDict, Field, JsonValue, ValidationError, field_validator
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, ValidationError, field_validator, model_validator
 
 from pydantic_ai import RunContext
 from pydantic_ai.capabilities import AbstractCapability, AgentCapability, ValidatedToolArgs
-from pydantic_ai.exceptions import ModelRetry, UserError
+from pydantic_ai.exceptions import ModelRetry, SkipToolExecution, UserError
 from pydantic_ai.messages import ToolCallPart
 from pydantic_ai.models import Model
-from pydantic_ai.tools import ToolDefinition
+from pydantic_ai.tools import ToolDefinition, ToolDenied
 from pydantic_ai_harness.cdp_browser import CDPBrowser
 from pydantic_ai_harness.cdp_browser._client import find_chrome
 from pydantic_ai_harness.permissions import Permissions
@@ -34,7 +34,6 @@ from pydantic_ai_pax.plugins import DepsT, Plugin, PluginHost
 from pydantic_ai_pax.plugins.menus import FieldRow, SettingsMenu
 from pydantic_ai_pax.runtime.permissions import require_tool_approval
 from pydantic_ai_pax.ui.menus.field_menu import first_error
-from pydantic_ai_pax.ui.rendering import theme
 
 CAPABILITY_ID = 'cdp_browser'
 _DESCRIPTION = (
@@ -111,6 +110,12 @@ class CDPBrowserSettings(BaseModel):
             raise ValueError('Name at least one domain, or reset to allow every public host.')
         return cleaned
 
+    @model_validator(mode='after')
+    def _keep_open_needs_profile(self) -> 'CDPBrowserSettings':
+        if self.keep_open and self.user_data_dir is None:
+            raise ValueError('Keeping Chrome open needs a profile directory to attach to; set Profile directory first.')
+        return self
+
 
 def _executable_exists(path: str) -> bool:
     return bool(shutil.which(path)) or Path(path).is_file()
@@ -167,9 +172,11 @@ class _CDPBrowserGuard(AbstractCapability[DepsT]):
             modes = self._modes(ctx)
             drive = tool_def.name == 'browser_drive'
             if drive and modes & {'plan', 'read-only'}:
-                raise ModelRetry(
-                    '`browser_drive` acts on pages without asking per step, so it is off in plan and read-only modes; '
-                    'use `browser_cdp`.'
+                raise SkipToolExecution(
+                    ToolDenied(
+                        '`browser_drive` acts on pages without asking per step, so it is off in plan and read-only '
+                        'modes; use `browser_cdp`.'
+                    )
                 )
             if not ctx.tool_call_approved and modes != {'full'}:
                 raise require_tool_approval(
@@ -207,7 +214,12 @@ class CDPBrowserPlugin(Plugin[CDPBrowserSettings, DepsT]):
             self.driver = await decision_model(self.host)
         except UserError as exc:
             # `browser_cdp` works without a driver, so a decision model that cannot be built only turns off `browser_drive`.
-            self.host.console.print(f'Browser driver is off: {exc}', style=theme.color(theme.WARNING), markup=False)
+            problem = str(exc)
+        else:
+            if self.driver is not None:
+                return
+            problem = 'set run.decision_model with /model decision.'
+        self.host.warn(f'Browser driver is off: {problem}')
 
     def _permission_mode(self) -> str:
         with suppress(KeyError):
@@ -224,7 +236,7 @@ class CDPBrowserPlugin(Plugin[CDPBrowserSettings, DepsT]):
                 defer_loading=True,
                 headless=settings.headless,
                 allow_headless_override=settings.headless_override,
-                allow_keep_open=settings.keep_open and settings.user_data_dir is not None,
+                allow_keep_open=settings.keep_open,
                 chrome_path=settings.chrome_path,
                 chrome_sandbox=settings.chrome_sandbox,
                 user_data_dir=settings.user_data_dir,
@@ -374,7 +386,11 @@ class CDPBrowserSource(Generic[DepsT]):
     def reset(self, row: FieldRow) -> str:
         data = self.settings.model_dump(mode='json')
         del data[row.key]
-        self.save(CDPBrowserSettings.model_validate(data))
+        try:
+            settings = CDPBrowserSettings.model_validate(data)
+        except ValidationError as exc:
+            return first_error(exc)
+        self.save(settings)
         return f'Reset {row.label}.'
 
     def save(self, settings: CDPBrowserSettings) -> None:

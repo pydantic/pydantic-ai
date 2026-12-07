@@ -376,10 +376,8 @@ async def test_settings_forwarded_to_cdp_browser() -> None:
     assert browser.user_data_dir == '/srv/chrome-profile'
     assert (browser.allow_headless_override, browser.allow_keep_open) == (True, True)
 
-    loaded = await load_prepared(CDPBrowserPlugin, _host({'keep_open': True}))
-    browsers = [cap for cap in loaded.capabilities if isinstance(cap, CDPBrowser)]
-    [browser] = browsers
-    assert browser.allow_keep_open is False, 'keep_open needs a profile to attach to'
+    with pytest.raises(ValidationError, match='needs a profile directory'):
+        CDPBrowserSettings(keep_open=True)
 
 
 async def test_decision_model_adds_browser_drive_only_when_drive_is_on() -> None:
@@ -389,6 +387,15 @@ async def test_decision_model_adds_browser_drive_only_when_drive_is_on() -> None
     browsers: list[CDPBrowser[None]] = [cap for cap in loaded.capabilities if isinstance(cap, CDPBrowser)]
     [browser] = browsers
     assert browser.driver is None and list(browser.get_toolset().tools) == ['browser_cdp']
+
+    host = _host({'drive': True})
+    output = io.StringIO()
+    host.console = Console(file=output)
+    loaded = await load_prepared(CDPBrowserPlugin, host)
+    browsers = [cap for cap in loaded.capabilities if isinstance(cap, CDPBrowser)]
+    [browser] = browsers
+    assert browser.driver is None
+    assert 'Browser driver is off: set run.decision_model with /model decision.' in output.getvalue()
 
     loaded = await load_prepared(CDPBrowserPlugin, _host({'drive': True}, driver=stub))
     browsers = [cap for cap in loaded.capabilities if isinstance(cap, CDPBrowser)]
@@ -481,6 +488,9 @@ def test_settings_menu_edits_and_resets_every_field() -> None:
     assert source.current(rows['allowed_domains']) == 'example.com, docs.pydantic.dev'
     assert source.current(rows['block_private_addresses']) == 'false'
 
+    assert 'needs a profile directory' in source.reset(rows['user_data_dir'])
+    assert source.current(rows['user_data_dir']) == '/srv/chrome-profile'
+    source.reset(rows['keep_open'])
     for row in rows.values():
         source.reset(row)
     assert source.settings == CDPBrowserSettings()
@@ -636,7 +646,7 @@ async def test_approval_handler_prompts_with_browser_cdp_arguments_in_auto(fake_
 @pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
 @pytest.mark.parametrize(
     ('mode', 'plan', 'outcome'),
-    [('full', False, 'success'), ('auto', False, 'denied'), ('read-only', False, 'retried'), ('full', True, 'retried')],
+    [('full', False, 'success'), ('auto', False, 'held'), ('read-only', False, 'refused'), ('full', True, 'refused')],
 )
 async def test_browser_drive_runs_in_full_held_in_auto_and_refused_when_planning(
     fake_chrome: FakeChrome, mode: PermissionMode, plan: bool, outcome: str
@@ -670,5 +680,7 @@ async def test_browser_drive_runs_in_full_held_in_auto_and_refused_when_planning
         for part in message.parts
         if isinstance(part, ToolReturnPart) and part.tool_name == 'browser_drive'
     ]
-    assert returned.outcome == outcome
+    assert returned.outcome == ('success' if outcome == 'success' else 'denied')
+    assert (returned.content == TOOL_UNANSWERED) == (outcome == 'held')
+    assert ('off in plan and read-only modes' in str(returned.content)) == (outcome == 'refused')
     assert len(fake_chrome.launches) == (outcome == 'success')
