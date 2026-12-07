@@ -41,6 +41,7 @@ __all__ = (
     'RunCancellation',
     'current_run_clock',
     'inherited_run_deadline',
+    'outside_run_work',
     'provide_run_binding',
     'provide_run_deadline',
     'take_run_binding',
@@ -190,9 +191,35 @@ class RunCancellation:
     def cancel(self) -> None:
         """Request cancellation of the run from any thread.
 
-        Idempotent; a no-op once the run has finished.
+        Idempotent; a no-op once the run has finished. Called from the run's own work in a task other than
+        the driving one, like a graph node's or a tool's (see `running_work()`), it also cancels that task,
+        so the cancellation lands at the caller's next `await`.
         """
         self._request(timed_out=False)
+        self._deliver_to_calling_run_work()
+
+    def _deliver_to_calling_run_work(self) -> None:
+        if _run_work.get() is not self:
+            return
+        try:
+            task = asyncio.current_task()
+        except RuntimeError:  # pragma: no cover - no running asyncio loop (e.g. a Trio-backed run)
+            return
+        if task is None:  # pragma: no cover - code with a running loop always runs in a task here
+            return
+        with self._lock:
+            if self._finished or task is self._owner or task in self._issued or task.get_loop() is not self._loop:
+                return
+            self._issue(task)
+
+    @contextmanager
+    def running_work(self) -> Generator[None]:
+        """Mark code in this context, and tasks started from it, as the run's own work for `cancel()`."""
+        token = _run_work.set(self)
+        try:
+            yield
+        finally:
+            _run_work.reset(token)
 
     def expire(self) -> None:
         """Request cancellation because the run's deadline passed, so the run ends with `RunTimedOut`.
@@ -304,6 +331,23 @@ class RunCancellation:
                     if task.cancelling() > 0:
                         task.uncancel()
         self._issued.clear()
+
+
+_run_work: ContextVar[RunCancellation | None] = ContextVar('pydantic_ai.run_work', default=None)
+
+
+@contextmanager
+def outside_run_work() -> Generator[None]:
+    """Start tasks in this context as work the run doesn't drive step by step, like in-flight work.
+
+    The run cancels such work itself when it ends, so a `cancel()` from it is delivered only to the task
+    driving the run.
+    """
+    token = _run_work.set(None)
+    try:
+        yield
+    finally:
+        _run_work.reset(token)
 
 
 @dataclasses.dataclass

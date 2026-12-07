@@ -521,7 +521,10 @@ class AgentRun(Generic[AgentDepsT, OutputDataT]):
         try:
             task = [self._node_to_task(node)]
             try:
-                task = await self._graph_run.next(task)
+                # The graph runs the node in a task of its own, which inherits this context: a `RunContext.cancel()`
+                # there then also cancels that task, so the cancellation lands at the caller's next `await`.
+                with self.ctx.deps.cancellation.running_work():
+                    task = await self._graph_run.next(task)
             except StopAsyncIteration:
                 pass
             return self._task_to_node(task)

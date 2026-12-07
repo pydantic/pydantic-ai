@@ -3087,18 +3087,44 @@ async def test_cancel_from_before_model_request_is_delivered_at_the_hooks_next_a
             except asyncio.CancelledError:
                 hook_awaits_raised.append(True)
                 raise
-            hook_awaits_raised.append(False)
-            return request_context
+            hook_awaits_raised.append(False)  # pragma: no cover - the regression this test pins
+            return request_context  # pragma: no cover - the regression this test pins
 
-    async def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    async def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:  # pragma: no cover
         await asyncio.sleep(0)  # stands in for the provider round trip
         model_calls.append(len(messages))
         return ModelResponse(parts=[TextPart('never sent')])
 
-    agent = Agent(FunctionModel(model), capabilities=[StopBeforeRequest()])
+    agent = Agent(FunctionModel(model), deps_type=type(None), capabilities=[StopBeforeRequest()])
     with pytest.raises(RunCancelled) as exc_info:
         await agent.run('go')
 
     assert hook_awaits_raised == [True]
     assert model_calls == []
     assert [type(message) for message in exc_info.value.all_messages()] == [ModelRequest]
+
+
+async def test_cancel_from_a_tool_is_delivered_at_the_tools_next_await():
+    """A tool runs in a task of its own; `RunContext.cancel()` there lands at the tool's next `await` (#16334)."""
+    tool_awaits_raised: list[bool] = []
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[ToolCallPart('stop', {}, tool_call_id='stop')])
+
+    agent = Agent(FunctionModel(model))
+
+    @agent.tool
+    async def stop(ctx: RunContext) -> str:
+        ctx.cancel()
+        try:
+            await asyncio.sleep(0)
+        except asyncio.CancelledError:
+            tool_awaits_raised.append(True)
+            raise
+        tool_awaits_raised.append(False)  # pragma: no cover - the regression this test pins
+        return 'discarded'  # pragma: no cover - the regression this test pins
+
+    with pytest.raises(RunCancelled):
+        await agent.run('go')
+
+    assert tool_awaits_raised == [True]
