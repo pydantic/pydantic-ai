@@ -35,7 +35,7 @@ from pydantic_ai_pax.ui.prompt.prompt_buffer import PromptBuffer
 from pydantic_ai_pax.ui.prompt.prompt_completion import CompletionWorker
 from pydantic_ai_pax.ui.prompt.prompt_keys import PromptKeys, ctrl_enter_steers
 from pydantic_ai_pax.ui.prompt.prompt_questions import PromptQuestions
-from pydantic_ai_pax.ui.prompt.prompt_queue import PromptWakeup, QueuedPrompt, can_steer, enqueue, input_kind
+from pydantic_ai_pax.ui.prompt.prompt_queue import PromptWakeup, QueuedPrompt, can_steer, input_kind, queue_index
 from pydantic_ai_pax.ui.prompt.prompt_resize import resize_notifications
 from pydantic_ai_pax.ui.prompt.prompt_selection import LINK_END, LINK_START, hyperlink
 from pydantic_ai_pax.ui.prompt.prompt_surface import TRANSCRIPT_KEYS, PromptSurface
@@ -247,8 +247,16 @@ class LivePrompt:
         self._editing = entry
 
     def _put_back(self, entry: QueuedPrompt) -> None:
-        """Return the prompt taken out to edit to its place in the queue."""
-        self._submissions.insert(self._return_index(), entry)
+        """Return the prompt taken out to edit to its place in the queue, after any `/compact` queued meanwhile."""
+        index, queue = self._return_index(), self._submissions
+        if input_kind(entry.text) == 'prompt':
+            while (
+                index < len(queue)
+                and isinstance(item := queue[index], QueuedPrompt)
+                and self.commands.runs_ahead(item.text)
+            ):
+                index += 1
+        queue.insert(index, entry)
         self._editing = None
         self._submitted.set()
 
@@ -316,7 +324,7 @@ class LivePrompt:
         if not isinstance(value, QueuedPrompt):
             self._submissions.append(value)
         else:
-            enqueue(self._submissions, value, self.commands.runs_ahead)
+            self._submissions.insert(queue_index(self._submissions, value.text, self.commands.runs_ahead), value)
             self.queue_changed()
         self._submitted.set()
         self.paint()

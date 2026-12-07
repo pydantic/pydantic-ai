@@ -3150,7 +3150,7 @@ builds the handler, Tab completion, and usage error from a mapping of subcommand
 names to zero-argument sync or async callables. Pass `default='status'` to run
 that subcommand on a bare `/NAME`, a callable to run it on bare `/NAME` (such as
 `self.configure`), or `None` to show the usage line. Other `Command` options such
-as `during_turn`, `args_during_turn`, `available`, `live`, `overridable`, and
+as `during_turn`, `args_during_turn`, `ahead`, `available`, `live`, `overridable`, and
 `menu` pass through as keyword arguments. Call `await command.run(args)` to invoke
 any `Command`'s handler uniformly whether it returns `str` or `Awaitable[str]`.
 

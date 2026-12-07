@@ -19,7 +19,14 @@ from pydantic_ai_harness.ask_user import AskUserAnswer
 from pydantic_ai_pax.builtin_plugins.web import WebPlugin
 from pydantic_ai_pax.builtin_plugins.web.app import HEADER
 from pydantic_ai_pax.builtin_plugins.web.client import SessionView, WebClient, _error  # pyright: ignore[reportPrivateUsage]
-from pydantic_ai_pax.builtin_plugins.web.protocol import Item, MenuEdited, TitleChanged, TurnEnded, TurnStarted
+from pydantic_ai_pax.builtin_plugins.web.protocol import (
+    Item,
+    MenuEdited,
+    PluginsChanged,
+    TitleChanged,
+    TurnEnded,
+    TurnStarted,
+)
 from pydantic_ai_pax.config import PluginSettings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
@@ -256,6 +263,25 @@ async def test_a_failed_send_takes_back_only_its_own_input(monkeypatch: pytest.M
         await view.send('started then lost')
     view.apply(TurnEnded(outcome='completed'))
     assert await view.wait(timeout=1) == 'idle' and entered == ['fine', '/fails', 'started then lost']
+
+
+async def test_a_command_that_starts_ahead_of_an_earlier_prompt(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A `/compact` sent after a prompt can end before that prompt's turn starts; each still counts once."""
+    view = SessionView(WebClient(url='http://127.0.0.1:1/', token='x'))
+
+    async def send(text: str) -> None:
+        pass
+
+    monkeypatch.setattr(view.client, 'send', send)
+    view.apply(TurnStarted(item=None))
+    await view.send('later')
+    await view.send('/compact')
+    view.apply(TurnEnded(outcome='completed'))
+    view.apply(PluginsChanged())
+    assert await view.wait(timeout=0.01) == 'timeout', "the prompt's turn has not started"
+    view.apply(TurnStarted(item=None))
+    view.apply(TurnEnded(outcome='completed'))
+    assert await view.wait(timeout=1) == 'idle'
 
 
 async def test_messages_without_a_snapshot_or_a_prompt() -> None:

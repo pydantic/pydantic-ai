@@ -2,9 +2,9 @@
 
 import asyncio
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
-from typing import Any, Literal
+from typing import Literal
 from uuid import uuid4
 
 from pydantic_ai_pax.cli.shell_passthrough import shell_command
@@ -50,13 +50,13 @@ def find_queued(entries: list[QueuedPrompt], input_id: str) -> QueuedPrompt:
     return found
 
 
-def enqueue(entries: deque[Any], entry: QueuedPrompt, runs_ahead: Callable[[str], bool]) -> None:
-    """Append `entry`, or, if it runs ahead, put it before the prompts queued since the last command or shell line."""
+def queue_index(entries: Sequence[object], text: str, runs_ahead: Callable[[str], bool]) -> int:
+    """Where `text` joins the queue: the end, or, if it runs ahead, before the prompts queued since the last command or shell line."""
     index = len(entries)
-    if runs_ahead(entry.text):
+    if runs_ahead(text):
         while index and isinstance(item := entries[index - 1], QueuedPrompt) and input_kind(item.text) == 'prompt':
             index -= 1
-    entries.insert(index, entry)
+    return index
 
 
 class PromptWakeup(Exception):
@@ -77,7 +77,7 @@ class PromptInbox:
         return list(self._entries)
 
     def put(self, entry: QueuedPrompt, runs_ahead: Callable[[str], bool] = lambda _: False) -> None:
-        enqueue(self._entries, entry, runs_ahead)
+        self._entries.insert(queue_index(self._entries, entry.text, runs_ahead), entry)
         self._ready.set()
 
     def remove(self, entry: QueuedPrompt) -> None:
