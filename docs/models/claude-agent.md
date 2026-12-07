@@ -115,6 +115,8 @@ print(result.output)
 
 Claude Code runs those tools itself, as it would in a Claude Code session, and each call and its result come back in the response as a [`NativeToolCallPart`][pydantic_ai.messages.NativeToolCallPart] and a [`NativeToolReturnPart`][pydantic_ai.messages.NativeToolReturnPart], like those of Anthropic's own [MCP connector](../native-tools.md#mcp-server-tool), so they're in the message history and your UI and traces show them. A tool result is data from that server, given to the model as a tool result. A request with a server name Claude Code doesn't have fails with a 400 that lists the ones it has.
 
+Claude Code doesn't load your settings here, so the permission rules you set in them, such as `deny` and `ask`, don't apply: the model can call every tool of a server you bring, and each call runs without asking. Bring only servers whose every tool you'd let your agent call.
+
 Every one of a server's tools goes into each request, so bringing all of a large account's connectors can add tens of thousands of tokens; name the servers you need. The servers in a project's `.mcp.json` aren't brought, since Claude Code loads them only with the project's own settings, which could also run its hooks. When the model calls one of your agent's tools and one of Claude Code's in the same response, the result of Claude Code's comes at the start of the next response.
 
 ## Web search
