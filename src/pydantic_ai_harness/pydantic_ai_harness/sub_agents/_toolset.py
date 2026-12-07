@@ -8,7 +8,7 @@ import time
 from collections.abc import AsyncIterable, Awaitable, Callable, Container, Coroutine, Generator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass, field as dataclass_field, replace
+from dataclasses import KW_ONLY, dataclass, field as dataclass_field, replace
 from functools import partial
 from itertools import pairwise
 from typing import Any, Generic, Literal, TypeVar
@@ -74,7 +74,9 @@ from pydantic_ai_harness._sub_agent_output import (
     resumable_output_reason,
     unresumable_output_message,
 )
+from pydantic_ai_harness._tool_names import tool_name_exposes
 from pydantic_ai_harness._usage import run_with_count_tokens_fallback
+from pydantic_ai_harness._warn import positional_args_deprecated
 from pydantic_ai_harness.deny_unanswered._capability import find_deny_unanswered
 from pydantic_ai_harness.sub_agents._control import (
     DynamicAgents,
@@ -172,7 +174,11 @@ _MODEL_ARG = 'model'
 """Name of the delegate tool's model-selection argument, shared by the function
 signature and the schema rewrite that shapes it to the configured menu."""
 _MAX_LISTED_TASKS = 50
-CONTROL_TOOL_NAMES = frozenset({'list_tasks', 'check_task', 'message_task', 'answer_task', 'cancel_task'})
+MESSAGE_TASK_TOOL_NAME = 'message_task'
+ANSWER_TASK_TOOL_NAME = 'answer_task'
+CONTROL_TOOL_NAMES = frozenset(
+    {'list_tasks', 'check_task', MESSAGE_TASK_TOOL_NAME, ANSWER_TASK_TOOL_NAME, 'cancel_task'}
+)
 """The tools `SubAgents(task_control=...)` adds next to the delegate tool."""
 CREATE_AGENT_TOOL_NAME = 'create_agent'
 
@@ -230,6 +236,17 @@ _ALWAYS_PROPAGATE: tuple[type[Exception], ...] = (
 )
 
 
+@positional_args_deprecated(
+    'agent',
+    'name',
+    'description',
+    'models',
+    'usage_limits',
+    'timeout_seconds',
+    'max_calls',
+    'on_failure',
+    'contain_errors',
+)
 @dataclass(frozen=True)
 class SubAgent(Generic[AgentDepsT]):
     """One delegate: a child agent plus its per-delegate run controls.
@@ -246,6 +263,7 @@ class SubAgent(Generic[AgentDepsT]):
     agent: AbstractAgent[AgentDepsT, Any]
     """The agent that runs when this delegate is invoked."""
 
+    _: KW_ONLY
     name: str | None = None
     """Name the parent model uses to delegate to this agent. Defaults to the
     agent's own `name` when unset."""
@@ -462,11 +480,6 @@ def _is_capability_contributed(toolset: AbstractToolset[AgentDepsT]) -> bool:
     return _tree_has(toolset, lambda node: isinstance(node, CapabilityOwnedToolset))
 
 
-def _exposes(name: str, original: str) -> bool:
-    """Whether `name` is `original`, or `original` with a prefix a wrapper added."""
-    return name == original or name.endswith(f'_{original}')
-
-
 def _resumable_here(owner: DelegationTasks, resume: str, *, conversation_id: str, agent_name: str) -> DelegationTask:
     """The task `resume` names, if the delegating run, and not another task, started it.
 
@@ -633,15 +646,16 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
         # Run-scoped delegation counts, keyed by run_id then sub-agent name.
         # Shared with the capability, which clears each run's entry in wrap_run.
         self._call_counts = call_counts
-        # A delegation to the running agent alone, on its own model or a menu option, runs the child on the same
-        # durable agent, so on every engine it runs outside a durable unit, in the workflow, where the child's model
-        # requests and tools become units of their own. Inside a unit, the child would have no parent run's model
-        # (`ctx.model` is unavailable there), and its units would nest in the delegation's, which Lambda refuses and
-        # Absurd and pgtask replay out of order. Any other delegate would make its model requests in workflow code,
-        # so it stays in a unit. With `dynamic_agents`, the roster and the tools that read it stay in the workflow,
-        # and a delegation to any other agent runs in the `delegate` operation's activity, which carries the parent
-        # run's model across. With `task_control`, the tasks and the tools that read them stay in the workflow too.
-        in_workflow = (include_self and not self._agents) or dynamic_agents is not None or task_control is not None
+        # A delegation to the running agent runs the child on the same durable agent, so with `include_self`,
+        # `delegate_task` runs outside a durable unit, in the workflow, where the child's model requests and tools
+        # become units of their own. Inside a unit, the child would have no parent run's model (`ctx.model` is
+        # unavailable there), and its units would nest in the delegation's, which Lambda refuses and Absurd and
+        # pgtask replay out of order. Any delegation to another agent runs in the `delegate` capability operation's
+        # unit, which carries the parent run's model across. Without `include_self`, `dynamic_agents`, or
+        # `task_control`, `delegate_task` itself stays in a unit so other delegates don't make model requests in
+        # workflow code. With `dynamic_agents` or `task_control`, the roster, tasks, and the tools that read them
+        # stay in the workflow too.
+        in_workflow = include_self or dynamic_agents is not None or task_control is not None
         self.add_function(
             self.delegate_task,
             name=tool_name,
@@ -1346,7 +1360,8 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
         names = [
             name
             for name, tool in (tool_manager.tools or {}).items()
-            if max((own for own in self.tools if _exposes(name, own)), key=len, default=None) == self._tool_name
+            if max((own for own in self.tools if tool_name_exposes(name, own)), key=len, default=None)
+            == self._tool_name
             and _tree_has(tool.toolset, lambda node: node is self)
         ]
         resume = f'with `agent_name={record.agent_name!r}` and `resume={record.id!r}`.'

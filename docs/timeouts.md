@@ -76,6 +76,7 @@ When the deadline passes, the request is cancelled and [`ModelRequestTimeout`][p
 - **Run timeouts.** `timeout=` on a run method [bounds the whole run](#bounding-a-whole-run), including its model requests, so both deadlines apply to a request and the earlier one wins. If the run's deadline passes first, the request is cancelled along with the rest of the run, which raises [`RunTimedOut`][pydantic_ai.exceptions.RunTimedOut] rather than `ModelRequestTimeout`, and neither `ModelFallback` nor a `FallbackModel` falls back.
 - **Direct requests.** [`model_request()`][pydantic_ai.direct.model_request] and [`model_request_stream()`][pydantic_ai.direct.model_request_stream] apply it too.
 - **Batching.** Under [`BatchModelRequests`](batch.md#request-timeouts), the deadline covers the whole wait, from when the request is queued until its batch result arrives. [`model_request_batch()`][pydantic_ai.direct.model_request_batch] refuses it.
+- **Worker threads.** [Bedrock](models/bedrock.md#concurrent-requests) makes its requests in AnyIO worker threads, which it shares with sync tools, 40 at a time by default. The deadline covers the wait for a free thread, as `first_event_timeout` does, so once they're all taken a healthy request can run out of time.
 
 ## Waiting for the first event
 

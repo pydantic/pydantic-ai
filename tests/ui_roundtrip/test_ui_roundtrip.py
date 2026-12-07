@@ -1692,6 +1692,106 @@ def test_server_held_history_has_none_of_the_client_round_trip_gaps() -> None:
     )
 
 
+async def test_vercel_chat_continues_after_a_turn_stopped_mid_tool_input(js_driver: JSDriver) -> None:
+    """The chat goes on after the user stops a turn while a tool call's arguments are still streaming.
+
+    The AI SDK keeps the call in `input-streaming`, with the argument text received so far as `rawInput`, and sends
+    it back with the next message, so the request has to accept that field.
+    """
+    seen: list[list[ModelMessage]] = []
+
+    def script(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        seen.append(list(messages))
+        return _tool_call_script(messages, info)
+
+    agent, _ = Scenario(id='stopped_tool_input', script=script, setup=_get_weather).agent()
+    client = VercelClient(js_driver, 'stopped-tool-input', {})
+    adapter = client.adapter(agent, client.submit('Question 1', None))
+    encoded = [chunk async for chunk in adapter.encode_stream(adapter.run_stream())]
+    # The user stops the turn right after the first argument delta.
+    stop = next(index for index, chunk in enumerate(encoded) if '"tool-input-delta"' in chunk) + 1
+    result = client.receive(encoded[:stop])
+    [tool_part] = [part for part in result['messages'][-1]['parts'] if part['type'] == 'tool-get_weather']
+    assert tool_part == snapshot(
+        {
+            'type': 'tool-get_weather',
+            'toolCallId': 'call-1',
+            'state': 'input-streaming',
+            'input': {},
+            'rawInput': '{"city":',
+        }
+    )
+
+    adapter = client.adapter(agent, client.submit('Never mind', None))
+    turn_start = len(seen)
+    client.receive([chunk async for chunk in adapter.encode_stream(adapter.run_stream())])
+    # The model gets the stopped call closed as interrupted, before the new prompt.
+    assert [
+        part for message in seen[turn_start] for part in message.parts if part.part_kind in ('tool-call', 'tool-return')
+    ] == snapshot(
+        [
+            ToolCallPart(tool_name='get_weather', args={}, tool_call_id='call-1'),
+            ToolReturnPart(
+                tool_name='get_weather',
+                content='The tool call was interrupted before a result was produced.',
+                tool_call_id='call-1',
+                metadata={'pydantic_ai_synthesized_tool_return': True},
+                timestamp=IsDatetime(),
+                outcome='interrupted',
+            ),
+        ]
+    )
+
+
+async def test_vercel_chat_hydrated_with_an_answered_approval_goes_on(js_driver: JSDriver) -> None:
+    """A chat hydrated from a snapshot holding an approval beside its call's output goes on, with the call sent once.
+
+    A conversation stored while an approved call ran can keep the `approval-responded` part beside the output part
+    the server streamed next, where a live chat replaces one with the other. The AI SDK sends both back with the next
+    message.
+    """
+    seen: list[list[ModelMessage]] = []
+
+    def script(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        seen.append(list(messages))
+        return _text_script(messages, info)
+
+    agent, _ = Scenario(id='hydrated_answered_approval', script=script).agent()
+    client = VercelClient(js_driver, 'hydrated-answered-approval', {})
+    call = {'type': 'tool-delete_file', 'toolCallId': 'call-1', 'input': {'path': 'a.txt'}}
+    stored = [
+        {'id': 'user-1', 'role': 'user', 'parts': [{'type': 'text', 'text': 'Question 1'}]},
+        {
+            'id': 'assistant-1',
+            'role': 'assistant',
+            'parts': [
+                {**call, 'state': 'approval-responded', 'approval': {'id': 'approval-1', 'approved': True}},
+                {**call, 'state': 'output-available', 'output': 'Deleted a.txt'},
+                {'type': 'text', 'text': 'Done.'},
+            ],
+        },
+    ]
+    body = js_driver.request(
+        'vercel.submit', session=client.session, messages=stored, message=client.user_message('Question 2')
+    )
+    assert [part.get('state') for part in body['messages'][1]['parts']] == snapshot(
+        ['approval-responded', 'output-available', None]
+    )
+
+    adapter = client.adapter(agent, json.dumps(body).encode())
+    client.receive([chunk async for chunk in adapter.encode_stream(adapter.run_stream())])
+    assert [
+        part for message in seen[-1] for part in message.parts if part.part_kind in ('tool-call', 'tool-return')
+    ] == snapshot(
+        [
+            ToolCallPart(tool_name='delete_file', args={'path': 'a.txt'}, tool_call_id='call-1'),
+            ToolReturnPart(
+                tool_name='delete_file', content='Deleted a.txt', tool_call_id='call-1', timestamp=IsDatetime()
+            ),
+        ]
+    )
+
+
 async def test_vercel_discarded_tool_call_never_reaches_on_tool_call(js_driver: JSDriver) -> None:
     """A tool call that a run error discarded doesn't reach the AI SDK client's `onToolCall`, so a frontend never runs it.
 

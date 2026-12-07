@@ -102,6 +102,7 @@ from .. import (
     StreamedResponse,
     ToolVisibility,
     _declare_lone_newcomers,  # pyright: ignore[reportPrivateUsage]
+    _download_item,  # pyright: ignore[reportPrivateUsage]
     _effort_window_baseline,  # pyright: ignore[reportPrivateUsage]
     _request_scoped_tail_texts,  # pyright: ignore[reportPrivateUsage]
     _sendable_request_parts,  # pyright: ignore[reportPrivateUsage]
@@ -113,7 +114,6 @@ from .. import (
     _with_default_user_agent,  # pyright: ignore[reportPrivateUsage]
     _without_model_settings_deltas,  # pyright: ignore[reportPrivateUsage]
     check_allow_model_requests,
-    download_item,
 )
 from .._anthropic_max_tokens import cap_max_tokens
 from .._anthropic_sampling import drop_conflicting_sampling_settings
@@ -312,6 +312,7 @@ try:
         PreparedMessagesCreate,
         build_extra_body,
         default_max_tokens,
+        extra_body_thinking,
         resolve_anthropic_service_tier,
         resolve_effective_thinking,
         with_max_retries_keeping_aws_profile,
@@ -1552,8 +1553,34 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
             filtered: ModelSettings = {**model_settings}
             self._drop_unsupported_sampling_settings(filtered, api_version=api_version)
             return filtered or None
-        thinking = request_thinking_type(profile, model_settings, model_request_parameters) is not None
-        return drop_conflicting_sampling_settings(model_settings, profile, thinking=thinking) or None
+        return self._drop_sampling_settings_rejected_on_wire(model_settings, model_request_parameters)
+
+    def _drop_sampling_settings_rejected_on_wire(
+        self, model_settings: ModelSettings, model_request_parameters: ModelRequestParameters
+    ) -> ModelSettings | None:
+        """Drop the sampling settings the model rejects with the rest of the request, as the request goes out.
+
+        An `extra_body` entry wins over the setting of the same name on the wire, so a `thinking` or sampling
+        setting there is the one judged, and a dropped one is removed from `extra_body` too.
+        """
+        if (caller_thinking := extra_body_thinking(cast(AnthropicModelSettings, model_settings))) is not None:
+            thinking = caller_thinking.get('type') in ('enabled', 'adaptive')
+        else:
+            thinking = request_thinking_type(self.profile, model_settings, model_request_parameters) is not None
+        extra_body = model_settings.get('extra_body')
+        body: dict[str, Any] = dict(extra_body) if is_str_mapping(extra_body) else {}
+        wire_settings: ModelSettings = {**model_settings}
+        for setting in ANTHROPIC_SAMPLING_PARAMS:
+            if setting in body:
+                wire_settings[setting] = body[setting]
+        kept = drop_conflicting_sampling_settings(wire_settings, self.profile, thinking=thinking)
+        dropped = {setting for setting in ANTHROPIC_SAMPLING_PARAMS if setting in wire_settings and setting not in kept}
+        filtered: ModelSettings = {**model_settings}
+        for setting in dropped:
+            filtered.pop(setting, None)
+        if dropped & body.keys():
+            filtered['extra_body'] = {key: value for key, value in body.items() if key not in dropped}
+        return filtered or None
 
     def _sampling_rejecting_api_version(self, model_settings: ModelSettings) -> str | None:
         """The request's API version, if it rejects `temperature`, `top_p` and `top_k` on every model.
@@ -3535,7 +3562,11 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
         """Append a `ModelResponse`'s assistant turn to `map_context.anthropic_messages`."""
         assistant_content_params: list[_AssistantContentBlockParam] = []
         carried_thinking_params: list[BetaTextBlockParam] = []
+        late_return_ids = self._late_native_tool_return_ids(message)
+        # The blocks that open the content and are all results for native calls made in an earlier response.
+        late_results = 0
         for response_part in message.parts:
+            emitted = len(assistant_content_params)
             match response_part:
                 case TextPart():
                     self._map_text_part(message, response_part, assistant_content_params)
@@ -3559,14 +3590,21 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
                     raise _unconverted_speech_part_error()
                 case _:
                     assert_never(response_part)
+            if (
+                late_results == emitted
+                and isinstance(response_part, NativeToolReturnPart)
+                and response_part.tool_call_id in late_return_ids
+            ):
+                late_results = len(assistant_content_params)
         self._append_model_response_turns(
-            assistant_content_params, carried_thinking_params, map_context.anthropic_messages
+            assistant_content_params, carried_thinking_params, late_results, map_context.anthropic_messages
         )
 
     @staticmethod
     def _append_model_response_turns(
         assistant_content_params: list[_AssistantContentBlockParam],
         carried_thinking_params: list[BetaTextBlockParam],
+        late_results: int,
         anthropic_messages: list[BetaMessageParam],
     ) -> None:
         if carried_thinking_params:
@@ -3579,9 +3617,36 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
             insert_at = len(anthropic_messages)
             while insert_at > 0 and anthropic_messages[insert_at - 1]['role'] == 'system':
                 insert_at -= 1
-            anthropic_messages.insert(insert_at, {'role': 'user', 'content': carried_thinking_params})
+            if late_results:
+                # A response that opens with results for native calls made in an earlier
+                # response (e.g. a late `tool_search_tool_result`) can't have the carried
+                # thinking turn between that call and its result: Anthropic rejects the
+                # request (https://github.com/pydantic/pydantic-ai/issues/13239). Send the
+                # leading result blocks as their own assistant turn ahead of the
+                # carried-thinking user turn, so the call and its result stay adjacent and the
+                # thinking is still sent. The rest of the content follows as today.
+                anthropic_messages.insert(
+                    insert_at, {'role': 'assistant', 'content': assistant_content_params[:late_results]}
+                )
+                anthropic_messages.insert(insert_at + 1, {'role': 'user', 'content': carried_thinking_params})
+                assistant_content_params = assistant_content_params[late_results:]
+            else:
+                anthropic_messages.insert(insert_at, {'role': 'user', 'content': carried_thinking_params})
         if len(assistant_content_params) > 0:
             anthropic_messages.append({'role': 'assistant', 'content': assistant_content_params})
+
+    def _late_native_tool_return_ids(self, message: ModelResponse) -> set[str]:
+        """The ids of the native tool returns in `message` whose call isn't a replayed native tool call in `message`."""
+        call_ids = {
+            part.tool_call_id
+            for part in message.parts
+            if isinstance(part, NativeToolCallPart) and self._replays_native_tool_part(message, part)
+        }
+        return {
+            part.tool_call_id
+            for part in message.parts
+            if isinstance(part, NativeToolReturnPart) and part.tool_call_id not in call_ids
+        }
 
     def _register_thread_computer_calls(
         self, thread_history: Sequence[ModelMessage], map_context: _MapMessagesContext
@@ -4162,7 +4227,7 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
     @staticmethod
     async def _map_image_url(item: ImageUrl, *, include_citations: bool = False) -> BetaImageBlockParam:
         if item.force_download:
-            downloaded = await download_item(item, data_format='bytes')
+            downloaded = await _download_item(item, data_format='bytes')
             return AnthropicModel._map_binary_data(  # pyright: ignore[reportReturnType]
                 downloaded['data'], item.media_type, include_citations=include_citations
             )
@@ -4172,7 +4237,7 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
     async def _map_document_url(item: DocumentUrl, *, include_citations: bool = False) -> BetaRequestDocumentBlockParam:
         if item.media_type == 'application/pdf':
             if item.force_download:
-                downloaded = await download_item(item, data_format='bytes')
+                downloaded = await _download_item(item, data_format='bytes')
                 return AnthropicModel._map_binary_data(  # pyright: ignore[reportReturnType]
                     downloaded['data'], item.media_type, include_citations=include_citations
                 )
@@ -4181,7 +4246,7 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
                 include_citations,
             )
         elif item.media_type == 'text/plain':
-            downloaded_item = await download_item(item, data_format='text')
+            downloaded_item = await _download_item(item, data_format='text')
             return with_document_citations(
                 BetaRequestDocumentBlockParam(
                     source=BetaPlainTextSourceParam(
