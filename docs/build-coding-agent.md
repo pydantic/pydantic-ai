@@ -112,7 +112,7 @@ from pydantic_ai_harness.guardrails import ToolCallInfo
 
 
 async def confirm_command(call: ToolCallInfo) -> GuardrailResult:
-    answer = await asyncio.to_thread(input, f'Run `{call.args["command"]}`? [y/N] ')
+    answer = await asyncio.to_thread(input, f'Run {call.args["command"]!a}? [y/N] ')
     return GuardrailResult.allow() if answer == 'y' else GuardrailResult.block('The user declined this command.')
 
 
@@ -284,7 +284,7 @@ from coding_agent import agent
 app = agent.to_web()
 ```
 
-Install `pydantic-ai-slim[web]` and run it with `uvicorn coding_agent_web:app`, or skip the module and run `pax --agent coding_agent:agent --web`. With `LocalWorkspace`, every message works in the same directory; see the [web chat UI](web.md). To put the agent behind your own frontend, the [AG-UI](ui/ag-ui.md) and [Vercel AI](ui/vercel-ai.md) adapters stream its text, tool calls and approvals to the browser.
+Install `pydantic-ai-slim[web]` and run it with `uvicorn coding_agent_web:app`, or skip the module and run `pax --agent coding_agent:agent --web`. It has no authentication, so keep it on your own machine. With `LocalWorkspace`, every message works in the same directory; see the [web chat UI](web.md). To put the agent behind your own frontend, the [AG-UI](ui/ag-ui.md) and [Vercel AI](ui/vercel-ai.md) adapters stream its text, tool calls and approvals to the browser.
 
 ### In CI
 
