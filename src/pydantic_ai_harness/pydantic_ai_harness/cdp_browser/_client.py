@@ -335,13 +335,11 @@ def reset_site_state(profile: Path) -> None:
     """
     for sub_profile in {path.parent for path in profile.glob('*/*Preferences')}:
         prefs_files = [sub_profile / name for name in ('Preferences', 'Secure Preferences')]
-        if sub_profile.is_symlink() or any(path.is_symlink() for path in prefs_files):
-            raise RuntimeError(
-                f'{sub_profile.name} in {profile} is a link, so CDPBrowser cannot reset its site state: '
-                'replace it with a directory, or use another user_data_dir.'
-            )
+        for path in (sub_profile, *prefs_files):
+            refuse_link(path, profile)
         for name in STARTUP_STATE:
             for state in sub_profile.glob(f'{name}*'):
+                refuse_link(state.parent, profile)
                 if state.is_dir() and not state.is_symlink():
                     shutil.rmtree(state)
                 else:
@@ -359,6 +357,15 @@ def reset_site_state(profile: Path) -> None:
             dropped = [dict_at(prefs, *keys[:-1]).pop(keys[-1], None) for keys in SITE_STATE]
             if any(value is not None for value in dropped):
                 write_replacing(path, json.dumps(prefs))
+
+
+def refuse_link(path: Path, profile: Path) -> None:
+    """Refuse a link inside `profile`, which could make the reset change files outside it."""
+    if path.is_symlink():
+        raise RuntimeError(
+            f'{path.relative_to(profile)} in {profile} is a link, so CDPBrowser cannot reset its site state: '
+            'replace it with a directory, or use another user_data_dir.'
+        )
 
 
 def dict_at(value: object, *keys: str) -> dict[str, object]:

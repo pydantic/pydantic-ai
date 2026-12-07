@@ -1280,7 +1280,14 @@ class TestCDPBrowserProfile:
         (tmp_path / 'profile' / 'Default').symlink_to(tmp_path / 'elsewhere')
         with pytest.raises(RuntimeError, match=r'Default in .* is a link'):
             await Agent(calls_then_reply(), capabilities=[CDPBrowser(user_data_dir=tmp_path / 'profile')]).run('hi')
-        assert chrome.launches == []
+        (tmp_path / 'profile' / 'Default').unlink()
+        (tmp_path / 'profile' / 'Default').mkdir()
+        (tmp_path / 'profile' / 'Default' / 'Preferences').write_text('{}')
+        (tmp_path / 'elsewhere' / 'Reporting and NEL').write_text('reports')
+        (tmp_path / 'profile' / 'Default' / 'Network').symlink_to(tmp_path / 'elsewhere')
+        with pytest.raises(RuntimeError, match=r'Default.Network in .* is a link'):
+            await Agent(calls_then_reply(), capabilities=[CDPBrowser(user_data_dir=tmp_path / 'profile')]).run('hi')
+        assert (tmp_path / 'elsewhere' / 'Reporting and NEL').exists() and chrome.launches == []
 
     async def test_a_missing_profile_directory_is_created_for_its_owner_only(self, chrome: FakeChrome, tmp_path: Path):
         profile = tmp_path / 'new' / 'profile'
