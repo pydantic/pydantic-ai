@@ -797,3 +797,27 @@ async def test_zero_delay_timer_delivers_during_active_run() -> None:
         assert res.output == 'Handled immediate wake.'
         assert woken == []
         assert not registry.waiting(conversation_id='c1')
+
+
+async def test_side_turn_neither_waits_for_nor_consumes_wakeups() -> None:
+    clock = FakeClock()
+    registry = TimerRegistry(clock=clock, sleep=clock.sleep)
+
+    async def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1 and 'Schedule' in str(messages[0]):
+            return ModelResponse(parts=[ToolCallPart('schedule_timer', {'prompt': 'Check PR', 'delay_seconds': 60})])
+        return ModelResponse(parts=[TextPart(f'wakeups={len(_rendered_wakeup_texts(messages))}')])
+
+    agent = Agent(_streaming_model(respond), capabilities=[Timers(registry=registry, conversation_id='conv-1')])
+    async with registry.opened():
+        await agent.run('Schedule')
+        assert registry.has_active(conversation_id='conv-1')
+
+        # An active timer doesn't keep a side turn alive.
+        assert (await agent.run_ephemeral('btw')).output == 'wakeups=0'
+
+        await clock.advance(60)
+        assert (await agent.run_ephemeral('btw')).output == 'wakeups=0'
+        assert registry.waiting(conversation_id='conv-1')
+
+        assert (await agent.run(None)).output == 'wakeups=1'

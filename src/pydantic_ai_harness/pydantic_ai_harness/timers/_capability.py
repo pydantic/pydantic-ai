@@ -146,7 +146,8 @@ class Timers(AbstractCapability[AgentDepsT]):
                 bind_timer_run(
                     registry,
                     conversation_id=self.conversation_id,
-                    enqueue=lambda part, priority: _enqueue_while_open(ctx, part, priority),
+                    # A side turn's transcript is discarded, so wake-ups stay pending for the next regular turn.
+                    enqueue=lambda part, priority: None if ctx.ephemeral else _enqueue_while_open(ctx, part, priority),
                     dequeue=ctx.dequeue,
                 )
             )
@@ -166,7 +167,7 @@ class Timers(AbstractCapability[AgentDepsT]):
         from pydantic_graph import End
 
         binding = self._binding
-        if binding is None or not self._should_keep_run_alive:
+        if binding is None or not self._should_keep_run_alive or ctx.ephemeral:
             return result
         while (
             isinstance(result, End)
