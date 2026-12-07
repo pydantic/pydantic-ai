@@ -195,7 +195,7 @@ class WorkspaceTools:
         for workspace_id in list(self.links):
             await self.disconnect(workspace_id)
 
-    def _track(self, ctx: RunContext[None], workspace_id: str) -> None:
+    def _track(self, ctx: RunContext[None], workspace_id: str, live_id: str) -> None:
         """Track the workspace session's work in the run's `in_flight` as detached work, settled once the session is idle."""
         registry = ctx.in_flight
         tracked = self._turns.get(workspace_id)
@@ -203,7 +203,6 @@ class WorkspaceTools:
             if tracked in registry.live(kind=TURN_KIND):
                 return
             tracked.cancel()  # An earlier run's: it stops listening, and the session goes on.
-        live_id = self.links[workspace_id].live_id
 
         def untrack() -> None:
             unsubscribe()
@@ -278,8 +277,9 @@ class WorkspaceTools:
         """Start a session in the workspace, unless it has one, and send it `prompt`; then `session_wait`."""
         _prompt_only(prompt)
         view = await self.view(workspace, start=True)
+        live_id = self.links[workspace].live_id
         await view.send(prompt)
-        self._track(ctx, workspace)
+        self._track(ctx, workspace, live_id)
         assert view.session is not None, 'a followed view has its snapshot'
         return (
             f'Workspace {workspace} runs session {view.session.id}, listed in the sidebar under its repository; '
@@ -289,8 +289,10 @@ class WorkspaceTools:
     async def session_send(self, ctx: RunContext[None], workspace: str, text: str) -> str:
         """Send another prompt to the workspace's session; it queues behind a running turn."""
         _prompt_only(text)
-        await (await self.view(workspace)).send(text)
-        self._track(ctx, workspace)
+        view = await self.view(workspace)
+        live_id = self.links[workspace].live_id
+        await view.send(text)
+        self._track(ctx, workspace, live_id)
         return 'Sent. Wait with `session_wait`.'
 
     async def session_read(self, workspace: str, last: int = 5) -> str:
@@ -322,13 +324,12 @@ class WorkspaceTools:
         turn = next((work for work in turns if work.name == workspace), None)
         outcome: WaitOutcome = 'timeout'
         with anyio.move_on_after(min(max(timeout, 0), MAX_WAIT)):
-            waited = await view.wait(timeout=math.inf)
-            if waited == 'idle' and turn is not None:
-                # The session goes idle just after its page hears the turn end, or stays busy with a command.
-                with anyio.move_on_after(SETTLE_GRACE):
-                    await turn.wait()
-                waited = await view.wait(timeout=math.inf)  # Another turn may have started meanwhile.
-            outcome = waited
+            outcome = await view.wait(timeout=math.inf)
+        if outcome == 'idle' and turn is not None:
+            # The session goes idle just after its page hears the turn end, or stays busy with a command.
+            with anyio.move_on_after(SETTLE_GRACE):
+                await turn.wait()
+            outcome = await view.wait(timeout=0)  # Another turn may have started meanwhile.
         running = [work.name for work in ctx.in_flight.live(kind=TURN_KIND) if work.name != workspace]
         return await self._waited(workspace, view, outcome) + (
             f'\nStill running: workspaces {", ".join(running)}.' if running else ''
