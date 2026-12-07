@@ -17,6 +17,7 @@ loads the plugin again afterwards, so the next run uses it. Its first row runs t
 import os
 from collections.abc import Callable, Sequence
 from concurrent.futures import Future
+from contextlib import suppress
 from dataclasses import replace
 from functools import partial
 from pathlib import Path
@@ -231,9 +232,11 @@ class LogfirePlugin(Plugin[LogfireSettings]):
             ui_events=self.settings.ui_events,
         )
         if self.settings.ui_events:
-            model = event.settings.model or 'agent default'
+            model: JsonValue = None
+            with suppress(KeyError):
+                model = self.host.setting('model')
             with telemetry.parent_span(self._session_tracing.root()):
-                self._pax.log('info', 'session started', attributes={'model': model})
+                self._pax.log('info', 'session started', attributes={'model': model or 'agent default'})
 
     def _instrument_httpx(self) -> None:
         # Imported here: HTTPX instrumentation is off by default, and the instrumentors are slow to import.

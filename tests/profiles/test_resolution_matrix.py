@@ -5093,6 +5093,26 @@ def test_crusoe_deepseek():
 
 
 @pytest.mark.skipif(not openai_imports(), reason='openai not installed')
+def test_crusoe_qwen():
+    """Qwen on Crusoe takes a system message only at index 0, so its leading system messages are merged into one.
+
+    It rejects any non-leading system message too, so `supports_inline_system_prompts` stays unset and mid-conversation
+    system prompts stay in the user turn.
+    """
+    profile = CrusoeProvider.model_profile('Qwen/Qwen3.8-27B')
+    assert _normalize(profile) == snapshot(
+        {
+            'json_schema_transformer': InlineDefsJsonSchemaTransformer,
+            'ignore_streamed_leading_whitespace': True,
+            'supports_json_schema_output': True,
+            'supports_json_object_output': True,
+            'openai_chat_supports_multiple_system_messages': False,
+            'may_tokenize_special_tokens_in_content': True,
+        }
+    )
+
+
+@pytest.mark.skipif(not openai_imports(), reason='openai not installed')
 def test_crusoe_zai():
     """GLM's own profile doesn't claim structured output support; the Crusoe overlay adds it."""
 

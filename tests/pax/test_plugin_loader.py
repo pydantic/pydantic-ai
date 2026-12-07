@@ -88,7 +88,7 @@ class Harness:
             process=process,
             console=Console(file=self.output, width=200),
             commands=self.commands,
-            session_start=lambda: SessionStart(agent=Agent(TestModel()), settings=self.store.load()),
+            session_start=lambda: SessionStart(agent=Agent(TestModel())),
             builtin=builtin,
             project=project,
             session_id=lambda: f'conversation-{name}',
@@ -431,7 +431,7 @@ async def test_enable_disable_reload_persist_and_refresh_module(tmp_path: Path) 
         store=harness.store,
         console=Console(file=io.StringIO()),
         commands=Commands(),
-        session_start=lambda: SessionStart(agent=Agent(TestModel()), settings=harness.store.load()),
+        session_start=lambda: SessionStart(agent=Agent(TestModel())),
     )
     await fresh.load_all()
     assert fresh.entries()[0].state == 'disabled'
@@ -1440,7 +1440,7 @@ async def test_a_process_plugin_follows_the_session_being_handled(
             process=process,
             console=Console(file=io.StringIO()),
             commands=commands,
-            session_start=lambda: SessionStart(agent=Agent(TestModel()), settings=store.load()),
+            session_start=lambda: SessionStart(agent=Agent(TestModel())),
             submit_prompt=lambda text: calls.append(f'{name} submit {text}'),
             send_input=lambda text, images: calls.append(f'{name} send {text}'),
             interrupt=lambda: calls.append(f'{name} interrupt') is None,
