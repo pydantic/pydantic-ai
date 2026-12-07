@@ -78,7 +78,7 @@ tokyo_c = round((tokyo['temp_f'] - 32) * 5 / 9, 1)
 
 ## In practice
 
-Asked for the most-discussed Hacker News story across three feeds, with its thread, submitter profile, and follow-up coverage, the [harness Quick start](../../README.md#quick-start) agent with an MCP server and web search uses two `run_code` calls: one fetches the feeds in parallel and dedupes, filters, and ranks them in Python; the other batches `hn_get_thread`, `hn_get_user`, and `duckduckgo_search`.
+Asked for the most-discussed Hacker News story across three feeds, with its thread, submitter profile, and follow-up coverage, an agent with an MCP server and web search uses two `run_code` calls: one fetches the feeds in parallel and dedupes, filters, and ranks them in Python; the other batches `hn_get_thread`, `hn_get_user`, and `duckduckgo_search`.
 
 See [the full Logfire
 trace](https://logfire-us.pydantic.dev/public-trace/84bcf123-2106-49da-9f6f-5c26395339bb?spanId=7650806a0785b946)
@@ -1069,7 +1069,9 @@ Code runs inside [Monty](https://github.com/pydantic/monty), a sandboxed Python 
   toolset wrapped with `.approval_required()` or a tool that raises `ApprovalRequired` or
   `CallDeferred` from its body (both keep `kind='function'`), needs a `HandleDeferredToolCalls` (or
   equivalent) capability to resolve it inline; without one, it raises an error the model sees as a
-  retry
+  retry. In a durable run, such as a DBOS workflow, a `UserError` from a sandboxed call fails the
+  run instead of reaching the model, as it does for a direct tool call. This covers the error for a
+  call no handler resolved and an engine's refusal to wait for a handler's answer
 - Tool results arrive in the JSON shape of their generated stub, which comes from the tool's JSON
   schema: `Decimal`, `UUID`, and `datetime` arrive as strings, and mapping keys are stringified
   (`{1: 'a'}` arrives as `{'1': 'a'}`). `bytes` and `bytearray` cross unchanged, since Monty carries

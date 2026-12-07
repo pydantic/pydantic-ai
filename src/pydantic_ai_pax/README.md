@@ -25,7 +25,7 @@ Everything in Pax is a plugin, the coding agent included, so you can add tools,
 commands and menus without forking anything, or swap any piece out. Sandboxes and
 workspaces are plugins too, so where the agent runs and where it works are yours to
 choose. To run an agent of your own instead, use `pax --agent my_module:agent`, which
-loads that agent on its own without Pax's plugins.
+loads that agent on its own without Pax's plugins, unless you name some with `-x`.
 
 ![Pax in a terminal running anthropic:claude-opus-5-5: the PAX banner, a question about how a forecast is fetched, the tool calls it made with counts, a three-step answer, and the status row with the model, its context meter at 12k of 1m tokens and the cost](https://raw.githubusercontent.com/pydantic/pydantic-ai/main/src/pydantic_ai_pax/docs/images/hero.png)
 
@@ -116,6 +116,7 @@ A few keys to know:
 | <kbd>Alt</kbd>+<kbd>Enter</kbd> (<kbd>Option</kbd>+<kbd>Enter</kbd>; <kbd>Ctrl</kbd>+<kbd>Enter</kbd> on [Windows](https://github.com/pydantic/pydantic-ai/blob/main/src/pydantic_ai_pax/docs/reference.md#windows-terminal)) | Steer: send your message to the turn that is running now. |
 | <kbd>Esc</kbd> or <kbd>Ctrl</kbd>+<kbd>C</kbd> | Stop the current turn. Your draft stays, and queued messages run next, in order. |
 | <kbd>Up</kbd> | Edit a queued message. <kbd>Esc</kbd> stops editing; clear it to remove it. |
+| <kbd>Ctrl</kbd>+<kbd>N</kbd> | Steer the oldest queued message into the running turn, keeping your draft. |
 | <kbd>Esc</kbd> <kbd>Esc</kbd> | Rewind to an earlier prompt ([see below](#rewind-a-conversation)). |
 | <kbd>Ctrl</kbd>+<kbd>J</kbd> | Insert a newline, including when Shift+Enter arrives as plain Enter. On Windows it steers. |
 | <kbd>F2</kbd> | With `input.questions=composer`, review a pending question or approval without losing your draft. |
@@ -164,21 +165,29 @@ remove it. Changes apply from your next prompt, with no restart.
 
 These are on from the start:
 
-- `coder`: the file and shell tools, delegating tasks to sub-agents, and Agent Skills.
-  Configure a delegate model menu to select a model per call. Separately enable a read-only `Review`
+- `coder`: the file and shell tools, delegating tasks to sub-agents (on any saved `/model` model, or
+  a configured delegate model menu), Agent Skills, and repo-scoped session recall
+  (`search_conversation_history`). A turn that reaches `run.request_limit` in the
+  main run ends with a final answer instead of an error (reaching the limit inside a `delegate_task`
+  child still raises). Separately enable a read-only `Review`
   specialist to review another directory; see [delegate models](https://github.com/pydantic/pydantic-ai/blob/main/src/pydantic_ai_pax/docs/reference.md#delegate-models-and-review-directory).
 - `ask_user`: questions from the model
 - `repo_context`: reads `AGENTS.md` or `CLAUDE.md` from the folder, its parents, and subfolders
 - `compaction`: summarises older messages, `/compact`, and `/auto-compact`
-- `refinement`: `/refine`, which has the model review and revise its last answer
+- `refinement`: `/refine`, which has the model review and revise its last answer, and `/reflect`,
+  which turns session and repo-history friction into proposed `AGENTS.md`, skill, hook, or plugin edits
 - `system_one`: with `/set run.decision_model system-one:NAME`, the `system_one` tool and `smart_search`, judged by that decision model
+- `detect_loops`: a nudge to change approach when the model repeats the same tool calls or responses
 - `persistence`: extra checkpoints so an interrupted session can recover
 - `mcp`: MCP servers, managed with `/mcp`
 - `notifications`: a desktop notification when a turn finishes
+- `terminal_status`: OSC 7501 status reports, which terminals such as cmux show per pane
 - `observability`: traces to [Logfire](https://pydantic.dev/logfire), when you set a token
 
-Turn on more when you need them, such as `github`, `linear`, `notion`, `slack`,
-`google_workspace`, and `logfire_mcp`.
+Turn on more when you need them, such as `planning` (a todo list the model keeps for the
+conversation), `github`, `linear`, `notion`, `slack`, `google_workspace`, and `logfire_mcp`.
+`pax --minimal` starts with only `coder`, `ask_user`, and `persistence`, for one launch. At
+startup, Pax names each plugin it doesn't ship and the tools it adds.
 
 To install a plugin, clone it from Git, name a plugin or a harness capability by its import
 path, or drop a file in `~/.config/pydantic-ai-pax/plugins/`:
@@ -312,8 +321,10 @@ including idle sessions and those waiting for an answer. It shows unique session
 prefixes and folder names without opening a session or starting a turn. See
 [Sessions](https://github.com/pydantic/pydantic-ai/blob/main/src/pydantic_ai_pax/docs/reference.md#sessions).
 
-### Work in the background: `/fork`
+### Forking a conversation: `/fork`
 
+`/fork` with no arguments opens a picker to branch the current conversation from any turn
+into a new independent saved session while keeping the original resumable with `/resume`.
 `/fork PROMPT` runs a copy of the conversation in the background while you keep working.
 Add `@MODEL` to use a different model for it. When it finishes, Pax prints its answer
 and the session to resume if you want to continue it.
@@ -361,7 +372,7 @@ You can also type a model name directly, such as `/model anthropic:claude-sonnet
 ### Find a new one: `/model add`
 
 `/model add` lists every provider, then that provider's models, with the context size and
-price of each. Type to filter. Press <kbd>Enter</kbd> to use a model, or <kbd>Ctrl</kbd>+<kbd>S</kbd> to change its
+price of each. Type to filter. Press <kbd>Enter</kbd> to use a model, or <kbd>Tab</kbd> to change its
 settings first, such as reasoning effort or thinking.
 
 ![/model add showing Anthropic models with context size and prices](https://raw.githubusercontent.com/pydantic/pydantic-ai/main/src/pydantic_ai_pax/docs/images/model-add.png)
@@ -390,8 +401,9 @@ A second account of the same provider is a profile, written `PROVIDER@PROFILE`:
 /model openai-codex@*:gpt-6-astra   # every signed-in Codex account, in /accounts order
 ```
 
-When a provider has more than one account, a model runs on the first one and moves to
-the next when it hits a rate or usage limit.
+A plain `PROVIDER:MODEL` runs on the provider's default account. With `PROVIDER@*:MODEL`,
+or `/set accounts.pool true`, a model runs on the first account and moves to the next when it
+hits a rate or usage limit.
 
 ### Fallback chains
 
@@ -438,12 +450,13 @@ opens live, even while others run: each works in its own folder, with its own qu
 prompts and running turn, and a dot shows which ones are running or waiting for you.
 Esc stops only the session you are looking at. A session left idle for an hour
 closes; it stays saved, so click it to pick it up again. See
-[Several sessions in the web UI](https://github.com/pydantic/pydantic-ai/blob/main/src/pydantic_ai_pax/docs/reference.md#several-sessions-in-the-web-ui).
+[Several sessions in the web UI](https://github.com/pydantic/pydantic-ai/blob/main/src/pydantic_ai_pax/docs/reference.md#several-sessions-in-the-web-ui-alpha).
 
 ## Pax in your own code
 
 - `pax "Explain this repository"` (or `pax -p ...`) runs one prompt and prints only the answer, as JSON when the output is not a string.
-- `pax --agent my_module:agent` chats with your own Pydantic AI agent.
+- `pax --agent my_module:agent` chats with your own Pydantic AI agent, or with an
+  [agent spec](https://pydantic.dev/docs/ai/core-concepts/agent-spec/) file (`pax --agent agent.yml`); add `--web` to chat with it in your browser.
 - `pax acp` serves Pax's coding agent to an editor such as Zed over the Agent Client Protocol.
 - `open_stock_agent(...)` gives your Python code Pax's coding agent, without the terminal.
 - `chat(agent, deps=...)` opens the Pax terminal on any agent.
@@ -536,7 +549,7 @@ Bookkeeping that isn't a preference, such as your workspaces and which Pax proce
 Sign-ins and API keys are encrypted, with the key kept in your system keychain. Without a
 keychain, they are saved unencrypted in a file only you can read. A
 repository can also pin settings for everyone who works in it with a
-`.clai/settings.json` file. See [files](https://github.com/pydantic/pydantic-ai/blob/main/src/pydantic_ai_pax/docs/reference.md#files)
+`.pax/settings.json` file. See [files](https://github.com/pydantic/pydantic-ai/blob/main/src/pydantic_ai_pax/docs/reference.md#files)
 and [project settings](https://github.com/pydantic/pydantic-ai/blob/main/src/pydantic_ai_pax/docs/reference.md#project-settings)
 in the reference.
 

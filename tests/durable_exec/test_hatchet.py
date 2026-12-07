@@ -13,14 +13,15 @@ import signal
 import threading
 from collections.abc import AsyncIterable, AsyncIterator, Callable, Iterator
 from dataclasses import dataclass, field
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, cast
+from typing import Any, TypeVar, cast
+from uuid import uuid4
 
 import anyio
 import pytest
-from pydantic import BaseModel, Json
+from pydantic import BaseModel, Field, Json
 
 from pydantic_ai import (
     Agent,
@@ -32,7 +33,9 @@ from pydantic_ai import (
     ModelMessage,
     ModelRequest,
     ModelResponse,
+    ModelResponseRejectedEvent,
     PartDeltaEvent,
+    PartStartEvent,
     RunContext,
     TextPart,
     ToolCallPart,
@@ -46,21 +49,30 @@ from pydantic_ai.capabilities import (
     ModelFallback,
     RetryOnModelErrors,
     Toolset,
+    WrapModelRequestHandler,
     durable_operation,
 )
 from pydantic_ai.capabilities.abstract import AbstractCapability, leaf_capabilities
+from pydantic_ai.durable_exec._utils import (
+    mark_resolved_output_mode,
+    mark_streamed_before_failing,
+    resolved_output_mode,
+    streamed_before_failing,
+)
 from pydantic_ai.exceptions import (
     ModelAPIError,
     ModelHTTPError,
     ModelServerError,
     RetryModelRequest,
     RunCancelled,
+    SkipModelRequest,
     UsageLimitExceeded,
     UserError,
 )
 from pydantic_ai.models import Model, ModelRequestContext, ModelRequestParameters
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
+from pydantic_ai.output import StructuredOutputMode
 from pydantic_ai.run import AgentRunResult
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.toolsets import DynamicToolset, FunctionToolset
@@ -78,13 +90,26 @@ from ..continuation_utils import ScriptedContinuationModel, scripted_response
 
 with try_import() as imports_successful:
     import grpc
+    import tenacity
     from fastmcp.client.transports import FastMCPTransport
-    from hatchet_sdk import ClientConfig, DurableContext, Hatchet, Standalone, Worker, embedded
+    from hatchet_sdk import (
+        ClientConfig,
+        DurableContext,
+        Hatchet,
+        Standalone,
+        TTLBasedIdempotencyConfig,
+        Worker,
+        embedded,
+    )
+    from hatchet_sdk.clients.listeners.run_event_listener import RunEventListener
     from hatchet_sdk.clients.rest.api.durable_tasks_api import DurableTasksApi
     from hatchet_sdk.clients.rest.models.v1_durable_event_log_entry import V1DurableEventLogEntry
     from hatchet_sdk.config import EmbeddedHatchetConfig
-    from hatchet_sdk.exceptions import NonDeterminismError, TaskRunError
+    from hatchet_sdk.contracts import workflows_pb2
+    from hatchet_sdk.exceptions import IdempotencyCollisionError, NonDeterminismError, TaskRunError
     from hatchet_sdk.features.streams import StreamEvent
+    from hatchet_sdk.runnables.types import ValidTaskReturnType
+    from hatchet_sdk.runnables.workflow import TaskRunRef
     from opentelemetry.sdk.trace import TracerProvider
     from opentelemetry.sdk.trace.export import SimpleSpanProcessor
     from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
@@ -99,6 +124,7 @@ with try_import() as imports_successful:
     )
     from pydantic_ai.durable_exec.hatchet._event_stream import task_event_stream_handler
     from pydantic_ai.durable_exec.hatchet._operation_backend import (
+        _model_error_message,  # pyright: ignore[reportPrivateUsage]
         _rebuild_error,  # pyright: ignore[reportPrivateUsage]
         _summary_metadata,  # pyright: ignore[reportPrivateUsage]
         hatchet_task_name,
@@ -132,6 +158,17 @@ Pinning also skips the SDK's lookup of the latest release, which leaks the redir
 
 class Prompt(BaseModel):
     prompt: str
+    trigger_id: str = Field(default_factory=lambda: uuid4().hex)
+    """Different for every `Prompt` a test creates, and the same when the client sends one trigger again."""
+
+
+OutputT = TypeVar('OutputT', bound='ValidTaskReturnType')
+
+
+def _one_run_per_prompt() -> TTLBasedIdempotencyConfig:
+    """The idempotency key of a durable task whose test counts what its run did: see `_start`."""
+    # TTL, not status: the engine releases a status key when the run finishes, which can be before the second trigger.
+    return TTLBasedIdempotencyConfig(key_expression='input.trigger_id', ttl=timedelta(hours=1))
 
 
 class RunOutput(BaseModel):
@@ -240,6 +277,7 @@ class App:
     scenarios: dict[str, Scenario]
     streams: dict[str, StreamScenario]
     content_flags: dict[bool, ContentFlagScenario]
+    cut_short: Scenario
 
 
 def _build_app(hatchet: Hatchet, workspace_dir: Path) -> tuple[App, list[Any]]:
@@ -253,7 +291,7 @@ def _build_app(hatchet: Hatchet, workspace_dir: Path) -> tuple[App, list[Any]]:
         calls.tools.append(city)
         return f'sunny in {ctx.deps.city_prefix}{city}'
 
-    @hatchet.durable_task(name='pydantic_ai_test_weather', input_validator=Prompt)
+    @hatchet.durable_task(name='pydantic_ai_test_weather', input_validator=Prompt, idempotency=_one_run_per_prompt())
     async def run_weather(input: Prompt, ctx: DurableContext) -> RunOutput:
         result = await weather_agent.run(input.prompt, deps=Deps(city_prefix='downtown '), timeout=60)
         return RunOutput(output=result.output, run_id=result.run_id)
@@ -302,7 +340,9 @@ def _build_app(hatchet: Hatchet, workspace_dir: Path) -> tuple[App, list[Any]]:
         inline_tool_contexts.append(type(hatchet.current_context).__name__)
         return 'here'
 
-    @hatchet.durable_task(name='pydantic_ai_test_inline_tool', input_validator=Prompt)
+    @hatchet.durable_task(
+        name='pydantic_ai_test_inline_tool', input_validator=Prompt, idempotency=_one_run_per_prompt()
+    )
     async def run_inline_tool(input: Prompt, ctx: DurableContext) -> dict[str, bool]:
         await inline_agent.run(input.prompt)
         return {'ran': True}
@@ -350,6 +390,7 @@ def _build_app(hatchet: Hatchet, workspace_dir: Path) -> tuple[App, list[Any]]:
         content_flags={
             worker_content: _build_content_flag(hatchet, worker_content) for worker_content in (False, True)
         },
+        cut_short=_build_cut_short(hatchet),
     )
     workflows: list[Any] = [
         run_weather,
@@ -372,6 +413,7 @@ def _build_app(hatchet: Hatchet, workspace_dir: Path) -> tuple[App, list[Any]]:
         *(workflow for scenario in app.scenarios.values() for workflow in scenario.workflows),
         *(workflow for scenario in app.streams.values() for workflow in scenario.workflows),
         *(workflow for scenario in app.content_flags.values() for workflow in scenario.workflows),
+        *app.cut_short.workflows,
     ]
     return app, workflows
 
@@ -398,7 +440,11 @@ def _build_content_flag(hatchet: Hatchet, worker_content: bool) -> ContentFlagSc
                 span.set_attribute('content', CONTENT_SENTINEL)
         return 'read'
 
-    @hatchet.durable_task(name=f'pydantic_ai_test_content_flag_{worker_content}', input_validator=Prompt)
+    @hatchet.durable_task(
+        name=f'pydantic_ai_test_content_flag_{worker_content}',
+        input_validator=Prompt,
+        idempotency=_one_run_per_prompt(),
+    )
     async def run(input: Prompt, ctx: DurableContext) -> dict[str, Any]:
         # The run's own spans go to a provider of their own: the test reads only what the tool task traces.
         settings = InstrumentationSettings(
@@ -421,7 +467,9 @@ def _build_unserializable(hatchet: Hatchet) -> Scenario:
         tool_calls.append('make_object')
         return object()
 
-    @hatchet.durable_task(name='pydantic_ai_test_unserializable', input_validator=Prompt)
+    @hatchet.durable_task(
+        name='pydantic_ai_test_unserializable', input_validator=Prompt, idempotency=_one_run_per_prompt()
+    )
     async def run(input: Prompt, ctx: DurableContext) -> dict[str, Any]:
         try:
             await agent.run(input.prompt)
@@ -486,7 +534,7 @@ def _build_retrying(hatchet: Hatchet) -> Scenario:
         capabilities=[RetryOnModelErrors(max_attempts=2, initial_delay=0), durability],
     )
 
-    @hatchet.durable_task(name='pydantic_ai_test_retrying', input_validator=Prompt)
+    @hatchet.durable_task(name='pydantic_ai_test_retrying', input_validator=Prompt, idempotency=_one_run_per_prompt())
     async def run(input: Prompt, ctx: DurableContext) -> dict[str, Any]:
         try:
             await agent.run(input.prompt)
@@ -524,7 +572,9 @@ def _build_unretryable(hatchet: Hatchet) -> Scenario:
         tool_calls.append(kind)
         raise UNRETRYABLE_ERRORS[kind]
 
-    @hatchet.durable_task(name='pydantic_ai_test_unretryable', input_validator=Prompt)
+    @hatchet.durable_task(
+        name='pydantic_ai_test_unretryable', input_validator=Prompt, idempotency=_one_run_per_prompt()
+    )
     async def run(input: Prompt, ctx: DurableContext) -> dict[str, Any]:
         try:
             await agent.run(input.prompt)
@@ -548,7 +598,9 @@ def _build_retried_run(hatchet: Hatchet) -> RetriedScenario:
             raise RuntimeError('the first attempt fails')
         return 'ok'
 
-    @hatchet.durable_task(name='pydantic_ai_test_retried_run', input_validator=Prompt, retries=1)
+    @hatchet.durable_task(
+        name='pydantic_ai_test_retried_run', input_validator=Prompt, retries=1, idempotency=_one_run_per_prompt()
+    )
     async def run(input: Prompt, ctx: DurableContext) -> dict[str, Any]:
         result = await agent.run(input.prompt)
         return {'output': result.output}
@@ -602,11 +654,16 @@ def _build_parallel(hatchet: Hatchet) -> StreamScenario:
 
 
 def _durable_run(
-    hatchet: Hatchet, name: str, agent: Agent[Any, Any], **run_kwargs: Any
+    hatchet: Hatchet,
+    name: str,
+    agent: Agent[Any, Any],
+    *,
+    idempotency: TTLBasedIdempotencyConfig | None = None,
+    **run_kwargs: Any,
 ) -> Standalone[Prompt, dict[str, Any]]:
     """A durable task running `agent`, reporting its output or the error it failed with."""
 
-    @hatchet.durable_task(name=f'pydantic_ai_test_{name}', input_validator=Prompt)
+    @hatchet.durable_task(name=f'pydantic_ai_test_{name}', input_validator=Prompt, idempotency=idempotency)
     async def run(input: Prompt, ctx: DurableContext) -> dict[str, Any]:
         try:
             result = await agent.run(input.prompt, **run_kwargs)
@@ -645,7 +702,7 @@ def _scenario(
     **run_kwargs: Any,
 ) -> Scenario:
     assert agent.name is not None
-    run = _durable_run(hatchet, agent.name, agent, **run_kwargs)
+    run = _durable_run(hatchet, agent.name, agent, idempotency=_one_run_per_prompt(), **run_kwargs)
     return Scenario(run=run, calls=[] if calls is None else calls, workflows=[run, *durability.workflows])
 
 
@@ -847,7 +904,9 @@ def _build_tool_metadata(
 def _build_construct_in_task(hatchet: Hatchet) -> Scenario:
     """A durable task that constructs its agent itself, too late to register the agent's tasks with the worker."""
 
-    @hatchet.durable_task(name='pydantic_ai_test_construct_in_task', input_validator=Prompt)
+    @hatchet.durable_task(
+        name='pydantic_ai_test_construct_in_task', input_validator=Prompt, idempotency=_one_run_per_prompt()
+    )
     async def run(input: Prompt, ctx: DurableContext) -> dict[str, Any]:
         try:
             Agent(TestModel(), name='too_late', capabilities=[HatchetDurability(hatchet)])
@@ -1158,10 +1217,23 @@ async def shared_event_loop(anyio_backend: str) -> AsyncIterator[None]:
     yield
 
 
+def test_hatchet_durability_engine_spec_declares_how_durable_task_code_runs() -> None:
+    """A replay re-runs durable task code on an ordinary loop, and nothing stops it when it blocks.
+
+    Not a VCR test: the spec is a static declaration that involves no provider request for a cassette to cover.
+    """
+    spec = HatchetDurability.engine_spec
+    assert (spec.replays_orchestrator_code, spec.thread_wakeable_loop, spec.bounds_blocking_orchestrator_code) == (
+        True,
+        True,
+        False,
+    )
+
+
 async def test_agent_run_in_durable_task(app: App):
     """Model requests and tool calls run as child tasks, with `deps` serialized into the tool's task."""
     app.calls.tools.clear()
-    output = await app.run_weather.aio_run(Prompt(prompt='What is the weather?'))
+    output = await _result(app.run_weather, 'What is the weather?')
     assert output.output == 'Answer: sunny in downtown Paris'
     assert app.calls.tools == ['Paris']
 
@@ -1191,12 +1263,27 @@ async def _durable_event_log(hatchet: Hatchet, task_external_id: str) -> list[V1
     return await anyio.to_thread.run_sync(list_entries)
 
 
+async def _finished_in_olap(hatchet: Hatchet, workflow_run_id: str) -> None:
+    """Wait until Hatchet's OLAP tables hold a single-task run's final status, so `_durable_event_log` can find it.
+
+    `aio_result()` returns once the engine's core tables hold the result, but the event log endpoint finds the task
+    through the OLAP tables, which the engine fills afterwards, and answers 404 until then. The run's event stream
+    ends on the `workflow-run-finished` event the OLAP controller publishes once it has committed the task's final
+    status. Call this before `aio_result()`, while the run still has its child tasks to go: opened after the core tables
+    finalize the run, the stream ends at once on their status.
+    """
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        async for _ in RunEventListener(hatchet.runs.client_config, workflow_run_id=workflow_run_id):
+            pass
+
+
 async def test_replayed_durable_task_reuses_child_results(app: App):
     """A durable task reset to after its child tasks replays their results instead of running them again.
 
     The run has a `timeout=`, so its deadline crosses into every child task's input, which Hatchet checks on replay.
     """
-    ref = await app.run_weather.aio_run(Prompt(prompt='What is the weather?'), wait_for_result=False)
+    ref = await _start(app.run_weather, 'What is the weather?')
+    await _finished_in_olap(app.hatchet, ref.workflow_run_id)
     first = await ref.aio_result()
     requests, tools = app.calls.model_requests, list(app.calls.tools)
 
@@ -1294,7 +1381,7 @@ async def test_event_stream_of_cancelled_run(app: App):
 async def test_event_stream_of_retried_run_ends_with_its_result(app: App):
     """A failed attempt that Hatchet retries publishes no error, so subscribers get the retry's result."""
     app.retried_run.attempts.clear()
-    ref = await app.retried_run.run.aio_run(Prompt(prompt='hi'), wait_for_result=False)
+    ref = await _start(app.retried_run.run)
     with anyio.fail_after(READINESS_WAIT_TIMEOUT):
         await ref.aio_result()
     with anyio.fail_after(READINESS_WAIT_TIMEOUT):
@@ -1361,7 +1448,7 @@ async def test_errors_a_retry_cannot_fix_are_not_retried(app: App, kind: str):
     """A usage limit or workspace error fails a task the same way on every attempt, so it isn't retried."""
     app.unretryable.calls.clear()
     with anyio.fail_after(READINESS_WAIT_TIMEOUT):
-        await app.unretryable.run.aio_run(Prompt(prompt=kind))
+        await _result(app.unretryable.run, kind)
     assert app.unretryable.calls == [kind]
 
 
@@ -1369,7 +1456,7 @@ async def test_unserializable_tool_result_is_not_retried(app: App):
     """A tool result that can't be serialized fails the run with a `UserError`, without running the tool again."""
     app.unserializable.calls.clear()
     with anyio.fail_after(READINESS_WAIT_TIMEOUT):
-        output = await app.unserializable.run.aio_run(Prompt(prompt='hi'))
+        output = await _result(app.unserializable.run)
     assert 'failed to be serialized' in output['error']
     assert app.unserializable.calls == ['make_object']
 
@@ -1390,13 +1477,13 @@ async def test_stream_failing_after_output_does_not_fall_back(app: App):
 async def test_retry_on_model_errors_replaces_task_retries(app: App):
     """With `RetryOnModelErrors`, a failing model is retried as often as the capability says, not times the task's `retries`."""
     with anyio.fail_after(READINESS_WAIT_TIMEOUT):
-        assert await app.retrying.run.aio_run(Prompt(prompt='hi')) == {'type': 'ModelServerError'}
+        assert await _result(app.retrying.run) == {'type': 'ModelServerError'}
     assert app.retrying.calls == ['call', 'call']
 
 
 async def test_non_durable_tool_runs_in_the_durable_task(app: App):
     """A tool with `durable=False` runs in the durable task's own code, not in a child task."""
-    assert await app.run_inline_tool.aio_run(Prompt(prompt='hi')) == {'ran': True}
+    assert await _result(app.run_inline_tool) == {'ran': True}
     assert app.inline_tool_contexts == ['DurableContext']
 
 
@@ -1437,11 +1524,33 @@ def test_stream_agent_events_needs_event_stream(app: App):
         app.durability.stream_agent_events('run-id')
 
 
-async def _run(app: App, name: str) -> dict[str, Any]:
-    scenario = app.scenarios[name]
+async def _start(run: Standalone[Prompt, OutputT], prompt: str = 'hi') -> TaskRunRef[Prompt, OutputT]:
+    """Start one run of `run`, a durable task with the `_one_run_per_prompt` key.
+
+    The client sends a trigger again when it can't read the engine's reply, although the engine may have started the
+    run. The engine rejects the second trigger and names that run, so only one run records what it did.
+    """
+    try:
+        return await run.aio_run(Prompt(prompt=prompt), wait_for_result=False)
+    except IdempotencyCollisionError as collision:
+        return run.get_run_ref(collision.existing_run_external_id)
+
+
+async def _result(run: Standalone[Prompt, OutputT], prompt: str = 'hi') -> OutputT:
+    ref = await _start(run, prompt)
+    return await ref.aio_result()
+
+
+async def _trigger(scenario: Scenario) -> TaskRunRef[Prompt, dict[str, Any]]:
+    """Forget what `scenario` saw and start one run of its durable task."""
     scenario.calls.clear()
+    return await _start(scenario.run)
+
+
+async def _run(app: App, name: str) -> dict[str, Any]:
     with anyio.fail_after(READINESS_WAIT_TIMEOUT):
-        return await scenario.run.aio_run(Prompt(prompt='hi'))
+        ref = await _trigger(app.scenarios[name])
+        return await ref.aio_result()
 
 
 async def test_mcp_and_dynamic_toolset_tools_run_in_tasks(app: App):
@@ -1452,6 +1561,25 @@ async def test_mcp_and_dynamic_toolset_tools_run_in_tasks(app: App):
 async def test_json_tool_argument_crosses_into_its_task(app: App):
     """A `Json` argument crosses as JSON text again, so the tool's task validates it back to the parsed value."""
     assert await _run(app, 'json_argument') == {'output': 'total=3'}
+    assert app.scenarios['json_argument'].calls == ['dict']
+
+
+async def test_lost_trigger_reply_starts_one_run(app: App, monkeypatch: pytest.MonkeyPatch):
+    """A scenario's task runs once even when the client can't read the reply to its trigger and sends it again."""
+    # gRPC has no public hook that damages a reply after the server has handled the request, so patch where it parses one.
+    deserialize: Callable[[bytes, object], object] = grpc._common.deserialize  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType, reportUnknownVariableType]
+    lost: list[bytes] = []
+
+    def lose_first_trigger_reply(serialized: bytes, deserializer: object) -> object:
+        if not lost and getattr(deserializer, '__self__', None) is workflows_pb2.TriggerWorkflowResponse:
+            lost.append(serialized)
+            serialized = b'\xff'
+        return deserialize(serialized, deserializer)  # pyright: ignore[reportUnknownVariableType]
+
+    monkeypatch.setattr('grpc._common.deserialize', lose_first_trigger_reply)
+    monkeypatch.setattr(app.hatchet.config.tenacity, 'wait', tenacity.wait_none)
+    assert await _run(app, 'json_argument') == {'output': 'total=3'}
+    assert len(lost) == 1
     assert app.scenarios['json_argument'].calls == ['dict']
 
 
@@ -1801,8 +1929,8 @@ async def test_retry_on_model_errors_waits_on_a_durable_sleep(app: App):
 async def test_tools_of_capability_without_id_replay(app: App):
     """A tool from a capability without an `id` crosses under a key a replay reproduces, so its result is replayed."""
     scenario = app.scenarios['anonymous_capability']
-    scenario.calls.clear()
-    ref = await scenario.run.aio_run(Prompt(prompt='hi'), wait_for_result=False)
+    ref = await _trigger(scenario)
+    await _finished_in_olap(app.hatchet, ref.workflow_run_id)
     with anyio.fail_after(READINESS_WAIT_TIMEOUT):
         first = await ref.aio_result()
     details = await app.hatchet.runs.aio_get_details(ref.workflow_run_id)
@@ -1906,6 +2034,27 @@ def test_task_failure_that_cannot_be_rebuilt_crosses_as_itself(message: str):
     assert _rebuild_error(error) is None
 
 
+@pytest.mark.parametrize(
+    'output_mode',
+    [pytest.param(None, id='response'), pytest.param('tool', id='response-with-output-mode')],
+)
+def test_model_error_keeps_what_its_stream_produced(output_mode: StructuredOutputMode | None):
+    """A streamed model request's failure crosses the task with what it produced, and its resolved output mode.
+
+    A unit test: a `FallbackModel` stream that fails partway marks the error with the mode the answering model
+    resolved, and the run needs it back to replay the partial response; an error without one still loads.
+    """
+    streamed = ModelResponse(parts=[TextPart('partial')], model_name='backup')
+    error = ModelHTTPError(status_code=500, model_name='backup', body='boom')
+    mark_streamed_before_failing(error, streamed)
+    if output_mode is not None:
+        mark_resolved_output_mode(error, output_mode)
+    rebuilt = _rebuild_error(TaskRunError(_model_error_message(error), 'NonRetryableError', '', None))
+    assert rebuilt is not None
+    assert streamed_before_failing(rebuilt) == streamed
+    assert resolved_output_mode(rebuilt) == output_mode
+
+
 def test_operation_unknown_to_this_version_has_no_summary_metadata():
     """An operation kind added to core after this backend gets no dashboard metadata rather than failing.
 
@@ -1943,7 +2092,7 @@ async def test_a_tool_task_records_content_only_if_the_run_and_worker_allow_it(
     scenario.exporter.clear()
     prompt = 'with content' if run_content else 'without content'
     with anyio.fail_after(READINESS_WAIT_TIMEOUT):
-        assert await scenario.run.aio_run(Prompt(prompt=prompt)) == {'output': '{"read_flag":"read"}'}
+        assert await _result(scenario.run, prompt) == {'output': '{"read_flag":"read"}'}
     expected = run_content and worker_content
     assert scenario.flags == [expected]
     (span,) = [span for span in scenario.exporter.get_finished_spans() if span.name == 'read_flag']
@@ -1966,3 +2115,116 @@ async def test_model_stream_outside_a_task_passes_through(app: App):
     handler = task_event_stream_handler(app.hatchet, HatchetEventStream(), 'outside', handler=record)
     await handler(RunContext[None](deps=None, model=TestModel(), usage=RunUsage()), events())
     assert received == [FinalResultEvent(tool_name=None, tool_call_id=None)]
+
+
+@dataclass
+class _CutShortState:
+    """What one execution of the cut short scenario's durable task saw."""
+
+    cut: bool
+    first_part_seen: asyncio.Event = field(default_factory=asyncio.Event)
+    stream_cut: asyncio.Event = field(default_factory=asyncio.Event)
+    rejected: list[str] = field(default_factory=list[str])
+
+
+def _build_cut_short(hatchet: Hatchet) -> Scenario:
+    """A `wrap_model_request` that cuts the model's stream short once it showed its first part, unless told to finish.
+
+    The model stream runs to completion in its child task, so the cut happens while the durable task replays the
+    completed stream. The event stream handler's child task is handed the `ModelResponseRejectedEvent` that reports it.
+    """
+    states: list[_CutShortState] = []
+    handled: list[str] = []
+
+    class CutShort(AbstractCapability[Any]):
+        async def wrap_model_request(
+            self, ctx: RunContext[Any], *, request_context: ModelRequestContext, handler: WrapModelRequestHandler
+        ) -> ModelResponse:
+            state = states[-1]
+            if not state.cut:
+                return await handler(request_context)
+            handler_task = asyncio.ensure_future(handler(request_context))
+            await state.first_part_seen.wait()
+            handler_task.cancel()
+            await asyncio.gather(handler_task, return_exceptions=True)
+            state.stream_cut.set()
+            raise SkipModelRequest(ModelResponse(parts=[TextPart(content='Blocked.')]))
+
+        async def wrap_run_event_stream(
+            self, ctx: RunContext[Any], *, stream: AsyncIterable[AgentStreamEvent]
+        ) -> AsyncIterable[AgentStreamEvent]:
+            state = states[-1]
+            async for event in stream:
+                if isinstance(event, ModelResponseRejectedEvent):
+                    state.rejected.append(repr(event.reason))
+                yield event
+                if state.cut and isinstance(event, PartStartEvent) and not state.first_part_seen.is_set():
+                    state.first_part_seen.set()
+                    # Before the next part, as the cut leaves it unsent.
+                    await state.stream_cut.wait()
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        yield 'Leaked '
+        yield 'answer.'
+
+    async def record(ctx: RunContext[Any], events: AsyncIterable[AgentStreamEvent]) -> None:
+        async for event in events:
+            if isinstance(event, ModelResponseRejectedEvent):
+                handled.append(repr(event.reason))
+
+    durability = HatchetDurability[Any](hatchet, event_stream_handler=record)
+    agent = Agent(FunctionModel(stream_function=stream), name='cut_short', capabilities=[CutShort(), durability])
+
+    @hatchet.durable_task(name='pydantic_ai_test_cut_short', input_validator=Prompt)
+    async def run(input: Prompt, ctx: DurableContext) -> dict[str, Any]:
+        states.append(_CutShortState(cut=input.prompt != 'finish'))
+        result = await agent.run(input.prompt)
+        return {'output': result.output, 'rejected': states[-1].rejected}
+
+    return Scenario(run=run, calls=handled, workflows=[run, *durability.workflows])
+
+
+async def _replay_cut_short(app: App, workflow_run_id: str) -> dict[str, Any]:
+    """Reset the cut short scenario's durable task to after its last child task, and return what the replay returns."""
+    await _finished_in_olap(app.hatchet, workflow_run_id)
+    details = await app.hatchet.runs.aio_get_details(workflow_run_id)
+    (task_run,) = details.task_runs.values()
+    log = await _durable_event_log(app.hatchet, task_run.external_id)
+    await app.hatchet.runs.aio_reset_durable_task(
+        task_run.external_id, node_id=max(entry.node_id for entry in log) + 1, branch_id=1
+    )
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        outputs = await app.hatchet.runs.get_run_ref(workflow_run_id).aio_result()
+    return outputs['pydantic_ai_test_cut_short']
+
+
+async def test_replay_past_cut_short_stream_rejection(app: App):
+    """A replay past a stream `wrap_model_request` cut short hands the event stream handler the same rejection.
+
+    The rejection's attempt is timed by the model stream's child task, whose recorded result the replay hands over, so
+    the event stream handler's child task gets the input Hatchet recorded for it (#15349).
+    """
+    scenario = app.cut_short
+    scenario.calls.clear()
+    ref = await scenario.run.aio_run(Prompt(prompt='cut'), wait_for_result=False)
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        first = await ref.aio_result()
+    assert first['output'] == 'Blocked.'
+    assert len(first['rejected']) == 1
+
+    assert await _replay_cut_short(app, ref.workflow_run_id) == first
+    # The handler ran once: the replay reused its child task's recorded result.
+    assert scenario.calls == first['rejected']
+
+
+async def test_replay_of_stream_recorded_without_its_timing(app: App, monkeypatch: pytest.MonkeyPatch):
+    """A durable task whose model stream's child task returned no timing, as before #15349, replays on this release."""
+    scenario = app.cut_short
+    with monkeypatch.context() as patch:
+        patch.setattr(HatchetDurability, '_times_streamed_responses', False)
+        ref = await scenario.run.aio_run(Prompt(prompt='finish'), wait_for_result=False)
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            first = await ref.aio_result()
+    assert first == {'output': 'Leaked answer.', 'rejected': []}
+
+    assert await _replay_cut_short(app, ref.workflow_run_id) == first
