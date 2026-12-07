@@ -451,6 +451,35 @@ MCP tools can include metadata that provides additional information about the to
 
 Tools with an [MCP Apps](https://modelcontextprotocol.io/extensions/apps/overview) `_meta.ui.visibility` that leaves out `"model"` are not exposed to the model, since the server meant them only for its own UI.
 
+## Tool result metadata and audience annotations
+
+MCP tool results can carry [`_meta`](https://modelcontextprotocol.io/specification/2025-11-25/basic/index#meta) payloads (at the result level and on individual content blocks) and per-block [`annotations.audience`](https://modelcontextprotocol.io/specification/2025-11-25/server/tools#tool-result) restrictions (`'user'`, `'assistant'`, or both). [`MCPToolset`][pydantic_ai.mcp.MCPToolset] surfaces both for application code without forwarding either to the model:
+
+- **Audience filtering:** Content blocks with no `audience` annotation, or whose `audience` includes `'assistant'` (including `['user', 'assistant']`), become the model-visible return value. Blocks whose `audience` is `'user'` only are omitted from the model-visible return value and stored under `ToolReturnPart.metadata['mcp_user_content']` as `str` or [`BinaryContent`][pydantic_ai.messages.BinaryContent] items. Blocks with an empty `audience` (`[]`) are omitted from both. When every content block is excluded from the model and the server provided no `structuredContent`, the model receives `None` (rendered as an empty tool result); an explicit `structuredContent` payload still reaches the model.
+- **Result and content `_meta`:** Top-level `result._meta` (excluding protocol/SDK keys `'fastmcp'` and `'io.modelcontextprotocol/serverInfo'`) is stored under `ToolReturnPart.metadata['mcp_meta']`. Per-block `_meta` on assistant-visible blocks is stored under `ToolReturnPart.metadata['mcp_content_meta']` as a positional list aligned with the assistant-visible content blocks (`None` for blocks without `_meta`); for `EmbeddedResource` blocks, outer and inner `_meta` are shallow-merged with inner keys winning. Per-block `_meta` on user-only blocks is stored under `ToolReturnPart.metadata['mcp_user_content_meta']` aligned with `'mcp_user_content'`.
+
+When a tool result has no application `_meta` and no user-only content blocks, [`direct_call_tool`][pydantic_ai.mcp.MCPToolset.direct_call_tool] returns the mapped value directly (same shape as before). Otherwise it returns a [`ToolReturn`][pydantic_ai.messages.ToolReturn] carrying those keys in `metadata`. On [MCP Apps](https://modelcontextprotocol.io/extensions/apps/overview) tools, `'mcp_app'` is merged into the same `metadata` dict.
+
+```python {title="mcp_result_metadata.py" test="skip"}
+from pydantic_ai import Agent, ModelRequest, ToolReturnPart
+from pydantic_ai.mcp import MCPToolset
+
+toolset = MCPToolset('http://localhost:8000/mcp')
+agent = Agent('{{ openai:medium }}', toolsets=[toolset])
+
+
+async def main():
+    result = await agent.run('Fetch the latest report')
+    for msg in result.all_messages():
+        if isinstance(msg, ModelRequest):
+            for part in msg.parts:
+                if isinstance(part, ToolReturnPart) and isinstance(part.metadata, dict):
+                    result_meta = part.metadata.get('mcp_meta')
+                    block_meta = part.metadata.get('mcp_content_meta')
+                    user_only = part.metadata.get('mcp_user_content')
+                    print(result_meta, block_meta, user_only)
+```
+
 ## Background tasks
 
 [`MCPToolset`][pydantic_ai.mcp.MCPToolset] supports MCP [task-augmented execution](https://modelcontextprotocol.io/specification/2025-11-25/basic/utilities/tasks) (SEP-1686). Servers using SEP-1686, including FastMCP 3 servers, can declare per-tool task support via `execution.taskSupport`, and `MCPToolset` routes calls accordingly:
