@@ -464,7 +464,10 @@ def compliance_lock(github: ReviewGitHub, pull: ReviewPullRequest, reviews: list
         return Verdict(summary=['No compliance-locked file changed.'])
     changes = f'Changes compliance-locked {", ".join(locked)}'
     # GitHub lists every review, so a maintainer's later request for changes withdraws their earlier approval.
-    decisions = sorted((r for r in reviews if r.state in ('APPROVED', 'CHANGES_REQUESTED')), key=review_order)
+    # A dismissal withdraws the approval it dismissed, so it ends that reviewer's decision too.
+    decisions = sorted(
+        (r for r in reviews if r.state in ('APPROVED', 'CHANGES_REQUESTED', 'DISMISSED')), key=review_order
+    )
     latest = {review.user.login: review for review in decisions}
     approvals = [
         review

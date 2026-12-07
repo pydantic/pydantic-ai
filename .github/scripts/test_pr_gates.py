@@ -2899,6 +2899,11 @@ def test_a_maintainers_later_request_for_changes_withdraws_their_approval():
     assert compliance(github).failures == [NEEDS_APPROVAL]
 
 
+def test_dismissing_a_maintainers_latest_approval_withdraws_their_earlier_one():
+    github = locked_pr(approval(), approval(COMPLIANCE_PUSHED_AT + timedelta(minutes=10), state='DISMISSED'))
+    assert compliance(github).failures == [NEEDS_APPROVAL]
+
+
 @pytest.mark.parametrize(
     ('at', 'events'),
     [
