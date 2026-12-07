@@ -24,13 +24,14 @@ import pytest
 
 import pydantic_ai._ssrf
 from pydantic_ai import Agent, EgressProxy
-from pydantic_ai.capabilities import CombinedCapability, Egress, WebFetch
+from pydantic_ai.capabilities import CapabilityOrdering, CombinedCapability, Egress, WebFetch, WrapperCapability
 from pydantic_ai.capabilities.egress import (
     current_egress_proxy,
     restore_run_egress_proxy,
     set_current_egress_proxy,
 )
 from pydantic_ai.common_tools.web_fetch import web_fetch_tool
+from pydantic_ai.durable_exec import DurableRunContext
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
     ImageUrl,
@@ -396,8 +397,6 @@ class TestEgressOptOut:
 class TestEgressDurableRestoration:
     def test_restore_run_egress_proxy_rebuilds_the_active_proxy_in_a_fresh_context(self) -> None:
         """Out-of-context durable units (e.g. Temporal activities) restore `Egress` from `ctx.root_capability`."""
-        from pydantic_ai.capabilities import WrapperCapability
-
         agent = Agent(
             TestModel(),
             capabilities=[
@@ -444,7 +443,40 @@ class TestEgressDurableRestoration:
         with restore_run_egress_proxy(deferred_ctx):
             assert current_egress_proxy() is None
 
-        from pydantic_ai.durable_exec._run_context import DurableRunContext
+        # When an unrelated deferred group keeps `capabilities` in input order while `_dispatch` sorts by
+        # `CapabilityOrdering`, `restore_run_egress_proxy` matches `CombinedCapability.wrap_run`'s innermost winner:
+        @dataclass
+        class _InnermostWrapper(WrapperCapability[object]):
+            def get_ordering(self) -> CapabilityOrdering:
+                return CapabilityOrdering(position='innermost')
+
+        observed_in_run: list[EgressProxy | None] = []
+
+        def check_tool() -> str:
+            observed_in_run.append(current_egress_proxy())
+            return 'ok'
+
+        ordered_agent = Agent(
+            TestModel(call_tools=['check_tool']),
+            tools=[check_tool],
+            capabilities=[
+                _InnermostWrapper(Egress('http://127.0.0.1:4759', id='egress_inner')),
+                Egress('http://127.0.0.1:4750', id='egress_outer'),
+                CombinedCapability(
+                    [WebFetch(native=False, local=True)],
+                    id='deferred_tools',
+                    description='deferred tools',
+                    defer_loading=True,
+                ),
+            ],
+        )
+        ordered_agent.run_sync('go')
+        assert observed_in_run == [EgressProxy('http://127.0.0.1:4759')]
+        ordered_ctx = RunContext(
+            deps=None, model=TestModel(), usage=RunUsage(), root_capability=ordered_agent.root_capability
+        )
+        with restore_run_egress_proxy(ordered_ctx):
+            assert current_egress_proxy() == EgressProxy('http://127.0.0.1:4759')
 
         fallback_ctx = DurableRunContext.deserialize_run_context({}, deps=None)
         fallback_ctx.__dict__['root_capability'] = agent.root_capability
@@ -454,8 +486,6 @@ class TestEgressDurableRestoration:
 
 class TestEgressConstruction:
     def test_defer_loading_egress_is_rejected(self) -> None:
-        from pydantic_ai.capabilities import WrapperCapability
-
         with pytest.raises(UserError, match="can't be deferred"):
             Agent(
                 TestModel(),

@@ -20,7 +20,7 @@ from .abstract import (
     AbstractCapability,
     WrapRunHandler,
 )
-from .combined import CombinedCapability
+from .combined import CombinedCapability, dispatch_capabilities
 from .wrapper import WrapperCapability
 
 if TYPE_CHECKING:
@@ -280,11 +280,9 @@ def root_egress_proxy(root: AbstractCapability[Any] | None) -> EgressProxy | Non
     if isinstance(root, WrapperCapability):
         return root_egress_proxy(root.wrapped)
     if isinstance(root, CombinedCapability):
-        proxy: EgressProxy | None = None
-        for child in root.capabilities:
+        for child in reversed(dispatch_capabilities(root)):
             if (child_proxy := root_egress_proxy(child)) is not None:
-                proxy = child_proxy
-        return proxy
+                return child_proxy
     return None
 
 

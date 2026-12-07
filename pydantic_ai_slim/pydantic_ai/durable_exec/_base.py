@@ -1193,8 +1193,6 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
 
     def _check_construction_egress(self, ctx: RunContext[AgentDepsT]) -> None:
         """Reject a run-level `Egress` proxy an out-of-context worker unit would not rebuild."""
-        if self.in_durable_unit:
-            return
         assert self._agent is not None
         transport = self.get_durable_operation_backend().parameter_transports.model_request(ModelResponse)
         if isinstance(transport, IdentityParameterTransport):

@@ -103,6 +103,7 @@ from pydantic_ai.capabilities import (
 )
 from pydantic_ai.capabilities.abstract import AbstractCapability, CapabilityOrdering
 from pydantic_ai.capabilities.combined import CombinedCapability
+from pydantic_ai.capabilities.egress import current_egress_proxy
 from pydantic_ai.durable_exec._operation import ToolsetCallToolId
 from pydantic_ai.exceptions import (
     ContentFilterError,
@@ -10504,8 +10505,6 @@ _egress_temporal_agent = Agent(
 
 @_egress_temporal_agent.tool_plain
 async def check_proxy() -> str:
-    from pydantic_ai.capabilities.egress import current_egress_proxy
-
     proxy = current_egress_proxy()
     return proxy.url if proxy is not None else 'none'
 
@@ -10565,9 +10564,7 @@ _wrapped_egress_base_agent = Agent(
 
 @_wrapped_egress_base_agent.tool_plain
 async def check_wrapped_proxy() -> str:
-    from pydantic_ai.capabilities.egress import current_egress_proxy
-
-    # Sub-agent runs inside an activity (`in_durable_unit()`) execute in-process and may pass per-run `Egress`.
+    # Sub-agent runs inside an activity (`workflow.in_workflow()` is `False`) execute in-process and may pass per-run `Egress`.
     sub = await _egress_temporal_agent.run('sub', capabilities=[Egress('http://sub.internal:4750')])
     assert sub.output is not None
     proxy = current_egress_proxy()
@@ -10596,8 +10593,6 @@ class WrappedEgressTemporalWorkflow:
 
 async def test_durability_egress_proxy_restored_in_activities(client: Client) -> None:
     """Temporal activities restore construction-time `Egress` and reject workflow-only runtime `Egress` overrides."""
-    from temporalio.client import WorkflowFailureError
-
     async with Worker(
         client,
         task_queue=TASK_QUEUE,
