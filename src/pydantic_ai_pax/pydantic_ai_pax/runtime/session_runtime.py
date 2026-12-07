@@ -51,6 +51,7 @@ from pydantic_ai_pax.cli.effort import effort_command, effort_completions
 from pydantic_ai_pax.cli.self_update import Relaunch, Updates, WebHandoff, running
 from pydantic_ai_pax.cli.shell_passthrough import (
     HELP as SHELL_HELP,
+    SHELL_LINE_METADATA,
     run_shell_command,
     run_workspace_command,
     shell_command,
@@ -1783,7 +1784,10 @@ class SessionRuntime(Generic[DepsT, OutputT]):
                 context = await self._shell_line(command)
                 if context is not None:
                     await self.session.commit_messages(
-                        [*self.session.messages, ModelRequest(parts=[UserPromptPart(context)])]
+                        [
+                            *self.session.messages,
+                            ModelRequest(parts=[UserPromptPart(context)], metadata=dict(SHELL_LINE_METADATA)),
+                        ]
                     )
             return self.interrupts.exit_requested
         if is_command_input(text):

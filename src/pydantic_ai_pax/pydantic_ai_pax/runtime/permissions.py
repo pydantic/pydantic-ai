@@ -23,7 +23,6 @@ from pydantic_ai.messages import (
     ModelRequest,
     ToolCallPart,
     ToolReturnPart,
-    UserPromptPart,
 )
 from pydantic_ai.tools import (
     AgentDepsT,
@@ -51,7 +50,9 @@ from pydantic_ai_harness.permissions import (
 from pydantic_ai_harness.plan_mode import PlanApprover, ask_plan_approval, plan_approval_requests
 from pydantic_ai_harness.sub_agents import SELF_AGENT_NAME, SubAgents
 from pydantic_ai_pax.cli.command_context import CommandContext
+from pydantic_ai_pax.cli.shell_passthrough import SHELL_LINE_METADATA
 from pydantic_ai_pax.config import PERMISSION_MODES, PERMISSIONS_SETTING as SETTING
+from pydantic_ai_pax.runtime.imported_history import is_typed_prompt
 from pydantic_ai_pax.runtime.task_prompts import is_delegate_tool
 
 MODES: dict[PermissionMode, str] = {
@@ -120,13 +121,18 @@ async def review_call(ctx: RunContext[Any], call: ToolCallPart) -> bool:
 
 
 def _user_prompts(messages: Sequence[ModelMessage]) -> list[ModelMessage]:
-    """The user's prompts in `messages`, skipping requests with tool results, whose prompts a tool may have returned."""
+    """The prompts the user typed in `messages`.
+
+    Skips imported context, task reports, `!` lines' output, and requests with tool results, whose prompts a tool
+    may have returned.
+    """
     return [
         ModelRequest(parts=prompts)
         for message in messages
         if isinstance(message, ModelRequest)
+        and message.metadata != SHELL_LINE_METADATA
         and not any(isinstance(part, ToolReturnPart) for part in message.parts)
-        and (prompts := [part for part in message.parts if isinstance(part, UserPromptPart)])
+        and (prompts := [part for part in message.parts if is_typed_prompt(part)])
     ]
 
 

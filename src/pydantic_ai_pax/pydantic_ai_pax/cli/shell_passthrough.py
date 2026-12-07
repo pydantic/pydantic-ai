@@ -98,6 +98,10 @@ def _interrupt(process: asyncio.SubprocessTransport) -> None:
         signal_process_group(process.get_pid(), signal.SIGINT)
 
 
+SHELL_LINE_METADATA = {'pax_shell_line': True}
+"""`ModelRequest.metadata` of the request holding a `!` line's command and output."""
+
+
 def shell_command(text: str) -> str | None:
     """Return the command for `!command` input, or `None` when the input is a prompt.
 
