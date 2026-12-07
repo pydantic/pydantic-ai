@@ -435,7 +435,7 @@ Key facts for building realtime agents:
 - **Tools**: every tool runs in the background, so a slow tool never blocks the session. Whether
   the model keeps speaking and answering meanwhile is the profile's `async_tool_call_mode`:
   `'always'` (OpenAI, Azure, GPT-Live, xAI, `gemini-3.8-live-extended-thinking`), `'optional'`
-  (Gemini native-audio and `gemini-3.8-live`, on only with the shared `async_tool_calls=True`
+  (Gemini native-audio, `gemini-3.8-live` and `gemini-4-live`, on only with the shared `async_tool_calls=True`
   setting, which the other models ignore), or `'never'` (other Gemini Live models, Eleven Realtime, ElevenLabs Agents). Don't use the
   deprecated `google_async_tool_calls` setting or `supports_async_tool_calls` profile flag.
   For a slow tool, set `annotations=ToolAnnotations(long_running=True)` rather than steering it in the
@@ -443,6 +443,8 @@ Key facts for building realtime agents:
   before calling it, `'optional'` Gemini models declare just that tool `NON_BLOCKING` (unless
   `async_tool_calls=False` is set explicitly), and synced ElevenLabs Agents tools get `pre_tool_speech='force'`
   unless the dashboard set another value.
+  `gemini-4-live` reasons in the background only at a `LOW`+ thinking level, which its profile doesn't cover:
+  the shared `thinking` setting only reaches `MINIMAL`.
   `gemini-3.8-live-extended-thinking` has no blocking mode and reasons in the background —
   it speaks a filler, runs the tool, and speaks again inside one exchange, so read
   `RealtimeTurnCompleteEvent` or await `session.wait_for_reply()` rather than watching each response
@@ -545,7 +547,7 @@ These are mistakes agents commonly make with Pydantic AI. Getting these wrong pr
 - **Temporarily replacing a model in tests**: Use `with agent.override(model=TestModel()):` to substitute a model for an existing agent instead of mutating `agent.model`.
 - **`str` in output_type allows plain text to end the run**: If your union includes `str` (or no `output_type` is set), the model can return plain text instead of structured output. Omit `str` from the union to force tool-based output.
 - **Hook decorator names on `.on` don't repeat `on_`**: Use `hooks.on.run_error` and `hooks.on.model_request_error` — not `hooks.on.on_run_error`.
-- **`history_processors=` was removed in v2; use `capabilities=[ProcessHistory(p), ...]`**, or hook `before_model_request` directly via `capabilities=[Hooks(before_model_request=fn)]`. `ProcessHistory` is a thin wrapper around that hook — the hook itself is the underlying primitive. Passing `history_processors=` to `Agent` raises `TypeError`.
+- **`history_processors=` was removed in v2; use `capabilities=[ProcessHistory(p), ...]`**, or implement the `process_history` hook directly (on a capability, or `capabilities=[Hooks(process_history=fn)]`). `ProcessHistory` runs its processor as that hook, the underlying primitive. Passing `history_processors=` to `Agent` raises `TypeError`.
 - **Domain checks belong in an output validator, not after `run()`**: checking `result.output` against deps or a database once the run has returned loses the retry. Raise `ModelRetry` from `@agent.output_validator` so the model corrects its output in the same run. See [Validate Output Against Your Domain](./references/AGENTS-CORE.md#validate-output-against-your-domain).
 - **A failed run's work isn't lost**: an `AgentRunError` (`UsageLimitExceeded`, model errors, `RunCancelled`) carries the run's conversation as `error.conversation`, and `with capture_run_conversation() as captured:` around the run gets it as `captured.conversation` for any exception, including a tool's own. Resume with `agent.run(conversation=...)` and no prompt, which carries the usage forward, or save it to a `ConversationStore`, instead of re-running the prompt and repeating its tool calls. `capture_run_messages()` still records just the messages. See [Recover a Failed Run](./references/TESTING-AND-DEBUGGING.md#recover-a-failed-run).
 - **Enter the agent once in a long-lived service**: without `async with agent:`, a model name passed as `agent.run(..., model='provider:name')` creates a new provider and HTTP client for each run, Pydantic AI never closes the client of the agent's own model, and a run on a new event loop (a second `asyncio.run()`, or `run_sync()` from a different worker thread than the last call) replaces that client without closing it, so a thread pool leaks a client and its connections each time the thread changes: give each thread its own model, or enter the agent in each thread. Inside the block, runs reuse one provider per model name, and each `Model` instance a model selector returns more than once, and the agent closes the clients on exit. An `http_client` or SDK client you pass in is never replaced, so it fails on a new event loop with the SDK's own error. To tune timeouts or connection pool limits, pass `http_client=create_async_httpx2_client(timeout=..., limits=...)` (from `pydantic_ai.models`) to the provider (Groq, Cohere and GitHub take a legacy `httpx.AsyncClient` instead); a client you pass in is yours to close.
