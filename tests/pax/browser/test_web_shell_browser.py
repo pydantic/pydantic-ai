@@ -13,6 +13,7 @@ from pydantic_ai import Agent, models
 from pydantic_ai.messages import ModelMessage, UserPromptPart
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai_harness.shell import Shell
+from pydantic_ai_pax.config import PERMISSIONS_SETTING
 from tests.pax.browser.conftest import Serve
 from tests.pax.test_web import TOKEN
 from tests.pax.test_web_sessions import Fleet
@@ -47,6 +48,8 @@ def shell_ui(tmp_path_factory: pytest.TempPathFactory, serve: Serve) -> Iterator
         fleet = Fleet(root=root, portal=portal, agents={'work': agent})
         try:
             session = fleet.new('work')
+            # The scripted model can't review the command for `auto`, which would leave it to the user.
+            portal.call(fleet.runtimes['work'].context.set_setting, [PERMISSIONS_SETTING, 'full'])
             # Saved, so it can be renamed.
             saved: list[ModelMessage] = []
             portal.call(fleet.runtimes['work'].session.commit_messages, saved)
