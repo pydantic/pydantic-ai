@@ -182,7 +182,11 @@ async def connect_or_launch_chrome(
         ) as client:
             yield client, False
         return
-    profile = Path(user_data_dir).expanduser()
+    # Created first, so a profile this run creates is checked too, and resolved once, so every check and read is on
+    # the directory that was checked, even if a link to it is changed.
+    profile = anyio.Path(Path(user_data_dir).expanduser())
+    await profile.mkdir(mode=0o700, parents=True, exist_ok=True)
+    profile = Path(await profile.resolve())
     stack = AsyncExitStack()
     async with PROFILE_LOCKS.setdefault(profile, anyio.Lock()):
         try:
@@ -212,8 +216,6 @@ async def _attach_or_launch(
     owner: str,
     launch: Callable[[], AbstractAsyncContextManager[CDPClient]],
 ) -> tuple[CDPClient, bool]:
-    # Created first, so a profile this run creates is checked too.
-    await anyio.Path(profile).mkdir(mode=0o700, parents=True, exist_ok=True)
     await anyio.to_thread.run_sync(check_private, profile)
     if (ws_url := await existing_devtools_url(profile)) is not None:
         attach = AsyncExitStack()
@@ -350,6 +352,8 @@ def devtools_url(lines: Sequence[str]) -> str | None:
     Both are checked, so a file someone else wrote cannot point the connection away from 127.0.0.1.
     """
     if len(lines) < 2 or not DEVTOOLS_PORT.fullmatch(lines[0]) or not DEVTOOLS_PATH.fullmatch(lines[1]):
+        return None
+    if not 0 < int(lines[0]) < 65536:
         return None
     return f'ws://127.0.0.1:{lines[0]}{lines[1]}'
 

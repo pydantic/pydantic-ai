@@ -1216,6 +1216,20 @@ class TestCDPBrowserProfile:
         assert profile.is_dir() and profile.stat().st_mode & 0o077 == 0
         assert chrome.launches[0][1:3] == ['--headless=new', f'--user-data-dir={profile}']
 
+    async def test_a_port_file_naming_no_valid_port_is_ignored(self, chrome: FakeChrome, tmp_path: Path):
+        profile = tmp_path / 'profile'
+        profile.mkdir(mode=0o700)
+        (profile / 'DevToolsActivePort').write_text('99999\n/devtools/browser/gone\n')
+        await Agent(calls_then_reply(), capabilities=[CDPBrowser(user_data_dir=profile)]).run('hi')
+        assert len(chrome.launches) == 1
+
+    async def test_a_linked_profile_is_used_by_its_target(self, chrome: FakeChrome, tmp_path: Path):
+        """The link is read once, so changing it during the run cannot move the run off the directory it checked."""
+        (tmp_path / 'real').mkdir(mode=0o700)
+        (tmp_path / 'link').symlink_to(tmp_path / 'real')
+        await Agent(calls_then_reply(), capabilities=[CDPBrowser(user_data_dir=tmp_path / 'link')]).run('hi')
+        assert f'--user-data-dir={tmp_path / "real"}' in chrome.launches[0]
+
     async def test_a_profile_under_home_is_expanded(
         self, chrome: FakeChrome, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ):
