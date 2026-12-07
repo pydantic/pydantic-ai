@@ -663,11 +663,7 @@ async def test_model_request_transport_carries_the_attempt() -> None:
 
 
 async def test_model_request_transport_carries_mcp_telemetry_redaction_fields() -> None:
-    """The activity redacts a URL-derived MCP identity on the model unit's span, as in-process runs do.
-
-    Not a worker test: the claim is about the redaction fields crossing the activity payload boundary,
-    which involves no provider request.
-    """
+    """The activity redacts a URL-derived MCP identity on the model unit's span, as in-process runs do."""
     from pydantic_ai._instrumentation import model_request_parameters_attributes
     from pydantic_ai.durable_exec import ModelCompactMessagesParams, ModelRequestParams
     from pydantic_ai.messages import ModelRequest
