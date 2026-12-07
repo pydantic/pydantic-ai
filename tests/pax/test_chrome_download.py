@@ -20,7 +20,7 @@ import pytest
 from pydantic import JsonValue
 from rich.console import Console
 
-from pydantic_ai_pax.builtin_plugins import cdp_browser as cdp_browser_module
+from pydantic_ai_pax.builtin_plugins import cdp_browser as cdp_browser_module, chrome_download
 from pydantic_ai_pax.builtin_plugins.cdp_browser import (
     DOWNLOAD_CHROME,
     CDPBrowserPlugin,
@@ -51,7 +51,7 @@ def archive(*entries: tuple[str, bytes, int]) -> bytes:
         for name, content, mode in entries:
             info = zipfile.ZipInfo(name)
             info.external_attr = mode << 16
-            zf.writestr(info, content)
+            zf.writestr(info, content, zipfile.ZIP_DEFLATED)
     return buffer.getvalue()
 
 
@@ -155,6 +155,7 @@ async def test_downloads_and_extracts_the_stable_build_once(
             "Refusing to extract 'chrome-linux64/next/x' through a link",
         ),
         ((('chrome-linux64/other', b'x', stat.S_IFREG | 0o644),), 'has no chrome-linux64/chrome'),
+        ((('chrome-linux64/out', b'x' * 4097, stat.S_IFLNK | 0o777),), 'overlong target'),
     ],
 )
 async def test_an_archive_that_leaves_its_folder_or_lacks_chrome_is_refused(
@@ -221,6 +222,20 @@ async def test_a_cancelled_download_leaves_nothing_behind(tmp_path: Path) -> Non
 
 
 @pytest.mark.usefixtures('linux')
+async def test_an_oversized_download_or_archive_is_refused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    zipped = archive(('chrome-linux64/chrome', b'\0' * 10000, stat.S_IFREG | 0o755))
+    monkeypatch.setattr(chrome_download, 'MAX_BYTES', 5)
+    async with client({CFT_MANIFEST_URL: manifest(), ZIP_URL: zipped}) as http:
+        with pytest.raises(RuntimeError, match='too large'):
+            await download_chrome_for_testing(tmp_path, client=http)
+    monkeypatch.setattr(chrome_download, 'MAX_BYTES', len(zipped))
+    async with client({CFT_MANIFEST_URL: manifest(), ZIP_URL: zipped}) as http:
+        with pytest.raises(RuntimeError, match='too large to extract'):
+            await download_chrome_for_testing(tmp_path, client=http)
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.usefixtures('linux')
 async def test_a_list_without_this_platform_or_unreachable_fails(tmp_path: Path) -> None:
     async with client({CFT_MANIFEST_URL: manifest(platform_name='mac-arm64')}) as http:
         with pytest.raises(RuntimeError, match='no stable download for linux64'):
@@ -283,7 +298,7 @@ async def test_the_menu_row_reports_a_failed_or_cancelled_download(monkeypatch: 
     saved: list[dict[str, JsonValue]] = []
     source = _source(saved)
 
-    for error in (httpx.ConnectError('offline'), zipfile.BadZipFile('not a zip file')):
+    for error in (httpx.ConnectError('offline'), zipfile.BadZipFile('not a zip file'), ValueError('bad list')):
 
         async def failing(dest: Path, *, on_status: Callable[[str], None], error: Exception = error) -> Path:
             raise error

@@ -271,7 +271,7 @@ _ROWS: tuple[FieldRow, ...] = (
         default='',
     ),
     FieldRow(
-        key='download_chrome',
+        key=DOWNLOAD_CHROME,
         label='Download Chrome',
         description="Download Google's Chrome for Testing into Pax's state directory and use it as the Chrome path.",
         default='',
@@ -434,7 +434,7 @@ async def download_chrome(source: CDPBrowserSource[DepsT], dialogs: Dialogs) -> 
             description=f'Downloading Chrome for Testing ({plat}) into {terminal_text(str(dest), keep="")}. Press Esc to cancel.',
             task=task,
         )
-    except (RuntimeError, httpx.HTTPError, OSError, zipfile.BadZipFile) as exc:
+    except (RuntimeError, ValueError, httpx.HTTPError, OSError, zipfile.BadZipFile) as exc:
         return [f'Download failed: {exc}']
     if not finished:
         return ['Download cancelled.']

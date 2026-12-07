@@ -25,6 +25,9 @@ CFT_MANIFEST_URL = 'https://googlechromelabs.github.io/chrome-for-testing/last-k
 DOWNLOADS = 'https://storage.googleapis.com/chrome-for-testing-public/'
 """Where Google serves Chrome for Testing archives; a download from anywhere else is refused."""
 
+MAX_BYTES = 4 << 30
+"""The most a download or its extracted install may take, far above Chrome's size, so a bad archive cannot fill the disk."""
+
 VERSION = re.compile(r'[0-9]+(\.[0-9]+){1,3}')
 """A Chrome version, which names the install folder, so it cannot name one outside it."""
 
@@ -83,6 +86,8 @@ def _extract_zip(archive: Path, dest: Path) -> None:
     every link points inside its own folder wherever `dest` is later moved.
     """
     with zipfile.ZipFile(archive) as zf:
+        if sum(info.file_size for info in zf.infolist()) > MAX_BYTES:
+            raise RuntimeError('The Chrome for Testing download is too large to extract.')
         for info in zf.infolist():
             _extract_entry(zf, info, dest)
 
@@ -99,6 +104,8 @@ def _extract_entry(zf: zipfile.ZipFile, info: zipfile.ZipInfo, dest: Path) -> No
         return
     target.unlink(missing_ok=True)
     if stat.S_ISLNK(mode):
+        if info.file_size > 4096:
+            raise RuntimeError(f'Refusing {info.filename!r}, a link with an overlong target')
         os.symlink(_member(zf.read(info).decode()), target)
         return
     with zf.open(info) as src, target.open('xb') as out:
@@ -165,6 +172,8 @@ async def download_chrome_for_testing(
                 download.raise_for_status()
                 async with await anyio.open_file(archive, 'wb') as out:
                     async for chunk in download.aiter_bytes(65536):
+                        if await out.tell() + len(chunk) > MAX_BYTES:
+                            raise RuntimeError('The Chrome for Testing download is too large.')
                         await out.write(chunk)
             on_status(f'Extracting Chrome for Testing {stable.version}...')
             await anyio.to_thread.run_sync(partial(_extract_zip, archive, staging / 'install'))
