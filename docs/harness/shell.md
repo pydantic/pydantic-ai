@@ -427,6 +427,9 @@ one only ever narrows: `Shell(allowed_commands=['pytest'])` beside `Coder()` res
   with them: lists intersect, and limits take the smaller value. Two lists with nothing in common raise a `UserError`.
 - `allow_interactive` applies only if both allow it, and `persist_cwd` if either sets it.
 - `env` and `secret_env` keys add up, and one key given two values raises.
+- A `secret_env` raises when the result keeps the persistent `shell` tool and the `Shell` holding it doesn't register that
+  tool, as with `Shell(secret_env=...)` beside `Coder()`: `shell` writes its output unmasked to a log the model can
+  read. Give that `Shell` `tools=['shell']` to accept that, or its own `id`.
 
 To keep two apart, give the second its own `id`, as in `Shell(id='background_shell', tools=['start_command',
 'check_command'])` beside `Coder()`, whose `Shell` registers only `shell`. Beside a plain `Shell()`, which registers
