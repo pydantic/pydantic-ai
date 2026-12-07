@@ -119,7 +119,7 @@ agent = Agent(
         LocalWorkspace('.'),  # where oversized tool results are spilled
         WebSearch(local=True),  # native provider search, DuckDuckGo fallback on models without it
         WebFetch(local=True),  # read the pages behind the results, native or local
-        SubAgents(agents=[sub_researcher], agent_folders=None),
+        SubAgents(agents=[sub_researcher]),
         ToolOutputLimits(),  # spills oversized results to the workspace
     ],
 )
