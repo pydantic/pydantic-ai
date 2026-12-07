@@ -463,27 +463,25 @@ class _Release:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._released = False
-        self._waiter: tuple[asyncio.AbstractEventLoop, asyncio.Event] | None = None
+        self._waiters: list[tuple[asyncio.AbstractEventLoop, asyncio.Event]] = []
 
     def start(self) -> None:
         with self._lock:
-            self._released, self._waiter = False, None
+            self._released, self._waiters = False, []
 
     def release(self) -> None:
         with self._lock:
             self._released = True
-            waiter = self._waiter
-        if waiter is not None:
-            loop, event = waiter
+            waiters, self._waiters = self._waiters, []
+        for loop, event in waiters:
             loop.call_soon_threadsafe(event.set)
 
     async def wait(self) -> None:
         with self._lock:
             if self._released:
                 return
-            if self._waiter is None:
-                self._waiter = (asyncio.get_running_loop(), asyncio.Event())
-            _, event = self._waiter
+            event = asyncio.Event()
+            self._waiters.append((asyncio.get_running_loop(), event))
         await event.wait()
 
 
