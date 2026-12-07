@@ -475,8 +475,18 @@ def test_openai_chat_on_another_server_keeps_office_documents():
 
 
 @pytest.mark.skipif(not openai_available(), reason='openai not installed')
+def test_openai_chat_custom_base_url_keeps_office_documents():
+    """Only OpenAI's own endpoint was probed, so a server behind `OpenAIProvider(base_url=...)` keeps Office files."""
+    model = OpenAIChatModel('gpt-5', provider=OpenAIProvider(api_key='test', base_url='http://localhost:8000/v1'))
+
+    assert 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' in model.profile.get(
+        'supported_document_media_types', ()
+    )
+
+
+@pytest.mark.skipif(not openai_available(), reason='openai not installed')
 def test_openai_chat_user_profile_can_keep_office_documents():
-    """A user's `profile=` can opt back in, for a server behind `OpenAIProvider(base_url=...)` that reads Office files."""
+    """A user's `profile=` can opt back in on OpenAI's own endpoint."""
     office: frozenset[DocumentMediaType] = frozenset(
         {
             'application/pdf',

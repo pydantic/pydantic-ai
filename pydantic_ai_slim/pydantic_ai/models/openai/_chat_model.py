@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from functools import cached_property
 from typing import TYPE_CHECKING, Any, Literal, Never, assert_never, cast, overload
+from urllib.parse import urlsplit
 
 from openai import NOT_GIVEN, APIStatusError, AsyncOpenAI, AsyncStream, Omit, omit as OMIT
 from openai.types import chat
@@ -344,13 +345,15 @@ class OpenAIChatModel(Model[AsyncOpenAI]):
         models accepts it, and the providers declare their tiers per model rather than per API.
 
         `deprecation` is dropped for an Azure OpenAI client, as Azure retires models on its own schedule. On
-        `OpenAIProvider`, documents are narrowed to PDF and text types, which Chat Completions accepts.
+        `OpenAIProvider` pointed at OpenAI's own API, documents are narrowed to PDF and text types, which Chat Completions
+        accepts.
         """
         profile = merge_profile(profile, ModelProfile(supports_compaction_on_demand=False))
-        if self._provider.name == 'openai':
+        if self._provider.name == 'openai' and urlsplit(self._provider.base_url).hostname == 'api.openai.com':
             # OpenAI's Chat Completions takes PDF as its only `file` type, answering Word, Excel and PowerPoint with a 400,
             # where the Responses API reads them (`tests/models/test_file_format_support.py`). Text documents are
-            # inlined into the prompt, so they stay. Set here so a user's `profile=` can still opt back in.
+            # inlined into the prompt, so they stay. Only on OpenAI's own endpoint: a server behind `base_url` wasn't
+            # probed. Set here so a user's `profile=` can still opt back in.
             document_media_types = profile.get('supported_document_media_types', KNOWN_DOCUMENT_MEDIA_TYPES)
             profile = merge_profile(
                 profile,

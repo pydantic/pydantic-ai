@@ -154,7 +154,7 @@ with a rate-limit error before anything generates. Complex prompts can take up t
 
 ## Document input {#document-input}
 
-Over Chat Completions, OpenAI takes PDF as its only document file and answers Word, Excel and PowerPoint files with an error, so `OpenAIChatModel` with `OpenAIProvider` reads PDFs and text documents, which it inlines into the prompt as text. [`OpenAIResponsesModel`][pydantic_ai.models.openai.OpenAIResponsesModel] reads Word and Excel files too. A document of another type that a tool returns is [sent as a note naming it](../tools-advanced.md#tool-return-file-provenance). This applies to `OpenAIProvider` only. If you point `OpenAIProvider(base_url=...)` at another server that reads Office files, use [`OpenAICompatibleProvider`](compatible-apis.md#other-endpoints) for it, or pass `profile=OpenAIModelProfile(supported_document_media_types=frozenset({...}))` to the model.
+Over Chat Completions, OpenAI takes PDF as its only document file and answers Word, Excel and PowerPoint files with an error, so `OpenAIChatModel` with `OpenAIProvider` on OpenAI's own API reads PDFs and text documents, which it inlines into the prompt as text. [`OpenAIResponsesModel`][pydantic_ai.models.openai.OpenAIResponsesModel] reads Word and Excel files too. A document of another type that a tool returns is [sent as a note naming it](../tools-advanced.md#tool-return-file-provenance). This applies to `OpenAIProvider` only. If you point `OpenAIProvider(base_url=...)` at another server that reads Office files, use [`OpenAICompatibleProvider`](compatible-apis.md#other-endpoints) for it, or pass `profile=OpenAIModelProfile(supported_document_media_types=frozenset({...}))` to the model.
 
 ## Structured output schemas
 
