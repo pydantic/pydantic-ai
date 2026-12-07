@@ -3892,6 +3892,17 @@
         "pydantic_ai_slim/pydantic_ai/durable_exec/_utils.py::<module>"
       ]
     },
+    "WrapperCapability.id": {
+      "engines": [
+        "durable_exec"
+      ],
+      "kinds": [
+        "attribute_read"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::BaseDurabilityCapability._has_unbound_operations"
+      ]
+    },
     "WrapperCapability.wrapped": {
       "engines": [
         "durable_exec"
@@ -3901,6 +3912,7 @@
       ],
       "sites": [
         "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::BaseDurabilityCapability._find_in",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::BaseDurabilityCapability._has_unbound_operations",
         "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::BaseDurabilityCapability._validate_override_capabilities",
         "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::_holds_durability",
         "pydantic_ai_slim/pydantic_ai/durable_exec/_utils.py::has_retry_on_model_errors.visit"

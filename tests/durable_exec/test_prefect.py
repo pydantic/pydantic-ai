@@ -4796,19 +4796,27 @@ class _PerRunAudit(AbstractCapability[object]):
 
 
 @pytest.mark.parametrize('blockbuster_enabled', [False])
-@pytest.mark.parametrize('audit_id', ['audit', None])
+@pytest.mark.parametrize('case', ['unbound', 'id_less', 'wrapped', 'wrapped_replacement', 'engine_added_by_run'])
 async def test_prefect_durability_rejects_unbound_durable_operations_from_per_run_capability(
-    blockbuster_enabled: bool, audit_id: str | None
+    blockbuster_enabled: bool, case: str
 ) -> None:
-    """A per-run capability's `@durable_operation` methods have no task bound for them, so they are refused."""
-    agent = Agent(TestModel(), name='durability_per_run_operation', capabilities=[PrefectDurability()])
-    audit = _PerRunAudit(id=audit_id)
+    """A per-run capability's `@durable_operation` methods that won't dispatch through a bound task are refused."""
+    audit = _PerRunAudit(id=None if case == 'id_less' else 'audit')
+    agent_capabilities: list[AbstractCapability[object]] = [PrefectDurability()]
+    run_capabilities: list[AbstractCapability[object]] = [audit]
+    if case.startswith('wrapped'):
+        run_capabilities = [WrapperCapability(wrapped=audit)]
+    if case == 'wrapped_replacement':
+        agent_capabilities.insert(0, _PerRunAudit())
+    elif case == 'engine_added_by_run':
+        agent_capabilities, run_capabilities = [], [PrefectDurability(), audit]
+    agent = Agent(TestModel(), name=f'durability_per_run_operation_{case}', capabilities=agent_capabilities)
 
     @flow
     async def run_agent() -> None:
-        await agent.run('Hello', capabilities=[audit])
+        await agent.run('Hello', capabilities=run_capabilities)
 
-    with pytest.raises(UserError, match=r'Prefect flow are not supported when they have .* not bind: _PerRunAudit'):
+    with pytest.raises(UserError, match=r'Prefect flow are not supported when they have .* not bind: '):
         await run_agent()
     assert audit.calls == []
 

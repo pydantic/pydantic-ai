@@ -1156,6 +1156,8 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
         """Reject capabilities added per-run inside a durable workflow or flow."""
         if not self.in_durable_context:
             return
+        # A durability capability added by the run validates the run's other additions.
+        capabilities = [capability for capability in capabilities if capability is not self]
         prefix = (
             f'Capabilities added per-run inside a {self.engine_name} {self.durable_container_noun} are not supported'
         )
@@ -1181,14 +1183,19 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
             )
 
     def _has_unbound_operations(self, capability: AbstractCapability[AgentDepsT]) -> bool:
-        """Whether `capability` declares durable operations `for_agent` didn't bind under its `id`."""
+        """Whether `capability` declares durable operations that won't dispatch through a unit `for_agent` bound.
+
+        Dispatch only reaches the capability the run registered under its `id`, never one behind a wrapper.
+        """
+        wrapped = isinstance(capability, WrapperCapability)
+        while isinstance(capability, WrapperCapability):
+            capability = capability.wrapped
+        if not (operations := collect_capability_operations(capability)):
+            return False
         if (capability_id := capability.id) is None:
             # An id-less capability that opts out of binding rejects its own durable runs.
-            return capability._durable_operations_need_id and bool(collect_capability_operations(capability))
-        return any(
-            (capability_id, name) not in self._bound_capability_operations
-            for name in collect_capability_operations(capability)
-        )
+            return capability._durable_operations_need_id
+        return wrapped or any((capability_id, name) not in self._bound_capability_operations for name in operations)
 
     def _validate_override_capabilities(self, capabilities: Sequence[AbstractCapability[AgentDepsT]]) -> None:
         """Validate what `override(capabilities=...)` keeps of the agent's own capabilities.
