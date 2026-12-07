@@ -6,6 +6,8 @@ fake of the protocol, so these are what it cannot show. Re-check them against a 
 
 - `--remote-debugging-port=0` makes Chrome pick a free port and write it, with the browser target's path, as the
   first two lines of `DevToolsActivePort` in the profile directory.
+- Chrome reads the settings in `Default/Preferences` of a new profile directory at startup. `chrome-headless-shell`
+  does not.
 - `Target.setAutoAttach` with `flatten: true` on the browser connection attaches to every top-level target (tabs,
   popups, service and shared workers), and on a page or worker session to its children (out-of-process iframes,
   dedicated workers). `waitForDebuggerOnStart` holds each new target until `Runtime.runIfWaitingForDebugger`.
