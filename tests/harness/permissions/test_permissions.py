@@ -902,8 +902,8 @@ class TestWriteRules:
                 'install a .pax/settings.json -m 0644',
                 ['a', '.pax/settings.json', '0644', '0644', '0644/a', '0644/settings.json'],
             ),
-            ("sed -i.md 's/a/b/' AGENTS", ['s/a/b/.md', 'AGENTS.md']),
-            ('sed --in-place=.bak -e x f', ['x.bak', 'f.bak']),
+            ("sed -i.md 's/a/b/' AGENTS", ['s/a/b/', 'AGENTS', 's/a/b/.md', 'AGENTS.md']),
+            ('sed --in-place=.bak -e x f', ['x', 'f', 'x.bak', 'f.bak']),
             ('mv staging/AGENTS.md docs', ['staging/AGENTS.md', 'docs', 'docs', 'docs/AGENTS.md']),
             ('cp --target-directory=.pax a b/c', ['a', 'b/c', '.pax/a', '.pax/c']),
             ('cp -rt .pax a', ['a', '.pax/a']),
@@ -993,9 +993,11 @@ class TestWriteRules:
 
         assert isinstance(result.output, DeferredToolRequests)
 
-    async def test_windows_commands_match_backslash_paths(self) -> None:
+    @pytest.mark.parametrize(
+        'command', ['Set-Content .agents\\skills\\x\\SKILL.md x', 'Set-Content -LiteralPath:.agents/skills/x -Value x']
+    )
+    async def test_windows_commands_match_backslash_and_named_paths(self, command: str) -> None:
         rules = [PermissionRule('ask', writes=['.agents/skills/*'])]
-        command = 'Set-Content .agents\\skills\\x\\SKILL.md x'
         agent = _rules_agent(_calls(('run_command', {'command': command})), rules)
 
         result = await agent.run('go', workspace=Workspace(_WindowsBackend()))

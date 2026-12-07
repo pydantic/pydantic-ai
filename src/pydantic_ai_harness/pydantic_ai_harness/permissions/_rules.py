@@ -447,9 +447,9 @@ def shell_write_targets(command: str) -> list[str] | None:
             targets += [*operands, *_destinations(options, operands)]
         elif name in _WRITE_EVERY_OPERAND:
             targets += operands
-        else:
-            suffixes = [match[1] or match[2] or '' for arg in options if (match := _IN_PLACE_OPTION.fullmatch(arg))]
-            targets += [f'{operand}{suffix}' for suffix in {*suffixes} for operand in operands] if suffixes else []
+        elif in_place := [match for arg in options if (match := _IN_PLACE_OPTION.fullmatch(arg))]:
+            suffix = in_place[-1][1] or in_place[-1][2]
+            targets += [*operands, *(f'{operand}{suffix}' for operand in operands if suffix)]
     return targets
 
 
@@ -459,7 +459,8 @@ def _written(command: str | None, paths: Sequence[str], *, posix: bool) -> list[
         return list(paths)
     targets = shell_write_targets(command) if posix else None
     if targets is None:
-        targets = _loose([re.sub(r'[\'"\\]' if posix else r'[\'"`]', '', command)])
+        # PowerShell also passes a value as `-Name:value`.
+        targets = _loose([re.sub(r'[\'"\\]' if posix else r'[\'"`]|(?<!\w)-\w+:', '', command)])
         if _expands(command) and ('>' in command or not _WRITERS.isdisjoint(targets)):
             return None  # an expanded word may be the file written
     return None if any(_GLOB.search(target) for target in targets) else targets
