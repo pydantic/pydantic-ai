@@ -17,6 +17,7 @@ from pydantic_ai.messages import (
     BinaryImage,
     DocumentUrl,
     FilePart,
+    FileUrl,
     FinalResultEvent,
     ForceDownloadMode,
     FunctionToolCallEvent,
@@ -1518,6 +1519,139 @@ def test_sanitize_messages_keeps_uploaded_files_in_tool_return_parts_when_preser
     tool_return = request.parts[0]
     assert isinstance(tool_return, ToolReturnPart)
     assert tool_return.content == snapshot(['see file', {'kept': uploaded_file}])
+
+
+_PROVIDER_FILE_URLS = [
+    pytest.param('https://generativelanguage.googleapis.com/v1beta/files/abc123', id='files-v1beta'),
+    pytest.param('https://generativelanguage.googleapis.com/v1/files/abc123', id='files-v1'),
+    pytest.param('https://generativelanguage.googleapis.com/v1alpha/files/abc123', id='files-v1alpha'),
+    pytest.param('https://GENERATIVELANGUAGE.googleapis.com/v1beta/files/abc123', id='files-upper-host'),
+    pytest.param('HTTPS://generativelanguage.googleapis.com/v1beta/files/abc123', id='files-upper-scheme'),
+    pytest.param('http://generativelanguage.googleapis.com/v1beta/files/abc123', id='files-http'),
+    pytest.param('https://generativelanguage.googleapis.com./v1beta/files/abc123', id='files-trailing-dot'),
+    pytest.param('https://generativelanguage.googleapis.com:443/v1beta/files/abc123', id='files-port'),
+    pytest.param(' https://generativelanguage.googleapis.com/v1beta/files/abc123', id='files-leading-space'),
+    pytest.param('https:\\\\generativelanguage.googleapis.com\\v1beta\\files\\abc123', id='files-backslashes'),
+    pytest.param('files/abc123', id='bare-files-name'),
+    pytest.param('https://storage.googleapis.com/bucket/uploads/u1/report.pdf', id='storage-path-style'),
+    pytest.param('https://bucket.storage.googleapis.com/uploads/u1/report.pdf', id='storage-virtual-host'),
+    pytest.param('https://Storage.GoogleAPIs.com/bucket/report.pdf', id='storage-mixed-case'),
+    pytest.param('//storage.googleapis.com/bucket/report.pdf', id='schemeless-host'),
+    pytest.param('bucket/report.pdf', id='schemeless-path'),
+]
+"""File URLs some model passes on for its provider to resolve with the application's credentials."""
+
+_NON_HTTP_FILE_URLS = [
+    pytest.param('gs://bucket/report.pdf', id='gs'),
+    pytest.param('GS://bucket/report.pdf', id='gs-upper'),
+    pytest.param(' gs://bucket/report.pdf', id='gs-leading-space'),
+    pytest.param('s3://bucket/report.pdf', id='s3'),
+    pytest.param('file:///etc/passwd', id='file'),
+]
+
+_FILE_POSITIONS = ['user_prompt', 'tool_return', 'native_tool_return']
+
+
+def _history_with_file(position: str, item: DocumentUrl) -> list[ModelMessage]:
+    """A client history that carries `item` in a user prompt, or nested in a tool return or native tool return."""
+    last = ModelRequest(parts=[UserPromptPart(content='Next.')])
+    if position == 'user_prompt':
+        return [ModelRequest(parts=[UserPromptPart(content=['Summarize.', item])])]
+    if position == 'tool_return':
+        return [
+            ModelResponse(parts=[ToolCallPart(tool_name='read', tool_call_id='call-1')]),
+            ModelRequest(parts=[ToolReturnPart(tool_name='read', content={'files': [item]}, tool_call_id='call-1')]),
+            last,
+        ]
+    return [
+        ModelResponse(
+            parts=[
+                NativeToolCallPart(tool_name='read', tool_call_id='call-1', provider_name='google'),
+                NativeToolReturnPart(tool_name='read', content=[item], tool_call_id='call-1', provider_name='google'),
+            ]
+        ),
+        last,
+    ]
+
+
+def _file_urls(value: object) -> list[str]:
+    """The URL of every file URL in `value`, wherever it is nested."""
+    if isinstance(value, FileUrl):
+        return [value.url]
+    if isinstance(value, dict):
+        return [url for item in value.values() for url in _file_urls(item)]  # pyright: ignore[reportUnknownVariableType]
+    if isinstance(value, list | tuple):
+        return [url for item in value for url in _file_urls(item)]  # pyright: ignore[reportUnknownVariableType]
+    if isinstance(value, ModelRequest | ModelResponse):
+        return _file_urls(value.parts)
+    if isinstance(value, UserPromptPart | ToolReturnPart | NativeToolReturnPart):
+        return _file_urls(value.content)
+    return []
+
+
+@pytest.mark.parametrize('position', _FILE_POSITIONS)
+@pytest.mark.parametrize('url', _PROVIDER_FILE_URLS)
+def test_sanitize_messages_drops_provider_file_urls_by_default(url: str, position: str):
+    adapter = _make_dummy_adapter(_history_with_file(position, DocumentUrl(url, media_type='application/pdf')))
+
+    with pytest.warns(UserWarning, match=r'1 client-submitted file URL\(s\) naming a file the model provider'):
+        sanitized = adapter.sanitize_messages(adapter.messages)
+
+    assert _file_urls(sanitized) == []
+
+
+@pytest.mark.parametrize('position', _FILE_POSITIONS)
+@pytest.mark.parametrize('url', _PROVIDER_FILE_URLS)
+def test_sanitize_messages_keeps_provider_file_urls_with_preserve_file_data(url: str, position: str):
+    adapter = _make_dummy_adapter(
+        _history_with_file(position, DocumentUrl(url, media_type='application/pdf')), preserve_file_data=True
+    )
+
+    with warnings.catch_warnings():
+        warnings.simplefilter('error')
+        sanitized = adapter.sanitize_messages(adapter.messages)
+
+    assert _file_urls(sanitized) == [url]
+
+
+@pytest.mark.parametrize('position', _FILE_POSITIONS)
+@pytest.mark.parametrize('url', _NON_HTTP_FILE_URLS)
+def test_sanitize_messages_non_http_file_urls_follow_the_scheme_allowlist(url: str, position: str):
+    """A non-HTTP scheme stays governed by `allowed_file_url_schemes` alone: `preserve_file_data` doesn't admit it,
+    and allowing the scheme does."""
+    history = _history_with_file(position, DocumentUrl(url, media_type='application/pdf'))
+    scheme = url.strip().partition(':')[0].lower()
+
+    for preserve_file_data in (False, True):
+        adapter = _make_dummy_adapter(history, preserve_file_data=preserve_file_data)
+        with pytest.warns(UserWarning, match=rf"scheme\(s\) \['{scheme}'\] were dropped"):
+            assert _file_urls(adapter.sanitize_messages(adapter.messages)) == []
+
+    adapter = _make_dummy_adapter(history, allowed_file_url_schemes=frozenset({'http', 'https', scheme}))
+    with warnings.catch_warnings():
+        warnings.simplefilter('error')
+        assert _file_urls(adapter.sanitize_messages(adapter.messages)) == [url]
+
+
+@pytest.mark.parametrize('position', _FILE_POSITIONS)
+@pytest.mark.parametrize(
+    'url',
+    [
+        pytest.param('https://example.com/report.pdf', id='public'),
+        pytest.param('http://example.com/report.pdf', id='public-http'),
+        pytest.param('https://generativelanguage.googleapis.com.example.com/v1beta/files/abc123', id='lookalike-host'),
+        pytest.param('https://notstorage.googleapis.com.example.com/bucket/report.pdf', id='lookalike-storage'),
+        pytest.param('https://www.youtube.com/watch?v=lCdaVNyHtjU', id='youtube'),
+    ],
+)
+def test_sanitize_messages_keeps_public_file_urls(url: str, position: str):
+    adapter = _make_dummy_adapter(_history_with_file(position, DocumentUrl(url, media_type='application/pdf')))
+
+    with warnings.catch_warnings():
+        warnings.simplefilter('error')
+        sanitized = adapter.sanitize_messages(adapter.messages)
+
+    assert _file_urls(sanitized) == [url]
 
 
 def test_sanitize_messages_strips_dangling_tool_calls():

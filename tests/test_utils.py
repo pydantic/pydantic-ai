@@ -18,6 +18,7 @@ from pydantic_ai._utils import (
     check_object_json_schema,
     group_by_temporal,
     is_async_callable,
+    is_provider_file_url,
     merge_json_schema_defs,
     run_in_executor,
     strip_markdown_fences,
@@ -847,3 +848,31 @@ def test_validate_empty_kwargs_preserves_order():
     assert '`first`' in error_msg
     assert '`second`' in error_msg
     assert '`third`' in error_msg
+
+
+@pytest.mark.parametrize(
+    'url,expected',
+    [
+        pytest.param('https://generativelanguage.googleapis.com/v1beta/files/abc123', True, id='files-v1beta'),
+        pytest.param('https://generativelanguage.googleapis.com/v1/files/abc123', True, id='files-v1'),
+        pytest.param('https://GENERATIVELANGUAGE.googleapis.com/v1beta/files/abc123', True, id='files-upper-host'),
+        pytest.param('https://generativelanguage%2Egoogleapis.com/v1beta/files/abc123', True, id='files-encoded-dot'),
+        pytest.param('https://generativelanguage.googleapis.com./files/abc123', True, id='files-trailing-dot'),
+        pytest.param('https://user@generativelanguage.googleapis.com/files/abc123', True, id='files-userinfo'),
+        pytest.param('files/abc123', True, id='bare-files-name'),
+        pytest.param('https://storage.googleapis.com/bucket/key.pdf', True, id='storage'),
+        pytest.param('https://bucket.storage.googleapis.com/key.pdf', True, id='storage-subdomain'),
+        pytest.param('gs://bucket/key.pdf', True, id='gs'),
+        pytest.param('s3://bucket/key.pdf', True, id='s3'),
+        pytest.param('', True, id='empty'),
+        pytest.param('https:///files/abc123', True, id='no-host'),
+        pytest.param('https://example.com\\@generativelanguage.googleapis.com/files/abc123', True, id='backslash'),
+        pytest.param('https://[generativelanguage.googleapis.com/files/abc123', True, id='unparseable'),
+        pytest.param('https://example.com/report.pdf', False, id='public'),
+        pytest.param('http://example.com/report.pdf', False, id='public-http'),
+        pytest.param('https://generativelanguage.googleapis.com.example.com/files/abc123', False, id='lookalike'),
+        pytest.param('https://www.youtube.com/watch?v=lCdaVNyHtjU', False, id='youtube'),
+    ],
+)
+def test_is_provider_file_url(url: str, expected: bool):
+    assert is_provider_file_url(url) is expected
