@@ -54,6 +54,7 @@ from pydantic_ai_pax.runtime.permissions import (
     call_approval_question,
     decision,
     proposed_diff,
+    protected_paths,
     require_tool_approval,
     session_permissions,
 )
@@ -627,6 +628,13 @@ async def test_auto_asks_before_a_command_that_changes_paxs_settings(
     assert asked.person_only and asked.subject == command
     assert approval_question(asked).questions[0].question == f'{PROTECTED} Run this command?\n{command}'
     assert RAN == []
+
+
+def test_both_config_folder_names_are_protected_when_the_old_one_is_a_link(tmp_path: Path, config_home: Path) -> None:
+    """Pax uses a linked old folder, but would move to a new one the agent creates on the next start."""
+    config_home.parent.mkdir()
+    (config_home.parent / 'pydantic-clai2').symlink_to(tmp_path, target_is_directory=True)
+    assert {str(config_home), str(config_home.parent / 'pydantic-clai2')} <= set(protected_paths())
 
 
 async def test_reads_and_other_writes_run(tmp_path: Path, config_home: Path) -> None:

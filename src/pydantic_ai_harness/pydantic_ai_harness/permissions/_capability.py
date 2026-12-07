@@ -568,17 +568,12 @@ def marks_reviewer_approvals(ctx: RunContext[Any]) -> bool:
         while isinstance(capability, WrapperCapability):
             capability = capability.wrapped
         if isinstance(capability, Permissions):
-            found |= _holds_for_a_person(capability)
+            found |= bool(capability.protected_paths or capability.protected_commands)
 
     # A run always has one; only a context built by hand, as for calling the reviewer directly, has none.
     if ctx.root_capability is not None:  # pragma: no branch
         ctx.root_capability.apply(visit)
     return found
-
-
-def _holds_for_a_person(permissions: Permissions[Any]) -> bool:
-    """Whether `permissions` can hold a call that only a person may approve."""
-    return bool(permissions.protected_paths or permissions.protected_commands)
 
 
 def reviewed_approval_metadata() -> dict[str, Any]:

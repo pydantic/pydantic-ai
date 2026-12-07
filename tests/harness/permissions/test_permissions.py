@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import glob
 import importlib.util
 import re
 from collections.abc import Callable, Mapping, Sequence
@@ -1679,6 +1680,17 @@ class TestProtectedCommandWords:
     async def test_a_word_with_many_wildcards_counts_as_protected_quickly(self) -> None:
         commands = ['cat a' + '*' * 65 + 'a > out', 'cat a' + '*' * 64 + 'a > out']
         assert await _held(*map(_command, commands)) == commands[:1]
+
+    async def test_a_quoted_bracket_is_matched_as_written(self) -> None:
+        """Quoted, `[work]` is literal to the shell, so it names the protected folder as written, not as a pattern."""
+        commands = ["cp x '/repo/[work]/config.db'", "cp x '/repo/[other]/config.db'"]
+        assert await _held(*map(_command, commands), paths=[glob.escape('/repo/[work]/config.db')]) == commands[:1]
+
+    async def test_a_command_whose_words_expand_too_far_counts_as_protected_quickly(self) -> None:
+        braces = ''.join('{' + ','.join(f'{letter * 60}{i}' for i in range(8)) + '}' for letter in 'xy')
+        word = f'-abcdefghijklmnop{braces}' + 'z' * 3000
+        command = f'cp {word} {word}x out'
+        assert await _held(_command(command), _command('cp a b')) == [command]
 
     async def test_a_word_with_many_brackets_counts_as_protected_quickly(self) -> None:
         """Each `[` that doesn't close is read to the word's end, so past the wildcard limit the word isn't read."""
