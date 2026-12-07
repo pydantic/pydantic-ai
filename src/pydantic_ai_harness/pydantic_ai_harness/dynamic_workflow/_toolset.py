@@ -51,7 +51,7 @@ except ImportError as _import_error:  # pragma: no cover
         'Install it with: uv add "pydantic-ai-harness[dynamic-workflow]"'
     ) from _import_error
 
-from pydantic_ai_harness._durable import runs_units_by_start_order
+from pydantic_ai_harness._durable import start_order_engine_spec
 from pydantic_ai_harness._monty_exec import (
     DispatchFn,
     MontyExecutor,
@@ -1060,7 +1060,7 @@ class DynamicWorkflowToolset(AbstractToolset[AgentDepsT]):
         # Without Lambda's branches, an engine that identifies steps by start order could replay one concurrent
         # sub-agent's results into another call.
         sequential = branches is None and any(
-            runs_units_by_start_order(BaseDurabilityCapability.from_agent(w.agent)) for w in self._by_name.values()
+            start_order_engine_spec(w.agent) is not None for w in self._by_name.values()
         )
         scheduled_dispatch, flush = self._schedule(ctx, dispatch, branches, sequential=sequential)
         limits = _resolve_resource_limits(self.resource_limits)

@@ -82,7 +82,7 @@ def _foreground_reason(ctx: RunContext[Any]) -> str | None:
             'this run executes tools sequentially (parallel execution mode `sequential`, which a durable engine such '
             'as AWS Lambda, Absurd or pgtask sets)'
         )
-    if (spec := start_order_engine_spec(ctx)) is not None:
+    if (spec := start_order_engine_spec(ctx.agent)) is not None:
         unit = spec.durable_unit_noun
         return (
             f'{spec.engine_name} identifies each recorded {unit} by the order it starts in, so on recovery a '
