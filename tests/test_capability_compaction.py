@@ -239,8 +239,12 @@ async def test_tool_requests_compaction_of_the_next_request():
     assert [type(part).__name__ for message in seen[2] for part in message.parts] == snapshot(
         ['CompactionPart', 'ToolCallPart', 'ToolReturnPart', 'ToolCallPart', 'ToolReturnPart']
     )
+    # The response it kept measured the history before the compaction, which the summary's request records.
     assert markers(result.all_messages()) == [
-        ModelRequest(parts=[CompactionPart(content='summarize for primary')], metadata=MARKER)
+        ModelRequest(
+            parts=[CompactionPart(content='summarize for primary')],
+            metadata={'__pydantic_ai__': {'compaction_marker': True, 'compaction_kept_responses': 1}},
+        )
     ]
     # The compaction is billed, but it isn't a request step.
     assert result.usage.requests == 3
@@ -982,7 +986,8 @@ RESUMED_RUN_COMPACTION_NEW_MESSAGES: dict[int, list[ModelMessage]] = {
     2: snapshot(
         [
             ModelRequest(
-                parts=[CompactionPart(content='summary')], metadata={'__pydantic_ai__': {'compaction_marker': True}}
+                parts=[CompactionPart(content='summary')],
+                metadata={'__pydantic_ai__': {'compaction_marker': True, 'compaction_kept_responses': 1}},
             ),
             ModelResponse(
                 parts=[ToolCallPart(tool_name='my_tool', args={}, tool_call_id='call_1')],
@@ -1055,7 +1060,8 @@ RESUMED_RUN_COMPACTION_NEW_MESSAGES: dict[int, list[ModelMessage]] = {
                 conversation_id=IsStr(),
             ),
             ModelRequest(
-                parts=[CompactionPart(content='summary')], metadata={'__pydantic_ai__': {'compaction_marker': True}}
+                parts=[CompactionPart(content='summary')],
+                metadata={'__pydantic_ai__': {'compaction_marker': True, 'compaction_kept_responses': 1}},
             ),
             ModelResponse(
                 parts=[ToolCallPart(tool_name='my_tool', args={}, tool_call_id='call_2')],
