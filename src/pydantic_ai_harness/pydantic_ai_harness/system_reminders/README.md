@@ -206,6 +206,7 @@ Each kind of text this capability sends the model has a default authority, set b
 |---|---|---|
 | Static `Reminder` content, a `str` a dynamic reminder returns, and `GoalReanchor` text | You, or the library's fixed wording | In the application's voice, as operator text |
 | An `LLMReminder`'s generated text | The reminder model | Data on the user channel, framed as written by the reminder model (authority `'none'`) |
+| The note ahead of an `LLMReminder`'s generated text | The library's fixed wording | In the application's voice, as operator text |
 
 There's no option to raise a kind's authority. A capability's own `authority` (set with `with_authority()`) lowers its operator-voice text, so it reaches the model as data instead. [Trajectory Judge](../trajectory_judge/#authority-by-kind-of-text) covers the judge's text.
 
