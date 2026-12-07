@@ -14,6 +14,7 @@ from pathlib import Path
 import acp
 from acp import schema
 from anyio import CancelScope, to_thread
+from pydantic import JsonValue
 from rich.console import Console
 
 from pydantic_ai import RunContext
@@ -388,6 +389,45 @@ async def _close_all_sessions(
             sessions.clear()
 
 
+def _saved_global_file_paths(store: SettingsStore) -> tuple[str, ...]:
+    """Saved user-global instruction paths for `pax acp --stock`, honoring `/set` and saved `repo_context` opt-outs."""
+    for plugin in store.plugins():
+        if plugin.id == 'repo_context' and (not plugin.enabled or plugin.settings.get('global_files') is False):
+            return ()
+    return tuple(store.load().repo_context_global_file_paths)
+
+
+@asynccontextmanager
+async def _open_stock_acp_agent(
+    *,
+    workspace: Path,
+    model: Model | str | None,
+    store: SettingsStore,
+    usage_limits: UsageLimits,
+    name: str,
+    version: str,
+    advertised: tuple[str, ...] | None,
+) -> AsyncGenerator[PaxACPAgent]:
+    global_file_paths = await to_thread.run_sync(_saved_global_file_paths, store)
+    acp_settings: dict[str, JsonValue] = {'repo_context.global_file_paths': [*global_file_paths]}
+    async with open_configured_stock_agent(
+        workspace=workspace,
+        model=model,
+        capabilities=[Permissions[None]('read-only')],
+        plugin_settings={'coder': {'sub_agents': False}, 'repo_context': {'global_files': bool(global_file_paths)}},
+        setting=acp_settings.__getitem__,
+    ) as agent:
+        yield PaxACPAgent(
+            agent,
+            name=name,
+            version=version,
+            session_config=lambda session: _session_config(session, store=store, global_file_paths=global_file_paths),
+            prompt_capabilities=_PROMPT_CAPABILITIES,
+            models=advertised,
+            usage_limits=usage_limits,
+        )
+
+
 @asynccontextmanager
 async def open_acp_agent(
     *,
@@ -419,21 +459,16 @@ async def open_acp_agent(
     if stock:
         if launch_plugins:
             raise ValueError('--stock cannot be combined with launch_plugins')
-        async with open_configured_stock_agent(
+        async with _open_stock_acp_agent(
             workspace=workspace,
             model=model,
-            capabilities=[Permissions[None]('read-only')],
-            plugin_settings={'coder': {'sub_agents': False}},
-        ) as agent:
-            yield PaxACPAgent(
-                agent,
-                name=name,
-                version=version,
-                session_config=lambda session: _session_config(session, store=store),
-                prompt_capabilities=_PROMPT_CAPABILITIES,
-                models=advertised,
-                usage_limits=usage_limits,
-            )
+            store=store,
+            usage_limits=usage_limits,
+            name=name,
+            version=version,
+            advertised=advertised,
+        ) as adapter:
+            yield adapter
         return
 
     _validate_launch_plugins(launch_plugins)

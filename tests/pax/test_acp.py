@@ -1529,7 +1529,8 @@ async def test_coding_tools_present_as_execute_and_search_cards(tmp_path: Path) 
     }
 
 
-async def test_untrusted_acp_session_still_loads_user_global_instructions(tmp_path: Path) -> None:
+@pytest.mark.parametrize('stock', [False, True])
+async def test_untrusted_acp_session_still_loads_user_global_instructions(tmp_path: Path, stock: bool) -> None:
     """An untrusted ACP folder loads saved `repo_context.global_file_paths` as operator instructions, not repo `AGENTS.md`."""
     claude = Path.home() / '.claude' / 'CLAUDE.md'
     claude.parent.mkdir(parents=True, exist_ok=True)
@@ -1549,7 +1550,11 @@ async def test_untrusted_acp_session_still_loads_user_global_instructions(tmp_pa
             yield 'done'
 
         async with open_acp_agent(
-            workspace=tmp_path, model=FunctionModel(stream_function=stream), store=store, usage_limits=UsageLimits()
+            workspace=tmp_path,
+            model=FunctionModel(stream_function=stream),
+            store=store,
+            usage_limits=UsageLimits(),
+            stock=stock,
         ) as adapter:
             async with wire_agent(adapter, ApprovingClient()) as (conn, _client):
                 await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
