@@ -1452,9 +1452,10 @@ def _read_score(read: _ReadAnswers, name: str, prop: dict[str, Any], answer: Sco
     lowest = min(options or {0: None})
     if prop.get('type') == 'number' and _marked_rubric(prop, options):
         # A rubric typed `float` is the position itself, so there is no nearest level to round to. It is
-        # still kept between the lowest and highest level, which the field is validated against: a score
-        # worked out from probabilities that sum to a hair over 1 can land just past the top.
-        _set(read.args, name, lowest + min(max(answer.score, 0), max(answer.probabilities)))
+        # still kept at or under the highest level, like a rounded score: one worked out from probabilities
+        # that sum to a hair over 1 can land just past the top. A score under the lowest level is not noise,
+        # so it is left for the field's own bounds to refuse.
+        _set(read.args, name, lowest + min(answer.score, max(answer.probabilities)))
     else:
         _set(read.args, name, lowest + min(int(answer.score + 0.5), max(answer.probabilities)))
     read.confidence[name] = read.by_question[name] = answer.confidence

@@ -1531,6 +1531,11 @@ class OneBasedPositionReview(BaseModel):
 
 
 async def test_a_float_rubric_is_the_unrounded_position(allow_model_requests: None):
+    """A rubric typed `float` is filled with the scored position, counted from its lowest level.
+
+    Not a VCR test: `DecisionModel` builds its questions locally and the in-memory backend makes no HTTP request, so
+    there is no provider exchange to record.
+    """
     model = ScoringDecisionModel()
     zero_based = await Agent(model, output_type=PositionReview).run('Triage this.')
     one_based = await Agent(model, output_type=OneBasedPositionReview).run('Triage this.')
@@ -1573,6 +1578,26 @@ async def test_a_float_rubric_position_stays_within_its_levels(allow_model_reque
     assert result.response.provider_details['scores'] == {'impact': 3 + 4e-16}
 
 
+class UndershootingDecisionModel(InMemoryDecisionModel):
+    """Scores every rubric below its lowest level, which no probabilities over its levels can give."""
+
+    async def decide(self, request: DecisionRequest, model_settings: DecisionModelSettings) -> DecisionResponse:
+        response = await super().decide(request, model_settings)
+        for name, question in request.questions.items():
+            if isinstance(question, ScoreQuestion):  # pragma: no branch
+                response.answers[name] = ScoreAnswer(score=-1000, confidence=0.9, probabilities={0: 1.0})
+        return response
+
+
+async def test_a_float_rubric_score_under_its_lowest_level_is_refused(allow_model_requests: None):
+    """A score under the lowest level is a broken answer, not noise to clamp into a valid position.
+
+    Not a VCR test: no provider can be made to send a malformed score on demand.
+    """
+    with pytest.raises(UnexpectedModelBehavior):
+        await Agent(UndershootingDecisionModel(), output_type=OneBasedPositionReview).run('Triage this.')
+
+
 async def test_an_unmarked_number_field_is_still_rounded_to_a_level(allow_model_requests: None):
     """Only a marked rubric gives the position: an inferred one keeps today's nearest level until it is a pick-one.
 
@@ -1598,6 +1623,12 @@ async def test_an_unmarked_number_field_is_still_rounded_to_a_level(allow_model_
 
 
 async def test_a_float_probability_is_still_a_probability(allow_model_requests: None):
+    """A bounded `float` without described levels is not a rubric, so it is asked as before.
+
+    Not a VCR test: `DecisionModel` builds its questions locally and the in-memory backend makes no HTTP request, so
+    there is no provider exchange to record.
+    """
+
     class Review(BaseModel):
         likely: Annotated[float, Field(ge=0, le=1, description='How likely?')]
 
@@ -1607,6 +1638,12 @@ async def test_a_float_probability_is_still_a_probability(allow_model_requests: 
 
 
 async def test_an_optional_float_rubric_is_refused(allow_model_requests: None):
+    """A `float` rubric that may be `None` is refused, like an optional `int` rubric.
+
+    Not a VCR test: `DecisionModel` builds its questions locally and the in-memory backend makes no HTTP request, so
+    there is no provider exchange to record.
+    """
+
     class Review(BaseModel):
         impact: Annotated[float, OneBasedImpact] | None
 
@@ -1615,6 +1652,12 @@ async def test_an_optional_float_rubric_is_refused(allow_model_requests: None):
 
 
 async def test_a_float_rubric_over_the_score_limit_is_refused(allow_model_requests: None):
+    """A `float` rubric with more levels than the model can score is refused rather than asked as a pick-one.
+
+    Not a VCR test: `DecisionModel` builds its questions locally and the in-memory backend makes no HTTP request, so
+    there is no provider exchange to record.
+    """
+
     class Review(BaseModel):
         impact: Annotated[float, Rubric([str(n) for n in range(11)])]
 
