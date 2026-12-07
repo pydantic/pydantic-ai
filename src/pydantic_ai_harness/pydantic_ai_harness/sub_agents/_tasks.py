@@ -263,12 +263,23 @@ CANCELLED_ANSWER = 'No answer: this task is being cancelled. Stop working on it.
 """What `ask_parent` returns to a task that was asked to stop while it waits for an answer."""
 
 
-@dataclass(kw_only=True)
-class _Tracked:
-    """A task's worker as in-flight work of the run that delegated it."""
+@dataclass(kw_only=True, frozen=True)
+class _Tracker:
+    """The in-flight registry of a run that tracks a task, and whether the task outlives that run."""
 
     registry: InFlightRegistry
     detach: bool
+
+    @staticmethod
+    def of(in_flight: InFlightRegistry | None, detach: bool) -> _Tracker | None:
+        return None if in_flight is None else _Tracker(registry=in_flight, detach=detach)
+
+
+@dataclass(kw_only=True)
+class _Tracked:
+    """A task's worker as in-flight work of a run."""
+
+    tracker: _Tracker
     work: InFlightWork[None]
 
 
@@ -278,6 +289,8 @@ class _Question:
     text: str
     answer: asyncio.Future[str]
     queued: bool = False
+    tracker: _Tracker | None = None
+    """Tracks the task once answered, for the run that answered it."""
 
 
 def _question_part(record: DelegationTask, question: _Question) -> TaskQuestionPart:
@@ -862,7 +875,7 @@ class DelegationTasks:
         worker.add_done_callback(lambda _: self._wake())
         self._workers[record.id] = worker
         worker.add_done_callback(lambda _: self._untrack(record.id, worker))
-        self._track(in_flight, record, detach=detach)
+        self._track(_Tracker.of(in_flight, detach), record)
         if background:
             return self._receipt(record)
         waiter = asyncio.create_task(release.wait(), name=f'delegate-wait-{record.id}')
@@ -887,39 +900,48 @@ class DelegationTasks:
             with anyio.move_on_after(5, shield=True):
                 await asyncio.gather(waiter, return_exceptions=True)
 
-    def _track(self, in_flight: InFlightRegistry | None, record: DelegationTask, *, detach: bool) -> None:
-        """Track `record`'s worker in `in_flight`, if given, unless the run that owns it has ended."""
-        if in_flight is None:
+    def _track(self, tracker: _Tracker | None, record: DelegationTask) -> None:
+        """Track `record`'s worker with `tracker`, if given, unless its run has ended."""
+        if tracker is None:
             return
-        worker = self._workers[record.id]
 
         def cancel() -> None:
             # A worker whose run ended is saving its record, which a cancellation would cut short.
             if record.status == 'running':
-                worker.cancel()
+                self._stop(record.id)
 
         try:
-            work = in_flight.register(
+            work = tracker.registry.register(
                 kind='delegation',
                 name=record.agent_name,
                 id=record.id,
-                on_end='detach' if detach else 'drain',
+                on_end='detach' if tracker.detach else 'drain',
                 cancel=cancel,
             )
         except UserError:
             return
-        self._tracked[record.id] = _Tracked(registry=in_flight, detach=detach, work=work)
+        self._tracked[record.id] = _Tracked(tracker=tracker, work=work)
 
     def _untrack(self, task_id: str, worker: asyncio.Task[str] | None = None) -> _Tracked | None:
-        """Settle the task's in-flight work, as cancelled if its finished `worker` was."""
+        """Settle the task's in-flight work, as its finished `worker` ended, or as succeeded without one."""
         tracked = self._tracked.pop(task_id, None)
         if tracked is None:
             return None
-        if worker is not None and (worker.cancelled() or self.records[task_id].outcome == 'cancelled'):
+        record = self.records[task_id]
+        if worker is not None and (worker.cancelled() or record.outcome == 'cancelled'):
             tracked.work.cancel()
         else:
-            tracked.registry.settle(tracked.work, error=None if worker is None else worker.exception())
+            error = RuntimeError(record.output) if worker is not None and record.outcome == 'failed' else None
+            tracked.tracker.registry.settle(tracked.work, error=error)
         return tracked
+
+    def _stop(self, task_id: str) -> asyncio.Task[str] | None:
+        """Cancel the task's worker once, so a later stop doesn't interrupt its cleanup; return the worker."""
+        worker = self._workers.get(task_id)
+        if worker is not None and not worker.done() and task_id not in self._stopping:
+            self._stopping.add(task_id)
+            worker.cancel()
+        return worker
 
     def _prepare_record(
         self,
@@ -1047,10 +1069,7 @@ class DelegationTasks:
         record = self.records[task_id]
         if user:
             record.user_stopped = True
-        worker = self._workers.get(task_id)
-        if worker is not None and not worker.done() and task_id not in self._stopping:
-            self._stopping.add(task_id)
-            worker.cancel()
+        worker = self._stop(task_id)
         for child in tuple(self.records.values()):
             if child.parent_id == task_id:
                 await self.cancel(child.id, user=user)
@@ -1345,14 +1364,25 @@ class DelegationTasks:
             record.pending_question = None
             if self._questions.get(task_id) is pending:
                 del self._questions[task_id]
-            if tracked is not None:
-                self._track(tracked.registry, record, detach=tracked.detach)
+            self._track(pending.tracker or (tracked and tracked.tracker), record)
 
-    def answer(self, task_id: str, *, question_id: str, answer: str) -> bool:
-        """Answer the question a child is waiting on. `False` if it is not waiting on `question_id`."""
+    def answer(
+        self,
+        task_id: str,
+        *,
+        question_id: str,
+        answer: str,
+        in_flight: InFlightRegistry | None = None,
+        detach: bool = False,
+    ) -> bool:
+        """Answer the question a child is waiting on. `False` if it is not waiting on `question_id`.
+
+        `in_flight`, the answering run's registry, tracks the child from then on, as `delegate` does.
+        """
         question = self._questions.get(task_id)
         if question is None or question.question_id != question_id or question.answer.done():
             return False
+        question.tracker = _Tracker.of(in_flight, detach)
         question.answer.set_result(answer)
         return True
 

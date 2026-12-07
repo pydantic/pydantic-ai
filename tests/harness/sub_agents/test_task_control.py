@@ -2254,6 +2254,76 @@ class TestInFlight:
         [work] = recorder.works
         assert (work.name, work.state) == ('inner', 'cancelled')
 
+    async def test_a_failed_task_settles_as_failed(self) -> None:
+        def fail(messages: list[ModelMessage]) -> ModelResponse:
+            raise RuntimeError('boom')
+
+        recorder = InFlightRecorder()
+        parent = Agent(
+            scripted(call('delegate_task', agent_name='researcher', task='Fail.'), echo_last_return),
+            capabilities=[controlled(researcher(Agent(scripted(fail)))), recorder],
+        )
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            result = await parent.run('Go.')
+        assert result.output.endswith('(failed):\nRuntimeError: boom')
+        [work] = recorder.works
+        assert work.state == 'failed'
+        with pytest.raises(RuntimeError, match='boom'):
+            await work.result()
+
+    async def test_an_answered_task_is_tracked_again(self) -> None:
+        asker = Agent(
+            scripted(call('ask_parent', question='Which?'), lambda messages: text(tool_returns(messages)[-1]))
+        )
+        recorder = InFlightRecorder()
+
+        def answer(messages: list[ModelMessage]) -> ModelResponse:
+            return call('answer_task', task_id=task_id_in(tool_returns(messages)[-1]), answer='this')
+
+        parent = Agent(
+            scripted(
+                call('delegate_task', agent_name='researcher', task='Look.'), answer, text('Answered.'), text('Done.')
+            ),
+            capabilities=[controlled(researcher(asker)), recorder],
+        )
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            result = await parent.run('Go.')
+        assert '">this</task_output>' in task_texts(result.all_messages())[-1]
+        asked, answered = recorder.works
+        assert asked.id == answered.id
+        assert (asked.state, answered.state) == ('succeeded', 'succeeded')
+
+    async def test_a_task_answered_after_its_run_ended_is_not_tracked_again(self) -> None:
+        asker = Agent(
+            scripted(call('ask_parent', question='Which?'), lambda messages: text(tool_returns(messages)[-1]))
+        )
+        recorder = InFlightRecorder()
+        asked, settled = anyio.Event(), anyio.Event()
+
+        async def observe(event: DelegationTaskEvent) -> None:
+            if event.task.pending_question is not None:
+                asked.set()
+            if event.task.status == 'finished':
+                settled.set()
+
+        parent = Agent(
+            scripted(call('delegate_task', agent_name='researcher', task='Ask.', background=True), text('Waiting.')),
+            capabilities=[controlled(researcher(asker)), recorder],
+        )
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            async with DelegationTasks(observer=observe).opened() as owner:
+                with owner.bind():
+                    await parent.run('Go.', conversation_id='session')
+                await asked.wait()
+                [record] = owner.records.values()
+                pending = owner.pending_question(record.id)
+                assert pending is not None
+                assert owner.answer(record.id, question_id=pending[0], answer='this')
+                await settled.wait()
+        assert (record.outcome, record.output) == ('ok', 'this')
+        [work] = recorder.works
+        assert work.state == 'succeeded'
+
     async def test_a_question_left_unanswered_does_not_keep_the_run_waiting(self) -> None:
         asker = Agent(scripted(call('ask_parent', question='Which?'), text('unreachable')))
         recorder = InFlightRecorder()

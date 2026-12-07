@@ -420,22 +420,22 @@ def _local_abilities(ctx: RunContext[AgentDepsT], sub_agent: SubAgent[AgentDepsT
 
 
 def _in_flight(
-    ctx: RunContext[Any], owner: DelegationTasks, background: bool
+    ctx: RunContext[Any], owner: DelegationTasks, background: bool = False
 ) -> tuple[bool, InFlightRegistry | None, bool]:
-    """`background`, the run's in-flight registry, and whether the delegation outlives the run.
+    """`background`, the run's in-flight registry, and whether the delegations it tracks outlive the run.
 
     Only a top-level run of the application that bound `owner` leaves its delegations running. A durable run without
     a registry, as on DBOS until https://github.com/pydantic/pydantic-ai/issues/14500, can't wait for a background
     delegation, so it runs it in the foreground.
     """
     try:
-        in_flight = ctx.in_flight
+        registry = ctx.in_flight
     except UserError as error:
         if background and ctx.in_durable_context:
             warnings.warn(f'`SubAgents` runs a background delegation in the foreground: {error}', stacklevel=2)
             background = False
         return background, None, False
-    return background, in_flight, not run_owned(owner) and DelegationTasks.child_id() is None
+    return background, registry, not run_owned(owner) and DelegationTasks.child_id() is None
 
 
 def _new_task_id(ctx: RunContext[Any], owner: DelegationTasks) -> str:
@@ -1430,7 +1430,8 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
         )
         if event.vetoed:
             return _vetoed_reply('The answer was not sent', event)
-        if not owner.answer(task_id, question_id=question[0], answer=event.answer):
+        _, in_flight, detach = _in_flight(ctx, owner)
+        if not owner.answer(task_id, question_id=question[0], answer=event.answer, in_flight=in_flight, detach=detach):
             return f'Task {task_id} is no longer waiting for that answer.'
         return f'Answer sent to task {task_id}.'
 
