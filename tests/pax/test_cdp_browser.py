@@ -500,6 +500,8 @@ def test_settings_menu_edits_and_resets_every_field() -> None:
     for row in rows.values():
         source.reset(row)
     assert source.settings == CDPBrowserSettings()
+    assert 'needs a profile directory' in source.apply(rows['keep_open'], 'true')
+    assert source.settings == CDPBrowserSettings()
 
 
 @pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)

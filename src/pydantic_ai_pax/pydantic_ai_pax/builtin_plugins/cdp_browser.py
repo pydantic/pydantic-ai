@@ -400,18 +400,21 @@ class CDPBrowserSource(Generic[DepsT]):
         return None
 
     def apply(self, row: FieldRow, raw: str) -> str:
-        self.save(self._updated(row, raw))
-        return f'Saved {row.label}.'
+        return self._save(lambda: self._updated(row, raw), f'Saved {row.label}.')
 
     def reset(self, row: FieldRow) -> str:
         data = self.settings.model_dump(mode='json')
         del data[row.key]
+        return self._save(lambda: CDPBrowserSettings.model_validate(data), f'Reset {row.label}.')
+
+    def _save(self, build: Callable[[], CDPBrowserSettings], message: str) -> str:
+        """Save what `build` returns and return `message`, or return its validation error, saving nothing."""
         try:
-            settings = CDPBrowserSettings.model_validate(data)
+            settings = build()
         except ValidationError as exc:
             return first_error(exc)
         self.save(settings)
-        return f'Reset {row.label}.'
+        return message
 
     def save(self, settings: CDPBrowserSettings) -> None:
         self._host.save_settings(settings)
