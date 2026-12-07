@@ -1637,6 +1637,8 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
             and tool_def.kind == 'function'
             and not tool_def.sequential
         ]
+        # A response's calls replace the previous response's, whether or not those ran.
+        self._dispatched_tool_calls[ctx.run_id] = {}
         if len(concurrent) > 1:
             for call, tool_def in concurrent:
                 if not self._has_own_units(tool_def):

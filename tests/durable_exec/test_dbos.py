@@ -4125,7 +4125,13 @@ async def test_dbos_parallel_immediate_events_keep_emission_step_order(dbos: DBO
     assert [step_id for _, step_id in handled] == [7, 8]
     assert observed == ['A', 'B']
     steps = await dbos.list_workflow_steps_async(workflow_id)
+    # Each tool call runs in a workflow of its own, whose recorded result doesn't carry an immediate event, so `second`,
+    # which waits for `first`'s live event, can only replay alongside a `first` that runs again: fork up to `first`'s
+    # step.
+    first_unit = next(step['function_id'] for step in steps if step['function_name'].endswith('__concurrent_unit'))
     for step in steps:
+        if step['function_id'] > first_unit:
+            break
         first_emitted = asyncio.Event()
         second_listener_finished = asyncio.Event()
         observed.clear()
@@ -9156,9 +9162,12 @@ async def test_dbos_function_toolset_defaults_on_tool_instances_recover(
     patched_id = await start_and_crash()
 
     assert await recorded_steps(unpatched_id) == unpatched_steps[:-1]
+    # Calls that can run alongside each other probe for their own workflows, though deferred tools then don't run.
+    concurrent_units = ['DBOS.patch-pydantic_ai:concurrent_units'] if flag == 'defer_loading' else []
     assert await recorded_steps(patched_id) == [
         'DBOS.patch-pydantic_ai:function_toolset_defaults_on_tool_instances',
         *patched_steps[:-1],
+        *concurrent_units,
     ]
 
     await asyncio.sleep(0.01)
@@ -9167,7 +9176,8 @@ async def test_dbos_function_toolset_defaults_on_tool_instances_recover(
         result = await handle.get_result()
         assert (result if isinstance(result, str) else result.output) == 'done'
     assert await recorded_steps(unpatched_id) == unpatched_steps
-    assert (await recorded_steps(patched_id))[1:] == patched_steps
+    recovered = await recorded_steps(patched_id)
+    assert [step for step in recovered[1:] if step not in concurrent_units] == patched_steps
 
 
 _per_run_toolset_dbos_agent = DBOSAgent(  # pyright: ignore[reportDeprecated]

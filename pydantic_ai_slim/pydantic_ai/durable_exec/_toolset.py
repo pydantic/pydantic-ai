@@ -808,6 +808,23 @@ def guard_run_context(ctx: RunContext[AgentDepsT], *, unit_noun: str, container_
     )
 
 
+_GUARDED_FIELDS = ('pending_messages', '_compaction_requests', '_cancellation')
+
+
+@contextmanager
+def guarding_run_context(ctx: RunContext[Any], *, unit_noun: str, container_noun: str) -> Generator[None]:
+    """Guard `ctx` itself as `guard_run_context` guards a copy, for a tool call's own context that its unit can't swap."""
+    guarded = guard_run_context(ctx, unit_noun=unit_noun, container_noun=container_noun)
+    saved = {name: getattr(ctx, name) for name in _GUARDED_FIELDS}
+    for name in _GUARDED_FIELDS:
+        setattr(ctx, name, getattr(guarded, name))
+    try:
+        yield
+    finally:
+        for name, value in saved.items():
+            setattr(ctx, name, value)
+
+
 def unwrap_recorded_tool_call_result(result: Any) -> Any:
     """Unwrap a durably-recorded tool result, passing raw pre-wrapper values through.
 

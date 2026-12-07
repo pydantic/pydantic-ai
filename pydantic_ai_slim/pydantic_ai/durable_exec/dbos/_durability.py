@@ -43,6 +43,7 @@ from pydantic_ai.durable_exec._run_context import DurableRunContext
 from pydantic_ai.durable_exec._toolset import (
     CallToolResult,
     DurableFunctionToolset,
+    guarding_run_context,
     holds_tool_instance_defaults,
     record_tool_call_result,
 )
@@ -551,10 +552,15 @@ class DBOSDurability(BaseDurabilityCapability[AgentDepsT]):
         if not units_enabled():
             return run
 
+        async def record(body: Callable[[], Awaitable[Any]]) -> CallToolResult:
+            with guarding_run_context(ctx, unit_noun='tool call workflow', container_noun='workflow'):
+                return await record_tool_call_result(body())
+
         async def run_tool_call(body: Callable[[], Awaitable[Any]]) -> Any:
-            # The unit's workflow records the tool call's result, with what it enqueued and emitted, in DBOS's pickle.
+            # The unit's workflow records the tool call's result, with what it enqueued and emitted, so a replay of
+            # the unit re-applies them as a step's would.
             with unit_bodies_run_here() as run_here:
-                payload = await run(lambda: record_tool_call_result(body()))
+                payload = await run(partial(record, body))
             return await self._recorded_tool_result(payload, ctx, run_here=run_here)
 
         return run_tool_call
