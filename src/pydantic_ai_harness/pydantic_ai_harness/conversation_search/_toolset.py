@@ -22,6 +22,7 @@ from collections import Counter
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal, assert_never
 
+import anyio.to_thread
 from pydantic import TypeAdapter
 from pydantic_core import ErrorDetails
 
@@ -346,6 +347,26 @@ def _sections(runs: list[RunRecord], run_keys: list[list[tuple[str, str]]], limi
     return sections, total
 
 
+def _indexed(history: list[ModelMessage]) -> list[IndexedMessage]:
+    """A run's record as the index stores it."""
+    indexed: list[IndexedMessage] = []
+    for message in history:
+        lines = _message_lines(message)
+        text = _render(lines, None)
+        words = tokenize(text)
+        indexed.append(
+            IndexedMessage(
+                hash=message_hash(message),
+                deltas=_delta_keys(message),
+                words=' '.join(words),
+                length=len(words),
+                text=text,
+                layout=_layout(lines),
+            )
+        )
+    return indexed
+
+
 class _Corpus(ABC):
     """The messages one search ranks: the newest `max_scanned_messages` in scope, inherited history left out."""
 
@@ -544,7 +565,8 @@ class ConversationSearchToolset(FunctionToolset[AgentDepsT]):
             conversation_id = ctx.conversation_id
 
         runs = await self._scoped_runs(run_id, conversation_id)
-        if self._index is not None:
+        # SQLite before 3.42 cuts a JSON string at a NUL, which would let one run id select another's rows.
+        if self._index is not None and not any('\x00' in run.run_id for run in runs):
             try:
                 return await self._search_index(self._index, runs, query, run_id, conversation_id)
             except (Fts5Unavailable, sqlite3.DatabaseError) as exc:
@@ -591,22 +613,8 @@ class ConversationSearchToolset(FunctionToolset[AgentDepsT]):
         )
 
     async def _indexed_messages(self, run_id: str) -> list[IndexedMessage]:
-        indexed: list[IndexedMessage] = []
-        for message in await self._source.run_history(run_id=run_id):
-            lines = _message_lines(message)
-            text = _render(lines, None)
-            words = tokenize(text)
-            indexed.append(
-                IndexedMessage(
-                    hash=message_hash(message),
-                    deltas=_delta_keys(message),
-                    words=' '.join(words),
-                    length=len(words),
-                    text=text,
-                    layout=_layout(lines),
-                )
-            )
-        return indexed
+        # Rendering a long run is CPU work, so it runs off the event loop.
+        return await anyio.to_thread.run_sync(_indexed, await self._source.run_history(run_id=run_id))
 
     def _answer(self, corpus: _Corpus, query: str, run_id: str | None, conversation_id: str | None) -> str:
         sections = corpus.sections

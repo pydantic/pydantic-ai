@@ -18,18 +18,18 @@ import sqlite3
 from collections.abc import Awaitable, Callable, Generator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
-from importlib.metadata import version
 from typing import TypeVar
 
 import anyio.to_thread
 
 from pydantic_ai import __version__ as pydantic_ai_version
+from pydantic_ai_harness._version import harness_version
 from pydantic_ai_harness.conversation_search._source import HistorySource, SnapshotHistorySource
 from pydantic_ai_harness.step_persistence import SqliteStepStore
 
 T = TypeVar('T')
 
-_FORMAT_VERSION = f'1 pydantic-ai {pydantic_ai_version} pydantic-ai-harness {version("pydantic-ai-harness")}'
+_FORMAT_VERSION = f'1 pydantic-ai {pydantic_ai_version} pydantic-ai-harness {harness_version()}'
 """Stored with each indexed run, so an upgrade rebuilds rows rendered and hashed by other code.
 
 Bump the leading number when the rendering or the dedup keys change without a release.

@@ -493,6 +493,18 @@ class TestFullTextIndex:
         rendered = await _search(_toolset(store, scope='conversation'), 'wombat', conversation_id='c2')
         assert 'secret' not in rendered
 
+    async def test_a_run_id_holding_a_nul_scans(self, tmp_path: Path) -> None:
+        """Older SQLite cuts a JSON string at a NUL, which would let `other\x00x` select `other`'s rows."""
+        database = tmp_path / 'sessions.db'
+        store = SqliteStepStore(database=database)
+        await _seed_run(store, 'other', [_user('their HYENA secret')], conversation_id='c2', minute=1)
+        await _seed_run(store, 'other\x00x', [_user('my HYENA note')], conversation_id='c1', minute=2)
+
+        rendered = await _search(_toolset(store, scope='conversation'), 'hyena', conversation_id='c1')
+
+        assert 'my HYENA note' in rendered
+        assert _rows(database, "SELECT name FROM sqlite_master WHERE name = 'conversation_search_messages'") == []
+
     async def test_a_subclassed_source_or_store_scans(self, tmp_path: Path) -> None:
         """A subclass can change what a run's history holds, so it never shares the index."""
         database = tmp_path / 'sessions.db'
