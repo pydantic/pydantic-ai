@@ -16,8 +16,7 @@ _WAIT_REFUSED = 'does not support waiting for external events yet'
 _NO_DURABLE_WAIT = 'the engine has no durable wait for an outside answer, so a mid-run approval wait raises `UserError`'
 _PART_TIMESTAMP_IN_KEY = Support(
     'broken',
-    "a retry runs again the tasks after a workspace read, as the read's tool part, defined outside `pydantic_ai`, "
-    'keeps its timestamp in their cache keys',
+    "a retry runs the tasks after a file read again, as the read's tool return keeps its timestamp in their cache keys",
     match=r'\(ran again\)',
     issue=15909,
 )
@@ -41,12 +40,6 @@ SUPPORT: Mapping[str, Support] = {
         "a retry runs the tool call after a failed attempt again, as the attempt's duration stays in its cache key",
         match=r'Call Tool: echo \(ran again\)',
         issue=15910,
-    ),
-    'PydanticAIDocs': Support(
-        'broken',
-        'its `for_run` copy builds a new toolset, which Prefect refuses as one added at run time',
-        match='cannot be added at runtime with Prefect',
-        issue=14403,
     ),
     'RepoContext': _PART_TIMESTAMP_IN_KEY,
     'Timers': Support(

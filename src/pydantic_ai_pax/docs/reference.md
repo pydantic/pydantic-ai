@@ -24,6 +24,7 @@ everything it does, in detail. For an overview with screenshots, start with the
 | `/help` | List every command, including those plugins add |
 | `/model [NAME]` | Pick a saved model or fallback chain, or select `NAME`, adding it first if needed |
 | `/model add [NAME]` | Browse providers and their models |
+| `/model decision [NAME\|off]` | Pick, set, or turn off the [decision model](#a-decision-model) |
 | `/model settings [NAME]` | Edit a saved model's request and thinking settings |
 | `/model chains` | Open the `/model` picker on its fallback chains (alias `/chain`) |
 | `/effort [VALUE\|reset]` | View or set the active model's reasoning effort |
@@ -131,7 +132,7 @@ Change these with `/set KEY VALUE`, or open `/set` to browse them. See
 | `sessions.naming` | `true` | Name saved sessions in the background using a model, at extra cost. By default only sessions held with the current model are named; once saved, even as true, every session from any workspace is. |
 | `sessions.naming_model` | `null` | Naming model override; null uses the current model. |
 | `sessions.import_external` | `true` | List Claude Code and Codex sessions in the /resume browser next to saved ones. Off, /resume claude and /resume codex still import them. |
-| `run.decision_model` | `null` | System One decision model, such as system-one:nimble, that judges smart_search and relevance compaction and answers the system_one tool; null turns them off. Its /model settings set its base_url and api_key. Applies at next start or /reload. See [A System One decision model](#a-system-one-decision-model). |
+| `run.decision_model` | `null` | Decision model, such as system-one:nimble or typesafe:jev-latest, that judges smart_search and relevance compaction and answers the system_one tool; null turns them off. Its /model settings set its base_url and api_key. Applies at next start or /reload. See [A decision model](#a-decision-model). |
 | `updates.channel` | `stable` | Where /update looks: stable PyPI releases, or main for the newest Pax commit on main. |
 | `repo_context.walk_up_roots` | `["~"]` | User-only JSON list of inclusive stops for instruction autoload when the plugin's `walk_up` is on; the nearest one containing the workspace applies, and with none the walk stops at the repository root. |
 | `repo_context.autoload_symlink_roots` | `[]` | User-only JSON list of authorized external instruction-symlink target directories, for autoload only. |
@@ -536,8 +537,8 @@ immediately, the same as `/set KEY VALUE`; **Save & close** only leaves the menu
 with those edits already saved. `/settings` is
 an alias of `/set` and accepts the same arguments.
 
-While a turn is running, `/set`, `/settings`, `/system_prompt`, `/model`, `/model add`, `/model settings`,
-`/model chains`, `/accounts`, `/theme`, `/spinner`, `/tasks`, `/keys`, `/login`, `/resume`, and the
+While a turn is running, `/set`, `/settings`, `/system_prompt`, `/model`, `/model add`, `/model decision`,
+`/model settings`, `/model chains`, `/accounts`, `/theme`, `/spinner`, `/tasks`, `/keys`, `/login`, `/resume`, and the
 `/google_workspace`, `/grain`, and `/pylon` settings menus typed without further
 arguments open right away instead of queueing.
 The turn keeps running: its output is held while the menu is open
@@ -736,7 +737,7 @@ repository symlinks can select any readable file beneath it. See
 [Repo Context](../../../docs/harness/repo-context.md#shared-instruction-symlinks)
 for symlink loading, scope, and backend requirements.
 
-Interactive commands: `/login`, `/set` (alias `/settings`), `/system_prompt`, `/theme`, `/model`, `/model add`, `/model settings`, `/model chains`, `/help`, `/clear` (alias `/new`), `/resume`, `/exit`, `/config`,
+Interactive commands: `/login`, `/set` (alias `/settings`), `/system_prompt`, `/theme`, `/model`, `/model add`, `/model decision`, `/model settings`, `/model chains`, `/help`, `/clear` (alias `/new`), `/resume`, `/exit`, `/config`,
 `/plugins`, `/reload`, `/update`, `/usage`, `/cost`, `/fork`, `/forks`, `/compact` and `/auto-compact` from the built-in `compaction` plugin, and `/refine` and `/reflect` from the built-in `refinement` plugin.
 Tab completion suggests commands, settings, boolean values, plugin identifiers,
 and paths after `@`. Suggestions match any substring, case-sensitively. While
@@ -817,8 +818,8 @@ added. **New fallback chain...** creates a chain in the same picker.
 `/model PROVIDER:NAME` switches directly to any model. A model not yet in your
 list is added and selected; Pax does not check that it exists, so a mistyped
 name fails on the next prompt with the provider's error. Tab completes the saved
-list and the `add`, `settings`, and `chains` subcommands. Model names normally start with a
-provider (`openai:gpt-5`), so no real model is called `add`, `settings`, or `chains`.
+list and the `add`, `decision`, `settings`, and `chains` subcommands. Model names normally start with a
+provider (`openai:gpt-5`), so no real model is called `add`, `decision`, `settings`, or `chains`.
 The currently configured model is kept in the list when upgrading.
 
 | Command | What it does |
@@ -827,6 +828,9 @@ The currently configured model is kept in the list when upgrading.
 | `/model NAME` | Select `NAME`, adding it first if needed |
 | `/model add` | Browse providers and their models |
 | `/model add NAME` | The same as `/model NAME` |
+| `/model decision` | Pick the [decision model](#a-decision-model), type one, or turn it off |
+| `/model decision NAME` | Set `run.decision_model` to `NAME` |
+| `/model decision off` | Unset `run.decision_model` |
 | `/model settings` | Choose a saved model to configure |
 | `/model settings NAME` | Configure `NAME` |
 | `/model chains` | Open the picker on its fallback chains |
@@ -854,7 +858,7 @@ whatever you have set now. Cloudflare suggestions use a representative verified 
 chat models and the Clef decision models, under `cloudflare-decisions:`; embedding and image IDs are excluded. The left side shows model names and marks the current
 model; token counts stay in the details. The right side shows the provider, context window,
 prices, and any settings you have saved for that model. Type to filter. Enter
-saves it in your model list and makes it the model for the next prompt. `Ctrl+S` opens that model's settings:
+saves it in your model list and makes it the model for the next prompt. `Tab` opens that model's settings:
 the model-aware request and thinking controls described below. They are
 saved per model and passed to every run with that model. Unsupported settings
 may be ignored or rejected by the provider; select only settings your provider supports. `/model NAME` sets the model without the menu.
@@ -883,7 +887,7 @@ uv run --package pydantic-ai-pax --extra bedrock pax
 model without changing the active model. Esc returns from settings to this list;
 Esc again closes it. `/model settings PROVIDER:NAME` opens that model directly.
 Tab completes added models.
-`Ctrl+S` in `/model add` opens the same editor. Edits save immediately and apply
+`Tab` in `/model add` opens the same editor. Edits save immediately and apply
 from the model's next request, even in a running turn. Space cycles fields with
 multiple declared choices in order and wraps to the first; an unset or unlisted
 value starts at the first choice. Action and submenu rows, free-text fields, and
@@ -1207,7 +1211,7 @@ code's expiry. No localhost callback or pasted token is needed.
 
 GitHub authorization alone does not establish Copilot access. Login and the model
 menu query your account's catalog and keep only picker-enabled models with
-`/chat/completions` support. The shared model menu includes details and `Ctrl+S`
+`/chat/completions` support. The shared model menu includes details and `Tab`
 settings. Your subscription and organization policy still control inference access.
 You can also select a known ID with `/model github-copilot:claude-haiku-4.5`.
 
@@ -2584,7 +2588,8 @@ that code mode's sandbox keeps the folder as the turn mounted it until the next 
 
 The mode is the `run.permissions` setting: `/permissions MODE` saves it as the default for new sessions too,
 and Settings, General edits it. It is harness [`Permissions`](../../../docs/harness/permissions.md), which checks
-the coding tools' file writes and commands only; other tools, such as MCP servers', run as before. File tools
+the coding tools' file writes and commands, plus the built-in `cdp_browser` plugin holding each `browser_cdp` call
+for approval outside `full` mode and while plan mode is on; other tools, such as MCP servers', run as before. File tools
 only reach files inside the session's folder, so `auto` lets them write. In `full` and `auto`, where code mode's
 sandbox mounts the folder read-write, `pathlib` there can also delete and rename files in it without asking; in
 `read-only`, the sandbox gets the folder read-only for the run. The command patterns are a convenience, not a sandbox. A session no one
@@ -2611,20 +2616,25 @@ Approving `exit_plan_mode` turns plan mode off and lets the same run continue im
 Plan mode is backed by harness [`PlanMode`](../../../docs/harness/plan-mode.md) and works both on Pax's stock agent
 and with `pax --agent`.
 
-### A System One decision model
+### A decision model
 
 A [decision model](https://pydantic.dev/docs/ai/models/decision/) answers typed questions about a text with
-probabilities and writes no text, so it is never the model a conversation runs on. Name one served over the
-[System One API](https://pydantic.dev/docs/ai/models/system-one/) with `run.decision_model`, such as Nimble from a
-local Ollama:
+probabilities and writes no text, so it is never the model a conversation runs on. Name one with
+`run.decision_model`: a `system-one:` model served over the
+[System One API](https://pydantic.dev/docs/ai/models/system-one/), such as Nimble from a local Ollama, or a
+`typesafe:` model such as TypeSafe's `typesafe:jev-latest`, which needs the `typesafe` extra and reads `TYPESAFE_API_KEY`:
 
 ```text
-/set run.decision_model system-one:nimble
+/model decision system-one:nimble
 /model settings system-one:nimble
 ```
 
-Its endpoint and key are its own `/model settings`: `base_url` (`http://localhost:11434` for Ollama) and
-`api_key`, the name of a `/keys` entry. Left unset, `SYSTEM_ONE_BASE_URL` and `SYSTEM_ONE_API_KEY` apply; with
+`/model decision` with no name, or the **Decision model** row of the `/model` picker, lists a few known decision
+models, takes a custom name (then opens its `/model settings`), and turns the decision model off. It saves
+`run.decision_model`, as `/set run.decision_model NAME` does.
+
+A System One model's endpoint and key are its own `/model settings`: `base_url` (`http://localhost:11434` for
+Ollama) and `api_key`, the name of a `/keys` entry. Left unset, `SYSTEM_ONE_BASE_URL` and `SYSTEM_ONE_API_KEY` apply; with
 no endpoint at all, the `system_one` plugin fails to load and says so, and compaction says relevance
 compaction is off and runs as before. From the next start or `/reload`, the model:
 
@@ -3997,6 +4007,12 @@ The coding tools,
 default, `/plugins disable coder` for a chat-only shell. The model can also ask
 you multiple-choice questions mid-run through the built-in `ask_user` plugin;
 see [Questions from the model](#questions-from-the-model). The built-in
+`cdp_browser` plugin is on by default with deferred loading: it exposes harness
+[`CDPBrowser`](../../../docs/harness/cdp-browser.md) (`browser_cdp`) only when
+the model loads `cdp_browser`, starts no browser until it is used, requires a
+local Chrome or Chromium binary (returning an error on load if unavailable), and
+can be configured with `/plugins configure cdp_browser` or turned off with
+`/plugins disable cdp_browser`. The built-in
 `repo_context` plugin reads the instruction files (`AGENTS.md`, else `CLAUDE.md`)
 of the launch directory and its ancestors into the agent's
 instructions, and a subdirectory's as the agent works there; `/plugins disable
@@ -4365,7 +4381,9 @@ A path ending in `.yaml`, `.yml`, or `.json` is an
 [agent spec](https://pydantic.dev/docs/ai/core-concepts/agent-spec/) instead, loaded with
 `AgentSpec.from_file` and `Agent.from_spec`, as `clai --agent` loads one. A spec whose
 `deps_schema` declares `required` properties is refused at launch, like an agent whose
-`deps_type` needs deps. For example, `agent.yml`:
+`deps_type` needs deps. So is a spec whose `model` has a
+[configured provider](https://pydantic.dev/docs/ai/core-concepts/agent-spec/#models-with-a-configured-provider):
+give the model by name instead. For example, `agent.yml`:
 
 ```yaml
 model: anthropic:claude-sonnet-4-6
