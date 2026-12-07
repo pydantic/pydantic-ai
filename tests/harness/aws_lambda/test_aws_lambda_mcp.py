@@ -307,9 +307,9 @@ class ConnectFailsOnce(FakeMCPToolset):
         await super().__aenter__()
         return self
 
-    async def call_tool(
+    async def call_tool(  # pyright: ignore[reportIncompatibleMethodOverride]
         self, name: str, tool_args: dict[str, Any], ctx: RunContext[object], tool: ToolsetTool[object]
-    ) -> str:  # pyright: ignore[reportIncompatibleMethodOverride]
+    ) -> str:
         return 'Invoice paid.'
 
 
