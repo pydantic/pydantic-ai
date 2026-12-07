@@ -256,6 +256,33 @@ class TestSummaryUsage:
         # Without the summaries counting, the loop would have made six model requests.
         assert steps + len(summaries) <= 6 < steps + len(summaries) + steps
 
+    @pytest.mark.parametrize(
+        ('request_limit', 'summarized'),
+        [
+            pytest.param(2, False, id='summary-would-leave-no-turn-after-the-request'),
+            pytest.param(3, True, id='a-turn-is-left-after-the-request'),
+        ],
+    )
+    async def test_threshold_summary_declines_when_it_would_spend_the_last_turn(
+        self, request_limit: int, summarized: bool
+    ) -> None:
+        """A threshold summary that would leave the run no request after the one it precedes isn't written."""
+        summaries: list[str] = []
+        agent = Agent(
+            FunctionModel(lambda messages, info: _reply('done')),
+            capabilities=[
+                CompactionThreshold(tokens=1),
+                SummarizingCompaction(_summarizer(summaries), keep_messages=2),
+            ],
+        )
+        result = await agent.run(
+            'next', message_history=_tool_turns(3), usage_limits=UsageLimits(request_limit=request_limit)
+        )
+        assert result.output == 'done'
+        assert bool(summaries) == summarized
+        assert [record.handler for record in result.compactions] == (['summarizing'] if summarized else [])
+        assert result.usage.requests == (2 if summarized else 1)
+
 
 class TestIncrementalInstruction:
     async def test_extends_the_previous_summary_with_the_default_instruction(self) -> None:

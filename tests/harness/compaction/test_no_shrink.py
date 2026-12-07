@@ -176,12 +176,13 @@ class TestSummarizingCompaction:
 
     async def test_a_usage_limit_hit_by_the_summary_still_stops_the_run(self) -> None:
         sent: list[list[ModelMessage]] = []
-        compaction = SummarizingCompaction[None](model=FunctionModel(_empty_summary), keep_messages=2)
+        compaction = SummarizingCompaction[None](model=FunctionModel(_empty_summary), keep_messages=2, retries=2)
 
-        # One request is reserved for the parent, so the summary's retry exceeds the parent's own budget.
+        # The limit leaves a turn after the request, so the summary is written; one request is reserved for the
+        # parent, so the summary's retries exceed the parent's own budget.
         with pytest.raises(UsageLimitExceeded):
             await _agent(compaction, sent).run(
-                'Next?', message_history=_history(), usage_limits=UsageLimits(request_limit=2)
+                'Next?', message_history=_history(), usage_limits=UsageLimits(request_limit=3)
             )
         assert sent == []
 

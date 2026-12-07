@@ -19,6 +19,7 @@ from pydantic_ai.capabilities import CompactionRequest, CompactionResult
 from pydantic_ai.messages import CompactionPart, CompactionReason, ModelMessage, ModelRequest, SystemPromptPart
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.usage import RequestUsage, RunUsage
+from pydantic_ai_harness._usage import leaves_a_turn_after_nested_request
 from pydantic_ai_harness._warn import register_init_shim
 from pydantic_ai_harness.compaction._receipts import (
     RECEIPT_EVENT_NAME,
@@ -401,6 +402,33 @@ def is_smaller(
             }
         )
     return False
+
+
+def declines_for_request_limit(
+    ctx: RunContext[Any],
+    strategy: str,
+    request: CompactionRequest,
+    tokenizer: Callable[[str], int] | None,
+) -> bool:
+    """Whether a threshold compaction that spends model requests should leave the request to the next handler.
+
+    It does when the run's `request_limit` leaves no turn after the request being compacted for once the compaction's
+    own request is counted: running out of room means wrapping up, not summarizing. That's recorded on a
+    `compact_messages` span. A compaction asked for by hand or by the model, or one that recovers from an overflow,
+    goes ahead, and fails on the limit as any nested request would.
+    """
+    if request.reason != 'threshold' or leaves_a_turn_after_nested_request(ctx):
+        return False
+    with ctx.tracer.start_as_current_span(SPAN_NAME) as span:
+        span.set_attributes(
+            {
+                'compaction.strategy': strategy,
+                'compaction.skipped': 'request_limit',
+                'compaction.messages_before': len(request.messages),
+                'compaction.tokens_before': estimate_token_count(request.messages, tokenizer),
+            }
+        )
+    return True
 
 
 def sum_usage(usages: Sequence[RequestUsage]) -> RequestUsage:

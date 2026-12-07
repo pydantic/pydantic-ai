@@ -242,9 +242,12 @@ async def test_old_coder_declarations_load_without_rewriting_preferences(
     await loader.unload('coder')
 
 
-async def test_coder_and_compaction_plugins_wrap_up_after_summary_spends_penultimate_request(tmp_path: Path) -> None:
-    # `DEFAULT_PLUGINS` loads `coder` before `compaction`; `WrapUpAtLimits` must still run after compaction
-    # so a summary request charged to `ctx.usage` is counted before deciding whether the next request is last.
+async def test_coder_and_compaction_plugins_wrap_up_instead_of_summarizing_with_the_penultimate_request(
+    tmp_path: Path,
+) -> None:
+    # Compaction runs after `WrapUpAtLimits` decided the request isn't the last. A summary there would spend the
+    # request the run needs to wrap up, so the summary is declined (the chain truncates instead), and the run wraps
+    # up at its third and last request.
     coder_plugin = CoderPlugin[None].from_host(
         PluginHost[None](
             name='coder',
@@ -287,8 +290,9 @@ async def test_coder_and_compaction_plugins_wrap_up_after_summary_spends_penulti
     )
     result = await agent.run('go', usage_limits=UsageLimits(request_limit=3))
 
-    assert summarized
+    assert not summarized
     assert result.output == 'wrapped up after compaction'
+    assert result.usage.requests == 3
     assert wrapped_up_by(result.new_messages()) == 'request_limit'
 
 

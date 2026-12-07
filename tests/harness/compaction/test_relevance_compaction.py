@@ -681,17 +681,34 @@ Say more.
             capabilities=[CompactionThreshold(tokens=1), RelevanceCompaction(judge.model, keep_tokens=10)],
         )
 
-        with pytest.raises(UsageLimitExceeded):
-            await agent.run(
-                'go', message_history=_history('aaaaaaa ', 'bbbbbbb ')[:-1], usage_limits=UsageLimits(request_limit=1)
-            )
+        # The judging would leave no turn after the request it precedes, so it's declined, and the run goes on.
+        declined = await agent.run(
+            'go', message_history=_history('aaaaaaa ', 'bbbbbbb ')[:-1], usage_limits=UsageLimits(request_limit=2)
+        )
         assert judge.prompts == []
+        assert declined.usage.requests == 1
 
         result = await agent.run(
-            'go', message_history=_history('aaaaaaa ', 'bbbbbbb ')[:-1], usage_limits=UsageLimits(request_limit=2)
+            'go', message_history=_history('aaaaaaa ', 'bbbbbbb ')[:-1], usage_limits=UsageLimits(request_limit=3)
         )
         assert len(judge.prompts) == 1
         assert result.usage.requests == 2
+
+    async def test_judge_counts_against_the_request_limit_when_asked_for_by_hand(self) -> None:
+        judge = _Judge()
+        agent = Agent(
+            FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart('ok')])),
+            capabilities=[RelevanceCompaction(judge.model, keep_tokens=10)],
+        )
+
+        with pytest.raises(UsageLimitExceeded):
+            await agent.run(
+                'go',
+                message_history=_history('aaaaaaa ', 'bbbbbbb ')[:-1],
+                compact=True,
+                usage_limits=UsageLimits(request_limit=1),
+            )
+        assert judge.prompts == []
 
     async def test_judge_error_propagates_unwrapped(self) -> None:
         def broken(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:

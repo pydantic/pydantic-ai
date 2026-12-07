@@ -47,6 +47,7 @@ from pydantic_ai_harness.compaction._context_window import DEFAULT_CONTEXT_WINDO
 from pydantic_ai_harness.compaction._handler import (
     context_for_compaction,
     count_failed_nested_usage,
+    declines_for_request_limit,
     handler_result,
     is_manual,
     is_smaller,
@@ -344,6 +345,8 @@ class RelevanceCompaction(AbstractCapability[AgentDepsT]):
 
     async def _compact(self, ctx: RunContext[AgentDepsT], request: CompactionRequest) -> CompactionResult | None:
         messages = request.messages
+        if declines_for_request_limit(ctx, 'RelevanceCompaction', request, self.tokenizer):
+            return None
         try:
             result, receipts = await with_receipts(lambda: self._compacted(ctx, request))
         except (UnexpectedModelBehavior, ModelAPIError, FallbackExceptionGroup) as error:
