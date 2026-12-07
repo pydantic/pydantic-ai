@@ -83,6 +83,8 @@ def _gate_tool_def(name: str, namespace: str, wording: GateWording) -> ToolDefin
             'required': ['tool_name', 'args_json'],
             'additionalProperties': False,
         },
+        # Whatever the called tool returns, so it isn't a tool without a schema for a code mode that wraps the gate.
+        return_schema={},
     )
 
 
