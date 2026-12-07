@@ -36,7 +36,14 @@ from typing import TYPE_CHECKING
 
 import pydantic_ai_harness
 from pydantic_ai import Agent, BinaryContent, RunContext
-from pydantic_ai.capabilities import AbstractCapability, HandleDeferredToolCalls, LocalWorkspace, RawToolArgs, Toolset
+from pydantic_ai.capabilities import (
+    AbstractCapability,
+    CompactionThreshold,
+    HandleDeferredToolCalls,
+    LocalWorkspace,
+    RawToolArgs,
+    Toolset,
+)
 from pydantic_ai.messages import ModelResponse, TextPart, ToolCallPart, ToolReturnPart
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.profiles import ModelProfile
@@ -264,7 +271,14 @@ def _read_file_key(call: ToolCallPart) -> str | None:
 
 def _deduplicate_file_reads(tmp_path: Path) -> list[AbstractCapability[None]]:
     (tmp_path / 'notes.md').write_text('Sunny.\n')
-    return [DeduplicateFileReads(file_key=_read_file_key), FileSystem(), LocalWorkspace(tmp_path)]
+    # A handler only compacts when something requests it; the threshold does before every request, as the
+    # trigger-less strategy ran whenever invoked.
+    return [
+        CompactionThreshold(tokens=1),
+        DeduplicateFileReads(file_key=_read_file_key),
+        FileSystem(),
+        LocalWorkspace(tmp_path),
+    ]
 
 
 def _pydantic_ai_docs(tmp_path: Path) -> list[AbstractCapability[None]]:
@@ -997,6 +1011,15 @@ CASES: dict[str, CapabilityCase] = {
     'DynamicWorkflow': CapabilityCase(
         Anonymous('one per workflow definition'),
         build=Unbuildable('Runs sub-agents a caller supplies, whose requests are their own conversations.'),
+    ),
+    'FallbackWindowThreshold': CapabilityCase(
+        Anonymous(
+            'Coder and Pax add one; no default `id`, so each next to a `CompactionThreshold` requests past its own '
+            'threshold and core merges the requests'
+        )
+    ),
+    '_OnTracer': CapabilityCase(
+        Anonymous('`compact_now` wraps the strategy it is given in one for that call; never registered on an agent')
     ),
     'FallbackCompaction': CapabilityCase(
         Anonymous('drives a fallback chain; several independent chains compose'),

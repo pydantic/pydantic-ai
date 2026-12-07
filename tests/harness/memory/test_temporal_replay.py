@@ -37,6 +37,7 @@ from temporalio.worker.workflow_sandbox import SandboxedWorkflowRunner, SandboxR
 from pydantic_ai.durable_exec.temporal import PydanticAIPlugin, PydanticAIWorkflow, TemporalDurability
 from pydantic_ai_harness.compaction import SlidingWindowCompaction
 from pydantic_ai_harness.memory import InMemoryMemoryStore, Memory, MemoryFile
+from tests.function_model_prefix import COMPACTION_REWRITES_HISTORY
 from tests.harness._temporal import skip_temporal_sandbox_on_314
 from tests.temporal_utils import temporal_dev_server_cache_dir
 
@@ -106,6 +107,9 @@ class MemoryReplayWorkflow(PydanticAIWorkflow):
         return (await agent.run(prompt)).output
 
 
+# The threshold compacts before every request, so each one moves the window. On main the leftover history opened
+# with a response, which the prefix check can't render as an Anthropic request, so it went unchecked.
+@pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
 async def test_replay_restores_the_recorded_snapshot_without_reading_the_store() -> None:
     _snapshots_sent.clear()
     workflow_id = uuid4().hex
