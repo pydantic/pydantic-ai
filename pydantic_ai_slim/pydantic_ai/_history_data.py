@@ -2,7 +2,7 @@
 
 from __future__ import annotations as _annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from typing import Literal
 
 from ._capability_parts import effective_authority
@@ -49,6 +49,8 @@ def render_history_as_data(
     max_chars: int | None = None,
     keep: Literal['head_and_tail', 'tail'] = 'tail',
     include_system: bool = False,
+    include: Callable[[ModelRequestPart | ModelResponsePart], bool] | None = None,
+    part_max_chars: int | None = None,
 ) -> str:
     """Render a conversation as data for another model to read, one escaped element per part.
 
@@ -68,28 +70,53 @@ def render_history_as_data(
         keep: What a `max_chars` cut keeps: `'tail'`, the newest elements, or `'head_and_tail'`, the oldest up to half
             the budget and the newest, with the same element between them as the one that marks a left-out start.
         include_system: Whether to include the application's system prompts and instructions it added mid-conversation.
+        include: Called with each part the reader would otherwise be shown; return `False` to leave it out.
+        part_max_chars: The most characters of one part's text to include, cut after escaping with a marker, or `None`
+            for all of it. Bounds each element, as `max_chars` bounds the whole.
     """
-    elements = _elements(messages, tag, include_system=include_system)
+    elements = _elements(messages, tag, include_system=include_system, include=include, part_max_chars=part_max_chars)
     if max_chars is None:
         return '\n'.join(elements)
     return _clamped(elements, _wrap(tag, '', role='elided', note=_ELISION), max_chars, keep=keep)
 
 
-def _elements(messages: Sequence[ModelMessage], tag: DataTag | RegisteredTag, *, include_system: bool) -> list[str]:
+def _elements(
+    messages: Sequence[ModelMessage],
+    tag: DataTag | RegisteredTag,
+    *,
+    include_system: bool,
+    include: Callable[[ModelRequestPart | ModelResponsePart], bool] | None,
+    part_max_chars: int | None,
+) -> list[str]:
     elements: list[str] = []
     step = 0
     for message in messages:
         if isinstance(message, ModelResponse):
             step += 1
-            parts: Sequence[ModelRequestPart | ModelResponsePart] = message.parts
-        else:
-            parts = message.parts
-        for part in parts:
-            described = _describe(part, include_system=include_system)
-            if described is not None:
-                role, text, attributes = described
-                elements.append(_wrap(tag, text, role=role, step=str(step), **attributes))
+        for part in message.parts:
+            element = _element(part, tag, step, include_system, include, part_max_chars)
+            if element is not None:
+                elements.append(element)
     return elements
+
+
+def _element(
+    part: ModelRequestPart | ModelResponsePart,
+    tag: DataTag | RegisteredTag,
+    step: int,
+    include_system: bool,
+    include: Callable[[ModelRequestPart | ModelResponsePart], bool] | None,
+    part_max_chars: int | None,
+) -> str | None:
+    """The element for `part`, or `None` when the reader isn't shown it."""
+    if include is not None and not include(part):
+        return None
+    if (described := _describe(part, include_system=include_system)) is None:
+        return None
+    role, text, attributes = described
+    if part_max_chars is not None and len(text) > part_max_chars:
+        text = text[:part_max_chars] + _TRUNCATION
+    return _wrap(tag, text, role=role, step=str(step), **attributes)
 
 
 def _clamped(elements: list[str], elision: str, max_chars: int, *, keep: Literal['head_and_tail', 'tail']) -> str:
