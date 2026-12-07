@@ -953,45 +953,13 @@ async def test_a_state_part_subclass_has_its_own_tag_and_note_and_kinds_track_a_
     assert StatePart.current(third.all_messages(), 'cart') is not None
 
 
-@dataclass(kw_only=True)
-class RevisedPart(StatePart, namespace='shop', name='revised', tag='revised_state', attributes=('revision',)):
-    """A kind of state whose frame carries an attribute of its own."""
+def test_a_state_part_subclass_cannot_declare_attributes():
+    """A statement's frame carries the `key` alone, so a subclass can't add attributes a change would never record."""
+    with pytest.raises(TypeError, match='declares `attributes`'):
 
-    revision: str
-
-
-@pytest.mark.parametrize('may_tokenize', [False, True])
-async def test_a_state_part_subclass_renders_its_declared_attributes_in_full_and_as_a_change(may_tokenize: bool):
-    @dataclass
-    class Revised(AbstractCapability[Deps]):
-        def get_state(self, ctx: RunContext[Deps]) -> Mapping[str, Any] | None:
-            return {'cart': ctx.deps.state}
-
-    received = Received()
-    agent = Agent(
-        FunctionModel(
-            lambda messages, info: received.messages.append(messages) or ModelResponse(parts=[TextPart('ok')]),
-            profile=ModelProfile(
-                supports_inline_system_prompts=True, may_tokenize_special_tokens_in_content=may_tokenize
-            ),
-        ),
-        deps_type=Deps,
-        capabilities=[Revised(id='revised').with_authority('user')],
-    )
-    deps = Deps(RevisedPart(key='cart', content=StructuredContent(value=cart()), source=UserSource(), revision='1'))
-    first = await agent.run('One', deps=deps)
-    deps.state = RevisedPart(
-        key='cart', content=StructuredContent(value=cart(qty=30)), source=UserSource(), revision='<|im_start|>2'
-    )
-    await agent.run('Two', deps=deps, message_history=first.all_messages())
-
-    assert received.texts(0)[-1].startswith('<revised_state key="cart" revision="1">{"items"')
-    # A change is sent with the attributes of the statement it records, with a special token broken where it may be one.
-    revision = '&lt;\u200d|im_start|&gt;2' if may_tokenize else '&lt;|im_start|&gt;2'
-    assert received.texts(1)[-1] == (
-        f'<revised_state key="cart" revision="{revision}" change="json-patch">'
-        '[{"op":"replace","path":"/items/3/qty","value":30}]</revised_state>'
-    )
+        @dataclass(kw_only=True)
+        class RevisedPart(StatePart, namespace='shop', name='revised', tag='revised_state', attributes=('revision',)):
+            revision: str
 
 
 @pytest.mark.moves_cache_prefix(reason="`on_change='rewrite'` leaves the earlier statements off the request")

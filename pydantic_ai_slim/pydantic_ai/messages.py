@@ -5737,12 +5737,31 @@ class StatePart(_StateContentPart, namespace='pydantic_ai', name='state', tag='s
     the request it's recorded in.
 
     Subclass it, with the class arguments of [`DataCapabilityPart`][pydantic_ai.messages.DataCapabilityPart]
-    (`namespace`, `name`, `tag`, `note` and `attributes`), for a kind of state with its own frame tag, note and
-    attributes, which go on the frame after `key`. Statements are tracked per kind and key, so two kinds can use the
+    (`namespace`, `name`, `tag` and `note`, but not `attributes`: the frame carries the `key` alone), for a kind of
+    state with its own frame tag and note. Statements are tracked per kind and key, so two kinds can use the
     same key, and the recording, changes, withdrawal and restatement work for every kind the same way. A subclass's
     `note` is written in the application's voice and names its frame with `{frame}`, as a data part's does; it's sent
     with a full statement, and the framework's wording describes a change or a withdrawal.
     """
+
+    def __init_subclass__(
+        cls,
+        *,
+        namespace: str | None = None,
+        name: str | None = None,
+        tag: str | None = None,
+        note: str | None = None,
+        attributes: Sequence[str] | None = None,
+        _register: bool = True,
+        **kwargs: Any,
+    ) -> None:
+        if attributes is not None:
+            raise TypeError(
+                f'`StatePart` subclass {cls.__qualname__} declares `attributes`, which a statement of state has no '
+                f'room for: its frame carries the `key` alone, so a changed attribute would never be recorded. '
+                f'Put the value in `content`, or in the `key`.'
+            )
+        super().__init_subclass__(namespace=namespace, name=name, tag=tag, note=note, _register=_register, **kwargs)
 
     key: str
     """Identifies one stream of state within the conversation. It's shown to the model as an attribute of the frame.
