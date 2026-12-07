@@ -33,6 +33,7 @@ from pydantic_ai.exceptions import (
 from pydantic_ai.messages import AgentStreamEvent, CapabilityEvent, CustomEvent, ModelResponse
 from pydantic_ai.tools import RunContext
 from pydantic_ai.usage import RunUsage
+from pydantic_ai_harness._non_retryable import failure_record, rebuild_failure
 from pydantic_ai_harness._typeguards import is_object_dict
 
 from ._compat import (
@@ -297,6 +298,15 @@ def permanent_error(
     return {'version': PROTOCOL_VERSION, 'status': 'error', 'error': error}
 
 
+def non_retryable_error(exc: Exception) -> OperationPermanentError:
+    """Finish a task whose operation raised an error a retry can't fix, which the caller raises again.
+
+    Render retries a failed task run whatever the error, so the run ends with the error instead of failing.
+    """
+    error: JsonObject = {'kind': 'non-retryable', **failure_record(exc)}
+    return {'version': PROTOCOL_VERSION, 'status': 'error', 'error': error}
+
+
 def read_outcome(value: object) -> OperationOutcome:
     """Decode a task result and its effects, recreating expected Pydantic AI control flow."""
     envelope = _object(value, label='operation result')
@@ -358,6 +368,14 @@ def _raise_control_flow(value: object) -> None:
 
 def _raise_permanent_error(value: object) -> None:
     error = _object(value, label='operation error')
+    if error.get('kind') == 'non-retryable':
+        _check_keys(error, required={'kind', 'type', 'message'}, label='non-retryable operation error')
+        raise rebuild_failure(
+            {
+                'type': _string(error['type'], label='non-retryable error type'),
+                'message': _string(error['message'], label='non-retryable error message'),
+            }
+        )
     _check_keys(error, required={'kind', 'message'}, label='operation error')
     kind = error['kind']
     if kind not in ('invalid-request', 'invalid-result'):

@@ -487,11 +487,19 @@ class TurnFeed:
     run_state: MontyRunState
     capture: PrintCapture
     limits: ResourceLimits
+    read_only_mounts: bool = False
 
     async def start(self, code: str, type_check_stubs: str | None) -> TurnSnapshot:
         state = self.run_state.stored_state
         limits = self._limits(restored_pauses=0)
-        request = TurnRequest(state, limits, self.capture.unused_bytes, code=code, type_check_stubs=type_check_stubs)
+        request = TurnRequest(
+            state,
+            limits,
+            self.capture.unused_bytes,
+            code=code,
+            type_check_stubs=type_check_stubs,
+            read_only_mounts=self.read_only_mounts,
+        )
         return await self._turn(request)
 
     async def resume(self, encode: Callable[[], TurnResume]) -> TurnSnapshot:
@@ -503,7 +511,13 @@ class TurnFeed:
         except TypeError as error:  # pragma: lax no cover
             raise _unsendable_turn('TypeError', str(error), resuming=True) from None
         limits = self._limits(restored_pauses=1)
-        request = TurnRequest(self.run_state.stored_state, limits, self.capture.unused_bytes, resume=resume)
+        request = TurnRequest(
+            self.run_state.stored_state,
+            limits,
+            self.capture.unused_bytes,
+            resume=resume,
+            read_only_mounts=self.read_only_mounts,
+        )
         return await self._turn(request)
 
     def _limits(self, *, restored_pauses: int) -> ResourceLimits:
