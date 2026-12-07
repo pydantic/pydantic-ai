@@ -1,0 +1,58 @@
+# description: Reruns a pull request's latest CI run, so it runs the full test matrix, when the `ci:full` or `douwebot` label is added.
+name: CI Full Tier
+
+# A pull request's CI run is on the fast tier until the PR carries `ci:full` or `douwebot` (see `on:` in
+# `ci.yml`). `classify` reads the live labels, so rerunning the latest run is enough to switch it to the
+# full tier. Only same-repository pull requests: a fork PR's run already is the full tier, and this run would
+# hold no write token for it.
+on:
+  pull_request:
+    types: [labeled]
+
+permissions: {}
+
+concurrency:
+  group: ci-full-tier-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  rerun:
+    name: Rerun CI on the full tier
+    if: >-
+      (github.event.label.name == 'ci:full' || github.event.label.name == 'douwebot')
+      && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # Runs no pull request code and checks nothing out: it only calls the Actions API.
+    permissions:
+      actions: write
+    steps:
+      - name: Rerun the latest CI run of the pull request head
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          run=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$HEAD_SHA&event=pull_request&per_page=1" \
+            --jq '.workflow_runs[0] // empty | "\(.id) \(.status)"')
+          if [ -z "$run" ]; then
+            # The next push runs `ci.yml`, whose `classify` sees the label.
+            echo "No CI run for $HEAD_SHA yet; nothing to rerun."
+            exit 0
+          fi
+          read -r run_id status <<< "$run"
+
+          if [ "$status" != completed ]; then
+            gh run cancel "$run_id" --repo "$GITHUB_REPOSITORY"
+            # A run can only be rerun once it has finished cancelling.
+            for _ in $(seq 36); do
+              status=$(gh run view "$run_id" --repo "$GITHUB_REPOSITORY" --json status --jq .status)
+              [ "$status" = completed ] && break
+              sleep 5
+            done
+            if [ "$status" != completed ]; then
+              echo "::error::CI run $run_id did not finish cancelling within 3 minutes."
+              exit 1
+            fi
+          fi
+
+          gh run rerun "$run_id" --repo "$GITHUB_REPOSITORY"

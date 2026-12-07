@@ -16,6 +16,16 @@ on:
   # collects coverage or carries a check no other leg runs stays on it, so coverage and the
   # coverage gate come out identical under both events. `.github/scripts/test_ci_matrix.py`
   # checks that.
+  #
+  # A `pull_request` run has two tiers, chosen by `classify`. The `fast` tier, which every push
+  # to a pull request gets, runs `classify`, `quality`, `complexity`, `mypy`, the docs and content
+  # checks, and only the Python 3.13 legs of `test`, `test-all-extras` and `test-durable-exec`
+  # (the `locked` pair); it skips every other leg and job, including `coverage`, which cannot
+  # pass without the coverage legs. The `full` tier is the matrix described above. A pull request
+  # runs it once it carries the `ci:full` or `douwebot` label, or when its head is in a fork;
+  # `ci-full-tier.yml` reruns the latest run when a label is added. Pushes, tags and merge groups
+  # always run `full`. Until the full rerun finishes, the fast run's `check` is the latest on that
+  # commit; the merge group runs everything, so that costs a group run, never correctness.
   merge_group:
     types: [checks_requested]
 
@@ -74,6 +84,7 @@ jobs:
       clai2_web_changed: ${{ steps.classify.outputs.clai2_web_changed }}
       harness_only: ${{ steps.classify.outputs.harness_only }}
       pyright_changed: ${{ steps.classify.outputs.pyright_changed }}
+      tier: ${{ steps.classify.outputs.tier }}
     steps:
       - name: Classify pull request changes
         id: classify
@@ -90,6 +101,7 @@ jobs:
             echo 'clai2_web_changed=true' >> "$GITHUB_OUTPUT"
             echo 'harness_only=false' >> "$GITHUB_OUTPUT"
             echo 'pyright_changed=true' >> "$GITHUB_OUTPUT"
+            echo 'tier=full' >> "$GITHUB_OUTPUT"
           }
 
           if [ "${{ github.event_name }}" != "pull_request" ]; then
@@ -97,11 +109,19 @@ jobs:
             exit 0
           fi
 
-          if ! total=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" --jq '.changed_files'); then
-            echo '::warning::Could not read the PR changed-file count; running full CI.'
+          # One read of the live PR: its changed-file count, whether a `ci:full` or `douwebot` label asks for
+          # the full matrix, and whether its head is in another repository (a fork). `check` is unaffected by the
+          # tier: it allows exactly the jobs the fast tier skips (see `allowed-skips`).
+          if ! pr=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" --jq '[
+            .changed_files,
+            any(.labels[]?.name; . == "ci:full" or . == "douwebot"),
+            (.head.repo.full_name != .base.repo.full_name)
+          ] | @tsv'); then
+            echo '::warning::Could not read the PR; running full CI.'
             run_all_checks
             exit 0
           fi
+          IFS=$'\t' read -r total full_label fork <<< "$pr"
           if ! [[ "$total" =~ ^[0-9]+$ ]]; then
             echo "::warning::PR changed-file count is not numeric ($total); running full CI."
             run_all_checks
@@ -257,6 +277,14 @@ jobs:
           fi
           echo "harness_only=$harness_only" >> "$GITHUB_OUTPUT"
           echo "pyright_changed=$pyright_changed" >> "$GITHUB_OUTPUT"
+          # Every push to a pull request runs the fast tier. The full matrix runs once the PR carries `ci:full`
+          # or `douwebot`, or is a fork's: `ci-full-tier.yml` reruns this workflow when a label is added, and
+          # holds no write token on a fork.
+          tier=fast
+          if [ "$full_label" != false ] || [ "$fork" != false ]; then
+            tier=full
+          fi
+          echo "tier=$tier" >> "$GITHUB_OUTPUT"
 
   quality:
     name: quality checks
@@ -810,6 +838,9 @@ jobs:
         # queue and `main` run every leg (see `merge_group` in `on:`). The value is the string
         # `'true'`, not the boolean `==` yields: `exclude` doesn't match `"true"` to `true`.
         pull_request: ["${{ github.event_name == 'pull_request' && 'true' || 'false' }}"]
+        # A single-value dimension like `pull_request`: `classify` picks the `fast` tier for a pull request that
+        # carries neither `ci:full` nor `douwebot`, and only the Python 3.13 legs run (see `on:`).
+        fast: ["${{ needs.classify.outputs.tier == 'fast' && 'true' || 'false' }}"]
         install:
           - name: pydantic-ai-slim
             command: "--package pydantic-ai-slim"
@@ -876,6 +907,15 @@ jobs:
           - pull_request: "true"
             python-version: "3.15"
             install: { name: pydantic-ai-pax }
+          # The fast tier keeps 3.13 on every install: it detects blocking calls and runs the most tests.
+          - fast: "true"
+            python-version: "3.11"
+          - fast: "true"
+            python-version: "3.12"
+          - fast: "true"
+            python-version: "3.14"
+          - fast: "true"
+            python-version: "3.15"
     env:
       CI: true
       # Coverage adds roughly 50% to test execution before Python 3.14. Collect every install shape
@@ -1104,11 +1144,24 @@ jobs:
         # 3.11 and 3.14 collect coverage, 3.13 enforces the per-test budget and 3.15 is the newest,
         # so a pull request skips only 3.12 (see the `test` job's matrix).
         pull_request: ["${{ github.event_name == 'pull_request' && 'true' || 'false' }}"]
+        # A single-value dimension like `pull_request`: `classify` picks the `fast` tier for a pull request that
+        # carries neither `ci:full` nor `douwebot`, and only the Python 3.13 legs run (see `on:`).
+        fast: ["${{ needs.classify.outputs.tier == 'fast' && 'true' || 'false' }}"]
+        # The extra 3.11 shards are `include`s, which `exclude` doesn't reach, so the fast tier adds none.
         include: >-
-          ${{ fromJSON(needs.classify.outputs.harness_only == 'true' && '[{"python-version": "3.11", "shard": 2}, {"python-version": "3.11", "shard": 3}]' || '[{"python-version": "3.11", "shard": 3}, {"python-version": "3.11", "shard": 4}]') }}
+          ${{ fromJSON(needs.classify.outputs.tier == 'fast' && '[]' || needs.classify.outputs.harness_only == 'true' && '[{"python-version": "3.11", "shard": 2}, {"python-version": "3.11", "shard": 3}]' || '[{"python-version": "3.11", "shard": 3}, {"python-version": "3.11", "shard": 4}]') }}
         exclude:
           - pull_request: "true"
             python-version: "3.12"
+          # The fast tier keeps 3.13, which enforces the per-test and collection budgets.
+          - fast: "true"
+            python-version: "3.11"
+          - fast: "true"
+            python-version: "3.12"
+          - fast: "true"
+            python-version: "3.14"
+          - fast: "true"
+            python-version: "3.15"
     env:
       CI: true
       # Collect 3.14 for fast coverage and 3.11 for branches and extras unavailable on 3.14.
@@ -1388,6 +1441,9 @@ jobs:
         # `pydantic-ai-harness`-only change (see `DURABLE_EXEC_MANIFEST_FRESHNESS`). Each pair it keeps
         # runs both suites.
         pull_request: ["${{ github.event_name == 'pull_request' && 'true' || 'false' }}"]
+        # A single-value dimension like `pull_request`: `classify` picks the `fast` tier for a pull request that
+        # carries neither `ci:full` nor `douwebot`, and only the Python 3.13 legs run (see `on:`).
+        fast: ["${{ needs.classify.outputs.tier == 'fast' && 'true' || 'false' }}"]
         exclude:
           - pull_request: "true"
             python-version: "3.11"
@@ -1400,16 +1456,22 @@ jobs:
             resolution: lowest
           - harness_only: "true"
             suite: durable-exec
+          # The fast tier runs only the 3.13 `locked` pair (the Render local runtime tests; see
+          # `RENDER_LOCAL_RUNTIME`).
+          - fast: "true"
+            python-version: "3.11"
+          - fast: "true"
+            python-version: "3.12"
+          - fast: "true"
+            python-version: "3.14"
+          - fast: "true"
+            resolution: lowest
         # 3.15 runs the `locked` legs only: `lowest` installs our declared minimums, and 13 of them
         # have no 3.15 wheel (pydantic-core 2.41, numpy 2.3, tiktoken 0.12, ...), so the leg would
         # compile them from source past this job's timeout.
-        include:
-          - python-version: "3.15"
-            resolution: locked
-            suite: durable-exec
-          - python-version: "3.15"
-            resolution: locked
-            suite: harness-temporal
+        # An `include`, which `exclude` doesn't reach, so the fast tier adds none.
+        include: >-
+          ${{ fromJSON(needs.classify.outputs.tier == 'fast' && '[]' || '[{"python-version": "3.15", "resolution": "locked", "suite": "durable-exec"}, {"python-version": "3.15", "resolution": "locked", "suite": "harness-temporal"}]') }}
     env:
       CI: true
       # Python 3.11 and 3.14 cover version endpoints; both 3.12 resolutions cover Temporal dependency branches.
@@ -1609,7 +1671,9 @@ jobs:
         needs.classify.outputs.harness_only == 'true' && 1 || 2
       }})
     needs: [classify, test-durations-baseline]
-    if: needs.classify.outputs.content_only != 'true' && needs.classify.outputs.clai2_only != 'true'
+    if: >-
+      needs.classify.outputs.content_only != 'true' && needs.classify.outputs.clai2_only != 'true'
+      && needs.classify.outputs.tier == 'full'
     runs-on: ${{ vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 20
     strategy:
@@ -1761,6 +1825,7 @@ jobs:
       needs.classify.outputs.content_only != 'true'
       && needs.classify.outputs.clai2_only != 'true'
       && needs.classify.outputs.harness_only != 'true'
+      && needs.classify.outputs.tier == 'full'
     runs-on: ${{ vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 10
     steps:
@@ -1790,6 +1855,7 @@ jobs:
       needs.classify.outputs.content_only != 'true'
       && needs.classify.outputs.clai2_only != 'true'
       && needs.classify.outputs.harness_only != 'true'
+      && needs.classify.outputs.tier == 'full'
     runs-on: ${{ vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 10
     strategy:
@@ -1831,7 +1897,9 @@ jobs:
   test-harness-browser-use:
     name: test harness browser-use
     needs: classify
-    if: needs.classify.outputs.content_only != 'true' && needs.classify.outputs.clai2_only != 'true'
+    if: >-
+      needs.classify.outputs.content_only != 'true' && needs.classify.outputs.clai2_only != 'true'
+      && needs.classify.outputs.tier == 'full'
     runs-on: ${{ vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 10
     env:
@@ -1888,6 +1956,7 @@ jobs:
       github.ref_type != 'tag'
       && needs.classify.outputs.content_only != 'true'
       && needs.classify.outputs.clai2_changed == 'true'
+      && needs.classify.outputs.tier == 'full'
     runs-on: ${{ matrix.os == 'ubuntu-latest' && vars.CI_LINUX_RUNNER || matrix.os }}
     timeout-minutes: 15
     strategy:
@@ -1936,7 +2005,9 @@ jobs:
   test-windows-workspace:
     name: test Windows workspace
     needs: classify
-    if: needs.classify.outputs.content_only != 'true' && needs.classify.outputs.clai2_only != 'true'
+    if: >-
+      needs.classify.outputs.content_only != 'true' && needs.classify.outputs.clai2_only != 'true'
+      && needs.classify.outputs.tier == 'full'
     runs-on: windows-latest
     timeout-minutes: 20
     env:
@@ -1993,6 +2064,7 @@ jobs:
     if: >-
       needs.classify.outputs.content_only != 'true'
       && needs.classify.outputs.clai2_web_changed == 'true'
+      && needs.classify.outputs.tier == 'full'
     uses: ./.github/workflows/pax-web.yml
     with:
       # `release-build` ships the bundle this builds on a tag.
@@ -2003,7 +2075,9 @@ jobs:
   test-fastmcp-3:
     name: test FastMCP 3 compatibility (${{ matrix.fastmcp.name }})
     needs: classify
-    if: needs.classify.outputs.content_only != 'true' && needs.classify.outputs.clai2_only != 'true'
+    if: >-
+      needs.classify.outputs.content_only != 'true' && needs.classify.outputs.clai2_only != 'true'
+      && needs.classify.outputs.tier == 'full'
     runs-on: ${{ vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 15
     strategy:
@@ -2161,7 +2235,10 @@ jobs:
   # tags shortly before the usual release time.
   harness-integration-changes:
     name: classify harness integration changes
-    if: github.event_name == 'pull_request' || github.event_name == 'merge_group' || github.ref_type == 'branch'
+    needs: classify
+    if: >-
+      (github.event_name == 'pull_request' || github.event_name == 'merge_group' || github.ref_type == 'branch')
+      && needs.classify.outputs.tier == 'full'
     runs-on: ${{ vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
     outputs:
       localstack: ${{ steps.detect.outputs.localstack }}
@@ -2534,6 +2611,7 @@ jobs:
       ${{
         !failure() && !cancelled() && !contains(needs.*.result, 'cancelled')
         && needs.classify.outputs.content_only != 'true'
+        && needs.classify.outputs.tier == 'full'
       }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -2825,24 +2903,33 @@ jobs:
           # a change reaches `pydantic-ai-pax` (always on pushes to `main`), and never on tags.
           # `test-pax-web` also follows its workflow, `pyproject.toml`, and `uv.lock`; it runs on tags.
           # A `pydantic-ai-harness`-only change runs `docs-only` exactly when it changes documentation.
+          # The fast tier of a pull request (see `on:`) also skips the jobs on its own list, after the
+          # branches above; the full tier adds none, so a full run still fails on any job it runs today that
+          # is skipped.
           allowed-skips: >-
             ${{
-              needs.classify.outputs.content_only == 'true'
-              && needs.classify.outputs.docs_changed == 'true'
-              && 'quality,complexity,mypy,test,test-all-extras,test-durable-exec,test-lowest-versions,test-temporal-latest,test-examples,test-fastmcp-3,test-harness-browser-use,test-pax-clipboard,test-windows-workspace,test-pax-web,harness-integration-changes,harness-localstack-integration,harness-mongodb-integration,harness-postgres-integration,harness-redis-integration,harness-azure-durable-task-integration,harness-kubernetes-integration,harness-bubblewrap-integration,coverage,content-checks'
-              || needs.classify.outputs.content_only == 'true'
-              && needs.classify.outputs.docs_changed != 'true'
-              && 'quality,complexity,mypy,test,test-all-extras,test-durable-exec,test-lowest-versions,test-temporal-latest,test-examples,test-fastmcp-3,test-harness-browser-use,test-pax-clipboard,test-windows-workspace,test-pax-web,harness-integration-changes,harness-localstack-integration,harness-mongodb-integration,harness-postgres-integration,harness-redis-integration,harness-azure-durable-task-integration,harness-kubernetes-integration,harness-bubblewrap-integration,coverage,docs-only,docs-assets'
-              || needs.classify.outputs.clai2_only == 'true'
-              && 'docs-only,content-checks,mypy,test-all-extras,test-durable-exec,test-lowest-versions,test-temporal-latest,test-examples,test-fastmcp-3,test-harness-browser-use,test-windows-workspace,harness-integration-changes,harness-localstack-integration,harness-mongodb-integration,harness-postgres-integration,harness-redis-integration,harness-azure-durable-task-integration,harness-kubernetes-integration,harness-bubblewrap-integration'
-              || needs.classify.outputs.harness_only == 'true'
-              && needs.classify.outputs.docs_changed == 'true'
-              && 'content-checks,mypy,test-temporal-latest,test-examples,test-pax-clipboard,test-pax-web,harness-integration-changes,harness-localstack-integration,harness-mongodb-integration,harness-postgres-integration,harness-redis-integration,harness-azure-durable-task-integration,harness-kubernetes-integration,harness-bubblewrap-integration'
-              || needs.classify.outputs.harness_only == 'true'
-              && 'docs-only,content-checks,mypy,test-temporal-latest,test-examples,test-pax-clipboard,test-pax-web,harness-integration-changes,harness-localstack-integration,harness-mongodb-integration,harness-postgres-integration,harness-redis-integration,harness-azure-durable-task-integration,harness-kubernetes-integration,harness-bubblewrap-integration'
-              || github.ref_type == 'tag'
-              && 'docs-only,content-checks,test-pax-clipboard,harness-integration-changes,harness-localstack-integration'
-              || 'docs-only,content-checks,test-pax-clipboard,test-pax-web,harness-integration-changes,harness-localstack-integration,harness-mongodb-integration,harness-postgres-integration,harness-redis-integration,harness-azure-durable-task-integration,harness-kubernetes-integration,harness-bubblewrap-integration'
+              format(
+                '{0}{1}',
+                (
+                  needs.classify.outputs.content_only == 'true'
+                  && needs.classify.outputs.docs_changed == 'true'
+                  && 'quality,complexity,mypy,test,test-all-extras,test-durable-exec,test-lowest-versions,test-temporal-latest,test-examples,test-fastmcp-3,test-harness-browser-use,test-pax-clipboard,test-windows-workspace,test-pax-web,harness-integration-changes,harness-localstack-integration,harness-mongodb-integration,harness-postgres-integration,harness-redis-integration,harness-azure-durable-task-integration,harness-kubernetes-integration,harness-bubblewrap-integration,coverage,content-checks'
+                  || needs.classify.outputs.content_only == 'true'
+                  && needs.classify.outputs.docs_changed != 'true'
+                  && 'quality,complexity,mypy,test,test-all-extras,test-durable-exec,test-lowest-versions,test-temporal-latest,test-examples,test-fastmcp-3,test-harness-browser-use,test-pax-clipboard,test-windows-workspace,test-pax-web,harness-integration-changes,harness-localstack-integration,harness-mongodb-integration,harness-postgres-integration,harness-redis-integration,harness-azure-durable-task-integration,harness-kubernetes-integration,harness-bubblewrap-integration,coverage,docs-only,docs-assets'
+                  || needs.classify.outputs.clai2_only == 'true'
+                  && 'docs-only,content-checks,mypy,test-all-extras,test-durable-exec,test-lowest-versions,test-temporal-latest,test-examples,test-fastmcp-3,test-harness-browser-use,test-windows-workspace,harness-integration-changes,harness-localstack-integration,harness-mongodb-integration,harness-postgres-integration,harness-redis-integration,harness-azure-durable-task-integration,harness-kubernetes-integration,harness-bubblewrap-integration'
+                  || needs.classify.outputs.harness_only == 'true'
+                  && needs.classify.outputs.docs_changed == 'true'
+                  && 'content-checks,mypy,test-temporal-latest,test-examples,test-pax-clipboard,test-pax-web,harness-integration-changes,harness-localstack-integration,harness-mongodb-integration,harness-postgres-integration,harness-redis-integration,harness-azure-durable-task-integration,harness-kubernetes-integration,harness-bubblewrap-integration'
+                  || needs.classify.outputs.harness_only == 'true'
+                  && 'docs-only,content-checks,mypy,test-temporal-latest,test-examples,test-pax-clipboard,test-pax-web,harness-integration-changes,harness-localstack-integration,harness-mongodb-integration,harness-postgres-integration,harness-redis-integration,harness-azure-durable-task-integration,harness-kubernetes-integration,harness-bubblewrap-integration'
+                  || github.ref_type == 'tag'
+                  && 'docs-only,content-checks,test-pax-clipboard,harness-integration-changes,harness-localstack-integration'
+                  || 'docs-only,content-checks,test-pax-clipboard,test-pax-web,harness-integration-changes,harness-localstack-integration,harness-mongodb-integration,harness-postgres-integration,harness-redis-integration,harness-azure-durable-task-integration,harness-kubernetes-integration,harness-bubblewrap-integration'
+                ),
+                needs.classify.outputs.tier == 'fast' && ',test-lowest-versions,test-temporal-latest,test-examples,test-fastmcp-3,test-harness-browser-use,test-pax-clipboard,test-windows-workspace,test-pax-web,harness-integration-changes,harness-localstack-integration,harness-mongodb-integration,harness-postgres-integration,harness-redis-integration,harness-azure-durable-task-integration,harness-kubernetes-integration,harness-bubblewrap-integration,coverage' || ''
+              )
             }}
           jobs: ${{ toJSON(needs) }}
 

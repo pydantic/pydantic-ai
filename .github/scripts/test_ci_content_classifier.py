@@ -5,6 +5,7 @@ import os
 import re
 import subprocess
 from pathlib import Path
+from typing import Any
 
 import pytest
 import yaml
@@ -77,6 +78,8 @@ def _classify(
     count_api_failure: bool = False,
     files_api_failure: bool = False,
     status: str = 'modified',
+    full_label: bool = False,
+    fork: bool = False,
 ) -> dict[str, str]:
     workflow = _workflow(workflow_path)
     classify_job = CLASSIFIER_JOB_ADAPTER.validate_python(workflow['jobs']['classify'])
@@ -86,9 +89,13 @@ def _classify(
     gh = tmp_path / 'gh'
     gh.write_text(
         """#!/usr/bin/env bash
-if [[ "$*" == *"--jq .changed_files"* ]]; then
+if [[ "$*" == *"pulls/$PR_NUMBER --jq"* ]]; then
   [[ "${GH_COUNT_FAILURE:-false}" != true ]] || exit 1
-  printf '%s\\n' "$GH_CHANGED_COUNT"
+  if [[ "$*" == *"--jq .changed_files"* ]]; then
+    printf '%s\\n' "$GH_CHANGED_COUNT"
+  else
+    printf '%s\\t%s\\t%s\\n' "$GH_CHANGED_COUNT" "$GH_FULL_LABEL" "$GH_FORK"
+  fi
 elif [[ "$*" == *"pulls/$PR_NUMBER/files"* ]]; then
   [[ "$*" == *"--paginate"* ]] || exit 3
   [[ "${GH_FILES_FAILURE:-false}" != true ]] || exit 1
@@ -121,6 +128,8 @@ fi
         'GH_CHANGED_FILES': files,
         'GH_COUNT_FAILURE': str(count_api_failure).lower(),
         'GH_FILES_FAILURE': str(files_api_failure).lower(),
+        'GH_FULL_LABEL': str(full_label).lower(),
+        'GH_FORK': str(fork).lower(),
     }
     process = subprocess.run(['bash', '-e', '-c', run], env=env, text=True, capture_output=True, check=False)
     assert process.returncode == 0, process.stderr
@@ -252,6 +261,7 @@ def test_incomplete_pr_file_list_defaults_to_full_ci(
         'clai2_web_changed': 'true',
         'harness_only': 'false',
         'pyright_changed': 'true',
+        'tier': 'full',
     }
 
 
@@ -266,7 +276,28 @@ def test_non_pr_events_keep_full_ci_defaults(tmp_path: Path):
         'clai2_web_changed': 'true',
         'harness_only': 'false',
         'pyright_changed': 'true',
+        'tier': 'full',
     }
+
+
+def test_pull_requests_run_the_fast_tier_unless_labelled_or_from_a_fork(tmp_path: Path):
+    changed_files = [('pydantic_ai_slim/pydantic_ai/agent/__init__.py', '')]
+
+    def tier(name: str, **kwargs: Any) -> str:
+        (tmp_path / name).mkdir()
+        return _classify(tmp_path / name, changed_files, **kwargs)['tier']
+
+    assert tier('plain') == 'fast'
+    assert tier('labelled', full_label=True) == 'full'
+    assert tier('fork', fork=True) == 'full'
+    assert tier('merge-group', event_name='merge_group') == 'full'
+
+
+def test_fast_tier_keeps_the_change_classification(tmp_path: Path):
+    outputs = _classify(tmp_path, [('README.md', '')])
+
+    assert outputs['tier'] == 'fast'
+    assert outputs['content_only'] == 'true'
 
 
 @pytest.mark.parametrize(
@@ -697,7 +728,8 @@ def test_aggregate_requires_the_selected_lightweight_job():
     harness_skips = set(branches[4].split(','))
     tag_skips = set(branches[5].split(','))
     default_skips = set(branches[6].split(','))
-    assert len(branches) == 7
+    # The eighth is what the fast tier adds (see `test_ci_matrix.py`).
+    assert len(branches) == 8
 
     assert 'content-checks' in docs_skips
     assert 'docs-only' not in docs_skips
@@ -832,6 +864,7 @@ def test_pax_web_workflow_is_gated_on_the_classifier_output():
 
     assert job['if'] == (
         "needs.classify.outputs.content_only != 'true' && needs.classify.outputs.clai2_web_changed == 'true'"
+        " && needs.classify.outputs.tier == 'full'"
     )
 
 
