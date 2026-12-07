@@ -92,6 +92,7 @@ from pydantic_ai.usage import RequestUsage, RunUsage, UsageLimits
 from pydantic_ai_harness import CodeMode, HarnessDeprecationWarning, ToolOutputLimits
 from pydantic_ai_harness._code_tools import sanitize_tool_name
 from pydantic_ai_harness._monty_exec import MontyExecutor
+from pydantic_ai_harness._plan_mode_kinds import EXIT_PLAN_MODE_KIND
 from pydantic_ai_harness.code_mode import (
     FOLD_INTO_CODE_MODE,
     CodeModeResourceLimits,
@@ -2118,6 +2119,19 @@ class TestCodeMode:
         assert 'async def get_user' in description
         assert 'async def computer' not in description
         assert tools['computer'].tool_def.tool_kind == COMPUTER_KIND.id
+
+    async def test_exit_plan_mode_not_sandboxed_even_if_not_model_facing(self) -> None:
+        """`PlanMode`'s `exit_plan_mode` stays native whatever `model_facing` says, so plan approval stays a direct call."""
+        td_exit = ToolDefinition(
+            name='exit_plan_mode', tool_kind=EXIT_PLAN_MODE_KIND, annotations=ToolAnnotations(model_facing=False)
+        )
+        wrapper = CodeMode[object](tools='all', dynamic_catalog=False).get_wrapper_toolset(_StaticToolset([td_exit]))
+        assert isinstance(wrapper, CodeModeToolset)
+
+        tools = await wrapper.get_tools(build_run_context(None))
+
+        assert 'exit_plan_mode' in tools
+        assert 'exit_plan_mode' not in (tools['run_code'].tool_def.description or '')
 
     async def test_code_execution_tool_not_sandboxed(self) -> None:
         """A tool that is itself a code sandbox (carries `code_arg_name` metadata) stays native.
