@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 
@@ -273,6 +274,34 @@ class TestPruneToolResults:
         returns = _returns(result.all_messages())
         assert returns['g1'] == JUNK
         assert returns['p1'] == 'Not pruned: pruning was held back for now.'
+
+    @pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
+    async def test_parallel_prunes_both_land_when_a_listener_yields(self) -> None:
+        hooks = Hooks[None]()
+
+        @hooks.on.event(CompactionStartEvent)
+        async def pause(ctx: RunContext[None], event: CompactionStartEvent) -> None:
+            await asyncio.sleep(0)
+
+        greps = ModelResponse(
+            parts=[
+                ToolCallPart('grep', {'pattern': 'TODO'}, tool_call_id='g1'),
+                ToolCallPart('grep', {'pattern': 'FIXME'}, tool_call_id='g2'),
+            ]
+        )
+        summary = 'grep matched build fingerprints only'
+        prunes = ModelResponse(
+            parts=[
+                ToolCallPart('prune_tool_result', {'tool_call_id': g, 'summary': summary}, tool_call_id=f'p{g}')
+                for g in ('g1', 'g2')
+            ]
+        )
+        script = Script([greps, prunes, DONE])
+
+        result = await _agent(script, hooks, PruneToolResults()).run('find the TODOs')
+
+        returns = _returns(result.all_messages())
+        assert returns['g1'] == returns['g2'] == PRUNED
 
 
 @pytest.mark.skipif(not logfire_import_successful(), reason='logfire not installed')

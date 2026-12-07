@@ -297,7 +297,7 @@ async def compact_with_span(
     tokenizer: Callable[[str], int] | None = None,
     reason: CompactionReason | None = 'threshold',
     focus: str | None = None,
-    on_cancel: Callable[[str | None], None] | None = None,
+    on_cancel: Callable[[], None] | None = None,
     background: BackgroundOutcome | None = None,
 ) -> list[ModelMessage]:
     """Run *compact* between core's compaction events, and emit a `compact_messages` span when it changes the history.
@@ -323,17 +323,16 @@ async def compact_with_span(
             recorded as `compaction.model_requested`. `None` emits no events, for a compaction
             outside an agent run, which has no event stream to dispatch them on.
         focus: What the compaction should keep, reported on the start event.
-        on_cancel: Called with the listener's `cancel_reason` when a listener cancelled the attempt,
-            which then neither compacts nor records a span.
+        on_cancel: Called when a listener cancelled the attempt, which then neither compacts nor records a span.
         background: What became of a background compaction, recorded as `compaction.background`
             when there was one.
     """
     # Snapshotted so a strategy that edits `messages` in place is still measured against what it was given.
     before = list(messages)
     events = _CompactionEvents(ctx=ctx, strategy=strategy, reason=reason, focus=focus, messages=before)
-    if (cancelled := await events.start()) is not None:
+    if await events.start() is not None:
         if on_cancel is not None:
-            on_cancel(cancelled.cancel_reason)
+            on_cancel()
         return messages
     token = open_receipt_scope()
     recorded_attributes: dict[str, AttributeValue] = {}

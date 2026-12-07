@@ -219,7 +219,7 @@ class CompactOnRequest(AbstractCapability[AgentDepsT]):
             reason='model_requested',
             focus=request.focus,
             # Dropped like a request core's compaction step drops on a cancel: the model can ask again.
-            on_cancel=lambda _reason: self._uncount(),
+            on_cancel=self._uncount,
         )
         ctx.messages[:] = compacted
         record_compaction_reclaim(
