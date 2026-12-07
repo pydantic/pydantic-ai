@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 from datetime import timedelta
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -37,7 +38,7 @@ from pydantic_ai.usage import RequestUsage
 
 try:
     from temporalio import workflow
-    from temporalio.client import Client
+    from temporalio.client import Client, WorkflowHistory
     from temporalio.worker import Replayer, Worker
 
     from pydantic_ai.durable_exec.temporal import (
@@ -284,6 +285,35 @@ async def test_model_activity_input_starts_at_the_native_compaction_part(client:
     assert [len(messages_in) for messages_in in inputs] == [2, 4]
     for messages_in in inputs:
         assert messages_in == messages[2 : 2 + len(messages_in)]
+
+
+_MAIN_HISTORY = Path(__file__).parent / 'histories' / 'trimmed_compaction_recorded_on_main.json'
+"""`TrimmedCompactionWorkflow`'s history, recorded with the code from before activity inputs were trimmed."""
+
+
+async def test_trimmed_compaction_history_recorded_before_trimming_replays():
+    """A run recorded before the model-request activity input was trimmed at a compaction part replays without a patch.
+
+    The trim only changes what an activity is given, which a replay doesn't compare with the recorded input, not
+    which activities the workflow schedules, so a run in flight across the upgrade continues.
+    """
+    history = WorkflowHistory.from_json(TrimmedCompactionWorkflow.__name__, _MAIN_HISTORY.read_text())
+    scheduled = [
+        event.activity_task_scheduled_event_attributes
+        for event in history.events
+        if event.HasField('activity_task_scheduled_event_attributes')
+    ]
+    assert [attributes.activity_type.name for attributes in scheduled] == [
+        'agent__temporal_native_compaction_trimming__model_compact_messages',
+        'agent__temporal_native_compaction_trimming__model_request',
+        'agent__temporal_native_compaction_trimming__model_request',
+    ]
+    # It was recorded untrimmed: the request after the compaction was given the conversation before it.
+    first_input = ModelMessagesTypeAdapter.validate_python(json.loads(scheduled[1].input.payloads[0].data)['messages'])
+    assert isinstance(first_input[0], ModelRequest)
+    assert [part.content for part in first_input[0].parts if isinstance(part, UserPromptPart)] == ['Hello']
+
+    await Replayer(workflows=[TrimmedCompactionWorkflow], plugins=[PydanticAIPlugin()]).replay_workflow(history)
 
 
 class _ThresholdModel(FunctionModel):
