@@ -1312,6 +1312,36 @@ async def test_for_run_cannot_change_the_workspace_selected_before_it(tmp_path: 
         await Agent(TestModel(), capabilities=[ReadOnlyPerRun(tmp_path)]).run('go')
 
 
+async def test_for_run_returning_a_new_capability_keeps_an_attached_sandbox_workspace() -> None:
+    """A backend that gets its `ref` when it attaches doesn't read as swapped to the post-`for_run` check.
+
+    `for_run` reads the workspace, which attaches (and gives a ref to) the one selected before it; the
+    check then asks the capabilities again, which builds a fresh backend that has no ref yet. That isn't a change.
+    """
+    provider = InMemoryProvider()
+
+    class ReadsAndRebuilds(AbstractCapability[Any]):
+        async def for_run(self, ctx: RunContext[Any]) -> AbstractCapability[Any]:
+            await ctx.workspace.working_dir()
+            return ReadsAndRebuilds()
+
+    result = await Agent(TestModel(), capabilities=[provider.capability(), ReadsAndRebuilds()]).run('go')
+
+    assert result.workspace.ref == WorkspaceRef(provider=provider.name, id='env-1')
+
+
+async def test_for_run_cannot_swap_a_sandbox_workspace_for_another_one() -> None:
+    provider = InMemoryProvider()
+
+    class SwapsWorkspace(AbstractCapability[Any]):
+        async def for_run(self, ctx: RunContext[Any]) -> AbstractCapability[Any]:
+            await ctx.workspace.working_dir()
+            return provider.capability(read_only=True)
+
+    with pytest.raises(UserError, match="A capability's `for_run` changed the workspace"):
+        await Agent(TestModel(), capabilities=[SwapsWorkspace(), provider.capability()]).run('go')
+
+
 async def test_failed_run_error_hook_exposes_workspace_ref_for_cleanup() -> None:
     backend = FakeWorkspace('failed-run')
     seen: list[WorkspaceRef | None] = []

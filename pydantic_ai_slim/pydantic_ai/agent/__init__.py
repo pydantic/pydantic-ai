@@ -789,6 +789,11 @@ def _select_pre_run_workspace(
     return selected, pre_run_root
 
 
+def _workspace_ref(workspace: Workspace | None) -> WorkspaceRef | None:
+    """The `ref` of a selected workspace, `None` for no workspace or one that has none yet."""
+    return workspace.ref if workspace is not None else None
+
+
 def _select_post_for_run_workspace(
     initial_ctx: RunContext[AgentDepsT],
     resolved_caps: _ResolvedRunCapabilities[AgentDepsT],
@@ -797,6 +802,7 @@ def _select_post_for_run_workspace(
     explicit: WorkspaceBackend | None,
     offered_ref: WorkspaceRef | None,
     selected: Workspace | None,
+    selected_ref: WorkspaceRef | None,
     pre_run_root: AbstractCapability[AgentDepsT],
     history_ref: WorkspaceRef | None,
     model_layers_unchanged: bool,
@@ -805,7 +811,9 @@ def _select_post_for_run_workspace(
 
     A workspace capability that exists only after `for_run` (one a `for_run` returns, or a capability function's
     the run couldn't call first) is asked now, setting the workspace on `initial_ctx`. One selected before
-    `for_run` is final: `for_run` may have used it.
+    `for_run` is final: `for_run` may have used it. `selected_ref` is the selection's ref before `for_run`: a
+    backend gets its ref when it attaches, which `for_run` may have caused, while the workspace asked for again
+    here is as new as it was then.
     """
     run_capability = resolved_caps.run_capability
     if explicit is None and not model_layers_unchanged and run_capability._has_get_workspace:  # pyright: ignore[reportPrivateUsage]
@@ -818,7 +826,7 @@ def _select_post_for_run_workspace(
                 )
         elif candidate is None or (workspace_layers(candidate), candidate.ref) != (
             workspace_layers(selected),
-            selected.ref,
+            selected_ref,
         ):
             raise exceptions.UserError(
                 "A capability's `for_run` changed the workspace this run selected before `for_run`. The "
@@ -2320,6 +2328,8 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         selected_workspace, called = await _select_capability_function_workspace(
             initial_ctx, base_capability, extra_capabilities, selected=selected_workspace, ref=offered_ref
         )
+        # Before `for_run` can attach it: the check after `for_run` compares against a selection that hasn't.
+        selected_ref = _workspace_ref(selected_workspace)
         with called_factories(called):
             resolved_caps = await self._resolve_run_capabilities(
                 initial_ctx,
@@ -2357,6 +2367,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             explicit=explicit_workspace,
             offered_ref=offered_ref,
             selected=selected_workspace,
+            selected_ref=selected_ref,
             pre_run_root=pre_run_root,
             history_ref=historical_workspace_ref,
             model_layers_unchanged=model_layers_unchanged,
