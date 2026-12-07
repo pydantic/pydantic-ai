@@ -802,6 +802,21 @@ class TestToolset:
         await agent.run('go', workspace=LocalWorkspaceBackend(working_dir=tmp_path))
         assert offered and all('inventory_agent_context' in tools for tools in offered)
 
+    async def test_inventory_tool_steps_aside_for_a_deferred_file_system(self, tmp_path: Path) -> None:
+        """An unloaded `FileSystem` still supersedes the inventory tool by kind, so it can't list paths `FileSystem` would deny."""
+        offered: list[set[str]] = []
+
+        async def respond(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+            offered.append({tool.name for tool in info.function_tools})
+            yield 'done'
+
+        agent = Agent(
+            FunctionModel(stream_function=respond),
+            capabilities=[RepoContext[object](expose_inventory_tool=True), FileSystem(id='files', defer_loading=True)],
+        )
+        await agent.run('go', workspace=LocalWorkspaceBackend(working_dir=tmp_path))
+        assert offered == [{'load_capability'}]
+
 
 class TestScanAssets:
     async def test_full_shape(self, tmp_path: Path, workspace: Workspace) -> None:
