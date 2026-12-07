@@ -14,7 +14,7 @@ ends the web UI; `/web status` shows its address.
 To use only the browser, start Pax with `--web` (also `uvx pydantic-ai-pax --web`). It prints
 the address, opens it, and logs the session it started with to the terminal until Ctrl+C, which
 ends every session. There, each session you open is live in its own directory, with that
-directory's `AGENTS.md`, skills, `.clai/settings.json`, and MCP files, as if Pax had started
+directory's `AGENTS.md`, skills, `.pax/settings.json`, and MCP files, as if Pax had started
 there; Pax's own working directory never changes. **New session** asks where the session runs.
 It lists one row per project from the sidebar, the current one first, and a project's row starts
 in the checkout you are in, else the project's main one. A project's chevron, or →, shows its
@@ -72,10 +72,10 @@ after the turn. Alt+Enter (Option+Enter on a Mac), or the bolt button beside Sen
 turn instead: its model reads the message at its next request, and the transcript shows it then.
 Commands are never steered, a message with images attached is queued as Enter queues it, and a
 message typed while no turn runs is just sent. Alt+Enter with nothing typed steers the oldest queued
-message. Everything waiting is listed above the composer,
-whether you queued it here, in another browser, or in the terminal: edit a message in place (Enter
-saves, Esc cancels), steer it now, or remove it before it runs. A message that runs while you edit it
-is queued again as a new follow-up when you save, as in the terminal.
+message, as Ctrl+N does in the terminal prompt while keeping the draft. Everything waiting is listed
+above the composer, whether you queued it here, in another browser, or in the terminal: edit a
+message in place (Enter saves, Esc cancels), steer it now, or remove it before it runs. A message
+that runs while you edit it is queued again as a new follow-up when you save, as in the terminal.
 
 Between turns, hover or focus one of your prompts for **Edit** and **Retry**, the browser's
 [rewind](README.md#rewind-a-conversation). Edit opens the prompt in place; Send (or Enter) removes it

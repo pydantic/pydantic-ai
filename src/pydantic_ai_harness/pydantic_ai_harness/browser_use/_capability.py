@@ -344,6 +344,7 @@ class BrowserUse(AbstractCapability[AgentDepsT]):
                 session_scope=self.session_scope,
                 cdp_url=self.cdp_url,
                 browser_use_telemetry=self.browser_use_telemetry,
+                id=self.id or 'browser_use',
             )
         return self._toolset
 
