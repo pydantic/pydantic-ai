@@ -30,9 +30,10 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
 
     Protocol reference: <https://chromedevtools.github.io/devtools-protocol/>.
 
-    Adds the `browser_cdp` tool, and `browser_drive` when `driver` is set. Each run launches its own Chrome, with a
-    throwaway profile unless `user_data_dir` names one to keep, and closes it when the run ends. Raw CDP is a low-level API, so models do best with it when they
-    write code that calls the tool in loops: combine it with `CodeMode`.
+    Adds the `browser_cdp` tool, and `browser_drive` when `driver` is set. Each run launches its own Chrome with a
+    throwaway profile, closed when the run ends, unless `user_data_dir` names one to keep (see that field for how runs
+    share a kept profile's Chrome). Raw CDP is a low-level API, so models do best with it when they write code that
+    calls the tool in loops: combine it with `CodeMode`.
 
     ```python
     from pydantic_ai import Agent

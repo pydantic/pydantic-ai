@@ -78,8 +78,18 @@ PROCESS_NOTIFIED = 21
 OWNER_FILE = 'pydantic-ai-cdp-browser.json'
 """Written to a kept profile at launch: the Chrome's DevTools address, and who launched it with which settings."""
 
-HOST_GRANTS = ('file_system_', 'media_stream_', 'camera_pan_tilt_zoom', 'bluetooth_', 'hid_', 'serial_', 'usb_')
-"""Prefixes of the site permissions to the host's files and devices a kept profile can hold, dropped at each launch."""
+SITE_STATE = (
+    ('profile', 'content_settings', 'exceptions'),
+    ('profile', 'default_content_setting_values'),
+    ('protocol_handler', 'allowed_origin_protocol_pairs'),
+    ('session',),
+)
+"""Preferences reset at each launch on a kept profile: site permissions and their defaults, remembered approvals to open
+desktop apps, and the pages to open at startup."""
+
+STARTUP_STATE = ('Service Worker', 'Download Service', 'Reporting and NEL')
+"""Sub-profile files removed at each launch on a kept profile, since Chrome would send their requests outside the egress
+guard: stored service workers and their Background Fetch jobs, and pending downloads and reports."""
 
 PROFILE_LOCKS: dict[Path, anyio.Lock] = {}
 """One lock per kept profile, held while a run finds or launches its Chrome."""
@@ -109,8 +119,8 @@ async def launch_chrome(
 
     Without `user_data_dir`, Chrome gets a throwaway profile that is removed on exit. With one, Chrome uses and keeps
     that directory, so cookies, logins and storage carry over to the next launch; a `DevToolsActivePort` left there by
-    a Chrome that did not exit cleanly is removed first, so the port read is this launch's, and so are the `HOST_GRANTS`
-    sites hold in it.
+    a Chrome that did not exit cleanly is removed first, so the port read is this launch's, and its `SITE_STATE` and
+    `STARTUP_STATE` are reset.
 
     Downloads are denied, since they would write to the host filesystem. On exit Chrome is asked to close, then its
     whole process group is killed, and only then is a throwaway profile removed: removing it while a child process is
@@ -127,7 +137,7 @@ async def launch_chrome(
         await anyio.Path(profile).mkdir(mode=0o700, parents=True, exist_ok=True)
         with suppress(FileNotFoundError):
             await anyio.Path(profile / 'DevToolsActivePort').unlink()
-        await anyio.to_thread.run_sync(drop_host_grants, profile)
+        await anyio.to_thread.run_sync(reset_site_state, profile)
     sandbox_args = [] if sandbox else ['--no-sandbox']
     profile_args = [f'--user-data-dir={profile}', '--no-first-run', '--no-default-browser-check']
     try:
@@ -159,6 +169,8 @@ async def launch_chrome(
         finally:
             await kill_process_group(process)
         if user_data_dir is not None and (url := reopen_at()) is not None:
+            # So the window opens only `url`, not a session or startup pages the profile saved.
+            await anyio.to_thread.run_sync(reset_site_state, profile)
             await start_window([executable, *sandbox_args, *profile_args, url])
     finally:
         if user_data_dir is None:
@@ -308,25 +320,39 @@ async def check_own_browser(client: CDPClient, process: Process) -> None:
         raise RuntimeError('Another Chrome took over the profile while this one started: try again.')
 
 
-def drop_host_grants(profile: Path) -> None:
-    """Remove the `HOST_GRANTS` a kept profile holds, so a site reaches the host's files or devices only by asking again.
+def reset_site_state(profile: Path) -> None:
+    """Reset each sub-profile's `SITE_STATE` and remove its `STARTUP_STATE`, keeping cookies, sign-ins and storage.
 
-    A linked sub-profile is skipped: it is another profile's, outside `profile`.
+    Both preference files are reset, since on macOS and Windows Chrome keeps protected settings, such as the startup
+    pages, in `Secure Preferences`. A linked sub-profile is refused: Chrome would load it, but it is another profile's,
+    not this one's to change.
     """
-    for path in profile.glob('*/Preferences'):
-        if path.parent.is_symlink():
-            continue
-        with suppress(OSError, ValueError):
-            prefs: object = json.loads(path.read_text(encoding='utf-8'))
-            exceptions = prefs
-            for key in ('profile', 'content_settings', 'exceptions'):
-                exceptions = exceptions.get(key) if is_str_keyed_dict(exceptions) else None
-            if not is_str_keyed_dict(exceptions):
-                continue
-            if grants := [key for key in exceptions if key.startswith(HOST_GRANTS)]:
-                for key in grants:
-                    del exceptions[key]
-                write_replacing(path, json.dumps(prefs))
+    for sub_profile in {path.parent for path in profile.glob('*/*Preferences')}:
+        prefs_files = [sub_profile / name for name in ('Preferences', 'Secure Preferences')]
+        if sub_profile.is_symlink() or any(path.is_symlink() for path in prefs_files):
+            raise RuntimeError(
+                f'{sub_profile.name} in {profile} is a link, so CDPBrowser cannot reset its site state: '
+                'replace it with a directory, or use another user_data_dir.'
+            )
+        for name in STARTUP_STATE:
+            for state in sub_profile.glob(f'{name}*'):
+                if state.is_dir() and not state.is_symlink():
+                    shutil.rmtree(state)
+                else:
+                    state.unlink()
+        for path in prefs_files:
+            with suppress(OSError, ValueError):
+                prefs: object = json.loads(path.read_text(encoding='utf-8'))
+                dropped = [dict_at(prefs, *keys[:-1]).pop(keys[-1], None) for keys in SITE_STATE]
+                if any(value is not None for value in dropped):
+                    write_replacing(path, json.dumps(prefs))
+
+
+def dict_at(value: object, *keys: str) -> dict[str, object]:
+    """The dict at `keys` in nested JSON, or an empty one when there is none."""
+    for key in keys:
+        value = value.get(key) if is_str_keyed_dict(value) else None
+    return value if is_str_keyed_dict(value) else {}
 
 
 def write_replacing(path: Path, text: str) -> None:
