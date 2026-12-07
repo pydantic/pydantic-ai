@@ -411,8 +411,8 @@ class TrajectoryJudge(AbstractCapability[AgentDepsT]):
 
 
 def _work_id(ctx: RunContext[Any], base: str) -> str:
-    """`base`, suffixed if live work already has it, as same-named judges can launch on one step."""
-    live = {work.id for work in ctx.in_flight.live(kind=_IN_FLIGHT_KIND)}
+    """`base`, suffixed if live work of any kind already has it, as same-named judges can launch on one step."""
+    live = {work.id for work in ctx.in_flight.live()}
     work_id, repeats = base, 0
     while work_id in live:
         repeats += 1

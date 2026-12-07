@@ -1182,7 +1182,7 @@ class TestFailureHandling:
         [judge_work] = works
         assert (judge_work.name, judge_work.on_end, judge_work.state) == ('trajectory-judge', 'cancel', 'cancelled')
 
-    async def test_same_named_judges_on_one_step_get_distinct_work_ids(self) -> None:
+    async def test_judges_on_one_step_get_work_ids_no_live_work_has(self) -> None:
         gate = asyncio.Event()
 
         async def judge_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:  # pragma: lax no cover
@@ -1190,11 +1190,15 @@ class TestFailureHandling:
             return _all_good_response()
 
         ctx = _ctx()
+        ctx.in_flight.register(kind='other', name='other', id='trajectory-judge@1')
         request_context = _request_context(ctx, _hi_request())
         for _ in range(2):
             run_cap = await TrajectoryJudge(model=FunctionModel(judge_fn), every=1).for_run(ctx)
             await run_cap.after_model_request(ctx, request_context=request_context, response=_text_response())
-        assert [work.id for work in ctx.in_flight.live()] == ['trajectory-judge@1', 'trajectory-judge@1#1']
+        assert [work.id for work in ctx.in_flight.live(kind='trajectory_judge')] == [
+            'trajectory-judge@1#1',
+            'trajectory-judge@1#2',
+        ]
         await _end_run(ctx)
 
     async def test_run_failure_discards_the_in_flight_evaluation(self) -> None:
