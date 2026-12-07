@@ -452,8 +452,9 @@ async def test_is_tool_available_definition_survives_aggregator_fold() -> None:
 
     assert result.output == 'done'
     assert folding_toolset is not None
-    # Not listed before the load, so not asked about then.
-    assert folding_toolset.availability == [True, True]
+    # Not listed before the load, so not asked about then: once for the load, which names what it reveals from the
+    # listing, and once for each of the two steps after it.
+    assert folding_toolset.availability == [True, True, True]
 
 
 @pytest.mark.moves_cache_prefix(

@@ -352,6 +352,9 @@ def _record_attempt(error: ToolRetryError, *, attempt: int | None, max_retries: 
     return error
 
 
+_UNKNOWN_TOOL_REFUSAL_KEY = '<unknown-tool>'
+"""What `ToolManager.availability_refused` holds for the run's one free refusal of an unknown tool name."""
+
 _UNLOADED_HINT = (
     '. If the tool belongs to a capability that is not loaded yet, call `load_capability` for it first. '
     'Not loaded: {ids}.'
@@ -437,7 +440,7 @@ class ToolManager(Generic[AgentDepsT]):
     succeeded_tools: set[str] = field(default_factory=set[str])
     """Names of tools that succeeded in this run step."""
     availability_refused: set[str] = field(default_factory=set[str])
-    """Names of tools that have already spent their one free availability refusal this run.
+    """Names of tools that have already spent their one free availability refusal this run, and the key for the run's one free refusal of an unknown tool name.
 
     Kept apart from `retries` so a refusal — which is about the state of the run, not about the
     call's arguments — cannot consume the budget the tool needs for a real failure later. Spans
@@ -1021,11 +1024,17 @@ class ToolManager(Generic[AgentDepsT]):
         # leave the tool with nothing left when it is later called properly and fails for real.
         # Later refusals of the same tool charge normally, so a model that never takes the
         # correction still ends the run.
+        #
+        # An unknown name is one free refusal for the whole run, not one per name, so a model can't keep a run going
+        # on fresh invalid names; and with no retries to spend, nothing is free.
+        refusal_key = _UNKNOWN_TOOL_REFUSAL_KEY if isinstance(error, _UnknownTool) else name
         attempt: int | None = None
         if (
-            isinstance(error, _ToolUnavailable) or (isinstance(error, _UnknownTool) and error.may_be_unloaded)
-        ) and name not in self.availability_refused:
-            self.availability_refused.add(name)
+            (isinstance(error, _ToolUnavailable) or (isinstance(error, _UnknownTool) and error.may_be_unloaded))
+            and max_retries > 0
+            and refusal_key not in self.availability_refused
+        ):
+            self.availability_refused.add(refusal_key)
         else:
             attempt = self._check_max_retries(name, max_retries, cause)
             self.failed_tools.add(name)

@@ -908,3 +908,42 @@ async def test_available_capability_ids_is_a_deprecated_alias_for_active_capabil
     # compares empty to empty, which a hardcoded `set()` would satisfy.
     assert deprecated_reads[0] == active
     assert 'always-on' in deprecated_reads[0]
+
+
+async def test_unknown_tool_names_are_charged_when_a_capability_is_unloaded_and_the_budget_is_zero() -> None:
+    """A model can't keep a run going by calling a fresh unknown name each turn: the free refusal isn't per name."""
+    calls = 0
+
+    def fresh_name_each_turn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        nonlocal calls
+        calls += 1
+        return ModelResponse(parts=[ToolCallPart(tool_name=f'bogus_{calls}', args={}, tool_call_id=f'b{calls}')])
+
+    guarded = Capability[Any](
+        id='guarded', description='Guarded tools.', toolsets=[FunctionToolset([secret_op])], defer_loading=True
+    )
+    agent = Agent(FunctionModel(fresh_name_each_turn), capabilities=[guarded], retries=0)
+
+    with pytest.raises(UnexpectedModelBehavior, match='exceeded max retries'):
+        await agent.run('hello')
+    assert calls == 1
+
+
+async def test_the_free_refusal_of_unknown_tool_names_is_spent_once_per_run() -> None:
+    calls = 0
+
+    def fresh_name_each_turn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        nonlocal calls
+        calls += 1
+        if calls > 3:
+            return make_text_response('done')
+        return ModelResponse(parts=[ToolCallPart(tool_name=f'bogus_{calls}', args={}, tool_call_id=f'b{calls}')])
+
+    guarded = Capability[Any](
+        id='guarded', description='Guarded tools.', toolsets=[FunctionToolset([secret_op])], defer_loading=True
+    )
+    agent = Agent(FunctionModel(fresh_name_each_turn), capabilities=[guarded])
+
+    assert (await agent.run('hello')).output == 'done'
+    # The first name is refused free; the later ones charge their own (default budget of 1) and are refused too.
+    assert calls == 4
