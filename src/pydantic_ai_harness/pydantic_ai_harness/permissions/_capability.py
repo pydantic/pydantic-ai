@@ -33,7 +33,8 @@ PermissionMode = Literal['full', 'auto', 'read-only']
 """How much the agent may do without asking.
 
 - `'full'`: every call runs without asking.
-- `'auto'`: file writes and commands run, except commands matching `Permissions.ask_commands`.
+- `'auto'`: file writes and commands run, except commands matching `Permissions.ask_commands`. With
+  `Permissions.review`, the calls left undecided are held for a reviewer.
 - `'read-only'`: every file write and every command asks first.
 """
 
@@ -55,6 +56,11 @@ DEFAULT_ASK_COMMANDS: tuple[str, ...] = (
 """Regular expressions for the commands `'auto'` asks about: forced or recursive deletes, `git push` and
 history rewrites, `sudo`, network clients, and package installs. Each is searched for anywhere in the command."""
 
+_REVIEW_KEY = 'permissions_review'
+"""The approval metadata key marking a call `Permissions.review` holds for a reviewer."""
+
+_REVIEW_REASON = 'Auto mode asks about this call: no rule allows it, and no reviewer cleared it.'
+
 
 class _Asked(BaseModel):
     action: PermissionAction
@@ -69,6 +75,8 @@ class _Decision(NamedTuple):
     reason: str | None = None
     action: PermissionAction | None = None
     """What a denied call would have done, `None` for a call that runs no command and writes no file."""
+    review: bool = False
+    """Whether a reviewer may approve the held call in place of a person."""
 
 
 class _AskedMetadata(BaseModel):
@@ -180,6 +188,14 @@ class Permissions(AbstractCapability[AgentDepsT]):
     ask_commands: Sequence[str] = DEFAULT_ASK_COMMANDS
     """Regular expressions for the commands `'auto'` asks about, searched for anywhere in the command."""
 
+    review: bool = False
+    """In `'auto'`, hold the calls no rule or mode decides for a reviewer, instead of running them.
+
+    These are commands no rule allows and no `ask_commands` pattern matches, and calls to tools annotated
+    `read_only=False`. `reviewable_requests` picks them out of a run's `DeferredToolRequests` for an
+    `ApprovalReviewer`; the ones it does not clear go to the person like any other held call.
+    """
+
     remembered: MutableSet[RememberedApproval] = field(
         default_factory=set[RememberedApproval], repr=False, compare=False
     )
@@ -211,6 +227,7 @@ class Permissions(AbstractCapability[AgentDepsT]):
         *,
         rules: Sequence[PermissionRuleSpec] = (),
         ask_commands: Sequence[str] = DEFAULT_ASK_COMMANDS,
+        review: bool = False,
         id: str | None = None,
         description: str | None = None,
         defer_loading: bool = False,
@@ -220,6 +237,7 @@ class Permissions(AbstractCapability[AgentDepsT]):
             mode,
             rules=[PermissionRule[AgentDepsT](**rule) for rule in rules],
             ask_commands=ask_commands,
+            review=review,
             id=id,
             description=description,
             defer_loading=defer_loading,
@@ -306,7 +324,15 @@ class Permissions(AbstractCapability[AgentDepsT]):
         asked = self._mode_asks(mode, tool_def=tool_def, args=args, command=command, allowed=rule is not None)
         if asked is not None:
             return _Decision('ask', 'mode', asked, asked.reason)
-        return _Decision('allow', 'mode') if rule is None else _Decision('allow', 'rule', reason=rule.reason)
+        if rule is not None:
+            return _Decision('allow', 'rule', reason=rule.reason)
+        if self.review and mode == 'auto':
+            if command is not None:
+                asked = _Asked(action='command', subject=command, reason=_REVIEW_REASON)
+                return _Decision('ask', 'mode', asked, _REVIEW_REASON, review=True)
+            if tool_def.annotations is not None and tool_def.annotations.read_only is False:
+                return _Decision('ask', 'mode', reason=_REVIEW_REASON, review=True)
+        return _Decision('allow', 'mode')
 
     def _mode_asks(
         self,
@@ -367,10 +393,11 @@ def _refusal(decision: _Decision) -> SkipToolExecution | ApprovalRequired:
         what = 'tool call' if decision.action is None else _WHAT[decision.action]
         message = f'A permission rule denied this {what}, so it did not run. Do not retry it.'
         return SkipToolExecution(ToolDenied(f'{message} Reason: {reason}' if reason else message))
+    review = {_REVIEW_KEY: True} if decision.review else {}
     if asked is None:
         # Not a command or file write, so it takes the plain approval flow, like `requires_approval=True`.
-        return ApprovalRequired(metadata={'reason': reason} if reason else None)
-    return ApprovalRequired(metadata=_AskedMetadata(permissions=asked).model_dump())
+        return ApprovalRequired(metadata={'reason': reason, **review} if reason else None)
+    return ApprovalRequired(metadata={**_AskedMetadata(permissions=asked).model_dump(), **review})
 
 
 def _trace(ctx: RunContext[AgentDepsT], mode: PermissionMode, decision: _Decision) -> None:
@@ -419,6 +446,12 @@ def permission_requests(requests: DeferredToolRequests) -> list[PermissionReques
             continue
         found.append(PermissionRequest(call=call, action=asked.action, subject=asked.subject, reason=asked.reason))
     return found
+
+
+def reviewable_requests(requests: DeferredToolRequests) -> DeferredToolRequests | None:
+    """`requests` narrowed to the approvals `Permissions.review` holds for a reviewer; `None` when it holds none."""
+    held = [call for call in requests.approvals if requests.metadata.get(call.tool_call_id, {}).get(_REVIEW_KEY)]
+    return replace(requests, approvals=held, calls=[]) if held else None
 
 
 async def ask_permissions(requests: DeferredToolRequests, approver: Approver) -> DeferredToolResults | None:

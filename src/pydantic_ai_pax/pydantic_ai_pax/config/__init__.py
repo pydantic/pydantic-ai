@@ -151,8 +151,9 @@ class Settings(BaseModel):
     permissions: PermissionMode = Field(
         default='auto',
         description=(
-            'What runs without asking: full runs everything; auto asks before commands that delete, push, '
-            'install, or reach the network; read-only asks before every file write and command. /permissions sets it.'
+            'What runs without asking: full runs everything; auto has a reviewer model check commands and asks before '
+            'those it flags or that delete, push, install, or reach the network; read-only asks before every file '
+            'write and command. /permissions sets it.'
         ),
     )
     instructions: str = Field(

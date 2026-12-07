@@ -99,6 +99,10 @@ In a [durable](https://pydantic.dev/docs/ai/capabilities/durable_execution/overv
 
 `ask_commands` is a list of regular expressions, each searched for anywhere in the command. `DEFAULT_ASK_COMMANDS` asks about forced or recursive deletes (`rm -rf`), `git push`, `git reset --hard` and `git clean`, `sudo`, network clients (`curl`, `wget`, `ssh`, and others), package installs, `dd`, and `mkfs`. It is a convenience, not a sandbox: a command can do the same thing in a form no pattern matches, such as a script it writes first. Use a [sandbox](https://pydantic.dev/docs/ai/core-concepts/workspace/) when the agent must not reach something.
 
+## Reviewing what `'auto'` lets through
+
+With `review=True`, `'auto'` holds the calls nothing else decides instead of running them: commands no rule allows and no `ask_commands` pattern matches, and calls to tools annotated `ToolAnnotations(read_only=False)`. `reviewable_requests` picks them out of a run's `DeferredToolRequests`, so a handler can pass just those to an [`ApprovalReviewer`](https://pydantic.dev/docs/ai/harness/approval-reviewer/) and leave the `ask_commands` matches to the person. A call the reviewer doesn't clear goes to the approver like any other held call. Pax's `auto` mode works this way.
+
 ## Rules
 
 `rules` allow, ask about, or deny calls by tool, arguments, and shell command, before the mode decides. A call no rule matches follows the mode:

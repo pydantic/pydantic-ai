@@ -13,6 +13,7 @@ from pydantic_ai_harness.permissions._capability import (
     ask_permissions,
     denial_message,
     permission_requests,
+    reviewable_requests,
 )
 from pydantic_ai_harness.permissions._rules import PermissionRule, PermissionRuleSpec, PermissionVerdict
 
@@ -32,4 +33,5 @@ __all__ = (
     'ask_permissions',
     'denial_message',
     'permission_requests',
+    'reviewable_requests',
 )

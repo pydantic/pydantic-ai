@@ -54,6 +54,7 @@ from pydantic_ai_pax.builtin_plugins.web.protocol import (
     TurnSummary,
     history_entries,
 )
+from pydantic_ai_pax.config import PERMISSIONS_SETTING
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.manifests import assert_classified, union_members
 from tests.pax.test_web import TOKEN, WIRE, MakeWeb, make_web as make_web, receive_until
@@ -256,6 +257,8 @@ def test_a_reload_shows_what_the_turns_showed_live(make_web: MakeWeb) -> None:
         raise ModelRetry('try again')
 
     web_ = make_web(agent)
+    # The scripted model can't review commands for `auto`, and no one answers the approvals that leaves.
+    web_.shell.context.set_setting([PERMISSIONS_SETTING, 'full'])
     url = f'/ws?token={TOKEN}&protocol={PROTOCOL}'
     with web_.client.websocket_connect(url, headers={'origin': 'http://testserver'}) as socket:
         socket.receive_text()
