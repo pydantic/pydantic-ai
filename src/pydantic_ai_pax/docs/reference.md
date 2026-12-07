@@ -2588,11 +2588,11 @@ that code mode's sandbox keeps the folder as the turn mounted it until the next 
 
 The mode is the `run.permissions` setting: `/permissions MODE` saves it as the default for new sessions too,
 and Settings, General edits it. It is harness [`Permissions`](../../../docs/harness/permissions.md), which checks
-the coding tools' file writes and commands, plus the built-in `cdp_browser` plugin holding each `browser_cdp` call
-for approval outside `full` mode and while plan mode is on; other tools, such as MCP servers', run as before. File tools
-only reach files inside the session's folder, so `auto` lets them write. In `full` and `auto`, where code mode's
-sandbox mounts the folder read-write, `pathlib` there can also delete and rename files in it without asking; in
-`read-only`, the sandbox gets the folder read-only for the run. The command patterns are a convenience, not a sandbox. A session no one
+the coding tools' file writes and commands, plus the built-in `cdp_browser` plugin holding each `browser_cdp` and
+`browser_drive` call for approval outside `full` mode and while plan mode is on (`browser_drive` is refused in plan and
+read-only modes); other tools, such as MCP servers', run as before. File tools only reach files inside the session's
+folder, so `auto` lets them write. In `full` and `auto`, where code mode's sandbox mounts the folder read-write,
+`pathlib` there can also delete and rename files in it without asking; in `read-only`, the sandbox gets the folder read-only for the run. The command patterns are a convenience, not a sandbox. A session no one
 can be asked in, such as `pax -p` or a web session with questions turned off, uses harness
 [`DenyUnanswered`](../../../docs/harness/deny-unanswered.md): it denies the calls `Permissions` held, saying
 `/permissions full` lets them run, denies any other call that needs approval (such as an MCP tool's) with the
@@ -2646,10 +2646,12 @@ compaction is off and runs as before. From the next start or `/reload`, the mode
   reads `run.decision_model` itself, so this holds with `system_one` off): it keeps, reduces, or drops
   each older step by what the task still needs, reducing with the summary (or, with `strategy` `truncation`,
   by cutting tool results), and a failed judgment falls back to the rest of the chain. `/compact` runs the
-  chain without it: it keeps a history that already fits its target, which would leave `/compact` nothing to do.
+  chain without it: it keeps a history that already fits its target, which would leave `/compact` nothing to do;
+- picks each `browser_drive` step, from the `cdp_browser` plugin, while its **Browser driver** setting is on.
 
-The searched code, the texts the `system_one` tool is asked about, and the conversation's older steps go to that
-model's server. `/set run.decision_model null` turns all three off.
+The searched code, the texts the `system_one` tool is asked about, the conversation's older steps and, with
+**Browser driver** on, page text, URLs and form values go to that model's server. `/set run.decision_model null`
+turns them all off.
 
 ### Planning: a todo plan per conversation
 
@@ -4008,11 +4010,22 @@ default, `/plugins disable coder` for a chat-only shell. The model can also ask
 you multiple-choice questions mid-run through the built-in `ask_user` plugin;
 see [Questions from the model](#questions-from-the-model). The built-in
 `cdp_browser` plugin is on by default with deferred loading: it exposes harness
-[`CDPBrowser`](../../../docs/harness/cdp-browser.md) (`browser_cdp`) only when
-the model loads `cdp_browser`, starts no browser until it is used, requires a
-local Chrome or Chromium binary (returning an error on load if unavailable), and
-can be configured with `/plugins configure cdp_browser` or turned off with
-`/plugins disable cdp_browser`. The built-in
+[`CDPBrowser`](../../../docs/harness/cdp-browser.md) (`browser_cdp`) only when the
+model loads `cdp_browser`, starts no browser until it is used, requires a local
+Chrome or Chromium binary (returning an error on load if unavailable), and can be
+configured with `/plugins configure cdp_browser` or turned off with
+`/plugins disable cdp_browser`. Each of these is off until you turn it on there:
+**Browser driver** adds `browser_drive`, which sends page text, URLs and form
+values to `run.decision_model` to reach a goal, and to the main model to write
+form text and break ties (an unset or unbuildable decision model prints `Browser
+driver is off`); **Profile directory** keeps Chrome's profile (a relative path is
+under Pax's state directory), so sign-ins carry over and anyone who can read it
+can use them; **Model shows window** lets the model pass `headless=False`;
+**Model keeps Chrome open** (with a profile directory) lets it pass
+`keep_open=True`, which reopens its page's site in a plain Chrome window after the
+turn, for example so you can sign in: that window has no DevTools port and is
+outside the egress guard, and browser calls on the profile fail until you close
+it. The built-in
 `repo_context` plugin reads the instruction files (`AGENTS.md`, else `CLAUDE.md`)
 of the launch directory and its ancestors into the agent's
 instructions, and a subdirectory's as the agent works there; `/plugins disable
