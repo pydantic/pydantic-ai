@@ -119,7 +119,6 @@ class _ActiveTimer:
 class _RunReceiver:
     enqueue: _EnqueuePart
     dequeue: Callable[[str], bool]
-    settle: Callable[[str], None]
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -139,6 +138,7 @@ class _RunState:
     in_flight: dict[str, tuple[str | None, TimerFiredPart]] = field(
         default_factory=dict[str, tuple[str | None, TimerFiredPart]]
     )
+    settlers: list[Callable[[str], None]] = field(default_factory=list[Callable[[str], None]])
 
     @contextmanager
     def receiving(
@@ -151,14 +151,16 @@ class _RunState:
         get_on_wakeup: Callable[[], Callable[[str | None], None] | None],
     ) -> Generator[None]:
         """Register an active run to receive fired wake-ups for `conversation_id`, draining any already queued."""
-        receiver = _RunReceiver(enqueue=enqueue, dequeue=dequeue, settle=settle)
+        receiver = _RunReceiver(enqueue=enqueue, dequeue=dequeue)
         self.receivers[conversation_id] = receiver
+        self.settlers.append(settle)
         queued = self.pending.pop(conversation_id, [])
         for part in queued:
             self.enqueue_or_pend(conversation_id, part, enqueue, priority='asap')
         try:
             yield
         finally:
+            self.settlers.remove(settle)
             # Guard against a later receiver replacing this one for the same conversation_id.
             if self.receivers.get(conversation_id) is receiver:  # pragma: no branch
                 del self.receivers[conversation_id]
@@ -231,10 +233,10 @@ class _RunState:
                 receiver.dequeue(enqueue_id)
         return bool(matching)
 
-    def settle(self, conversation_id: str | None, timer_id: str) -> None:
-        """Tell the bound run that a timer has finished, fired for the last time or been cancelled."""
-        if (receiver := self.receivers.get(conversation_id)) is not None:
-            receiver.settle(timer_id)
+    def settle(self, timer_id: str) -> None:
+        """Tell every bound run that a timer has finished: fired for the last time or been cancelled."""
+        for settle in list(self.settlers):
+            settle(timer_id)
 
 
 class TimerRegistry:
@@ -401,7 +403,7 @@ class TimerRegistry:
         finally:
             if self._active.get(timer_id) is active:
                 self._active.pop(timer_id, None)
-            self._state.settle(active.record.conversation_id, timer_id)
+            self._state.settle(timer_id)
 
     def _deliver(self, conversation_id: str | None, part: TimerFiredPart) -> None:
         receiver = self._state.receivers.get(conversation_id)

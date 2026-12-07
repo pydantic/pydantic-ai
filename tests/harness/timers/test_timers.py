@@ -821,3 +821,42 @@ async def test_zero_delay_timer_delivers_during_active_run() -> None:
         assert res.output == 'Handled immediate wake.'
         assert woken == []
         assert not registry.waiting(conversation_id='c1')
+
+
+async def test_overlapping_run_settles_earlier_runs_timer_work() -> None:
+    clock = FakeClock()
+    registry = TimerRegistry(clock=clock, sleep=clock.sleep)
+    first_waiting = anyio.Event()
+    step = 0
+
+    async def first(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        nonlocal step
+        step += 1
+        if step == 1:
+            return ModelResponse(parts=[ToolCallPart('schedule_timer', {'prompt': 'Check', 'delay_seconds': 10})])
+        first_waiting.set()
+        return ModelResponse(parts=[TextPart('Waiting.')])
+
+    async def second(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if not _rendered_wakeup_texts(messages):
+            await clock.advance(10)
+            return ModelResponse(parts=[TextPart('Second waiting.')])
+        return ModelResponse(parts=[TextPart('Second woken.')])
+
+    timers = Timers[object](registry=registry, conversation_id='c1', keep_run_alive=True)
+    first_agent = Agent(_streaming_model(first), capabilities=[timers])
+    second_agent = Agent(_streaming_model(second), capabilities=[timers])
+    results: list[str] = []
+
+    async def run_first() -> None:
+        results.append((await first_agent.run('First')).output)
+
+    async with registry.opened():
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(run_first)
+            await first_waiting.wait()
+            for _ in range(30):
+                await anyio.lowlevel.checkpoint()
+            results.append((await second_agent.run('Second')).output)
+
+    assert sorted(results) == ['Second woken.', 'Waiting.']

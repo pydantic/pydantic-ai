@@ -144,7 +144,7 @@ class Timers(AbstractCapability[AgentDepsT]):
             on_end = 'cancel' if self.keep_run_alive is False else 'drain'
 
             def start_local(record: ScheduledTimer, run: Callable[[], Coroutine[Any, Any, None]]) -> object:
-                return ctx.in_flight.start(run, kind=_KIND, name=record.prompt, id=record.id, on_end=on_end)
+                return ctx.in_flight.start(run, kind=_KIND, name=_work_name(record), id=record.id, on_end=on_end)
 
             start = start_local
 
@@ -194,7 +194,7 @@ class Timers(AbstractCapability[AgentDepsT]):
         """Register a timer of an external registry as the run's in-flight work; run-local timers are started there."""
         if self.registry is not None:
             self._works[record.id] = ctx.in_flight.register(
-                kind=_KIND, name=record.prompt, id=record.id, on_end='drain' if self.keep_run_alive else 'detach'
+                kind=_KIND, name=_work_name(record), id=record.id, on_end='drain' if self.keep_run_alive else 'detach'
             )
 
     def _require_registry(self) -> TimerRegistry:
@@ -302,6 +302,10 @@ class _TimersToolset(FunctionToolset[AgentDepsT]):
         if not registry.cancel(timer_id, conversation_id=cap.conversation_id):
             raise ModelRetry(f'No pending timer {timer_id!r}. Call `list_timers` to see active timers.')
         return f'Cancelled timer {timer_id}.'
+
+
+def _work_name(record: ScheduledTimer) -> str:
+    return f'timer {record.id}'
 
 
 def _format_scheduled(record: ScheduledTimer) -> str:
