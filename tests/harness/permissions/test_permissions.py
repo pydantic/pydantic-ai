@@ -1599,6 +1599,7 @@ class TestProtectedCommandWords:
             'GLOBIGNORE=x cp dist/* out/',
             'shopt -s dot\\glob',
             'rm build/*(D)',
+            "zsh -c 'tee */settings.json(D) < x'",
             'ls *(D)',
             'rm -r *(/D)',
             'cp @(.pax)/settings.json x',
@@ -1619,6 +1620,7 @@ class TestProtectedCommandWords:
             'globignore',
             'escaped-dotglob',
             'zsh-qualifier',
+            'zsh-qualifier-on-a-later-name',
             'zsh-qualifier-alone',
             'zsh-qualifier-holding-a-slash',
             'extglob',
@@ -1740,6 +1742,14 @@ class TestProtectedCommandWords:
         command = 'Set-Content C:\\Repo\\x y'
         for root in ('C:\\', 'C:/'):
             assert await _held(_command(command), workspace=_WindowsRepo(), paths=[root]) == [command]
+
+    async def test_a_powershell_provider_prefix_names_the_same_file(self) -> None:
+        commands = [
+            'Set-Content -LiteralPath FileSystem::C:\\Repo\\.pax\\settings.json x',
+            'Set-Content -LiteralPath Microsoft.PowerShell.Core\\FileSystem::C:\\Repo\\.pax\\x y',
+            'Set-Content -LiteralPath FileSystem::C:\\Repo\\notes.txt x',
+        ]
+        assert await _held(*map(_command, commands), workspace=_WindowsRepo()) == commands[:2]
 
     async def test_a_powershell_parameter_value_after_a_colon(self) -> None:
         commands = ['Set-Content -Path:.pax\\settings.json -Value:x', 'Set-Content -Path:notes.txt -Value:x']

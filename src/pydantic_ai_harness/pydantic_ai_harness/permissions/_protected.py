@@ -393,7 +393,7 @@ def _locations(words: list[str], paths: WorkspacePaths, cwd: str | None, *, posi
 def _word_locations(word: str, paths: WorkspacePaths, cwd: str | None, *, posix: bool) -> list[str] | None:
     """Where `word` leads from `cwd`, its braces expanded on POSIX; `None` when that can't be known."""
     # A longer word is too long to glob in reasonable time.
-    braced = None if len(word) > _LENGTH_LIMIT else _braces(word) if posix else [word]
+    braced = None if len(word) > _LENGTH_LIMIT else _braces(word) if posix else [_PROVIDER.sub('', word)]
     if braced is None:
         return None
     locations = [location if cwd is None else paths.join(cwd, location) for location in braced]
@@ -489,13 +489,20 @@ def _names_a_dot(location: str, *, posix: bool) -> bool:
     )
 
 
+_DOT_QUALIFIER = re.compile(r'\([^()\s]*D[^()\s]*\)')
+"""A zsh glob qualifier with `D`, which lets every wildcard of its pattern match a leading `.`, not only its own."""
+
+_PROVIDER = re.compile(r'^(?:microsoft\.powershell\.core\\)?filesystem::', re.IGNORECASE)
+"""PowerShell's provider prefix, as in `FileSystem::C:\\x`, which names the same file as the bare path."""
+
+
 def _matches_dots(command: str) -> bool:
     """Whether `command` may let a pattern match a name's leading `.`, as `shopt -s dotglob` or `setopt GLOB_DOTS` does.
 
     A persistent shell keeps such an option for the commands after, whose patterns are read as if it were off.
     """
     folded = command.lower().translate(str.maketrans('', '', '_\\\'"'))
-    return any(option in folded for option in _DOT_OPTIONS)
+    return any(option in folded for option in _DOT_OPTIONS) or _DOT_QUALIFIER.search(command) is not None
 
 
 _PWD = re.compile(r'\$(?:PWD\b|\{PWD\})')
