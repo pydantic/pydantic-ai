@@ -41,12 +41,6 @@ SUPPORT: Mapping[str, Support] = {
         match=r'Call Tool: echo \(ran again\)',
         issue=15910,
     ),
-    'PydanticAIDocs': Support(
-        'broken',
-        'its `for_run` copy builds a new toolset, which Prefect refuses as one added at run time',
-        match='cannot be added at runtime with Prefect',
-        issue=14403,
-    ),
     'RepoContext': _PART_TIMESTAMP_IN_KEY,
     'Timers': Support(
         'refused',
