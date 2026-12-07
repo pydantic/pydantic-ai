@@ -19,6 +19,7 @@ from pydantic_ai import Agent
 from pydantic_ai._framing import lookalike_note_announcement
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.exceptions import UsageLimitExceeded, UserError
+from pydantic_ai.in_flight import InFlightRegistry, InFlightWork
 from pydantic_ai.messages import (
     BinaryContent,
     ModelMessage,
@@ -198,7 +199,14 @@ def _ctx() -> Any:
     ctx.capabilities = {}
     # A real value, so the judge's run doesn't carry a mock that would copy the history the judge reads.
     ctx.conversation_id = None
+    ctx.run_step = 1
+    ctx.in_flight = InFlightRegistry([])
     return ctx
+
+
+async def _end_run(ctx: Any) -> None:
+    """Settle the run's in-flight work as the agent does when a run ends."""
+    await ctx.in_flight._aclose(raise_callback_errors=True)
 
 
 def _request_context(ctx: MagicMock, messages: list[ModelMessage]) -> ModelRequestContext:
@@ -1084,10 +1092,10 @@ class TestCadence:
         # Due again, but the first evaluation is still blocked on the gate: skipped.
         await run_cap.after_model_request(ctx, request_context=request_context, response=_text_response())
         gate.set()
-        await asyncio.wait_for(done.wait(), timeout=_WAIT)
+        await asyncio.wait_for(ctx.in_flight.wait_idle(), timeout=_WAIT)
         assert calls == 1
 
-        # The next tick reaps the finished evaluation and launches a fresh one.
+        # With the evaluation settled, the next tick launches a fresh one.
         done.clear()
         await run_cap.after_model_request(ctx, request_context=request_context, response=_text_response())
         await asyncio.wait_for(done.wait(), timeout=_WAIT)
@@ -1117,26 +1125,31 @@ class TestCadence:
 
 
 class TestFailureHandling:
-    async def test_judge_failure_surfaces_on_a_later_tick(self) -> None:
+    async def test_judge_failure_surfaces_on_the_run(self) -> None:
+        """An evaluation that fails is raised on the run once the step it failed during has finished."""
+        failed = asyncio.Event()
+
         async def judge_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            failed.set()
             raise RuntimeError('judge exploded')
 
-        cap = TrajectoryJudge(model=FunctionModel(judge_fn), every=1)
-        ctx = _ctx()
-        run_cap = await cap.for_run(ctx)
-        request_context = _request_context(ctx, _hi_request())
-        await run_cap.after_model_request(ctx, request_context=request_context, response=_text_response())
+        def main_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            return ModelResponse(parts=[ToolCallPart('work', {})])
 
-        async def tick_until_raise() -> None:
-            while True:
-                await asyncio.sleep(0.01)
-                await run_cap.after_model_request(ctx, request_context=request_context, response=_text_response())
+        agent = Agent(FunctionModel(main_fn), capabilities=[TrajectoryJudge(model=FunctionModel(judge_fn), every=1)])
+
+        @agent.tool_plain
+        async def work() -> str:
+            await asyncio.wait_for(failed.wait(), timeout=_WAIT)
+            await asyncio.sleep(0)
+            return 'worked'
 
         with pytest.raises(RuntimeError, match='judge exploded'):
-            await asyncio.wait_for(tick_until_raise(), timeout=_WAIT)
+            await agent.run('go')
 
     async def test_run_end_cancels_an_in_flight_evaluation(self) -> None:
-        """A run that ends mid-evaluation completes normally; the evaluation is cancelled."""
+        """A run that ends mid-evaluation completes normally; the registry cancels the evaluation."""
+        works: list[InFlightWork] = []
         gate = asyncio.Event()
         verdicts: list[TrajectoryVerdict] = []
         main_requests: list[str] = []
@@ -1158,13 +1171,31 @@ class TestFailureHandling:
             capabilities=[TrajectoryJudge(model=FunctionModel(judge_fn), every=1, on_verdict=verdicts.append)],
         )
 
-        @agent.tool_plain
-        def work() -> str:
+        @agent.tool
+        async def work(ctx: RunContext[object]) -> str:
+            works.extend(ctx.in_flight.live(kind='trajectory_judge'))
             return 'worked'
 
         result = await agent.run('do the thing')
         assert result.output == 'done'
         assert verdicts == []
+        [judge_work] = works
+        assert (judge_work.name, judge_work.on_end, judge_work.state) == ('trajectory-judge', 'cancel', 'cancelled')
+
+    async def test_same_named_judges_on_one_step_get_distinct_work_ids(self) -> None:
+        gate = asyncio.Event()
+
+        async def judge_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:  # pragma: lax no cover
+            await gate.wait()
+            return _all_good_response()
+
+        ctx = _ctx()
+        request_context = _request_context(ctx, _hi_request())
+        for _ in range(2):
+            run_cap = await TrajectoryJudge(model=FunctionModel(judge_fn), every=1).for_run(ctx)
+            await run_cap.after_model_request(ctx, request_context=request_context, response=_text_response())
+        assert [work.id for work in ctx.in_flight.live()] == ['trajectory-judge@1', 'trajectory-judge@1#1']
+        await _end_run(ctx)
 
     async def test_run_failure_discards_the_in_flight_evaluation(self) -> None:
         """The run's own error propagates; the pending evaluation is cancelled, not consulted."""
@@ -1184,6 +1215,7 @@ class TestFailureHandling:
             await run_cap.after_model_request(
                 ctx, request_context=_request_context(ctx, _hi_request()), response=_text_response()
             )
+            await _end_run(ctx)
             raise RuntimeError('run exploded')
 
         with pytest.raises(RuntimeError, match='run exploded'):
@@ -1852,11 +1884,10 @@ class TestUsageCoordination:
         assert ctx.usage.requests == 2  # parent + the single winning evaluation, within the limit of 3
 
     async def test_run_end_before_the_evaluation_starts_releases_the_claim(self) -> None:
-        """A task cancelled before its coroutine first runs still releases the launch claim.
+        """An evaluation cancelled before its coroutine first runs still releases the launch claim.
 
-        `wrap_run`'s handler returns without yielding the event loop, so the evaluation task
-        never starts and `_evaluate`'s `finally` never runs; without the release at discard,
-        the claim would survive the run as a phantom request in a reused `RunUsage`.
+        The run ends without yielding the event loop, so `_evaluate`'s `finally` never runs; without the
+        release in `wrap_run`, the claim would survive the run as a phantom request in a reused `RunUsage`.
         """
         cap = TrajectoryJudge(model=_steer_model(), every=1)
         ctx = _ctx()
@@ -1868,6 +1899,7 @@ class TestUsageCoordination:
         assert ctx.usage.requests == 1  # the claim, made synchronously at launch
 
         async def handler() -> Any:
+            await _end_run(ctx)
             return 'run-result'
 
         assert await run_cap.wrap_run(ctx, handler=handler) == 'run-result'

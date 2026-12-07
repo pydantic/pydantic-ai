@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
-import contextlib
 import secrets
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
@@ -17,6 +15,7 @@ from pydantic_ai._framing import second_model_prompt
 from pydantic_ai._utils import is_str_dict
 from pydantic_ai.capabilities import AbstractCapability, WrapRunHandler, durable_operation
 from pydantic_ai.exceptions import UserError
+from pydantic_ai.in_flight import InFlightWork
 from pydantic_ai.messages import (
     DataCapabilityPart,
     InstructionCapabilityPart,
@@ -66,6 +65,8 @@ class Steer:
 
 TrajectoryVerdict: TypeAlias = AllGood | Steer
 """What one evaluation concludes: the run is on track, or it needs the enclosed correction."""
+
+_IN_FLIGHT_KIND = 'trajectory_judge'
 
 _JUDGE_INSTRUCTIONS = (
     "You are a trajectory judge: you review another AI agent's run while it is still in "
@@ -168,13 +169,14 @@ class TrajectoryJudge(AbstractCapability[AgentDepsT]):
     the running agent can course-correct.
 
     At most one evaluation per judge is in flight at a time; a cadence tick that finds one
-    still running is skipped. An evaluation still in flight when the run ends is cancelled.
+    still running is skipped. Each evaluation is in-flight work the run owns (`ctx.in_flight`), cancelled if
+    still running when the run ends.
     The judge's model and tool usage are threaded onto the run's `usage` and respect its
     `usage_limits`: each launch claims one request on the shared usage before the
     evaluation starts, so the parent's next preflight and sibling launches account for the
     in-flight call, and a launch the request budget cannot fit is skipped. Outside durable
-    execution, an evaluation failure is raised on the run at the next cadence tick or at run
-    end; inside a workflow or flow it is raised from the request that launched it. Give the
+    execution, an evaluation failure is raised on the run once the step it fails during has finished;
+    inside a workflow or flow it is raised from the request that launched it. Give the
     judge a fallback model (via `agent`) if you need it to degrade instead.
 
     ```python
@@ -237,7 +239,7 @@ class TrajectoryJudge(AbstractCapability[AgentDepsT]):
 
     _judge: Agent[None, object] = field(init=False, repr=False, compare=False)
     _steps: int = field(default=0, init=False, repr=False, compare=False)
-    _task: asyncio.Task[None] | None = field(default=None, init=False, repr=False, compare=False)
+    _work: InFlightWork[None] | None = field(default=None, init=False, repr=False, compare=False)
     _claim_held: bool = field(default=False, init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
@@ -270,7 +272,7 @@ class TrajectoryJudge(AbstractCapability[AgentDepsT]):
         """Return a fresh per-run instance so step counts and in-flight evaluations are not shared.
 
         `replace` re-runs `__init__` and `__post_init__`, resetting the `init=False` fields:
-        `_steps` to `0`, `_task` to `None`, and `_judge` rebuilt from the same config.
+        `_steps` to `0`, `_work` to `None`, and `_judge` rebuilt from the same config.
         """
         return replace(self)
 
@@ -291,8 +293,7 @@ class TrajectoryJudge(AbstractCapability[AgentDepsT]):
     ) -> ModelResponse:
         """Count the model request and launch an evaluation when the cadence is due.
 
-        A finished evaluation is reaped first, so a failure surfaces here rather than being
-        silently dropped. The evaluation itself runs as a background task: the trajectory is
+        The evaluation itself runs as in-flight work the run cancels when it ends: the trajectory is
         rendered synchronously (no race with later mutation), the judge call and any
         steering enqueue happen concurrently with the run, and the steering is delivered
         when the run next drains its pending messages. Inside a durable workflow or flow it
@@ -302,9 +303,9 @@ class TrajectoryJudge(AbstractCapability[AgentDepsT]):
         removed, such as a redacted tool result, never reaches the judge, and steering is still a typed part, found
         by its type.
         """
-        self._collect_finished()
         self._steps += 1
-        if self._steps % self.every == 0 and self._task is None and self._claim_request(ctx):
+        busy = self._work is not None and self._work.state == 'running'
+        if self._steps % self.every == 0 and not busy and self._claim_request(ctx):
             hooked = request_context._hooked_messages  # pyright: ignore[reportPrivateUsage]
             # Set on every request the agent makes; a context built by hand has only the request itself.
             messages = request_context.messages if hooked is None else hooked
@@ -313,9 +314,14 @@ class TrajectoryJudge(AbstractCapability[AgentDepsT]):
                 # The claim stands in for the parent's request, committed only after this hook returns.
                 await self._evaluate(ctx, prompt, ctx.usage_limits)
             else:
-                self._task = asyncio.create_task(
-                    self._evaluate(ctx, prompt, claim_offset_limits(ctx.usage_limits)),
-                    name=f'trajectory-judge:{self._judge_name()}',
+                limits = claim_offset_limits(ctx.usage_limits)
+                name = self._judge_name()
+                self._work = ctx.in_flight.start(
+                    lambda: self._evaluate(ctx, prompt, limits),
+                    kind=_IN_FLIGHT_KIND,
+                    name=name,
+                    id=_work_id(ctx, f'{name}@{ctx.run_step}'),
+                    on_end='cancel',
                 )
         return response
 
@@ -341,31 +347,23 @@ class TrajectoryJudge(AbstractCapability[AgentDepsT]):
     def _release_claim(self, ctx: RunContext[AgentDepsT]) -> None:
         """Release the launch's claim exactly once.
 
-        Both `_evaluate`'s `finally` and `_discard_in_flight` call this: whichever settles
-        the evaluation first wins, and the other is a no-op. The guard is what covers a task
-        cancelled before its coroutine ever starts, where the `finally` never runs.
+        Both `_evaluate`'s `finally` and `wrap_run` call this: whichever settles the evaluation
+        first wins, and the other is a no-op. The guard is what covers work cancelled before its
+        coroutine ever starts, where the `finally` never runs.
         """
         if self._claim_held:
             self._claim_held = False
             ctx.usage.requests -= 1
 
     async def wrap_run(self, ctx: RunContext[AgentDepsT], *, handler: WrapRunHandler) -> AgentRunResult[Any]:
-        """Run the agent, then settle the judge: surface a finished failure, cancel the rest.
+        """Run the agent, then release the claim of an evaluation the run cancelled before it started.
 
-        An evaluation still in flight when the run ends is cancelled rather than awaited;
-        its steering has nowhere to go. One that already finished with an error is
-        re-raised so a judge failure is never silently dropped. When the run itself is
-        failing, the evaluation's outcome is discarded entirely so it cannot mask the run's
-        own error.
+        The run has settled its in-flight work by the time `handler` returns or raises.
         """
         try:
-            result = await handler()
-        except BaseException:
-            await self._discard_in_flight(ctx)
-            raise
-        self._collect_finished()
-        await self._discard_in_flight(ctx)
-        return result
+            return await handler()
+        finally:
+            self._release_claim(ctx)
 
     async def _evaluate(self, ctx: RunContext[AgentDepsT], prompt: str, usage_limits: UsageLimits | None) -> None:
         """Run the judge once and enqueue attributed steering when it says to steer.
@@ -377,12 +375,11 @@ class TrajectoryJudge(AbstractCapability[AgentDepsT]):
         request limit is raised by exactly one: the launch's claim occupies a slot in
         `usage.requests` for the whole evaluation, so the unadjusted limit would count this
         evaluation against itself twice. The claim is released once the run has recorded the judge's real spend (or
-        recorded nothing, on failure or cancellation); a task cancelled before this
-        coroutine starts never reaches the `finally`, so `_discard_in_flight` releases the
-        claim instead.
+        recorded nothing, on failure or cancellation); work cancelled before this
+        coroutine starts never reaches the `finally`, so `wrap_run` releases the claim instead.
 
         Provider failures propagate as-is (`ModelAPIError` subclasses from the model layer):
-        re-raised on the run by `_collect_finished`, or directly when awaited inline under
+        raised on the run by `ctx.in_flight`, or directly when awaited inline under
         durable execution.
         """
         try:
@@ -413,33 +410,6 @@ class TrajectoryJudge(AbstractCapability[AgentDepsT]):
             )
         return result.output, secrets.token_hex(8)
 
-    def _collect_finished(self) -> None:
-        """Reap a finished evaluation, re-raising its failure on the run."""
-        task = self._task
-        if task is None or not task.done():
-            return
-        self._task = None
-        task.result()
-
-    async def _discard_in_flight(self, ctx: RunContext[AgentDepsT]) -> None:
-        """Cancel and reap the current evaluation without inspecting its outcome.
-
-        The task may already be done, in which case `cancel` is a no-op and awaiting it
-        re-raises its failure; both that and the cancellation are discarded deliberately.
-        The claim is released after the task settles: a task cancelled before its coroutine
-        first ran never reached `_evaluate`'s `finally`, so the release here is what keeps
-        a reused `RunUsage` free of phantom requests, and `_release_claim`'s guard makes it
-        a no-op when the `finally` already ran.
-        """
-        task = self._task
-        self._task = None
-        if task is None:
-            return
-        task.cancel()
-        with contextlib.suppress(asyncio.CancelledError, Exception):
-            await task
-        self._release_claim(ctx)
-
     def _judge_name(self) -> str:
         """The attribution name: `name`, then the judge `agent`'s name, then the default."""
         if self.name is not None:
@@ -452,6 +422,16 @@ class TrajectoryJudge(AbstractCapability[AgentDepsT]):
     def get_serialization_name(cls) -> str | None:
         """Not spec-serializable: the capability may hold a live `Agent` and a callback."""
         return None
+
+
+def _work_id(ctx: RunContext[Any], base: str) -> str:
+    """`base`, suffixed if live work already has it, as same-named judges can launch on one step."""
+    live = {work.id for work in ctx.in_flight.live(kind=_IN_FLIGHT_KIND)}
+    work_id, repeats = base, 0
+    while work_id in live:
+        repeats += 1
+        work_id = f'{base}#{repeats}'
+    return work_id
 
 
 def _steering_parts(judge: str, message: str, ref: str) -> tuple[JudgeSteeringPart, JudgeFeedbackPart]:
