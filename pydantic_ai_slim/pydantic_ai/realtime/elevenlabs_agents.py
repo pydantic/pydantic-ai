@@ -947,6 +947,10 @@ def _tool_config(tool: ToolDefinition, remote: _AgentToolConfig | None = None) -
     if remote is not None:
         remote_config = remote.model_dump(exclude_none=True)
         config.update((key, remote_config[key]) for key in _ELEVENLABS_TOOL_SETTINGS if key in remote_config)
+        if remote.parameters is not None and not _tool_mismatches([tool], [remote]):
+            # Updated only for its pre-tool speech: the stored schema stays, with the parameter bindings
+            # (`dynamic_variable`, `constant_value`) that `_schemas_match` doesn't compare and a rebuilt one would drop.
+            config['parameters'] = remote.parameters
     if _forces_pre_tool_speech(tool, remote):
         config['pre_tool_speech'] = 'force'
     return config

@@ -11,6 +11,7 @@ from __future__ import annotations as _annotations
 
 import asyncio
 import base64
+import copy
 import json
 import re
 import warnings
@@ -1427,6 +1428,37 @@ async def test_tool_sync_forces_pre_tool_speech_for_a_long_running_tool(remote_s
         'GET /v1/convai/conversation/get-signed-url',
     ]
     assert json.loads(recorder.requests[3].content)['tool_config']['pre_tool_speech'] == 'force'
+
+
+@pytest.mark.parametrize('used_elsewhere', [False, True], ids=['updated', 'copied'])
+async def test_tool_sync_keeps_parameter_bindings_when_only_forcing_pre_tool_speech(used_elsewhere: bool) -> None:
+    # A parameter bound on the ElevenLabs side (here to a dynamic variable) isn't compared, so the tool otherwise
+    # matches: the update that forces pre-tool speech, or the agent's own copy, keeps the stored schema and binding.
+    parameters = copy.deepcopy(WEATHER_TOOL_REMOTE['parameters'])
+    parameters['properties']['city']['dynamic_variable'] = 'tenant_city'
+    remote = dict(WEATHER_TOOL_REMOTE, parameters=parameters)
+    recorder = RestRecorder(
+        agent_json(tools=[remote], tool_ids=['tool_1']),
+        extra={
+            ('GET', '/v1/convai/tools'): httpx2.Response(200, json=tools_listing(('tool_1', 'client', 'get_weather'))),
+            ('GET', '/v1/convai/tools/tool_1/dependent-agents'): httpx2.Response(
+                200, json={'agents': [{'id': 'other_agent'}] if used_elsewhere else [], 'has_more': False}
+            ),
+            ('PATCH', '/v1/convai/tools/tool_1'): httpx2.Response(200, json={'id': 'tool_1'}),
+            ('POST', '/v1/convai/tools'): httpx2.Response(200, json={'id': 'tool_2'}),
+            ('PATCH', f'/v1/convai/agents/{AGENT_ID}'): httpx2.Response(200, json={}),
+        },
+    )
+    model = _model(recorder)
+    with patched_connect(FakeWebSocket([HANDSHAKE_FRAME])):
+        async with _connect(model, tools=[SLOW_WEATHER_TOOL], model_settings=_sync_settings()):
+            pass
+    tool_config = json.loads(recorder.requests[3].content)['tool_config']
+    assert recorder.request_summaries()[3] == (
+        'POST /v1/convai/tools' if used_elsewhere else 'PATCH /v1/convai/tools/tool_1'
+    )
+    assert tool_config['pre_tool_speech'] == 'force'
+    assert tool_config['parameters'] == parameters
 
 
 @pytest.mark.parametrize('pre_tool_speech', ['off', 'force'])
