@@ -418,9 +418,14 @@ like `SummarizingCompaction`'s `summarize`, run as its durable operations, with 
 capabilities and tracer, under Temporal too.
 
 **Upgrading with durable runs in flight.** Earlier releases ran the strategy as a `compact` durable
-operation of `CompactOnRequest`, recorded as a Temporal activity or a DBOS step. That operation no
-longer exists, so a durable run that recorded it fails to replay. Finish or cancel in-flight durable
-runs that use `CompactOnRequest` before upgrading.
+operation of `CompactOnRequest`: a DBOS step, or a Temporal activity. That operation no longer
+exists, so a run recorded before the upgrade fails at it when it is recovered or replayed. On DBOS,
+where the `compact` step worked, recovering such a run raises `DBOSUnexpectedStepError`: "During
+execution of workflow ... step 2, function <agent>__capability__compact_on_request.compact was
+recorded when <agent>__capability__summarizing_compaction.summarize was expected. Check that your
+workflow is deterministic." On Temporal the `compact` activity already failed (#14403, #16016), and
+a replay of a history that scheduled it fails as nondeterministic. Finish or cancel in-flight DBOS
+and Temporal runs that use `CompactOnRequest` before upgrading.
 
 ## `PruneToolResults`: let the model drop a result it just read
 
