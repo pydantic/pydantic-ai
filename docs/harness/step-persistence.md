@@ -322,16 +322,16 @@ async def set_label(ctx: RunContext[Deps], issue: int, label: str) -> str:
 
 ## Backends
 
-- `InMemoryStepStore` -- process-local; for tests.
-- `FileStepStore(directory)` -- one directory per run, `<directory>/<run_id>/`:
-    - `run.json` -- the `RunRecord` (lineage)
-    - `events.jsonl` -- append-only `StepEvent`s
-    - `tool_effects.jsonl` -- append-only `ToolEffectRecord`s
-    - `snapshot-keys.jsonl` -- replay-suppression keys, kept through snapshot pruning
-    - `snapshots/{seq}.json` -- `ContinuableSnapshot`s, named by a per-run counter rather than `step_index`, which resets to 0 each `Agent.run` call and would collide when a `run_id` is reused.
-- `SqliteStepStore(database='runs.db')` -- one SQLite file with tables `runs`, `events`, `snapshots`, `snapshot_idempotency_keys`, `tool_effects`, `snapshot_messages` and `snapshot_message_refs` (see [Storing each message once](#storing-each-message-once)), and `media` (see [Persisting media](#persisting-media)). It uses WAL mode; a write waits up to 30 seconds for another writer, such as another process, before raising `database is locked`. `tool_effects` upserts per `(run_id, tool_call_id)` (latest state wins); snapshots use `AUTOINCREMENT seq`. Older databases gain the snapshot `state` column on open, existing rows reading as `complete`. Pass `connection=` instead of `database=` to share a `sqlite3.Connection`, opened with `check_same_thread=False` because hooks run on a worker thread; the store leaves its busy timeout and journal mode as you set them.
-- `MongoStepStore(client= or db_url=, database=...)` -- collections `runs`, `events`, `snapshots`, `snapshot_messages`, `snapshot_idempotency_keys`, `tool_effects`, and `counters` (atomic `$inc` allocates `seq`). Registration atomically inserts `runs._id = run_id`; a duplicate raises `ValueError`. Needs the `mongodb` extra (`pymongo>=4.17.0`). Pass a shared `AsyncMongoClient` as `client=`, or a connection string as `db_url=`, in which case the store owns the client; release it with `await store.aclose()`. A store-owned client adds `pydantic-ai-harness` and its version to the driver metadata of the MongoDB connection handshake, which server logs show; a `client=` you pass is left as you configured it. Parts at or above `media_threshold_bytes` go to a `MongoMediaStore` on the same client by default. The threshold is per value, so a message of many smaller parts can still exceed MongoDB's 16 MiB document limit and fail on insert; lower it if that is a risk.
-- `PostgresStepStore(pool, table='step_persistence')` -- tables `{table}_runs`, `{table}_events`, `{table}_snapshots`, `{table}_snapshot_keys`, `{table}_messages`, `{table}_tool_effects`, and `{table}_media` (see [Persisting media](#persisting-media)); `table` is a prefix. `pool` is a caller-owned asyncpg-compatible pool: the harness imports no driver, defines no extra for one, and never closes the pool. Registration inserts on the `run_id` primary key; a duplicate raises `ValueError`. Events and snapshots are ordered by a `BIGINT GENERATED ALWAYS AS IDENTITY` `seq` that keeps counting when `ctx.run_step` resets. `{table}_snapshot_keys` keeps replay-suppression keys through snapshot pruning; `{table}_tool_effects` upserts per `(run_id, tool_call_id)`. Timestamps and JSON are `TEXT`.
+- `InMemoryStepStore`: process-local; for tests.
+- `FileStepStore(directory)`: one directory per run, `<directory>/<run_id>/`:
+    - `run.json`: the `RunRecord` (lineage)
+    - `events.jsonl`: append-only `StepEvent`s
+    - `tool_effects.jsonl`: append-only `ToolEffectRecord`s
+    - `snapshot-keys.jsonl`: replay-suppression keys, kept through snapshot pruning
+    - `snapshots/{seq}.json`: `ContinuableSnapshot`s, named by a per-run counter rather than `step_index`, which resets to 0 each `Agent.run` call and would collide when a `run_id` is reused.
+- `SqliteStepStore(database='runs.db')`: one SQLite file with tables `runs`, `events`, `snapshots`, `snapshot_idempotency_keys`, `tool_effects`, `snapshot_messages` and `snapshot_message_refs` (see [Storing each message once](#storing-each-message-once)), and `media` (see [Persisting media](#persisting-media)). It uses WAL mode; a write waits up to 30 seconds for another writer, such as another process, before raising `database is locked`. `tool_effects` upserts per `(run_id, tool_call_id)` (latest state wins); snapshots use `AUTOINCREMENT seq`. Older databases gain the snapshot `state` column on open, existing rows reading as `complete`. Pass `connection=` instead of `database=` to share a `sqlite3.Connection`, opened with `check_same_thread=False` because hooks run on a worker thread; the store leaves its busy timeout and journal mode as you set them.
+- `MongoStepStore(client= or db_url=, database=...)`: collections `runs`, `events`, `snapshots`, `snapshot_messages`, `snapshot_idempotency_keys`, `tool_effects`, and `counters` (atomic `$inc` allocates `seq`). Registration atomically inserts `runs._id = run_id`; a duplicate raises `ValueError`. Needs the `mongodb` extra (`pymongo>=4.17.0`). Pass a shared `AsyncMongoClient` as `client=`, or a connection string as `db_url=`, in which case the store owns the client; release it with `await store.aclose()`. A store-owned client adds `pydantic-ai-harness` and its version to the driver metadata of the MongoDB connection handshake, which server logs show; a `client=` you pass is left as you configured it. Parts at or above `media_threshold_bytes` go to a `MongoMediaStore` on the same client by default. The threshold is per value, so a message of many smaller parts can still exceed MongoDB's 16 MiB document limit and fail on insert; lower it if that is a risk.
+- `PostgresStepStore(pool, table='step_persistence')`: tables `{table}_runs`, `{table}_events`, `{table}_snapshots`, `{table}_snapshot_keys`, `{table}_messages`, `{table}_tool_effects`, and `{table}_media` (see [Persisting media](#persisting-media)); `table` is a prefix. `pool` is a caller-owned asyncpg-compatible pool: the harness imports no driver, defines no extra for one, and never closes the pool. Registration inserts on the `run_id` primary key; a duplicate raises `ValueError`. Events and snapshots are ordered by a `BIGINT GENERATED ALWAYS AS IDENTITY` `seq` that keeps counting when `ctx.run_step` resets. `{table}_snapshot_keys` keeps replay-suppression keys through snapshot pruning; `{table}_tool_effects` upserts per `(run_id, tool_call_id)`. Timestamps and JSON are `TEXT`.
 
 All implement the async `StepStore` protocol. File and SQLite I/O runs through `anyio.to_thread`, so hooks never block the event loop; Mongo and Postgres are natively async.
 
@@ -341,10 +341,10 @@ All implement the async `StepStore` protocol. File and SQLite I/O runs through `
 
 On its first write, `MongoStepStore` creates the indexes its collections need (the default `MongoMediaStore` creates its own; see [Media Externalization](media.md)). Before pointing the store at an existing deployment:
 
-- The connecting user needs privilege to create indexes; a restricted Atlas role fails on the first write, not at construction.
+- The connecting user needs index-creation privileges; a restricted Atlas role fails on the first write, not at construction.
 - Unique index creation fails if `tool_effects` already holds duplicate `(run_id, tool_call_id)` pairs.
 - Building indexes on populated collections adds latency and I/O on that first call.
-- `RunRecord.metadata` and `StepEvent.metadata` keys containing `.` or starting with `$` require MongoDB 5.0 or later.
+- `RunRecord.metadata` and `StepEvent.metadata` keys containing `.` or starting with `$` require [MongoDB 5.0 or later](https://www.mongodb.com/docs/manual/core/dot-dollar-considerations/), and keys containing a NULL byte are rejected client-side by the BSON encoder.
 
 Install MongoDB support:
 
@@ -358,7 +358,7 @@ Each store instance creates its tables and indexes with `CREATE ... IF NOT EXIST
 
 - Schema creation is skipped when all of the store's tables already exist, so only the initial creator needs `CREATE` on the schema. After that, a role with `SELECT`, `INSERT`, `UPDATE`, and `DELETE` on the tables is enough, plus `SELECT` and `INSERT` on `{table}_media` unless you pass `media_store=None`. A role without `CREATE` on a database missing a table fails on the first operation, not at construction.
 - Processes starting together serialize schema creation rather than colliding in the catalog.
-- `table` must match `[a-z_][a-z0-9_]*` and be at most 40 characters (lowercase only, since PostgreSQL folds unquoted identifiers). Anything else raises `ValueError` at construction.
+- `table` must match `[a-z_][a-z0-9_]*` and be at most 40 characters, so derived names fit PostgreSQL's 63-byte identifier limit; lowercase only, since PostgreSQL folds unquoted identifiers. Anything else raises `ValueError` at construction.
 - There is no migration: an existing same-named table with a different layout is left as is, and fails on the first statement that references a missing column.
 
 `PostgresStepStore` takes the driver-neutral `PostgresPool` protocol (exported from `pydantic_ai_harness.media`), so you install and manage a driver yourself, for example:

@@ -617,9 +617,12 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
         # A workspace path, absolute or relative to the workspace's working directory, resolved
         # against the workspace a call acts on; `None` bounds calls by the working directory itself.
         self._root_spelling = root_spelling(root_dir)
-        # The bounds each workspace's first call resolved, reused by later calls against it. Keyed
-        # weakly by the workspace, so one toolset serves concurrent runs and holds no finished one.
-        self._bounds: weakref.WeakKeyDictionary[Workspace, _Bounds] = weakref.WeakKeyDictionary()
+        # The bounds each workspace's first call resolved, reused by later calls against it. Keyed by
+        # the identity of the workspace as given (the run's `Workspace`, or the backend passed to a
+        # direct call) and dropped when it is collected, so one toolset serves concurrent runs and
+        # holds no finished one. A backend may be unhashable or equal to another, which rules out a
+        # `WeakKeyDictionary` on it.
+        self._bounds: dict[int, _Bounds] = {}
         # One lock per file a write or edit is in progress on, keyed by the identity of the workspace
         # the call was given and the resolved path. An entry lives only while a call holds or awaits
         # it, and that call keeps the workspace alive, so the identity cannot be reused meanwhile.
@@ -695,7 +698,8 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
         working directory is outside `root_dir`.
         """
         facade = workspace if isinstance(workspace, Workspace) else Workspace(workspace)
-        if (bounds := self._bounds.get(facade)) is not None:
+        key = id(workspace)
+        if (bounds := self._bounds.get(key)) is not None:
             return _Scope(facade, bounds, workspace)
         paths = facade.paths
         cwd = paths.normpath(await facade.working_dir())
@@ -716,7 +720,13 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
         bounds = _Bounds(
             root=root, cwd=cwd, checks_realpath=not _is_filesystem_root(paths, root) or bool(self._patterns)
         )
-        self._bounds[facade] = bounds
+        try:
+            # The entry goes when the workspace does, before its identity can be reused.
+            weakref.finalize(workspace, self._bounds.pop, key, None)
+        except TypeError:
+            # No telling when a workspace without weak references is gone, so it resolves on every call.
+            return _Scope(facade, bounds, workspace)
+        self._bounds[key] = bounds
         return _Scope(facade, bounds, workspace)
 
     @asynccontextmanager
