@@ -47,6 +47,7 @@ from pydantic_ai._run_context import RunContext
 from pydantic_ai._warnings import PydanticAIDeprecationWarning
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.capabilities.instrumentation import Instrumentation
+from pydantic_ai.exceptions import ModelAPIError, ModelHTTPError
 from pydantic_ai.messages import (
     CapabilityInstructionSource,
     CapabilityLoadDeltaPart,
@@ -621,6 +622,7 @@ async def test_instrumented_model_stream(capfire: CaptureLogfire):
                     'gen_ai.usage.output_tokens': 400,
                     'operation.cost': 0.00475,
                     'gen_ai.client.operation.time_to_first_chunk': IsFloat(),
+                    'gen_ai.response.time_to_first_chunk': IsFloat(),
                 },
             },
         ]
@@ -718,6 +720,7 @@ async def test_instrumented_model_stream_break(capfire: CaptureLogfire):
                     'gen_ai.usage.output_tokens': 400,
                     'operation.cost': 0.00475,
                     'gen_ai.client.operation.time_to_first_chunk': IsFloat(),
+                    'gen_ai.response.time_to_first_chunk': IsFloat(),
                     'logfire.exception.fingerprint': '0000000000000000000000000000000000000000000000000000000000000000',
                     'logfire.level_num': 17,
                 },
@@ -2875,6 +2878,104 @@ async def test_instrumented_model_request_error(capfire: CaptureLogfire):
     # finish() was never called, so response-specific attributes are absent
     assert 'gen_ai.response.id' not in spans[0]['attributes']
     assert 'gen_ai.usage.input_tokens' not in spans[0]['attributes']
+
+
+@pytest.mark.parametrize(
+    'headers,include_content,expected',
+    [
+        ({'X-Request-Id': 'req-123'}, True, 'req-123'),
+        ({'x-request-id': 'req-123'}, False, 'req-123'),
+        ({'request-id': 'req_anthropic'}, False, 'req_anthropic'),
+        ({'x-request-id': 'req-123', 'request-id': 'req_other'}, True, 'req-123'),
+        ({'retry-after': '1'}, True, None),
+        (None, True, None),
+    ],
+)
+@pytest.mark.parametrize('stream', [False, True])
+async def test_instrumented_model_http_error_records_provider_request_id(
+    capfire: CaptureLogfire, headers: dict[str, str] | None, include_content: bool, expected: str | None, stream: bool
+):
+    """A failed request's span carries the provider's request ID, even with `include_content=False`."""
+
+    class HTTPErrorModel(MyModel):
+        async def request(
+            self,
+            messages: list[ModelMessage],
+            model_settings: ModelSettings | None,
+            model_request_parameters: ModelRequestParameters,
+        ) -> ModelResponse:
+            raise ModelHTTPError(500, 'gpt-4o', body='boom', headers=headers)
+
+        @asynccontextmanager
+        async def request_stream(
+            self,
+            messages: list[ModelMessage],
+            model_settings: ModelSettings | None,
+            model_request_parameters: ModelRequestParameters,
+            run_context: RunContext[Any] | None = None,
+        ) -> AsyncGenerator[StreamedResponse]:
+            raise ModelHTTPError(500, 'gpt-4o', body='boom', headers=headers)
+            yield  # pragma: no cover
+
+    model = InstrumentedModel(HTTPErrorModel(), InstrumentationSettings(include_content=include_content))
+    messages: list[ModelMessage] = [ModelRequest(parts=[UserPromptPart('Hello')], timestamp=IsDatetime())]
+
+    with pytest.raises(ModelHTTPError):
+        if stream:
+            async with model.request_stream(messages, None, ModelRequestParameters()):
+                pass  # pragma: no cover
+        else:
+            await model.request(messages, None, ModelRequestParameters())
+
+    [span] = capfire.exporter.exported_spans_as_dict(parse_json_attributes=True)
+    assert span['attributes'].get('pydantic_ai.provider.request_id') == expected
+    assert 'gen_ai.response.id' not in span['attributes']
+
+
+@pytest.mark.parametrize('stream', [False, True])
+async def test_agent_http_error_records_provider_request_id(capfire: CaptureLogfire, stream: bool):
+    """Through the agent's `Instrumentation` capability, the failed `chat` span carries the provider's request ID too."""
+
+    def fail(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        raise ModelHTTPError(500, 'gpt-4o', body='boom', headers={'x-request-id': 'req-123'})
+
+    async def fail_stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        raise ModelHTTPError(500, 'gpt-4o', body='boom', headers={'x-request-id': 'req-123'})
+        yield  # pragma: no cover
+
+    agent = Agent(
+        FunctionModel(fail, stream_function=fail_stream),
+        capabilities=[Instrumentation(settings=InstrumentationSettings(include_content=False))],
+    )
+
+    with pytest.raises(ModelHTTPError):
+        if stream:
+            async with agent.run_stream('Hello'):
+                pass  # pragma: no cover
+        else:
+            await agent.run('Hello')
+
+    spans = capfire.exporter.exported_spans_as_dict(parse_json_attributes=True)
+    [chat] = [span for span in spans if span['name'].startswith('chat ')]
+    assert chat['attributes']['pydantic_ai.provider.request_id'] == 'req-123'
+
+
+async def test_instrumented_model_non_http_error_has_no_provider_request_id(capfire: CaptureLogfire):
+    class ErrorModel(MyModel):
+        async def request(
+            self,
+            messages: list[ModelMessage],
+            model_settings: ModelSettings | None,
+            model_request_parameters: ModelRequestParameters,
+        ) -> ModelResponse:
+            raise ModelAPIError('gpt-4o', 'connection failed')
+
+    model = InstrumentedModel(ErrorModel())
+    with pytest.raises(ModelAPIError):
+        await model.request([ModelRequest(parts=[UserPromptPart('Hello')])], None, ModelRequestParameters())
+
+    [span] = capfire.exporter.exported_spans_as_dict(parse_json_attributes=True)
+    assert 'pydantic_ai.provider.request_id' not in span['attributes']
 
 
 async def test_wrapped_model_receives_unprepared_request():

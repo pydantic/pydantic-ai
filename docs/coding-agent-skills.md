@@ -10,6 +10,8 @@ If you're building Pydantic AI applications with a coding agent, you can install
 
 When your coding agent creates a new Pydantic AI application, the skill has it run `uvx logfire-cli wizard --task pydantic-ai` to set up [Pydantic Logfire](logfire.md#using-logfire), so you can see every agent run, model request, and tool call from the first version. If your company sends production telemetry to another OpenTelemetry backend, production stays there, and the skill still offers you a personal Logfire project for [local development](logfire.md#local-development). It also knows the [Pydantic AI Gateway](gateway.md), one key for models from several providers, and the `gateway/` model strings that use it.
 
+The skill also has your coding agent choose models with the [Pydantic AI Model Registry](https://pydantic.dev/models/)'s API rather than from memory, which is months out of date and leans towards its own developer's models (see [Choosing a model](models/overview.md#choosing-a-model)). It tells you which model it chose, why, and what it costs per million tokens.
+
 For the rest of Logfire, such as instrumenting the rest of your application, querying traces, or running evals, the [`pydantic/skills`](https://github.com/pydantic/skills) repository has Logfire skills too: install the `logfire` plugin, or run `uvx logfire-cli wizard --task pydantic-ai` for the guided setup.
 
 !!! note
