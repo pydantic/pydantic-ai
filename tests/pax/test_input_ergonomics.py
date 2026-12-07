@@ -127,12 +127,13 @@ async def test_explicit_key_capture_never_executes_and_hides_draft() -> None:
         live.buffer.replace('private draft')
         cursor = live.buffer.cursor
         live.key_test = KeyTest()
-        for key in ('enter', 'alt-enter', 'ctrl-c', 'escape', 'ctrl-d', 'ctrl-j'):
+        for key in ('enter', 'alt-enter', 'ctrl-c', 'escape', 'ctrl-d', 'ctrl-j', 'ctrl-n'):
             live.feed(key)
             assert live.queued_messages == ()
             assert live.buffer.text == 'private draft'
             assert live.buffer.cursor == cursor
             assert 'private draft' not in '\n'.join(live.frame())
+        assert live.input_action('ctrl-n') == 'steer oldest queued prompt'
         live.feed('enter')
         assert live.key_test is not None
         assert 'cannot be recovered' in live.key_test.report
