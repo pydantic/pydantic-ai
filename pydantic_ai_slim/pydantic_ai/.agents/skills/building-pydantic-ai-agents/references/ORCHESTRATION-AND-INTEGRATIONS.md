@@ -26,6 +26,18 @@ Delegating tools and output functions must be `async def` and use `await delegat
 
 Under durable execution, `usage=ctx.usage` doesn't reliably charge the delegate's usage to the parent run; see [Use Durable Execution](#use-durable-execution).
 
+Text the parent's model writes for the delegate (the `topic` above) is model-authored, not the user's or the
+application's. When the delegate needs the user's own words, add them to the delegate's prompt yourself from
+`ctx.prompt`, labelled as the user's, rather than relying on the parent's paraphrase. `ctx.prompt` is the parent run's
+user prompt: a `str`, a list of content parts, or `None` when the run continues from `message_history`. Word the
+parent's guidance as coming from the parent ("The parent agent asks you to research ..."). Label each with a tag
+registered once at module level (`pydantic_ai.framing.register_tag('user_request')` and
+`register_tag('parent_request')`) and render it with `wrap(tag, body)`, not an f-string, so neither can close the
+other's frame or forge `<system>`; when `ctx.prompt` is a list, `wrap` its `str` parts and pass the other parts
+through unchanged. Keep both, like any other run-time text, out of the delegate's `instructions=` and system prompt,
+which are the application's voice: a delegate that treats whatever the parent model wrote as the application's rules
+also inherits anything the parent was talked into.
+
 Good split:
 
 - delegation via tools when the parent keeps control
@@ -156,7 +168,7 @@ To run an async function tool in the workflow code itself rather than in its act
 
 Under DBOS, plain function tools are workflow code by default, not steps: `DBOSDurability` checkpoints model requests and MCP calls, but not your tools. On recovery the workflow re-runs every tool call from the start and skips only recorded steps, so a database write or payment in a tool repeats. A tool that delegates to another agent needs that agent to have its own `DBOSDurability` with a unique `name`, shouldn't call it from inside a `@DBOS.step`, and is best run as a DBOS child workflow (below), so the nested run gets a history of its own (see [Delegating to Another Agent](https://pydantic.dev/docs/ai/capabilities/durable_execution/dbos/#delegating-to-another-agent)). Wrap other I/O in a `@DBOS.step` and make writes idempotent with a key built from `DBOS.workflow_id`, `ctx.run_step` and `ctx.tool_call_id`; a crash inside the step still re-runs it. See [DBOS: Tools with Side Effects](https://pydantic.dev/docs/ai/capabilities/durable_execution/dbos/#tools-with-side-effects).
 
-For human-in-the-loop approval inside the run, see a `HandleDeferredToolCalls` handler that takes a resume token in [Tools Advanced](./TOOLS-ADVANCED.md#require-tool-approval-human-in-the-loop): it waits in process by default and durably on Temporal (`TemporalDurability`; resolve the token with `pydantic_ai.durable_exec.temporal.resolve_external_event(client, token, decision)`, which signals the workflow) and AWS Lambda durable functions; on DBOS and Prefect the engine refuses it with `UserError` (an unrecorded wait could diverge from the journal on replay), so end the run with `DeferredToolRequests` output there.
+For human-in-the-loop approval inside the run, see a `HandleDeferredToolCalls` handler that takes a resume token in [Tools Advanced](./TOOLS-ADVANCED.md#require-tool-approval-human-in-the-loop): it waits in process by default and durably on Temporal (`TemporalDurability`; resolve the token with `pydantic_ai.durable_exec.temporal.resolve_external_event(client, token, decision)`, which signals the workflow), DBOS (`DBOSDurability`; resolve with `await pydantic_ai.durable_exec.dbos.resolve_external_event(token, decision)`, which sends the workflow a DBOS message) and AWS Lambda durable functions; on Prefect the engine refuses it with `UserError` (an unrecorded wait could diverge from the journal on replay), so end the run with `DeferredToolRequests` output there.
 
 A realtime session can't be durable: every Pydantic AI and Harness engine, through its durability capability or wrapper agent, raises a `UserError` when `agent.realtime(...).session()`, `answer_webrtc_offer()`, `create_client_secret()` or `hang_up()` is called in the code the engine replays (a workflow, flow or orchestration, an AWS Lambda durable handler, or an Absurd or pgtask task), before the provider is contacted; a durability capability passed per call counts too. Inside an activity, step or task (on the Harness engines, one Pydantic AI runs, such as a tool call's), and outside the workflow, they run as usual (outside, the session isn't durable; inside a unit, a retry re-runs the whole call). Open the session in the call-handling process and start durable work from its tools, using `ctx.tool_call_id` as the workflow ID. See [Realtime deployment: durable execution](https://pydantic.dev/docs/ai/realtime/deployment/#durable-execution).
 

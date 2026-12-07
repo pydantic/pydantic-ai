@@ -1465,9 +1465,12 @@ CASES: dict[str, CapabilityCase] = {
             lambda cls: (cls(), cls(cache=False)),
         ),
         calls=CALLS['PydanticAIDocs'],
-        # Temporal refuses the toolset its `for_run` copy builds (a `broken` cell in its support table, #14403), so it
-        # records nothing there.
-        durable_steps=DurableSteps(dbos=_workspace_steps(2)),
+        # Temporal and Prefect refused it before its run copies shared one toolset, so no earlier history records these names.
+        durable_steps=DurableSteps(
+            dbos=_workspace_steps(2),
+            temporal=('capability__workspace__call', 'toolset__pydantic_ai_docs__call_tool'),
+            prefect=('Capability: workspace.call', 'Call Tool: read_pyai_docs'),
+        ),
     ),
     'Notion': CapabilityCase(
         Narrows(

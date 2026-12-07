@@ -1023,7 +1023,7 @@ async def test_tool_calls_are_judged_by_the_history_the_answering_model_was_sent
         ModelResponse(parts=[compaction], provider_name='openai-codex', canonical_system='openai'),
     ]
     result = await agent.run('after the compaction', message_history=history)
-    assert result.output == durable_conformance.ANSWER
+    assert result.output == 'done'
     assert windows[0][0].parts == [compaction]
 
 
