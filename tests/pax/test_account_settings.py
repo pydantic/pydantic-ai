@@ -222,3 +222,9 @@ def test_account_settings_sit_beneath_each_models_own(tmp_path: Path) -> None:
     assert work is not None and work.get('max_tokens') == 7 and work.get('temperature') == 0.5
     assert home is not None and home.get('max_tokens') == 9
     assert context.account_settings('openai@*:gpt-5') == {}
+    # An account's tier picks a Codex model's speed, as the model's own saved tier does.
+    context.settings = Settings.model_validate(
+        {'accounts': [{'account': 'openai-codex', 'settings': {'service_tier': 'default'}}]}
+    )
+    codex = context.model_defaults('openai-codex:gpt-6-astra')('openai-codex:gpt-6-astra')
+    assert codex is not None and codex.get('openai_service_tier') != 'ultrafast'

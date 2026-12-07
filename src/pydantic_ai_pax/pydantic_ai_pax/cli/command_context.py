@@ -266,9 +266,10 @@ class CommandContext:
         def defaults(name: str) -> ModelSettings | None:
             saved = self.store.model_settings(model)
             own = saved if name == model else {}
-            account = {key: value for key, value in self.account_settings(name).items() if key not in own}
-            family = default_model_settings(model=name, saved={**account, **own}, selected=saved)
-            return merge_model_settings(family, model_settings_from_json(account).to_model_settings())
+            account = self.account_settings(name)
+            family = default_model_settings(model=name, saved={**account, **own}, selected={**account, **saved})
+            below = model_settings_from_json({key: value for key, value in account.items() if key not in own})
+            return merge_model_settings(family, below.to_model_settings())
 
         return defaults
 
