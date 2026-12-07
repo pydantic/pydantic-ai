@@ -709,3 +709,28 @@ def test_setup_douwebot_tools_installs_opencode_from_its_lockfile():
         assert entry['integrity'].startswith('sha512-'), path
     version = manifest['dependencies']['@opencode/cli']
     assert locked['node_modules/@opencode/cli']['version'] == locked['node_modules/@opencode/cli-linux-x64']['version'] == version
+
+
+@pytest.mark.skipif(shutil.which('jq') is None, reason='the step reads the payload with jq')
+@pytest.mark.parametrize(
+    ('repo', 'is_fork'),
+    [(None, 'true'), ({'fork': True}, 'true'), ({'fork': False}, 'false')],
+    ids=['head-repo-gone', 'fork', 'same-repository'],
+)
+def test_at_claude_counts_a_gone_head_repository_as_a_fork(
+    tmp_path: Path, repo: dict[str, bool] | None, is_fork: str
+):
+    """`at-claude` skips a pull request unless `get-pr-info` reports that it is not from a fork."""
+    workflow = yaml.safe_load(WORKFLOW.with_name('at-claude.yml').read_text(encoding='utf-8'))
+    (step,) = [step for step in workflow['jobs']['get-pr-info']['steps'] if step.get('id') == 'pr-info']
+    run = step['run'].replace('${{ github.event.pull_request.number || github.event.issue.number }}', PR_NUMBER)
+    output = tmp_path / 'output.txt'
+
+    result, _ = _run_step(
+        {'run': run},
+        tmp_path / 'step',
+        {'GITHUB_OUTPUT': str(output), 'FAKE_PULL_JSON': json.dumps({'head': {'repo': repo}})},
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert output.read_text(encoding='utf-8') == f'is_fork={is_fork}\n'
