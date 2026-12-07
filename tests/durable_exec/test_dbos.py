@@ -4121,7 +4121,8 @@ async def test_dbos_parallel_immediate_events_keep_emission_step_order(dbos: DBO
     with SetWorkflowID(workflow_id):
         assert await run_workflow() == 'done'
     assert [label for label, _ in sorted(handled, key=lambda entry: entry[1])] == ['A', 'B']
-    assert [step_id for _, step_id in handled] == [4, 5]
+    # After the model request, the patch probe and the two tool calls' reserved steps.
+    assert [step_id for _, step_id in handled] == [7, 8]
     assert observed == ['A', 'B']
     steps = await dbos.list_workflow_steps_async(workflow_id)
     for step in steps:
