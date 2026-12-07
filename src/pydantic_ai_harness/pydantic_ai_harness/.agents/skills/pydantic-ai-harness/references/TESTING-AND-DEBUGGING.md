@@ -343,14 +343,16 @@ text, rendered in `<generated_reminder model="...">` on the user channel with a 
 voice, re-sent on every later request. `interval` counts model requests from 1; `LLMReminder` fires only every
 `interval` requests (10 by default), so a short scripted run needs `LLMReminder(..., interval=1)`.
 
-**Looks like it never fires.** Context-window-driven capabilities (the compaction family) cannot
-resolve a window for `TestModel`, so thresholds default high; pass `context_window=` or
-`fallback_context_window=` in the test.
+**Looks like it never fires.** `TestModel` and `FunctionModel` have no known context window, so
+`CompactionThreshold(fraction=...)` warns once and never compacts: pass `tokens=` or `context_window=` in
+the test, or compact directly with `agent.compact_history(messages)` or `compact=True` on the run.
+Window-driven harness capabilities (`ReportContextUsage`, a `target_fraction`) fall back to a
+200,000-token window; pass `context_window=` there.
 
 **Token thresholds under a scripted model.** `FunctionModel` and `TestModel` estimate usage by counting
 words (splitting on whitespace and `",.:`), and the compaction family anchors its token count on the
 latest response's `input_tokens`. A payload with no separators, such as `'x' * 4000`, counts as about one
-token once a response follows it, so `max_tokens`/`max_fraction` may never fire. Use real words, or set
+token once a response follows it, so a `CompactionThreshold` may never fire. Use real words, or set
 the count from the script with `ModelResponse(..., usage=RequestUsage(input_tokens=...))`
 (`from pydantic_ai.usage import RequestUsage`); `tokenizer=` measures only the messages after that
 anchor. `ToolOutputLimits` measures characters (or the compaction text estimate, or `tokenizer=`, with
