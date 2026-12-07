@@ -2,7 +2,6 @@ import importlib
 import sys
 from collections.abc import AsyncIterator, Callable
 from pathlib import Path
-from typing import Any
 
 import json_repair
 import pytest
@@ -11,7 +10,16 @@ from logfire.testing import CaptureLogfire
 
 from pydantic_ai import Agent, IncompleteToolCall
 from pydantic_ai.capabilities import AbstractCapability
-from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ThinkingPart, ToolCallPart, ToolReturnPart
+from pydantic_ai.messages import (
+    FinishReason,
+    ModelMessage,
+    ModelResponse,
+    ModelResponseState,
+    TextPart,
+    ThinkingPart,
+    ToolCallPart,
+    ToolReturnPart,
+)
 from pydantic_ai.models import ModelRequestParameters
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings
@@ -104,16 +112,18 @@ class TestRepairToolArguments:
         )
 
     @pytest.mark.parametrize(
-        'cut_off', [{'state': 'incomplete'}, {'finish_reason': 'length'}], ids=['stream', 'length']
+        ('state', 'finish_reason'), [('incomplete', None), ('complete', 'length')], ids=['stream', 'length']
     )
-    async def test_known_cut_off_call_is_not_repaired(self, tmp_path: Path, cut_off: dict[str, Any]) -> None:
+    async def test_known_cut_off_call_is_not_repaired(
+        self, tmp_path: Path, state: ModelResponseState, finish_reason: FinishReason | None
+    ) -> None:
         """Adding the closing brace would make a cut-off call look complete, so it's never repaired, written back or run."""
         call = ToolCallPart(
             'write_file', '{"path": "hello.txt", "content": "hello"', provider_name='openai', tool_call_id='call_1'
         )
 
         def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-            return ModelResponse(parts=[call], **cut_off)
+            return ModelResponse(parts=[call], state=state, finish_reason=finish_reason)
 
         # Not `model_for`: a streamed `FunctionModel` response is always `'complete'` and has no provider identity.
         agent = Agent(
