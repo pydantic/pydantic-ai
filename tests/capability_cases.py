@@ -1042,10 +1042,10 @@ SCENARIO_SUPPORT: Mapping[Scenario, Mapping[Engine, Support]] = {
     },
     'BackgroundTools.survives_approval_wait': {
         'temporal': Support('supported'),
-        'dbos': Support('refused', _NO_DURABLE_WAIT, raises=_WAIT_REFUSED, issue=14443),
+        'dbos': Support('supported'),
         'prefect': Support('refused', _NO_DURABLE_WAIT, raises=_WAIT_REFUSED),
         'aws_lambda': Support('limited', f'{_FOREGROUND}, so no call is in flight across the wait'),
-        'absurd': Support('refused', _NO_DURABLE_WAIT, raises=_WAIT_REFUSED),
+        'absurd': Support('limited', f'{_SEQUENTIAL_DEFAULT}, so no call is in flight across the wait'),
         'pgtask': Support('limited', f'{_SEQUENTIAL_DEFAULT}, so no call is in flight across the wait'),
         'azure_durable_task': Support('refused', _NO_DURABLE_WAIT, raises=_WAIT_REFUSED),
         'render': Support('refused', _NO_DURABLE_WAIT, raises=_WAIT_REFUSED),
