@@ -147,6 +147,11 @@ class MistralProvider(Provider[Mistral]):
         # share.
         if model_name in _TEXT_ONLY_MODELS:
             profile = merge_profile(profile, ModelProfile(supports_image_input=False))
+        # Ministral reads a change delivered as a mid-conversation system message below the leading system prompt, so
+        # it gets the current value again at the end of each request. Here rather than in `mistral_model_profile`,
+        # which OpenRouter and Bedrock share: they deliver the change differently, and Ministral follows it there.
+        if model_name.startswith('ministral-'):
+            profile = merge_profile(profile, ModelProfile(restates_changed_instructions_last=True))
         return merge_profile(profile, ModelProfile(supports_inline_system_prompts=True))
 
     @overload

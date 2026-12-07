@@ -788,6 +788,9 @@ class LoweredInstructions:
     )
     """Each block's text and authority, by id. A withdrawn block isn't in it."""
 
+    changed: set[InstructionId] = field(default_factory=set[InstructionId])
+    """The blocks stated again after an earlier statement was in effect."""
+
     @classmethod
     def of(cls, messages: Sequence[ModelMessage]) -> LoweredInstructions:
         """The values at the end of `messages`."""
@@ -801,6 +804,8 @@ class LoweredInstructions:
         """Fold in a statement `is_lowered_statement` accepted, returning whether an earlier one was in effect."""
         assert change.id is not None
         restated = self.values.pop(change.id, None) is not None
+        if restated:
+            self.changed.add(change.id)
         if change.content is not None:
             self.values[change.id] = (change.content, change.authority)
         return restated
