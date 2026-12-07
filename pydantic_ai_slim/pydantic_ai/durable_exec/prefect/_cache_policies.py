@@ -250,21 +250,27 @@ def _excluded_fields(obj: object, *, is_framework: bool) -> frozenset[str]:
     elif isinstance(obj, InstructionDeltaPart) and obj.authority == 'operator':
         # A lowered authority changes how the block is rendered, so it stays in the key.
         excluded_fields |= _OPERATOR_AUTHORITY_EXCLUDED_FIELDS
-    elif isinstance(obj, ToolDefinition | BaseToolCallPart | BaseToolReturnPart):
-        if obj.ui_visibility is None:
-            # Left out while unset, so keys stay what they were before the field was added; a set stamp stays in the
-            # key, since the model task's cached response carries it.
-            excluded_fields |= {'ui_visibility'}
-        if isinstance(obj, BaseToolCallPart) and obj.metadata is None:
-            # Left out while unset, for the same reason; set metadata stays in the key.
-            excluded_fields |= {'metadata'}
+    excluded_fields |= _unset_tool_fields(obj)
     if isinstance(obj, ModelResponse) and obj.pricing_provider is None:
-        # Left out while unset, for the same reason: keys stay what they were before the field was added.
+        # Left out while unset, so keys stay what they were before the field was added.
         excluded_fields |= {'pricing_provider'}
     if isinstance(obj, ToolDefinition) and obj.annotations is None:
         # Left out while unset, so keys stay what they were before the field was added.
         excluded_fields |= {'annotations'}
     return excluded_fields
+
+
+def _unset_tool_fields(obj: object) -> frozenset[str]:
+    """A tool's `ui_visibility` and a call's `metadata` while unset, so keys stay what they were before they were added.
+
+    Once set they stay in the key, since the model task's cached response carries them.
+    """
+    if not isinstance(obj, ToolDefinition | BaseToolCallPart | BaseToolReturnPart):
+        return frozenset()
+    unset = {'ui_visibility'} if obj.ui_visibility is None else set[str]()
+    if isinstance(obj, BaseToolCallPart) and obj.metadata is None:
+        unset.add('metadata')
+    return frozenset(unset)
 
 
 def _strip_cache_excluded_fields(
