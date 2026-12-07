@@ -118,7 +118,7 @@ files as the agent reads, inlining up to 32,000 characters of them per conversat
 `RepoContext` to use it in place of the bundled one, whose settings it replaces entirely), `skills=True` (`Skills` over
 the workspace's `.agents/skills` then `.claude/skills`; personal `~/` folders are not read, and a skill below `'operator'`
 authority is offered as data through `list_skills`/`load_skill`; pass a `Skills` to use it in place of the bundled one, or
-`False` to leave it out), `sub_agents=True` (pass a
+`False` to leave it out; it steps aside when the run binds another `Skills`), `sub_agents=True` (pass a
 `SubAgents` to use it in place of the bundled one while keeping `Coder`'s delegation guidance and tool settings),
 `agent_folders=None`, `task_control=None` (a `TaskControl`
 is passed to `SubAgents(task_control=...)`; it requires `sub_agents=True`, and both `agent_folders` and `task_control`

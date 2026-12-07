@@ -12,7 +12,13 @@ from typing import NoReturn
 import pytest
 
 from pydantic_ai import Agent
-from pydantic_ai.capabilities import LocalWorkspace, WrapperCapability, local_workspace
+from pydantic_ai.capabilities import (
+    AbstractCapability,
+    CombinedCapability,
+    LocalWorkspace,
+    WrapperCapability,
+    local_workspace,
+)
 from pydantic_ai.exceptions import ModelHTTPError, UsageLimitExceeded, UserError
 from pydantic_ai.messages import (
     BinaryContent,
@@ -142,7 +148,7 @@ def _bound_skills(coder: Coder[None]) -> list[Skills[None]]:
     return [
         skills
         for capability in coder.capabilities
-        if isinstance(capability, WrapperCapability)
+        if isinstance(capability, WrapperCapability) and isinstance(capability.wrapped, CombinedCapability)
         for skills in capability.wrapped.capabilities
         if isinstance(skills, Skills)
     ]
@@ -154,7 +160,7 @@ def _write_skill(library: Path, name: str, description: str) -> None:
 
 
 async def _first_request(
-    workspace: Workspace | LocalWorkspaceBackend, *capabilities: Coder[None]
+    workspace: Workspace | LocalWorkspaceBackend, *capabilities: AbstractCapability[None]
 ) -> tuple[str, list[str]]:
     seen: list[tuple[str, list[str]]] = []
 
@@ -164,9 +170,8 @@ async def _first_request(
         seen.append((request.instructions or '', [tool.name for tool in info.function_tools]))
         return ModelResponse(parts=[TextPart('done')])
 
-    await Agent(FunctionModel(respond), capabilities=capabilities or [Coder[None](repo_context=False)]).run(
-        'go', workspace=workspace
-    )
+    bound: list[AbstractCapability[None]] = list(capabilities) or [Coder[None](repo_context=False)]
+    await Agent(FunctionModel(respond), deps_type=type(None), capabilities=bound).run('go', workspace=workspace)
     return seen[0]
 
 
@@ -249,6 +254,28 @@ async def test_coder_uses_a_given_skills_in_place_of_the_bundled_one(tmp_path: P
     assert _bound_skills(coder) == [mine]
     assert '- deploy: Team deploy.' in instructions
     assert 'review' not in instructions
+
+
+async def test_coder_steps_aside_for_a_skills_the_run_binds_next_to_it(tmp_path: Path) -> None:
+    """An agent that already binds its own `Skills` next to `Coder` keeps working: the skills are offered once."""
+    _write_skill(tmp_path / '.agents' / 'skills', 'review', 'Project review.')
+    mine = Skills[None]('.agents/skills')
+
+    instructions, tools = await _first_request(LocalWorkspaceBackend(tmp_path), Coder[None](repo_context=False), mine)
+
+    assert instructions.count('- review: Project review.') == 1
+    assert 'load_capability' in tools
+
+
+async def test_coder_does_not_step_aside_for_a_skills_given_to_it(tmp_path: Path) -> None:
+    _write_skill(tmp_path / '.agents' / 'skills', 'review', 'Project review.')
+    _write_skill(tmp_path / 'team', 'deploy', 'Team deploy.')
+    coder = Coder[None](repo_context=False, skills=Skills[None]('team'))
+
+    instructions, _ = await _first_request(LocalWorkspaceBackend(tmp_path), coder, Skills[None]('.agents/skills'))
+
+    assert '- deploy: Team deploy.' in instructions
+    assert '- review: Project review.' in instructions
 
 
 async def test_coder_uses_a_given_sub_agents_in_place_of_the_bundled_one(tmp_path: Path) -> None:

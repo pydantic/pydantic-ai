@@ -909,6 +909,12 @@ CASES: dict[str, CapabilityCase] = {
         )
     ),
     '_DefaultCaching': CapabilityCase(Anonymous('Coder-local caching default; it yields to any `cache` already set')),
+    '_SkillsInWorkspace': CapabilityCase(
+        Anonymous(
+            'Coder-local group around the bundled `Skills`; it holds no id of its own, and the skills it offers '
+            'carry the skill names as ids'
+        )
+    ),
     '_SetToolStrict': CapabilityCase(
         Anonymous('Coder-local strict default; it only fills a `strict` still unset, so the first wins')
     ),

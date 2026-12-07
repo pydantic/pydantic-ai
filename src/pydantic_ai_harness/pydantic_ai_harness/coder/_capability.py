@@ -226,14 +226,32 @@ class _SkillsInWorkspace(WrapperCapability[AgentDepsT]):
     """`Skills` that wait for the run to have a workspace, so a run without one fails naming `Coder`.
 
     `Skills` reads its catalog in `for_run`, before `RequireWorkspace` fails the run in `before_run`,
-    so without this the error would name `Skills`, a capability the user never bound. The `Skills`
-    sits in a group, so core still sees it and another `Skills` on the agent combines with it.
+    so without this the error would name `Skills`, a capability the user never bound.
+
+    `yield_to_bound` is set on the bundled default: when the run binds another `Skills`, which offers the
+    same skills under the same ids, the default offers nothing, so an agent that already binds its own
+    `Skills` next to `Coder` keeps working.
     """
 
+    _: KW_ONLY
+    yield_to_bound: bool = False
+
     async def for_run(self, ctx: RunContext[AgentDepsT]) -> AbstractCapability[AgentDepsT]:
-        if not ctx.workspace.attached:
+        if not ctx.workspace.attached or (self.yield_to_bound and self._run_binds_other_skills(ctx)):
             return CombinedCapability([])
         return await super().for_run(ctx)
+
+    def _run_binds_other_skills(self, ctx: RunContext[AgentDepsT]) -> bool:
+        """Whether the run binds a `Skills` that isn't one of the `Skills` this wraps."""
+        if ctx.root_capability is None:
+            return False
+        own: list[AbstractCapability[AgentDepsT]] = []
+        self.wrapped.apply(own.append)
+        bound: list[AbstractCapability[AgentDepsT]] = []
+        ctx.root_capability.apply(bound.append)
+        return any(
+            isinstance(capability, Skills) and not any(capability is mine for mine in own) for capability in bound
+        )
 
 
 def _workspace_skills() -> Skills[AgentDepsT]:
@@ -306,8 +324,10 @@ class Coder(CombinedCapability[AgentDepsT]):
             Each skill's authority comes from its `SKILL.md` in the workspace: a skill below `'operator'`
             is offered as data through `list_skills` and `load_skill`, not in the catalog the model reads
             as the operator's instructions. Personal folders such as `~/.agents/skills` are not read; pass
-            a `Skills` naming them to use it in place of the bundled one, or `False` to leave skills out,
-            such as when the agent binds its own `Skills`.
+            a `Skills` naming them to use it in place of the bundled one, or `False` to leave skills out.
+            With `True`, the bundled `Skills` steps aside when the run binds another `Skills`, such as one
+            next to `Coder`, since both would offer the same skills under the same ids; a `Skills` passed here
+            is always used.
         sub_agents: Add `delegate_task`, which hands a self-contained sub-task to a
             fresh run of the same agent `Coder` is bound to, including capabilities
             bound next to `Coder`. This requires binding `Coder` with
@@ -417,7 +437,8 @@ class Coder(CombinedCapability[AgentDepsT]):
         if bundled_repo_context is not None:
             capabilities.append(bundled_repo_context)
         capabilities += [
-            _SkillsInWorkspace[AgentDepsT](CombinedCapability([skill])) for skill in _bundled(skills, _workspace_skills)
+            _SkillsInWorkspace[AgentDepsT](CombinedCapability([skill]), yield_to_bound=isinstance(skills, bool))
+            for skill in _bundled(skills, _workspace_skills)
         ]
         tool_names = {*FILE_TOOL_NAMES, 'shell'}
         if delegation is not None:

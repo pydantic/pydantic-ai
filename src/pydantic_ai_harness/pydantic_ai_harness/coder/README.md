@@ -167,7 +167,8 @@ The reviewer works in the workspace you pass. [`ReadOnlyWorkspace`](https://pyda
    not; a missing folder is skipped, and when both define a name, `.agents` wins. Each skill's authority comes from
    its `SKILL.md` in the workspace, so a skill below `'operator'` is offered as data through `list_skills` and
    `load_skill` instead of the catalog the model reads as your instructions. Pass your own `Skills` as `skills=` to use it
-   in this one's place, such as to add personal folders, or `skills=False` to leave it out when the agent binds its own `Skills`.
+   in this one's place, such as to add personal folders, or `skills=False` to leave it out. When the run already binds
+   another `Skills`, such as one next to `Coder`, the bundled one steps aside rather than offer the same skills twice.
 6. [`SubAgents`](https://pydantic.dev/docs/ai/harness/subagents/)`(include_self=True, agent_folders=None)`, so the agent can hand a self-contained
    sub-task to a fresh run of itself (see below). Pass your own `SubAgents` as `sub_agents=` to use it in this
    one's place while keeping `Coder`'s delegation guidance and tool settings, or `sub_agents=False` to leave it out.
