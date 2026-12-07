@@ -4630,8 +4630,8 @@ def test_model_connection_error(allow_model_requests: None) -> None:
 async def test_stream_transport_error_mid_stream(allow_model_requests: None) -> None:
     """A connection that breaks off mid-stream surfaces as `ModelAPIError`, not the raw `httpx2` error.
 
-    The SDK wraps transport failures in `APIConnectionError` only until the response starts, and a cassette can't
-    replay a broken-off connection, so a mock transport raises it.
+    The SDK wraps transport failures in `APIConnectionError` (on `anthropic` >= 2.17 also a mid-stream break), and a
+    cassette can't replay a broken-off connection, so a mock transport raises it.
     """
     events: list[dict[str, Any]] = [
         {
@@ -4668,8 +4668,8 @@ async def test_stream_transport_error_mid_stream(allow_model_requests: None) -> 
 
     assert type(exc_info.value) is ModelConnectionError
     assert exc_info.value.phase == 'read'
-    assert exc_info.value.message == 'connection reset'
-    assert isinstance(exc_info.value.__cause__, httpx2.ReadError)
+    assert 'connection reset' in str(exc_info.value.message)
+    assert isinstance(exc_info.value.__cause__, APIConnectionError | httpx2.ReadError)
 
 
 async def test_count_tokens_connection_error(allow_model_requests: None) -> None:
