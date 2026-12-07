@@ -210,7 +210,6 @@ class FallbackCompaction(AbstractCapability[AgentDepsT]):
                 request.conversation_request.model,
                 ctx.conversation_id,
                 request.conversation_request.parameters,
-                usage=ctx.usage,
             )
             if outcome is not None:
                 record_span_attributes({'compaction.background': outcome})
@@ -312,13 +311,11 @@ class FallbackCompaction(AbstractCapability[AgentDepsT]):
         model: AbstractModel,
         conversation_id: str | None,
         parameters: ModelRequestParameters | None = None,
-        *,
-        usage: RunUsage | None = None,
     ) -> tuple[tuple[list[ModelMessage], CompactionResult] | None, BackgroundOutcome | None]:
         """Take the conversation's background compaction, waiting for it, and apply it when it still holds.
 
-        Returns the history with it applied, and the strategy's result it was made from. A result that no longer
-        holds still cost what writing it did: its usage counts in *usage*, the run's that takes it.
+        Returns the history with it applied, and the strategy's result it was made from. What writing it cost
+        already counts in the run that started it, so the result carries no usage, used or not.
 
         It holds when the history only grew since it started, on the same model, and the compacted
         history, the messages added since included, fits under the trigger.
@@ -343,9 +340,6 @@ class FallbackCompaction(AbstractCapability[AgentDepsT]):
         reclaimed = _reclaimed_tokens(messages, held, self.tokenizer)
         tokens = estimate_context_tokens(messages, self.tokenizer, model_request_parameters=parameters) - reclaimed
         if reclaimed <= 0 or tokens > trigger:
-            if usage is not None:
-                # Unused, so no `CompactionResult` carries what writing it cost.
-                usage.incr(compacted.usage)
             return None, 'stale'
         return (held, compacted), 'used'
 

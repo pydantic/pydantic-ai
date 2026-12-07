@@ -425,9 +425,9 @@ agent = Agent(
   so you can fall back to `compact_now`. Call `discard_background_compaction(conversation_id)` when
   rewriting the history another way. `background_conversations` lists the conversations holding one.
 - **Usage.** The work runs on the starting run's context, so a summary call counts toward that run's
-  requests and limits like a blocking one; if it finishes after the run ended, its requests are added
-  to that run's `RunUsage` then. Its tokens count in the run that takes the result, whether it uses
-  it or drops it.
+  requests and limits like a blocking one; if it finishes after the run ended, its requests and tokens
+  are added to that run's `RunUsage` then. They count there once, whether its result is used, dropped,
+  discarded or taken with `take_background_compaction()`; the run that uses it counts none of them.
 
 Only the first strategy runs in the background, so put the model-backed one first. A held result was
 written without the `focus` of the compaction that uses it. Background compaction is not a durable operation, so a durable workflow or flow

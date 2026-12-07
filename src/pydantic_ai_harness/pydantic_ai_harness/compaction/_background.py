@@ -5,13 +5,14 @@ from __future__ import annotations
 import asyncio
 import copy
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from pydantic_ai._utils import cancel_and_drain
 from pydantic_ai.capabilities import AbstractCapability, CompactionModelRequest, CompactionRequest, CompactionResult
 from pydantic_ai.messages import ModelMessage
 from pydantic_ai.models import AbstractModel, Model, ModelRequestParameters
 from pydantic_ai.tools import AgentDepsT, RunContext
+from pydantic_ai.usage import RequestUsage
 from pydantic_ai_harness.compaction._handler import measured_by_caller, untraced
 
 _SPAN_NAME = 'background_compaction'
@@ -23,7 +24,9 @@ class BackgroundCompaction:
 
     The snapshot is a deep copy, so a later in-place edit of a message object is seen as a
     changed history rather than silently matching. The work runs on the starting run's context,
-    so a model call it makes counts toward that run's usage and limits, as a blocking one would.
+    so a model call it makes counts toward that run's usage and limits, as a blocking one would:
+    what it cost counts there once it finishes, whether its result is used, dropped or taken outside a run,
+    so the result it holds carries no usage of its own.
     """
 
     snapshot: list[ModelMessage]
@@ -90,7 +93,11 @@ async def _compact_traced(
         )
         # The span of the compaction that applies it records it.
         with untraced(), measured_by_caller():
-            return await strategy.compact_history(ctx, request)
+            result = await strategy.compact_history(ctx, request)
+        if result is None:
+            return None
+        ctx.usage.incr(result.usage)
+        return replace(result, usage=RequestUsage())
 
 
 def _retrieve(task: asyncio.Task[CompactionResult | None]) -> None:

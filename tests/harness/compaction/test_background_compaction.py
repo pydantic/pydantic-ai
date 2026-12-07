@@ -11,7 +11,7 @@ from opentelemetry.sdk.trace import ReadableSpan, TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
-from pydantic_ai import Agent, ModelHTTPError, RunContext
+from pydantic_ai import Agent, AgentRunResult, ModelHTTPError, RunContext
 from pydantic_ai.capabilities import AbstractCapability, CompactionThreshold
 from pydantic_ai.messages import (
     BinaryContent,
@@ -323,15 +323,57 @@ async def test_too_much_new_content_falls_back_to_blocking_compaction() -> None:
     assert summaries(messages) == ['summary 2']
 
 
-async def test_a_stale_summary_still_counts_what_writing_it_cost() -> None:
-    """The dropped summary's tokens count in the run that dropped it, next to the blocking summary's."""
+async def start_counted(summarizer: Summarizer, compaction: FallbackCompaction[None]) -> AgentRunResult[str]:
+    """One run that starts a background summary, which is then written: its usage is the run's."""
+    first = await agent(Main([1_150]), compaction).run('next', message_history=opening(1_100), conversation_id='c')
+    await summarizer.wait_started()
+    (task,) = [task for task in asyncio.all_tasks() if task.get_name() == 'background_compaction']
+    summarizer.release.set()
+    await asyncio.wait((task,))
+    assert first.usage.output_tokens == 2, 'the summary counts in the run that started it once it is written'
+    return first
+
+
+async def test_a_stale_summary_counts_once_in_the_run_that_started_it() -> None:
+    """The dropped summary's tokens count in the run that started it; the blocking summary's in the run that wrote it."""
     summarizer = Summarizer()
     compaction = chain(summarizer)
-    history = await start_background(summarizer, compaction)
-    summarizer.release.set()
-    second = await agent(Main([500]), compaction).run('more ' * 6_000, message_history=history, conversation_id='c')
+    first = await start_counted(summarizer, compaction)
+    second = await agent(Main([500]), compaction).run(
+        'more ' * 6_000, message_history=first.all_messages(), conversation_id='c'
+    )
     assert summarizer.calls == 2
-    assert second.usage.output_tokens == 4, 'both summaries, two tokens each'
+    assert first.usage.output_tokens == 2
+    assert second.usage.output_tokens == 2, 'only the blocking summary'
+
+
+async def test_a_used_summary_counts_once_in_the_run_that_started_it() -> None:
+    summarizer = Summarizer()
+    compaction = chain(summarizer)
+    first = await start_counted(summarizer, compaction)
+    second = await agent(Main([500]), compaction).run(OVER, message_history=first.all_messages(), conversation_id='c')
+    assert summaries(second.all_messages()) == ['summary 1']
+    assert first.usage.output_tokens == 2
+    assert second.usage.output_tokens == 0
+
+
+async def test_a_discarded_summary_counts_in_the_run_that_started_it() -> None:
+    summarizer = Summarizer()
+    compaction = chain(summarizer)
+    first = await start_counted(summarizer, compaction)
+    await compaction.discard_background_compaction('c')
+    assert first.usage.output_tokens == 2
+
+
+async def test_a_summary_taken_outside_a_run_counts_in_the_run_that_started_it() -> None:
+    summarizer = Summarizer()
+    compaction = chain(summarizer)
+    first = await start_counted(summarizer, compaction)
+    history = [*first.all_messages(), ModelRequest.user_text_prompt('later')]
+    main = FunctionModel(Main([]), model_name='main')
+    compacted = await compaction.take_background_compaction(history, model=main, conversation_id='c')
+    assert compacted is not None and summaries(compacted) == ['summary 1']
+    assert first.usage.output_tokens == 2
 
 
 async def test_a_background_summary_does_not_spend_the_runs_last_turn() -> None:
