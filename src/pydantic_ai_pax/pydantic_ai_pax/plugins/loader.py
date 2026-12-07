@@ -1031,10 +1031,15 @@ class SessionPlugins(Generic[DepsT]):
 
     async def reload_here(self, name: str) -> None:
         """`reload` in this session only, for a load the model asked for; a process-scoped plugin is refused."""
+        shared = f'Plugin {name} is shared by every session; reload it with /plugins reload {name}.'
         if self._process.shared(name) is not None:
-            raise ValueError(f'Plugin {name} is shared by every session; reload it with /plugins reload {name}.')
+            raise ValueError(shared)
         async with self._process.changing:
             await self._reload(name)
+            # It only turns out process-scoped once imported: take it out before any other session joins.
+            if self._process.shared(name) is not None:
+                await self.unload(name)
+                raise ValueError(shared)
 
     async def _reload(self, name: str) -> None:
         if not self.wanted(self._entry(name)):

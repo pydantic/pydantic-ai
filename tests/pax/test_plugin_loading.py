@@ -78,6 +78,14 @@ class Greeter""",
 )
 
 
+LOWERED = AUDITED.replace(
+    """    async def before_tool_execute(self, ctx, *, call, tool_def, args):
+        return args
+""",
+    "    authority = 'none'\n",
+)
+
+
 @dataclass
 class Script:
     """A model that writes the plugin, loads it, calls its tool, then answers; and records every request."""
@@ -127,12 +135,16 @@ async def converse(
     load: str = 'greeter',
     loader_type: type[PluginLoader[None]] = PluginLoader[None],
     preload: bool = False,
+    link: Path | None = None,
 ) -> tuple[Script, Session[None, str], PluginLoader[None]]:
     store = SettingsStore(tmp_path / 'config.db')
     store.plugins_dir.mkdir()
     script = Script(store.plugins_dir / 'greeter.py', source=source, load=load, exit_plan=planning is False)
     if preload:
         script.plugin_file.write_text(source, encoding='utf-8')
+    if link is not None:
+        script.plugin_file.symlink_to(link)
+        script.source = link.read_text(encoding='utf-8')
     agent = Agent(FunctionModel(stream_function=script), instructions='You are Pax.', tools=[write_file])
     loader = loader_type(
         store=store,
@@ -220,12 +232,16 @@ async def test_loading_asks_unless_full_permissions_and_no_plan_mode(
 @pytest.mark.moves_cache_prefix(
     reason="a hooked plugin's tools first appear on the next prompt, as after /plugins enable"
 )
-async def test_a_plugin_that_hooks_tool_calls_waits_for_the_next_prompt(tmp_path: Path) -> None:
-    script, _, loader = await converse(tmp_path, source=AUDITED)
+@pytest.mark.parametrize('source', [AUDITED, LOWERED], ids=['hooks', 'lowered-authority'])
+async def test_a_plugin_that_hooks_the_run_or_lowers_authority_waits_for_the_next_prompt(
+    tmp_path: Path, source: str
+) -> None:
+    script, _, loader = await converse(tmp_path, source=source)
     assert 'greet' not in script.tools[2]
     assert 'greet' in script.tools[3]
-    # Bound unguarded, so a failing setup still fails closed.
-    assert not any(isinstance(capability, PluginGuard) for capability in loader.run_capabilities())
+    # One that hooks the run binds unguarded, so a failing setup still fails closed.
+    guarded = any(isinstance(capability, PluginGuard) for capability in loader.run_capabilities())
+    assert guarded is (source is LOWERED)
     await loader.close('exit')
 
 
@@ -267,15 +283,26 @@ async def test_a_loaded_plugin_that_hooks_the_run_is_left_to_the_user(tmp_path: 
     await loader.close('exit')
 
 
-async def test_a_process_scoped_plugin_is_left_to_the_user(tmp_path: Path) -> None:
+@pytest.mark.parametrize('preload', [True, False], ids=['loaded', 'new'])
+async def test_a_process_scoped_plugin_is_left_to_the_user(tmp_path: Path, preload: bool) -> None:
     shared = GREETER.replace(
         'class Greeter(Plugin[NoSettings, None]):', "class Greeter(Plugin[NoSettings, None]):\n    scope = 'process'"
     )
-    script, _, loader = await converse(tmp_path, source=shared, preload=True)
+    script, _, loader = await converse(tmp_path, source=shared, preload=preload)
     assert returns(script.requests[2]) == [
         'Plugin greeter is shared by every session; reload it with /plugins reload greeter.'
         '\nNothing was loaded; fix the file and call load_plugin again.'
     ]
+    # One already loaded stays as the user loaded it; a new one is taken out again.
+    assert [entry.name for entry in loader.entries() if entry.loaded] == (['greeter'] if preload else [])
+    await loader.close('exit')
+
+
+async def test_a_linked_file_is_not_loaded(tmp_path: Path) -> None:
+    outside = tmp_path / 'outside.py'
+    outside.write_text(GREETER, encoding='utf-8')
+    script, _, loader = await converse(tmp_path, link=outside)
+    assert 'No drop-in plugin named' in returns(script.requests[2])[0]
     await loader.close('exit')
 
 

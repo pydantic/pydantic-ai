@@ -16,6 +16,9 @@ call is held for approval (`ApprovalRequired`): the TUI asks, and a headless run
 """
 
 from dataclasses import dataclass, field
+from pathlib import Path
+
+from anyio import to_thread
 
 from pydantic_ai import AgentRunResult, RunContext
 from pydantic_ai.capabilities import AbstractCapability
@@ -82,7 +85,8 @@ class LoadAuthoredPlugin(AbstractCapability[DepsT]):
         Its tools are callable from your next step; its instructions and hooks apply from the next prompt.
         """
         entry = next((entry for entry in self.plugins.entries() if entry.name == name), None)
-        if entry is None or entry.path is None or entry.path.parent != self.plugins.plugins_dir:
+        path = None if entry is None else entry.path
+        if path is None or not await to_thread.run_sync(_drop_in, path, self.plugins.plugins_dir):
             return f'No drop-in plugin named {name!r} in {self.plugins.plugins_dir}.'
         if any(hooks_run(capability) for capability in self.plugins.loaded_capabilities(name)):
             # Reloading unloads it first, so a broken replacement would drop the policy it enforces.
@@ -107,7 +111,10 @@ class LoadAuthoredPlugin(AbstractCapability[DepsT]):
         return [
             toolset if isinstance(toolset, AbstractToolset) else DynamicToolset[DepsT](toolset)
             for capability in self.plugins.loaded_capabilities(name)
-            if not hooks_run(capability) and (toolset := capability.get_toolset()) is not None
+            # One that hooks the run, or limits its authority, keeps its tools for the next prompt, bound as its own.
+            if not hooks_run(capability)
+            and capability.authority == 'operator'
+            and (toolset := capability.get_toolset()) is not None
         ]
 
     async def _loaded_this_run(self, ctx: RunContext[DepsT]) -> AbstractToolset[DepsT] | None:
@@ -120,3 +127,8 @@ def _full_access(ctx: RunContext[DepsT]) -> bool:
     modes = [part.mode_for(ctx) for part in bound if isinstance(part, Permissions)]
     planning = any(isinstance(part, PlanModeGuard) and part.is_active(ctx) for part in bound)
     return bool(modes) and all(mode == 'full' for mode in modes) and not planning
+
+
+def _drop_in(path: Path, folder: Path) -> bool:
+    """Whether `path` is a file of its own in `folder`, not a link to code elsewhere."""
+    return not path.is_symlink() and path.resolve().parent == folder.resolve()
