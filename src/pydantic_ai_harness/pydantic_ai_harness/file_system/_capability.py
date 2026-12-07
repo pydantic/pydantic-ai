@@ -167,7 +167,7 @@ class FileSystem(AbstractCapability[AgentDepsT]):
     """
 
     tools: Sequence[str] = DEFAULT_TOOL_NAMES
-    """Which tools to register, from `FILE_SYSTEM_TOOL_NAMES`.
+    """Which tools to register, from `FILE_SYSTEM_TOOL_NAMES` and `FILE_MANAGEMENT_TOOL_NAMES`.
 
     The default is every tool that needs only the workspace's filesystem. Name
     `list_files` and `grep` to add the ripgrep-backed listing and search tools,

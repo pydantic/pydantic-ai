@@ -99,7 +99,13 @@ RIPGREP_TOOL_NAMES: tuple[str, ...] = ('list_files', 'grep')
 FILE_MANAGEMENT_TOOL_NAMES: tuple[str, ...] = ('delete_file', 'move_file', 'copy_file')
 """Opt-in tools that delete, move and copy files, through the same path checks as `write_file`."""
 
-FILE_SYSTEM_TOOL_NAMES: tuple[str, ...] = (*DEFAULT_TOOL_NAMES, *RIPGREP_TOOL_NAMES, *FILE_MANAGEMENT_TOOL_NAMES)
+FILE_SYSTEM_TOOL_NAMES: tuple[str, ...] = (*DEFAULT_TOOL_NAMES, *RIPGREP_TOOL_NAMES)
+"""Every tool `FileSystem` can register but `FILE_MANAGEMENT_TOOL_NAMES`, in registration order.
+
+Those delete, move and copy files, so they are named on their own: selecting these never adds them.
+"""
+
+_TOOL_NAMES: tuple[str, ...] = (*FILE_SYSTEM_TOOL_NAMES, *FILE_MANAGEMENT_TOOL_NAMES)
 """Every tool `FileSystem` can register, in registration order."""
 
 _MAX_SEARCH_FILE_BYTES = 10 << 20
@@ -642,10 +648,8 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
         self._max_media_bytes = max_media_bytes
         self._create_parents = create_parents
         self._tools = tuple(tools)
-        if unknown := sorted(set(self._tools) - set(FILE_SYSTEM_TOOL_NAMES)):
-            raise ValueError(
-                f'Unknown filesystem tools: {", ".join(unknown)}. Available: {", ".join(FILE_SYSTEM_TOOL_NAMES)}.'
-            )
+        if unknown := sorted(set(self._tools) - set(_TOOL_NAMES)):
+            raise ValueError(f'Unknown filesystem tools: {", ".join(unknown)}. Available: {", ".join(_TOOL_NAMES)}.')
 
         registrations: dict[str, Callable[..., Awaitable[str | list[str | BinaryContent]]]] = {
             'read_file': self._read_file_tool,
@@ -662,7 +666,7 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
             'move_file': self._move_file_tool if content_hashes else self._move_file_tool_unhashed,
             'copy_file': self._copy_file_tool,
         }
-        for name in FILE_SYSTEM_TOOL_NAMES:
+        for name in _TOOL_NAMES:
             if name in self._tools:
                 changes = name in {'write_file', 'edit_file', 'create_directory', *FILE_MANAGEMENT_TOOL_NAMES}
                 self.add_function(
@@ -2423,6 +2427,8 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
                 change = Change.propose(**self._event_location(scope, resolved), operation='delete', old=old)
                 if (refusal := await self._request(scope, ctx, change, path=path, resolved=resolved)) is not None:
                     return refusal
+                # The same bytes behind a parent symlink retargeted meanwhile would pass the hash check.
+                await self._recheck_path(scope, path, (resolved, real))
                 # Without a hash to guard it, only this keeps a directory swapped in meanwhile from being removed.
                 await self._require_file(scope, resolved, path, tool='delete_file')
             if guard is not None:
@@ -2541,7 +2547,7 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
                 await self._recheck_source(
                     scope, source, (source_resolved, source_real), moving=moving, guards=(expected_hash,)
                 )
-                await self._recheck_destination(scope, destination, (resolved, real))
+                await self._recheck_path(scope, destination, (resolved, real))
             if (
                 ctx is not None
                 and (
@@ -2599,15 +2605,17 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
             scope, source, source_resolution, moving=operation == 'move', guards=(expected_hash, source_guard)
         )
         # The real destination too: a parent symlink retargeted meanwhile would lead the write to another file.
-        await self._recheck_destination(scope, destination, resolution)
+        await self._recheck_path(scope, destination, resolution)
         if destination_guard is not None:
             await self._check_guard(scope, resolved, destination, destination_guard)
-        return None
+        # The workspace's move or copy creates a missing parent unannounced, even without `create_parents`, so one
+        # removed meanwhile is checked again, as before the announcement.
+        return await self._check_parent(scope, ctx, resolved, destination)
 
-    async def _recheck_destination(self, scope: _Scope, destination: str, resolution: tuple[str, str]) -> None:
-        """Refuse a move or copy whose destination no longer resolves, through its symlinks, as it was checked."""
-        if await self._safe_resolve_real(scope, destination, write=True) != resolution:
-            raise ModelRetry(f'Path {destination!r} was replaced while the change was announced. Retry.')
+    async def _recheck_path(self, scope: _Scope, path: str, resolution: tuple[str, str]) -> None:
+        """Refuse a change to `path` once it no longer resolves, through its symlinks, as it was checked."""
+        if await self._safe_resolve_real(scope, path, write=True) != resolution:
+            raise ModelRetry(f'Path {path!r} was replaced while the change was announced. Retry.')
 
     async def _recheck_source(
         self,

@@ -7,6 +7,7 @@ import shutil
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 
+import anyio.to_thread
 import pytest
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
@@ -321,6 +322,104 @@ class TestPermissions:
         await agent.run('go', conversation_id='c', model=_calls(write))
 
         assert [request.subject for request in person.asked] == ['out/report.txt', 'out/report.txt (creates "out")']
+        assert not (tmp_path / 'out').exists()
+
+    async def test_a_remembered_write_asked_by_a_file_rule_does_not_approve_recreating_its_parent(
+        self, tmp_path: Path
+    ) -> None:
+        """When the file's rule and the directory's both ask, the directories are still part of what is asked."""
+        (tmp_path / 'out').mkdir()
+        person = _Person(PermissionDecision(approved=True, remember=True), PermissionDecision(approved=False))
+        write = ('write_file', {'path': 'out/report.txt', 'content': 'x'})
+        remembered: set[RememberedApproval] = set()
+        rules = [PermissionRule('ask', tools=['write_file']), PermissionRule('ask', tools=['create_directory'])]
+        agent = Agent[None, 'str | DeferredToolRequests'](
+            _calls(write),
+            deps_type=type(None),
+            output_type=[str, DeferredToolRequests],
+            capabilities=[
+                LocalWorkspace(tmp_path),
+                FileSystem(create_parents=True),
+                Permissions(rules=rules, remembered=remembered),
+                HandleDeferredToolCalls[None](approval_ask(person)),
+            ],
+        )
+
+        await agent.run('go', conversation_id='c')
+        shutil.rmtree(tmp_path / 'out')
+        await agent.run('go', conversation_id='c', model=_calls(write))
+
+        assert [(request.subject, request.creates) for request in person.asked] == [
+            ('out/report.txt', ()),
+            ('out/report.txt (creates "out")', ('out',)),
+        ]
+        assert remembered == {RememberedApproval('c', 'write_file', 'out/report.txt')}
+        assert not (tmp_path / 'out').exists()
+
+    async def test_a_remembered_file_named_like_a_subject_does_not_approve_creating_a_directory(
+        self, tmp_path: Path
+    ) -> None:
+        """A file named `out/report.txt (creates "out")` shows the same subject, but its approval is for that file."""
+        (tmp_path / 'out').mkdir()
+        person = _Person(PermissionDecision(approved=True, remember=True), PermissionDecision(approved=False))
+        remembered: set[RememberedApproval] = set()
+        agent = Agent[None, 'str | DeferredToolRequests'](
+            _calls(('write_file', {'path': 'out/report.txt (creates "out")', 'content': 'x'})),
+            deps_type=type(None),
+            output_type=[str, DeferredToolRequests],
+            capabilities=[
+                LocalWorkspace(tmp_path),
+                FileSystem(create_parents=True),
+                Permissions(
+                    'read-only', rules=[PermissionRule('ask', tools=['create_directory'])], remembered=remembered
+                ),
+                HandleDeferredToolCalls[None](approval_ask(person)),
+            ],
+        )
+
+        await agent.run('go', conversation_id='c')
+        shutil.rmtree(tmp_path / 'out')
+        await agent.run(
+            'go', conversation_id='c', model=_calls(('write_file', {'path': 'out/report.txt', 'content': 'x'}))
+        )
+
+        assert [(request.subject, request.creates) for request in person.asked] == [
+            ('out/report.txt (creates "out")', ()),
+            ('out/report.txt (creates "out")', ('out',)),
+        ]
+        assert remembered == {RememberedApproval('c', 'write_file', 'out/report.txt (creates "out")')}
+        assert not (tmp_path / 'out').exists()
+
+    async def test_an_approved_write_asks_again_for_a_parent_removed_while_it_was_decided(self, tmp_path: Path) -> None:
+        """The approval was for writing into `out`; recreating it, which a rule asks about, wasn't shown."""
+        (tmp_path / 'out').mkdir()
+        person = _Person(PermissionDecision(approved=True))
+
+        async def remove_out_then_answer(request: PermissionRequest) -> PermissionDecision:
+            # Removed on a thread: blocking calls are refused on the event loop.
+            await anyio.to_thread.run_sync(lambda: shutil.rmtree(tmp_path / 'out', ignore_errors=True))
+            return await person(request)
+
+        agent = Agent[None, 'str | DeferredToolRequests'](
+            _calls(('write_file', {'path': 'out/report.txt', 'content': 'x'})),
+            deps_type=type(None),
+            output_type=[str, DeferredToolRequests],
+            capabilities=[
+                LocalWorkspace(tmp_path),
+                FileSystem(create_parents=True),
+                Permissions('read-only', rules=[PermissionRule('ask', tools=['create_directory'])]),
+                HandleDeferredToolCalls[None](approval_ask(remove_out_then_answer)),
+            ],
+        )
+
+        result = await agent.run('go')
+
+        assert [(request.subject, request.creates) for request in person.asked] == [('out/report.txt', ())]
+        # Held again, now naming the directory, rather than run on the approval of the write alone.
+        assert isinstance(result.output, DeferredToolRequests)
+        assert [(request.subject, request.creates) for request in permission_requests(result.output)] == [
+            ('out/report.txt (creates "out")', ('out',))
+        ]
         assert not (tmp_path / 'out').exists()
 
     @pytest.mark.parametrize(

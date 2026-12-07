@@ -9,7 +9,13 @@ from pydantic_ai import Agent
 from pydantic_ai.exceptions import UnexpectedModelBehavior
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.workspaces import LocalWorkspaceBackend
-from pydantic_ai_harness.file_system import FILE_SYSTEM_TOOL_NAMES, FileSystem, FileSystemToolset, Replacement
+from pydantic_ai_harness.file_system import (
+    FILE_MANAGEMENT_TOOL_NAMES,
+    FILE_SYSTEM_TOOL_NAMES,
+    FileSystem,
+    FileSystemToolset,
+    Replacement,
+)
 
 from .._tool_calls import call_tool, call_tools
 
@@ -252,7 +258,13 @@ class TestRootAboveTheWorkingDirectory:
         model = TestModel(call_tools=[])
         await Agent(
             model,
-            capabilities=[FileSystem(root_dir=tmp_path, tools=FILE_SYSTEM_TOOL_NAMES, content_hashes=content_hashes)],
+            capabilities=[
+                FileSystem(
+                    root_dir=tmp_path,
+                    tools=[*FILE_SYSTEM_TOOL_NAMES, *FILE_MANAGEMENT_TOOL_NAMES],
+                    content_hashes=content_hashes,
+                )
+            ],
         ).run('Inspect tools', workspace=LocalWorkspaceBackend(tmp_path))
         assert model.last_model_request_parameters is not None
         for tool in model.last_model_request_parameters.function_tools:

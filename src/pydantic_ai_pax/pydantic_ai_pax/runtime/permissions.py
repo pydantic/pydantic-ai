@@ -362,7 +362,7 @@ def _question_text(request: PermissionRequest) -> str:
     if request.action == 'command':
         return printable(f'{request.reason} Run this command?\n{request.subject}')
     verb = _FILE_VERBS.get(request.operation, 'Write')
-    return printable(f'{request.reason} {verb} {request.subject}?')
+    return f'{printable(f"{request.reason} {verb}")} {_escaped(request.subject)}?'
 
 
 _FILE_VERBS: dict[FileOperation | None, str] = {'delete': 'Delete', 'move': 'Move', 'copy': 'Copy'}
@@ -421,3 +421,13 @@ def printable(text: str) -> str:
     """`text` with only what a question accepts: printable characters, spaces, and line breaks; tabs become spaces."""
     text = text.replace('\t', '    ')
     return ''.join(char for char in text if char == '\n' or char.isprintable() or unicodedata.category(char) == 'Zs')
+
+
+def _escaped(path: str) -> str:
+    """`path` with each character but a space that a question would drop or hide written as its Python escape.
+
+    Dropped, a zero-width space or other invisible character would make a different file read the same.
+    """
+    return ''.join(
+        char if char == ' ' or char.isprintable() else char.encode('unicode_escape').decode() for char in path
+    )

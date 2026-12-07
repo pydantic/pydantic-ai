@@ -116,7 +116,7 @@ Recursive file walks visit each real directory once, so aliases to a directory d
 
 ### Tool selection and the ripgrep tools
 
-`tools` names the tools to register, from `FILE_SYSTEM_TOOL_NAMES`. The default,
+`tools` names the tools to register, from `FILE_SYSTEM_TOOL_NAMES` and `FILE_MANAGEMENT_TOOL_NAMES`. The default,
 `DEFAULT_TOOL_NAMES`, is the eight tools that need only the workspace's
 filesystem. `list_files` and `grep` run the `rg` executable inside the
 workspace when it is on its `PATH`, so they are opt-in by name. The
@@ -144,7 +144,8 @@ is reported as truncated. `read_only=True` keeps only the tools in
 ### Deleting, moving and copying files
 
 `delete_file`, `move_file` and `copy_file` (`FILE_MANAGEMENT_TOOL_NAMES`) are opt-in by name, so an agent without
-`Shell` can clean up, rename and duplicate files:
+`Shell` can clean up, rename and duplicate files. `FILE_SYSTEM_TOOL_NAMES` leaves them out, so selecting it never
+adds a tool that deletes:
 
 ```python
 from pydantic_ai_harness.file_system import DEFAULT_TOOL_NAMES, FILE_MANAGEMENT_TOOL_NAMES, FileSystem

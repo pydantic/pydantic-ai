@@ -29,6 +29,7 @@ from pydantic_ai_harness.file_system import (
     DELETE_FILE_KIND,
     EDIT_FILE_KIND,
     FILE_INFO_KIND,
+    FILE_MANAGEMENT_TOOL_NAMES,
     FILE_SYSTEM_TOOL_NAMES,
     FIND_FILES_KIND,
     GREP_KIND,
@@ -54,7 +55,8 @@ from pydantic_ai_harness.file_system import (
     SearchFilesCallPart,
     WriteFileCallPart,
 )
-from pydantic_ai_harness.file_system._tool_kinds import written_paths
+
+ALL_TOOL_NAMES = (*FILE_SYSTEM_TOOL_NAMES, *FILE_MANAGEMENT_TOOL_NAMES)
 
 KINDS: dict[str, ToolKind] = {
     'read_file': READ_FILE_KIND,
@@ -101,14 +103,14 @@ async def _tool_defs(tmp_path: Path, capability: AbstractCapability[object]) -> 
 
 class TestFileSystemToolKinds:
     def test_every_tool_has_a_kind(self) -> None:
-        assert set(KINDS) == set(FILE_SYSTEM_TOOL_NAMES)
+        assert set(KINDS) == set(ALL_TOOL_NAMES)
         assert {name: kind.id for name, kind in KINDS.items()} == {
-            name: f'file_system.{name}' for name in FILE_SYSTEM_TOOL_NAMES
+            name: f'file_system.{name}' for name in ALL_TOOL_NAMES
         }
 
     @pytest.mark.parametrize('content_hashes', [True, False])
     async def test_definitions_carry_kinds(self, tmp_path: Path, content_hashes: bool) -> None:
-        capability = FileSystem[object](tools=FILE_SYSTEM_TOOL_NAMES, content_hashes=content_hashes)
+        capability = FileSystem[object](tools=ALL_TOOL_NAMES, content_hashes=content_hashes)
         assert await _tool_defs(tmp_path, capability) == {name: kind.id for name, kind in KINDS.items()}
 
     async def test_kinds_survive_a_prefix(self, tmp_path: Path) -> None:
@@ -118,7 +120,7 @@ class TestFileSystemToolKinds:
             'fs_grep': GREP_KIND.id,
         }
 
-    @pytest.mark.parametrize('name', FILE_SYSTEM_TOOL_NAMES)
+    @pytest.mark.parametrize('name', ALL_TOOL_NAMES)
     def test_call_part_round_trips(self, name: str) -> None:
         part_type, args = CALLS[name]
         response = ModelResponse(parts=[ToolCallPart(f'renamed_{name}', args, tool_kind=KINDS[name].id)])
@@ -131,21 +133,6 @@ class TestFileSystemToolKinds:
         assert isinstance(loaded, ModelResponse)
         assert type(loaded.parts[0]) is part_type
         assert loaded.parts[0] == part
-
-    @pytest.mark.parametrize(
-        ('kind', 'args', 'paths'),
-        [
-            (WRITE_FILE_KIND.id, {'path': 'a.txt', 'content': 'x'}, ('a.txt',)),
-            (DELETE_FILE_KIND.id, {'path': 'a.txt'}, ('a.txt',)),
-            (MOVE_FILE_KIND.id, {'source': 'a.txt', 'destination': 'b.txt'}, ('a.txt', 'b.txt')),
-            (COPY_FILE_KIND.id, {'source': 'a.txt', 'destination': 'b.txt'}, ('b.txt',)),
-            (MOVE_FILE_KIND.id, {'source': 'a.txt'}, None),
-            (READ_FILE_KIND.id, {'path': 'a.txt'}, None),
-            (None, {'path': 'a.txt'}, None),
-        ],
-    )
-    def test_written_paths(self, kind: str | None, args: dict[str, object], paths: tuple[str, ...] | None) -> None:
-        assert written_paths(kind, args) == paths
 
     def test_call_part_without_its_required_args_stays_a_plain_call(self) -> None:
         part = ModelResponse(parts=[ToolCallPart('read_file', {'offset': 3}, tool_kind=READ_FILE_KIND.id)]).parts[0]

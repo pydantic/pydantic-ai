@@ -74,6 +74,8 @@ class _Asked(BaseModel):
     subject: str
     reason: str
     operation: FileOperation | None = None
+    creates: tuple[str, ...] = ()
+    """The directories the call creates, which an approval of `subject` alone doesn't cover."""
 
 
 class _Decision(NamedTuple):
@@ -93,6 +95,8 @@ class _AskedMetadata(BaseModel):
 
 class _Answered(BaseModel):
     remember: bool
+    creates: tuple[str, ...] | None = None
+    """The directories the approved request said a file write creates; `None` for a command."""
 
 
 class _AnsweredMetadata(BaseModel):
@@ -104,6 +108,7 @@ class _AnsweredMetadata(BaseModel):
 class _Remembered(BaseModel):
     conversation_id: str | None
     subject: str
+    creates: tuple[str, ...] = ()
 
 
 class _RememberedMetadata(BaseModel):
@@ -124,6 +129,9 @@ class RememberedApproval(NamedTuple):
     subject: str
     """The command, or the path written, approved."""
 
+    creates: tuple[str, ...] = ()
+    """The directories the call creates, as `PermissionRequest.creates`: the approval holds only for those."""
+
 
 @dataclass(frozen=True, kw_only=True)
 class PermissionRequest:
@@ -137,7 +145,8 @@ class PermissionRequest:
 
     subject: str
     """The command, or the path written: `'"source" -> "destination"'`, each quoted as a JSON string, for a move,
-    which removes its source, and for a copy, whose content comes from it."""
+    which removes its source, and for a copy, whose content comes from it. Followed by `creates`, as in
+    `'out/report.txt (creates "out")'`, when the call creates directories."""
 
     reason: str
     """Why the current mode or a rule asks about this call, for the person deciding."""
@@ -145,6 +154,13 @@ class PermissionRequest:
     operation: FileOperation | None = None
     """The change a `'write'` makes, such as `'delete'`, `'move'` or `'copy'`, so a prompt can name it; `None` for a
     command."""
+
+    creates: tuple[str, ...] = ()
+    """The missing parent directories a write creates, when a `create_directory` rule asks about them.
+
+    An approval answered through `ask_permissions` covers only these: if the call needs to create another by the
+    time it runs, it is asked about again. A remembered approval holds only for the same file and directories.
+    """
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -270,20 +286,24 @@ class Permissions(AbstractCapability[AgentDepsT]):
         if decision.verdict != 'ask':
             return decision
         if ctx.tool_call_approved:
-            if asked is not None and not in_durable_context(ctx) and _remember(ctx.tool_call_metadata):
-                self.remembered.add(RememberedApproval(ctx.conversation_id, tool_name, asked.subject))
+            answered = _answered(ctx.tool_call_metadata)
+            shown = None if answered is None else answered.creates
+            if asked is not None and shown is not None and not set(asked.creates) <= set(shown):
+                # The call now creates a directory the person wasn't shown, such as one removed meanwhile.
+                return decision
+            if asked is not None and not in_durable_context(ctx) and answered is not None and answered.remember:
+                self.remembered.add(RememberedApproval(ctx.conversation_id, tool_name, asked.subject, asked.creates))
             return decision._replace(verdict='allow', source='approved')
-        if asked is not None and self._remembered(ctx, tool_name, asked.subject):
+        if asked is not None and self._remembered(ctx, tool_name, asked):
             return decision._replace(verdict='allow', source='remembered')
         return decision
 
-    def _remembered(self, ctx: RunContext[AgentDepsT], tool_name: str, subject: str) -> bool:
+    def _remembered(self, ctx: RunContext[AgentDepsT], tool_name: str, asked: _Asked) -> bool:
         if in_durable_context(ctx):
             # In-process memory would not survive a replay or a move to another worker; history does.
-            return _remembered_in(
-                ctx.messages, _Remembered(conversation_id=ctx.conversation_id, subject=subject), tool_name
-            )
-        return RememberedApproval(ctx.conversation_id, tool_name, subject) in self.remembered
+            remembered = _Remembered(conversation_id=ctx.conversation_id, subject=asked.subject, creates=asked.creates)
+            return _remembered_in(ctx.messages, remembered, tool_name)
+        return RememberedApproval(ctx.conversation_id, tool_name, asked.subject, asked.creates) in self.remembered
 
     async def after_tool_execute(
         self,
@@ -295,7 +315,8 @@ class Permissions(AbstractCapability[AgentDepsT]):
         result: Any,
     ) -> Any:
         """Inside a durable run, record a call approved with `remember=True` in its `ToolReturnPart`'s metadata."""
-        if not (ctx.tool_call_approved and in_durable_context(ctx) and _remember(ctx.tool_call_metadata)):
+        answered = _answered(ctx.tool_call_metadata)
+        if not (ctx.tool_call_approved and in_durable_context(ctx) and answered is not None and answered.remember):
             return result
         asked = (await self._decide(ctx, self.mode_for(ctx), tool_def=tool_def, args=args)).asked
         if asked is None or _nests_tool_return(result):
@@ -305,9 +326,10 @@ class Permissions(AbstractCapability[AgentDepsT]):
         if not isinstance(existing, dict) or 'permissions' in existing:
             return tool_return
         remembered = _RememberedMetadata(
-            permissions=_Remembered(conversation_id=ctx.conversation_id, subject=asked.subject)
+            permissions=_Remembered(conversation_id=ctx.conversation_id, subject=asked.subject, creates=asked.creates)
         )
-        return replace(tool_return, metadata={**existing, **remembered.model_dump()})
+        dumped = remembered.model_dump(mode='json', exclude_defaults=True)
+        return replace(tool_return, metadata={**existing, **dumped})
 
     async def _decide(
         self, ctx: RunContext[AgentDepsT], mode: PermissionMode, *, tool_def: ToolDefinition, args: dict[str, Any]
@@ -318,12 +340,16 @@ class Permissions(AbstractCapability[AgentDepsT]):
         posix = ctx.workspace.platform != 'windows'
         rule = decide(rules, command=command, command_arg=shell_command_arg(tool_def), args=args, posix=posix)
         subject = _subject(tool_def, args, command)
-        parent = await self._parent_rule(ctx, tool_def, args, posix=posix)
-        if parent is not None and (rule is None or _VERDICT_RANK[parent[0].verdict] > _VERDICT_RANK[rule.verdict]):
-            rule, subject = parent[0], _creating(subject, parent[1])
+        creates: tuple[str, ...] = ()
+        if (parent := await self._parent_rule(ctx, tool_def, args, posix=posix)) is not None:
+            # Whichever rule decides, the directories are part of what is asked about, so an approval of the file
+            # alone, or of other directories, doesn't cover them.
+            parent_rule, creates = parent[0], tuple(parent[1])
+            if rule is None or _VERDICT_RANK[parent_rule.verdict] > _VERDICT_RANK[rule.verdict]:
+                rule = parent_rule
         if rule is not None and rule.verdict != 'allow':
             if rule.verdict == 'ask':
-                return _Decision('ask', 'rule', _rule_asks(rule, subject, tool_def), rule.reason)
+                return _Decision('ask', 'rule', _rule_asks(rule, subject, tool_def, creates), rule.reason)
             return _Decision('deny', 'rule', reason=rule.reason, action=None if subject is None else subject[0])
         asked = self._mode_asks(mode, tool_def=tool_def, args=args, command=command, allowed=rule is not None)
         if asked is not None:
@@ -430,12 +456,12 @@ def _strictest_parent_rule(
     return asked
 
 
-def _creating(
-    subject: tuple[PermissionAction, str] | None, parents: Sequence[str]
-) -> tuple[PermissionAction, str] | None:
-    """`subject` naming the directories the call creates too, so remembering the file alone doesn't approve them."""
-    created = ', '.join(json.dumps(parent, ensure_ascii=False) for parent in parents)
-    return None if subject is None else (subject[0], f'{subject[1]} (creates {created})')
+def _shown(asked: _Asked) -> str:
+    """The subject a request shows: `asked.subject`, naming the directories the call creates too."""
+    if not asked.creates:
+        return asked.subject
+    created = ', '.join(json.dumps(parent, ensure_ascii=False) for parent in asked.creates)
+    return f'{asked.subject} (creates {created})'
 
 
 def _calling_file_system(
@@ -501,14 +527,17 @@ def _written(tool_def: ToolDefinition, args: dict[str, Any]) -> str | None:
 
 
 def _rule_asks(
-    rule: PermissionRule[Any], subject: tuple[PermissionAction, str] | None, tool_def: ToolDefinition
+    rule: PermissionRule[Any],
+    subject: tuple[PermissionAction, str] | None,
+    tool_def: ToolDefinition,
+    creates: tuple[str, ...],
 ) -> _Asked | None:
     """What a rule asks about a call that runs a command or writes a file; `None` for any other call."""
     if subject is None:
         return None
     reason = rule.reason or f'A permission rule asks before this {_WHAT[subject[0]]}.'
     operation = _OPERATIONS.get(tool_def.tool_kind) if subject[0] == 'write' else None
-    return _Asked(action=subject[0], subject=subject[1], reason=reason, operation=operation)
+    return _Asked(action=subject[0], subject=subject[1], reason=reason, operation=operation, creates=creates)
 
 
 def _refusal(decision: _Decision) -> SkipToolExecution | ApprovalRequired:
@@ -553,11 +582,12 @@ def _remembered_in(messages: Sequence[ModelMessage], remembered: _Remembered, to
     return False
 
 
-def _remember(metadata: object) -> bool:
+def _answered(metadata: object) -> _Answered | None:
+    """How `ask_permissions` answered a call, from its approval metadata; `None` for an approval given otherwise."""
     try:
-        return _AnsweredMetadata.model_validate(metadata).permissions.remember
+        return _AnsweredMetadata.model_validate(metadata).permissions
     except ValidationError:
-        return False
+        return None
 
 
 def permission_requests(requests: DeferredToolRequests) -> list[PermissionRequest]:
@@ -572,9 +602,10 @@ def permission_requests(requests: DeferredToolRequests) -> list[PermissionReques
             PermissionRequest(
                 call=call,
                 action=asked.action,
-                subject=asked.subject,
+                subject=_shown(asked),
                 reason=asked.reason,
                 operation=asked.operation,
+                creates=asked.creates,
             )
         )
     return found
@@ -599,8 +630,11 @@ async def ask_permissions(requests: DeferredToolRequests, approver: Approver) ->
             approvals[call_id] = ToolDenied(denial_message(request, reason=decision.reason))
             continue
         approvals[call_id] = ToolApproved()
-        if decision.remember:
-            metadata[call_id] = _AnsweredMetadata(permissions=_Answered(remember=True)).model_dump()
+        # A file write's approval records the directories it was shown to create, so the call creates no others.
+        creates = request.creates if request.action == 'write' else None
+        if decision.remember or creates is not None:
+            answered = _AnsweredMetadata(permissions=_Answered(remember=decision.remember, creates=creates))
+            metadata[call_id] = answered.model_dump(mode='json', exclude_defaults=True)
     return DeferredToolResults(approvals=approvals, metadata=metadata)
 
 

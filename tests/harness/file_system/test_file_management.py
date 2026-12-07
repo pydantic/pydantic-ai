@@ -19,6 +19,7 @@ from pydantic_ai.workspaces import LocalWorkspaceBackend
 from pydantic_ai_harness.file_system import (
     DEFAULT_TOOL_NAMES,
     FILE_MANAGEMENT_TOOL_NAMES,
+    FILE_SYSTEM_TOOL_NAMES,
     MAX_DIFF_SOURCE_CHARS,
     READ_ONLY_TOOL_NAMES,
     DirectoryCreatedEvent,
@@ -138,10 +139,13 @@ class TestToolSelection:
     def test_the_default_tools_stay_the_same(self) -> None:
         assert not set(FILE_MANAGEMENT_TOOL_NAMES) & set(DEFAULT_TOOL_NAMES)
         assert not set(FILE_MANAGEMENT_TOOL_NAMES) & READ_ONLY_TOOL_NAMES
+        # Selecting every other tool, as an application could before these existed, adds none that deletes.
+        assert not set(FILE_MANAGEMENT_TOOL_NAMES) & set(FILE_SYSTEM_TOOL_NAMES)
 
     async def test_named_tools_are_offered_except_on_a_read_only_workspace(self, root: Path) -> None:
         for capabilities, offered in [
             ([FileSystem[None](root_dir=root), LocalWorkspace[None](root)], False),
+            ([FileSystem[None](root_dir=root, tools=FILE_SYSTEM_TOOL_NAMES), LocalWorkspace[None](root)], False),
             ([_capability(root), LocalWorkspace[None](root)], True),
             ([_capability(root), LocalWorkspace[None](root, read_only=True)], False),
         ]:
@@ -220,6 +224,27 @@ class TestDeleteFile:
 
         assert 'is a directory; delete_file only works on files' in results[0]
         assert (unreadable / 'kept.txt').read_text() == 'kept'
+
+    async def test_a_file_retargeted_during_approval_is_not_deleted(self, root: Path) -> None:
+        """The same bytes behind another symlink target pass the hash check, so the real path is checked too."""
+        for directory in ('public', 'other'):
+            (root / directory).mkdir()
+            (root / directory / 'b.txt').write_text('same\n')
+        (root / 'link').symlink_to('public')
+
+        def retarget() -> None:
+            (root / 'link').unlink()
+            (root / 'link').symlink_to('other')
+
+        results = await call_tools(
+            [_capability(root), Meddler('link/b.txt', retarget)],
+            [('delete_file', {'path': 'link/b.txt'})],
+            workspace=LocalWorkspaceBackend(root),
+        )
+
+        assert "Path 'link/b.txt' was replaced while the change was announced" in results[0]
+        assert (root / 'other' / 'b.txt').read_text() == 'same\n'
+        assert (root / 'public' / 'b.txt').read_text() == 'same\n'
 
 
 class TestMoveFile:
@@ -415,6 +440,35 @@ class TestTransferGuardedAfterApproval:
         assert (root / 'other' / 'b.txt').read_text() == 'same\n'
         assert (root / 'public' / 'b.txt').read_text() == 'same\n'
         assert (root / 'a.txt').read_text() == 'alpha\n'
+
+    @pytest.mark.parametrize('create_parents', [False, True])
+    @pytest.mark.parametrize('name', ['move_file', 'copy_file'])
+    async def test_a_parent_removed_during_approval_is_checked_again(
+        self, root: Path, name: str, create_parents: bool
+    ) -> None:
+        """The workspace would recreate it unannounced, even without `create_parents`."""
+        (root / 'out').mkdir()
+        recorder = Recorder()
+
+        results = await call_tools(
+            [
+                _capability(root, create_parents=create_parents),
+                Meddler('out/c.txt', (root / 'out').rmdir),
+                recorder,
+            ],
+            [(name, {'source': 'a.txt', 'destination': 'out/c.txt'})],
+            workspace=LocalWorkspaceBackend(root),
+        )
+
+        operations = [(event.operation, event.path) for event in recorder.requests]
+        if create_parents:
+            assert operations == [(name.removesuffix('_file'), 'out/c.txt'), ('create_directory', 'out')]
+            assert (root / 'out' / 'c.txt').read_text() == 'alpha\n'
+        else:
+            assert "Parent directory 'out' does not exist" in results[0]
+            assert operations == [(name.removesuffix('_file'), 'out/c.txt')]
+            assert not (root / 'out').exists()
+            assert (root / 'a.txt').read_text() == 'alpha\n'
 
     async def test_an_unreadable_destination_is_replaced_unguarded(self, root: Path) -> None:
         """As `write_file` replaces a file it can't read: there is no hash to guard it with."""

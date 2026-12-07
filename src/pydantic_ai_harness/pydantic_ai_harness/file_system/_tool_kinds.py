@@ -287,7 +287,8 @@ FILE_SYSTEM_TOOL_KINDS: dict[str, ToolKind] = {
     'move_file': MOVE_FILE_KIND,
     'copy_file': COPY_FILE_KIND,
 }
-"""The kind of each tool in `FILE_SYSTEM_TOOL_NAMES`, keyed by the name `FileSystem` registers it under."""
+"""The kind of each tool in `FILE_SYSTEM_TOOL_NAMES` and `FILE_MANAGEMENT_TOOL_NAMES`, keyed by the name
+`FileSystem` registers it under."""
 
 WRITE_TOOL_KINDS: frozenset[str] = frozenset(
     {

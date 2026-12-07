@@ -251,6 +251,12 @@ def test_approval_question_names_the_file_change(operation: FileOperation, subje
     assert approval_question(held).questions[0].question == question
 
 
+def test_approval_question_escapes_what_a_path_would_hide() -> None:
+    """Dropped, a zero-width space would make a different file read as `result.txt`."""
+    held = request('write', 'result\u200b.txt\u00a0\t\nx y')
+    assert approval_question(held).questions[0].question == 'Asks. Write result\\u200b.txt\\xa0\\t\\nx y?'
+
+
 def test_call_approval_question_offers_approve_or_deny() -> None:
     """A call `Permissions` does not hold has no subject to remember, so the question offers no session choice."""
     question = call_approval_question(ToolCallPart('delete', {'path': 'a\tb.txt'}, tool_call_id='call1'))
