@@ -402,16 +402,15 @@ def _split_options(args: Sequence[str], *, target: bool) -> tuple[list[str], lis
     return options, operands
 
 
-def _destinations(options: Sequence[str], operands: Sequence[str]) -> list[str]:
-    """What `cp`, `install`, `ln` or `mv` writes: each operand in a `-t` directory, else the last one, also as a directory."""
-    for arg in options:
-        if match := _TARGET_DIRECTORY.fullmatch(arg):
-            directory = match[1] or match[2] or ''
-            return [posixpath.join(directory, posixpath.basename(operand)) for operand in operands]
-    if not operands:
-        return []
-    *sources, last = operands
-    return [last, *(posixpath.join(last, posixpath.basename(source)) for source in sources)]
+def _destinations(options: Sequence[str], operands: Sequence[str]) -> list[str] | None:
+    """Each operand in `cp`, `install`, `ln` or `mv`'s `-t` directory, else in its last one; `None` past a size budget."""
+    directory = next(
+        (match[1] or match[2] or '' for arg in options if (match := _TARGET_DIRECTORY.fullmatch(arg))),
+        operands[-1] if operands else '',
+    )
+    if len(directory) * len(operands) > _COMMAND_LIMIT:
+        return None
+    return [posixpath.join(directory, posixpath.basename(operand)) for operand in operands]
 
 
 def shell_write_targets(command: str) -> list[str] | None:
@@ -425,26 +424,30 @@ def shell_write_targets(command: str) -> list[str] | None:
     """
     # A `#` may start a comment, which the lexer would read as operands.
     segments = None if len(command) > _COMMAND_LIMIT or '#' in command else _segments(command)
-    if segments is None or _globbed_name(segments):
+    if segments is None:
         return None
     targets: list[str] = []
     for segment in segments:
         targets += segment.targets
-        found = next(
-            (
-                (index, name)
-                for index, word in enumerate(segment.words)
-                if not _ASSIGNMENT.match(word) and (name := posixpath.basename(word)) in _WRITERS
-            ),
-            None,
-        )
+        # The program is the first word that isn't a redirection's descriptor or an assignment.
+        words = [
+            (index, word)
+            for index, word in enumerate(segment.words)
+            if index not in segment.descriptors and not _ASSIGNMENT.match(word)
+        ]
+        if words and _GLOB.search(words[0][1]):
+            return None
+        found = next(((index, name) for index, word in words if (name := posixpath.basename(word)) in _WRITERS), None)
         if found is None:
             continue
         index, name = found
         options, operands = _split_options(segment.words[index + 1 :], target=name in _WRITE_DESTINATION)
         if name in _WRITE_DESTINATION:
             # Every operand, as an option's value can follow the destination, as in `install a b -m 0644`.
-            targets += [*operands, *_destinations(options, operands)]
+            destinations = _destinations(options, operands)
+            if destinations is None:
+                return None
+            targets += [*operands, *destinations]
         elif name in _WRITE_EVERY_OPERAND:
             targets += operands
         elif in_place := [match for arg in options if (match := _IN_PLACE_OPTION.fullmatch(arg))]:
@@ -459,8 +462,9 @@ def _written(command: str | None, paths: Sequence[str], *, posix: bool) -> list[
         return list(paths)
     targets = shell_write_targets(command) if posix else None
     if targets is None:
-        # PowerShell also passes a value as `-Name:value`.
-        targets = _loose([re.sub(r'[\'"\\]' if posix else r'[\'"`]|(?<!\w)-\w+:', '', command)])
+        # PowerShell also passes a value as `-Name:value`, and a list as `a,b`.
+        unquoted = re.sub(r'[\'"\\]' if posix else r'[\'"`]|(?<!\w)-\w+:', '', command)
+        targets = _loose([unquoted if posix else unquoted.replace(',', ' ')])
         if _expands(command) and ('>' in command or not _WRITERS.isdisjoint(targets)):
             return None  # an expanded word may be the file written
     return None if any(_GLOB.search(target) for target in targets) else targets

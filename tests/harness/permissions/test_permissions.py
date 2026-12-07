@@ -897,14 +897,16 @@ class TestWriteRules:
             ('sed s/a/b/ f', []),
             ('sudo rm -f a b', ['a', 'b']),
             ('truncate -s 0 f', ['0', 'f']),
-            ('mv a b', ['a', 'b', 'b', 'b/a']),
+            ('mv a b', ['a', 'b', 'b/a', 'b/b']),
+            ('printf x | 2>/dev/null /usr/bin/t[e]e AGENTS.md', None),
+            ('cp ' + 'a ' * 300 + 'd' * 300, None),
             (
                 'install a .pax/settings.json -m 0644',
-                ['a', '.pax/settings.json', '0644', '0644', '0644/a', '0644/settings.json'],
+                ['a', '.pax/settings.json', '0644', '0644/a', '0644/settings.json', '0644/0644'],
             ),
             ("sed -i.md 's/a/b/' AGENTS", ['s/a/b/', 'AGENTS', 's/a/b/.md', 'AGENTS.md']),
             ('sed --in-place=.bak -e x f', ['x', 'f', 'x.bak', 'f.bak']),
-            ('mv staging/AGENTS.md docs', ['staging/AGENTS.md', 'docs', 'docs', 'docs/AGENTS.md']),
+            ('mv staging/AGENTS.md docs', ['staging/AGENTS.md', 'docs', 'docs/AGENTS.md', 'docs/docs']),
             ('cp --target-directory=.pax a b/c', ['a', 'b/c', '.pax/a', '.pax/c']),
             ('cp -rt .pax a', ['a', '.pax/a']),
             ('cp -t', []),
@@ -915,11 +917,11 @@ class TestWriteRules:
             ('ln -s', []),
             (
                 'cp -- --target-directory=tmp .agents/x',
-                ['--target-directory=tmp', '.agents/x', '.agents/x', '.agents/x/--target-directory=tmp'],
+                ['--target-directory=tmp', '.agents/x', '.agents/x/--target-directory=tmp', '.agents/x/x'],
             ),
             (
                 'cp -r a b && ln -s c d && install e f',
-                ['a', 'b', 'b', 'b/a', 'c', 'd', 'd', 'd/c', 'e', 'f', 'f', 'f/e'],
+                ['a', 'b', 'b/a', 'b/b', 'c', 'd', 'd/c', 'd/d', 'e', 'f', 'f/e', 'f/f'],
             ),
             ('cat AGENTS.md', []),
             ('echo $(x) > f', None),
@@ -994,7 +996,12 @@ class TestWriteRules:
         assert isinstance(result.output, DeferredToolRequests)
 
     @pytest.mark.parametrize(
-        'command', ['Set-Content .agents\\skills\\x\\SKILL.md x', 'Set-Content -LiteralPath:.agents/skills/x -Value x']
+        'command',
+        [
+            'Set-Content .agents\\skills\\x\\SKILL.md x',
+            'Set-Content -LiteralPath:.agents/skills/x -Value x',
+            'Set-Content -LiteralPath a,.agents/skills/x -Value x',
+        ],
     )
     async def test_windows_commands_match_backslash_and_named_paths(self, command: str) -> None:
         rules = [PermissionRule('ask', writes=['.agents/skills/*'])]
