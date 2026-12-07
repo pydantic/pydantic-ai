@@ -170,24 +170,29 @@ async def test_page_requests_apply_policy_to_each_url(
 
 
 @pytest.mark.parametrize(
-    'script',
+    ('script', 'loaded'),
     [
-        pytest.param("new Worker('/s.js?body=' + code)", id='direct'),
-        pytest.param("new Worker('/s.js?body=' + encodeURIComponent(`new Worker('/s.js?body=${code}')`))", id='nested'),
-        pytest.param("new SharedWorker('/s.js?body=' + code)", id='shared'),
+        pytest.param("new Worker('/s.js?body=' + code)", 1, id='direct'),
+        pytest.param(
+            "new Worker('/s.js?body=' + encodeURIComponent(`new Worker('/s.js?body=${code}')`))", 2, id='nested'
+        ),
+        pytest.param("new SharedWorker('/s.js?body=' + code)", 0, id='shared'),
     ],
 )
 async def test_script_contexts_open_no_refused_socket(
-    script: str, policy: EgressPolicy, server: _Server, monkeypatch: pytest.MonkeyPatch
+    script: str, loaded: int, policy: EgressPolicy, server: _Server, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     origin, _ = _urls(server, 307)
     code = f"new WebSocket('ws://127.0.0.1:{server.port}/refused')"
     async with _browser(policy, monkeypatch) as toolset:
         await toolset.navigate(origin)
-        await toolset.execute_js(f'(() => {{ const code = encodeURIComponent({json.dumps(code)}); {script}; }})()')
+        # `encodeURIComponent` leaves single quotes, which would end the outer script's string.
+        encode = f'encodeURIComponent({json.dumps(code)}).replaceAll("\'", "%27")'
+        await toolset.execute_js(f'(() => {{ const code = {encode}; {script}; }})()')
         # real-wait: Chromium gives no signal that it will not send a request
         await asyncio.sleep(1)
 
+    assert server.requests.count('GET /s.js') == loaded
     assert 'GET /refused' not in server.requests
 
 
@@ -255,7 +260,8 @@ class _RefusesLoopback(EgressPolicy):
     ],
 )
 async def test_refuse_override_is_guarded(script: str, server: _Server, monkeypatch: pytest.MonkeyPatch) -> None:
-    origin, _ = _urls(server, 307)
+    # `localhost` resolves without the test's launch switch, and the override permits it.
+    origin = f'http://localhost:{server.port}/page'
     target = f'127.0.0.1:{server.port}/refused'
     async with _browser(_RefusesLoopback(block_private_addresses=False), monkeypatch) as toolset:
         await toolset.navigate(origin)
@@ -263,4 +269,5 @@ async def test_refuse_override_is_guarded(script: str, server: _Server, monkeypa
         # real-wait: Chromium gives no signal that it will not send a request
         await asyncio.sleep(1)
 
+    assert 'GET /page' in server.requests
     assert 'GET /refused' not in server.requests
