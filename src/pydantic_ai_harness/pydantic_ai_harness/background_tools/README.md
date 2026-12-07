@@ -1,6 +1,6 @@
 # Background Tools
 
-Run slow tools in the background so the agent keeps working without waiting. Use `BackgroundTools` when the model can handle other work until the tool result is ready.
+Run slow tools in the background so the agent keeps working without waiting. Use `BackgroundTools` when the model can handle other work until the result is ready.
 
 [Source](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_ai_harness/pydantic_ai_harness/background_tools/)
 
@@ -33,25 +33,27 @@ async def slow_research(query: str) -> str:
     return f'Research findings for {query!r}'
 ```
 
-By default, any tool with `metadata={'background': True}` runs in the background. `BackgroundTools` tells the model how to continue while the tool runs.
+By default, any tool with `metadata={'background': True}`, or `long_running=True` in its [behavior annotations](https://pydantic.dev/docs/ai/tools-toolsets/tools/#behavior-annotations), runs in the background. `BackgroundTools` tells the model how to continue while the tool runs.
 
 > While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](https://pydantic.dev/docs/ai/harness/#version-policy).
 
 ```mermaid
 flowchart TB
     accTitle: Background Tools: slow tools run while the agent keeps working
-    accDescr: The model calls slow_research(query) through BackgroundTools. BackgroundTools starts slow_research in a background task and replies immediately with a started message and task ID, so the model continues with other calls or ends its turn. When slow_research finishes, BackgroundTools enqueues a BackgroundToolResultPart carrying the result and the same task ID for the model's next request. If the run stops early, unfinished background tasks are cancelled.
+    accDescr: The model calls slow_research(query) through BackgroundTools. BackgroundTools starts slow_research in the background and immediately returns a started message with a task ID, so the model continues with other calls or ends its turn. When slow_research finishes, BackgroundTools enqueues a BackgroundToolResultPart with the result and the same task ID for the next model request. If the run stops early, unfinished background tasks are cancelled.
     model(["model"])
     cap["BackgroundTools()"]:::capability
-    tool["slow_research<br/>runs in background"]:::external
-    followup["BackgroundToolResultPart<br/>result and same task ID"]:::capability
-    cancelled["unfinished task cancelled<br/>if the run stops early"]:::blocked
+    tool["slow_research<br/>runs in background"]
+    part["BackgroundToolResultPart<br/>result + same task ID"]:::capability
+    cancelled["unfinished task cancelled<br/>on early stop"]:::blocked
+
     model -->|"slow_research(query)"| cap
     cap -->|"starts task"| tool
     cap -->|"started + task ID;<br/>model keeps working"| model
-    tool -->|"returns result"| followup
-    followup -->|"enqueued for next request"| model
-    tool -.-x|"run cancelled /<br/>stopped early"| cancelled
+    tool -->|"finishes"| part
+    part -->|"enqueued for next request"| model
+    tool -.-x cancelled
+
     classDef capability stroke:#E520E9,stroke-width:2px
     classDef external stroke:#0E9C86,stroke-width:2px
     classDef blocked stroke:#E5533D,stroke-width:2px,stroke-dasharray:4 3
@@ -64,9 +66,11 @@ flowchart TB
 ```python
 from pydantic_ai_harness import BackgroundTools
 
-# By metadata key (default)
-BackgroundTools()                                 # tools with metadata={'background': True}
-BackgroundTools(tools={'background': True})       # explicit form
+# Default: metadata={'background': True}, or long_running=True
+BackgroundTools()
+
+# By metadata key
+BackgroundTools(tools={'background': True})       # metadata only; ignores long_running
 BackgroundTools(tools={'kind': 'research'})       # custom metadata key
 
 # By name
@@ -76,14 +80,36 @@ BackgroundTools(tools=['slow_research', 'deep_dig'])
 BackgroundTools(tools=lambda ctx, td: td.name.startswith('research_'))
 ```
 
+### Long-running tools
+
+The default selector also picks up a tool you annotate with `long_running=True`, so a tool that states it's slow
+runs in the background without extra metadata:
+
+```python
+from pydantic_ai import Agent, ToolAnnotations
+from pydantic_ai_harness import BackgroundTools
+
+agent = Agent('openai:gpt-5.6-sol', capabilities=[BackgroundTools()])
+
+@agent.tool_plain(annotations=ToolAnnotations(long_running=True))
+async def render_video(script: str) -> str:
+    return f'Rendered {script!r}'
+```
+
+A tool's `background` metadata wins over the annotation: `metadata={'background': False}` keeps a long-running
+tool in the foreground, and `metadata={'background': 'optional'}` lets the model decide. A tool with
+`long_running=False`, or no annotation, isn't affected. When you pass your own `tools=...` selector, it replaces
+the default, and the annotation only counts if your selector checks it.
+
 ### Letting the model decide
 
 Use `metadata={'background': 'optional'}` to let the model decide for each call. The model sees a
 `run_in_background` argument, but your function does not receive it.
 
 A tool selected by `BackgroundTools(tools=...)` always runs in the background. Sequential tools,
-realtime sessions, and calls that code mode's `run_code` makes from its sandbox run normally, even
-with `run_in_background`. Do not use `run_in_background` as one of your function's own parameters.
+sequential runs (see [Durable execution](#durable-execution)), realtime sessions, and calls that
+code mode's `run_code` makes from its sandbox run normally, even with `run_in_background`. Do not
+use `run_in_background` as one of your function's own parameters.
 
 ```python
 from pydantic_ai import Agent
@@ -126,19 +152,22 @@ When the tool finishes, the run enqueues a `BackgroundToolResultPart` (from
 
 - **History and UI adapters:** Find follow-ups in history by `BackgroundToolResultPart`; its
   `tool_name`, `tool_call_id`, and `outcome` fields identify the call. The Vercel AI and AG-UI
-  message adapters omit capability parts, so follow-ups stay in server-side history.
-- **Framing and return values:** Each follow-up is delivered in a
-  `<tool_result tool_name="..." tool_call_id="...">` block (with `outcome="failed"` on handled
-  failures), and embedded tags that could close the frame or spoof application framing are
-  neutralized. Returned text, files, and `ToolReturn.content` are included in that block (adjacent
-  text joined on separate lines); `ToolReturn.metadata` is discarded.
-- **Errors and retries:** `ModelRetry`, `ToolFailed`, `ApprovalRequired`, `CallDeferred`, and
-  `ValidationError` (including from `before_tool_execute` or `after_tool_execute` hooks) are
-  delivered as failed follow-ups. `ModelRetry` and `ValidationError` count toward the tool's
-  `retries` on delivery, and a successful result resets the count (the started message does
-  neither, so `ctx.retry` and `ctx.last_attempt` match sequential tools). Unhandled exceptions,
-  exhausted retries, and `CancelledError` end the run at its next step after any in-flight model
-  request finishes. A tool can call `ctx.cancel()` to stop the run and its other background tasks.
+  message conversions omit capability parts, so follow-ups stay in server-side history.
+- **Framing and return values:** Each follow-up wraps returned text, files, and
+  `ToolReturn.content` (adjacent text joined on separate lines) in
+  `<tool_result tool_name="..." tool_call_id="...">` (adding `outcome="failed"` on handled
+  failures), with a note that the tool wrote it so the model does not read it as user or application
+  text. Text imitating `<tool_result>` or an application frame such as `<system>` is left in place
+  with the same authorship note, so it cannot close the frame or spoof the application.
+  `ToolReturn.metadata` is discarded.
+- **Errors and retries:** `ModelRetry`, `ToolFailed`, `ApprovalRequired`, and `CallDeferred` (from
+  the tool or a `before_tool_execute` or `after_tool_execute` hook), plus a `ValidationError` from
+  those hooks, are delivered as failed follow-ups. `ModelRetry` and `ValidationError` count toward
+  `retries` on delivery, and a result resets the count (the started message does neither, so
+  `ctx.retry` and `ctx.last_attempt` match sequential tools). Other tool exceptions, exhausted
+  retries, and `CancelledError` end the run with the original exception (not wrapped), as for a
+  sequential tool, at its next step after any in-flight model request finishes. A tool can call
+  `ctx.cancel()` to stop the run and its other background tasks.
 
 A run waits for its background tools to finish, also when it pauses for deferred tools. A pending call
 counts toward `tool_calls_limit`. At a deferred-tool pause, the results are added to the message history
@@ -185,9 +214,10 @@ are dropped. Async tools must allow cancellation; ignoring it can prevent the ru
   listed after `BackgroundTools` run inside the background task and see the real result.
   `wrap_tool_execute` hooks of capabilities listed before it, and tool result events, see the
   started message.
-- Follow-ups are delivered on the user channel inside `<tool_result>` framing, which neutralizes
-  embedded framing tags, but untrusted tool output (such as a fetched web page) can still contain
-  prompt-injection text. Sanitize or constrain untrusted output inside the tool when needed.
+- Follow-ups are delivered on the user channel inside `<tool_result>` framing with an authorship
+  note (including on text imitating a frame), but untrusted tool output (such as a fetched web page)
+  can still contain prompt-injection text. Sanitize or constrain untrusted output inside the tool
+  when needed.
 - List `RepairToolArguments`, or `Coder`, which includes it, before `BackgroundTools`. Otherwise a
   malformed call that sets `run_in_background` is retried instead of repaired. A repaired call runs
   in the foreground.
@@ -202,10 +232,24 @@ the agent's message history.
 
 `BackgroundTools` works with Temporal.
 
-With DBOS, put durable work in an explicit DBOS step and call that step from the background tool.
+A run that executes tools sequentially runs background tools in the foreground. AWS Lambda does this
+in every durable run, and Absurd and pgtask do it by default. The model is not told about background
+calls, and a warning names the tools that run in the foreground.
 
-Do not call `ctx.enqueue()` inside a durable activity or task. Its messages cannot be restored during
-replay.
+Absurd and pgtask suspend a run by ending it, which would cancel any background task still running
+and lose its result. So inside an Absurd or pgtask task with
+`parallel_execution_mode='parallel_ordered_events'`, a run raises `UserError` when it prepares its
+tools and one would run in the background: usually before its first model request, or later if a
+background tool only becomes available mid-run, for example through `defer_loading` or a dynamic toolset.
+
+With DBOS, put durable work in an explicit DBOS step and call that step from the background tool.
+DBOS runs tools sequentially when a workspace is attached and no toolset runs in a child workflow, so
+background tools run in the foreground there too. With child-workflow toolsets, DBOS instead marks every
+other tool `sequential`, so those background tools run in the foreground without the warning.
+
+A background tool's `ctx.enqueue()` inside its durable activity, step or task is carried in that unit's
+recorded result and queued when the tool finishes, on replay too, not while it runs. Other durable units,
+such as an `event_stream_handler`'s, still refuse it.
 
 ## Agent spec (YAML/JSON)
 
@@ -241,3 +285,10 @@ agent = Agent.from_file('agent.yaml', custom_capability_types=[BackgroundTools])
 
 - [Injecting messages during a run](https://ai.pydantic.dev/message-history/#injecting-messages-mid-run)
 - [Pydantic AI capabilities](https://ai.pydantic.dev/capabilities/)
+
+## API
+
+`BackgroundTools` and `BackgroundToolResultPart` are exported from
+`pydantic_ai_harness.background_tools`. See the
+[docs page](https://pydantic.dev/docs/ai/harness/background-tools/#api-reference) for signatures
+and defaults.
