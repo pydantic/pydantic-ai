@@ -63,6 +63,8 @@ def test_other_results_show_as_the_model_got_them() -> None:
 def test_results_keep_a_failed_outcome_and_survive_malformed_urls() -> None:
     failed = NativeToolReturnPart('web_search', {'error_code': 'unavailable'}, 'ws2', outcome='failed')
     assert native_result(failed).outcome == 'failed'
+    assert native_result(failed).content == '{"error_code":"unavailable"}'
+    assert native_result(NativeToolReturnPart('mcp_server:x', {'error': 'boom'}, 'm4')).outcome == 'failed'
     malformed = NativeToolReturnPart('mcp_server:docs', {'structuredContent': {'url': 'http://[oops'}}, 'm2')
     assert native_result(malformed).content == '1 result: link'
     mcp = NativeToolReturnPart(

@@ -31,7 +31,8 @@ def native_call(part: NativeToolCallPart) -> ToolCallPart:
 
 def native_result(part: NativeToolReturnPart) -> ToolReturnPart:
     """`part` as a function tool return, its content a short summary."""
-    failed = _fields(part.content).get('is_error') is True
+    fields = _fields(part.content)
+    failed = fields.get('is_error') is True or fields.get('error') is not None
     name = _provider_marked(part.tool_name.removeprefix('mcp_server:'), part.provider_name)
     return ToolReturnPart(name, _summary(part), part.tool_call_id, outcome='failed' if failed else part.outcome)
 
@@ -69,7 +70,7 @@ def _summary(part: NativeToolReturnPart) -> str:
     if urls:
         domains = list(dict.fromkeys(_host(url) for url in urls))
         return f'{len(urls)} result{"s" if len(urls) != 1 else ""}: {", ".join(domains)}'
-    return part.model_response_str()
+    return part.model_response_str(wrap_if_error=False)
 
 
 def _host(url: str) -> str:
