@@ -277,7 +277,8 @@ a sandbox, and it does not approve anything else in the folder. Project settings
 
 `/trust` shows the decision and what it covers; `/trust yes` and `/trust no` change it. A change
 applies from the next prompt. What the model has already read stays in the conversation, so
-`/clear` starts a new one when you want a clean break. The status row shows `trusted`, or
+`/clear` starts a new one when you want a clean break. A `/sandbox` conversation that has run a turn never
+takes a higher trust than it had, so `/trust yes` reaches only a new `/sandbox`. The status row shows `trusted`, or
 `untrusted` in the warning colour, beside the `workspace` directory.
 
 Where the decision is kept:
@@ -3605,7 +3606,9 @@ the conversation runs. To work on this machine again, run `/new`.
 The sandbox's files take the [folder trust](#folder-trust) of the folder you ran `/sandbox` from: in an
 untrusted folder, the copy's instruction files and skills reach the model as the repository's, not yours, and
 its agent folders are not loaded, as they would not be on this machine. Run `/trust` before `/sandbox` if the
-repository is yours.
+repository is yours: once a sandbox conversation has run a turn, `/trust yes` does not raise its trust, for the
+rest of that conversation, including resumes and forks. `/trust no` lowers it, and a new `/sandbox` picks up the
+new decision.
 
 A sandbox stays until you run `/sandbox delete`, even when you leave its conversation. If Pax stops
 while copying the checkout in, the conversation keeps its half-copied sandbox; `/sandbox delete` deletes

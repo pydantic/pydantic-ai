@@ -1401,8 +1401,14 @@ class Session(Generic[DepsT, OutputT]):
     def shell_line_scope(self) -> Generator[None]:
         """Give a `!` line's workspace, such as the sandbox's, the folder's trust, as a run's workspace gets it."""
         with self._folder_authority():
-            _FOLDER_AUTHORITY.set((self.workspace, 'operator' if self.trust is None else self.trust.authority))
+            self._set_folder_authority()
             yield
+
+    def _set_folder_authority(self) -> Authority:
+        """Set the folder and level `folder_authority` reports for the run, and return the level."""
+        authority: Authority = 'operator' if self.trust is None else self.trust.authority
+        _FOLDER_AUTHORITY.set((self.workspace, authority))
+        return authority
 
     def _add_local_workspace(self, capabilities: list[AgentCapability[DepsT]]) -> bool:
         """Add Pax's `LocalWorkspace` to a run's `capabilities` unless a configured one supplies it; whether it did.
@@ -1410,8 +1416,7 @@ class Session(Generic[DepsT, OutputT]):
         It reads `trust` once, for that workspace and for the run's `folder_authority`, inside `_folder_authority`.
         """
         configured = [*(agent_capabilities(self.agent) or ()), *self.plugins]
-        authority: Authority = 'operator' if self.trust is None else self.trust.authority
-        _FOLDER_AUTHORITY.set((self.workspace, authority))
+        authority = self._set_folder_authority()
         path_authority = global_files_authority(self.global_instruction_files(), working_dir=self.workspace)
         if (
             local := local_workspace(

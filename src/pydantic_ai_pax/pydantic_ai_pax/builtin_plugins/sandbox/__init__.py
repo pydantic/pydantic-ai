@@ -23,6 +23,7 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from time import monotonic
+from typing import get_args
 
 import anyio
 import anyio.lowlevel
@@ -45,6 +46,7 @@ from pydantic_ai.workspaces import (
     WorkspaceRef,
     WrapperWorkspace,
 )
+from pydantic_ai.workspaces._authority_paths import lowest_authority
 from pydantic_ai_pax.builtin_plugins.sandbox.computer_use import (
     COMPUTER_USE,
     DesktopComputerUse,
@@ -104,12 +106,6 @@ logger = logging.getLogger(__name__)
 SANDBOX_AUTHORITY = 'pax_sandbox_authority'
 """The `metadata` key of a sandbox run's responses, holding the lowest trust of the folders the conversation ran from."""
 
-_RANK: dict[Authority, int] = {'none': 0, 'user': 1, 'operator': 2}
-
-
-def _lowest(levels: Sequence[Authority]) -> Authority:
-    return min(levels, key=_RANK.__getitem__)
-
 
 def _recorded_authority(messages: Sequence[ModelMessage]) -> list[Authority]:
     """The trust of the folders the conversation's sandbox runs were made from, as the history recorded it.
@@ -122,7 +118,7 @@ def _recorded_authority(messages: Sequence[ModelMessage]) -> list[Authority]:
         if isinstance(message, ModelResponse)
         and message.metadata
         and isinstance(level := message.metadata.get(SANDBOX_AUTHORITY), str)
-        and level in _RANK
+        and level in get_args(Authority)
     ]
 
 
@@ -282,7 +278,7 @@ class _ConversationSandbox(ConversationWorkspace[None]):
             return response
         metadata = {
             **(response.metadata or {}),
-            SANDBOX_AUTHORITY: _lowest([run_folder_authority(), *_recorded_authority(ctx.messages)]),
+            SANDBOX_AUTHORITY: lowest_authority([run_folder_authority(), *_recorded_authority(ctx.messages)]),
         }
         if (state := computer_use_state(ctx.messages)) is not None:
             metadata[COMPUTER_USE] = state
@@ -303,7 +299,7 @@ class _ConversationSandbox(ConversationWorkspace[None]):
         env = _EnvWorkspace(Workspace(sandbox.open()), env=sandbox.env, ref=sandbox.ref)
         # The sandbox holds a copy of the launch folder, so its files are as trusted as that folder is: as trusted
         # as the folder `/sandbox` ran in, and never more than the folder this run is in.
-        authority = _lowest([run_folder_authority(), *_recorded_authority(messages)])
+        authority = lowest_authority([run_folder_authority(), *_recorded_authority(messages)])
         return AuthorityWorkspace(env, authority=authority)
 
 
