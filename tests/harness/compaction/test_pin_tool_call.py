@@ -313,6 +313,12 @@ class TestPinToolCall:
             ModelRequest(parts=[latest]),
         ]
 
+        guard = SystemPromptPart('Answer in French.', scope='request', timestamp=_T1)
+        kept = ModelRequest(parts=[system, guard, latest])
+        restored = reinject_pinned([_user('start'), response, request, kept], [kept])
+        assert restored[0] == ModelRequest(parts=[system])
+        assert restored[-1] == ModelRequest(parts=[guard, latest])
+
     async def test_concurrent_calls_both_pinned_stay_grouped_in_call_order(self) -> None:
         call_a, ret_a = pin_tool_call(
             ToolCallPart('read_a', {'p': 'a'}, tool_call_id='ca'),

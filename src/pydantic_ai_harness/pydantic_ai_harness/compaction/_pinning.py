@@ -347,7 +347,15 @@ def _split_off_system_prompts(messages: list[ModelMessage], index: int) -> int:
     message = messages[index] if index < len(messages) else None
     if not isinstance(message, ModelRequest):
         return index
-    count = next((i for i, part in enumerate(message.parts) if not isinstance(part, SystemPromptPart)), 0)
+    # A request-scoped instruction governs the turn after it, so it stays with that turn.
+    count = next(
+        (
+            i
+            for i, part in enumerate(message.parts)
+            if not isinstance(part, SystemPromptPart) or part.scope == 'request'
+        ),
+        0,
+    )
     if count == 0:
         return index
     system = ModelRequest(parts=message.parts[:count], timestamp=message.timestamp, run_id=message.run_id)
