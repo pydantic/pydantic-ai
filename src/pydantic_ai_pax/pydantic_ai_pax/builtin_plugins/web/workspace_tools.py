@@ -206,8 +206,7 @@ class WorkspaceTools:
 
         def untrack() -> None:
             unsubscribe()
-            if self._turns.get(workspace_id) is work:
-                del self._turns[workspace_id]
+            del self._turns[workspace_id]
 
         def settle() -> None:
             session = live_session(self.service, live_id)
