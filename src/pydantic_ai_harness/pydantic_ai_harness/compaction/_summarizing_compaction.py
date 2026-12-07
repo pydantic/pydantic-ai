@@ -866,9 +866,13 @@ class SummarizingCompaction(AbstractCapability[AgentDepsT]):
                 tokenizer=self.tokenizer,
             )
             return None
-        if result is None or not (
+        if result is None:
+            return None
+        if not (
             is_manual(request.reason) or is_smaller(ctx, 'SummarizingCompaction', messages, result, self.tokenizer)
         ):
+            # Unused, so no `CompactionResult` carries what writing it cost.
+            ctx.usage.incr(result.usage)
             return None
         for receipt in receipts:
             record_receipt(receipt)

@@ -358,9 +358,11 @@ class RelevanceCompaction(AbstractCapability[AgentDepsT]):
                 tokenizer=self.tokenizer,
             )
             return None
-        if result is None or not (
-            is_manual(request.reason) or is_smaller(ctx, 'RelevanceCompaction', messages, result, self.tokenizer)
-        ):
+        if result is None:
+            return None
+        if not (is_manual(request.reason) or is_smaller(ctx, 'RelevanceCompaction', messages, result, self.tokenizer)):
+            # Unused, so no `CompactionResult` carries what writing it cost.
+            ctx.usage.incr(result.usage)
             return None
         for receipt in receipts:
             record_receipt(receipt)
@@ -401,6 +403,9 @@ class RelevanceCompaction(AbstractCapability[AgentDepsT]):
             if span.is_recording():
                 _record_selection(span, steps, judged.judgements, kept, reduced)
         if len(kept) == len(steps):
+            if judged.usage is not None:
+                # Nothing to compact, so no `CompactionResult` carries what judging cost.
+                ctx.usage.incr(judged.usage)
             return None
         return await self._rebuild(request, ctx, steps, kept, reduced, head_end, tail_start, judged.usage)
 
@@ -582,8 +587,14 @@ class RelevanceCompaction(AbstractCapability[AgentDepsT]):
             if truncated:
                 notes.append(f'The tool results of {truncated} earlier steps were cut short.')
             note = ' '.join(notes)
-        # Every model is sent the history from the new part on, so an earlier summary in the head goes into it.
-        earlier = [part for message in head for part in message.parts if isinstance(part, CompactionPart)]
+        # Every model is sent the history from the new part on, so an earlier summary in the head goes into it. An
+        # earlier note is replaced: what it said was left out is before this point too.
+        earlier = [
+            part
+            for message in head
+            for part in message.parts
+            if isinstance(part, CompactionPart) and is_summary_part(part)
+        ]
         texts = [part.content for part in earlier if part.content]
         metadata = earlier[-1].metadata if earlier else None
         return CompactionPart(content='\n\n'.join([*texts, note]), metadata=metadata)
