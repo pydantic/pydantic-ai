@@ -393,8 +393,9 @@ agent = Agent(
 
 - **Start.** Before each model request and at the end of each run, once the context passes
   `background_start` of that size (here 85% of the 85% threshold), the first strategy compacts a
-  copy of the history in a background task, blocking neither. A run that ends already over the size
-  starts none; its next request compacts normally.
+  copy of the history in a background task, blocking neither. It compacts as for a `'threshold'`
+  request, so a summary that would leave the run no request after the one it precedes isn't written.
+  A run that ends already over the size starts none; its next request compacts normally.
 - **Hold.** The result is held, not applied, so the history and its prompt cache stay unchanged
   until compaction is due.
 - **Swap.** When compaction is requested, the chain waits for a pending result and swaps it in: the
@@ -418,8 +419,9 @@ agent = Agent(
   so you can fall back to `compact_now`. Call `discard_background_compaction(conversation_id)` when
   rewriting the history another way. `background_conversations` lists the conversations holding one.
 - **Usage.** The work runs on the starting run's context, so a summary call counts toward that run's
-  usage and limits like a blocking one; if it finishes after the run ended, its usage is added to
-  that run's `RunUsage` then. An unused result still cost its tokens.
+  requests and limits like a blocking one; if it finishes after the run ended, its requests are added
+  to that run's `RunUsage` then. Its tokens count in the run that takes the result, whether it uses
+  it or drops it.
 
 Only the first strategy runs in the background, so put the model-backed one first. A held result was
 written without the `focus` of the compaction that uses it. Background compaction is not a durable operation, so a durable workflow or flow

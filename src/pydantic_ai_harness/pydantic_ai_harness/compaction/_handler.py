@@ -42,6 +42,9 @@ TRIGGER_FIELDS = ('max_messages', 'max_tokens', 'max_fraction', 'context_window'
 _traced: ContextVar[bool] = ContextVar('pydantic_ai_harness.compaction.traced', default=False)
 """Whether a `traced_compaction` is running, so a handler it runs doesn't emit a span of its own."""
 
+_measured_by_caller: ContextVar[bool] = ContextVar('pydantic_ai_harness.compaction.measured_by_caller', default=False)
+"""Whether the caller of a handler measures its result itself, so `is_smaller` leaves that to it."""
+
 
 @contextmanager
 def untraced() -> Iterator[None]:
@@ -51,6 +54,20 @@ def untraced() -> Iterator[None]:
         yield
     finally:
         _traced.reset(token)
+
+
+@contextmanager
+def measured_by_caller() -> Iterator[None]:
+    """Run handlers whose result the caller measures, against the anchored history, before it's used.
+
+    A background compaction's result is measured when it's taken, against the history's reported usage, which the
+    text estimate `is_smaller` would use can't see: it underprices content such as an image.
+    """
+    token = _measured_by_caller.set(True)
+    try:
+        yield
+    finally:
+        _measured_by_caller.reset(token)
 
 
 SPAN_NAME = 'compact_messages'
@@ -390,8 +407,10 @@ def is_smaller(
     """Whether *result* is estimated smaller than *messages*; when not, that's recorded on a `compact_messages` span.
 
     Compaction that wasn't asked for by hand runs to make the request smaller, so a handler leaves one that isn't to
-    the next handler.
+    the next handler. Under `measured_by_caller`, the caller measures it instead.
     """
+    if _measured_by_caller.get():
+        return True
     tokens_before = estimate_token_count(messages, tokenizer)
     tokens_after = estimate_token_count(result.messages, tokenizer)
     if tokens_after < tokens_before:

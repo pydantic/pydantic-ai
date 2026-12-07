@@ -12,7 +12,7 @@ from pydantic_ai.capabilities import AbstractCapability, CompactionModelRequest,
 from pydantic_ai.messages import ModelMessage
 from pydantic_ai.models import AbstractModel, Model, ModelRequestParameters
 from pydantic_ai.tools import AgentDepsT, RunContext
-from pydantic_ai_harness.compaction._handler import untraced
+from pydantic_ai_harness.compaction._handler import measured_by_caller, untraced
 
 _SPAN_NAME = 'background_compaction'
 
@@ -76,19 +76,20 @@ async def _compact_traced(
         _SPAN_NAME,
         attributes={'compaction.strategy': type(strategy).__name__, 'compaction.messages_before': len(messages)},
     ):
-        # Ahead of the threshold: the result is only used once it's crossed, if it still fits. `'manual'`, so the
-        # strategy returns a summary rather than checking its size itself: `FallbackCompaction` measures it against the
-        # anchored history when it takes it, which a text estimate here can't, and a failure only leaves it unused.
+        # Ahead of the threshold: the result is only used once it's crossed, if it still fits. An early automatic
+        # compaction, so `'threshold'`: a strategy declines one that would spend the run's last turn, and a reset one
+        # with nothing new to clear. A failure is recorded and only leaves it unused. Whether the result is smaller is
+        # left to `FallbackCompaction`, which measures it against the anchored history when it takes it.
         assert isinstance(ctx.model, Model), 'a realtime session never compacts'
         request = CompactionRequest(
-            reason='manual',
+            reason='threshold',
             messages=messages,
             conversation_request=CompactionModelRequest(
                 model=ctx.model, settings=ctx.model_settings, parameters=ModelRequestParameters()
             ),
         )
         # The span of the compaction that applies it records it.
-        with untraced():
+        with untraced(), measured_by_caller():
             return await strategy.compact_history(ctx, request)
 
 

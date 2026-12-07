@@ -27,7 +27,7 @@ from pydantic_ai.messages import (
 from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings
-from pydantic_ai.usage import RequestUsage
+from pydantic_ai.usage import RequestUsage, UsageLimits
 from pydantic_ai_harness.compaction import FallbackCompaction, SlidingWindowCompaction, SummarizingCompaction
 from pydantic_ai_harness.compaction._fallback_compaction import MAX_BACKGROUND_COMPACTIONS
 from tests._timeouts import READINESS_WAIT_TIMEOUT
@@ -321,6 +321,37 @@ async def test_too_much_new_content_falls_back_to_blocking_compaction() -> None:
     messages = await compact_after(summarizer, 'more ' * 6_000)
     assert summarizer.calls == 2, 'the held summary was dropped and the chain summarized again'
     assert summaries(messages) == ['summary 2']
+
+
+async def test_a_stale_summary_still_counts_what_writing_it_cost() -> None:
+    """The dropped summary's tokens count in the run that dropped it, next to the blocking summary's."""
+    summarizer = Summarizer()
+    compaction = chain(summarizer)
+    history = await start_background(summarizer, compaction)
+    summarizer.release.set()
+    second = await agent(Main([500]), compaction).run('more ' * 6_000, message_history=history, conversation_id='c')
+    assert summarizer.calls == 2
+    assert second.usage.output_tokens == 4, 'both summaries, two tokens each'
+
+
+async def test_a_background_summary_does_not_spend_the_runs_last_turn() -> None:
+    """An early automatic compaction: a summary that would leave the run no turn after its request isn't written.
+
+    With 3 requests, the summary would be the second, and the tool call's answer the third and last.
+    """
+    summarizer = Summarizer()
+    summarizer.release.set()
+    compaction = chain(summarizer)
+    result = await agent(Main([1_150, 1_150], tool_first=True), compaction).run(
+        'next',
+        message_history=opening(1_100),
+        conversation_id='c',
+        usage_limits=UsageLimits(request_limit=3),
+    )
+    await compaction.aclose()
+    assert result.output == 'done'
+    assert summarizer.calls == 0
+    assert result.usage.requests == 2
 
 
 async def test_model_switch_falls_back_to_blocking_compaction() -> None:
