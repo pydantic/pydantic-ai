@@ -2339,6 +2339,14 @@ class TestWindowsPaths:
         with pytest.raises(UserError, match='must implement `SupportsRunInDirectory`'):
             await workspace.run(['rg'], cwd='src')
 
+    async def test_move_and_copy_refuse_the_working_directory_in_any_case(self) -> None:
+        """Windows filesystems ignore case, so `C:\\PROJECT` is the working directory `C:\\project`."""
+        workspace = Workspace(FakeWindowsBackend())
+        for operation in (workspace.move, workspace.copy):
+            for root in ('C:\\PROJECT', 'c:/Project', 'C:\\'):
+                with pytest.raises(ValueError, match='the workspace root or its ancestor'):
+                    await operation(root, 'D:\\elsewhere')
+
 
 @posix_only
 def test_windows_workspace_needs_windows(tmp_path: Path) -> None:
@@ -2384,6 +2392,28 @@ async def test_a_tree_copy_that_fails_partway_removes_what_it_wrote() -> None:
             await operation('src', 'dst')
         assert inner.files == files
         assert not await workspace.exists('dst')
+
+
+class _RacingWriteBackend(_FailingWriteBackend):
+    """A backend where someone else writes into the destination tree just before the failing write."""
+
+    async def write_bytes(self, path: str, data: bytes) -> None:
+        if path == self.failing:
+            await super().write_bytes('/workspace/dst/theirs.txt', b't')
+        await super().write_bytes(path, data)
+
+
+async def test_a_tree_copy_that_fails_partway_keeps_what_someone_else_wrote_there() -> None:
+    """A failed copy removes only what it created, not a directory someone else filled meanwhile."""
+    files = {'/workspace/src/a.txt': b'a', '/workspace/src/sub/b.txt': b'b'}
+    inner = FakeWorkspace('racing-tree', files.copy())
+    workspace = Workspace(_RacingWriteBackend(inner, '/workspace/dst/sub/b.txt'))
+
+    with pytest.raises(PermissionError):
+        await workspace.copy('src', 'dst')
+
+    assert inner.files == {**files, '/workspace/dst/theirs.txt': b't'}
+    assert '/workspace/dst/sub' not in inner.directories
 
 
 class _MovingBackend(FilesystemOnlyWorkspaceBackend):
@@ -2530,9 +2560,23 @@ async def test_a_refused_write_leaves_a_symlink_at_the_destination(tmp_path: Pat
         async def write_bytes(self, path: str, data: bytes) -> None:
             raise WorkspaceReadOnlyError(f'no writes to {path!r}')
 
-    blocked = NoWrites(Workspace(LocalWorkspaceBackend(tmp_path)))
-    for operation in (blocked.copy, blocked.move):
-        with pytest.raises(WorkspaceReadOnlyError, match='no writes'):
-            await operation('a.txt', 'to_b')
+    class NoWritesToTheLink(WrapperWorkspace):
+        """Allows the staged file beside the link, refusing only the link's own path."""
 
-    assert _local_tree(tmp_path) == before
+        async def write_bytes(self, path: str, data: bytes) -> None:
+            if path.endswith('to_b'):
+                raise WorkspaceReadOnlyError(f'no writes to {path!r}')
+            await self.wrapped.write_bytes(path, data)
+
+    for blocked in (
+        NoWrites(Workspace(LocalWorkspaceBackend(tmp_path))),
+        NoWritesToTheLink(Workspace(LocalWorkspaceBackend(tmp_path))),
+    ):
+        for operation in (blocked.copy, blocked.move):
+            with pytest.raises(WorkspaceReadOnlyError, match='no writes'):
+                await operation('a.txt', 'to_b')
+        assert _local_tree(tmp_path) == before
+
+    # Allowed, the link itself is replaced, and nothing is left beside it.
+    await _LoggedWrites(Workspace(LocalWorkspaceBackend(tmp_path))).copy('a.txt', 'to_b')
+    assert _local_tree(tmp_path) == {'a.txt': 'a', 'b.txt': 'b', 'to_b': 'a'}
