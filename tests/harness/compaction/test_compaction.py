@@ -253,6 +253,15 @@ def _make_request_context(messages: list[ModelMessage], model: Model | None = No
     )
 
 
+async def _process_history(
+    capability: AbstractCapability[Any], ctx: Any, request_context: ModelRequestContext
+) -> ModelRequestContext:
+    """Run the capability's `process_history` the way a request step does: its result is sent and kept."""
+    messages = await capability.process_history(ctx, list(request_context.messages))
+    ctx.messages[:] = messages
+    return dataclasses.replace(request_context, messages=messages)
+
+
 def _legacy_warning() -> ModelRequest:
     """A warning the way older versions of `WarnNearLimits` sent it: a user prompt marked with metadata."""
     text = '[WarnNearLimits]\nCRITICAL: Configured run limits are approaching.'
@@ -741,7 +750,7 @@ class TestSlidingWindowCompaction:
         messages: list[ModelMessage] = [_user('a'), _assistant('b')]
         rc = _make_request_context(messages)
         ctx = _make_ctx(messages)
-        result = await sw.before_model_request(ctx, rc)
+        result = await _process_history(sw, ctx, rc)
         assert len(result.messages) == 2
 
     async def test_trims_when_above_message_threshold(self):
@@ -749,7 +758,7 @@ class TestSlidingWindowCompaction:
         messages: list[ModelMessage] = [_user(f'msg-{i}') for i in range(8)]
         rc = _make_request_context(messages)
         ctx = _make_ctx(messages)
-        result = await sw.before_model_request(ctx, rc)
+        result = await _process_history(sw, ctx, rc)
         assert len(result.messages) <= 3
         assert ctx.messages == result.messages
         assert ctx.messages is not result.messages
@@ -759,7 +768,7 @@ class TestSlidingWindowCompaction:
         messages: list[ModelMessage] = [_user('x' * 40) for _ in range(5)]
         rc = _make_request_context(messages)
         ctx = _make_ctx(messages)
-        result = await sw.before_model_request(ctx, rc)
+        result = await _process_history(sw, ctx, rc)
         assert len(result.messages) < 5
 
     async def test_preserves_tool_pairs(self):
@@ -773,7 +782,7 @@ class TestSlidingWindowCompaction:
         ]
         rc = _make_request_context(messages)
         ctx = _make_ctx(messages)
-        result = await sw.before_model_request(ctx, rc)
+        result = await _process_history(sw, ctx, rc)
         # Should not split the tool pair.
         assert _orphan_free(result.messages)
 
@@ -811,7 +820,7 @@ class TestSlidingWindowCompaction:
         messages: list[ModelMessage] = [_user('x' * 20) for _ in range(10)]
         rc = _make_request_context(messages)
         ctx = _make_ctx(messages)
-        result = await sw.before_model_request(ctx, rc)
+        result = await _process_history(sw, ctx, rc)
         assert estimate_token_count(result.messages) <= 10
         assert len(result.messages) < 10
 
@@ -2425,7 +2434,7 @@ class TestSlidingWindowCompactionEdgeCases:
         messages: list[ModelMessage] = [_user('a'), _assistant('b'), _user('c')]
         rc = _make_request_context(messages)
         ctx = _make_ctx(messages)
-        result = await sw.before_model_request(ctx, rc)
+        result = await _process_history(sw, ctx, rc)
         assert len(result.messages) == 3
 
     async def test_token_not_triggered_when_below(self):
@@ -2434,7 +2443,7 @@ class TestSlidingWindowCompactionEdgeCases:
         messages: list[ModelMessage] = [_user('hi')]
         rc = _make_request_context(messages)
         ctx = _make_ctx(messages)
-        result = await sw.before_model_request(ctx, rc)
+        result = await _process_history(sw, ctx, rc)
         assert len(result.messages) == 1
 
 
@@ -2541,7 +2550,7 @@ class TestTokenizerParameter:
         messages: list[ModelMessage] = [_user('abcd') for _ in range(5)]
         rc = _make_request_context(messages)
         ctx = _make_ctx(messages)
-        result = await sw.before_model_request(ctx, rc)
+        result = await _process_history(sw, ctx, rc)
         # Include the whole message crossing the five-token retention target.
         remaining_tokens = estimate_token_count(result.messages, tokenizer=lambda s: len(s))
         assert remaining_tokens == 8
@@ -2560,7 +2569,7 @@ class TestTokenizerParameter:
         messages: list[ModelMessage] = [_user('ab'), _user('cd')]
         rc = _make_request_context(messages)
         ctx = _make_ctx(messages)
-        result = await sw.before_model_request(ctx, rc)
+        result = await _process_history(sw, ctx, rc)
         assert len(result.messages) == 1
 
     async def test_compaction_with_tokenizer(self):
@@ -2662,7 +2671,7 @@ class TestPreserveFirstUserMessage:
         ]
         rc = _make_request_context(messages)
         ctx = _make_ctx(messages)
-        result = await sw.before_model_request(ctx, rc)
+        result = await _process_history(sw, ctx, rc)
         # The first user message ('original task') should be preserved even though
         # it was outside the keep window.
         assert 'original task' in _user_texts(result.messages)
@@ -2688,7 +2697,7 @@ class TestPreserveFirstUserMessage:
         ]
         assert find_first_user_message(messages) is messages[2]
         sw = SlidingWindowCompaction(max_messages=3, keep_messages=2, preserve_first_user_message=True)
-        result = await sw.before_model_request(_make_ctx(messages), _make_request_context(messages))
+        result = await _process_history(sw, _make_ctx(messages), _make_request_context(messages))
         assert 'original task' in _user_texts(result.messages)
         assert not any(
             is_task_report(part)
@@ -2710,7 +2719,7 @@ class TestPreserveFirstUserMessage:
             _user('follow-up 2'),
         ]
         sw = SlidingWindowCompaction(max_messages=3, keep_messages=2, preserve_first_user_message=True)
-        result = await sw.before_model_request(_make_ctx(messages), _make_request_context(messages))
+        result = await _process_history(sw, _make_ctx(messages), _make_request_context(messages))
         first = result.messages[0]
         assert isinstance(first, ModelRequest)
         assert len(first.parts) == 1 and _user_texts([first]) == ['original task']
@@ -2732,7 +2741,7 @@ class TestPreserveFirstUserMessage:
         ]
         rc = _make_request_context(messages)
         ctx = _make_ctx(messages)
-        result = await sw.before_model_request(ctx, rc)
+        result = await _process_history(sw, ctx, rc)
         assert len(result.messages) == 4  # Not triggered since 4 < 5 keep.
 
     async def test_sliding_window_disabled_preserve(self):
@@ -2747,7 +2756,7 @@ class TestPreserveFirstUserMessage:
         ]
         rc = _make_request_context(messages)
         ctx = _make_ctx(messages)
-        result = await sw.before_model_request(ctx, rc)
+        result = await _process_history(sw, ctx, rc)
         assert len(result.messages) == 1
         assert 'original' not in _user_texts(result.messages)
 
@@ -2808,7 +2817,7 @@ class TestPreserveFirstUserMessage:
         ]
         rc = _make_request_context(messages)
         ctx = _make_ctx(messages)
-        result = await sw.before_model_request(ctx, rc)
+        result = await _process_history(sw, ctx, rc)
         assert len(result.messages) == 1
 
     async def test_turning_preservation_on_after_a_compaction_keeps_the_first_surviving_prompt(self):
@@ -3404,7 +3413,7 @@ class TestClearToolResults:
         cap = ClearToolResults(max_messages=100, keep_pairs=0)
         messages: list[ModelMessage] = [*_pair('fn', 'tc1'), *_pair('fn', 'tc2')]
         rc = _make_request_context(messages)
-        result = await cap.before_model_request(_make_ctx(rc.messages), rc)
+        result = await _process_history(cap, _make_ctx(rc.messages), rc)
         assert result.messages == messages
 
     async def test_clears_old_keeps_recent_pairs(self):
@@ -3415,7 +3424,7 @@ class TestClearToolResults:
             *_pair('fn', 'tc3'),
         ]
         rc = _make_request_context(messages)
-        result = await cap.before_model_request(_make_ctx(rc.messages), rc)
+        result = await _process_history(cap, _make_ctx(rc.messages), rc)
         contents = _return_contents(result.messages)
         assert contents == ['[tool result cleared]', '[tool result cleared]', 'result content here']
 
@@ -3432,7 +3441,7 @@ class TestClearToolResults:
             *_pair('fn', 'tc1', 'newest'),
         ]
         rc = _make_request_context(messages)
-        result = await cap.before_model_request(_make_ctx(rc.messages), rc)
+        result = await _process_history(cap, _make_ctx(rc.messages), rc)
         assert _return_contents(result.messages) == ['[tool result cleared]', '[tool result cleared]', 'newest']
 
     async def test_reused_id_clears_only_the_selected_call_args(self):
@@ -3447,21 +3456,21 @@ class TestClearToolResults:
             _tool_return('fn', 'tc1', 'newest'),
         ]
         rc = _make_request_context(messages)
-        result = await cap.before_model_request(_make_ctx(rc.messages), rc)
+        result = await _process_history(cap, _make_ctx(rc.messages), rc)
         assert _call_args(result.messages) == ['{}', '{"q": 2}', '{"q": 3}']
 
     async def test_token_trigger(self):
         cap = ClearToolResults(max_tokens=5, keep_pairs=0)
         messages: list[ModelMessage] = [*_pair('fn', 'tc1', 'x' * 80)]
         rc = _make_request_context(messages)
-        result = await cap.before_model_request(_make_ctx(rc.messages), rc)
+        result = await _process_history(cap, _make_ctx(rc.messages), rc)
         assert _return_contents(result.messages) == ['[tool result cleared]']
 
     async def test_exclude_tools(self):
         cap = ClearToolResults(max_messages=1, keep_pairs=0, exclude_tools=frozenset({'keep'}))
         messages: list[ModelMessage] = [*_pair('drop', 'tc1'), *_pair('keep', 'tc2')]
         rc = _make_request_context(messages)
-        result = await cap.before_model_request(_make_ctx(rc.messages), rc)
+        result = await _process_history(cap, _make_ctx(rc.messages), rc)
         assert _return_contents(result.messages) == ['[tool result cleared]', 'result content here']
 
     async def test_clear_tool_inputs(self):
@@ -3469,7 +3478,7 @@ class TestClearToolResults:
         call = ModelResponse(parts=[ToolCallPart(tool_name='fn', args='{"q": "x"}', tool_call_id='tc1')])
         messages: list[ModelMessage] = [call, _tool_return('fn', 'tc1')]
         rc = _make_request_context(messages)
-        result = await cap.before_model_request(_make_ctx(rc.messages), rc)
+        result = await _process_history(cap, _make_ctx(rc.messages), rc)
         # Cleared args stay JSON-valid so they don't reach a provider as malformed function-args.
         assert _call_args(result.messages) == ['{}']
 
@@ -3493,7 +3502,7 @@ class TestClearToolResults:
         cap = ClearToolResults(max_messages=1, keep_pairs=0, min_clear_tokens=10_000)
         messages: list[ModelMessage] = [*_pair('fn', 'tc1', 'tiny')]
         rc = _make_request_context(messages)
-        result = await cap.before_model_request(_make_ctx(rc.messages), rc)
+        result = await _process_history(cap, _make_ctx(rc.messages), rc)
         # Reclaim is far below min_clear_tokens, so nothing is cleared.
         assert _return_contents(result.messages) == ['tiny']
 
@@ -3501,14 +3510,14 @@ class TestClearToolResults:
         cap = ClearToolResults(max_messages=1, keep_pairs=0, min_clear_tokens=1)
         messages: list[ModelMessage] = [*_pair('fn', 'tc1', 'x' * 400)]
         rc = _make_request_context(messages)
-        result = await cap.before_model_request(_make_ctx(rc.messages), rc)
+        result = await _process_history(cap, _make_ctx(rc.messages), rc)
         assert _return_contents(result.messages) == ['[tool result cleared]']
 
     async def test_no_tool_pairs_is_noop(self):
         cap = ClearToolResults(max_messages=1, keep_pairs=0)
         messages: list[ModelMessage] = [_user('a'), _assistant('b')]
         rc = _make_request_context(messages)
-        result = await cap.before_model_request(_make_ctx(rc.messages), rc)
+        result = await _process_history(cap, _make_ctx(rc.messages), rc)
         assert result.messages == messages
 
     async def test_idempotent(self):
@@ -3533,7 +3542,7 @@ class TestClearToolResults:
             ModelResponse(parts=[ToolCallPart(tool_name='search_tools', args='{}', tool_call_id='ts1')]),
             ModelRequest(parts=[ToolSearchReturnPart(content=search_content, tool_call_id='ts1')]),
         ]
-        result = await cap.before_model_request(_make_ctx(messages), _make_request_context(messages))
+        result = await _process_history(cap, _make_ctx(messages), _make_request_context(messages))
 
         returns = {
             p.tool_call_id: p
@@ -3594,7 +3603,7 @@ class TestDeduplicateFileReads:
             _read_return('tc3', 'second a'),
         ]
         rc = _make_request_context(messages)
-        result = await cap.before_model_request(_make_ctx(rc.messages), rc)
+        result = await _process_history(cap, _make_ctx(rc.messages), rc)
         assert _return_contents(result.messages) == ['[superseded file read]', 'b body', 'second a']
 
     async def test_non_file_read_ignored(self):
@@ -3604,7 +3613,7 @@ class TestDeduplicateFileReads:
             *_pair('search', 'tc2'),
         ]
         rc = _make_request_context(messages)
-        result = await cap.before_model_request(_make_ctx(rc.messages), rc)
+        result = await _process_history(cap, _make_ctx(rc.messages), rc)
         # search is not a file read -> file_key returns None -> nothing cleared.
         assert _return_contents(result.messages) == ['result content here', 'result content here']
 
@@ -3617,7 +3626,7 @@ class TestDeduplicateFileReads:
             _read_return('tc2', 'b body'),
         ]
         rc = _make_request_context(messages)
-        result = await cap.before_model_request(_make_ctx(rc.messages), rc)
+        result = await _process_history(cap, _make_ctx(rc.messages), rc)
         assert result.messages == messages
 
     async def test_runs_always_without_trigger(self):
@@ -3629,7 +3638,7 @@ class TestDeduplicateFileReads:
             _read_return('tc2', 'second'),
         ]
         rc = _make_request_context(messages)
-        result = await cap.before_model_request(_make_ctx(rc.messages), rc)
+        result = await _process_history(cap, _make_ctx(rc.messages), rc)
         assert _return_contents(result.messages) == ['[superseded file read]', 'second']
 
     async def test_trigger_gate_not_exceeded(self):
@@ -3641,7 +3650,7 @@ class TestDeduplicateFileReads:
             _read_return('tc2', 'second'),
         ]
         rc = _make_request_context(messages)
-        result = await cap.before_model_request(_make_ctx(rc.messages), rc)
+        result = await _process_history(cap, _make_ctx(rc.messages), rc)
         # Below the trigger threshold, so no dedup despite the duplicate.
         assert result.messages == messages
 
@@ -3654,7 +3663,7 @@ class TestDeduplicateFileReads:
             _read_return('tc2', 'second'),
         ]
         rc = _make_request_context(messages)
-        result = await cap.before_model_request(_make_ctx(rc.messages), rc)
+        result = await _process_history(cap, _make_ctx(rc.messages), rc)
         assert _return_contents(result.messages) == ['[superseded file read]', 'second']
 
     async def test_reused_id_keeps_the_latest_read(self):
@@ -3669,7 +3678,7 @@ class TestDeduplicateFileReads:
             _read_return('tc1', 'b body'),
         ]
         rc = _make_request_context(messages)
-        result = await cap.before_model_request(_make_ctx(rc.messages), rc)
+        result = await _process_history(cap, _make_ctx(rc.messages), rc)
         assert _return_contents(result.messages) == ['[superseded file read]', 'second a', 'b body']
 
     async def test_retried_read_does_not_supersede_the_latest_read(self):
@@ -3690,7 +3699,7 @@ class TestDeduplicateFileReads:
             _read_return('tc1', 'b body'),
         ]
         rc = _make_request_context(messages)
-        result = await cap.before_model_request(_make_ctx(rc.messages), rc)
+        result = await _process_history(cap, _make_ctx(rc.messages), rc)
         assert _return_contents(result.messages) == ['bad', 'second a', 'b body']
 
 
@@ -4214,7 +4223,7 @@ class TestClampOversizedMessages:
         text = 'q' * 5_000
         cap = ClampOversizedMessages(max_part_chars=1_000, keep_head_chars=50, keep_tail_chars=50)
         rc = _make_request_context([_assistant(text)])
-        result = await cap.before_model_request(_make_ctx(rc.messages), rc)
+        result = await _process_history(cap, _make_ctx(rc.messages), rc)
         part = result.messages[0].parts[0]
         assert isinstance(part, TextPart)
         assert '[clamped: removed' in part.content
@@ -4816,11 +4825,11 @@ class TestCompactionSpan:
         comp = ClampOversizedMessages(max_part_chars=4, keep_head_chars=1, keep_tail_chars=1)
 
         not_oversized: list[ModelMessage] = [_assistant('ab')]
-        await comp.before_model_request(_make_ctx_with_tracer(not_oversized), _make_request_context(not_oversized))
+        await _process_history(comp, _make_ctx_with_tracer(not_oversized), _make_request_context(not_oversized))
         assert _compact_spans(capfire) == []
 
         oversized: list[ModelMessage] = [_assistant('a' * 50)]
-        await comp.before_model_request(_make_ctx_with_tracer(oversized), _make_request_context(oversized))
+        await _process_history(comp, _make_ctx_with_tracer(oversized), _make_request_context(oversized))
         spans = _compact_spans(capfire)
         assert len(spans) == 1
         assert spans[0]['attributes']['compaction.strategy'] == 'ClampOversizedMessages'
@@ -4830,7 +4839,7 @@ class TestCompactionSpan:
         messages: list[ModelMessage] = [
             ModelResponse(parts=[ToolCallPart(tool_name='fn', args={'q': 'x' * 50}, tool_call_id='tc1')])
         ]
-        await comp.before_model_request(_make_ctx_with_tracer(messages), _make_request_context(messages))
+        await _process_history(comp, _make_ctx_with_tracer(messages), _make_request_context(messages))
 
         spans = _compact_spans(capfire)
         assert len(spans) == 1
@@ -4847,7 +4856,7 @@ class TestCompactionSpan:
                 ]
             )
         ]
-        await comp.before_model_request(_make_ctx_with_tracer(messages), _make_request_context(messages))
+        await _process_history(comp, _make_ctx_with_tracer(messages), _make_request_context(messages))
 
         assert _compact_spans(capfire) == []
 
@@ -4982,7 +4991,7 @@ class TestCompactionSpan:
             _read_call('tc2', 'b.py'),
             _read_return('tc2', 'b body'),
         ]
-        await comp.before_model_request(_make_ctx_with_tracer(messages), _make_request_context(messages))
+        await _process_history(comp, _make_ctx_with_tracer(messages), _make_request_context(messages))
 
         assert _compact_spans(capfire) == []
 
@@ -4994,7 +5003,7 @@ class TestCompactionSpan:
             _read_call('tc2', 'a.py'),
             _read_return('tc2', 'second'),
         ]
-        await comp.before_model_request(_make_ctx_with_tracer(messages), _make_request_context(messages))
+        await _process_history(comp, _make_ctx_with_tracer(messages), _make_request_context(messages))
 
         spans = _compact_spans(capfire)
         assert len(spans) == 1
@@ -5010,7 +5019,7 @@ class TestCompactionSpan:
             _tool_return('fn', 'tc1', 'a long tool result that takes up space'),
             _assistant('done'),
         ]
-        await comp.before_model_request(_make_ctx_with_tracer(messages), _make_request_context(messages))
+        await _process_history(comp, _make_ctx_with_tracer(messages), _make_request_context(messages))
 
         spans = _compact_spans(capfire)
         assert len(spans) == 1
@@ -5490,7 +5499,7 @@ class TestSlidingWindowCompactionReceipts:
         sw = SlidingWindowCompaction(max_messages=3, keep_messages=1, receipts=True, preserve_first_user_message=False)
         messages: list[ModelMessage] = [_user('a'), _assistant('b'), _user('c'), _assistant('d')]
         rc = _make_request_context(messages)
-        result = await sw.before_model_request(_make_ctx(rc.messages), rc)
+        result = await _process_history(sw, _make_ctx(rc.messages), rc)
         first = result.messages[0]
         assert isinstance(first, ModelRequest)
         receipt = first.parts[0]
@@ -5501,7 +5510,7 @@ class TestSlidingWindowCompactionReceipts:
     async def test_receipt_reserves_a_message_slot(self):
         sw = SlidingWindowCompaction(max_messages=4, keep_messages=3, receipts=True, preserve_first_user_message=False)
         messages: list[ModelMessage] = [_user('a'), _assistant('b'), _user('c'), _assistant('d'), _user('e')]
-        result = await sw.before_model_request(_make_ctx(messages), _make_request_context(messages))
+        result = await _process_history(sw, _make_ctx(messages), _make_request_context(messages))
         assert len(result.messages) == 3
         assert len(_receipt_parts(result.messages)) == 1
 
@@ -5510,7 +5519,7 @@ class TestSlidingWindowCompactionReceipts:
             max_tokens=10, keep_tokens=5, receipts=True, preserve_first_user_message=False, tokenizer=len
         )
         messages: list[ModelMessage] = [_user('a' * 20), _assistant('b' * 20), _user('c' * 20)]
-        result = await sw.before_model_request(_make_ctx(messages), _make_request_context(messages))
+        result = await _process_history(sw, _make_ctx(messages), _make_request_context(messages))
         assert len(_receipt_parts(result.messages)) == 1
 
     async def test_receipt_does_not_displace_the_original_first_user_turn(self):
@@ -5536,7 +5545,7 @@ class TestReceiptSpanEvent:
     async def test_sliding_window_emits_receipt_event(self, capfire: CaptureLogfire) -> None:
         sw = SlidingWindowCompaction(max_messages=3, keep_messages=1, receipts=True, preserve_first_user_message=False)
         messages: list[ModelMessage] = [_user('a'), _assistant('b'), _user('c'), _assistant('d')]
-        await sw.before_model_request(_make_ctx_with_tracer(messages), _make_request_context(messages))
+        await _process_history(sw, _make_ctx_with_tracer(messages), _make_request_context(messages))
         spans = _compact_spans(capfire)
         assert len(spans) == 1
         events: list[dict[str, Any]] = spans[0].get('events') or []
@@ -5568,7 +5577,7 @@ class TestReceiptSpanEvent:
         messages: list[ModelMessage] = [_user('a'), _assistant('b'), _user('c'), _assistant('d')]
         ctx = _make_ctx_with_tracer(messages)
         ctx.capabilities = {'sp': _FakeTranscriptStore('run-77')}
-        await sw.before_model_request(ctx, _make_request_context(messages))
+        await _process_history(sw, ctx, _make_request_context(messages))
         events: list[dict[str, Any]] = _compact_spans(capfire)[0].get('events') or []
         receipt_events = [e for e in events if e['name'] == 'compaction.receipt']
         assert receipt_events[0]['attributes']['compaction.receipt.handle'] == 'run-77'
@@ -6995,7 +7004,7 @@ recent
 @pytest.mark.parametrize('anyio_backend', ['asyncio'])
 @pytest.mark.parametrize('inject_first', [False, True])
 @pytest.mark.parametrize('clamp', [False, True])
-async def test_compaction_replaces_earlier_request_only_edits(inject_first: bool, clamp: bool):
+async def test_history_editor_sees_and_keeps_earlier_request_only_edits(inject_first: bool, clamp: bool):
     class InjectTemporary(AbstractCapability[object]):
         async def before_model_request(
             self, ctx: RunContext[object], request_context: ModelRequestContext
@@ -7026,13 +7035,23 @@ async def test_compaction_replaces_earlier_request_only_edits(inject_first: bool
         FunctionModel(respond),
         capabilities=[injector, compactor] if inject_first else [compactor, injector],
     )
-    await agent.run(
+    result = await agent.run(
         'new',
         message_history=[ModelRequest(parts=[UserPromptPart('old')]), ModelResponse(parts=[TextPart('reply')])],
     )
 
+    # `process_history` gets the request as the capabilities ahead of it left it, and what it returns is kept: an
+    # editor after the injector sees `TEMP` and stores it, one before it never does, so `TEMP` stays request-only.
     expected = ['old', 'reply', 'new'] if clamp else ['reply', 'new']
-    assert captured == (expected if inject_first else [*expected, 'TEMP'])
+    if inject_first:
+        expected = [*expected, 'TEMP'] if clamp else ['new', 'TEMP']
+    else:
+        expected = [*expected, 'TEMP']
+    assert captured == expected
+    stored = [
+        part.content for message in result.all_messages() for part in message.parts if isinstance(part, UserPromptPart)
+    ]
+    assert ('TEMP' in stored) == inject_first
 
 
 # ---------------------------------------------------------------------------

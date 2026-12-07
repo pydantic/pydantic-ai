@@ -3,8 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
-from dataclasses import KW_ONLY, dataclass, field, replace
-from typing import TYPE_CHECKING
+from dataclasses import KW_ONLY, dataclass, field
 
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.exceptions import UserError
@@ -16,7 +15,6 @@ from pydantic_ai_harness.compaction._shared import (
     PartPosition,
     ToolPair,
     compact_with_span,
-    context_for_request,
     estimate_token_count,
     exceeds,
     is_cleared_by_placeholder_function,
@@ -29,9 +27,6 @@ from pydantic_ai_harness.compaction._shared import (
     user_turn_starts,
     validate_token_trigger,
 )
-
-if TYPE_CHECKING:
-    from pydantic_ai.models import ModelRequestContext
 
 
 @positional_args_deprecated(
@@ -223,39 +218,26 @@ class ClearToolResults(AbstractCapability[AgentDepsT]):
         """Reject a registration without a trigger."""
         require_trigger('ClearToolResults', self.max_messages, self.max_tokens, self.max_fraction)
 
-    async def before_model_request(
-        self,
-        ctx: RunContext[AgentDepsT],
-        request_context: ModelRequestContext,
-    ) -> ModelRequestContext:
-        """Clear old tool results if the conversation exceeds the configured threshold."""
-        messages: list[ModelMessage] = list(ctx.messages)
-        request_ctx = context_for_request(ctx, request_context)
+    async def process_history(self, ctx: RunContext[AgentDepsT], messages: list[ModelMessage]) -> list[ModelMessage]:
+        """Clear old tool results if the conversation exceeds the configured threshold; the result is sent and kept."""
         token_trigger = resolve_token_trigger(
-            self.max_tokens, self.max_fraction, request_ctx.model, self.fallback_context_window, self.context_window
+            self.max_tokens, self.max_fraction, ctx.model, self.fallback_context_window, self.context_window
         )
-        if not self._exceeds_max_messages(messages) and not exceeds(
-            messages,
-            None,
-            token_trigger,
-            self.tokenizer,
-            model_request_parameters=request_context.model_request_parameters,
-        ):
-            return request_context
+        if not self._exceeds_max_messages(messages) and not exceeds(messages, None, token_trigger, self.tokenizer):
+            return messages
         compacted = await compact_with_span(
-            request_ctx,
+            ctx,
             strategy='ClearToolResults',
             messages=messages,
-            compact=lambda: self.compact(messages, request_ctx),
+            compact=lambda: self.compact(messages, ctx),
             tokenizer=self.tokenizer,
         )
-        ctx.messages[:] = compacted
         record_compaction_reclaim(
             ctx,
             estimate_token_count(messages, self.tokenizer),
             estimate_token_count(compacted, self.tokenizer),
         )
-        return replace(request_context, messages=compacted)
+        return compacted
 
     def _outside_kept_pairs(self, messages: list[ModelMessage]) -> list[ToolPair]:
         """The pairs older than the newest `keep_pairs`, matched in history order, each call before its return.

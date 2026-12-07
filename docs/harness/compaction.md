@@ -61,6 +61,8 @@ A long run accumulates tool outputs, file reads, and reasoning until the history
 
 Compaction updates the persisted run history and replaces the current request view, discarding earlier request-only edits even when `ClampOversizedMessages` has nothing to shorten. List request-only injectors such as `Memory` after compaction so they apply to the compacted request.
 
+`ClampOversizedMessages`, `SlidingWindowCompaction`, `ClearToolResults`, and `DeduplicateFileReads` edit the history in the [`process_history`](../capabilities/custom.md#processing-history) hook, which runs once per request step right before the capability's own `before_model_request`. What they return is both what the model is sent and what the run keeps, so `all_messages()`, durable replay and conversation stores see the history the model saw. Because a `process_history` hook gets the request as the capabilities ahead of it left it, a request-only injector listed *before* one of these four is kept in the history too: list injectors after them. Two things differ from running in `before_model_request`: a `max_fraction` window resolves against the run's model, not a model a capability swapped in for the request, and a token trigger doesn't count tool definitions a capability revealed for the request about to go out (the provider's usage counts them from the next request on).
+
 ## Triggers
 
 Size-based strategies trigger on `max_messages`, `max_tokens` (estimated as in [What counts toward the fraction](#what-counts-toward-the-fraction)), or `max_fraction`. Exceptions: `DeduplicateFileReads` runs on every request when no trigger is set (it is cheap and near-lossless), `TieredCompaction` triggers and stops on one `target_tokens` / `target_fraction` budget, and `ClampOversizedMessages` triggers per *part* (`max_part_tokens` / `max_part_chars`), since its failure is one oversized part, not a large total.
@@ -719,7 +721,7 @@ Clearing, deduplicating, clamping, and summarizing rewrite message content, inva
 
 ## Tracing
 
-With core instrumentation active (the `Instrumentation` capability, `agent.instrument`, or `Agent.instrument_all()`), a strategy emits a `compact_messages` span on the run's tracer when it compacts in `before_model_request` (`ClampOversizedMessages` only when it clamps a part). `TieredCompaction` emits one span for the whole escalation, since it drives each tier's `compact` directly. An automatic summary discarded for not being smaller also emits one, with `compaction.skipped`. Without instrumentation the tracer is a no-op.
+With core instrumentation active (the `Instrumentation` capability, `agent.instrument`, or `Agent.instrument_all()`), a strategy emits a `compact_messages` span on the run's tracer when it compacts, in `process_history` or `before_model_request` (`ClampOversizedMessages` only when it clamps a part). `TieredCompaction` emits one span for the whole escalation, since it drives each tier's `compact` directly. An automatic summary discarded for not being smaller also emits one, with `compaction.skipped`. Without instrumentation the tracer is a no-op.
 
 The span name is always `compact_messages`, with the strategy as an attribute, to keep span cardinality low:
 

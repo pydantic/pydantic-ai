@@ -15,7 +15,7 @@ from opentelemetry.trace import NoOpTracer, Tracer, get_tracer
 import pydantic_ai_harness
 import pydantic_ai_harness.compaction as compaction
 from pydantic_ai import Agent, RunContext
-from pydantic_ai.capabilities import Capability, Hooks
+from pydantic_ai.capabilities import AbstractCapability, Capability, Hooks
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
     AgentInstructionSource,
@@ -144,6 +144,20 @@ def _request_context(
         model_settings=None,
         model_request_parameters=model_request_parameters or ModelRequestParameters(),
     )
+
+
+async def _process_history(
+    capability: AbstractCapability[Any], ctx: Any, request_context: ModelRequestContext
+) -> ModelRequestContext:
+    """Run the capability's `process_history` the way a request step does: its result is sent and kept.
+
+    Returns `request_context` itself when the history comes back unchanged.
+    """
+    messages = await capability.process_history(ctx, list(request_context.messages))
+    if messages == request_context.messages:
+        return request_context
+    ctx.messages[:] = messages
+    return dataclasses.replace(request_context, messages=messages)
 
 
 def _history(turns: int, filler: str = 'x' * 400) -> list[ModelMessage]:
@@ -332,9 +346,7 @@ class TestFractionTriggers:
         capability: SlidingWindowCompaction[None] = SlidingWindowCompaction(max_fraction=0.1, keep_messages=2)
         request_context = _request_context(_history(6))
 
-        request_context = await capability.before_model_request(
-            _ctx(messages=request_context.messages), request_context
-        )
+        request_context = await _process_history(capability, _ctx(messages=request_context.messages), request_context)
 
         assert len(request_context.messages) < 12
 
@@ -343,9 +355,7 @@ class TestFractionTriggers:
         capability: SlidingWindowCompaction[None] = SlidingWindowCompaction(max_fraction=0.9, keep_messages=2)
         request_context = _request_context(_history(6))
 
-        request_context = await capability.before_model_request(
-            _ctx(messages=request_context.messages), request_context
-        )
+        request_context = await _process_history(capability, _ctx(messages=request_context.messages), request_context)
 
         assert len(request_context.messages) == 12
 
@@ -355,11 +365,11 @@ class TestFractionTriggers:
 
         _fixed_window(monkeypatch, 100)
         small = _request_context(_history(6))
-        small = await capability.before_model_request(_ctx(messages=small.messages), small)
+        small = await _process_history(capability, _ctx(messages=small.messages), small)
 
         _fixed_window(monkeypatch, 10_000_000)
         large = _request_context(_history(6))
-        large = await capability.before_model_request(_ctx(messages=large.messages), large)
+        large = await _process_history(capability, _ctx(messages=large.messages), large)
 
         assert len(small.messages) < len(large.messages)
 
@@ -369,7 +379,7 @@ class TestFractionTriggers:
         request_context = _request_context(_history(2))
 
         assert (
-            await capability.before_model_request(_ctx(messages=request_context.messages), request_context)
+            await _process_history(capability, _ctx(messages=request_context.messages), request_context)
             is request_context
         )
 
@@ -379,9 +389,7 @@ class TestFractionTriggers:
         capability: ClearToolResults[None] = ClearToolResults(max_fraction=0.1, keep_pairs=1)
         request_context = _request_context(_tool_history(4))
 
-        request_context = await capability.before_model_request(
-            _ctx(messages=request_context.messages), request_context
-        )
+        request_context = await _process_history(capability, _ctx(messages=request_context.messages), request_context)
 
         assert _tool_return_contents(request_context.messages).count(_CLEARED) == 3
 
@@ -391,7 +399,7 @@ class TestFractionTriggers:
         request_context = _request_context(_history(2))
 
         assert (
-            await capability.before_model_request(_ctx(messages=request_context.messages), request_context)
+            await _process_history(capability, _ctx(messages=request_context.messages), request_context)
             is request_context
         )
 
@@ -405,9 +413,7 @@ class TestFractionTriggers:
         )
         request_context = _request_context(_tool_history(3, tool_name='read_file', path='a.py'))
 
-        request_context = await capability.before_model_request(
-            _ctx(messages=request_context.messages), request_context
-        )
+        request_context = await _process_history(capability, _ctx(messages=request_context.messages), request_context)
 
         contents = _tool_return_contents(request_context.messages)
         assert contents.count(_SUPERSEDED) == 2, 'only the newest read of a.py should survive'
@@ -546,7 +552,10 @@ class TestRequestModelIsTheOneResolved:
     """A capability may replace `ModelRequestContext.model`, and that is where the request goes.
 
     Each test gives the run's model and the request's model different windows, so a strategy
-    that consults the run's model reaches the opposite conclusion from the correct one.
+    that consults the wrong model reaches the opposite conclusion from the correct one.
+
+    `SlidingWindowCompaction`, `ClearToolResults` and `DeduplicateFileReads` edit the history in `process_history`,
+    which sees the run's model and not the request's, so their windows resolve against the run's model.
     """
 
     RUN = _FakeModel('run-model')
@@ -555,27 +564,27 @@ class TestRequestModelIsTheOneResolved:
     def _windows(self, monkeypatch: pytest.MonkeyPatch, *, run: int, request: int) -> None:
         _window_per_model(monkeypatch, {'run-model': run, 'request-model': request})
 
-    async def test_sliding_window_trims_on_the_request_model(self, monkeypatch: pytest.MonkeyPatch):
-        self._windows(monkeypatch, run=10_000_000, request=1_000)
-        capability: SlidingWindowCompaction[None] = SlidingWindowCompaction(max_fraction=0.1, keep_messages=2)
-        request_context = _request_context(_history(6), self.REQUEST)
-
-        request_context = await capability.before_model_request(
-            _ctx(self.RUN, messages=request_context.messages), request_context
-        )
-
-        assert len(request_context.messages) < 12, "the run model's window would not have triggered"
-
-    async def test_sliding_window_stays_quiet_on_the_request_model(self, monkeypatch: pytest.MonkeyPatch):
+    async def test_sliding_window_trims_on_the_run_model(self, monkeypatch: pytest.MonkeyPatch):
         self._windows(monkeypatch, run=1_000, request=10_000_000)
         capability: SlidingWindowCompaction[None] = SlidingWindowCompaction(max_fraction=0.1, keep_messages=2)
         request_context = _request_context(_history(6), self.REQUEST)
 
-        request_context = await capability.before_model_request(
-            _ctx(self.RUN, messages=request_context.messages), request_context
+        request_context = await _process_history(
+            capability, _ctx(self.RUN, messages=request_context.messages), request_context
         )
 
-        assert len(request_context.messages) == 12, "the run model's window would have triggered"
+        assert len(request_context.messages) < 12, "the request model's window would have triggered"
+
+    async def test_sliding_window_stays_quiet_on_the_run_model(self, monkeypatch: pytest.MonkeyPatch):
+        self._windows(monkeypatch, run=10_000_000, request=1_000)
+        capability: SlidingWindowCompaction[None] = SlidingWindowCompaction(max_fraction=0.1, keep_messages=2)
+        request_context = _request_context(_history(6), self.REQUEST)
+
+        request_context = await _process_history(
+            capability, _ctx(self.RUN, messages=request_context.messages), request_context
+        )
+
+        assert len(request_context.messages) == 12, "the request model's window would have triggered"
 
     async def test_summarizing_compaction(self, monkeypatch: pytest.MonkeyPatch):
         self._windows(monkeypatch, run=1_000, request=10_000_000)
@@ -593,7 +602,7 @@ class TestRequestModelIsTheOneResolved:
         request_context = _request_context(_history(6), self.REQUEST)
 
         assert (
-            await capability.before_model_request(_ctx(self.RUN, messages=request_context.messages), request_context)
+            await _process_history(capability, _ctx(self.RUN, messages=request_context.messages), request_context)
             is request_context
         )
 
@@ -603,7 +612,7 @@ class TestRequestModelIsTheOneResolved:
         request_context = _request_context(_history(6), self.REQUEST)
 
         assert (
-            await capability.before_model_request(_ctx(self.RUN, messages=request_context.messages), request_context)
+            await _process_history(capability, _ctx(self.RUN, messages=request_context.messages), request_context)
             is request_context
         )
 
@@ -733,7 +742,7 @@ class TestStrategyFallbackWindow:
         )
         request_context = _request_context(_history(6))
 
-        await capability.before_model_request(_ctx(messages=request_context.messages), request_context)
+        await _process_history(capability, _ctx(messages=request_context.messages), request_context)
 
         assert len(request_context.messages) == 12, 'the 200K default would have triggered'
 
@@ -780,7 +789,7 @@ class TestTriggerBoundary:
         )
         request_context = _request_context(messages)
 
-        assert await capability.before_model_request(_ctx(), request_context) is request_context
+        assert await _process_history(capability, _ctx(), request_context) is request_context
         assert len(request_context.messages) == 6
 
     async def test_one_token_over_the_trigger_compacts(self, monkeypatch: pytest.MonkeyPatch):
@@ -791,9 +800,7 @@ class TestTriggerBoundary:
         )
         request_context = _request_context(messages)
 
-        request_context = await capability.before_model_request(
-            _ctx(messages=request_context.messages), request_context
-        )
+        request_context = await _process_history(capability, _ctx(messages=request_context.messages), request_context)
 
         assert len(request_context.messages) < 6
 
@@ -840,7 +847,11 @@ def test_tool_availability_delta_adds_nothing_to_the_estimate():
 
 
 class TestProgressiveToolSchemas:
-    async def test_first_request_after_a_tool_reveal_counts_the_new_schema(self):
+    async def test_a_history_editor_does_not_count_a_schema_it_cannot_see(self):
+        """`process_history` is not handed the request's tool definitions, so a reveal's schema isn't in its count.
+
+        The provider's usage for the response counts it from the next request on.
+        """
         tool = ToolDefinition(
             name='read_workspace',
             description='x' * 1_000,
@@ -858,11 +869,9 @@ class TestProgressiveToolSchemas:
         )
         request_context = _request_context(messages, model_request_parameters=parameters)
 
-        request_context = await capability.before_model_request(
-            _ctx(messages=request_context.messages), request_context
-        )
+        request_context = await _process_history(capability, _ctx(messages=request_context.messages), request_context)
 
-        assert len(request_context.messages) == 1
+        assert len(request_context.messages) == 3
 
     def test_a_tool_reveal_without_usage_counts_the_new_schema(self):
         tool = ToolDefinition(
@@ -931,9 +940,7 @@ class TestStrategyWindowOverride:
         )
         request_context = _request_context(_history(6))
 
-        request_context = await capability.before_model_request(
-            _ctx(messages=request_context.messages), request_context
-        )
+        request_context = await _process_history(capability, _ctx(messages=request_context.messages), request_context)
 
         assert len(request_context.messages) < 12, 'the resolved 1M window would not have triggered'
 
@@ -944,7 +951,7 @@ class TestStrategyWindowOverride:
         )
         request_context = _request_context(_history(6))
 
-        await capability.before_model_request(_ctx(messages=request_context.messages), request_context)
+        await _process_history(capability, _ctx(messages=request_context.messages), request_context)
 
         assert len(request_context.messages) == 12, 'the fallback would have triggered'
 
@@ -958,7 +965,7 @@ class TestStrategyWindowOverride:
         request_context = _request_context(messages)
 
         assert (
-            await capability.before_model_request(_ctx(messages=request_context.messages), request_context)
+            await _process_history(capability, _ctx(messages=request_context.messages), request_context)
             is request_context
         )
         assert len(request_context.messages) == 6, 'a trigger scaled by context_window=10 would have compacted'
@@ -1763,7 +1770,7 @@ class TestRealtimeModelSkipsTokenTriggers:
             model_request_parameters=ModelRequestParameters(),
         )
 
-        await capability.before_model_request(_ctx(), request_context)
+        await _process_history(capability, _ctx(), request_context)
 
         assert len(request_context.messages) == 12, 'no token trigger means nothing is trimmed'
 

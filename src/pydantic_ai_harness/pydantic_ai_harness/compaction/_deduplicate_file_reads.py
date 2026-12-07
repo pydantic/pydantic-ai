@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import KW_ONLY, dataclass, field, replace
+from dataclasses import KW_ONLY, dataclass, field
 from typing import TYPE_CHECKING
 
 from pydantic_ai.capabilities import AbstractCapability
@@ -14,7 +14,6 @@ from pydantic_ai_harness.compaction._context_window import DEFAULT_CONTEXT_WINDO
 from pydantic_ai_harness.compaction._shared import (
     PartPosition,
     compact_with_span,
-    context_for_request,
     estimate_token_count,
     exceeds,
     iter_tool_pairs,
@@ -25,7 +24,7 @@ from pydantic_ai_harness.compaction._shared import (
 )
 
 if TYPE_CHECKING:
-    from pydantic_ai.models import ModelRequestContext
+    pass
 
 
 @positional_args_deprecated('file_key', 'placeholder', 'max_messages', 'max_tokens', 'tokenizer')
@@ -128,41 +127,28 @@ class DeduplicateFileReads(AbstractCapability[AgentDepsT]):
             return messages
         return rebuild_with_cleared(messages, clear_return_positions, set(), self.placeholder)
 
-    async def before_model_request(
-        self,
-        ctx: RunContext[AgentDepsT],
-        request_context: ModelRequestContext,
-    ) -> ModelRequestContext:
-        """Deduplicate file reads, optionally gated on a size threshold."""
-        messages: list[ModelMessage] = list(ctx.messages)
-        request_ctx = context_for_request(ctx, request_context)
+    async def process_history(self, ctx: RunContext[AgentDepsT], messages: list[ModelMessage]) -> list[ModelMessage]:
+        """Deduplicate file reads, optionally gated on a size threshold; the result is sent and kept."""
         if self.max_messages is not None or self.max_tokens is not None or self.max_fraction is not None:
             token_trigger = resolve_token_trigger(
                 self.max_tokens,
                 self.max_fraction,
-                request_ctx.model,
+                ctx.model,
                 self.fallback_context_window,
                 self.context_window,
             )
-            if not exceeds(
-                messages,
-                self.max_messages,
-                token_trigger,
-                self.tokenizer,
-                model_request_parameters=request_context.model_request_parameters,
-            ):
-                return request_context
+            if not exceeds(messages, self.max_messages, token_trigger, self.tokenizer):
+                return messages
         compacted = await compact_with_span(
-            request_ctx,
+            ctx,
             strategy='DeduplicateFileReads',
             messages=messages,
-            compact=lambda: self.compact(messages, request_ctx),
+            compact=lambda: self.compact(messages, ctx),
             tokenizer=self.tokenizer,
         )
-        ctx.messages[:] = compacted
         record_compaction_reclaim(
             ctx,
             estimate_token_count(messages, self.tokenizer),
             estimate_token_count(compacted, self.tokenizer),
         )
-        return replace(request_context, messages=compacted)
+        return compacted

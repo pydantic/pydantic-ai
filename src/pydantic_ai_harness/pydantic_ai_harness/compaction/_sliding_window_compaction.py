@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import KW_ONLY, dataclass, field, replace
+from dataclasses import KW_ONLY, dataclass, field
 from typing import TYPE_CHECKING
 
 from pydantic_ai._capability_loads import deferred_capability_ids, keep_loaded_state
@@ -24,7 +24,6 @@ from pydantic_ai_harness.compaction._receipts import (
 )
 from pydantic_ai_harness.compaction._shared import (
     compact_with_span,
-    context_for_request,
     estimate_token_count,
     exceeds,
     find_safe_cutoff,
@@ -37,7 +36,7 @@ from pydantic_ai_harness.compaction._shared import (
 )
 
 if TYPE_CHECKING:
-    from pydantic_ai.models import ModelRequestContext
+    pass
 
 
 @positional_args_deprecated(
@@ -51,8 +50,8 @@ class SlidingWindowCompaction(AbstractCapability[AgentDepsT]):
     estimated token count), the oldest messages are discarded while preserving
     tool-call / tool-return pairs.  No LLM calls are made.
 
-    Trimming happens in `before_model_request` so it is transparent to the
-    rest of the agent run.
+    Trimming happens in `process_history`, so the trimmed history is what the
+    model is sent and what the run keeps.
 
     Example:
         ```python
@@ -253,36 +252,23 @@ class SlidingWindowCompaction(AbstractCapability[AgentDepsT]):
         """Reject a registration without a trigger."""
         require_trigger('SlidingWindowCompaction', self.max_messages, self.max_tokens, self.max_fraction)
 
-    async def before_model_request(
-        self,
-        ctx: RunContext[AgentDepsT],
-        request_context: ModelRequestContext,
-    ) -> ModelRequestContext:
-        """Trim the message list if it exceeds the configured threshold."""
-        messages: list[ModelMessage] = list(ctx.messages)
-        request_ctx = context_for_request(ctx, request_context)
+    async def process_history(self, ctx: RunContext[AgentDepsT], messages: list[ModelMessage]) -> list[ModelMessage]:
+        """Trim the message list if it exceeds the configured threshold; the trimmed history is sent and kept."""
         token_trigger = resolve_token_trigger(
-            self.max_tokens, self.max_fraction, request_ctx.model, self.fallback_context_window, self.context_window
+            self.max_tokens, self.max_fraction, ctx.model, self.fallback_context_window, self.context_window
         )
-        if not exceeds(
-            messages,
-            self.max_messages,
-            token_trigger,
-            self.tokenizer,
-            model_request_parameters=request_context.model_request_parameters,
-        ):
-            return request_context
+        if not exceeds(messages, self.max_messages, token_trigger, self.tokenizer):
+            return messages
         compacted = await compact_with_span(
-            request_ctx,
+            ctx,
             strategy='SlidingWindowCompaction',
             messages=messages,
-            compact=lambda: self.compact(messages, request_ctx),
+            compact=lambda: self.compact(messages, ctx),
             tokenizer=self.tokenizer,
         )
-        ctx.messages[:] = compacted
         record_compaction_reclaim(
             ctx,
             estimate_token_count(messages, self.tokenizer),
             estimate_token_count(compacted, self.tokenizer),
         )
-        return replace(request_context, messages=compacted)
+        return compacted
