@@ -593,7 +593,7 @@ agent = Agent('test', capabilities=[Timers()])
 ```
 
 - Standalone (`registry=None`): timers live in the run's task group and `after_node_run` keeps the run
-  alive while timers are pending, delivering `TimerFiredPart` (`<scheduled_wakeup>`) via
+  alive while timers are pending, delivering `TimerFiredPart` (`<pyai:data kind="timers.fired">`) via
   `ctx.enqueue()`.
 - Multi-turn hosts: pass an opened `TimerRegistry(on_wakeup=...)` with `conversation_id=...`;
   `keep_run_alive` defaults to `False` so turns end normally and the host wakes idle sessions with

@@ -1905,7 +1905,9 @@ async def test_plan_tool_inside_code_mode_that_the_code_does_not_return_is_still
 
     agent: Agent[None, str] = Agent(FunctionModel(model_fn), capabilities=[Planning(), CodeMode()])
     result = await agent.run('go')
-    assert _plan_records(result.all_messages()) == ['<plan_reminder>\n1. [~] Step A\n(0/1 completed)\n</plan_reminder>']
+    assert _plan_records(result.all_messages()) == [
+        '<pyai:data kind="planning.plan_reminder">\n1. [~] Step A\n(0/1 completed)\n</pyai:data>'
+    ]
 
 
 @pytest.mark.skipif(not code_mode_imports(), reason='code mode not installed')
