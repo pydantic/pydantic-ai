@@ -60,7 +60,7 @@ LOAD_CAPABILITY_DUPLICATE_CALL_MESSAGE_TEMPLATE = (
 )
 
 LOAD_CAPABILITY_UNLOADED_MESSAGE_TEMPLATE = (
-    "Capability {capability_id!r} was unloaded and can't be loaded again by you: do not call "
+    'Capability {capability_id!r} was unloaded and is no longer available: do not call '
     f'`{LOAD_CAPABILITY_TOOL_NAME}` for it again.'
 )
 
@@ -114,13 +114,19 @@ class DeferredCapabilityLoaderToolset(WrapperToolset[AgentDepsT]):
     ) -> ToolReturn[LoadCapabilityReturn]:
         capability_id = tool_args['id']
         capability = ctx.capabilities.get(capability_id)
+        # An unload from code that the model can't undo: the capability isn't offered, so it isn't listed either.
+        unavailable = {id_ for id_, reloadable in code_unloaded_capability_ids(ctx.messages).items() if not reloadable}
         if capability is None:
             # Only ids the model can actually load belong here — the same set the
             # deferred catalog lists. `ctx.capabilities` also holds internal
             # capabilities (the loader itself, tool search, ...) whose ids are
             # meaningless, and sometimes randomly suffixed, to the model.
             available_ids = (
-                ', '.join(repr(cap_id) for cap_id, cap in sorted(ctx.capabilities.items()) if cap.defer_loading is True)
+                ', '.join(
+                    repr(cap_id)
+                    for cap_id, cap in sorted(ctx.capabilities.items())
+                    if cap.defer_loading is True and cap_id not in unavailable
+                )
                 or 'none'
             )
             raise ModelRetry(
@@ -143,7 +149,7 @@ class DeferredCapabilityLoaderToolset(WrapperToolset[AgentDepsT]):
         if capability.defer_loading is not True:
             # Inactive without being deferred itself, so it sits inside a deferred capability that isn't loaded yet.
             raise ModelRetry(_part_of_unloaded_group_message(ctx, capability_id))
-        if capability_id in code_unloaded_capability_ids(ctx.messages):
+        if capability_id in unavailable:
             raise ModelRetry(LOAD_CAPABILITY_UNLOADED_MESSAGE_TEMPLATE.format(capability_id=capability_id))
         if _is_duplicate_load_in_response(ctx, capability_id):
             raise ModelRetry(LOAD_CAPABILITY_DUPLICATE_CALL_MESSAGE_TEMPLATE.format(capability_id=capability_id))
@@ -275,7 +281,9 @@ def load_capability(capability: str | AbstractCapability[AgentDepsT], ctx: RunCo
     return pending_messages.append_capability_load(capability_id, records)
 
 
-def unload_capability(capability: str | AbstractCapability[AgentDepsT], ctx: RunContext[AgentDepsT]) -> bool:
+def unload_capability(
+    capability: str | AbstractCapability[AgentDepsT], ctx: RunContext[AgentDepsT], *, reloadable: bool = True
+) -> bool:
     """Unload a deferred capability from code; see [`RunContext.unload_capability`][pydantic_ai.tools.RunContext.unload_capability]."""
     window, in_tool_call, pending_messages, capability_id = _place_for_change(capability, ctx, 'unload_capability')
     if ctx.capabilities[capability_id].defer_loading is not True:
@@ -285,7 +293,12 @@ def unload_capability(capability: str | AbstractCapability[AgentDepsT], ctx: Run
         return False
     # Delivered with the request being prepared or the next one, like a load. A load of the capability that's still
     # queued is cancelled instead.
-    return pending_messages.append_capability_unload(capability_id, loaded=capability_id in ctx.loaded_capability_ids)
+    return pending_messages.append_capability_unload(
+        capability_id,
+        loaded=capability_id in ctx.loaded_capability_ids,
+        reloadable=reloadable,
+        tools=capability_tool_names(ctx.tools, capability_id),
+    )
 
 
 def _place_for_change(

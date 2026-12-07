@@ -1514,22 +1514,32 @@ class RunContext(Generic[RunContextAgentDepsT]):
 
         return load_capability(capability, self)
 
-    def unload_capability(self, capability: str | AbstractCapability[RunContextAgentDepsT]) -> bool:
+    def unload_capability(
+        self, capability: str | AbstractCapability[RunContextAgentDepsT], *, reloadable: bool = True
+    ) -> bool:
         """Unload a loaded [on-demand capability](../capabilities/on-demand.md#unloading-from-code) on the model request that follows.
 
         The mirror of [`load_capability`][pydantic_ai.tools.RunContext.load_capability], callable from the same places.
         The unload is recorded in message history as a
         [`CapabilityLoadDeltaPart`][pydantic_ai.messages.CapabilityLoadDeltaPart] naming the capability in `unloaded`,
         preceded by an [`InstructionDeltaPart`][pydantic_ai.messages.InstructionDeltaPart] withdrawing the instructions
-        it stated, if any. It takes effect on the model request that follows: the capability's instructions are
-        withdrawn, its tools are refused with an error saying it was unloaded, and its model settings and hooks stop
+        it stated, if any, and followed by a
+        [`ToolAvailabilityDeltaPart`][pydantic_ai.messages.ToolAvailabilityDeltaPart] recording its tools as removed.
+        It takes effect on the model request that follows: the capability's instructions are withdrawn, the model is
+        told in a note that it was unloaded, its tools are refused with an error, and its model settings and hooks stop
         applying. Nothing already in history is edited, so the unload survives
         [resuming the conversation](../capabilities/on-demand.md#resumable-across-runs) and the cached prefix stays intact.
+
+        With `reloadable=True`, the capability stays in the catalog, and the model can load it again with
+        `load_capability`. With `reloadable=False`, it leaves the catalog and `load_capability` refuses it. Either way,
+        the application can load it again with [`load_capability`][pydantic_ai.tools.RunContext.load_capability],
+        which also makes it reloadable again; a load records its tools as added again.
 
         Only a deferred capability can be unloaded. The unload rides along with the model request and never causes one.
 
         Args:
             capability: The capability to unload: its `id` in this run, or the capability instance itself.
+            reloadable: Whether the model can load the capability again. If `False`, only the application can.
 
         Returns:
             `True` if the unload was queued, or `False` if there's nothing to unload: the capability isn't loaded,
@@ -1546,7 +1556,7 @@ class RunContext(Generic[RunContextAgentDepsT]):
         # Imported here: the loader module imports `RunContext`.
         from .toolsets._deferred_capability_loader import unload_capability
 
-        return unload_capability(capability, self)
+        return unload_capability(capability, self, reloadable=reloadable)
 
     def cancel(self) -> None:
         """Cancel the agent run this context belongs to.

@@ -2442,7 +2442,7 @@ async def _prepare_request_parameters(
             deferred_capability_ids=deferred_capability_ids,
             # A capability unloaded from code keeps its tools in what the model was given: calls are refused instead.
             loaded_capability_ids=run_context.loaded_capability_ids
-            | code_unloaded_capability_ids(ctx.state.message_history),
+            | code_unloaded_capability_ids(ctx.state.message_history).keys(),
         ),
         output_mode=output_schema.mode,
         output_tools=output_tools,
@@ -6698,9 +6698,9 @@ def _reveal_tools_of_loads_before_run(
 ) -> list[_enqueue.CapabilityLoadRecord]:
     """Reveal the tools of the loads delivered on `request` that were queued without a reveal, and return all records.
 
-    A load from `before_run` is queued before any step has resolved its tools, so it can't name them. Now that this
-    step has, each one's `ToolAvailabilityDeltaPart` goes right after its `CapabilityLoadDeltaPart`, as for any other
-    load from code.
+    A load or unload from `before_run` is queued before any step has resolved its tools, so it can't name them. Now
+    that this step has, each one's `ToolAvailabilityDeltaPart` goes right after its `CapabilityLoadDeltaPart`, as for
+    any other load or unload from code.
     """
     tool_defs = {name: tool.tool_def for name, tool in (ctx.deps.tool_manager.tools or {}).items()}
     reveals: dict[int, _messages.ToolAvailabilityDeltaPart] = {}
@@ -6709,19 +6709,32 @@ def _reveal_tools_of_loads_before_run(
             index + 1 < len(records) and isinstance(records[index + 1], _messages.ToolAvailabilityDeltaPart)
         ):
             continue
-        names = sorted(
-            {name for capability_id in record.loaded for name in capability_tool_names(tool_defs, capability_id)}
-        )
-        if names:
-            reveals[id(record)] = _messages.ToolAvailabilityDeltaPart(
-                tools_added=names, tool_call_id=record.tool_call_id
-            )
-            ctx.deps.discovered_tool_names.update(names)
+        if (reveal := _tool_change_of_load(record, tool_defs)) is not None:
+            reveals[id(record)] = reveal
+            ctx.deps.discovered_tool_names.update(reveal.tools_added)
     if not reveals:
         return records
 
     request.parts = _with_reveals(request.parts, reveals)
     return _with_reveals(records, reveals)
+
+
+def _tool_change_of_load(
+    record: _messages.CapabilityLoadDeltaPart, tool_defs: Mapping[str, ToolDefinition]
+) -> _messages.ToolAvailabilityDeltaPart | None:
+    """The reveal of the tools `record` loads, or the removal of those it unloads, or `None` if its capabilities have none.
+
+    An unload from code removes its capabilities' tools, which a hook may not have known to name.
+    """
+    capability_ids = record.unloaded or record.loaded
+    names = sorted(
+        {name for capability_id in capability_ids for name in capability_tool_names(tool_defs, capability_id)}
+    )
+    if not names:
+        return None
+    if record.unloaded:
+        return _messages.ToolAvailabilityDeltaPart(tools_removed=names)
+    return _messages.ToolAvailabilityDeltaPart(tools_added=names, tool_call_id=record.tool_call_id)
 
 
 _PartT = TypeVar('_PartT', bound=_messages.ModelRequestPart)
@@ -6984,7 +6997,7 @@ def _with_outgoing_reveal_state(
             parse_discovered_tools(messages),
             parameters.function_tools,
             deferred_capability_ids=parameters.deferred_capability_ids,
-            loaded_capability_ids=parse_loaded_capabilities(messages) | code_unloaded_capability_ids(messages),
+            loaded_capability_ids=parse_loaded_capabilities(messages) | code_unloaded_capability_ids(messages).keys(),
         ),
     )
 

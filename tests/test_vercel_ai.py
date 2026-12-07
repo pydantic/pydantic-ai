@@ -13279,6 +13279,35 @@ def test_capability_load_record_ui_round_trip():
     assert loaded == messages
 
 
+def test_application_unload_ui_round_trip():
+    """An unload from code keeps whether the model can load it again, and the tools it removed, through the UI."""
+    messages = [
+        ModelRequest(
+            parts=[
+                CapabilityLoadDeltaPart(unloaded=['refunds'], reloadable=False),
+                ToolAvailabilityDeltaPart(tools_removed=['refund_status']),
+                CapabilityLoadDeltaPart(unloaded=['policy'], reloadable=True),
+            ]
+        )
+    ]
+
+    loaded = VercelAIAdapter.load_messages(VercelAIAdapter.dump_messages(messages))
+    _sync_load_bookkeeping(messages, loaded)
+    assert loaded == messages
+    from pydantic_ai.ui._adapter import (
+        tool_availability_delta_from_payload,
+        tool_availability_delta_payload,
+    )
+
+    removal = ToolAvailabilityDeltaPart(tools_removed=['look', 'not a tool name!'])
+    assert tool_availability_delta_payload(removal) == {
+        'added': [],
+        'removed': ['look', 'not a tool name!'],
+        'tool_call_id': None,
+    }
+    assert tool_availability_delta_from_payload(tool_availability_delta_payload(removal)).tools_removed == ['look']
+
+
 def test_compaction_ui_round_trip_and_sanitization():
     """Compaction data stays faithful on the wire while client provenance is sanitized on ingest."""
     compaction = CompactionPart(

@@ -99,8 +99,12 @@ class DeferredCapabilityLoader(AbstractCapability[AgentDepsT]):
         if step == self._step:
             return self._catalog
         active = ctx.active_capability_ids
-        # An unload is the application's: the model isn't offered the capability again until the application loads it.
-        unloaded = code_unloaded_capability_ids(ctx.messages)
+        # A capability the application unloaded as not reloadable isn't offered again until the application loads it.
+        unloaded = {
+            capability_id
+            for capability_id, reloadable in code_unloaded_capability_ids(ctx.messages).items()
+            if not reloadable
+        }
         catalog: list[DeferredCapabilityEntry] = []
         for capability_id, capability in ctx.capabilities.items():
             if capability.defer_loading is not True or capability_id in unloaded:

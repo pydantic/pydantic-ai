@@ -2882,6 +2882,20 @@ def test_cache_policy_keys_for_an_empty_unloaded_are_pinned():
     assert key_for(load) == snapshot('9ae38b6fa104f2d29261acaeba06bfd4')
     assert key_for(history) == snapshot('7ea0fd75bd622bad710f9378c64e65fe')
     assert key_for(replace(load, unloaded=['refunds'])) != key_for(load)
+    assert key_for(replace(load, unloaded=['refunds'], reloadable=True)) != key_for(replace(load, unloaded=['refunds']))
+
+
+def test_cache_policy_keys_keep_a_set_tools_removed():
+    """An empty `ToolAvailabilityDeltaPart.tools_removed` stays out of the key, as the fields before it were hashed; a removal stays in."""
+    cache_policy = PrefectAgentInputs()
+    mock_task_ctx = MagicMock()
+    reveal = ToolAvailabilityDeltaPart(tools_added=['look'], tool_call_id='load')
+
+    def key_for(value: Any) -> str | None:
+        return cache_policy.compute_key(task_ctx=mock_task_ctx, inputs={'value': value}, flow_parameters={})
+
+    assert key_for(reveal) is not None
+    assert key_for(replace(reveal, tools_removed=['look'])) != key_for(reveal)
 
 
 def test_cache_policy_keeps_a_set_pricing_provider_in_the_key():

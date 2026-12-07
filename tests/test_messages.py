@@ -4226,12 +4226,57 @@ def test_capability_load_delta_round_trips_and_leaves_tool_deltas_unchanged():
             {
                 'loaded': ['refunds'],
                 'unloaded': [],
-                'tools_kept': False,
                 'tool_call_id': 'open',
                 'part_kind': 'capability-load-delta',
             },
             {'tools_added': ['refund_status'], 'tool_call_id': 'open', 'part_kind': 'tool-availability-delta'},
         ]
+    )
+
+
+def test_tool_removal_is_left_out_of_a_serialized_delta_while_empty():
+    """A delta recorded before removals existed serializes byte for byte as it did, and a removal round trips."""
+    old = [
+        {
+            'parts': [{'tools_added': ['look'], 'tool_call_id': 'open', 'part_kind': 'tool-availability-delta'}],
+            'kind': 'request',
+        }
+    ]
+    loaded = ModelMessagesTypeAdapter.validate_python(old)
+    request = loaded[0]
+    assert isinstance(request, ModelRequest)
+    assert request.parts == [ToolAvailabilityDeltaPart(tools_added=['look'], tool_call_id='open')]
+    dumped = ModelMessagesTypeAdapter.dump_python(loaded, mode='json')
+    assert dumped[0]['parts'] == old[0]['parts']
+
+    removal: list[ModelMessage] = [
+        ModelRequest(
+            parts=[
+                CapabilityLoadDeltaPart(unloaded=['refunds'], reloadable=False),
+                ToolAvailabilityDeltaPart(tools_removed=['look']),
+            ]
+        )
+    ]
+    assert ModelMessagesTypeAdapter.validate_json(ModelMessagesTypeAdapter.dump_json(removal)) == removal
+    assert ModelMessagesTypeAdapter.dump_python(removal, mode='json')[0]['parts'] == snapshot(
+        [
+            {
+                'loaded': [],
+                'unloaded': ['refunds'],
+                'reloadable': False,
+                'tool_call_id': None,
+                'part_kind': 'capability-load-delta',
+            },
+            {
+                'tools_added': [],
+                'tools_removed': ['look'],
+                'tool_call_id': None,
+                'part_kind': 'tool-availability-delta',
+            },
+        ]
+    )
+    assert ToolAvailabilityDeltaPart(tools_removed=['look']).otel_message_parts(InstrumentationSettings()) == snapshot(
+        [{'type': 'text', 'content': 'Tool availability changed: -look'}]
     )
 
 

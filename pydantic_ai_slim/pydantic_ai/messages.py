@@ -3819,11 +3819,11 @@ def _prefix_rank(part: InstructionPart) -> int:
 class ToolAvailabilityDeltaPart:
     """Records that the set of tools available to the model changed at this point.
 
-    Additions only. Withdrawing a tool is not supported yet, because no provider can be told about one
-    without also invalidating the prompt cache this part exists to protect: Anthropic rejects a
-    reference to a tool the request doesn't declare, so a withdrawn tool has to leave the `tools`
-    array, and that is itself the invalidation. The name says *availability* rather than *addition* so
-    removals can join once they can be done cache-safely — see
+    A removal, in `tools_removed`, is only a record for now: no provider can be told about one without also
+    invalidating the prompt cache this part exists to protect (Anthropic rejects a reference to a tool the request
+    doesn't declare, so a withdrawn tool would have to leave the `tools` array, and that is itself the
+    invalidation), so a model's adapter keeps the tool's definition declared and the framework refuses calls to it.
+    A model whose API can't express one itself is told in text. Rendering a removal natively is
     https://github.com/pydantic/pydantic-ai/issues/6985.
     """
 
@@ -3835,6 +3835,19 @@ class ToolAvailabilityDeltaPart:
     A reveal is what the model has been *shown*; whether the tool is callable is the broader
     availability question, which for a capability-owned tool also asks whether its owning
     capability is loaded.
+    """
+
+    tools_removed: Annotated[
+        list[str],
+        pydantic.Field(
+            validation_alias=pydantic.AliasChoices('tools_removed', 'removed'),
+            exclude_if=lambda removed: not removed,
+        ),
+    ] = field(default_factory=lambda: [])
+    """Names of tools this point in history withdraws, which a later reveal in `tools_added` makes available again.
+
+    [`RunContext.unload_capability`][pydantic_ai.tools.RunContext.unload_capability] records its capability's tools
+    here. Left out of the serialized part while empty, so histories recorded before it existed are unchanged.
     """
 
     tool_call_id: str | None = None
@@ -3850,7 +3863,7 @@ class ToolAvailabilityDeltaPart:
         already visible in the request's tool definitions, and a run where the model suddenly can
         call something is unreadable without them.
         """
-        changes = ', '.join(f'+{name}' for name in self.tools_added)
+        changes = ', '.join([*(f'+{name}' for name in self.tools_added), *(f'-{name}' for name in self.tools_removed)])
         return [_otel_messages.TextPart(type='text', content=f'Tool availability changed: {changes}')]
 
     __repr__ = _utils.dataclasses_no_defaults_repr
@@ -3864,8 +3877,10 @@ class CapabilityLoadDeltaPart:
     [`DynamicCapability(per_run_step=True)`][pydantic_ai.capabilities.DynamicCapability] stops returning is unloaded
     by one on the request of the step it left at, so if it's returned again later, it has to be loaded again.
 
-    [`RunContext.unload_capability`][pydantic_ai.tools.RunContext.unload_capability] records one with `unloaded`, after
-    an [`InstructionDeltaPart`][pydantic_ai.messages.InstructionDeltaPart] withdrawing the capability's instructions.
+    [`RunContext.unload_capability`][pydantic_ai.tools.RunContext.unload_capability] records one with `unloaded` and
+    `reloadable` set, after an [`InstructionDeltaPart`][pydantic_ai.messages.InstructionDeltaPart] withdrawing the
+    capability's instructions and followed by a [`ToolAvailabilityDeltaPart`][pydantic_ai.messages.ToolAvailabilityDeltaPart]
+    recording its tools as removed, if it has any.
 
     [`RunContext.load_capability`][pydantic_ai.tools.RunContext.load_capability] records one on the request after the
     tool call that loaded the capability, followed by a
@@ -3885,12 +3900,15 @@ class CapabilityLoadDeltaPart:
     unloaded: list[str] = field(default_factory=lambda: [])
     """IDs of the capabilities unloaded at this point in history, ahead of any in `loaded`."""
 
-    tools_kept: bool = False
-    """Whether the capabilities in `unloaded` keep their tools in what the model was given, refusing calls to them.
+    reloadable: Annotated[bool | None, pydantic.Field(exclude_if=lambda reloadable: reloadable is None)] = None
+    """Whether the model can load the capabilities in `unloaded` again, for an unload from application code.
 
-    `False` for a capability a `DynamicCapability` stops returning, whose tools are gone: the reveals of its loads
-    end. `True` for [`RunContext.unload_capability`][pydantic_ai.tools.RunContext.unload_capability], which doesn't
-    change the tools the model was given, so the cached prefix holds.
+    `None` for a capability a `DynamicCapability` stops returning, which the application didn't unload: its tools are
+    gone from the run, and the reveals of its loads end. Set by
+    [`RunContext.unload_capability`][pydantic_ai.tools.RunContext.unload_capability], whose capabilities keep their
+    tools in what the model was given, so the cached prefix holds, though calls to them are refused. `True` leaves them
+    in the catalog for the model's `load_capability`; `False` takes them out and refuses it. Only the application can
+    load one again, which makes it reloadable again. Left out of the serialized part while `None`.
     """
 
     tool_call_id: str | None = None

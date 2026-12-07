@@ -242,7 +242,8 @@ def unloaded_reveals(messages: Sequence[ModelMessage]) -> set[int]:
     `load_capability` call's ID, and after a load from code, the one right after its `CapabilityLoadDeltaPart`.
     A [`CapabilityLoadDeltaPart`][pydantic_ai.messages.CapabilityLoadDeltaPart] that unloads the capability ends
     the reveals of its loads before it, so its tools are no longer revealed or announced, and a later load
-    reveals them afresh, unless it keeps the tools (`tools_kept`): they stay revealed, though calls to them are refused.
+    reveals them afresh, unless the application unloaded it (`reloadable` is set): its tools stay revealed, though calls to them are
+    refused.
     """
     if not any(
         isinstance(part, CapabilityLoadDeltaPart) and part.unloaded for message in messages for part in message.parts
@@ -276,7 +277,7 @@ class _LoadReveals:
     def fold(self, part: ModelRequestPart | ModelResponsePart) -> None:
         """Fold in `part`: the reveals its unloads end, the reveal it is of a load, and the load it is."""
         for capability_id in self._exchanges.unloads(part):
-            if isinstance(part, CapabilityLoadDeltaPart) and part.tools_kept:
+            if isinstance(part, CapabilityLoadDeltaPart) and part.reloadable is not None:
                 continue
             self.ended.update(self._by_capability.pop(capability_id, []))
         if isinstance(part, ToolAvailabilityDeltaPart):
@@ -298,21 +299,39 @@ class _LoadReveals:
         return []
 
 
-def code_unloaded_capability_ids(messages: Sequence[ModelMessage]) -> set[str]:
-    """The capabilities [`RunContext.unload_capability`][pydantic_ai.tools.RunContext.unload_capability] unloaded in `messages`, and nothing has loaded again.
+def code_unloaded_capability_ids(messages: Sequence[ModelMessage]) -> dict[str, bool]:
+    """The capabilities [`RunContext.unload_capability`][pydantic_ai.tools.RunContext.unload_capability] unloaded in `messages`, and nothing has loaded again, each with whether the model can load it.
 
     Their tools stay in what the model was given, so the cached prefix holds, and calls to them are refused until the
-    application loads the capability again. A capability a `DynamicCapability` stopped returning isn't one.
+    capability is loaded again. A load, by the model for a reloadable capability or by the application for any, ends
+    this and makes it reloadable again. A capability a `DynamicCapability` stopped returning isn't one.
     """
     # Imported here for the reason `parse_loaded_capabilities` does.
     from .messages import post_compaction_window
 
     exchanges = LoadExchanges()
-    unloaded: set[str] = set()
+    unloaded: dict[str, bool] = {}
     for message in post_compaction_window(messages):
         for part in message.parts:
             ended = exchanges.unloads(part)
-            if isinstance(part, CapabilityLoadDeltaPart) and part.tools_kept:
-                unloaded.update(ended)
-            unloaded.difference_update(exchanges.loads(part))
+            if isinstance(part, CapabilityLoadDeltaPart) and part.reloadable is not None:
+                unloaded.update(dict.fromkeys(ended, part.reloadable))
+            for capability_id in exchanges.loads(part):
+                unloaded.pop(capability_id, None)
     return unloaded
+
+
+CAPABILITY_UNLOADED_NOTE = "Capability {capability_id!r} was unloaded; it's available again via `load_capability`."
+CAPABILITY_UNLOADED_UNAVAILABLE_NOTE = 'Capability {capability_id!r} was unloaded and is no longer available.'
+
+
+def capability_unload_notes(part: CapabilityLoadDeltaPart) -> list[str]:
+    """What the model is told about each capability `part` unloads from application code, one note per capability.
+
+    Appended where the record sits, since the catalog it was offered in is never rewritten. Empty for a capability a
+    `DynamicCapability` stopped returning, which has no note yet.
+    """
+    if part.reloadable is None:
+        return []
+    template = CAPABILITY_UNLOADED_NOTE if part.reloadable else CAPABILITY_UNLOADED_UNAVAILABLE_NOTE
+    return [template.format(capability_id=capability_id) for capability_id in dict.fromkeys(part.unloaded)]

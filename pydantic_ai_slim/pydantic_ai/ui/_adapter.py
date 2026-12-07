@@ -402,7 +402,10 @@ def is_request_compaction_part(part: CompactionPart) -> bool:
 
 def tool_availability_delta_payload(part: ToolAvailabilityDeltaPart) -> dict[str, Any]:
     """Serialize a [`ToolAvailabilityDeltaPart`][pydantic_ai.messages.ToolAvailabilityDeltaPart] for a UI data channel."""
-    return {'added': part.tools_added, 'tool_call_id': part.tool_call_id}
+    payload: dict[str, Any] = {'added': part.tools_added, 'tool_call_id': part.tool_call_id}
+    if part.tools_removed:
+        payload['removed'] = part.tools_removed
+    return payload
 
 
 def tool_availability_delta_from_payload(payload: Mapping[str, Any]) -> ToolAvailabilityDeltaPart:
@@ -417,6 +420,7 @@ def tool_availability_delta_from_payload(payload: Mapping[str, Any]) -> ToolAvai
     except ValidationError:
         return ToolAvailabilityDeltaPart()
     part.tools_added = [name for name in part.tools_added if _TOOL_NAME_PATTERN.fullmatch(name)]
+    part.tools_removed = [name for name in part.tools_removed if _TOOL_NAME_PATTERN.fullmatch(name)]
     if part.tool_call_id is not None and not part.tool_call_id.strip():
         part.tool_call_id = None
     return part
@@ -456,8 +460,8 @@ def capability_load_delta_payload(part: CapabilityLoadDeltaPart) -> dict[str, An
     payload: dict[str, Any] = {'loaded': part.loaded, 'tool_call_id': part.tool_call_id}
     if part.unloaded:
         payload['unloaded'] = part.unloaded
-        if part.tools_kept:
-            payload['tools_kept'] = True
+        if part.reloadable is not None:
+            payload['reloadable'] = part.reloadable
     return payload
 
 
@@ -474,7 +478,7 @@ def capability_load_delta_from_payload(payload: Mapping[str, Any]) -> Capability
             {
                 'loaded': payload.get('loaded'),
                 'unloaded': payload.get('unloaded') or [],
-                'tools_kept': payload.get('tools_kept') is True,
+                'reloadable': reloadable if isinstance(reloadable := payload.get('reloadable'), bool) else None,
                 'tool_call_id': payload.get('tool_call_id'),
             }
         )

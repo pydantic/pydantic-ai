@@ -21,6 +21,7 @@ from pydantic_ai.messages import (
     ToolAvailabilityDeltaPart,
     ToolCallPart,
     ToolReturnPart,
+    UserPromptPart,
 )
 from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.models.function import AgentInfo, FunctionModel
@@ -32,11 +33,18 @@ from .conftest import IsDatetime
 
 _REFUNDS_BLOCK = InstructionId(source=CapabilityInstructionSource(id='refunds'))
 _WITHDRAWN = InstructionDeltaPart(id=_REFUNDS_BLOCK, content=None)
-_UNLOAD = CapabilityLoadDeltaPart(unloaded=['refunds'], tools_kept=True)
+_UNLOAD = CapabilityLoadDeltaPart(unloaded=['refunds'], reloadable=True)
+_REMOVED = ToolAvailabilityDeltaPart(tools_removed=['refund_status'])
 _CATALOG_WITHDRAWN = InstructionDeltaPart(
     id=InstructionId(source=CapabilityInstructionSource(id='deferred_capabilities')), content=None
 )
-_REFUSED = "Tool 'refund_status' is not available: its capability 'refunds' was unloaded, and its instructions no longer apply."
+_REFUSED = (
+    "Tool 'refund_status' is not available yet: it belongs to capability 'refunds'. Call `load_capability` for it first, "
+    "then call the tool again once you've read the capability's instructions."
+)
+_REFUSED_FOR_GOOD = (
+    "Tool 'refund_status' is not available: its capability 'refunds' was unloaded and is no longer available."
+)
 
 
 def _refunds() -> Capability[object]:
@@ -66,9 +74,15 @@ class Script:
     calls: list[str]
     skip: int = 0
     tools: list[list[str]] = field(default_factory=lambda: [])
+    catalogs: list[list[str]] = field(default_factory=lambda: [])
+    """The ids each request's catalog listed."""
+    seen: list[list[ModelMessage]] = field(default_factory=lambda: [])
+    """The messages each request sent the model."""
 
     def __call__(self, messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         self.tools.append([tool.name for tool in info.function_tools])
+        self.catalogs.append([entry.id for entry in info.model_request_parameters.deferred_capabilities])
+        self.seen.append(messages)
         step = sum(isinstance(message, ModelResponse) for message in messages) - self.skip
         if step >= len(self.calls):
             return make_text_response('done')
@@ -84,6 +98,10 @@ def _with_unloading_tool(agent: Agent[object, str]) -> None:
     @agent.tool
     def close_case(ctx: RunContext[object]) -> str:
         return f'unloaded: {ctx.unload_capability("refunds")}'
+
+    @agent.tool
+    def close_for_good(ctx: RunContext[object]) -> str:
+        return f'unloaded: {ctx.unload_capability("refunds", reloadable=False)}'
 
     @agent.tool
     def open_case(ctx: RunContext[object]) -> str:
@@ -142,11 +160,10 @@ async def test_unload_from_a_hook_withdraws_the_instructions_and_refuses_the_too
     assert results == [True]
     request = result.new_messages()[0]
     assert isinstance(request, ModelRequest)
-    # From `before_run`, the catalog the request renders already leaves out the capability. From
-    # `before_model_request`, it was rendered before the hook ran, so the next request withdraws it.
-    assert request.parts[1:] == [_WITHDRAWN, _UNLOAD, *([_CATALOG_WITHDRAWN] if where == 'before_run' else [])]
+    # The capability stays in the catalog, which the model can load it from again, so the catalog isn't withdrawn.
+    assert request.parts[1:] == [_WITHDRAWN, _UNLOAD, _REMOVED]
     assert parse_loaded_capabilities(result.all_messages()) == set()
-    assert code_unloaded_capability_ids(result.all_messages()) == {'refunds'}
+    assert code_unloaded_capability_ids(result.all_messages()) == {'refunds': True}
     assert _tool_returns(result.new_messages()) == {'refund_status': _REFUSED}
     # What the model was offered doesn't change across the unload.
     assert script.tools == [['load_capability', 'refund_status']] * 2
@@ -167,12 +184,12 @@ async def test_unload_from_a_tool_call() -> None:
         ToolReturnPart(tool_name='close_case', content='unloaded: True', tool_call_id='call-2', timestamp=IsDatetime()),
         _WITHDRAWN,
         _UNLOAD,
-        _CATALOG_WITHDRAWN,
+        _REMOVED,
     ]
     assert _tool_returns(messages)['refund_status'] == _REFUSED
     assert parse_loaded_capabilities(messages) == set()
     # The tool is offered on every request after its load, the unload's included: the tools array doesn't move.
-    assert script.tools[1:] == [['load_capability', 'close_case', 'open_case', 'refund_status']] * 4
+    assert script.tools[1:] == [['load_capability', 'close_case', 'close_for_good', 'open_case', 'refund_status']] * 4
 
 
 async def test_unloaded_capability_stays_unloaded_when_the_conversation_resumes() -> None:
@@ -187,23 +204,139 @@ async def test_unloaded_capability_stays_unloaded_when_the_conversation_resumes(
     second = await resumed.agent().run('Again?', message_history=first.all_messages())
 
     assert parse_loaded_capabilities(second.all_messages()) == set()
-    assert code_unloaded_capability_ids(second.all_messages()) == {'refunds'}
+    assert code_unloaded_capability_ids(second.all_messages()) == {'refunds': True}
     assert _tool_returns(second.new_messages()) == {'refund_status': _REFUSED}
     assert len(_records(second.all_messages())) == 1
 
 
-async def test_model_cannot_load_a_capability_the_application_unloaded() -> None:
-    """A `load_capability` call for it is refused: only the application loads it again."""
-    script = Script(['load_capability', 'close_case', 'load_capability'])
+async def test_model_can_load_a_reloadable_capability_the_application_unloaded() -> None:
+    """The capability stays in the catalog, a `load_capability` call loads it again, and its tools are recorded as added again."""
+    script = Script(['load_capability', 'close_case', 'load_capability', 'refund_status'])
     agent = script.agent()
     _with_unloading_tool(agent)
 
     result = await agent.run('Was I refunded?')
 
-    assert parse_loaded_capabilities(result.all_messages()) == set()
-    assert _tool_returns(result.all_messages())['load_capability'] == (
-        "Capability 'refunds' was unloaded and can't be loaded again by you: do not call `load_capability` for it again."
+    messages = result.all_messages()
+    assert script.catalogs == [['refunds']] * 5
+    assert parse_loaded_capabilities(messages) == {'refunds'}
+    assert code_unloaded_capability_ids(messages) == {}
+    assert _tool_returns(messages)['refund_status'] == 'A1: refunded'
+    reveals = [
+        part.tools_added or part.tools_removed
+        for message in messages
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, ToolAvailabilityDeltaPart)
+    ]
+    assert reveals == [['refund_status']] * 3
+
+
+async def test_a_non_reloadable_unload_is_folded_from_history_when_the_conversation_resumes() -> None:
+    """A later run starts with the capability out of the catalog and refused to the model, recording nothing again."""
+    first_script = Script(['load_capability', 'close_for_good'])
+    agent = first_script.agent()
+    _with_unloading_tool(agent)
+    first = await agent.run('Was I refunded?')
+
+    resumed = Script(['load_capability', 'refund_status'], skip=3)
+    second = await resumed.agent().run('Again?', message_history=first.all_messages())
+
+    assert code_unloaded_capability_ids(second.all_messages()) == {'refunds': False}
+    assert resumed.catalogs == [[]] * 3
+    assert _tool_returns(second.new_messages())['refund_status'] == _REFUSED_FOR_GOOD
+    assert len(_records(second.all_messages())) == 1
+
+
+async def test_model_cannot_load_a_capability_the_application_unloaded_for_good() -> None:
+    """A non-reloadable capability leaves the catalog, a `load_capability` call for it is refused, and it stays unloaded."""
+    script = Script(['load_capability', 'close_for_good', 'load_capability', 'refund_status'])
+    agent = script.agent()
+    _with_unloading_tool(agent)
+
+    result = await agent.run('Was I refunded?')
+
+    messages = result.all_messages()
+    assert script.catalogs == [['refunds']] * 2 + [[]] * 3
+    assert _records(messages) == [CapabilityLoadDeltaPart(unloaded=['refunds'], reloadable=False)]
+    assert parse_loaded_capabilities(messages) == set()
+    assert code_unloaded_capability_ids(messages) == {'refunds': False}
+    returns = [
+        part.content
+        for message in messages
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, ToolReturnPart) and part.tool_name in ('load_capability', 'refund_status')
+    ]
+    assert returns[1:] == [
+        "Capability 'refunds' was unloaded and is no longer available: do not call `load_capability` for it again.",
+        _REFUSED_FOR_GOOD,
+    ]
+
+
+async def test_the_application_loading_a_capability_again_makes_it_reloadable_again() -> None:
+    """A load from code ends a non-reloadable unload: the capability is back in the catalog, and the model can unload-proof load it."""
+    script = Script(
+        ['load_capability', 'close_for_good', 'open_case', 'close_case', 'load_capability', 'refund_status']
     )
+    agent = script.agent()
+    _with_unloading_tool(agent)
+
+    result = await agent.run('Was I refunded?')
+
+    messages = result.all_messages()
+    assert script.catalogs == [['refunds']] * 2 + [[]] + [['refunds']] * 4
+    assert parse_loaded_capabilities(messages) == {'refunds'}
+    assert _tool_returns(messages)['refund_status'] == 'A1: refunded'
+
+
+async def test_the_model_is_told_about_an_unload_in_a_note_appended_to_history() -> None:
+    """The unload is told to the model where it sits, whether the model can load it again or not; nothing earlier changes."""
+    notes: dict[bool, str] = {}
+    for reloadable, call in ((True, 'close_case'), (False, 'close_for_good')):
+        script = Script(['load_capability', call, 'refund_status'])
+        agent = script.agent()
+        _with_unloading_tool(agent)
+
+        await agent.run('Was I refunded?')
+
+        before, after = script.seen[1], script.seen[2]
+        assert after[: len(before) - 1] == before[:-1]
+        notes[reloadable] = '\n'.join(
+            part.content
+            for message in after[len(before) - 1 :]
+            if isinstance(message, ModelRequest)
+            for part in message.parts
+            if isinstance(part, UserPromptPart) and isinstance(part.content, str) and 'unloaded' in part.content
+        )
+    assert notes == {
+        True: "<system>Capability 'refunds' was unloaded; it's available again via `load_capability`.</system>",
+        False: "<system>Capability 'refunds' was unloaded and is no longer available.</system>",
+    }
+
+
+async def test_unload_records_the_tools_as_removed_and_a_load_from_code_as_added_again() -> None:
+    """The tools an unload takes away are in the history as removed, and the application's load reveals them again."""
+    script = Script(['load_capability', 'close_case', 'open_case'])
+    agent = script.agent()
+    _with_unloading_tool(agent)
+
+    result = await agent.run('Was I refunded?')
+
+    deltas = [
+        part
+        for message in result.all_messages()
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, ToolAvailabilityDeltaPart)
+    ]
+    assert deltas == [
+        ToolAvailabilityDeltaPart(tools_added=['refund_status'], tool_call_id='call-0'),
+        _REMOVED,
+        ToolAvailabilityDeltaPart(tools_added=['refund_status'], tool_call_id='call-2'),
+    ]
+    # What the model was offered doesn't move, though the tool is refused while it's removed.
+    assert script.tools[1] == script.tools[2] == script.tools[3]
 
 
 async def test_the_application_can_load_an_unloaded_capability_again() -> None:
@@ -216,7 +349,7 @@ async def test_the_application_can_load_an_unloaded_capability_again() -> None:
 
     messages = result.all_messages()
     assert parse_loaded_capabilities(messages) == {'refunds'}
-    assert code_unloaded_capability_ids(messages) == set()
+    assert code_unloaded_capability_ids(messages) == {}
     assert _tool_returns(messages)['refund_status'] == 'A1: refunded'
     reload_request = next(
         message
@@ -228,7 +361,6 @@ async def test_the_application_can_load_an_unloaded_capability_again() -> None:
         ToolReturnPart,
         CapabilityLoadDeltaPart,
         ToolAvailabilityDeltaPart,
-        InstructionDeltaPart,
         InstructionDeltaPart,
     ]
     assert reload_request.parts[-1] == InstructionDeltaPart(id=_REFUNDS_BLOCK, content='Quote the refund policy.')
@@ -456,4 +588,32 @@ async def test_unload_of_a_load_no_request_stated_yet_withdraws_nothing() -> Non
     assert [part for part in request.parts if isinstance(part, (InstructionDeltaPart, CapabilityLoadDeltaPart))] == [
         CapabilityLoadDeltaPart(loaded=['refunds']),
         _UNLOAD,
+    ]
+
+
+async def test_unload_of_a_capability_without_tools_records_no_removal() -> None:
+    """There's nothing to remove, so the unload is just its record and the note."""
+    skill = Capability[object](id='skill', instructions='Be brief.', defer_loading=True)
+    hooks = Hooks[object]()
+
+    @hooks.on.before_run
+    async def unload(ctx: RunContext[object]) -> None:
+        ctx.unload_capability('skill')
+
+    def load_skill(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'skill'}, tool_call_id='call-0')])
+        return make_text_response('done')
+
+    loaded = await Agent(FunctionModel(load_skill), capabilities=[skill]).run('hi')
+    result = await Agent(FunctionModel(load_skill), capabilities=[skill, hooks]).run(
+        'again', message_history=loaded.all_messages()
+    )
+
+    assert _records(result.new_messages()) == [CapabilityLoadDeltaPart(unloaded=['skill'], reloadable=True)]
+    assert not [
+        part
+        for message in result.new_messages()
+        for part in message.parts
+        if isinstance(part, ToolAvailabilityDeltaPart)
     ]

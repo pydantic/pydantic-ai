@@ -945,10 +945,10 @@ class ToolManager(Generic[AgentDepsT]):
         if (capability_id := tool_def.capability_id) is not None and (
             capability_id not in self.ctx.active_capability_ids
         ):
-            if capability_id in code_unloaded_capability_ids(self.ctx.messages):
+            if code_unloaded_capability_ids(self.ctx.messages).get(capability_id) is False:
                 return (
-                    f'Tool {tool_def.name!r} is not available: its capability {capability_id!r} was unloaded, '
-                    'and its instructions no longer apply.'
+                    f'Tool {tool_def.name!r} is not available: its capability {capability_id!r} was unloaded '
+                    'and is no longer available.'
                 )
             return (
                 f'Tool {tool_def.name!r} is not available yet: it belongs to capability '

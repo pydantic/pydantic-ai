@@ -22,6 +22,7 @@ from pydantic_ai.messages import (
     CapabilitySource,
     ModelResponse,
     RunInstructionSource,
+    ToolAvailabilityDeltaPart,
     ToolsetInstructionSource,
 )
 from pydantic_ai.tools import RunContext, ToolDefinition
@@ -235,6 +236,15 @@ def _normalized_field_value(obj: object, name: str, value: Any, *, is_framework:
     return value
 
 
+def _unset_delta_fields(obj: CapabilityLoadDeltaPart | ToolAvailabilityDeltaPart) -> set[str]:
+    """The fields of a load or reveal left out of its key while empty or unset, so a key stays what it was before they were added."""
+    if isinstance(obj, CapabilityLoadDeltaPart):
+        return {
+            name for name, unset in (('unloaded', not obj.unloaded), ('reloadable', obj.reloadable is None)) if unset
+        }
+    return set() if obj.tools_removed else {'tools_removed'}
+
+
 def _excluded_fields(obj: object, *, is_framework: bool) -> frozenset[str]:
     """The fields of dataclass `obj` left out of its key."""
     excluded_fields: frozenset[str] = _CACHE_EXCLUDED_FIELDS if is_framework else frozenset()
@@ -248,11 +258,8 @@ def _excluded_fields(obj: object, *, is_framework: bool) -> frozenset[str]:
         # Left out while unset, so keys stay what they were before the field was added; a set stamp stays in the key,
         # since the model task's cached response carries it.
         excluded_fields |= {'ui_visibility'}
-    elif isinstance(obj, CapabilityLoadDeltaPart):
-        # Left out while empty or unset, so a load's key stays what it was before the fields were added.
-        excluded_fields |= {
-            name for name, unset in (('unloaded', not obj.unloaded), ('tools_kept', not obj.tools_kept)) if unset
-        }
+    elif isinstance(obj, CapabilityLoadDeltaPart | ToolAvailabilityDeltaPart):
+        excluded_fields |= _unset_delta_fields(obj)
     if isinstance(obj, ModelResponse) and obj.pricing_provider is None:
         # Left out while unset, for the same reason: keys stay what they were before the field was added.
         excluded_fields |= {'pricing_provider'}

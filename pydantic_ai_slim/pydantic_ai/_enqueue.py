@@ -531,10 +531,13 @@ class PendingMessageQueue(list[PendingMessage]):
             self._capability_loads.extend(records)
             return True
 
-    def append_capability_unload(self, capability_id: str, *, loaded: bool) -> bool:
+    def append_capability_unload(
+        self, capability_id: str, *, loaded: bool, reloadable: bool, tools: Sequence[str] = ()
+    ) -> bool:
         """Queue an unload of `capability_id`, delivered together with the next model request.
 
-        `loaded` is whether history already loads it. A capability it doesn't load can only have a load queued, which
+        It's recorded as a `CapabilityLoadDeltaPart` with `reloadable`, followed by a `ToolAvailabilityDeltaPart`
+        removing the capability's `tools`, if it has any. `loaded` is whether history already loads it. A capability it doesn't load can only have a load queued, which
         the unload cancels: the queued records are dropped, so the load never reaches history. Returns `False`,
         queueing nothing, if there's nothing to unload: it isn't loaded and has no load queued, or its unload is
         already queued.
@@ -553,7 +556,9 @@ class PendingMessageQueue(list[PendingMessage]):
                 return True
             if not loaded:
                 return False
-            self._capability_loads.append(CapabilityLoadDeltaPart(unloaded=[capability_id], tools_kept=True))
+            self._capability_loads.append(CapabilityLoadDeltaPart(unloaded=[capability_id], reloadable=reloadable))
+            if tools:
+                self._capability_loads.append(ToolAvailabilityDeltaPart(tools_removed=list(tools)))
             return True
 
     def cancel_capability_unload(self, capability_id: str) -> bool:
@@ -561,7 +566,11 @@ class PendingMessageQueue(list[PendingMessage]):
         with self._lock:
             if (index := self._queued_record(capability_id, unload=True)) is None:
                 return False
-            del self._capability_loads[index]
+            # The removal of its tools follows it, if it has one.
+            following = self._capability_loads[index + 1 : index + 2]
+            del self._capability_loads[
+                index : index + 1 + sum(isinstance(r, ToolAvailabilityDeltaPart) for r in following)
+            ]
             return True
 
     def _queued_record(self, capability_id: str, *, unload: bool) -> int | None:
