@@ -449,8 +449,8 @@ Fields: `headless=True`, `allow_headless_override=False`, `allow_keep_open=False
   options, and loses it when the run that launched Chrome ends. It attaches only to a Chrome `CDPBrowser` launched
   with the same egress settings; any other Chrome on the profile fails the run with `RuntimeError`.
 - `allow_headless_override=True` adds `headless` to the tools (switching restarts Chrome); `allow_keep_open=True`
-  (needs `user_data_dir`) adds `keep_open`, which leaves Chrome running, unguarded, after the run for the next run to
-  attach to. Without them the tools' schemas leave both out.
+  (needs `user_data_dir`) adds `keep_open`, which reopens the run's page, if the egress policy allows it, in a plain
+  Chrome window with no DevTools port once the run's Chrome closes; runs on that profile fail until it is closed. Without them the tools' schemas leave both out.
 - `extra_args` adds Chrome flags after the ones `CDPBrowser` always passes; flags it sets itself, such as
   `--proxy-server`, raise `UserError`.
 - Set `chrome_sandbox=False` only where Chrome's sandbox cannot start (it exits with "No usable sandbox!").

@@ -72,10 +72,11 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
     """
 
     allow_keep_open: bool = False
-    """Let the model pass `keep_open=True` to a tool call, to leave Chrome and its tab running when the run ends.
+    """Let the model pass `keep_open=True` to a tool call, to reopen its tab's page in a plain window when the run ends.
 
-    A person can then use the browser, for example to sign in, and the next run on the same `user_data_dir` attaches to
-    it. Needs `user_data_dir`. Without this, the tools' schemas leave `keep_open` out.
+    A person can then use it, for example to sign in, and the next run on the same `user_data_dir` keeps the sign-in.
+    The window has no DevTools port, so no run controls it. Needs `user_data_dir`. Without this, the tools' schemas
+    leave `keep_open` out.
     """
 
     chrome_path: str | None = None
@@ -166,8 +167,8 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
             )
         if self.allow_keep_open and self.user_data_dir is None:
             raise UserError(
-                'allow_keep_open leaves Chrome running for a later run to attach to, which it finds through its '
-                'profile: set user_data_dir.'
+                'allow_keep_open reopens the page in a window on the profile, for a later run to keep what the user '
+                'does there: set user_data_dir.'
             )
         if self.overlay and self.headless:
             raise UserError(
