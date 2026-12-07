@@ -160,7 +160,7 @@ When the tool finishes, the run enqueues a `BackgroundToolResultPart` (from
   it as the tool's output for that pending call rather than something the user said. Text that looks
   like the frame's own tag or an application frame such as `<system>` is left in place with a note
   naming the tool as its author, so it can't close the frame early or speak as the application.
-  `ToolReturn.metadata` is discarded.
+  `ToolReturn.metadata` is kept in the follow-up part's `metadata`, which isn't sent to the model.
 - **Errors and retries:** `ModelRetry`, `ToolFailed`, `ApprovalRequired`, and `CallDeferred` are
   delivered as failed follow-ups, whether the tool raises them or a `before_tool_execute` or
   `after_tool_execute` hook does. A `ValidationError` from such a hook is delivered the same way.

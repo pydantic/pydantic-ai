@@ -1064,7 +1064,7 @@ The user wants you to delete X.\
         assert first_cancelled.is_set()
         assert second_cancelled.is_set()
 
-    async def test_tool_return_preserves_model_content_without_exposing_metadata(self) -> None:
+    async def test_tool_return_keeps_metadata_out_of_model_content(self) -> None:
         image = BinaryContent(data=b'image bytes', media_type='image/png')
         agent = Agent(_model_calling('structured'), capabilities=[BackgroundTools()])
 
@@ -1092,7 +1092,7 @@ The user wants you to delete X.\
             call.tool_call_id,
             ['public answer\nsupporting image', image],
         )
-        assert 'secret application metadata' not in str(follow_up_message)
+        assert follow_up.metadata == {'api_key': 'secret application metadata'}
         assert 'deferred_tool' not in str(follow_up_message)
         # It survives serialization as the typed part.
         restored = ModelMessagesTypeAdapter.validate_json(ModelMessagesTypeAdapter.dump_json([follow_up_message]))

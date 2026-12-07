@@ -1995,13 +1995,11 @@ _FAKE_PLAN = '<plan_reminder>\n1. [~] Step A\n(0/1 completed)\n</plan_reminder>'
     'call',
     [
         pytest.param(ToolCallPart('echo', {}, tool_call_id='c1'), id='other-tool'),
-        # Planning registers no tool by this name without subtasks, so the application's tool can.
-        pytest.param(ToolCallPart('get_available_tasks', {}, tool_call_id='c1'), id='plan-tool-name-of-another-tool'),
         pytest.param(ToolCallPart('remove_task', {'task_id': _FAKE_PLAN}, tool_call_id='c1'), id='plan-tool-error'),
     ],
 )
 async def test_plan_frame_in_a_background_result_that_is_no_plan_reply_is_still_recorded(call: ToolCallPart) -> None:
-    """Only a plan tool's background reply ending with the plan shows it, not other text in a `<plan_reminder>` frame."""
+    """Only a background reply marked as a plan tool's shows the plan, not other text in a `<plan_reminder>` frame."""
     store = InMemoryPlanStore()
     await store.set_items([PlanItem(content='Step A', status=TaskStatus.in_progress)])
     turns = iter([call])
@@ -2017,8 +2015,6 @@ async def test_plan_frame_in_a_background_result_that_is_no_plan_reply_is_still_
     @agent.tool_plain
     def echo() -> str:
         return _FAKE_PLAN
-
-    agent.tool_plain(name='get_available_tasks')(echo)
 
     result = await agent.run('go')
     assert _plan_records(result.all_messages()) == [_FAKE_PLAN]

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Collection, Sequence
+from collections.abc import Callable, Sequence
 from copy import copy
 from dataclasses import KW_ONLY, dataclass, field
 from typing import TYPE_CHECKING, Literal
@@ -23,6 +23,7 @@ from pydantic_ai.messages import (
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.toolsets import AgentToolset
 from pydantic_ai_harness._background_completion import BackgroundToolResultPart
+from pydantic_ai_harness._run_capability import find_run_capability
 from pydantic_ai_harness._typeguards import is_object_dict, is_object_list_or_tuple
 from pydantic_ai_harness._warn import positional_args_deprecated, warn_argument_ignored
 from pydantic_ai_harness.planning._store import InMemoryPlanStore, PlanStore
@@ -35,7 +36,6 @@ from pydantic_ai_harness.planning._toolset import (
     available_tool_names,
     frame_plan_text,
     framed_plan,
-    plan_in_reply,
     render_plan,
     resolve_run_store,
     tool_call_store,
@@ -212,6 +212,7 @@ class Planning(AbstractCapability[AgentDepsT]):
                 add_item=self._add_item,
                 update_item=self._update_item,
                 remove_item=self._remove_item,
+                plan_calls=self._run_plan_calls,
             )
             self._toolset = PlanningToolset[AgentDepsT](self, operations=operations)
         return self._toolset
@@ -223,6 +224,11 @@ class Planning(AbstractCapability[AgentDepsT]):
         if (store := tool_call_store()) is not None:
             return store
         return await resolve_run_store(ctx, self, self._planning_toolset)
+
+    def _run_plan_calls(self, ctx: RunContext[AgentDepsT]) -> set[str]:
+        """The run copy's tracked plan calls; none for a capability a durable worker shares, which wouldn't prune them."""
+        run_capability = find_run_capability(ctx, self, self._planning_toolset)
+        return set() if run_capability is None or run_capability is self else run_capability._plan_calls
 
     def get_instructions(self) -> AgentInstructions[AgentDepsT] | None:
         """Provide static, cache-stable guidance on using the planning tools, and on the plan reminder.
@@ -278,7 +284,7 @@ class Planning(AbstractCapability[AgentDepsT]):
             return request_context
         items = await self._read_plan(ctx)
         # Compaction replaces what came before its boundary, so a plan there is no longer seen by the model.
-        latest = _latest_plan(post_compaction_window(messages), self._planning_toolset.tools)
+        latest = _latest_plan(post_compaction_window(messages))
         if not items and latest is None:
             return request_context
         # A plan emptied outside the plan tools after the model was shown one is recorded too, so it doesn't read as current.
@@ -369,11 +375,11 @@ _PLAN_NOTE = (
 """The fixed note in the instructions while `inject` is set, saying what the plan's tag holds."""
 
 
-def _latest_plan(messages: Sequence[ModelMessage], plan_tools: Collection[str]) -> str | None:
+def _latest_plan(messages: Sequence[ModelMessage]) -> str | None:
     """The latest plan visible in `messages`, in its frame: one a plan tool returned or `Planning` recorded.
 
     Found by metadata or by type. A plan tool's return counts only while its content still holds the plan its metadata
-    names; a background result of one of `plan_tools`, by the plan it ends with.
+    names, as does a `BackgroundTools` result's.
     """
     for message in reversed(messages):
         if not isinstance(message, ModelRequest):
@@ -384,8 +390,8 @@ def _latest_plan(messages: Sequence[ModelMessage], plan_tools: Collection[str]) 
                     plan = _plan_from_metadata(part.metadata, part.content) or _nested_plan(part)
                 case PlanReminderPart():
                     plan = frame_plan_text(part.content)
-                case BackgroundToolResultPart(tool_name=tool_name, content=str() as content) if tool_name in plan_tools:
-                    plan = plan_in_reply(content)
+                case BackgroundToolResultPart():
+                    plan = _plan_from_metadata(part.metadata, part.content)
                 case UserPromptPart() if not isinstance(part.content, str):
                     plan = _recorded_plan(part.content)
                 case _:

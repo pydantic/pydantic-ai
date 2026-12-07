@@ -13,7 +13,7 @@ from pydantic import BaseModel
 
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.durable_exec import BaseDurabilityCapability
-from pydantic_ai.framing import close_tag, open_tag, register_tag, wrap
+from pydantic_ai.framing import register_tag, wrap
 from pydantic_ai.messages import ToolReturn
 from pydantic_ai.tools import AgentDepsT, RunContext, ToolFuncContext
 from pydantic_ai.toolsets import FunctionToolset, ToolsetTool
@@ -147,8 +147,7 @@ PLAN_ORIGIN = 'pydantic-ai-harness.planning.plan_reminder.v1'
 
 A plan tool's `ToolReturnPart` carries `{'origin': PLAN_ORIGIN, 'plan': <framed plan>}`. A plan `Planning` records is a
 `PlanReminderPart`; an earlier version recorded a `TextContent` with `{'origin': PLAN_ORIGIN}` instead. `Planning`
-finds the latest plan in the conversation by this metadata and that type. A plan tool run by `BackgroundTools` loses
-the metadata, so there the plan is the last frame of its typed result (`plan_in_reply`).
+finds the latest plan in the conversation by this metadata and that type, never by text.
 """
 
 _PLAN_REMINDER_TAG = register_tag('plan_reminder')
@@ -167,16 +166,6 @@ def frame_plan_text(plan: str) -> str:
     framing tag is escaped as `&lt;`.
     """
     return wrap(_PLAN_REMINDER_TAG, f'\n{plan}\n')
-
-
-def plan_in_reply(reply: str) -> str | None:
-    """The framed plan a plan tool's reply ends with, before its note: the last frame, as the frame's body is escaped.
-
-    A reply that doesn't end with the frame, such as an error echoing the model's arguments, shows no plan.
-    """
-    reply = reply.removesuffix(_MULTI_IN_PROGRESS_NOTE)
-    start = reply.rfind(open_tag(_PLAN_REMINDER_TAG))
-    return reply[start:] if start >= 0 and reply.endswith(close_tag(_PLAN_REMINDER_TAG)) else None
 
 
 class _PlanReply(str):
@@ -422,7 +411,7 @@ class PlanItemUpdate(BaseModel):
 
 @dataclass(frozen=True)
 class PlanStoreOperations(Generic[AgentDepsT]):
-    """The durable operations a `Planning` capability runs each plan store call through."""
+    """The durable operations a `Planning` capability runs each plan store call through, and its run's plan calls."""
 
     get_items: Callable[[RunContext[AgentDepsT]], Awaitable[list[PlanItem]]]
     set_items: Callable[[RunContext[AgentDepsT], list[PlanItem]], Awaitable[None]]
@@ -430,6 +419,8 @@ class PlanStoreOperations(Generic[AgentDepsT]):
     add_item: Callable[[RunContext[AgentDepsT], PlanItem], Awaitable[PlanItem]]
     update_item: Callable[[RunContext[AgentDepsT], str, PlanItemUpdate], Awaitable[PlanItem | None]]
     remove_item: Callable[[RunContext[AgentDepsT], str], Awaitable[bool]]
+    plan_calls: Callable[[RunContext[AgentDepsT]], set[str]]
+    """The ids of the run's plan tool calls that are running or replied with the plan."""
 
 
 @dataclass(frozen=True)
@@ -555,13 +546,10 @@ class PlanningToolset(FunctionToolset[AgentDepsT]):
         """
         store = await resolve_run_store(ctx, self._capability, self)
         # Tracked from the start, as a background call can change the store before its reply arrives.
-        # Only a run's own copy tracks them: it prunes them, unlike a capability a durable worker shares across runs.
-        run_capability = find_run_capability(ctx, self._capability, self)
-        if run_capability is None or run_capability is self._capability:
-            calls: set[str] = set()
-        else:
-            calls = run_capability._plan_calls  # pyright: ignore[reportPrivateUsage]
-        calls.add(call_id := ctx.tool_call_id or '')
+        call_id = ctx.tool_call_id
+        calls = set[str]() if self._operations is None else self._operations.plan_calls(ctx)
+        if call_id is not None:
+            calls.add(call_id)
         result: Any = None
         try:
             # Always the run's turn first, so two calls can't each hold the lock the other waits for.
@@ -575,7 +563,7 @@ class PlanningToolset(FunctionToolset[AgentDepsT]):
                     finally:
                         _TOOL_CALL_STORE.reset(token)
         finally:
-            if not isinstance(result, _PlanReply):
+            if call_id is not None and not isinstance(result, _PlanReply):
                 calls.discard(call_id)
         if isinstance(result, _PlanReply):
             return ToolReturn(str(result), metadata={'origin': PLAN_ORIGIN, 'plan': result.plan})
