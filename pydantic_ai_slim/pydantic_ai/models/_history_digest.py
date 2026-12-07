@@ -136,7 +136,7 @@ def part_without_application_metadata(part: _PartT) -> _PartT:
     if isinstance(part, BaseToolReturnPart):
         return replace(part, metadata=None, ui_visibility=None)
     if isinstance(part, BaseToolCallPart):
-        return replace(part, ui_visibility=None)
+        return replace(part, metadata=None, ui_visibility=None)
     if isinstance(part, UserPromptPart) and not isinstance(part.content, str):
         content = [replace(item, metadata=None) if isinstance(item, TextContent) else item for item in part.content]
         return replace(part, content=content)

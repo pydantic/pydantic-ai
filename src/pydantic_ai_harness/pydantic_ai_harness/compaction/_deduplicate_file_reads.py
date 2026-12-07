@@ -11,6 +11,7 @@ from pydantic_ai.messages import ModelMessage, ToolCallPart
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai_harness._warn import positional_args_deprecated
 from pydantic_ai_harness.compaction._context_window import DEFAULT_CONTEXT_WINDOW
+from pydantic_ai_harness.compaction._pinning import is_pinned_pair
 from pydantic_ai_harness.compaction._shared import (
     PartPosition,
     compact_with_span,
@@ -121,7 +122,7 @@ class DeduplicateFileReads(AbstractCapability[AgentDepsT]):
 
         clear_return_positions: set[PartPosition] = set()
         for pair, key in zip(pairs, keys):
-            if key is not None and latest_order[key] != pair.order:
+            if key is not None and latest_order[key] != pair.order and not is_pinned_pair(pair):
                 clear_return_positions.add(pair.return_position)
 
         if not clear_return_positions:
