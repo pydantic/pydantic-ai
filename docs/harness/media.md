@@ -58,14 +58,14 @@ Every store implements the `MediaStore` protocol (`put`, `get`, `exists`, `publi
 | `FileMediaStore(directory=...)` | A directory on disk | Local runs and tests |
 | `SqliteMediaStore(database=...)` | A SQLite database | A single-file store that travels with the data |
 | `S3MediaStore(bucket=, endpoint=, region=, ...)` | S3 or an S3-compatible bucket | Shared or production storage |
-| `MongoMediaStore(client= or db_url=, database=, ...)` | MongoDB (sha256-addressed chunking) | A MongoDB deployment; blobs larger than one BSON document |
+| `MongoMediaStore(client= or db_url=, database=, ...)` | MongoDB (SHA-256-addressed chunking) | A MongoDB deployment; blobs larger than one BSON document |
 | `PostgresMediaStore(pool, table=...)` | PostgreSQL (one `BYTEA` row per blob) | A PostgreSQL deployment; blobs up to 1 GB |
 
 `S3MediaStore` uses path-style URLs plus handrolled SigV4, so it is compatible with AWS S3, Cloudflare R2 (`region='auto'`), MinIO, and other S3-compatible providers. It uses PUT/GET/HEAD only: no multipart, lifecycle, or listing. `SqliteMediaStore` also accepts `connection=` instead of `database=` to share a `sqlite3.Connection`. On that connection, `put` commits its insert when no transaction is open and otherwise leaves the commit to you; a Python 3.12+ `autocommit=False` connection always has one open. The store's first call creates its table without committing, so inside your transaction the table lands when you commit. A connection the store opens from `database=` waits up to 30 seconds for another writer before raising `database is locked`; a `connection=` keeps whatever timeout the caller set.
 
-`MongoMediaStore` needs the `mongodb` extra (`pymongo>=4.17.0`). Pass a shared `AsyncMongoClient` as `client=`, or a connection string as `db_url=` (the store then owns the client; call `await store.aclose()` to release it). `database=` is always required. A store-owned client adds `pydantic-ai-harness` and its version to MongoDB driver metadata; a caller-supplied `client=` is left unchanged.
+`MongoMediaStore` needs the `mongodb` extra (`pymongo>=4.17.0`). Pass a shared `AsyncMongoClient` as `client=`, or a connection string as `db_url=` (the store then owns the client; call `await store.aclose()` to release it). `database=` is always required. A store-owned client adds `pydantic-ai-harness` and its version to MongoDB connection handshake metadata; a caller-supplied `client=` is left unchanged.
 
-Each blob is stored as sha256-addressed chunks in a chunk collection with one manifest document per blob (`_id = <digest>`), which keeps documents under MongoDB's 16 MiB BSON limit while preserving content-addressed deduplication. `put` takes the full payload as `bytes` and `get` reassembles all chunks in memory (there is no streaming API), verifying the reassembled bytes against the URI's sha256 (`ValueError` on missing or corrupt chunks). Writers with different `chunk_size_bytes` do not overwrite each other's chunks. The manifest holds `MediaContext.metadata` inline and is not chunked, so keep per-blob metadata small.
+Each blob is stored as SHA-256-addressed chunks in a chunk collection with one manifest document per blob (`_id = <digest>`), which keeps documents under MongoDB's 16 MiB BSON limit while preserving content-addressed deduplication. `put` takes the full payload as `bytes` and `get` reassembles all chunks in memory (there is no streaming API), verifying the reassembled bytes against the URI's SHA-256 (`ValueError` on missing or corrupt chunks). Writers with different `chunk_size_bytes` do not overwrite each other's chunks. The manifest holds `MediaContext.metadata` inline and is not chunked, so keep per-blob metadata small.
 
 ```bash
 pip/uv-add "pydantic-ai-harness[mongodb]"
@@ -73,7 +73,7 @@ pip/uv-add "pydantic-ai-harness[mongodb]"
 
 `collection=` (default `'media'`) names the manifest collection and derives the chunk collection as `<collection>_chunks`; names outside `[A-Za-z_][A-Za-z0-9_]*` are rejected. `chunk_size_bytes=` (default 8 MiB) sets the split size and is rejected below 1 byte or above 16 MiB minus 64 KiB for chunk document overhead.
 
-On its first `put` or `get`, the store issues `createIndex` for a compound `(files_id, n)` index on the chunk collection, without which reassembly is a collection scan. The connecting user therefore needs the privilege to create indexes (a restricted Atlas role may not have it), and pointing the store at an already-populated collection pays the index build on that first call.
+On its first `put` or `get`, the store creates a compound `(files_id, n)` index on the chunk collection so reassembly avoids collection scans. The connecting user needs index-creation privileges (a restricted Atlas role may not have them), and pointing the store at an already-populated collection pays the index build on that first call.
 
 ```python
 from pymongo import AsyncMongoClient
