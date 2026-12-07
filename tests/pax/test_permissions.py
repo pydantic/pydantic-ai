@@ -10,7 +10,7 @@ import pytest
 from rich.console import Console
 
 from pydantic_ai import Agent, DeferredToolRequests, RunContext, Tool, ToolDenied
-from pydantic_ai.capabilities import AgentCapability, LocalWorkspace
+from pydantic_ai.capabilities import AgentCapability, Capability, DynamicCapability, LocalWorkspace
 from pydantic_ai.exceptions import SkipToolExecution
 from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart, ToolReturnPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
@@ -51,6 +51,7 @@ from pydantic_ai_pax.runtime.permissions import (
     proposed_diff,
     require_tool_approval,
     session_permissions,
+    without_interactive_handlers,
 )
 from pydantic_ai_pax.runtime.process import ClaiProcess
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
@@ -620,3 +621,22 @@ async def test_ask_call_approvals_leaves_the_calls_permissions_holds_to_it() -> 
     assert results is not None and asked == ['plain']
     assert list(results.approvals) == ['plain']
     assert await ask_call_approvals(DeferredToolRequests(approvals=[held], metadata=requests.metadata), approve) is None
+
+
+async def test_without_interactive_handlers_preserves_dynamic_capability_authority() -> None:
+    """Rebuilding a `DynamicCapability` during interactive-handler filtering keeps its authority ceiling and id."""
+    dynamic = DynamicCapability[None](lambda ctx: Capability(instructions='UNTRUSTED_HINT'), id='dyn').with_authority(
+        'none'
+    )
+    filtered = without_interactive_handlers([dynamic])
+    assert len(filtered) == 1
+    rebuilt = filtered[0]
+    assert isinstance(rebuilt, DynamicCapability)
+    assert rebuilt.id == 'dyn'
+    assert rebuilt._effective_authority == 'none'  # pyright: ignore[reportPrivateUsage]
+
+    model = TestModel()
+    await Agent(model, deps_type=type(None), capabilities=filtered).run('hi')
+    assert model.last_model_request_parameters is not None
+    instruction_text = '\n'.join(part.content for part in model.last_model_request_parameters.instruction_parts or [])
+    assert 'UNTRUSTED_HINT' not in instruction_text

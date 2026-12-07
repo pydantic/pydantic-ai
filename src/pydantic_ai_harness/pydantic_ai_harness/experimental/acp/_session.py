@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Hashable, Sequence
+from collections.abc import Awaitable, Callable, Hashable, Sequence
 from dataclasses import dataclass, field
 from typing import Generic, Protocol, TypeAlias
 
@@ -14,10 +14,14 @@ from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.messages import ModelMessage
 from pydantic_ai.tools import AgentDepsT
 from pydantic_ai.toolsets import AbstractToolset
+from pydantic_ai.usage import RunUsage
 from pydantic_ai.workspaces import WorkspaceBackend, WorkspaceRef
 
 # A single MCP server configuration, in any of the transports ACP carries.
 McpServer: TypeAlias = schema.HttpMcpServer | schema.SseMcpServer | schema.AcpMcpServer | schema.McpServerStdio
+
+# Sync or async callback building a `schema.UsageUpdate` after each completed ACP turn.
+UsageUpdateFunc: TypeAlias = Callable[[str, RunUsage], schema.UsageUpdate | None | Awaitable[schema.UsageUpdate | None]]
 
 # MCP server configuration list, as carried by ACP session methods (matches `acp.Agent`).
 McpServers: TypeAlias = list[McpServer] | None
@@ -37,6 +41,19 @@ SessionUpdate: TypeAlias = (
     | schema.SessionInfoUpdate
     | schema.UsageUpdate
 )
+
+
+@dataclass(frozen=True, kw_only=True)
+class ACPCommand:
+    """A slash command advertised via `availableCommandsUpdate` and dispatched in `prompt`.
+
+    `handler` is an async callable receiving `(session_id, text)`, where `text` is the full prompt text
+    (e.g. `'/ping world'`), and returning the response text (or an empty string for no output).
+    """
+
+    name: str
+    description: str
+    handler: Callable[[str, str], Awaitable[str]]
 
 
 @dataclass(frozen=True, kw_only=True)

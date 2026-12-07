@@ -30,8 +30,8 @@ with a default that contributes nothing, and a plugin overrides only what it
 needs. `get_capabilities` for tools, instructions, and agent-run hooks (a `Hooks`
 capability, or `@on_event` on your own capability); `get_commands` for
 `/commands`; `render` and `render_task` for custom output; `get_status_segments`, `get_spinners`,
-`get_model_providers`, and `get_side_panels` (pages the web UI shows beside the
-chat); `configure` for a settings menu; `on_session_start`,
+`get_model_providers`, `get_side_panels` (pages the web UI shows beside the
+chat), and `get_acp_surface` (transport-scoped contributions to `pax acp`); `configure` for a settings menu; `on_session_start`,
 `on_session_end`, `on_turn_start`, `on_turn_end`, `on_conversation_changed`, `on_conversation_deleted`, `on_command_end`, `on_plugin_load_failed`, `on_task_progress`, `on_fork_end`, and `on_install_progress` for Pax's own moments;
 `prepare` for async reads the `get_*` methods depend on. The
 settings model is the class's type parameter (`Plugin[Settings]`), validated into
@@ -138,6 +138,10 @@ Plugins load and unload while Pax runs. The rules that make that safe:
   `LiveSession`/`LiveSessions` protocols are public: `PLUGINS.md`'s "Several live
   sessions" is their contract, with the six rules every plugin follows. Change them
   as public API, and update that section in the same PR.
+- **`pax acp` loads plugins once more at launch.** ACP fixes its surface at
+  `initialize`, so `open_acp_agent` loads them as a brief session rooted at the
+  launch folder, reads `get_acp_surface()`, and closes it before serving, with the
+  usual `on_session_start`/`on_session_end` pair; each ACP session then loads its own.
 - **A process holds many live sessions; a conversation is live in one.**
   `ClaiProcess.live` (`runtime/live_runtimes.py`) is `host.live`. `create_shell`
   adds each `SessionRuntime` and `SessionRuntime.close` removes it; close a

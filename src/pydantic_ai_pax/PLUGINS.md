@@ -2910,6 +2910,7 @@ contributes nothing:
 | `get_spinners()` | working animations offered by `/spinner` |
 | `get_model_providers()` | `PREFIX:NAME` models Pax can run |
 | `get_side_panels()` | pages the web UI shows beside the conversation |
+| `get_acp_surface()` | prompt capabilities, tool presentation, models, commands, and usage updates for `pax acp` |
 | `configure()` | the settings menu `/plugins` opens |
 | `on_session_start` / `on_session_end` / `on_turn_start` / `on_turn_end` / `on_conversation_changed` / `on_conversation_deleted` / `on_command_end` / `on_plugin_load_failed` / `on_task_progress` / `on_fork_end` / `on_install_progress` | handlers for Pax's own moments |
 
@@ -4100,6 +4101,43 @@ class Docs(Plugin):
         return (lambda: StatusLink(text='docs', url='https://pydantic.dev/docs/ai/'),)
 ```
 
+### Contribute to the ACP surface: `get_acp_surface()`
+
+Return an `ACPSurface` to describe how a plugin's tools, models, prompt capabilities, commands, or
+usage updates appear in `pax acp`. ACP fixes these at `initialize`, before any session opens, so
+`open_acp_agent` reads them from a brief launch session of your plugins (rooted at the folder `pax acp`
+started in, with the usual `on_session_start`/`on_session_end` pair, and closed before serving). It
+composes those surfaces in load order with Pax's `acp.*` settings and validates the result:
+
+- `tool_presenter`s chain in load order ahead of `default_coding_presenter`.
+- `prompt_capabilities`: explicit `acp.prompt.*` user overrides win; unset keys are OR-merged
+  field-by-field across defaults and every loaded plugin's surface.
+- `models`: an explicit `acp.models` user setting wins; otherwise the first non-`None` plugin
+  `models` list wins.
+- `commands`: concatenated in load order across every loaded plugin's surface (duplicate command
+  names fail loudly at launch). Only commands listed in `ACPSurface.commands` (not terminal
+  `get_commands()`) are advertised via `availableCommandsUpdate`; each runs on the invoking session's
+  own plugin.
+- `usage`: the first non-`None` value of the session's own plugins wins and receives the turn's full
+  `RunUsage`; it may be async and return `None` to send no update.
+
+Keep `tool_presenter` free of per-session state: it comes from the launch-scoped load.
+
+```python
+from acp import schema
+
+from pydantic_ai_harness.experimental.acp import ToolCallPresentation
+from pydantic_ai_pax.plugins import ACPSurface, Plugin
+
+
+class CustomACP(Plugin):
+    def get_acp_surface(self) -> ACPSurface:
+        return ACPSurface(
+            prompt_capabilities=schema.PromptCapabilities(image=True),
+            tool_presenter=lambda call: ToolCallPresentation(kind='search') if call.tool_name == 'lookup' else None,
+        )
+```
+
 ### Show a page beside the conversation: `get_side_panels()`
 
 The [web UI](#web-this-session-in-your-browser) shows each `SidePanel` as a button at the top
@@ -4963,3 +5001,36 @@ plugins never load. Each plugin gets `session_start` when the context opens and
 `session_end` when it closes, with reason `error` if the block raised. No turn hooks
 fire, no `/commands` run, and nothing renders: the host runs the agent. See
 [The stock agent in your own code](docs/reference.md#the-stock-agent-in-your-own-code).
+
+## Serving over ACP
+
+`pax acp` loads the user's enabled saved plugins, drop-in plugins, and `-x` / `--plugin`
+launches using the same `SessionPlugins` loader as the shell, excluding `ask_user` and
+`project_hooks`, without reading project `.pax/settings.json` (each ACP session opens a folder of its own).
+`coder`'s `sub_agents` is overridden to `false` unless the user-only `acp.sub_agents`
+setting is `true`. Pass `--stock` to opt out to `open_stock_agent` alone.
+
+What applies under `pax acp`:
+
+- `prepare()`, `get_capabilities()` (tools, instructions, agent-run hooks, and workspaces;
+  a plugin-supplied workspace is preserved instead of replaced by a local workspace), and
+  `get_model_providers()`
+- Loaded per ACP session with `host.workspace` set to the folder the client opened
+  (`session.cwd`): `on_session_start` fires when the session opens (once for process-scoped
+  plugins) and `on_session_end` fires on `session/close` or when the ACP server stops
+
+What does not apply under `pax acp`:
+
+- `ask_user` (skipped before loading), plus any plugin `ApprovalHandler` or `AskUser` capability
+  (such as `web`'s, including wrapped, combined, or per-run callable capabilities), which are stripped
+  so held writes and commands always reach the ACP client and `ask_user_question` cannot hang without
+  a terminal or browser
+- `get_commands()`, `render()`, `get_status_segments()`, `get_spinners()`, `get_side_panels()`,
+  and `configure()`
+- Shell-owned moments (`on_turn_start`, `on_turn_end`, `on_conversation_changed`,
+  `on_command_end`, `on_task_progress`, `on_fork_end`, `on_install_progress`), so plugins
+  that rely on them (such as `hooks`'s turn hooks, `persistence`, and `notifications`) are inert
+- Project `.pax/settings.json` declarations and overrides, including previously approved `project_hooks`
+  (skipped before loading and rejected via `-x project_hooks`)
+
+See [Serving it over ACP](docs/reference.md#serving-it-over-acp).

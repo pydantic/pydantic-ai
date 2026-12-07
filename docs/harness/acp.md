@@ -222,6 +222,30 @@ run_acp_stdio_sync(agent, models=['{{ anthropic:medium }}', '{{ anthropic:large 
 
 A model id is any string a Pydantic AI model accepts, so models not listed in `KnownModelName` work too. Pass `models='all'` to offer every model `KnownModelName` lists. To advertise ids `infer_model` does not understand (OAuth or subscription models), pass `model_resolver` to map the selected id to a prebuilt `Model`.
 
+## Slash commands
+
+Pass `commands` (each an `ACPCommand(name, description, handler)`, where `handler(session_id, text)` returns the reply text) to advertise slash commands to the client via `available_commands_update` when a session opens and dispatch matching `/name ...` prompts before invoking the model:
+
+```python
+from pydantic_ai_harness.experimental.acp import ACPCommand, run_acp_stdio_sync
+
+
+async def ping(_session_id: str, _text: str) -> str:
+    return 'pong'
+
+
+run_acp_stdio_sync(
+    agent,
+    commands=[ACPCommand(name='ping', description='Check connection', handler=ping)],
+)
+```
+
+If you construct `PydanticAIACPAgent` directly and serve it with `acp.run_agent(...)`, call `await adapter.close()` when the connection ends so background `available_commands_update` tasks for unclosed sessions are drained (`run_acp_stdio` calls it for you).
+
+## Token usage
+
+Each completed turn reports its token counts (input/output/total, plus cached tokens) on the ACP `PromptResponse`, summed across any approval pauses. Pass `usage_update=(session_id, usage) -> schema.UsageUpdate | None` to also stream a `usage_update` session update (for example, context-window occupancy) after each completed turn. Both are UNSTABLE ACP fields, so clients that don't support them simply ignore them.
+
 ## Cancellation and limitations
 
 - **Cancellation.** `session/cancel` and `session/close` cancel the in-flight turn; close waits for it to unwind before returning. Cooperative async tools stop promptly. A synchronous tool already running in a worker thread cannot be force-stopped, so prefer async tools for cancellation-sensitive work.
@@ -230,7 +254,6 @@ A model id is any string a Pydantic AI model accepts, so models not listed in `K
 - **Overwrite diffs.** `write_file` renders an overwrite as if creating a new file, so the diff understates what it replaced.
 - **Live terminal panes.** `acp_terminal` returns a command's captured output; it does not embed a live terminal pane in the tool call.
 - **Images.** Prompt image blocks are off by default and must be enabled via `prompt_capabilities` with a model that accepts them.
-- **Slash commands.** The adapter does not yet advertise any commands, so no slash commands appear in the client.
 
 ## API
 
@@ -250,6 +273,8 @@ run_acp_stdio(            # async; serve until the client disconnects
     models=None,              # models offered as the `model` config option ('all' for every `KnownModelName`)
     model_resolver=None,      # maps an advertised model id to the Model used for the run
     usage_limits=None,        # no request limit by default; pass UsageLimits(...) to set ceilings
+    commands=(),              # slash commands advertised via available_commands_update and dispatched in prompt()
+    usage_update=None,        # optional (session_id, usage) -> UsageUpdate | None builder emitted after each turn
 )
 
 run_acp_stdio_sync(...)   # synchronous wrapper, same arguments
@@ -257,7 +282,7 @@ run_acp_stdio_sync(...)   # synchronous wrapper, same arguments
 PydanticAIACPAgent(agent, *, ...)  # the ACP agent object, to embed in a custom server
 ```
 
-The module also exports the session types (`ACPSession`, `ACPSessionConfig`, `McpServer`), the store types (`SessionStore`, `StoredSession`, `InMemorySessionStore`), the client toolsets (`ACPFileSystemToolset`, `ACPTerminalToolset`, `acp_filesystem`, `acp_terminal`), the permission types (`ToolCallPermission`, `default_permission_scope`), and the presentation helpers (`ToolCallPresentation`, `chain_presenters`, `default_coding_presenter`).
+The module also exports the command type (`ACPCommand`), the session types (`ACPSession`, `ACPSessionConfig`, `McpServer`), the store types (`SessionStore`, `StoredSession`, `InMemorySessionStore`), the client toolsets (`ACPFileSystemToolset`, `ACPTerminalToolset`, `acp_filesystem`, `acp_terminal`), the permission types (`ToolCallPermission`, `default_permission_scope`), and the presentation helpers (`ToolCallPresentation`, `ToolCallPresenter`, `chain_presenters`, `default_coding_presenter`).
 
 Source: [`pydantic_ai_harness/experimental/acp/`](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_ai_harness/pydantic_ai_harness/experimental/acp/).
 

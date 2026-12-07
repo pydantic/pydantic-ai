@@ -17,7 +17,7 @@ from pydantic_ai.usage import UsageLimits
 from pydantic_ai_harness.experimental.acp._adapter import DEFAULT_VERSION, PydanticAIACPAgent
 from pydantic_ai_harness.experimental.acp._permission import PermissionPolicy
 from pydantic_ai_harness.experimental.acp._presentation import ToolCallPresenter
-from pydantic_ai_harness.experimental.acp._session import SessionConfigFunc
+from pydantic_ai_harness.experimental.acp._session import ACPCommand, SessionConfigFunc, UsageUpdateFunc
 from pydantic_ai_harness.experimental.acp._store import SessionStore
 
 
@@ -36,6 +36,8 @@ async def run_acp_stdio(
     models: Sequence[KnownModelName | str] | Literal['all'] | None = None,
     model_resolver: Callable[[str], Model | str] | None = None,
     usage_limits: UsageLimits | None = None,
+    commands: Sequence[ACPCommand] = (),
+    usage_update: UsageUpdateFunc | None = None,
 ) -> None:
     """Serve `agent` as an ACP agent over stdin/stdout until the client disconnects.
 
@@ -59,6 +61,9 @@ async def run_acp_stdio(
         model_resolver: Maps an advertised model id to the `Model` (or model string) used for the run.
         usage_limits: Per-run request/token ceilings applied to every agent run. By default, no
             request limit is applied.
+        commands: Slash commands advertised via `availableCommandsUpdate` and dispatched in `prompt()`.
+        usage_update: Optional `(session_id, usage) -> UsageUpdate | None` builder emitted after each
+            completed turn as a `usage_update` session update.
     """
     adapter = PydanticAIACPAgent(
         agent,
@@ -74,10 +79,15 @@ async def run_acp_stdio(
         models=models,
         model_resolver=model_resolver,
         usage_limits=usage_limits,
+        commands=commands,
+        usage_update=usage_update,
     )
     # `session/close` is still UNSTABLE in the ACP SDK, and the SDK's router rejects unstable
     # methods with `method_not_found` unless this flag is set. Keep enabled until close stabilizes.
-    await acp.run_agent(adapter, use_unstable_protocol=True)
+    try:
+        await acp.run_agent(adapter, use_unstable_protocol=True)
+    finally:
+        await adapter.close()
 
 
 def run_acp_stdio_sync(
@@ -95,6 +105,8 @@ def run_acp_stdio_sync(
     models: Sequence[KnownModelName | str] | Literal['all'] | None = None,
     model_resolver: Callable[[str], Model | str] | None = None,
     usage_limits: UsageLimits | None = None,
+    commands: Sequence[ACPCommand] = (),
+    usage_update: UsageUpdateFunc | None = None,
 ) -> None:
     """Synchronous wrapper around [`run_acp_stdio`][pydantic_ai_harness.experimental.acp.run_acp_stdio].
 
@@ -115,5 +127,7 @@ def run_acp_stdio_sync(
             models=models,
             model_resolver=model_resolver,
             usage_limits=usage_limits,
+            commands=commands,
+            usage_update=usage_update,
         )
     )

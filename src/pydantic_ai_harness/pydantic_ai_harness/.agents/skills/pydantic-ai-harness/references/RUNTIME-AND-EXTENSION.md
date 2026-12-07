@@ -733,13 +733,17 @@ Gotchas: root tools at `session.cwd` through `session_config`, not a static `Fil
 `acp_terminal(session)` return editor-backed tools, or `None` when the client does not offer them, so use
 `acp_filesystem(session) or FileSystem[None]()`. If a client sends MCP servers and there is no
 `session_config` to connect them, the session is rejected. Prompt content is text-only unless you pass
-`prompt_capabilities`. `models=[...]` exposes a model picker. Use async `run_acp_stdio` inside a running
-loop. Silence the warning with `warnings.filterwarnings('ignore', category=HarnessExperimentalWarning)`
-(importing `pydantic_ai_harness.experimental` itself does not warn).
+`prompt_capabilities`. `models=[...]` exposes a model picker. `commands=[ACPCommand(...)]` advertises slash
+commands via `available_commands_update` and dispatches matching `/name` prompts before calling the model.
+`usage_update=(session_id, usage) -> schema.UsageUpdate | None` streams context-window/usage updates after
+each completed turn. Use async `run_acp_stdio` inside a running loop. Silence the warning with
+`warnings.filterwarnings('ignore', category=HarnessExperimentalWarning)` (importing
+`pydantic_ai_harness.experimental` itself does not warn).
 
-For a ready-made coding agent over ACP, Pax's `pax acp` (or `uvx pydantic-ai-pax acp`) serves its stock
-agent through this adapter, each session rooted at the folder the client opens and every file write and
-command sent to the client for approval.
+For a ready-made coding agent over ACP, Pax's `pax acp` (or `uvx pydantic-ai-pax acp`) serves Pax through
+this adapter with the user's loaded plugins (excluding `ask_user` and `web`; pass `--stock` for the stock
+agent alone), each session rooted at the folder the client opens and tool approval governed by
+`acp.approval` (default `read-only`, where every file write and shell command asks the client first).
 
 ## GitHub Agentic Workflows
 

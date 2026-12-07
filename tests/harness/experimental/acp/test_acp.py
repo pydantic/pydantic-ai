@@ -2733,3 +2733,153 @@ class TestWorkspaceRooting:
         # The event reached a listener at all, which it only can when its emitter has an owner.
         assert [event.path for event in seen] == ['note.txt']
         assert all(event.capability_id is not None for event in seen)
+
+
+class TestCommandsAndUsageUpdate:
+    async def test_commands_advertise_dispatch_and_cancel_and_usage_update_emits(self, tmp_path: Path) -> None:
+        from pydantic_ai_harness.experimental.acp import ACPCommand
+
+        started = asyncio.Event()
+        cancelled = asyncio.Event()
+
+        async def slow(_session_id: str, _text: str) -> str:
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                cancelled.set()
+                raise
+            return 'never'  # pragma: no cover
+
+        seen_usage: list[RunUsage] = []
+
+        def build_usage(_session_id: str, usage: RunUsage) -> schema.UsageUpdate:
+            seen_usage.append(usage)
+            return schema.UsageUpdate(session_update='usage_update', used=usage.input_tokens, size=100_000)
+
+        async def echo(session_id: str, text: str) -> str:
+            return f'got {session_id}: {text}'
+
+        store = InMemorySessionStore()
+        adapter: PydanticAIACPAgent[None, str] = PydanticAIACPAgent(
+            Agent(TestModel(custom_output_text='hello')),
+            session_store=store,
+            commands=(
+                ACPCommand(name='echo', description='Echo text', handler=echo),
+                ACPCommand(name='slow', description='Wait', handler=slow),
+            ),
+            usage_update=build_usage,
+        )
+        client = FakeClient()
+        adapter.on_connect(client)
+        await adapter.initialize(protocol_version=1)
+        session = await adapter.new_session(cwd=str(tmp_path))
+
+        echo_resp = await adapter.prompt(prompt=[acp.text_block('/echo hi')], session_id=session.session_id)
+        assert echo_resp.stop_reason == 'end_turn'
+        cmd_updates = [u for u in client.updates if isinstance(u, schema.AvailableCommandsUpdate)]
+        assert len(cmd_updates) == 1
+        assert [(c.name, c.description) for c in cmd_updates[0].available_commands] == [
+            ('echo', 'Echo text'),
+            ('slow', 'Wait'),
+        ]
+        assert any(
+            isinstance(u, schema.AgentMessageChunk)
+            and isinstance(u.content, schema.TextContentBlock)
+            and u.content.text == f'got {session.session_id}: /echo hi'
+            for u in client.updates
+        )
+
+        slow_task = asyncio.create_task(adapter.prompt(prompt=[acp.text_block('/slow')], session_id=session.session_id))
+        await started.wait()
+        await adapter.cancel(session_id=session.session_id)
+        slow_resp = await slow_task
+        assert cancelled.is_set()
+        assert slow_resp.stop_reason == 'cancelled'
+
+        turn_resp = await adapter.prompt(prompt=[acp.text_block('normal')], session_id=session.session_id)
+        assert turn_resp.stop_reason == 'end_turn'
+        assert len(seen_usage) == 1
+        assert seen_usage[0].requests == 1
+        usage_updates = [u for u in client.updates if isinstance(u, schema.UsageUpdate)]
+        assert len(usage_updates) == 1
+        assert usage_updates[0].size == 100_000
+
+        reloaded_client = FakeClient()
+        reloaded: PydanticAIACPAgent[None, str] = PydanticAIACPAgent(
+            Agent(TestModel(custom_output_text='hello')),
+            session_store=store,
+            commands=(ACPCommand(name='echo', description='Echo text', handler=echo),),
+        )
+        reloaded.on_connect(reloaded_client)
+        await reloaded.initialize(protocol_version=1)
+        await reloaded.load_session(cwd=str(tmp_path), session_id=session.session_id)
+        await reloaded.close()
+        await adapter.close()
+        assert any(
+            isinstance(u, schema.UserMessageChunk)
+            and isinstance(u.content, schema.TextContentBlock)
+            and u.content.text == '/echo hi'
+            for u in reloaded_client.updates
+        )
+        assert any(
+            isinstance(u, schema.AgentMessageChunk)
+            and isinstance(u.content, schema.TextContentBlock)
+            and u.content.text == f'got {session.session_id}: /echo hi'
+            for u in reloaded_client.updates
+        )
+
+    async def test_command_without_output_persists_only_the_prompt(self, tmp_path: Path) -> None:
+        from pydantic_ai_harness.experimental.acp import ACPCommand
+
+        async def quiet(_session_id: str, _text: str) -> str:
+            return ''
+
+        store = InMemorySessionStore()
+        adapter: PydanticAIACPAgent[None, str] = PydanticAIACPAgent(
+            Agent(TestModel(custom_output_text='hello')),
+            session_store=store,
+            commands=(ACPCommand(name='quiet', description='No output', handler=quiet),),
+        )
+        client = FakeClient()
+        adapter.on_connect(client)
+        await adapter.initialize(protocol_version=1)
+        session = await adapter.new_session(cwd=str(tmp_path))
+        response = await adapter.prompt(prompt=[acp.text_block('/quiet')], session_id=session.session_id)
+        await adapter.close()
+
+        assert response.stop_reason == 'end_turn'
+        assert not any(isinstance(u, schema.AgentMessageChunk) for u in client.updates)
+        stored = await store.load(session.session_id)
+        assert stored is not None
+        assert [type(u) for u in stored.updates] == [schema.UserMessageChunk]
+
+    async def test_close_drains_available_commands_task_without_close_session(self, tmp_path: Path) -> None:
+        from pydantic_ai_harness.experimental.acp import ACPCommand
+
+        async def ping(_session_id: str, _text: str) -> str:  # pragma: no cover
+            return 'pong'
+
+        before = set(asyncio.all_tasks())
+        adapter: PydanticAIACPAgent[None, str] = PydanticAIACPAgent(
+            Agent(TestModel(custom_output_text='hello')),
+            commands=(ACPCommand(name='ping', description='Ping', handler=ping),),
+        )
+        adapter.on_connect(FakeClient())
+        await adapter.initialize(protocol_version=1)
+        await adapter.new_session(cwd=str(tmp_path))
+        await adapter.close()
+        assert set(asyncio.all_tasks()) <= before
+
+    @pytest.mark.parametrize('names', [('',), ('/ping',), ('two words',), ('ping', 'ping')])
+    def test_invalid_or_duplicate_command_names_rejected(self, names: tuple[str, ...]) -> None:
+        from pydantic_ai_harness.experimental.acp import ACPCommand
+
+        async def _noop(_session_id: str, _text: str) -> str:  # pragma: no cover
+            return ''
+
+        with pytest.raises(ValueError):
+            PydanticAIACPAgent(
+                Agent(TestModel()),
+                commands=[ACPCommand(name=name, description='desc', handler=_noop) for name in names],
+            )
