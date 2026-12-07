@@ -371,9 +371,7 @@ async def test_agent_with_compaction_skips_compaction_plugin_in_headless(
         pytest.param(
             [FallbackCompaction([SlidingWindowCompaction()])], frozenset({_COMPACTION_FACTORY}), id='fallback'
         ),
-        pytest.param(
-            [RelevanceCompaction(TestModel(), max_tokens=1000)], frozenset({_COMPACTION_FACTORY}), id='relevance'
-        ),
+        pytest.param([RelevanceCompaction(TestModel())], frozenset({_COMPACTION_FACTORY}), id='relevance'),
         pytest.param(
             [CombinedCapability([SlidingWindowCompaction()])],
             frozenset({_COMPACTION_FACTORY}),
