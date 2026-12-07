@@ -17,6 +17,7 @@ import pydantic_core
 from anyio.streams.memory import MemoryObjectReceiveStream, MemoryObjectSendStream
 from pydantic import ValidationError
 
+from pydantic_ai._run_context import find_durability
 from pydantic_ai.capabilities import (
     AbstractCapability,
     AgentNode,
@@ -445,6 +446,7 @@ class BackgroundTools(AbstractCapability[AgentDepsT]):
         task_id = call.tool_call_id
         tool_name = call.tool_name
         dispatched = (ctx.run_step, _position_in_response(ctx, call))
+        durability = find_durability(ctx.root_capability)
 
         def failure(error: _SignalledError, *, retry: Exception | None = None) -> _Completion:
             result = _format_background_failure(tool_name, task_id, error)
@@ -458,7 +460,12 @@ class BackgroundTools(AbstractCapability[AgentDepsT]):
                 # Set inside the task, so only this call's own handler chain sees it.
                 _backgrounded_call.set(call)
                 try:
-                    result = await handler(args)
+                    # In a durable run, the call's units are scoped to it, so they keep their results on recovery.
+                    result = await (
+                        durability.run_tool_call_concurrently(ctx, lambda: handler(args))
+                        if durability is not None
+                        else handler(args)
+                    )
                 except ToolRetryError as exc:
                     # Core charged the tool body's `ModelRetry` to the issuing step, whose count the next step may
                     # already have carried over. `_settle` charges it on delivery instead, so it counts exactly once.
