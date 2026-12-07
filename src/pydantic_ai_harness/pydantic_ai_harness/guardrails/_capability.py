@@ -32,7 +32,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import KW_ONLY, dataclass, field, replace
-from typing import TYPE_CHECKING, Any, assert_never
+from typing import TYPE_CHECKING, Any, TypeAlias, assert_never
 
 import anyio
 
@@ -67,7 +67,11 @@ from pydantic_ai_harness.guardrails._shared import (
 if TYPE_CHECKING:
     from pydantic_ai.models import ModelRequestContext
     from pydantic_ai.output import OutputContext
+    from pydantic_ai_harness.sub_agents._parent_message import ParentMessagePart
 
+
+_PromptPart: TypeAlias = 'UserPromptPart | ParentMessagePart'
+"""What an input guard screens as the prompt: the user's, or a sub-agent's task from the delegating agent."""
 
 _DEFAULT_INPUT_BLOCK_MESSAGE = 'Request blocked by input guardrail.'
 _DEFAULT_OUTPUT_BLOCK_MESSAGE = 'Output blocked by output guardrail.'
@@ -111,7 +115,7 @@ def _require_prompt_text(replacement: object, position: int) -> str:
 
 def _find_prompt_part(
     ctx: RunContext[AgentDepsT], messages: Sequence[ModelMessage]
-) -> tuple[list[UserPromptPart], UserPromptPart | None]:
+) -> tuple[list[_PromptPart], _PromptPart | None]:
     """The user's prompt for this run as it appears in this request, and its history original if separate.
 
     The parts are usually one. The original is set only when it is a different object from the
@@ -157,7 +161,7 @@ def _find_prompt_part(
     return _latest_prompt_parts(messages, skip_harness_data=skip_harness_data), None
 
 
-def _find_copies(prompt: UserPromptPart, parts: Sequence[object]) -> list[UserPromptPart]:
+def _find_copies(prompt: _PromptPart, parts: Sequence[object]) -> list[_PromptPart]:
     """The copies of `prompt` among `parts`, told apart by their timestamp, or none.
 
     A copy made with `dataclasses.replace` keeps the prompt's timestamp, even when its text was
@@ -167,7 +171,7 @@ def _find_copies(prompt: UserPromptPart, parts: Sequence[object]) -> list[UserPr
     each; a changed copy beside them is not, as the guard did not screen its text. When none of
     them has the prompt's text, the copy cannot be told apart.
     """
-    candidates = [part for part in parts if isinstance(part, UserPromptPart) and part.timestamp == prompt.timestamp]
+    candidates = [part for part in parts if isinstance(part, type(prompt)) and part.timestamp == prompt.timestamp]
     same_text = [part for part in candidates if part.content == prompt.content]
     if same_text:
         return same_text
@@ -190,7 +194,14 @@ def _history_prompt_parts(ctx: RunContext[AgentDepsT]) -> int:
     )
 
 
-def _latest_prompt_parts(messages: Sequence[ModelMessage], *, skip_harness_data: bool) -> list[UserPromptPart]:
+def _parent_message_type() -> type[ParentMessagePart]:
+    # Imported here: `sub_agents` imports this module's package while it loads.
+    from pydantic_ai_harness.sub_agents._parent_message import ParentMessagePart
+
+    return ParentMessagePart
+
+
+def _latest_prompt_parts(messages: Sequence[ModelMessage], *, skip_harness_data: bool) -> list[_PromptPart]:
     """The most recent `UserPromptPart` in `messages`, as a list of at most one.
 
     `skip_harness_data` is set only for a run without a prompt of its own. `ctx.prompt` is always
@@ -206,6 +217,10 @@ def _latest_prompt_parts(messages: Sequence[ModelMessage], *, skip_harness_data:
                 skip_harness_data and (is_task_report(part) or is_peer_message(part))
             ):
                 return [part]
+            # A sub-agent's task is stored as the delegating agent's message, not as user text, so a run resuming
+            # from its history without a prompt screens that, as it screened the task as a prompt before.
+            if skip_harness_data and isinstance(part, _parent_message_type()):
+                return [part]
     return []
 
 
@@ -220,7 +235,7 @@ def _prompt_text(content: str | Sequence[UserContent]) -> str:
     return content if isinstance(content, str) else str(content)
 
 
-def _replace_prompt(part: UserPromptPart, new_content: str) -> None:
+def _replace_prompt(part: _PromptPart, new_content: str) -> None:
     """Rewrite the user prompt `part` to `new_content`.
 
     A multimodal prompt is refused rather than rewritten. Its `content` is a
@@ -340,8 +355,8 @@ class InputGuardrail(AbstractCapability[AgentDepsT]):
     async def _run_guard(
         self,
         ctx: RunContext[AgentDepsT],
-        parts: Sequence[UserPromptPart],
-        original: UserPromptPart | None,
+        parts: Sequence[_PromptPart],
+        original: _PromptPart | None,
         prompt: str,
         *,
         prompt_parts: int,
@@ -419,7 +434,7 @@ class InputGuardrail(AbstractCapability[AgentDepsT]):
         guards = as_guards(self.guard, capability='InputGuardrail')
         return await record_verdict(evaluate_all(guards, ctx, prompt, check_replacement=_require_prompt_text))
 
-    async def _history_replacement(self, ctx: RunContext[AgentDepsT], original: UserPromptPart) -> str | None:
+    async def _history_replacement(self, ctx: RunContext[AgentDepsT], original: _PromptPart) -> str | None:
         """The redaction of the history's `original` of a prompt the model was sent a changed copy of.
 
         The history is what later requests in the run, and any stored conversation, replay, so a

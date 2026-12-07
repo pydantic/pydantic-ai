@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, TypeAlias
 
@@ -114,15 +114,16 @@ class DelegatedTask(AbstractCapability[Any]):
         prompt = next(part for part in request.parts if isinstance(part, UserPromptPart))
         assert isinstance(prompt.content, str), 'the run started from a text prompt'
         # In history, and in the request about to be sent, which an earlier hook may have given a copy of it.
-        _replace_part(prompt, self._delivered(prompt.content, prompt), [*ctx.messages, *request_context.messages])
+        _replace_part(prompt, self._delivered, [*ctx.messages, *request_context.messages])
         return request_context
 
     def _delivers(self) -> bool:
         """Whether the run starts from a prompt that the sub-agent reads as something other than its user's."""
         return self.prompt is not None and (self.task_authority == 'none' or self.instructions is not None)
 
-    def _delivered(self, task: str, prompt: UserPromptPart) -> Sequence[ModelRequestPart]:
-        """The parts the sub-agent reads in place of `prompt`, which holds `task`."""
+    def _delivered(self, prompt: UserPromptPart) -> Sequence[ModelRequestPart]:
+        """The parts the sub-agent reads in place of `prompt`, the run's prompt or a copy an earlier hook made of it."""
+        task = prompt.content if isinstance(prompt.content, str) else ''.join(map(str, prompt.content))
         if self.task_authority == 'user':
             # The instructions of a created agent can't carry the user's authority any more than the operator's.
             assert self.instructions is not None
@@ -130,11 +131,17 @@ class DelegatedTask(AbstractCapability[Any]):
         return [parent_message(task if self.instructions is None else f'{self.instructions}\n\n{task}')]
 
 
-def _replace_part(old: ModelRequestPart, new: Sequence[ModelRequestPart], messages: Sequence[ModelMessage]) -> None:
-    """Put `new` in place of `old`, or a copy of it an earlier hook made, in every request of `messages` holding it."""
+def _replace_part(
+    old: UserPromptPart, new: Callable[[UserPromptPart], Sequence[ModelRequestPart]], messages: Sequence[ModelMessage]
+) -> None:
+    """Put `new` of `old`, or of a copy an earlier hook made, in its place in every request of `messages` holding it.
+
+    A copy keeps the prompt's timestamp even when a hook changed its text, so it is found by that, and framed with
+    its own text: a rewritten task is still the delegating agent's, never the user's.
+    """
 
     def is_old(part: ModelRequestPart) -> bool:
-        return part is old or part == old
+        return part is old or (isinstance(part, UserPromptPart) and part.timestamp == old.timestamp)
 
     holders = {
         id(message): message
@@ -142,4 +149,8 @@ def _replace_part(old: ModelRequestPart, new: Sequence[ModelRequestPart], messag
         if isinstance(message, ModelRequest) and any(is_old(part) for part in message.parts)
     }
     for holder in holders.values():
-        holder.parts = [part for current in holder.parts for part in (new if is_old(current) else [current])]
+        holder.parts = [
+            part
+            for current in holder.parts
+            for part in (new(current) if isinstance(current, UserPromptPart) and is_old(current) else [current])
+        ]

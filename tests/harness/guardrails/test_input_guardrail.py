@@ -29,6 +29,7 @@ from pydantic_ai.messages import (
     ModelRequest,
     ModelResponse,
     ModelResponseRejectedEvent,
+    ModelSource,
     PartEndEvent,
     PartStartEvent,
     SystemPromptPart,
@@ -64,6 +65,7 @@ from pydantic_ai_harness.sub_agents import (
     DelegationReports,
     DelegationTask,
     DelegationTasks,
+    ParentMessagePart,
     SubAgent,
     SubAgents,
     TaskControl,
@@ -721,6 +723,27 @@ class TestInputGuardrailRedaction:
         assert result.output == 'blocked'
         assert seen_prompts == ["['forbidden text', 'harmless']"]
         assert seen == []
+
+    async def test_a_sub_agent_resumed_from_history_screens_its_delegated_task(self):
+        """A task stored as the delegating agent's message is screened and redacted on a resume without a prompt.
+
+        It was the run's prompt, screened as one, before it was stored that way, so a resume can't skip the guard.
+        """
+        seen_prompts: list[str] = []
+
+        def guard(prompt: str) -> GuardrailResult:
+            seen_prompts.append(prompt)
+            return GuardrailResult.replace('[redacted]') if 'secret' in prompt else GuardrailResult.allow()
+
+        seen, model = _recording_model()
+        agent = Agent(model, capabilities=[InputGuardrail(guard=guard)])
+        task = ParentMessagePart(content='the secret task', source=ModelSource('agent that delegated your task to you'))
+        history: list[ModelMessage] = [ModelRequest(parts=[task])]
+
+        await agent.run(None, message_history=history)
+
+        assert seen_prompts == ['the secret task']
+        assert task.content == '[redacted]'
 
     async def test_replace_on_a_prompt_of_several_parts_is_a_usage_error(self):
         """One replacement cannot be split back over the parts the guard saw as one text."""
