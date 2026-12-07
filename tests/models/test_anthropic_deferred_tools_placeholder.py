@@ -8,9 +8,8 @@ deferred entry already holds the position or the model can't take `defer_loading
 
 from __future__ import annotations as _annotations
 
-from typing import Any
-
 import pytest
+from pydantic import JsonValue
 
 from pydantic_ai import Agent, ModelMessage, ModelMessagesTypeAdapter, ModelRequest, RunContext, Tool, UserPromptPart
 from pydantic_ai.capabilities import Capability, ToolSearch
@@ -32,7 +31,7 @@ with try_import() as imports_successful:
 
 pytestmark = pytest.mark.skipif(not imports_successful(), reason='anthropic not installed')
 
-_DEFERRED_TOOLS_PLACEHOLDER: dict[str, Any] = {
+_DEFERRED_TOOLS_PLACEHOLDER: dict[str, JsonValue] = {
     'name': 'pydantic_ai_deferred_tools',
     'description': 'Placeholder that lets deferred tools be added later; never callable.',
     'input_schema': {'type': 'object', 'properties': {}},
@@ -50,7 +49,7 @@ def _refunds_capability() -> Capability[None]:
     return refunds
 
 
-def _tool_names(body: dict[str, Any]) -> list[str]:
+def _tool_names(body: dict[str, JsonValue]) -> list[str]:
     return [str(tool.get('name', tool.get('type'))) for tool in json_objects(body['tools'])]
 
 
