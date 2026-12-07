@@ -17,6 +17,7 @@ from pydantic import BaseModel, ValidationError
 
 from pydantic_ai import Agent, CancellationToken, RunCancelled, RunTimedOut, ToolKind, ToolOutput, capture_run_messages
 from pydantic_ai._deferred_capabilities import (
+    code_unloaded_capability_ids,
     parse_loaded_capabilities,
 )
 from pydantic_ai._output import build_retried_tool_return
@@ -13740,6 +13741,82 @@ async def test_mixed_custody_drops_client_supplied_capability_unloads() -> None:
     async for _ in adapter.run_stream_native(message_history=server_history):
         pass
     assert 'guarded' in tools_seen[0]
+
+
+async def _ok_stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+    yield 'ok'
+
+
+async def test_mixed_custody_drops_client_supplied_loads_of_a_capability_unloaded_for_good() -> None:
+    """A client-supplied load can't end an unload the application made for good, as a model's load can't."""
+    guardrail = Capability[None](id='guardrail', description='Guardrail.', tools=[], defer_loading=True)
+    agent = Agent(
+        FunctionModel(stream_function=_ok_stream),
+        deps_type=type(None),
+        capabilities=[guardrail],
+    )
+    request = SubmitMessage(
+        id='chat-1',
+        messages=[
+            UIMessage(
+                id='u1',
+                role='user',
+                parts=[
+                    DataUIPart(type='data-capability-load-delta', data={'loaded': ['guardrail'], 'unloaded': []}),
+                    TextUIPart(text='hi'),
+                ],
+            ),
+        ],
+    )
+    server_history: list[ModelMessage] = [
+        ModelRequest(parts=[CapabilityLoadDeltaPart(loaded=['guardrail']), UserPromptPart('server context')]),
+        ModelResponse(parts=[TextPart('server reply')]),
+        ModelRequest(parts=[CapabilityLoadDeltaPart(unloaded=['guardrail'], reloadable=False), UserPromptPart('more')]),
+        ModelResponse(parts=[TextPart('server reply')]),
+    ]
+
+    results: list[AgentRunResult[Any]] = []
+    adapter = VercelAIAdapter(agent, request)
+    async for _ in adapter.run_stream(message_history=server_history, on_complete=results.append):
+        pass
+
+    [result] = results
+    assert code_unloaded_capability_ids(result.all_messages()) == {'guardrail': False}
+    assert [
+        part for message in result.all_messages() for part in message.parts if isinstance(part, CapabilityLoadDeltaPart)
+    ] == [
+        CapabilityLoadDeltaPart(loaded=['guardrail']),
+        CapabilityLoadDeltaPart(unloaded=['guardrail'], reloadable=False),
+    ]
+
+
+def test_drop_revoked_capability_loads_drops_loads_and_load_exchanges():
+    """Only the loads of the revoked capabilities go, with the `load_capability` exchanges that made them."""
+    from pydantic_ai.ui._adapter import _drop_revoked_capability_loads  # pyright: ignore[reportPrivateUsage]
+
+    prompt = UserPromptPart('x')
+    kept_call = LoadCapabilityCallPart(args={'id': 'extra'}, tool_call_id='kept')
+    kept_return = LoadCapabilityReturnPart(content={}, tool_call_id='kept')
+    messages: list[ModelMessage] = [
+        ModelRequest(parts=[CapabilityLoadDeltaPart(loaded=['guardrail'])]),
+        ModelRequest(parts=[CapabilityLoadDeltaPart(loaded=['guardrail', 'extra']), prompt]),
+        ModelRequest(parts=[CapabilityLoadDeltaPart(loaded=['guardrail'], unloaded=['other'])]),
+        ModelResponse(
+            parts=[
+                LoadCapabilityCallPart(args={'id': 'guardrail'}, tool_call_id='forged'),
+                kept_call,
+            ]
+        ),
+        ModelRequest(parts=[LoadCapabilityReturnPart(content={}, tool_call_id='forged'), kept_return]),
+    ]
+
+    assert _drop_revoked_capability_loads(messages, set()) == messages
+    assert [message.parts for message in _drop_revoked_capability_loads(messages, {'guardrail'})] == [
+        [CapabilityLoadDeltaPart(loaded=['extra']), prompt],
+        [CapabilityLoadDeltaPart(unloaded=['other'])],
+        [kept_call],
+        [kept_return],
+    ]
 
 
 def test_drop_capability_unloads_keeps_loads():

@@ -8,12 +8,18 @@ from typing import Any
 import pytest
 
 from pydantic_ai import Agent, CapabilityInstructionSource, InstructionId, RunContext
-from pydantic_ai._deferred_capabilities import code_unloaded_capability_ids, parse_loaded_capabilities
+from pydantic_ai._deferred_capabilities import (
+    LoadCapabilityCallPart,
+    LoadCapabilityReturnPart,
+    code_unloaded_capability_ids,
+    parse_loaded_capabilities,
+)
 from pydantic_ai.capabilities import AbstractCapability, Capability, CombinedCapability
 from pydantic_ai.capabilities.hooks import Hooks
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
     CapabilityLoadDeltaPart,
+    CompactionPart,
     InstructionDeltaPart,
     ModelMessage,
     ModelRequest,
@@ -25,6 +31,7 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai.native_tools import WebSearchTool
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.toolsets import FunctionToolset
 
@@ -617,3 +624,105 @@ async def test_unload_of_a_capability_without_tools_records_no_removal() -> None
         for part in message.parts
         if isinstance(part, ToolAvailabilityDeltaPart)
     ]
+
+
+async def test_a_non_reloadable_unload_survives_compaction() -> None:
+    """Compaction resets what was loaded, but not a revocation: the model still can't load the capability again."""
+    first_script = Script(['load_capability', 'close_for_good'])
+    agent = first_script.agent()
+    _with_unloading_tool(agent)
+    first = await agent.run('Was I refunded?')
+    compacted = [*first.all_messages(), ModelResponse(parts=[CompactionPart(content='Summary.')])]
+    assert code_unloaded_capability_ids(compacted) == {'refunds': False}
+
+    resumed = Script(['load_capability', 'refund_status'], skip=4)
+    second = await resumed.agent().run('Again?', message_history=compacted)
+
+    assert resumed.catalogs == [[]] * 3
+    assert _tool_returns(second.new_messages())['refund_status'] == _REFUSED_FOR_GOOD
+    assert parse_loaded_capabilities(second.all_messages()) == set()
+    assert code_unloaded_capability_ids(second.all_messages()) == {'refunds': False}
+
+
+async def test_compaction_ends_a_reloadable_unload_and_an_application_load_ends_a_revocation_before_it() -> None:
+    """Only a revocation outlives compaction, and a load from code after it ends it as before."""
+    unload = CapabilityLoadDeltaPart(unloaded=['refunds'], reloadable=True)
+    revoke = CapabilityLoadDeltaPart(unloaded=['refunds'], reloadable=False)
+    load = CapabilityLoadDeltaPart(loaded=['refunds'])
+    loaded = ModelRequest(parts=[load])
+    compaction = ModelResponse(parts=[CompactionPart(content='Summary.')])
+
+    assert code_unloaded_capability_ids([loaded, ModelRequest(parts=[unload]), compaction]) == {}
+    assert code_unloaded_capability_ids([loaded, ModelRequest(parts=[revoke]), compaction]) == {'refunds': False}
+    assert (
+        code_unloaded_capability_ids([loaded, ModelRequest(parts=[revoke]), compaction, ModelRequest(parts=[load])])
+        == {}
+    )
+
+
+async def test_a_redundant_model_load_does_not_veto_the_unload() -> None:
+    """A `load_capability` call for a capability that's already loaded is a no-op, so an unload alongside it still applies."""
+    history = await _loaded_history()
+    results: list[bool] = []
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if sum(isinstance(message, ModelResponse) for message in messages) == 3:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart('load_capability', {'id': 'refunds'}, tool_call_id='dup'),
+                    ToolCallPart('close_case', {}, tool_call_id='close'),
+                ]
+            )
+        return make_text_response('done')
+
+    agent = Agent(FunctionModel(model_fn), capabilities=[_refunds()])
+
+    @agent.tool(sequential=True)
+    def close_case(ctx: RunContext[object]) -> str:
+        results.append(ctx.unload_capability('refunds'))
+        return 'ok'
+
+    result = await agent.run('Again?', message_history=history)
+
+    assert results == [True]
+    assert code_unloaded_capability_ids(result.all_messages()) == {'refunds': True}
+
+
+@dataclass
+class _SearchCapability(AbstractCapability[object]):
+    """A deferred capability whose only contribution is a native tool."""
+
+    id: str | None = 'search'
+    defer_loading: bool = True
+
+    def get_native_tools(self) -> list[WebSearchTool]:
+        return [WebSearchTool()]
+
+
+async def test_unload_drops_the_native_tools_of_the_capability_from_the_request_that_unloads_it() -> None:
+    """A native tool runs on the provider's side, where no call can be refused, so it's not declared once unloaded."""
+    native_tools: list[list[WebSearchTool]] = []
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        native_tools.append(
+            [tool for tool in info.model_request_parameters.native_tools if isinstance(tool, WebSearchTool)]
+        )
+        return make_text_response('done')
+
+    history: list[ModelMessage] = [
+        ModelResponse(parts=[LoadCapabilityCallPart(args={'id': 'search'}, tool_call_id='load')]),
+        ModelRequest(parts=[LoadCapabilityReturnPart(content={}, tool_call_id='load')]),
+    ]
+    hooks = Hooks[object]()
+
+    @hooks.on.before_model_request
+    async def unload(ctx: RunContext[object], request_context: ModelRequestContext) -> ModelRequestContext:
+        ctx.unload_capability('search')
+        return request_context
+
+    await Agent(FunctionModel(model_fn), capabilities=[_SearchCapability()]).run('Before?', message_history=history)
+    await Agent(FunctionModel(model_fn), capabilities=[_SearchCapability(), hooks]).run(
+        'After?', message_history=history
+    )
+
+    assert native_tools == [[WebSearchTool()], []]

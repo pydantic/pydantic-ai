@@ -77,6 +77,7 @@ from pydantic_ai._uuid import uuid7
 from pydantic_ai.capabilities._deferred_capability_loader import DeferredCapabilityLoader
 from pydantic_ai.capabilities._dynamic import has_per_step_capabilities, refresh_per_step_capabilities
 from pydantic_ai.capabilities.abstract import AbstractCapability, ModelSelector
+from pydantic_ai.capabilities.combined import DeferredNativeTool
 from pydantic_ai.capabilities.compaction import CompactionModelRequest, CompactionRequest, CompactionResult
 from pydantic_ai.models import (
     CompletedStreamedResponse,
@@ -4574,6 +4575,35 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
 
         return request_context
 
+    def _drop_unloaded_native_tools(
+        self, request_context: ModelRequestContext, records: Sequence[_enqueue.CapabilityLoadRecord]
+    ) -> None:
+        """Drop the native tools of the capabilities `records` unload from this request, and from its other attempts.
+
+        The step resolved them while the capability was still loaded, ahead of the hook that unloaded it. A native tool
+        runs on the provider's side, where no call can be refused, so the request that unloads its capability is the
+        last one to declare it.
+        """
+        unloaded = {
+            capability_id
+            for record in records
+            if isinstance(record, _messages.CapabilityLoadDeltaPart)
+            for capability_id in record.unloaded
+        }
+        owned = [
+            (factory, tool)
+            for factory, tool in self._native_tool_factories
+            if isinstance(factory, DeferredNativeTool) and factory.capability.id in unloaded
+        ]
+        if not owned:
+            return
+        self._native_tool_factories[:] = [pair for pair in self._native_tool_factories if pair not in owned]
+        dropped = [tool for _, tool in owned if tool is not None]
+        parameters = request_context.model_request_parameters
+        request_context.model_request_parameters = replace(
+            parameters, native_tools=[tool for tool in parameters.native_tools if not any(tool is d for d in dropped)]
+        )
+
     async def _finish_new_request_step(
         self,
         ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, NodeRunEndT]],
@@ -4609,6 +4639,7 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
             for target in _history_recording_targets(ctx, messages):
                 target.parts = [*target.parts, *parts]
             self._capability_load_records.extend(loads)
+            self._drop_unloaded_native_tools(request_context, loads)
         self._emit_capability_load_records(ctx)
         # Diff the tools this request will actually carry — after the hooks, which may have changed them —
         # and record newcomers where both this request and the persisted history will carry them.

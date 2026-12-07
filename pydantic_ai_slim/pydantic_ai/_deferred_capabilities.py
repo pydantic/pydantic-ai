@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Collection, Sequence
-from dataclasses import KW_ONLY, dataclass, field
+from dataclasses import KW_ONLY, dataclass, field, replace
 from typing import TYPE_CHECKING, Annotated, Literal, NotRequired
 
 import pydantic
@@ -305,13 +305,38 @@ def code_unloaded_capability_ids(messages: Sequence[ModelMessage]) -> dict[str, 
     Their tools stay in what the model was given, so the cached prefix holds, and calls to them are refused until the
     capability is loaded again. A load, by the model for a reloadable capability or by the application for any, ends
     this and makes it reloadable again. A capability a `DynamicCapability` stopped returning isn't one.
+
+    Read from the whole history rather than the [`post_compaction_window`][pydantic_ai.messages.post_compaction_window]:
+    compaction ends a reloadable unload along with everything else loaded, but not one the application made
+    non-reloadable, which is a revocation the model must not be able to undo by compacting.
     """
     # Imported here for the reason `parse_loaded_capabilities` does.
-    from .messages import post_compaction_window
+    from .messages import (
+        _post_compaction_window_start,  # pyright: ignore[reportPrivateUsage]
+        post_compaction_window,
+    )
 
+    start_message, start_part = _post_compaction_window_start(messages)
+    history = list(messages)
+    # Compaction resets what was loaded, so a reloadable unload before it ended with it: the capability is simply
+    # unloaded, and the model may load it. One the application made non-reloadable is a revocation, which outlives
+    # the history that carried it, so only an application load can end it.
+    before: list[ModelMessage] = []
+    if (start_message, start_part) != (0, 0):
+        before = [
+            *history[:start_message],
+            replace(history[start_message], parts=history[start_message].parts[:start_part]),
+        ]
+    revoked = {
+        capability_id: False for capability_id, reloadable in _fold_unloads(before, {}).items() if not reloadable
+    }
+    return _fold_unloads(post_compaction_window(messages), revoked)
+
+
+def _fold_unloads(messages: Sequence[ModelMessage], unloaded: dict[str, bool]) -> dict[str, bool]:
+    """Fold the unloads and loads in `messages` into `unloaded`, as `code_unloaded_capability_ids` does for the history."""
     exchanges = LoadExchanges()
-    unloaded: dict[str, bool] = {}
-    for message in post_compaction_window(messages):
+    for message in messages:
         for part in message.parts:
             ended = exchanges.unloads(part)
             if isinstance(part, CapabilityLoadDeltaPart) and part.reloadable is not None:

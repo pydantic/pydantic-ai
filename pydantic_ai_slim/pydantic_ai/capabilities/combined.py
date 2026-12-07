@@ -517,22 +517,7 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
                 native_tools.extend(cap_native_tools)
                 continue
 
-            for native_tool in cap_native_tools:
-
-                def deferred_native_tool(
-                    ctx: RunContext[AgentDepsT],
-                    *,
-                    capability: AbstractCapability[AgentDepsT] = capability,
-                    native_tool: AgentNativeTool[AgentDepsT] = native_tool,
-                ) -> Any:
-                    cap_ctx = _ctx_for_active_cap(capability, ctx)
-                    if cap_ctx is None:
-                        return None
-                    if callable(native_tool):
-                        return native_tool(cap_ctx)
-                    return native_tool
-
-                native_tools.append(deferred_native_tool)
+            native_tools.extend(DeferredNativeTool(capability, native_tool) for native_tool in cap_native_tools)
         return native_tools
 
     @property
@@ -1362,6 +1347,25 @@ def _ctx_for_cap(capability: AbstractCapability[AgentDepsT], ctx: RunContext[Age
     return _replace_capability_context(
         ctx, capability=capability, capability_active=_capability_active(capability, ctx)
     )
+
+
+@dataclass(frozen=True)
+class DeferredNativeTool:
+    """A native tool of a deferred capability, resolved to the tool only while the capability is active.
+
+    Keeps the capability it belongs to, so a request that unloads the capability can drop the tool it had resolved.
+    """
+
+    capability: AbstractCapability[Any]
+    native_tool: AgentNativeTool[Any]
+
+    def __call__(self, ctx: RunContext[Any]) -> Any:
+        cap_ctx = _ctx_for_active_cap(self.capability, ctx)
+        if cap_ctx is None:
+            return None
+        if callable(self.native_tool):
+            return self.native_tool(cap_ctx)
+        return self.native_tool
 
 
 def _ctx_for_active_cap(

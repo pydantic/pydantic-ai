@@ -3,7 +3,7 @@ from __future__ import annotations
 import re
 import warnings
 from abc import ABC, abstractmethod
-from collections.abc import AsyncIterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Collection, Mapping, Sequence
 from contextlib import aclosing
 from copy import deepcopy
 from dataclasses import KW_ONLY, Field, dataclass, field, replace
@@ -29,6 +29,11 @@ from typing_extensions import TypeVar
 
 from pydantic_ai import CancellationToken, DeferredToolRequests, DeferredToolResults, _instructions
 from pydantic_ai._conversation_marks import mark_stored
+from pydantic_ai._deferred_capabilities import (
+    LoadCapabilityCallPart,
+    LoadCapabilityReturnPart,
+    code_unloaded_capability_ids,
+)
 from pydantic_ai._instrumentation import record_exception
 from pydantic_ai._utils import copy_dataclass_fields, is_str_dict
 from pydantic_ai._warnings import PydanticAIDeprecationWarning
@@ -642,6 +647,39 @@ def _drop_capability_unloads(messages: Sequence[ModelMessage]) -> list[ModelMess
         if parts:
             result.append(replace(message, parts=parts))
     return result
+
+
+def _drop_revoked_capability_loads(messages: Sequence[ModelMessage], revoked: set[str]) -> list[ModelMessage]:
+    """Drop the loads of the `revoked` capabilities from client-supplied messages: `CapabilityLoadDeltaPart`s and `load_capability` exchanges.
+
+    A capability the application unloaded for good can't be loaded again by the model, so a client-supplied record
+    of a load, which would end the unload, mustn't either. A part left with no loads and no unloads is dropped, and
+    so is a message left with no parts.
+    """
+    if not revoked:
+        return list(messages)
+    dropped_calls = {
+        part.tool_call_id
+        for message in messages
+        for part in message.parts
+        if isinstance(part, LoadCapabilityCallPart) and part.capability_id in revoked
+    }
+    result: list[ModelMessage] = []
+    for message in messages:
+        parts = [kept for part in message.parts if (kept := _without_revoked_load(part, revoked, dropped_calls))]
+        if parts:
+            result.append(replace(message, parts=parts))
+    return result
+
+
+def _without_revoked_load(part: Any, revoked: set[str], dropped_calls: Collection[str]) -> Any | None:
+    """`part` without the loads of the `revoked` capabilities, or `None` if nothing is left of it."""
+    if isinstance(part, (LoadCapabilityCallPart, LoadCapabilityReturnPart)):
+        return None if part.tool_call_id in dropped_calls else part
+    if not isinstance(part, CapabilityLoadDeltaPart) or revoked.isdisjoint(part.loaded):
+        return part
+    loaded = [capability_id for capability_id in part.loaded if capability_id not in revoked]
+    return replace(part, loaded=loaded) if loaded or part.unloaded else None
 
 
 def _take_new_turn(
@@ -1447,8 +1485,19 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
                 # wire, so only the server's own boundaries are honored. See `_drop_compaction_parts`.
                 frontend_messages = _drop_compaction_parts(frontend_messages)
                 # Likewise a client-supplied unload could deactivate a capability the server loaded, a guardrail
-                # included. Its loads stay: a client can already load a capability it was offered.
+                # included. Its loads stay, except those of a capability the application unloaded for good: a
+                # client can already load a capability it was offered.
                 frontend_messages = _drop_capability_unloads(frontend_messages)
+                # And a client-supplied load must not end an unload the application made for good, which the model
+                # can't undo either.
+                frontend_messages = _drop_revoked_capability_loads(
+                    frontend_messages,
+                    {
+                        id_
+                        for id_, reloadable in code_unloaded_capability_ids(message_history).items()
+                        if not reloadable
+                    },
+                )
         # `sanitize_messages` must be the last step that drops or merges client messages. Its final step
         # strips unresolved tool calls from the end of the history, and a run without a new prompt
         # executes the tool calls of whatever response ends up last. Dropping or merging a message after

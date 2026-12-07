@@ -288,8 +288,11 @@ def unload_capability(
     window, in_tool_call, pending_messages, capability_id = _place_for_change(capability, ctx, 'unload_capability')
     if ctx.capabilities[capability_id].defer_loading is not True:
         raise UserError(_not_deferred_message(ctx, capability_id))
-    if _model_loads(ctx, window, capability_id, in_tool_call=in_tool_call):
-        # Only loaded once the model's call succeeds, at the end of the step.
+    if capability_id not in ctx.loaded_capability_ids and _model_loads(
+        ctx, window, capability_id, in_tool_call=in_tool_call
+    ):
+        # Only loaded once the model's call succeeds, at the end of the step. One for a capability already loaded is a
+        # no-op that mustn't veto the unload.
         return False
     # Delivered with the request being prepared or the next one, like a load. A load of the capability that's still
     # queued is cancelled instead.
