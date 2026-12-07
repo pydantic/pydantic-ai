@@ -19,7 +19,7 @@ from contextvars import Context, copy_context
 from typing import Any, TypeVar
 
 import anyio
-from dbos import DBOS, SetWorkflowID, StepReservation, WorkflowHandleAsync, error as dbos_error
+from dbos import DBOS, DBOSContextSetAuth, SetWorkflowID, StepReservation, WorkflowHandleAsync, error as dbos_error
 
 T = TypeVar('T')
 
@@ -100,11 +100,13 @@ async def run_handed_over_unit() -> Any:
         _running_units.discard(unit_id)
 
 
-async def _run_unit_workflow(workflow: Callable[[], Coroutine[Any, Any, Any]], unit_id: str) -> Any:
+async def _run_unit_workflow(
+    workflow: Callable[[], Coroutine[Any, Any, Any]], unit_id: str, auth: tuple[str | None, list[str] | None]
+) -> Any:
     """Start a unit's workflow, or attach to it, and wait for its result, outside any workflow."""
     status = await DBOS.get_workflow_status_async(unit_id)
     if status is None:
-        with SetWorkflowID(unit_id):
+        with DBOSContextSetAuth(*auth), SetWorkflowID(unit_id):
             handle = await DBOS.start_workflow_async(workflow)
         return await handle.get_result()
     if status.status == 'PENDING' and unit_id not in _running_units:
@@ -138,8 +140,11 @@ async def run_unit(
     if not handed_over.done():
         handed_over.set_result(in_unit)
 
+    # Started outside the run's workflow, under the run's identity, so its steps check the same roles.
+    auth = (DBOS.authenticated_user, DBOS.authenticated_roles)
+
     async def start_and_wait() -> T:
-        return await asyncio.create_task(_run_unit_workflow(workflow, unit_id), context=Context())
+        return await asyncio.create_task(_run_unit_workflow(workflow, unit_id, auth), context=Context())
 
     try:
         return await reservation.run_async({'name': name}, start_and_wait)

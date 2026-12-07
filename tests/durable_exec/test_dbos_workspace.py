@@ -88,12 +88,11 @@ async def test_dbos_workspace_calls_are_steps_and_a_fork_replays_them(dbos: DBOS
     assert [step['function_name'] for step in steps] == snapshot(
         [
             'dbos_fresh__capability__workspace.call',
+            'DBOS.patch-pydantic_ai:concurrent_units',
             'dbos_fresh__capability__workspace.call',
             'dbos_fresh__model.request',
-            'dbos_fresh__capability__workspace.call',
-            'dbos_fresh__capability__workspace.call',
-            'dbos_fresh__capability__workspace.call',
-            'dbos_fresh__capability__workspace.call',
+            'dbos_fresh__concurrent_unit',
+            'dbos_fresh__concurrent_unit',
             'dbos_fresh__model.request',
             'dbos_fresh__capability__workspace.call',
             'dbos_fresh__capability__workspace.call',
@@ -142,7 +141,8 @@ plain_calls: list[str] = []
 
 async def plain(ctx: RunContext[None]) -> str:
     plain_calls.append('plain')
-    return await ctx.workspace.read_text('left.txt')
+    await ctx.workspace.write_text('plain.txt', 'plain')
+    return await ctx.workspace.read_text('plain.txt')
 
 
 child_workflow: dict[str, Any] = {'child_workflow': {}}
@@ -176,8 +176,9 @@ async def test_dbos_child_workflow_tools_run_in_parallel_with_a_workspace(dbos: 
     workflow_id = f'parallel-{uuid.uuid4()}'
     with SetWorkflowID(workflow_id), pytest.raises(_ProcessCrash):
         await parallel_workflow()
-    # `SetToolMetadata` overrides `plain`'s own metadata, so it runs in the parent workflow, after the others.
-    assert plain_calls == []
+    # `SetToolMetadata` overrides `plain`'s own metadata, so it runs alongside the others in a workflow of its own
+    # (https://github.com/pydantic/pydantic-ai/issues/14500).
+    assert plain_calls == ['plain']
 
     # Recovery replays each tool's own recorded workspace results, not what the environment holds now.
     provider.environments['env-1']['/remote/left.txt'] = b'changed'
@@ -186,8 +187,9 @@ async def test_dbos_child_workflow_tools_run_in_parallel_with_a_workspace(dbos: 
         if workflow.workflow_id != workflow_id and workflow.status == 'PENDING':
             await DBOS.resume_workflow_async(workflow.workflow_id)
     handle = await DBOS.resume_workflow_async(workflow_id)
-    assert await handle.get_result() == snapshot(['left', 'right', 'changed', 'Final result processed.'])
-    assert provider.log == snapshot(['create:env-1', 'attach:env-1', 'attach:env-1', 'attach:env-1'])
+    assert await handle.get_result() == snapshot(['left', 'right', 'plain', 'Final result processed.'])
+    assert plain_calls == ['plain']
+    assert provider.log == snapshot(['create:env-1', 'attach:env-1', 'attach:env-1'])
     # Each child workflow is named by its run and tool call.
     steps = {
         w.workflow_id.removeprefix(f'{workflow_id}-{workflow_id}:1-1-0-').removeprefix(workflow_id): [
@@ -199,16 +201,21 @@ async def test_dbos_child_workflow_tools_run_in_parallel_with_a_workspace(dbos: 
         {
             '': [
                 'dbos_parallel__capability__workspace.call',
+                'DBOS.patch-pydantic_ai:concurrent_units',
                 'dbos_parallel__model.request',
+                'dbos_parallel__concurrent_unit',
                 'dbos_parallel__function_toolset__<agent>.call_tool__child_workflow',
                 'DBOS.getResult',
                 'dbos_parallel__function_toolset__<agent>.call_tool__child_workflow',
                 'DBOS.getResult',
-                'dbos_parallel__capability__workspace.call',
                 'dbos_parallel__model.request',
             ],
             'pyd_ai_tool_call_id__left': [
                 'dbos_parallel__capability__workspace.call',
+                'dbos_parallel__capability__workspace.call',
+                'dbos_parallel__capability__workspace.call',
+            ],
+            'pyd_ai_tool_call_id__plain': [
                 'dbos_parallel__capability__workspace.call',
                 'dbos_parallel__capability__workspace.call',
             ],

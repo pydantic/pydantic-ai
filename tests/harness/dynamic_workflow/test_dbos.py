@@ -1,4 +1,4 @@
-"""`DynamicWorkflow` under `DBOSDurability`: gathered sub-agents run one at a time, so recovery replays each its own steps."""
+"""`DynamicWorkflow` under `DBOSDurability`: gathered sub-agents run concurrently, each in a workflow of its own."""
 
 from __future__ import annotations
 
@@ -66,9 +66,8 @@ def workflow(dbos: DBOS, model_calls: list[str], tool_calls: list[str]) -> Calla
         return 'ok'
 
     # Built outside the event loop: registering a DBOS workflow reads its source.
-    orchestrator = build_orchestrator(
-        DBOSDurability, summarize_model(model_calls, alpha_waits_for_beta=False), tool=noop_step
-    )
+    # Alpha's model waits for beta's sub-agent to finish, so the calls must overlap.
+    orchestrator = build_orchestrator(DBOSDurability, summarize_model(model_calls), tool=noop_step)
     attempts: list[str] = []
 
     @DBOS.workflow(name='dynamic_workflow_dbos')
@@ -82,22 +81,34 @@ def workflow(dbos: DBOS, model_calls: list[str], tool_calls: list[str]) -> Calla
     return run
 
 
-async def test_sub_agents_run_one_at_a_time_and_recover_their_own_steps(
+async def test_concurrent_sub_agents_recover_their_own_steps(
     dbos: DBOS, workflow: Callable[[], Awaitable[str]], model_calls: list[str], tool_calls: list[str]
 ) -> None:
     workflow_id = str(uuid.uuid4())
     with SetWorkflowID(workflow_id), pytest.raises(_ProcessCrash):
         await workflow()
-    assert model_calls == ['alpha 1', 'alpha 3', 'beta 1', 'beta 3']
-    # Each sub-agent keeps its own model-request and `@DBOS.step` tool checkpoints.
+    # Alpha, dispatched first, finished last.
+    assert sorted(model_calls) == ['alpha 1', 'alpha 3', 'beta 1', 'beta 3']
+    assert model_calls[-1] == 'alpha 3'
+    # Each call ran in a workflow of its own, recorded at a step of the run's reserved in dispatch order
+    # (https://github.com/pydantic/pydantic-ai/issues/14500).
     steps = await dbos.list_workflow_steps_async(workflow_id)
     assert [step['function_name'] for step in steps] == [
         'orchestrator__model.request',
-        *['summarize__model.request', 'noop_step', 'summarize__model.request'] * 2,
+        'DBOS.patch-pydantic_ai:concurrent_units',
+        'summarize__concurrent_unit',
+        'summarize__concurrent_unit',
         'orchestrator__model.request',
     ]
+    units = [w.workflow_id for w in await DBOS.list_workflows_async() if w.workflow_id != workflow_id]
+    for unit in units:
+        assert [step['function_name'] for step in await dbos.list_workflow_steps_async(unit)] == [
+            'summarize__model.request',
+            'noop_step',
+            'summarize__model.request',
+        ]
 
-    # Resuming the pending workflow re-executes it the way recovery does: each sub-agent replays its own steps.
+    # Resuming the pending workflow re-executes it the way recovery does: each call replays its recorded result.
     handle = await DBOS.resume_workflow_async(workflow_id)
     assert await handle.get_result(polling_interval_sec=0.01) == EXPECTED
     assert len(model_calls) == 4
@@ -168,7 +179,8 @@ async def test_sub_agents_without_dbos_durability_run_concurrently_in_a_workflow
 
 @pytest.fixture
 def mixed_catalog_workflow(dbos: DBOS, model_calls: list[str]) -> Callable[[], Awaitable[str]]:
-    model = summarize_model(model_calls, alpha_waits_for_beta=False)
+    # Alpha's model waits for beta's sub-agent to finish, so the calls must overlap.
+    model = summarize_model(model_calls)
     durable = Agent(model, name='summarize', tools=[noop], capabilities=[DBOSDurability()])
     plain = Agent(model, name='plain', tools=[noop])
     orchestrator = Agent(
@@ -184,12 +196,12 @@ def mixed_catalog_workflow(dbos: DBOS, model_calls: list[str]) -> Callable[[], A
     return run
 
 
-async def test_one_dbos_sub_agent_serializes_calls_to_the_others(
+async def test_a_dbos_sub_agent_runs_alongside_the_others(
     mixed_catalog_workflow: Callable[[], Awaitable[str]], model_calls: list[str]
 ) -> None:
     assert await mixed_catalog_workflow() == EXPECTED
-    # The plain sub-agent's call waits for the DBOS sub-agent's call to finish.
-    assert model_calls == ['alpha 1', 'alpha 3', 'beta 1', 'beta 3']
+    # Alpha, dispatched first, finished last.
+    assert model_calls[-1] == 'alpha 3'
 
 
 async def test_sub_agents_outside_a_workflow_run_concurrently(dbos: DBOS) -> None:

@@ -1630,16 +1630,17 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
             or manager.get_parallel_execution_mode() == 'sequential'
         ):
             return node
-        calls = [
-            call
+        concurrent = [
+            (call, tool_def)
             for call in node.model_response.tool_calls
             if (tool_def := manager.get_tool_def(call.tool_name)) is not None
             and tool_def.kind == 'function'
-            and not self._runs_alone(tool_def)
+            and not tool_def.sequential
         ]
-        if len(calls) > 1:
-            for call in calls:
-                await self.dispatch_tool_call(ctx, call)
+        if len(concurrent) > 1:
+            for call, tool_def in concurrent:
+                if not self._has_own_units(tool_def):
+                    await self.dispatch_tool_call(ctx, call)
         return node
 
     async def dispatch_tool_call(self, ctx: RunContext[AgentDepsT], call: ToolCallPart) -> None:
@@ -1671,9 +1672,9 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
             return await handler(args)
         return await dispatched.popleft()(lambda: handler(args))
 
-    def _runs_alone(self, tool_def: ToolDefinition) -> bool:
-        """Whether a tool call runs by itself, so its units can't interleave with another call's."""
-        return tool_def.sequential
+    def _has_own_units(self, tool_def: ToolDefinition) -> bool:
+        """Whether the engine already scopes the units of the tool's calls to each call."""
+        return False
 
     def _tool_call_key(self, ctx: RunContext[AgentDepsT], call: ToolCallPart) -> str:
         """The key naming the next execution of `call` for `dispatch_concurrent_unit`."""

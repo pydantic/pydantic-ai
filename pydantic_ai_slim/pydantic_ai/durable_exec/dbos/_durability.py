@@ -525,9 +525,9 @@ class DBOSDurability(BaseDurabilityCapability[AgentDepsT]):
                 metadata = {**metadata, **capability.metadata}
         return selects_child_workflow(metadata, 'dbos')
 
-    def _runs_alone(self, tool_def: ToolDefinition) -> bool:
+    def _has_own_units(self, tool_def: ToolDefinition) -> bool:
         # A tool that runs in a child workflow of its own already has its own steps.
-        return super()._runs_alone(tool_def) or selects_child_workflow(tool_def.metadata, 'dbos')
+        return selects_child_workflow(tool_def.metadata, 'dbos')
 
     async def can_scope_concurrent_units(self) -> bool:
         # A workflow recorded before units runs concurrent work as it did then.
