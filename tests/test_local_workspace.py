@@ -821,6 +821,22 @@ async def test_move_across_filesystems_copies_then_removes(
     assert (tmp_path / 'moved').exists()
 
 
+async def test_move_across_filesystems_moves_a_directory_symlink_as_itself(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The link is copied as a link and then unlinked, never followed into `shutil.rmtree`."""
+    (tmp_path / 'dir').mkdir()
+    (tmp_path / 'dir' / 'x.txt').write_text('x')
+    (tmp_path / 'link').symlink_to('dir', target_is_directory=True)
+    _cross_device_for(monkeypatch, tmp_path / 'link')
+
+    await Workspace(LocalWorkspaceBackend(tmp_path)).move('link', 'moved')
+
+    assert os.readlink(tmp_path / 'moved') == 'dir'
+    assert not (tmp_path / 'link').is_symlink()
+    assert _tree(tmp_path / 'dir') == {'x.txt': 'x'}
+
+
 async def test_move_across_filesystems_replaces_a_symlink_at_the_destination(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
