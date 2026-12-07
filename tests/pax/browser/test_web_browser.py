@@ -1904,11 +1904,18 @@ async def _saved_drafts(page: Page) -> dict[str, str]:
     )
 
 
+async def _expect_no_saved_drafts(page: Page) -> None:
+    """Wait until no draft is saved: an accepted send clears its draft just after the server replies."""
+    await page.wait_for_function("() => !Object.keys(localStorage).some((key) => key.startsWith('clai-draft:'))")
+
+
 async def _seed_drafts(page: Page, entries: list[tuple[str, str, int]]) -> None:
+    """Store drafts edited `at` milliseconds after a minute ago."""
     await page.evaluate(
         """entries => {
+            const base = Date.now() - 60_000;
             for (const [id, text, at] of entries) {
-                localStorage.setItem(`clai-draft:${id}`, JSON.stringify({ at, text }));
+                localStorage.setItem(`clai-draft:${id}`, JSON.stringify({ at: base + at, text }));
             }
         }""",
         entries,
@@ -2048,7 +2055,7 @@ async def test_sent_draft_clears_only_after_ack_and_preserves_newer_edits(page: 
 
     # 5. An accepted send with no newer edit clears the saved draft.
     await _send_draft(page, web_ui.beta, 'newer draft surviving ack')
-    assert await _saved_drafts(page) == {}
+    await _expect_no_saved_drafts(page)
     await page.reload()
     await expect(composer).to_have_value('')
 
@@ -2080,6 +2087,38 @@ async def test_text_drafts_evict_oldest_beyond_limit(page: Page, web_ui: WebUI) 
     assert saved[web_ui.beta] == 'beta newest'
 
 
+async def test_stale_and_deleted_session_drafts_are_removed(page: Page, web_ui: WebUI) -> None:
+    """Drafts untouched for 30 days are dropped on load, and deleting a session drops its draft."""
+    await page.goto(f'{web_ui.url}/?token={TOKEN}')
+    await _open_draft_session(page, 'Browser Beta')
+    await _seed_drafts(page, [('stale', 'abandoned', -30 * 24 * 60 * 60 * 1000), (web_ui.moved, 'moved draft', 0)])
+    await page.reload()
+    await _open_draft_session(page, 'Browser Beta')
+    assert await _saved_drafts(page) == {web_ui.moved: 'moved draft'}
+
+    async def accept(dialog: Dialog) -> None:
+        await dialog.accept()
+
+    async def fake_delete(route: Route) -> None:
+        if route.request.method == 'DELETE':
+            await route.fulfill(status=204)
+        else:
+            await route.fallback()
+
+    page.on('dialog', accept)
+    await page.route(f'**/api/sessions/{web_ui.moved}', fake_delete)
+    try:
+        row = page.locator('.sidebar .session').filter(has=page.get_by_text('Browser Moved', exact=True))
+        await row.hover()
+        await row.get_by_role('button', name='Session actions').click()
+        async with page.expect_response(f'**/api/sessions/{web_ui.moved}'):
+            await row.get_by_role('menu').get_by_role('button', name='Delete').click()
+        await _expect_no_saved_drafts(page)
+    finally:
+        page.remove_listener('dialog', accept)
+        await page.unroute(f'**/api/sessions/{web_ui.moved}', fake_delete)
+
+
 async def test_corrupt_draft_storage_is_ignored_while_healthy_drafts_persist(page: Page, web_ui: WebUI) -> None:
     """Corrupt saved drafts are ignored without losing healthy drafts or blocking subsequent saves."""
     await page.goto(f'{web_ui.url}/?token={TOKEN}')
@@ -2089,7 +2128,7 @@ async def test_corrupt_draft_storage_is_ignored_while_healthy_drafts_persist(pag
             localStorage.setItem(`clai-draft:${betaId}`, '{not json');
             localStorage.setItem('clai-draft:wrong', '{"wrong": 1}');
             localStorage.setItem('clai-draft:bad-types', '{"at": "bad", "text": 42}');
-            localStorage.setItem(`clai-draft:${gammaId}`, JSON.stringify({ at: 1, text: 'Gamma intact' }));
+            localStorage.setItem(`clai-draft:${gammaId}`, JSON.stringify({ at: Date.now(), text: 'Gamma intact' }));
         }""",
         [web_ui.beta, web_ui.gamma],
     )
@@ -2300,7 +2339,7 @@ async def test_prompt_recall_preserves_saved_draft_until_edited(page: Page, web_
     await page.reload()
     await expect(composer).to_have_value(anchor)
     await _send_draft(page, web_ui.gamma, anchor)
-    assert await _saved_drafts(page) == {}
+    await _expect_no_saved_drafts(page)
 
     # Editing a recalled prompt turns it into the persisted draft.
     await composer.press('ArrowUp')

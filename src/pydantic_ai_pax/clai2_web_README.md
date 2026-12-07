@@ -64,8 +64,9 @@ unsent draft. Each session's unsent text draft is also saved in this browser's `
 the 50 most recently edited sessions and 200,000 characters total), so reloading or reopening a tab
 restores it without sending it while the same `pax --web` server is running (and across restarts
 only with a fixed `web.port`); pasted images stay in memory for the open page only, clearing a draft
-or having a sent message accepted removes the saved copy, and drafts saved under an earlier port
-stay in the browser profile until you clear that address's site data.
+or having a sent message accepted removes the saved copy, as does deleting the session. Drafts left
+untouched for 30 days are dropped, and those saved under an earlier port stay in the browser
+profile until you clear that address's site data.
 
 While a turn runs, the composer works as the terminal's prompt does. Enter queues your message for
 after the turn. Alt+Enter (Option+Enter on a Mac), or the bolt button beside Send, steers the running

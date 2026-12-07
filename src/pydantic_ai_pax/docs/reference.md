@@ -3853,9 +3853,9 @@ many sessions run at once.
   `web.port` is fixed. Clearing the composer or having a sent message accepted
   removes the saved copy. Under the default `web.port = 0`, restarting Pax
   binds a new port, so drafts saved under an earlier port are not restored and
-  stay in the browser profile until you clear that address's site data; closed
-  or deleted sessions on the same origin stay until they age out of the
-  50-session window. Pasted images stay in memory for the open page only.
+  stay in the browser profile until you clear that address's site data.
+  Deleting a session removes its draft, and drafts left untouched for 30 days
+  are dropped. Pasted images stay in memory for the open page only.
 - **`@` files.** Typing `@` at the start of the composer or after a space lists the
   session folder's files and folders that best match what follows, such as
   `README.md` for `@READ`. In a Git repository these are the files Git tracks or

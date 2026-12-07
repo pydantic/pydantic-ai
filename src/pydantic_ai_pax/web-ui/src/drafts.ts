@@ -1,8 +1,10 @@
 const DRAFT_PREFIX = 'clai-draft:'
-/** Keep the most recently edited sessions so closed or deleted ones age out on their own. */
+/** Keep the most recently edited sessions so closed ones age out on their own. */
 const DRAFT_LIMIT = 50
 /** Cap total stored characters so text drafts stay well within `localStorage`'s budget. */
 const MAX_TOTAL_CHARS = 200_000
+/** Drop drafts left untouched this long, so abandoned ones don't linger indefinitely. */
+const MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000
 
 export type Drafts = ReadonlyMap<string, string>
 
@@ -87,10 +89,11 @@ function partitionDrafts(entries: readonly StoredDraft[]): { kept: StoredDraft[]
   const dropped: StoredDraft[] = []
   let chars = 0
   let full = false
+  const oldest = Date.now() - MAX_AGE_MS
   for (let i = entries.length - 1; i >= 0; i--) {
     const entry = entries[i]
     if (!entry) continue
-    if (entry.text.length > MAX_TOTAL_CHARS) {
+    if (entry.text.length > MAX_TOTAL_CHARS || entry.at < oldest) {
       dropped.push(entry)
       continue
     }
@@ -106,13 +109,25 @@ function partitionDrafts(entries: readonly StoredDraft[]): { kept: StoredDraft[]
   return { kept, dropped }
 }
 
+/** Remove stored drafts beyond the limits, returning the ones kept. */
+function pruneDrafts(entries: readonly StoredDraft[]): StoredDraft[] {
+  const { kept, dropped } = partitionDrafts(entries)
+  for (const entry of dropped) localStorage.removeItem(draftKey(entry.id))
+  syncCache(kept)
+  return kept
+}
+
 /** Load saved per-session text drafts from `localStorage`, ignoring unreadable or invalid entries. */
 export function loadDrafts(): Drafts {
   const entries = readStoredDrafts()
   if (!entries) return new Map()
-  const { kept, dropped } = partitionDrafts(entries)
-  if (dropped.length === 0) syncCache(kept)
-  else cachedLengths = null
+  let kept: readonly StoredDraft[]
+  try {
+    kept = pruneDrafts(entries)
+  } catch {
+    cachedLengths = null
+    kept = partitionDrafts(entries).kept
+  }
   return new Map(kept.map((entry) => [entry.id, entry.text]))
 }
 
@@ -162,10 +177,7 @@ export function saveSessionDraft(id: string, text: string): void {
       }
     }
     const entries = readStoredDrafts()
-    if (!entries) return
-    const { kept, dropped } = partitionDrafts(entries)
-    for (const entry of dropped) localStorage.removeItem(draftKey(entry.id))
-    syncCache(kept)
+    if (entries) pruneDrafts(entries)
   } catch {
     // Nothing to do: editing keeps working in memory.
     cachedLengths = null
