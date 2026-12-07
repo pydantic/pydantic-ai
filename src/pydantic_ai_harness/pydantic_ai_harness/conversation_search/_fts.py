@@ -18,22 +18,37 @@ import sqlite3
 from collections.abc import Awaitable, Callable, Generator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
+from importlib.metadata import version
 from typing import TypeVar
 
 import anyio.to_thread
 
+from pydantic_ai import __version__ as pydantic_ai_version
 from pydantic_ai_harness.conversation_search._source import HistorySource, SnapshotHistorySource
 from pydantic_ai_harness.step_persistence import SqliteStepStore
 
 T = TypeVar('T')
 
-_FORMAT_VERSION = 1
-"""Stored with each indexed run. Bump it when the rendering or the dedup keys change, so older rows are rebuilt."""
+_FORMAT_VERSION = f'1 pydantic-ai {pydantic_ai_version} pydantic-ai-harness {version("pydantic-ai-harness")}'
+"""Stored with each indexed run, so an upgrade rebuilds rows rendered and hashed by other code.
+
+Bump the leading number when the rendering or the dedup keys change without a release.
+"""
+
+_State = tuple[str, int, int]
+"""A run's registration (conversation, registration id, start), max `complete` snapshot `seq`, and their count."""
+
+_CURRENT_STATE = (
+    'SELECT r.run_id, json_array(r.conversation_id, r.registration_id, r.started_at), COALESCE(MAX(s.seq), 0), '
+    "COUNT(s.seq) FROM runs r LEFT JOIN snapshots s ON s.run_id = r.run_id AND s.state = 'complete' "
+    'WHERE r.run_id IN (SELECT value FROM json_each(?)) GROUP BY r.run_id'
+)
+"""Each registered run's `_State`. A run deleted and its id reused gets a new registration, so it never matches."""
 
 _TABLES = (
     'CREATE TABLE IF NOT EXISTS conversation_search_runs ('
-    'run_id TEXT PRIMARY KEY, snapshot_seq INTEGER NOT NULL, snapshot_count INTEGER NOT NULL, '
-    'format_version INTEGER NOT NULL) WITHOUT ROWID',
+    'run_id TEXT PRIMARY KEY, registration TEXT NOT NULL, snapshot_seq INTEGER NOT NULL, '
+    'snapshot_count INTEGER NOT NULL, format_version TEXT NOT NULL) WITHOUT ROWID',
     'CREATE TABLE IF NOT EXISTS conversation_search_messages ('
     'id INTEGER PRIMARY KEY, run_id TEXT NOT NULL, position INTEGER NOT NULL, hash TEXT NOT NULL, '
     'deltas TEXT NOT NULL, length INTEGER NOT NULL, words TEXT NOT NULL, text TEXT NOT NULL, '
@@ -244,7 +259,7 @@ class SqliteSearchIndex:
         self._ready = not conn.in_transaction
 
     async def refresh(self, run_ids: Sequence[str], load: Callable[[str], Awaitable[list[IndexedMessage]]]) -> None:
-        """Re-index each of `run_ids` whose `complete` snapshots changed since it was indexed.
+        """Re-index each of `run_ids` whose registration or `complete` snapshots changed since it was indexed.
 
         `load` renders a run's current record. Each run is written in its own short
         transaction, so indexing a large database does not hold the write lock other
@@ -255,42 +270,36 @@ class SqliteSearchIndex:
             messages = await load(run_id)
             await anyio.to_thread.run_sync(self._sync_replace, run_id, state, messages)
 
-    def _sync_stale(self, run_ids: list[str]) -> dict[str, tuple[int, int]]:
+    def _sync_stale(self, run_ids: list[str]) -> dict[str, _State]:
         with self._connect() as conn:
-            current: dict[str, tuple[int, int]] = {
-                run_id: (seq, count)
-                for run_id, seq, count in conn.execute(
-                    'SELECT run_id, MAX(seq), COUNT(*) FROM snapshots '
-                    "WHERE state = 'complete' AND run_id IN (SELECT value FROM json_each(?)) GROUP BY run_id",
+            current: dict[str, _State] = {
+                run_id: (registration, seq, count)
+                for run_id, registration, seq, count in conn.execute(_CURRENT_STATE, (_ids(run_ids),))
+            }
+            indexed: dict[str, tuple[str, int, int, str]] = {
+                run_id: (registration, seq, count, version)
+                for run_id, registration, seq, count, version in conn.execute(
+                    'SELECT run_id, registration, snapshot_seq, snapshot_count, format_version '
+                    'FROM conversation_search_runs WHERE run_id IN (SELECT value FROM json_each(?))',
                     (_ids(run_ids),),
                 )
             }
-            indexed: dict[str, tuple[int, int, int]] = {
-                run_id: (seq, count, version)
-                for run_id, seq, count, version in conn.execute(
-                    'SELECT run_id, snapshot_seq, snapshot_count, format_version FROM conversation_search_runs '
-                    'WHERE run_id IN (SELECT value FROM json_each(?))',
-                    (_ids(run_ids),),
-                )
-            }
-        states = {run_id: current.get(run_id, (0, 0)) for run_id in run_ids}
-        return {run_id: state for run_id, state in states.items() if indexed.get(run_id) != (*state, _FORMAT_VERSION)}
+        return {run_id: state for run_id, state in current.items() if indexed.get(run_id) != (*state, _FORMAT_VERSION)}
 
-    def _sync_replace(self, run_id: str, state: tuple[int, int], messages: list[IndexedMessage]) -> None:
+    def _sync_replace(self, run_id: str, state: _State, messages: list[IndexedMessage]) -> None:
         with self._connect() as conn, _transaction(conn, 'BEGIN IMMEDIATE'):
             # Another process may have indexed this state, or a newer one that is now current,
-            # while `messages` loaded; or deleted the run, whose text must not come back.
+            # while `messages` loaded; or deleted the run, whose text must not come back, even
+            # under a new run that reuses its id.
             indexed = conn.execute(
-                'SELECT snapshot_seq, snapshot_count, format_version FROM conversation_search_runs WHERE run_id = ?',
+                'SELECT registration, snapshot_seq, snapshot_count, format_version '
+                'FROM conversation_search_runs WHERE run_id = ?',
                 (run_id,),
             ).fetchone()
-            current = conn.execute(
-                "SELECT COALESCE(MAX(seq), 0), COUNT(*) FROM snapshots WHERE state = 'complete' AND run_id = ?",
-                (run_id,),
-            ).fetchone()
-            if indexed in ((*state, _FORMAT_VERSION), (*current, _FORMAT_VERSION)):
+            current = conn.execute(_CURRENT_STATE, (_ids([run_id]),)).fetchone()
+            if current is None or current[1] != state[0]:
                 return
-            if conn.execute('SELECT 1 FROM runs WHERE run_id = ?', (run_id,)).fetchone() is None:
+            if indexed in ((*state, _FORMAT_VERSION), (*current[1:], _FORMAT_VERSION)):
                 return
             conn.execute('DELETE FROM conversation_search_messages WHERE run_id = ?', (run_id,))
             conn.executemany(
@@ -303,7 +312,7 @@ class SqliteSearchIndex:
             )
             conn.execute(
                 'INSERT OR REPLACE INTO conversation_search_runs '
-                '(run_id, snapshot_seq, snapshot_count, format_version) VALUES (?, ?, ?, ?)',
+                '(run_id, registration, snapshot_seq, snapshot_count, format_version) VALUES (?, ?, ?, ?, ?)',
                 (run_id, *state, _FORMAT_VERSION),
             )
 

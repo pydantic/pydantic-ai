@@ -472,6 +472,27 @@ class TestFullTextIndex:
         rendered = await _search(_toolset(store, scope='conversation'), 'marmot', conversation_id='c1')
         assert 'secret' not in rendered
 
+    async def test_a_run_reregistered_while_indexing_keeps_none_of_the_old_text(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Text loaded for a run that was then deleted and its id reused is not written under the new run."""
+        database = tmp_path / 'sessions.db'
+        store = SqliteStepStore(database=database)
+        await store.register_run(RunRecord(run_id='r1', conversation_id='c1', started_at=_started(1)))
+        original = SnapshotHistorySource.run_history
+
+        async def run_history(source: SnapshotHistorySource, *, run_id: str) -> list[ModelMessage]:
+            monkeypatch.setattr(SnapshotHistorySource, 'run_history', original)
+            await _write(database, "DELETE FROM runs WHERE run_id = 'r1'")
+            await store.register_run(RunRecord(run_id='r1', conversation_id='c2', started_at=_started(2)))
+            return [_user('the deleted WOMBAT secret')]
+
+        monkeypatch.setattr(SnapshotHistorySource, 'run_history', run_history)
+        await _search(_toolset(store, scope='conversation'), 'wombat', conversation_id='c1')
+
+        rendered = await _search(_toolset(store, scope='conversation'), 'wombat', conversation_id='c2')
+        assert 'secret' not in rendered
+
     async def test_a_subclassed_source_or_store_scans(self, tmp_path: Path) -> None:
         """A subclass can change what a run's history holds, so it never shares the index."""
         database = tmp_path / 'sessions.db'
