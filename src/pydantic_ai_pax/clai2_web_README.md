@@ -63,8 +63,8 @@ recalls the session's sent prompts, newest first, and Down on its last line step
 unsent draft. Each session's unsent text draft is also saved in this browser's `localStorage` (up to
 the 50 most recently edited sessions and 200,000 characters total), so reloading or reopening a tab
 restores it without sending it while the same `pax --web` server is running (and across restarts
-only with a fixed `web.port`); pasted images stay in memory for the open page only, clearing a draft
-or having a sent message accepted removes the saved copy, as does deleting the session. Drafts left
+only with a fixed `web.port`). Clearing a draft, having a sent message accepted, or deleting the
+session removes the saved copy. Pasted images stay in memory for the open page only. Drafts left
 untouched for 30 days are dropped, and those saved under an earlier port stay in the browser
 profile until you clear that address's site data.
 
