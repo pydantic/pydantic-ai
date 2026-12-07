@@ -9,6 +9,7 @@ a kept `user_data_dir` profile; the model showing the window; and the model leav
 """
 
 import shutil
+import zipfile
 from collections.abc import Callable, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
@@ -433,7 +434,7 @@ async def download_chrome(source: CDPBrowserSource[DepsT], dialogs: Dialogs) -> 
             description=f'Downloading Chrome for Testing ({plat}) into {terminal_text(str(dest), keep="")}. Press Esc to cancel.',
             task=task,
         )
-    except (RuntimeError, httpx.HTTPError, OSError) as exc:
+    except (RuntimeError, httpx.HTTPError, OSError, zipfile.BadZipFile) as exc:
         return [f'Download failed: {exc}']
     if not finished:
         return ['Download cancelled.']

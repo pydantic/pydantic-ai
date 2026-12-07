@@ -283,11 +283,13 @@ async def test_the_menu_row_reports_a_failed_or_cancelled_download(monkeypatch: 
     saved: list[dict[str, JsonValue]] = []
     source = _source(saved)
 
-    async def failing(dest: Path, *, on_status: Callable[[str], None]) -> Path:
-        raise httpx.ConnectError('offline')
+    for error in (httpx.ConnectError('offline'), zipfile.BadZipFile('not a zip file')):
 
-    monkeypatch.setattr(cdp_browser_module, 'download_chrome_for_testing', failing)
-    assert await download_chrome(source, ScriptedDialogs([Finish()])) == ['Download failed: offline']
+        async def failing(dest: Path, *, on_status: Callable[[str], None], error: Exception = error) -> Path:
+            raise error
+
+        monkeypatch.setattr(cdp_browser_module, 'download_chrome_for_testing', failing)
+        assert await download_chrome(source, ScriptedDialogs([Finish()])) == [f'Download failed: {error}']
 
     async def slow(dest: Path, *, on_status: Callable[[str], None]) -> Path:
         on_status('Downloading...')
