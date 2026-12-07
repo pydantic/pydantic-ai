@@ -202,6 +202,7 @@ Need deterministic, fast tests?
 | Gemini API decisions endpoint (text and image input; structured output only) | `google-decisions:` | `google-decisions:gemini-decision-1` |
 | Decision models on the `/v1/systemone` API (CLM, Laya; structured output only; needs `SYSTEM_ONE_BASE_URL`) | `system-one:` | `system-one:clm-latest` |
 | Cloudflare Workers AI Clef (text and image input; structured output only; needs `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID`) | `cloudflare-decisions:` | `cloudflare-decisions:@cf/cloudflare/clef-flash` |
+| OpenRouter's decision models (text input only in Pydantic AI; structured output only; needs `OPENROUTER_API_KEY`) | `openrouter-decisions:` | `openrouter-decisions:liquid/d1.2` |
 | AWS Bedrock | `bedrock:` | `bedrock:anthropic.claude-sonnet-4-6` |
 | AWS Bedrock Mantle | `bedrock-mantle:` | `bedrock-mantle:openai.gpt-oss-120b` |
 | Azure | `azure:` | `azure:gpt-5.2` |
@@ -252,8 +253,9 @@ To let the users of an open-source or local app run it on their own ChatGPT plan
 | `PrefixTools` | Wraps a capability and prefixes its tool names | Yes |
 | `NativeTool` | Registers a provider-native tool with the agent | Yes |
 | `Toolset` | Wraps an `AbstractToolset` | No |
-| `ProcessHistory` | Wraps a history processor function — a thin wrapper over the `before_model_request` hook | No |
+| `ProcessHistory` | Wraps a history processor function, run as the `process_history` hook | No |
 | `ModelFallback` | Attempts other models when a request fails or its response is rejected | Yes |
+| `ModelInstructions` | Adds a block of instructions per model: a mapping of name globs (first match wins, `'*'` for the rest) or a callable; a model switch appends a changed text and drops the block for a model with none; resolved again for each `ModelFallback` attempt | Yes (mapping) |
 | `RetryOnModelErrors` | Retries the same model on rate limits, overloaded or unavailable models, 5xx and connection errors, with backoff | Yes |
 | `Caching` | Prompt caching across providers; several providers cache nothing without it | Yes |
 | `BatchModelRequests` | Sends model requests through the OpenAI, Anthropic or Gemini batch API at batch prices; runs started together share batches | Yes |

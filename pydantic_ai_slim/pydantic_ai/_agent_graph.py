@@ -714,6 +714,8 @@ class _StepRecording:
     """The model settings changes currently recorded on each target."""
     resolved: list[_messages.InstructionPart] | None
     """The instruction parts currently recorded, as resolved before the hooks."""
+    removed: frozenset[_messages.InstructionId]
+    """The ids of the blocks the instructions currently recorded remove (see `update_instruction_history`)."""
     sent: list[_messages.InstructionPart] | None
     """The instruction parts currently sent."""
     effort: ThinkingEffort | None
@@ -727,6 +729,7 @@ class _StepRecording:
         model: models.Model,
         model_settings: ModelSettings | None,
         resolved: list[_messages.InstructionPart] | None,
+        removed: frozenset[_messages.InstructionId],
     ) -> None:
         """Record the instructions resolved for `model`, and `model_settings`, in place of what's recorded now.
 
@@ -734,8 +737,9 @@ class _StepRecording:
         instruction parts to send.
         """
         rewrites_outside_prefix = model._rewrite_instructions_outside_prefix  # pyright: ignore[reportPrivateUsage]
-        record_instructions = self.parameters is not None and (resolved, rewrites_outside_prefix) != (
+        record_instructions = self.parameters is not None and (resolved, removed, rewrites_outside_prefix) != (
             self.resolved,
+            self.removed,
             self.rewrites_outside_prefix,
         )
         effort = model._unified_effort(model_settings)  # pyright: ignore[reportPrivateUsage]
@@ -755,6 +759,7 @@ class _StepRecording:
             for target, instructions in zip([*self.targets, *self.instruction_targets], self.instructions):
                 target.instructions = instructions
             self.resolved = resolved
+            self.removed = removed
             self.rewrites_outside_prefix = rewrites_outside_prefix
             self.sent = self._record_instructions(resolved)
             self.instruction_records = [target.parts[start:] for target, start in zip(self.targets, self.starts)]
@@ -801,7 +806,11 @@ class _StepRecording:
             parameters, self.resolved_loaded_parts, self.loaded_capability_ids
         )
         sent = update_instruction_history(
-            self.messages, prefix_parts, self.targets, rewrites_outside_prefix=self.rewrites_outside_prefix
+            self.messages,
+            prefix_parts,
+            self.targets,
+            removed=self.removed,
+            rewrites_outside_prefix=self.rewrites_outside_prefix,
         )
         for target in self.instruction_targets:
             if sent is None:
@@ -1415,12 +1424,12 @@ class GraphAgentState:
         # thread-safe list subclass. Pydantic deserialization also runs this hook.
         self.pending_messages = _enqueue.PendingMessageQueue(self.pending_messages)
 
-    def check_incomplete_tool_call(self, call: _messages.ToolCallPart | None = None) -> None:
-        """Raise `IncompleteToolCall` if the last model response was truncated mid-tool-call.
+    def is_incomplete_tool_call(self, call: _messages.ToolCallPart | None = None) -> bool:
+        """Whether the last model response was truncated mid-tool-call.
 
-        When `call` is given, only raise if it is the tool call that was truncated.
+        When `call` is given, only whether it is the tool call that was truncated.
         """
-        if (
+        return bool(
             self.message_history
             and isinstance(model_response := self.message_history[-1], _messages.ModelResponse)
             and model_response.finish_reason == 'length'
@@ -1428,7 +1437,14 @@ class GraphAgentState:
             and isinstance(tool_call := model_response.parts[-1], _messages.ToolCallPart)
             and (call is None or call.tool_call_id == tool_call.tool_call_id)
             and _output.are_tool_call_args_cut_off(tool_call)
-        ):
+        )
+
+    def check_incomplete_tool_call(self, call: _messages.ToolCallPart | None = None) -> None:
+        """Raise `IncompleteToolCall` if the last model response was truncated mid-tool-call.
+
+        When `call` is given, only raise if it is the tool call that was truncated.
+        """
+        if self.is_incomplete_tool_call(call):
             raise exceptions.IncompleteToolCall(_output.incomplete_tool_call_message(self.last_max_tokens))
 
     def consume_output_retry(
@@ -1490,7 +1506,11 @@ class GraphAgentDeps(Generic[DepsT, OutputDataT]):
     usage_limits: _usage.UsageLimits
     max_output_retries: int
     end_strategy: EndStrategy
-    get_instructions: Callable[[RunContext[DepsT]], Awaitable[list[_messages.InstructionPart] | None]]
+    get_instructions: Callable[
+        [RunContext[DepsT]],
+        Awaitable[tuple[list[_messages.InstructionPart] | None, frozenset[_messages.InstructionId]]],
+    ]
+    """Resolve the agent's and capabilities' instruction parts, with the ids of the blocks they remove."""
 
     output_schema: _output.OutputSchema[OutputDataT]
     output_validators: list[_output.OutputValidator[DepsT, OutputDataT]]
@@ -2213,7 +2233,7 @@ async def _get_instructions(
     """
     parts: list[_messages.InstructionPart] = []
 
-    base = await ctx.deps.get_instructions(run_context)
+    base, _ = await ctx.deps.get_instructions(run_context)
     if base:
         parts.extend(base)
 
@@ -3371,6 +3391,10 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
     """The feedback a `ModelRetry` that rejected the streamed response was reported with, which the retry then sends."""
     _step_instruction_parts: list[_messages.InstructionPart] | None = field(repr=False, init=False, default=None)
     """The instruction parts this request step resolved for its model, before the hooks ran, without the loaded ones."""
+    _step_removed_instruction_ids: frozenset[_messages.InstructionId] = field(
+        repr=False, init=False, default=frozenset[_messages.InstructionId]()
+    )
+    """The ids of the blocks this request step's instructions removed (see `update_instruction_history`)."""
     _step_toolset_instruction_parts: list[_messages.InstructionPart] = field(
         repr=False, init=False, default_factory=list[_messages.InstructionPart]
     )
@@ -4317,7 +4341,7 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
 
         # Fetch instructions now that dynamic toolsets have been resolved by for_run_step.
         self._step_instruction_window = instruction_window(ctx.state.message_history) is not None
-        instruction_parts = await self._resolve_step_instructions(ctx, run_context)
+        instruction_parts, self._step_removed_instruction_ids = await self._resolve_step_instructions(ctx, run_context)
         self.request.instructions = _shared_instructions(
             _messages.InstructionPart.join(instruction_parts) if instruction_parts else None,
             self.request,
@@ -4370,8 +4394,10 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         run_context: RunContext[DepsT],
         *,
         for_attempt: bool = False,
-    ) -> list[_messages.InstructionPart] | None:
+    ) -> tuple[list[_messages.InstructionPart] | None, frozenset[_messages.InstructionId]]:
         """Resolve the step's instruction parts for `run_context.model`, sorted, without the loaded capabilities'.
+
+        Also returns the ids of the blocks they remove (see `update_instruction_history`).
 
         For an attempt at another model, only the agent's and capabilities' instructions are resolved again: the
         toolsets' are the ones the step resolved. A toolset's instructions can come from a durable unit, like an MCP
@@ -4382,12 +4408,13 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
             self._step_toolset_instruction_parts = await collect_toolset_instructions(
                 ctx.deps.tool_manager.toolset, run_context
             )
-        parts = [*(await ctx.deps.get_instructions(run_context) or ()), *self._step_toolset_instruction_parts]
+        base, removed = await ctx.deps.get_instructions(run_context)
+        parts = [*(base or ()), *self._step_toolset_instruction_parts]
         instruction_parts = _messages.InstructionPart.sorted(parts) or None
         if instruction_parts is None and self._step_instruction_window:
             # An empty source set withdraws tracked blocks; hooks can still explicitly unset parts.
             instruction_parts = []
-        return instruction_parts
+        return instruction_parts, removed
 
     def _resolve_step_model_settings(
         self,
@@ -4483,10 +4510,10 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         *,
         original_request_context: ModelRequestContext,
     ) -> ModelRequestContext:
-        """Apply `before_model_request` and finalize the step's persistent state inside the wrapped lifecycle.
+        """Apply `process_history` and `before_model_request`, and finalize the step's persistent state, inside the wrap.
 
-        This runs once per request step. Everything that depends on which model serves the request
-        runs per attempt, in `_prepare_attempt`.
+        This runs once per request step, so the history the processors write back is in place before any attempt
+        compacts it. Everything that depends on which model serves the request runs per attempt, in `_prepare_attempt`.
         """
         persistent_messages_before_processing = len(ctx.state.message_history)
         mirrored_messages = HistoryMirroringMessages(
@@ -4494,9 +4521,12 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         )
         request_context.messages = mirrored_messages
         try:
-            # A load from code in `before_model_request` is recorded on the request being prepared, below.
+            # A load from code in `process_history` or `before_model_request` is recorded on the request being
+            # prepared, below.
             with capability_load_window(run_context.pending_messages):
-                processed_context = await ctx.deps.root_capability.before_model_request(run_context, request_context)
+                processed_context = await ctx.deps.root_capability._before_model_request_step(  # pyright: ignore[reportPrivateUsage]
+                    run_context, request_context
+                )
         finally:
             # Only the before-chain keeps the old write-back; wrap and after hooks get a request-only list.
             mirrored_messages.detach()
@@ -4724,7 +4754,11 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         request_context.model_request_parameters = replace(
             hook_parameters,
             instruction_parts=update_instruction_history(
-                messages, prefix_parts, recording_targets, rewrites_outside_prefix=rewrites_outside_prefix
+                messages,
+                prefix_parts,
+                recording_targets,
+                removed=self._step_removed_instruction_ids,
+                rewrites_outside_prefix=rewrites_outside_prefix,
             ),
             instruction_visibility=None,
         )
@@ -4775,6 +4809,7 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
             instruction_records=instruction_records,
             settings_records=[target.parts[start:] for target, start in zip(recording_targets, settings_starts)],
             resolved=self._step_instruction_parts,
+            removed=self._step_removed_instruction_ids,
             sent=request_context.model_request_parameters.instruction_parts,
             effort=effort,
             rewrites_outside_prefix=rewrites_outside_prefix,
@@ -4802,7 +4837,11 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
             if recording is not None and self._recorded_for_other_model:
                 # Back at the step's model after an attempt at another: record what the step resolved for it again.
                 recording.record(
-                    ctx, request_context.model, request_context.model_settings, self._step_instruction_parts
+                    ctx,
+                    request_context.model,
+                    request_context.model_settings,
+                    self._step_instruction_parts,
+                    self._step_removed_instruction_ids,
                 )
                 self._recorded_for_other_model = False
             return
@@ -4810,17 +4849,17 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         # A resumed suspended response is continued with the instructions it was sent (see `_prepare_resume_request`),
         # and instruction parts a hook changed stay as it left them.
         resolve_instructions = recording is not None and recording.parameters is not None
-        resolved = (
+        resolved, removed = (
             await self._resolve_step_instructions(ctx, attempt_context, for_attempt=True)
             if resolve_instructions
-            else None
+            else (None, frozenset[_messages.InstructionId]())
         )
         request_context.model_settings = _copy_settings(
             baseline.with_hook_changes(ctx.deps.get_model_settings(attempt_context).layered)
         )
         if recording is None:
             return
-        recording.record(ctx, request_context.model, request_context.model_settings, resolved)
+        recording.record(ctx, request_context.model, request_context.model_settings, resolved, removed)
         self._recorded_for_other_model = True
         if resolve_instructions:
             # Explicitly none rather than unset: unset parts make the model fall back to the instructions recorded

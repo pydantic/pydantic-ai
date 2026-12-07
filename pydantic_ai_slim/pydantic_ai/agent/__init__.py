@@ -2392,8 +2392,11 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
 
         async def get_instructions(
             run_context: RunContext[AgentDepsT],
-        ) -> list[_messages.InstructionPart] | None:
-            return await _instructions.resolve_sourced_instructions(sourced_instructions, run_context) or None
+        ) -> tuple[list[_messages.InstructionPart] | None, frozenset[_messages.InstructionId]]:
+            parts, removed = await _instructions.resolve_sourced_instructions_and_removals(
+                sourced_instructions, run_context
+            )
+            return parts or None, removed
 
         # The deferred capabilities the model has already loaded in prior steps; the graph
         # refreshes this from history before each model request, so the seed only matters
