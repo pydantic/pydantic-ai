@@ -720,9 +720,9 @@ def index_workflow_agents(
     return by_name
 
 
-def _refuse_unbounded_scripts(ctx: RunContext[object]) -> None:
+def _refuse_unbounded_scripts() -> None:
     """Raise in replayed orchestrator code that nothing bounds, where a script would have no time limit."""
-    if (unbounded := unbounded_replay_engine(ctx)) is not None:
+    if (unbounded := unbounded_replay_engine()) is not None:
         raise UserError(
             f"`DynamicWorkflow` can't run scripts in this {unbounded.engine_name} "
             f'{unbounded.durable_container_noun}: {unbounded.engine_name} replays orchestrator code, so a '
@@ -1068,7 +1068,7 @@ class DynamicWorkflowToolset(AbstractToolset[AgentDepsT]):
     async def call_tool(
         self, name: str, tool_args: dict[str, Any], ctx: RunContext[AgentDepsT], tool: ToolsetTool[AgentDepsT]
     ) -> Any:
-        _refuse_unbounded_scripts(ctx)
+        _refuse_unbounded_scripts()
         code = tool_args['code']
         budget_exhausted = False
         completed_dispatches: list[_CompletedDispatch] = []

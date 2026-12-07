@@ -1559,7 +1559,7 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
 
         Only there do a snippet's turns have to run as activities, where `max_duration_seconds` stops them.
         """
-        if (spec := unbounded_replay_engine(ctx)) is None:
+        if (spec := unbounded_replay_engine()) is None:
             return None
         blockers = self._turn_config_blockers()
         if self._turn_operation(ctx) is None:

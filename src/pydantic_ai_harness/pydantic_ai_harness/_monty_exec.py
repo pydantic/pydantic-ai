@@ -31,9 +31,8 @@ from anyio.from_thread import BlockingPortal, start_blocking_portal
 from opentelemetry import context as otel_context
 from typing_extensions import TypeIs, TypeVarTuple, Unpack
 
-from pydantic_ai import RunContext
 from pydantic_ai._utils import is_async_callable, run_in_executor
-from pydantic_ai.durable_exec import BaseDurabilityCapability, DurabilityEngineSpec
+from pydantic_ai.durable_exec import DurabilityEngineSpec
 from pydantic_ai.exceptions import UserError
 from pydantic_ai_harness._typeguards import is_object_tuple, is_str_keyed_dict
 
@@ -107,7 +106,7 @@ def in_durable_task_orchestration() -> bool:
     return bridge is not None and bridge.current_loop() is not None
 
 
-def unbounded_replay_engine(ctx: RunContext[object]) -> DurabilityEngineSpec | None:
+def unbounded_replay_engine() -> DurabilityEngineSpec | None:
     """The engine running this code, when it's Azure Durable Task, which replays code on a loop that can't be stopped.
 
     The Azure Durable Task SDK replays the orchestrator on a loop of its own, and nothing stops orchestrator
@@ -117,19 +116,12 @@ def unbounded_replay_engine(ctx: RunContext[object]) -> DurabilityEngineSpec | N
     Only Azure Durable Task is gated for now. Every other engine keeps its current behavior until Monty has
     a deterministic step budget (https://github.com/pydantic/monty/issues/1457), which every engine will then apply.
     """
-    azure = sys.modules.get('pydantic_ai_harness.azure_durable_task')
-    if azure is None:
-        # The optional extra isn't in use, so this can't be Azure Durable Task.
+    if not in_durable_task_orchestration():
         return None
+    # In an orchestration the bridge is loaded, so the optional extra is imported.
+    azure = sys.modules['pydantic_ai_harness.azure_durable_task']
     azure_spec: DurabilityEngineSpec = azure.AzureDurableTaskDurability.engine_spec
-    # The active orchestration loop is authoritative; the capability check covers code it hasn't entered yet.
-    in_azure = in_durable_task_orchestration() or any(
-        isinstance(capability, BaseDurabilityCapability)
-        and capability.in_durable_context
-        and capability.engine_spec is azure_spec
-        for capability in ctx.capabilities.values()
-    )
-    return azure_spec if in_azure else None
+    return azure_spec
 
 
 def replay_safe_limits(configured: ResourceLimits, *, replayed: bool) -> ResourceLimits:
