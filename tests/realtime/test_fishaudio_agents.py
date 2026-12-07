@@ -413,10 +413,13 @@ async def test_settings_validation_and_tool_choice_guards() -> None:
         async with agent.realtime(model).session():
             pass  # pragma: no cover
 
-    # restrictive tool_choice='none' raises
+    # restrictive tool_choice='none' raises even when no local tools are registered (hosted webhooks remain enabled)
     model = _make_model(rest, transport, settings={'tool_choice': 'none'})
     with pytest.raises(UserError, match='per-session `tool_choice` restrictions'):
         async with agent.realtime(model).session():
+            pass  # pragma: no cover
+    with pytest.raises(UserError, match='per-session `tool_choice` restrictions'):
+        async with Agent().realtime(model).session():
             pass  # pragma: no cover
 
     # restrictive allow-list raises
@@ -2555,3 +2558,76 @@ async def test_agent_id_validation_redaction_and_tls_livekit_url() -> None:
     with pytest.raises(RealtimeError, match='non-TLS `livekit_url`'):
         async with Agent().realtime(model_plain).session():
             pass  # pragma: no cover
+
+
+async def test_livekit_connect_cancellation_shields_join_and_cleans_up(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Cancelling `connect()` mid-join leaves the SDK join uncancelled and disconnects once it settles."""
+    # Case A: join succeeds after caller cancellation -> deferred disconnect fires after join completes.
+    join_started = asyncio.Event()
+    release_join = asyncio.Event()
+    deferred_disconnected = asyncio.Event()
+    join_completed = False
+
+    class _SlowJoinRoom(_FakeRoom):
+        def __init__(self, *, fail_after_release: bool = False) -> None:
+            super().__init__()
+            self._fail_after_release = fail_after_release
+            self.disconnect_count = 0
+
+        async def connect(self, url: str, token: str, options: Any = None) -> None:
+            nonlocal join_completed
+            join_started.set()
+            await release_join.wait()
+            if self._fail_after_release:
+                raise rtc.ConnectError('late failure')
+            join_completed = True
+            self.connected_args = (url, token, options)
+
+        async def disconnect(self) -> None:
+            self.disconnected = True
+            self.disconnect_count += 1
+            if join_completed:
+                deferred_disconnected.set()
+
+    room_ok = _SlowJoinRoom()
+    _patch_livekit_sdk(monkeypatch, room_ok)
+    transport_ok = _LiveKitRoomTransport(input_sample_rate=24000, output_sample_rate=24000, publish_audio=False)
+    task = asyncio.create_task(transport_ok.connect('wss://lk.test', 'tok', connect_timeout=5.0))
+    await join_started.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    # Join is still uncancelled; releasing it completes join and triggers deferred disconnect.
+    release_join.set()
+    await deferred_disconnected.wait()
+    assert room_ok.disconnect_count >= 2
+
+    # Case B: join fails after caller cancellation -> cleanup suppresses late error with no dangling exception.
+    join_started.clear()
+    release_join.clear()
+    room_err = _SlowJoinRoom(fail_after_release=True)
+    _patch_livekit_sdk(monkeypatch, room_err)
+    transport_err = _LiveKitRoomTransport(input_sample_rate=24000, output_sample_rate=24000, publish_audio=False)
+    task_err = asyncio.create_task(transport_err.connect('wss://lk.test', 'tok', connect_timeout=5.0))
+    await join_started.wait()
+    task_err.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task_err
+    release_join.set()
+    await asyncio.gather(*list(rt_fish._BACKGROUND_CLEANUP_TASKS))  # pyright: ignore[reportPrivateUsage]
+    assert room_err.disconnect_count == 1
+
+    # Also cover `_on_timeout` closing an open client-tool batch deterministically.
+    monkeypatch.setattr(rt_fish, '_TOOL_CALL_BATCH_WINDOW', 0.0)
+    t_batch = FakeLiveKitTransport()
+    conn_batch = FishAudioAgentsRealtimeConnection(t_batch, session_id='sess_batch')
+    t_batch.push_agent_event(
+        {'type': 'client_tool.call', 'callId': 'c_batch', 'toolName': 'ping', 'params': {}, 'expectsResponse': True}
+    )
+    batch_events: list[Any] = []
+    async for frame in conn_batch.frames():
+        batch_events.extend(frame)
+        if any(isinstance(ev, rt_fish.SessionUsage) for ev in frame):
+            t_batch.push_agent_event({'type': 'session.ended', 'reason': 'user_hangup'})
+    assert any(isinstance(ev, rt_fish.ToolCall) and ev.tool_call_id == 'c_batch' for ev in batch_events)
+    assert any(isinstance(ev, rt_fish.SessionUsage) for ev in batch_events)

@@ -518,6 +518,9 @@ class _LiveKitTransport(Protocol):
     async def close(self) -> None: ...
 
 
+_BACKGROUND_CLEANUP_TASKS: set[asyncio.Task[None]] = set()
+
+
 class _LiveKitRoomTransport:
     """Production `_LiveKitTransport` backed by `livekit.rtc.Room`."""
 
@@ -564,12 +567,18 @@ class _LiveKitRoomTransport:
 
     async def connect(self, url: str, token: str, *, connect_timeout: float) -> None:
         self._wire_handlers()
-        try:
-            await self._room.connect(
+        # `livekit.rtc.Room.connect` is not cancellation-safe (livekit/python-sdks#784): cancelling it mid-join
+        # strands the native FFI handshake and can SIGTERM the process. Shield the SDK join from caller
+        # cancellation and disconnect once the join settles if the caller cancelled early.
+        connect_task: asyncio.Task[None] = asyncio.create_task(
+            self._room.connect(
                 url,
                 token,
                 options=rtc.RoomOptions(auto_subscribe=True, connect_timeout=connect_timeout),
             )
+        )
+        try:
+            await asyncio.shield(connect_task)
             self._connected = True
             self._local_identity = self._room.local_participant.identity
             self._seed_existing_participants()
@@ -579,8 +588,23 @@ class _LiveKitRoomTransport:
             await self.close()
             raise _LiveKitTransportError(f'LiveKit connect failed: {e}') from e
         except BaseException:
+            if not connect_task.done():
+                self._schedule_connect_cleanup(connect_task)
             await self.close()
             raise
+
+    def _schedule_connect_cleanup(self, connect_task: asyncio.Task[None]) -> None:
+        async def _cleanup() -> None:
+            try:
+                await connect_task
+            except Exception:
+                return
+            with contextlib.suppress(Exception):
+                await self._room.disconnect()
+
+        cleanup_task = asyncio.create_task(_cleanup())
+        _BACKGROUND_CLEANUP_TASKS.add(cleanup_task)
+        cleanup_task.add_done_callback(_BACKGROUND_CLEANUP_TASKS.discard)
 
     def _wire_handlers(self) -> None:
         # Register all handlers BEFORE connecting: Fish Audio may already be speaking on join,
@@ -1317,9 +1341,7 @@ class FishAudioAgentsRealtimeModel(RealtimeModel):
             "A realtime session can't force a tool call: Fish Audio Agents have no per-response tool choice, "
             "so `tool_choice='required'` or a list of tool names is not supported.",
         )
-        restricts = (tool_choice == 'none' and bool(tools)) or (
-            isinstance(tool_choice, tuple) and len(advertised_tools) < len(tools)
-        )
+        restricts = tool_choice == 'none' or (isinstance(tool_choice, tuple) and len(advertised_tools) < len(tools))
         if restricts:
             raise UserError(
                 'Fish Audio Agents do not support per-session `tool_choice` restrictions (`none` or an allow-list '
