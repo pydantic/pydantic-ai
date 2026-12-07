@@ -22,7 +22,7 @@ from pathlib import Path
 from anyio import to_thread
 
 from pydantic_ai import AgentRunResult, RunContext
-from pydantic_ai.capabilities import AbstractCapability
+from pydantic_ai.capabilities import AbstractCapability, WrapperCapability
 from pydantic_ai.capabilities.abstract import WrapRunHandler
 from pydantic_ai.exceptions import ApprovalRequired
 from pydantic_ai.messages import InstructionPart
@@ -30,10 +30,28 @@ from pydantic_ai.toolsets import AbstractToolset, CombinedToolset, DynamicToolse
 from pydantic_ai_harness.permissions import Permissions
 from pydantic_ai_harness.plan_mode import PlanModeGuard
 from pydantic_ai_pax.plugins import DepsT
-from pydantic_ai_pax.plugins.compatibility import hooks_run, parts
+from pydantic_ai_pax.plugins.compatibility import parts
 from pydantic_ai_pax.plugins.loader import PluginError, PluginSettingsError, SessionPlugins
 
 LOAD_TOOL = 'load_plugin'
+
+HOOKS = frozenset(
+    name
+    for name in dir(AbstractCapability)
+    if name.startswith(('before_', 'after_', 'wrap_', 'on_', 'prepare_', 'handle_', 'get_wrapper_'))
+    or name in ('process_history', 'compact_history')
+)
+"""The `AbstractCapability` methods that see or change a run as it goes: requests, tool calls, output, events."""
+
+
+def hooks_run(capability: AbstractCapability[DepsT]) -> bool:
+    """Whether any part of `capability` overrides a `HOOKS` method; a wrapper counts only for what it changes."""
+    return any(
+        getattr(type(part), hook)
+        is not getattr(WrapperCapability if isinstance(part, WrapperCapability) else AbstractCapability, hook)
+        for part in parts(capability)
+        for hook in HOOKS
+    )
 
 
 @dataclass
@@ -94,6 +112,11 @@ class LoadAuthoredPlugin(AbstractCapability[DepsT]):
             return f'{name} hooks every run, so only the user reloads it, with /plugins reload {name}.'
         if not (_full_access(ctx) or ctx.tool_call_approved):
             raise ApprovalRequired()
+        # Reloading unloads it first, so its old tools go now, whether or not the new file loads.
+        run = ctx.run_id or ''
+        loaded = self._loaded_in_run.setdefault(run, {})
+        loaded.pop(name, None)
+        self._serve(run)
         try:
             await self.plugins.reload_here(name)
         except PluginSettingsError:
@@ -102,11 +125,13 @@ class LoadAuthoredPlugin(AbstractCapability[DepsT]):
         except (PluginError, ValueError) as exc:
             return f'{exc}\nNothing was loaded; fix the file and call {LOAD_TOOL} again.'
         self.plugins.append_instructions(name)
-        run = ctx.run_id or ''
-        loaded = self._loaded_in_run.setdefault(run, {})
         loaded[name] = self._toolsets(name)
-        self._served[run] = CombinedToolset[DepsT]([toolset for toolsets in loaded.values() for toolset in toolsets])
+        self._serve(run)
         return f'Loaded {name}. Its tools are callable from your next step; its instructions and hooks from the next prompt.'
+
+    def _serve(self, run: str) -> None:
+        toolsets = [toolset for toolsets in self._loaded_in_run[run].values() for toolset in toolsets]
+        self._served[run] = CombinedToolset[DepsT](toolsets)
 
     def _toolsets(self, name: str) -> list[AbstractToolset[DepsT]]:
         return [

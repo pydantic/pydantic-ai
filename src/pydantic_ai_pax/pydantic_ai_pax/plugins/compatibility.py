@@ -69,15 +69,6 @@ def included_by(factory: str, includes: Mapping[str, frozenset[str]]) -> str | N
     return next((name for name, included in includes.items() if factory in included), None)
 
 
-HOOKS = frozenset(
-    name
-    for name in dir(AbstractCapability)
-    if name.startswith(('before_', 'after_', 'wrap_', 'on_', 'prepare_', 'handle_', 'get_wrapper_'))
-    or name in ('process_history', 'compact_history')
-)
-"""The `AbstractCapability` methods that see or change a run as it goes: requests, tool calls, output, events."""
-
-
 def parts(capability: AbstractCapability[DepsT]) -> Iterator[AbstractCapability[DepsT]]:
     """Every part of `capability`, itself included, each once."""
     pending, seen = [capability], set[int]()
@@ -96,16 +87,6 @@ def parts(capability: AbstractCapability[DepsT]) -> Iterator[AbstractCapability[
 def binds(capability: AbstractCapability[DepsT], kind: Binds) -> bool:
     """Whether any part of `capability` is a `kind`."""
     return any(isinstance(part, kind) for part in parts(capability))
-
-
-def hooks_run(capability: AbstractCapability[DepsT]) -> bool:
-    """Whether any part of `capability` overrides a `HOOKS` method; a wrapper counts only for what it changes."""
-    return any(
-        getattr(type(part), hook)
-        is not getattr(WrapperCapability if isinstance(part, WrapperCapability) else AbstractCapability, hook)
-        for part in parts(capability)
-        for hook in HOOKS
-    )
 
 
 def agent_included(capabilities: Sequence[AgentCapability[DepsT]]) -> frozenset[str]:

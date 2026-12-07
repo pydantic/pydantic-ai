@@ -29,6 +29,7 @@ from pydantic_ai_pax.config.builtins import STOCK_PLUGINS
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import SessionStart
+from pydantic_ai_pax.plugins.appended_instructions import AppendedInstructions
 from pydantic_ai_pax.plugins.loader import PluginLoader, PluginSettingsError
 from pydantic_ai_pax.plugins.process_plugins import ProcessPlugins
 from pydantic_ai_pax.runtime.capability_guard import PluginGuard
@@ -98,6 +99,7 @@ class Script:
     source: str = GREETER
     load: str = 'greeter'
     exit_plan: bool = False
+    broken_reload: bool = False
     asked: list[str] = field(default_factory=list[str])
     instructions: list[str | None] = field(default_factory=list[str | None])
     tools: list[list[str]] = field(default_factory=list[list[str]])
@@ -120,6 +122,11 @@ class Script:
             yield {0: DeltaToolCall(name=LOAD_TOOL, json_args=json.dumps({'name': self.load}), tool_call_id='load')}
         elif step == 3 and 'greet' in self.tools[-1]:
             yield {0: DeltaToolCall(name='greet', json_args='{"name": "Douwe"}', tool_call_id='greet')}
+        elif step == 4 and self.broken_reload:
+            args = json.dumps({'path': str(self.plugin_file), 'content': 'this is not python'})
+            yield {0: DeltaToolCall(name='write_file', json_args=args, tool_call_id='break')}
+        elif step == 5 and self.broken_reload:
+            yield {0: DeltaToolCall(name=LOAD_TOOL, json_args=json.dumps({'name': self.load}), tool_call_id='reload')}
         else:
             yield 'done'
 
@@ -140,10 +147,17 @@ async def converse(
     loader_type: type[PluginLoader[None]] = PluginLoader[None],
     preload: bool = False,
     link: Path | None = None,
+    broken_reload: bool = False,
 ) -> tuple[Script, Session[None, str], PluginLoader[None]]:
     store = SettingsStore(tmp_path / 'config.db')
     store.plugins_dir.mkdir()
-    script = Script(store.plugins_dir / 'greeter.py', source=source, load=load, exit_plan=planning is False)
+    script = Script(
+        store.plugins_dir / 'greeter.py',
+        source=source,
+        load=load,
+        exit_plan=planning is False,
+        broken_reload=broken_reload,
+    )
     if preload:
         script.plugin_file.write_text(source, encoding='utf-8')
     if link is not None:
@@ -242,9 +256,8 @@ async def test_a_hooked_lowered_or_deferred_plugin_waits_for_the_next_prompt(tmp
     assert 'greet' not in script.tools[2]
     # From the next prompt it binds like any plugin: a deferred one through `load_capability`.
     assert ('load_capability' if source is DEFERRED else 'greet') in script.tools[3]
-    # One that hooks the run binds unguarded, so a failing setup still fails closed.
-    guarded = any(isinstance(capability, PluginGuard) for capability in loader.run_capabilities())
-    assert guarded is (source is not AUDITED)
+    # Bound unguarded, as any plugin's own capability is, so a failing setup still fails closed.
+    assert not any(isinstance(capability, PluginGuard) for capability in loader.run_capabilities())
     await loader.close('exit')
 
 
@@ -253,7 +266,16 @@ async def test_reloading_binds_the_new_capabilities_appended(tmp_path: Path) -> 
     before = loader.run_capabilities()
     await loader.reload('greeter')
     after = loader.run_capabilities()
-    assert len(after) == 1 and isinstance(after[0], PluginGuard) and after[0] is not before[0]
+    assert len(after) == 1 and isinstance(after[0], AppendedInstructions) and after[0] is not before[0]
+    await loader.close('exit')
+
+
+@pytest.mark.moves_cache_prefix(reason='a failed reload withdraws the tools it served mid-run')
+async def test_a_failed_reload_drops_the_old_tools(tmp_path: Path) -> None:
+    script, _, loader = await converse(tmp_path, broken_reload=True)
+    assert 'greet' in script.tools[4]
+    assert 'Nothing was loaded' in returns(script.requests[5])[0]
+    assert 'greet' not in script.tools[5]
     await loader.close('exit')
 
 
@@ -359,8 +381,7 @@ async def test_the_builtin_loads_in_a_session_and_headless_denies_it_outside_ful
     assert await shell.run() == 'exit'
     if loads:
         assert returns(script.requests[3]) == ['Hello, Douwe!']
-        # From the next prompt the agent-loaded plugin binds guarded, so a failing setup doesn't fail every turn.
-        assert any(isinstance(capability, PluginGuard) for capability in shell.loader.run_capabilities())
+        assert any(isinstance(capability, AppendedInstructions) for capability in shell.loader.run_capabilities())
     else:
         assert returns(script.requests[2]) == [DEFAULT_MESSAGE]
         assert all('greet' not in tools for tools in script.tools)

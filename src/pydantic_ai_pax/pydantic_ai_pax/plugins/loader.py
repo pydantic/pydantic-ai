@@ -71,7 +71,6 @@ from pydantic_ai_pax.plugins.compatibility import (
     INCLUDED,
     agent_skip_notice,
     binds,
-    hooks_run,
     included_by,
 )
 from pydantic_ai_pax.plugins.describe import describe
@@ -265,8 +264,8 @@ class SessionPlugins(Generic[DepsT]):
         # The capability Pax built from a `module:Class` declaration's settings, by plugin.
         self._from_settings: dict[str, AbstractCapability[DepsT]] = {}
         self._guards: dict[str, PluginGuard[DepsT]] = {}
-        # Plugins the model loaded mid-conversation, whose instructions append rather than rewrite, with the guarded
-        # wrapper built for each of their capabilities, so the snapshot a run binds keeps its identity.
+        # Plugins the model loaded mid-conversation, whose instructions append rather than rewrite, with the wrapper
+        # built for each of their capabilities, so the snapshot a run binds keeps its identity.
         self._appending: dict[str, dict[int, tuple[AgentCapability[DepsT], AgentCapability[DepsT]]]] = {}
         # Set while `reload_here` loads, which refuses a process-scoped plugin before it joins other sessions.
         self._session_only = False
@@ -436,7 +435,7 @@ class SessionPlugins(Generic[DepsT]):
         ]
 
     def append_instructions(self, name: str) -> None:
-        """Bind `name`'s capabilities guarded, with their instructions appended to the conversation from now on."""
+        """Bind `name`'s capabilities with their instructions appended to the conversation from now on."""
         self._appending.setdefault(name, {})
 
     def loaded_capabilities(self, name: str) -> list[AbstractCapability[DepsT]]:
@@ -453,11 +452,7 @@ class SessionPlugins(Generic[DepsT]):
         kept = wrappers.get(id(own))
         if kept is None or kept[0] is not own:
             # Keyed by position, so two capabilities' unnamed blocks get distinct ids.
-            appended = AppendedInstructions[DepsT](own, key=f'plugin_{name}_{len(wrappers)}')
-            guard = PluginGuard[DepsT](appended, plugin=name)
-            guard.origin = own  # what `suspend` leaves out
-            # A capability that hooks the run may enforce a policy: unguarded, whatever it raises still fails closed.
-            kept = (own, appended if hooks_run(own) else guard)
+            kept = (own, AppendedInstructions[DepsT](own, key=f'plugin_{name}_{len(wrappers)}'))
             wrappers[id(own)] = kept
         return kept[1]
 
