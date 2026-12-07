@@ -4782,6 +4782,55 @@ async def test_prefect_durability_rejects_executing_toolset_from_per_run_capabil
         await run_with_toolset_capability()
 
 
+@dataclass
+class _PerRunAudit(AbstractCapability[object]):
+    id: str | None = 'audit'
+    calls: list[bool] = field(default_factory=list[bool])
+
+    async def before_run(self, ctx: RunContext[object]) -> None:
+        await self.record(ctx)
+
+    @durable_operation(name='record')
+    async def record(self, ctx: RunContext[object]) -> None:
+        self.calls.append(TaskRunContext.get() is not None)
+
+
+@pytest.mark.parametrize('blockbuster_enabled', [False])
+@pytest.mark.parametrize('audit_id', ['audit', None])
+async def test_prefect_durability_rejects_unbound_durable_operations_from_per_run_capability(
+    blockbuster_enabled: bool, audit_id: str | None
+) -> None:
+    """A per-run capability's `@durable_operation` methods have no task bound for them, so they are refused."""
+    agent = Agent(TestModel(), name='durability_per_run_operation', capabilities=[PrefectDurability()])
+    audit = _PerRunAudit(id=audit_id)
+
+    @flow
+    async def run_agent() -> None:
+        await agent.run('Hello', capabilities=[audit])
+
+    with pytest.raises(UserError, match=r'Prefect flow are not supported when they have .* not bind: _PerRunAudit'):
+        await run_agent()
+    assert audit.calls == []
+
+
+@pytest.mark.parametrize('blockbuster_enabled', [False])
+async def test_prefect_durability_runs_a_per_run_replacement_of_a_bound_operation_in_a_task(
+    blockbuster_enabled: bool,
+) -> None:
+    """A per-run capability replacing the agent's namesake dispatches through the operations bound for it."""
+    agent = Agent(
+        TestModel(), name='durability_per_run_replacement', capabilities=[_PerRunAudit(), PrefectDurability()]
+    )
+    audit = _PerRunAudit()
+
+    @flow
+    async def run_agent() -> None:
+        await agent.run('Hello', capabilities=[audit])
+
+    await run_agent()
+    assert audit.calls == [True]
+
+
 async def test_prefect_durability_allows_per_run_capabilities_outside_flow() -> None:
     """Outside a flow the capability is transparent, so per-run capabilities are fine."""
     agent = Agent(TestModel(), name='durability_per_run_cap_outside_flow', capabilities=[PrefectDurability()])

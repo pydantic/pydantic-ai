@@ -11,6 +11,7 @@ from collections.abc import (
     Awaitable,
     Callable,
     Generator,
+    Iterable,
     Mapping,
     Sequence,
 )
@@ -530,6 +531,10 @@ def _project_request_context(args: tuple[Any, ...], kwargs: dict[str, Any]) -> t
         tuple(projection if value is request_context else value for value in args),
         {key: projection if value is request_context else value for key, value in kwargs.items()},
     )
+
+
+def _type_names(capabilities: Iterable[AbstractCapability[Any]]) -> str:
+    return ', '.join(sorted(type(capability).__name__ for capability in capabilities))
 
 
 def _operation_capability_id(capability: AbstractCapability[Any]) -> str | None:
@@ -1149,21 +1154,40 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
         self, ctx: RunContext[AgentDepsT], capabilities: Sequence[AbstractCapability[AgentDepsT]]
     ) -> None:
         """Reject capabilities added per-run inside a durable workflow or flow."""
-        if not self.in_durable_context or not isinstance(
-            self.get_durable_operation_backend(), RegisteredOperationBackend
+        if not self.in_durable_context:
+            return
+        prefix = (
+            f'Capabilities added per-run inside a {self.engine_name} {self.durable_container_noun} are not supported'
+        )
+        if isinstance(self.get_durable_operation_backend(), RegisteredOperationBackend):
+            if names := _type_names(capability for capability in capabilities if not capability._safe_at_runtime):
+                raise UserError(
+                    f'{prefix}: {names}. {self.engine_name} registers durable {self.durable_unit_plural} when a '
+                    f'capability is bound to the agent, before the {self.durable_container_noun} starts. A '
+                    f'capability added per-run therefore has no registered durable {self.durable_unit_plural} for '
+                    f'the toolsets it contributes or its own `@durable_operation` methods. Attach all capabilities '
+                    f'at agent construction time so `{type(self).__name__}.for_agent()` can register their durable '
+                    f'{self.durable_unit_plural}.'
+                )
+        # Engines that create a unit per call accept per-run capabilities, but durable operations bind only when
+        # the agent is built, so an unbound one would run in the workflow without being recorded.
+        elif names := _type_names(
+            capability for capability in capabilities if self._has_unbound_operations(capability)
         ):
-            return
-        unsafe_capabilities = [capability for capability in capabilities if not capability._safe_at_runtime]
-        if not unsafe_capabilities:
-            return
-        names = ', '.join(sorted(type(capability).__name__ for capability in unsafe_capabilities))
-        raise UserError(
-            f'Capabilities added per-run inside a {self.engine_name} {self.durable_container_noun} are not '
-            f'supported: {names}. {self.engine_name} registers durable {self.durable_unit_plural} when a '
-            f'capability is bound to the agent, before the {self.durable_container_noun} starts. A capability '
-            f'added per-run therefore has no registered durable {self.durable_unit_plural} for the toolsets it '
-            f'contributes or its own `@durable_operation` methods. Attach all capabilities at agent construction '
-            f'time so `{type(self).__name__}.for_agent()` can register their durable {self.durable_unit_plural}.'
+            raise UserError(
+                f'{prefix} when they have `@durable_operation` methods the agent did not bind: {names}. '
+                f'Attach them at agent construction time so `{type(self).__name__}.for_agent()` binds their '
+                f'operations to {self.engine_name} {self.durable_unit_plural}.'
+            )
+
+    def _has_unbound_operations(self, capability: AbstractCapability[AgentDepsT]) -> bool:
+        """Whether `capability` declares durable operations `for_agent` didn't bind under its `id`."""
+        if (capability_id := capability.id) is None:
+            # An id-less capability that opts out of binding rejects its own durable runs.
+            return capability._durable_operations_need_id and bool(collect_capability_operations(capability))
+        return any(
+            (capability_id, name) not in self._bound_capability_operations
+            for name in collect_capability_operations(capability)
         )
 
     def _validate_override_capabilities(self, capabilities: Sequence[AbstractCapability[AgentDepsT]]) -> None:
