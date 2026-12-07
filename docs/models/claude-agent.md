@@ -21,7 +21,7 @@ This installs the [`claude-agent-sdk`](https://pypi.org/project/claude-agent-sdk
 
 ## Usage
 
-Sign in to Claude Code once with `claude auth login`, from any Claude Code installation: every `claude` on the machine shares the login stored in its configuration directory. Claude Code always uses that login: `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_BASE_URL` and the `CLAUDE_CODE_USE_*` variables that switch it to a cloud provider don't reach it. Then use the `claude-agent:` prefix:
+Sign in to Claude Code once with `claude auth login`, from any Claude Code installation: every `claude` on the machine shares the login stored in its configuration directory. Claude Code always uses that login: `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_BASE_URL`, an `ant` CLI profile or workload identity (`ANTHROPIC_PROFILE`, `ANTHROPIC_IDENTITY_TOKEN`) and the `CLAUDE_CODE_USE_*` variables that switch it to a cloud provider don't reach it. Then use the `claude-agent:` prefix:
 
 ```python {title="claude_agent.py" test="skip - requires a Claude Code sign-in"}
 from pydantic_ai import Agent

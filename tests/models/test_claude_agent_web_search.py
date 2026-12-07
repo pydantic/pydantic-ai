@@ -139,6 +139,18 @@ async def test_a_session_without_a_web_search_tool_has_no_claude_code_tools():
     assert (session.options.tools, session.options.allowed_tools) == ([], [])
 
 
+async def test_tool_choice_none_turns_web_search_off_too():
+    """With `tool_choice='none'` and no function tools, the request has no `tool_choice` on the wire, and no search."""
+    model, fake = claude_agent(FakeResponse([text('No search.')]))
+
+    await Agent(model, capabilities=[NativeTool(WebSearchTool())]).run(
+        'Search.', model_settings={'tool_choice': 'none'}
+    )
+
+    [session] = fake.sessions
+    assert (session.options.tools, session.options.allowed_tools) == ([], [])
+
+
 async def test_web_search_is_off_unless_the_request_asks_for_it():
     """A `WebSearch` call from a session without the tool is denied by Claude Code, and is an ordinary unknown tool call."""
     model, fake = claude_agent(search_call(), FakeResponse([text('No search.')]))

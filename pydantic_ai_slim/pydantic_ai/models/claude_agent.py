@@ -17,6 +17,7 @@ from ..native_tools import AbstractNativeTool
 from ..profiles import ModelProfileSpec
 from ..settings import ModelSettings
 from . import ModelRequestParameters
+from ._tool_choice import resolve_tool_choice
 
 try:
     from anthropic import Omit
@@ -97,8 +98,8 @@ class ClaudeAgentModel(AnthropicModel):
     Claude Code doesn't take sampling settings, so `temperature`, `top_p`, `top_k`, `seed`, the penalties and
     `logit_bias` are ignored, as are `stop_sequences`, `parallel_tool_calls=False`, `extra_headers`, `extra_body`,
     `service_tier` and `timeout`. Claude Code always caches, placing its own cache breakpoints, so `cache` has no
-    effect. `max_tokens`, `max_retries`, `thinking`, `tool_choice`, `anthropic_thinking` and `anthropic_effort` are
-    applied.
+    effect. `max_tokens`, `max_retries`, `thinking`, `tool_choice` (`'none'` and `'auto'`), `anthropic_thinking`,
+    `anthropic_effort`, `anthropic_task_budget` (its `total`) and `anthropic_betas` are applied.
 
     Apart from `__init__`, all methods are private or match those of the base class.
     """
@@ -159,6 +160,12 @@ class ClaudeAgentModel(AnthropicModel):
         self, model_settings: ModelSettings | None, model_request_parameters: ModelRequestParameters
     ) -> tuple[ModelSettings | None, ModelRequestParameters]:
         model_settings, model_request_parameters = super().prepare_request(model_settings, model_request_parameters)
+        if (
+            model_request_parameters.native_tools
+            and resolve_tool_choice(model_settings, model_request_parameters) == 'none'
+        ):
+            # With no function tools, the request carries no `tool_choice` to say so, and Claude Code would search.
+            model_request_parameters = replace(model_request_parameters, native_tools=[])
         # Ignored, with a warning or silently, so they're left out of the request rather than refused by the check in
         # `_messages_create_params`.
         ignored = self.unsupported_settings | _WARNED_ANTHROPIC_SETTINGS | _IGNORED_ANTHROPIC_SETTINGS

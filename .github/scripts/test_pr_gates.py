@@ -1203,7 +1203,12 @@ def test_merge_group_judges_the_github_dir_gate_for_the_pull_request_it_carries(
         queued={7: queued_pull()},
     )
     assert review_gates.reconcile_reviews(github, {**ENV, 'MERGE_GROUP_SHA': GROUP}) == 0
-    assert merge_group_statuses(github) == {'douwebot': 'success', 'dispositions': 'success', 'github-dir': 'success'}
+    assert merge_group_statuses(github) == {
+        'douwebot': 'success',
+        'compliance': 'success',
+        'dispositions': 'success',
+        'github-dir': 'success',
+    }
 
 
 @pytest.mark.parametrize(
@@ -1224,7 +1229,12 @@ def test_merge_group_fails_the_github_dir_gate_for_a_carried_pull_request_that_f
         queued={7: carried},
     )
     assert review_gates.reconcile_reviews(github, {**ENV, 'MERGE_GROUP_SHA': GROUP}) == 0
-    assert merge_group_statuses(github) == {'douwebot': 'success', 'dispositions': 'success', 'github-dir': 'failure'}
+    assert merge_group_statuses(github) == {
+        'douwebot': 'success',
+        'compliance': 'success',
+        'dispositions': 'success',
+        'github-dir': 'failure',
+    }
 
 
 @pytest.mark.parametrize('failing', [7, 8])

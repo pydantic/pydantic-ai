@@ -869,7 +869,7 @@ def reconcile_merge_group(github: ReviewGitHub, group: str, env: Mapping[str, st
     except (GateError, ValidationError, OSError) as error:
         failed = True
         verdict.failures.append(f'{type(error).__name__}: {error}')
-    for gate in ('douwebot', 'dispositions'):
+    for gate in ('douwebot', 'compliance', 'dispositions'):
         github.status(group, gate, 'success', 'Admission-only review gate; merge-group evaluation skipped.', url)
     publish_verdicts(github, group, {'github-dir': verdict}, env, url)
     return int(failed)
