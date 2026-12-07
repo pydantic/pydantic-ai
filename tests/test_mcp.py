@@ -104,7 +104,7 @@ with try_import() as imports_successful:
     from fastmcp.tools import Tool as FastMCPTool
 
     # `mcp.types` serves either SDK generation: v2 keeps it as an exact re-export of `mcp_types`.
-    from mcp import types as mcp_types
+    from mcp import ClientSession, types as mcp_types
     from starlette.responses import Response
     from starlette.types import ASGIApp, Receive, Scope, Send
 
@@ -2579,11 +2579,37 @@ A later <pyai:context> element with the same id replaces the earlier one and sta
         # `_map_mcp_tool_result` for ResourceLink returns the URI string.
         assert result == 'resource://greeting.txt'
 
-    async def test_log_level_is_set_after_aenter(self, fastmcp_server: FastMCP[None]):
+    async def test_log_level_is_set_after_aenter(self, fastmcp_server: FastMCP[None], monkeypatch: pytest.MonkeyPatch):
+        levels: list[mcp_types.LoggingLevel] = []
+        original_set_logging_level = ClientSession.set_logging_level
+
+        async def record_set_logging_level(
+            session: ClientSession, level: mcp_types.LoggingLevel
+        ) -> mcp_types.EmptyResult:
+            levels.append(level)
+            return await original_set_logging_level(session, level)
+
+        monkeypatch.setattr(ClientSession, 'set_logging_level', record_set_logging_level)
         client = make_legacy_client(fastmcp_server)
         toolset = MCPToolset(client, log_level='warning')
         async with toolset:
             assert toolset.is_running
+        assert levels == ['warning']
+
+    async def test_log_level_warns_but_connects_without_logging_capability(
+        self,
+        fastmcp_server: FastMCP[None],
+        as_legacy_mcp_session: None,
+        monkeypatch: pytest.MonkeyPatch,
+    ):
+        set_logging_level = AsyncMock(side_effect=AssertionError('unexpected logging/setLevel request'))
+        monkeypatch.setattr(ClientSession, 'set_logging_level', set_logging_level)
+        toolset = MCPToolset(make_legacy_client(fastmcp_server), log_level='warning')
+        with pytest.warns(UserWarning, match='`log_level` was not applied'):
+            async with toolset:
+                assert toolset.is_running
+                assert await toolset.list_tools()
+        set_logging_level.assert_not_awaited()
 
     async def test_log_level_warns_but_connects_on_modern_session(
         self, fastmcp_server: FastMCP[None], as_modern_mcp_session: None

@@ -1509,13 +1509,20 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
                         stacklevel=3,
                     )
                 else:
-                    with warnings.catch_warnings():
-                        warnings.filterwarnings(
-                            'ignore',
-                            message='The logging capability is deprecated.*',
-                            category=Warning,
+                    if server_capabilities.logging:
+                        with warnings.catch_warnings():
+                            warnings.filterwarnings(
+                                'ignore',
+                                message='The logging capability is deprecated.*',
+                                category=Warning,
+                            )
+                            await self.client.session.set_logging_level(self.log_level)  # pyright: ignore[reportDeprecated]
+                    else:
+                        warnings.warn(
+                            f'`log_level` was not applied: {self.label} did not negotiate the `logging` capability.',
+                            UserWarning,
+                            stacklevel=3,
                         )
-                        await self.client.session.set_logging_level(self.log_level)  # pyright: ignore[reportDeprecated]
             self._exit_stack = exit_stack.pop_all()
             self._server_info = server_info
             self._server_capabilities = server_capabilities
