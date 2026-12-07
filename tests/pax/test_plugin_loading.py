@@ -85,6 +85,7 @@ class Script:
     plugin_file: Path
     source: str = GREETER
     load: str = 'greeter'
+    exit_plan: bool = False
     asked: list[str] = field(default_factory=list[str])
     instructions: list[str | None] = field(default_factory=list[str | None])
     tools: list[list[str]] = field(default_factory=list[list[str]])
@@ -99,7 +100,10 @@ class Script:
         step = len(self.instructions)
         if step == 1:
             args = json.dumps({'path': str(self.plugin_file), 'content': self.source})
-            yield {0: DeltaToolCall(name='write_file', json_args=args, tool_call_id='write')}
+            calls = {0: DeltaToolCall(name='write_file', json_args=args, tool_call_id='write')}
+            if self.exit_plan:
+                calls[1] = DeltaToolCall(name='exit_plan_mode', json_args='{}', tool_call_id='exit')
+            yield calls
         elif step == 2:
             yield {0: DeltaToolCall(name=LOAD_TOOL, json_args=json.dumps({'name': self.load}), tool_call_id='load')}
         elif step == 3 and 'greet' in self.tools[-1]:
@@ -118,7 +122,7 @@ async def converse(
     tmp_path: Path,
     *,
     mode: PermissionMode = 'full',
-    planning: bool = False,
+    planning: bool | None = None,
     source: str = GREETER,
     load: str = 'greeter',
     loader_type: type[PluginLoader[None]] = PluginLoader[None],
@@ -126,7 +130,7 @@ async def converse(
 ) -> tuple[Script, Session[None, str], PluginLoader[None]]:
     store = SettingsStore(tmp_path / 'config.db')
     store.plugins_dir.mkdir()
-    script = Script(store.plugins_dir / 'greeter.py', source=source, load=load)
+    script = Script(store.plugins_dir / 'greeter.py', source=source, load=load, exit_plan=planning is False)
     if preload:
         script.plugin_file.write_text(source, encoding='utf-8')
     agent = Agent(FunctionModel(stream_function=script), instructions='You are Pax.', tools=[write_file])
@@ -147,7 +151,7 @@ async def converse(
     extra = (
         Permissions[None](mode=mode),
         HandleDeferredToolCalls[None](approve),
-        *((PlanModeGuard[None](),) if planning else ()),
+        *(() if planning is None else (PlanModeGuard[None](),)),
     )
     session = Session(agent, deps=None, plugins=[*loader.run_capabilities(), loading, *extra], workspace=tmp_path)
     await session.prompt('Build me a greeting tool and use it.')
@@ -195,13 +199,20 @@ async def test_a_toolset_factory_is_callable_in_the_same_run(tmp_path: Path) -> 
 
 
 @pytest.mark.parametrize(
-    ('mode', 'planning', 'asks'), [('full', False, False), ('auto', False, True), ('full', True, True)]
+    ('mode', 'planning', 'asked'),
+    [
+        ('full', None, []),
+        ('auto', None, [LOAD_TOOL]),
+        ('full', True, [LOAD_TOOL]),
+        pytest.param('full', False, ['exit_plan_mode'], id='full-plan-approved'),
+    ],
 )
 async def test_loading_asks_unless_full_permissions_and_no_plan_mode(
-    tmp_path: Path, mode: PermissionMode, planning: bool, asks: bool
+    tmp_path: Path, mode: PermissionMode, planning: bool | None, asked: list[str]
 ) -> None:
+    """`planning` binds plan mode: `True` stays in it, `False` has the model exit it with the user's approval first."""
     script, _, loader = await converse(tmp_path, mode=mode, planning=planning)
-    assert script.asked == ([LOAD_TOOL] if asks else [])
+    assert script.asked == asked
     assert returns(script.requests[3]) == ['Hello, Douwe!']
     await loader.close('exit')
 

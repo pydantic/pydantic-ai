@@ -13,6 +13,8 @@ class PluginLoadingPlugin(Plugin[NoSettings, DepsT]):
     """Let the model load a plugin it wrote into the drop-in folder and call its tools in the same run."""
 
     def get_capabilities(self) -> Sequence[AgentCapability[DepsT]]:
-        # A session-scoped plugin's host hands it the session's own plugins.
-        plugins = cast('SessionPlugins[DepsT]', self.host.plugins)
-        return (LoadAuthoredPlugin[DepsT](plugins),)
+        plugins: object = self.host.plugins
+        # Only the shell's own session plugins can load a drop-in; another host offers nothing to load into.
+        if not isinstance(plugins, SessionPlugins):
+            return ()
+        return (LoadAuthoredPlugin[DepsT](cast('SessionPlugins[DepsT]', plugins)),)

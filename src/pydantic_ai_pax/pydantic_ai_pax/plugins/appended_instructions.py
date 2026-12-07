@@ -8,8 +8,7 @@ earlier requests' instructions as the prefix and appends the new block where it 
 
 from dataclasses import dataclass, field, replace
 
-from pydantic_ai._instructions import SourcedInstruction
-from pydantic_ai.capabilities import WrapperCapability
+from pydantic_ai.capabilities import SourcedInstruction, WrapperCapability
 from pydantic_ai.messages import CapabilityInstructionSource, InstructionId, InstructionPart
 from pydantic_ai_pax.plugins import DepsT
 

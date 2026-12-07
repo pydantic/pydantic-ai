@@ -441,7 +441,7 @@ class SessionPlugins(Generic[DepsT]):
         """The capability instances `name` contributes while it is loaded, else none."""
         loaded = self._loaded.get(name)
         capabilities = () if loaded is None else loaded.capabilities
-        return [cast('AbstractCapability[DepsT]', c) for c in capabilities if isinstance(c, AbstractCapability)]
+        return [capability for capability in capabilities if isinstance(capability, AbstractCapability)]
 
     def _appended(self, name: str, capability: AgentCapability[DepsT]) -> AgentCapability[DepsT]:
         wrappers = self._appending.get(name)

@@ -22,8 +22,7 @@ from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.capabilities.abstract import WrapRunHandler
 from pydantic_ai.exceptions import ApprovalRequired
 from pydantic_ai.messages import InstructionPart
-from pydantic_ai.toolsets import AbstractToolset, CombinedToolset, FunctionToolset
-from pydantic_ai.toolsets._dynamic import DynamicToolset
+from pydantic_ai.toolsets import AbstractToolset, CombinedToolset, DynamicToolset, FunctionToolset
 from pydantic_ai_harness.permissions import Permissions
 from pydantic_ai_harness.plan_mode import PlanModeGuard
 from pydantic_ai_pax.plugins import DepsT
@@ -119,8 +118,5 @@ def _full_access(ctx: RunContext[DepsT]) -> bool:
     """Whether the run binds `Permissions`, every one in `full` mode, and no active plan mode."""
     bound = [] if ctx.root_capability is None else list(parts(ctx.root_capability))
     modes = [part.mode_for(ctx) for part in bound if isinstance(part, Permissions)]
-    planning = any(
-        isinstance(part, PlanModeGuard) and (part.active(ctx) if callable(part.active) else part.active)
-        for part in bound
-    )
+    planning = any(isinstance(part, PlanModeGuard) and part.is_active(ctx) for part in bound)
     return bool(modes) and all(mode == 'full' for mode in modes) and not planning
