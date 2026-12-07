@@ -761,7 +761,13 @@ def redact_mcp_attachment_ids(value: Any, capabilities: Iterable[AbstractCapabil
     one, on its `ToolReturn` or on the tool return parts it keeps in its metadata, so its tool span would otherwise
     carry the ID that `_redact_mcp_tool_definition` masks.
     """
-    return _AttachmentIdMask(capabilities).walk(value)
+    try:
+        return _AttachmentIdMask(capabilities).walk(value)
+    except Exception as e:
+        # Instrumentation must not fail an otherwise-successful run, as in `_walk_binary_content`. The value can't be
+        # handed back: it may still carry the IDs this masks. Only the exception's type is reported, since its message
+        # is user-controlled.
+        return f'Unable to mask MCP capability IDs: {type(e).__name__}'
 
 
 def mcp_telemetry_url_toolset_ids(toolset: AbstractToolset[AgentDepsT]) -> set[str]:

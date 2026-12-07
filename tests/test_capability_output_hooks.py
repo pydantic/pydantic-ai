@@ -5442,7 +5442,7 @@ async def test_deferred_tool_handler_via_handle_call_with_resolve():
 
 
 async def test_deferred_tool_handler_approved_tool_returns_tool_return():
-    """Approved tool returning a ToolReturn preserves metadata and user content."""
+    """Approved tool returning a ToolReturn preserves its metadata and keeps its content on the tool return as an attachment."""
     from pydantic_ai.messages import ToolResultAttachment, ToolReturn as _ToolReturn
 
     def llm(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:

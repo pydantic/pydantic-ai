@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable, Iterator, Mapping
-from dataclasses import dataclass, field, fields
+from dataclasses import dataclass, field, fields, replace
 from typing import Any
 
 import pytest
@@ -41,6 +41,7 @@ from pydantic_ai.capabilities.instrumentation import Instrumentation
 from pydantic_ai.messages import ModelMessagesTypeAdapter, TextContent, ToolResultAttachment
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings
+from pydantic_ai.models.test import TestModel
 from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.tools import RunContext, ToolDefinition
 
@@ -680,6 +681,43 @@ async def test_output_the_walk_cannot_traverse_does_not_crash_the_run(capfire: C
     assert [span['attributes']['final_result'] for span in spans if span['name'] == 'invoke_agent agent'] == snapshot(
         ['"Unable to redact binary content: RuntimeError"']
     )
+
+
+async def test_deeply_nested_tool_result_does_not_fail_a_run_whose_tool_succeeded(capfire: CaptureLogfire) -> None:
+    """Masking MCP capability IDs walks a tool's result recursively, so a result nested past the recursion limit is
+    recorded as a placeholder rather than raising `RecursionError` and failing a run whose tool succeeded."""
+    nested: list[Any] = []
+    for _ in range(2000):
+        nested = [nested]
+
+    class Shallow(AbstractCapability[Any]):
+        """Drops the deep metadata before each model request, so only the tool span's own walk sees it."""
+
+        async def process_history(self, ctx: RunContext[Any], messages: list[ModelMessage]) -> list[ModelMessage]:
+            return [
+                replace(
+                    message,
+                    parts=[
+                        replace(part, metadata=None) if isinstance(part, ToolReturnPart) else part
+                        for part in message.parts
+                    ],
+                )
+                if isinstance(message, ModelRequest)
+                else message
+                for message in messages
+            ]
+
+    def deep() -> ToolReturn:
+        return ToolReturn(return_value='ok', metadata=nested)
+
+    agent = Agent(TestModel(call_tools=['deep']), capabilities=[Instrumentation(), Shallow()], tools=[deep])
+    result = await agent.run('go')
+    assert result.output == snapshot('{"deep":"ok"}')
+
+    spans = capfire.exporter.exported_spans_as_dict()
+    assert [
+        span['attributes']['gen_ai.tool.call.result'] for span in spans if span['name'] == 'execute_tool deep'
+    ] == snapshot(['"Unable to mask MCP capability IDs: RecursionError"'])
 
 
 async def test_tool_result_the_walk_cannot_traverse_is_recorded_as_before_with_binary_content(
