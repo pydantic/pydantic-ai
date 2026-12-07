@@ -2299,6 +2299,22 @@ async def test_reinject_system_prompt_replace_keeps_mid_run_system_prompts():
     assert _contents(result.all_messages()) == snapshot(['Server prompt', 'Hi', 'Go', 'Mid-run steering'])
 
 
+async def test_reinject_system_prompt_replace_strips_history_prompts_for_an_agent_without_one():
+    """An agent without a system prompt of its own still has the history's replaced, here by nothing.
+
+    The client's prompt sits after a user prompt, out of the head, where there's nothing to compare it with.
+    """
+    agent = Agent(TestModel(), capabilities=[ReinjectSystemPrompt(replace_existing=True)])
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('Hi'), SystemPromptPart('Client prompt')]),
+        ModelResponse(parts=[TextPart('Hello')]),
+    ]
+
+    result = await agent.run('Go', message_history=history)
+
+    assert _contents(result.all_messages()) == snapshot(['Hi', 'Go'])
+
+
 async def test_reinject_system_prompt_replace_keeps_summary_added_to_head_on_first_request():
     """A summary a compaction capability folds into the head request on the run's first step is kept."""
 

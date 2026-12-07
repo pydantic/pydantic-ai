@@ -73,6 +73,7 @@ from pydantic_ai.models.decision import DecisionModel, UnfillableRoute, UnsureRo
 from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
+from pydantic_ai.providers import Provider, infer_provider
 from pydantic_ai.realtime import RealtimeModel
 from pydantic_ai.realtime.codec import (
     AudioDelta,
@@ -650,6 +651,7 @@ def test_docs_examples(
     _prepare_heavy_imports(request, mocker, example)
 
     env.set('OPENAI_API_KEY', 'testing')
+    env.set('OPENAI_PROXY_API_KEY', 'testing')
     env.set('GEMINI_API_KEY', 'testing')
     env.set('GOOGLE_API_KEY', 'testing')
     env.set('GROQ_API_KEY', 'testing')
@@ -899,6 +901,7 @@ class MockMCPServer(AbstractToolset[Any]):
 
 
 text_responses: dict[str, str | ToolCallPart | Sequence[ToolCallPart]] = {
+    'Write to me at [email].': 'I will.',
     # docs/models/openai.md
     'Triage the open tickets.': 'The open tickets are triaged.',
     'Draft the replies.': 'The replies are drafted.',
@@ -2241,13 +2244,16 @@ def mock_infer_image_generation_model(model: ImageGenerationModel | str) -> Imag
     return TestImageGenerationModel(actual_model.model_name, provider_name=actual_model.system)
 
 
-def mock_infer_model(model: Model | KnownModelName | str) -> Model:
+def mock_infer_model(
+    model: Model | KnownModelName | str, provider_factory: Callable[[str], Provider[Any]] = infer_provider
+) -> Model:
     if model == 'test':
         return TestModel()
 
     if isinstance(model, str):
-        # Use the non-mocked model inference to ensure we get the same model name the user would
-        model = infer_model(model)
+        # Use the non-mocked model inference to ensure we get the same model name the user would. An agent spec's
+        # model with a configured provider passes its provider in `provider_factory`.
+        model = infer_model(model, provider_factory)
 
     if isinstance(model, FallbackModel):
         # When a fallback model is encountered, replace any OpenAIChatModel with a model that will raise a ModelHTTPError.
