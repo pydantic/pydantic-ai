@@ -30,34 +30,46 @@ ROOT = Path(__file__).parent.parent
 DOCS = ROOT / 'docs'
 
 FENCE = re.compile(
-    r'^(?:[ \t]*<!--[ \t]*test="skip":(?P<reason>[^\n]*?)-->[ \t]*\n)?[ \t]*```python(?P<attrs>[^\n]*)$',
+    r'^(?:[ \t]*<!--[ \t]*test="skip":(?P<reason>[^\n]*?)-->[ \t]*\n)?'
+    r'[ \t]*```[ \t]*(?P<attrs>(?:py|\{\.py)[^\n]*)$',
     re.MULTILINE,
 )
 """A Python fence, with the reason comment above it if there is one.
 
-Both allow leading whitespace: `tests/test_examples.py` selects indented fences too, the form inside
-`=== "..."` tabs and `!!!` admonitions, and anchoring at column zero would make those invisible here.
+The language is anything `pytest-examples` collects, not just ```python. It takes a fence whose
+prefix `startswith(('py', '{.py'))` (`find_examples.py`), so ```py, ```python and the ```{.py ...}
+form all run, and ```py alone carries 103 of the fences in `docs/`. Matching only ```python left 36
+unexplained skips invisible and let a new one evade the ratchet by changing its tag.
+
+Both parts allow leading whitespace: `tests/test_examples.py` selects indented fences too, the form
+inside `=== "..."` tabs and `!!!` admonitions, and anchoring at column zero would make those
+invisible here.
 """
 
 UNEXPLAINED: dict[str, int] = {
-    'durable_execution/temporal.md': 19,
+    'durable_execution/temporal.md': 20,
     'mcp/client.md': 16,
     'models/anthropic.md': 16,
+    'input.md': 13,
+    'models/google.md': 9,
     'harness/skills.md': 8,
     'models/bedrock.md': 8,
     'models/openai.md': 8,
     'durable_execution/dbos.md': 7,
-    'models/google.md': 6,
+    'native-tools.md': 7,
+    'graph.md': 6,
     'durable_execution/prefect.md': 5,
     'models/cloudflare.md': 5,
     'models/google-cloud.md': 5,
     'capabilities/custom.md': 4,
     'cli.md': 4,
+    'common-tools.md': 4,
     'durable_execution/hatchet.md': 4,
     'gateway.md': 4,
     'harness/keenable-search.md': 4,
     'index.md': 4,
     'models/overview.md': 4,
+    'capabilities/handle-deferred-tool-calls.md': 3,
     'capabilities/overview.md': 3,
     'evals/evaluators/framework-integrations.md': 3,
     'harness/code-mode.md': 3,
@@ -68,7 +80,6 @@ UNEXPLAINED: dict[str, int] = {
     'toolsets.md': 3,
     'agent.md': 2,
     'capabilities/compaction.md': 2,
-    'capabilities/handle-deferred-tool-calls.md': 2,
     'capabilities/model-fallback.md': 2,
     'capabilities/prefix-tools.md': 2,
     'durable_execution/airflow.md': 2,
@@ -133,6 +144,8 @@ UNEXPLAINED: dict[str, int] = {
     'persistence.md': 1,
     'production.md': 1,
     'realtime/azure.md': 1,
+    'ui/overview.md': 1,
+    'ui/vercel-ai.md': 1,
 }
 """Pages with `test="skip"` fences that predate the reason rule, with how many each still has.
 
