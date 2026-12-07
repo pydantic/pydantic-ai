@@ -52,6 +52,7 @@ OPT_OUT: dict[str, dict[str, str]] = {
     ),
     'DaytonaSandbox': {'client': _RUNTIME_ONLY},
     'E2BSandbox': {'client': _RUNTIME_ONLY},
+    'InstaboxSandbox': {'client': _RUNTIME_ONLY},
     'KubernetesSandbox': {'defer_loading': _NO_DEFERRED_WORKSPACE},
     'ManagedPrompt': {'logfire_instance': 'A `Logfire` instance, which a spec has no form for.'},
     'ModalSandbox': {

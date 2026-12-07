@@ -73,6 +73,7 @@ if TYPE_CHECKING:
         StreamGuardrailFunc,
         ToolGuardrail,
     )
+    from .instabox_sandbox import InstaboxSandbox, InstaboxSandboxBackend
     from .ipython_code_mode import IPythonCodeMode
     from .keenable import KeenableSearch
     from .kubernetes_sandbox import KubernetesSandbox, KubernetesSandboxBackend
@@ -200,6 +201,8 @@ __all__ = [
     'InputBlocked',
     'InputGuardrail',
     'InputGuardrailFunc',
+    'InstaboxSandbox',
+    'InstaboxSandboxBackend',
     'KeenableSearch',
     'KubernetesSandbox',
     'KubernetesSandboxBackend',
@@ -354,6 +357,8 @@ _LAZY_EXPORTS = {
     'InputBlocked': 'guardrails',
     'InputGuardrail': 'guardrails',
     'InputGuardrailFunc': 'guardrails',
+    'InstaboxSandbox': 'instabox_sandbox',
+    'InstaboxSandboxBackend': 'instabox_sandbox',
     'IPythonCodeMode': 'ipython_code_mode',
     'KeenableSearch': 'keenable',
     'KubernetesSandbox': 'kubernetes_sandbox',

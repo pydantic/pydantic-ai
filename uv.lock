@@ -21,6 +21,7 @@ boxd = "2026-11-23T10:00:00Z"
 cassetter = false
 genai-prices = false
 hatchet-sdk = "2026-12-02T00:00:00Z"
+instabox-sdk = "2026-12-06T00:00:00Z"
 k8s-agent-sandbox = "2026-11-12T19:37:00Z"
 listentome = false
 logfire = false
@@ -3674,6 +3675,18 @@ dependencies = [
 sdist = { url = "https://files.pythonhosted.org/packages/3a/de/eb3d06a644732d3a6e390a249780be132d535d5c850a1598681e48d8b8a3/inline_snapshot-0.36.2.tar.gz", hash = "sha256:fb30d99a915a768d1c46ab5b7576b7ee2a8d60eb31063a14ada305c05bb5ffc8", size = 2570804, upload-time = "2026-11-09T06:55:41.617Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/b4/c3/acde9e9d26ec0b529ae77543a1e8fa1816ff601618a34a27c35cd7c81b1b/inline_snapshot-0.36.2-py3-none-any.whl", hash = "sha256:2c7980bee5149ecfffae3fea2e6670e56d0cd94fa975e7bd8517c4c984ce6e5c", size = 101459, upload-time = "2026-11-09T06:55:40.165Z" },
+]
+
+[[package]]
+name = "instabox-sdk"
+version = "0.5.16"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "httpx" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/13/8b/6c89aee6a1f1cea3434cb1cf8997cd7f4011e289297a5b86a6e4a23b36b9/instabox_sdk-0.5.16.tar.gz", hash = "sha256:85880d21f5a3b3f88aed03bc84694978af3d7514240a9a7d0499b461eb7d3071", size = 91772, upload-time = "2026-12-05T21:22:06.424Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/9a/6f/26891f92eb0b739347208aa11e140a21d316003d04e3697cb2a4a6926ad4/instabox_sdk-0.5.16-py3-none-any.whl", hash = "sha256:512f9e6b84d407c69f254b26bf8b6533ed0d27fdb76373d46f5facc695ce43a3", size = 49429, upload-time = "2026-12-05T21:22:04.969Z" },
 ]
 
 [[package]]
@@ -7518,6 +7531,9 @@ google-workspace = [
 grain = [
     { name = "pydantic-ai-slim", extra = ["mcp"] },
 ]
+instabox = [
+    { name = "instabox-sdk" },
+]
 ipython = [
     { name = "ipykernel" },
     { name = "jupyter-client" },
@@ -7630,6 +7646,7 @@ requires-dist = [
     { name = "httpx2", specifier = ">=2.7" },
     { name = "idna", marker = "extra == 'cdp-browser'", specifier = ">=3.4" },
     { name = "idna", marker = "extra == 'playwright'", specifier = ">=3.4" },
+    { name = "instabox-sdk", marker = "extra == 'instabox'", specifier = ">=0.5.16,<1" },
     { name = "ipykernel", marker = "python_full_version >= '3.15' and extra == 'ipython'", specifier = ">=6.30.0" },
     { name = "ipykernel", marker = "extra == 'ipython'", specifier = ">=6.29.0" },
     { name = "json-repair", marker = "extra == 'coder'", specifier = ">=0.58.0" },
@@ -7682,7 +7699,7 @@ requires-dist = [
     { name = "websockets", marker = "extra == 'cdp-browser'", specifier = ">=14.0" },
     { name = "youdotcom", marker = "extra == 'youdotcom'", specifier = ">=3.1.2,<3.2" },
 ]
-provides-extras = ["absurd", "acp", "anthropic", "aws-lambda", "azure-durable-task", "boxd", "boxlite", "browser-use", "cdp-browser", "cli", "code-mode", "codemode", "coder", "convert-files", "day-ai", "daytona", "dbos", "dynamic-output", "dynamic-workflow", "e2b", "exa", "github", "google-workspace", "grain", "ipython", "kubernetes", "linear", "logfire", "logfire-mcp", "modal", "mongodb", "notion", "opensandbox", "ordinal", "pgtask", "pixeltable", "playwright", "posthog", "prefect", "prompt-injection-defender", "prompt-injection-defender-ml", "pylon", "render", "repair-tool-arguments", "researcher", "skills", "slack", "smol", "sprites", "stackone", "temporal", "youdotcom"]
+provides-extras = ["absurd", "acp", "anthropic", "aws-lambda", "azure-durable-task", "boxd", "boxlite", "browser-use", "cdp-browser", "cli", "code-mode", "codemode", "coder", "convert-files", "day-ai", "daytona", "dbos", "dynamic-output", "dynamic-workflow", "e2b", "exa", "github", "google-workspace", "grain", "instabox", "ipython", "kubernetes", "linear", "logfire", "logfire-mcp", "modal", "mongodb", "notion", "opensandbox", "ordinal", "pgtask", "pixeltable", "playwright", "posthog", "prefect", "prompt-injection-defender", "prompt-injection-defender-ml", "pylon", "render", "repair-tool-arguments", "researcher", "skills", "slack", "smol", "sprites", "stackone", "temporal", "youdotcom"]
 
 [[package]]
 name = "pydantic-ai-pax"
