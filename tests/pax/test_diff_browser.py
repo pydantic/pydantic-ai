@@ -1090,6 +1090,14 @@ async def test_open_diff_browser_and_session_runtime_integration(
     with pytest.raises(ValueError, match='not in a Git repository'):
         await open_diff_browser(plain_dir, conversation_id='c1', persistent=lambda: True, memory_checkpoints={})
 
+    async def failing_load(*args: object, **kwargs: object) -> ReviewBundle:
+        raise ReviewError('bad \x1b[2J name')
+
+    with monkeypatch.context() as patch:
+        patch.setattr('pydantic_ai_pax.ui.menus.diff_browser.load_review_bundle', failing_load)
+        with pytest.raises(ValueError, match=r'bad \\x1b\[2J name'):
+            await open_diff_browser(repo, conversation_id='c1', persistent=lambda: True, memory_checkpoints={})
+
     # Unsaved session (`persistent=lambda: False`) records checkpoint in `memory_checkpoints` and refreshes cleanly.
     mem_checkpoints: dict[str, str] = {}
 

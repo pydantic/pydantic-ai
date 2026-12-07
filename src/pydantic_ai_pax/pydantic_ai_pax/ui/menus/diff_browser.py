@@ -1341,7 +1341,7 @@ async def open_diff_browser(
             memory_checkpoint=memory_checkpoints.get(conversation_id),
         )
     except ReviewError as exc:
-        raise ValueError(str(exc)) from None
+        raise ValueError(terminal_text(str(exc))) from None
 
     loop = asyncio.get_running_loop()
     latest = [initial]
