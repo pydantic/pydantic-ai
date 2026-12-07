@@ -6,6 +6,29 @@ Run your agent's commands and file edits in a sandbox on your own [OpenSandbox](
 
 > While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](https://pydantic.dev/docs/ai/harness/#version-policy).
 
+```mermaid
+flowchart TB
+    accTitle: OpenSandbox: your agent's commands run in a sandbox on your OpenSandbox server
+    accDescr: On your machine, the model calls Coder, Shell or FileSystem tools like run_command. Via ctx.workspace, OpenSandbox hands the run a sandbox created on first use on your OpenSandbox server, reached at OPEN_SANDBOX_DOMAIN. The server runs it as a Docker container or a Kubernetes pod, and the tools' commands and file operations run in it. Later runs reattach with the WorkspaceRef in the message history or result.workspace.ref, and destroy(ref) deletes the sandbox.
+    subgraph machine["Your machine"]
+        model(["model"])
+        tools["Coder, Shell or<br/>FileSystem tools,<br/>such as run_command"]
+        ref["WorkspaceRef<br/>in the message history,<br/>result.workspace.ref"]
+        capability["OpenSandbox(image=...)<br/>hands the run<br/>a sandbox"]:::capability
+    end
+    server["OpenSandbox server<br/>OPEN_SANDBOX_DOMAIN"]:::external
+    sandbox["sandbox: Docker container<br/>or Kubernetes pod,<br/>deleted by destroy(ref)"]:::external
+    model <-->|"tool call, result"| tools
+    tools -->|"ctx.workspace"| capability
+    ref -.->|"a later run reattaches"| capability
+    capability -->|"creates, attaches"| server
+    server -->|"runs"| sandbox
+    capability <-->|"commands, files"| sandbox
+    classDef capability stroke:#E520E9,stroke-width:2px
+    classDef external stroke:#0E9C86,stroke-width:2px
+    classDef blocked stroke:#E5533D,stroke-width:2px,stroke-dasharray:4 3
+```
+
 ## Install
 
 uv:
@@ -355,7 +378,7 @@ The sandbox is as isolated as the server's runtime makes it. A Docker container 
 
 <span id="how-commands-run"></span>
 
-- Each command takes about a fifth of a second. File operations run as commands, so a large file takes several seconds per MiB. Keep large data out of the workspace, or fetch it from inside the sandbox.
+- Each command takes about a fifth of a second. File operations use the sandbox's file API, so a file's size doesn't add commands. Resolving a symlink, and every write, listing or removal, runs one command to resolve the path, and the first new file one more to read the sandbox's umask. Removing a symlink, or any operation on a path containing `$`, which that API would expand, runs as shell commands instead.
 - Creating the sandbox, including pulling the image, isn't bounded by a command's `timeout`.
 - On a timeout or cancellation, the command and the processes it started are stopped.
 - The OpenSandbox SDK needs asyncio. Under Trio, the capability raises `UserError`.

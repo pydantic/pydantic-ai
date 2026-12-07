@@ -14,10 +14,12 @@ from mcp.shared.auth import OAuthToken
 from pydantic import JsonValue, ValidationError
 from rich.console import Console
 from termflow.tui import MenuItem
+from termflow.tui.completion import CompleteEvent, Document
 from termflow.tui.menu import MenuResult
 from termflow.tui.textinput import TextInputResult
 
 from pydantic_ai import Agent, RunContext
+from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.usage import RunUsage
@@ -36,7 +38,6 @@ from pydantic_ai_pax.ui.menus import dialogs
 from pydantic_ai_pax.ui.menus.field_menu import FieldMenu
 from tests.pax.dialog_script import Back, Confirm, Finish, Pick, ScriptedDialogs, Type
 from tests.pax.menu_script import UNTIL_CLOSED, Script, pick, typed
-from tests.pax.test_workspace_defaults import per_run
 
 pytestmark = pytest.mark.anyio
 
@@ -99,7 +100,8 @@ def menu(loaded: LoadedPlugin[None]) -> SettingsMenu:
 async def for_run(loaded: LoadedPlugin[None]) -> Pylon[None] | None:
     """What the plugin builds for the next run."""
     [capability] = loaded.capabilities
-    running = per_run(capability)(CTX)
+    assert not isinstance(capability, AbstractCapability), 'rebuilt per run from the current settings'
+    running = capability(CTX)
     assert inspect.isawaitable(running)
     result = await running
     assert result is None or (isinstance(result, Pylon) and result.defer_loading)
@@ -136,7 +138,7 @@ def loader(
         store=store,
         console=Console(file=output or io.StringIO(), width=200, force_terminal=terminal),
         commands=Commands(),
-        session_start=lambda: SessionStart(agent=Agent(TestModel()), settings=store.load()),
+        session_start=lambda: SessionStart(agent=Agent(TestModel())),
         builtin=(declaration,),
     )
 
@@ -275,7 +277,7 @@ class TestKeyAction:
         async def deleted(**_: object) -> api_keys.KeyReference:
             return api_keys.KeyReference(name='GONE')
 
-        monkeypatch.setattr(pylon, 'choose_key', deleted)
+        monkeypatch.setattr('pydantic_ai_pax.plugins.keys.choose_key', deleted)
         [message] = await pylon.pick_key(ScriptedDialogs([]))
         assert message.startswith('The selected API key no longer exists.')
         assert pylon.saved_key() is None
@@ -458,8 +460,12 @@ class TestShellIntegration:
             await command(loaded, 'nope')
         [registered] = loaded.commands
         assert list(registered.complete([])) == ['key', 'login', 'logout', 'status']
-        assert list(registered.complete(['s'])) == ['status'] and list(registered.complete(['key', ''])) == []
-        assert list(registered.complete(['lo'])) == ['login', 'logout']
+        assert list(registered.complete(['s'])) == ['key', 'login', 'logout', 'status']
+        assert list(registered.complete(['key', ''])) == []
+        registry = Commands()
+        registry.register(registered)
+        assert [c.text for c in registry.get_completions(Document('/pylon s'), CompleteEvent())] == ['status']
+        assert [c.text for c in registry.get_completions(Document('/pylon lo'), CompleteEvent())] == ['login', 'logout']
 
     async def test_login_and_logout_apply_to_the_next_run_without_a_reload(
         self, monkeypatch: pytest.MonkeyPatch

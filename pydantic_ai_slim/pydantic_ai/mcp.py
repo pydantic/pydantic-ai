@@ -32,14 +32,14 @@ import pydantic_core
 from pydantic import AnyUrl, Field, TypeAdapter
 from typing_extensions import TypedDict
 
-from pydantic_ai.tools import AgentDepsT, RunContext, ToolDefinition
+from pydantic_ai.tools import AgentDepsT, RunContext, ToolAnnotations, ToolDefinition
 
 # Which HTTPX the HTTP kwargs below belong to is the installed fastmcp's to decide: fastmcp 3 is
 # built on legacy `httpx`, fastmcp 4 — like the MCP SDK v2 under it — on `httpx2`, and the `[mcp]`
 # extra admits both. We only use their shared interfaces, so these unions type them without
 # importing a family that the other generation's installs don't ship.
 from ._http import AsyncHTTPClient, HTTPAuth, HTTPTimeout
-from ._run_context import set_current_run_context
+from ._run_context import get_current_run_context, set_current_run_context
 from .direct import model_request
 from .toolsets.abstract import AbstractToolset, ToolsetTool
 
@@ -896,6 +896,9 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
     if a later connection brings different instructions, the new text is appended to the
     conversation rather than rewriting the cached instruction prefix. A stdio or in-process server
     without an `id` has nothing to key them by, so changed instructions rewrite the prefix.
+
+    A toolset built with `tools` never adds them: its session opens at the first request that needs it,
+    mid-run, and the instructions would appear then.
     """
 
     include_return_schema: bool | None
@@ -943,6 +946,14 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
     # Defaulted at class level so a subclass that doesn't call `MCPToolset.__init__` (like a test double
     # with canned results) is an ordinary toolset rather than missing them.
     _client_source: MCPToolsetClient | None = None
+    # The run a kept-alive stdio session was opened in, while that session is open. Its connection task runs
+    # without it (see `_enter_client`), so the sampling handler reads it from here instead.
+    _session_run_context: RunContext[object] | None = None
+    # While a kept-alive stdio session is open, the runs of the requests in flight on it, one entry per request and
+    # `None` for one made outside any run. Its sampling handler serves a request in the run making requests when
+    # that run is the only caller (see `_sampling_run_context`).
+    _calling_run_contexts: list[RunContext[object] | None] | None = None
+    _warned_ambiguous_sampling_run: bool = False
     _client_options: _ClientOptions | None = None
     _auth_func: MCPAuthFunc[AgentDepsT] | None = None
     _headers_func: MCPHeadersFunc[AgentDepsT] | None = None
@@ -951,6 +962,9 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
     # Bumped by each tools `list_changed` notification, so a `tools/list` response that was in flight
     # when it arrived isn't cached.
     _tools_cache_generation: int = 0
+    # The tool list given as `tools=`: `get_tools` builds from it without connecting, and the session opens at
+    # the first request that needs it. Defaulted at class level for the same reason as `_client_source`.
+    _kept_tools: list[mcp_types.Tool] | None = None
 
     @functools.cached_property
     def _enter_lock(self) -> anyio.Lock:
@@ -973,6 +987,7 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
         cache_prompts: bool = True,
         include_instructions: bool = False,
         include_return_schema: bool | None = None,
+        tools: Sequence[mcp_types.Tool] | None = None,
         # Sampling — high-level shortcut and low-level escape hatch
         sampling_model: models.Model | None = None,
         sampling_handler: SamplingHandler[Any, Any] | None = None,
@@ -1022,6 +1037,15 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
                 [`MCPToolset.include_instructions`][pydantic_ai.mcp.MCPToolset.include_instructions].
             include_return_schema: Whether to include return schemas in tool definitions. See
                 [`MCPToolset.include_return_schema`][pydantic_ai.mcp.MCPToolset.include_return_schema].
+            tools: A list of the server's tools, as returned by
+                [`list_tools()`][pydantic_ai.mcp.MCPToolset.list_tools], to build the agent's tools from
+                without connecting to the server. Then [`get_tools`][pydantic_ai.mcp.MCPToolset.get_tools]
+                lists no tools from the server, and the session opens lazily at the first request that
+                needs one, such as a tool call, and stays open until the toolset is exited. Without it
+                (the default), the toolset connects when it is entered, which is once per agent run, and
+                lists the server's tools. The list is used as given: refreshing it when the server's
+                tools change is up to you. Cannot be combined with `include_instructions`, which reads
+                the server's instructions as it connects.
             sampling_model: A Pydantic AI model the server may sample from. Mutually exclusive with
                 `sampling_handler`.
             sampling_handler: A FastMCP-shaped sampling handler. Use for full control over the
@@ -1072,9 +1096,10 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
             ValueError: If a pre-built `fastmcp.Client` is passed alongside any of the kwargs that
                 would otherwise build a default Client (sampling, elicitation, headers, etc.), or
                 if `sampling_model` and `sampling_handler` are both passed, if `headers` and
-                `http_client` are both passed, or if `auth` or `headers` is a function and `client`
-                isn't a URL.
+                `http_client` are both passed, if `auth` or `headers` is a function and `client`
+                isn't a URL, or if `tools` and `include_instructions` are both passed.
         """
+        self._kept_tools = _validated_kept_tools(tools, include_instructions=include_instructions)
         # FastMCP 4 folds registered client extensions into a session when it connects. Import the
         # optional task package here, rather than at module import time, so only an MCPToolset opts
         # the process into that extension and a pre-built but not-yet-entered Client still sees it.
@@ -1229,8 +1254,9 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
     def server_info(self) -> mcp_types.Implementation:
         """The server's implementation info, when the server provided it.
 
-        Raises [`AttributeError`][AttributeError] when accessed before the toolset has been entered,
-        or when a modern MCP session's server omitted the optional `serverInfo` stamp.
+        Raises [`AttributeError`][AttributeError] when accessed before the session has opened, which is
+        when the toolset is entered or, with the [`tools` argument][pydantic_ai.mcp.MCPToolset.__init__], at the first
+        request that needs a session, or when a modern MCP session's server omitted the optional `serverInfo` stamp.
         """
         if self._server_info is None:
             if self._initialized:
@@ -1245,7 +1271,9 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
     def capabilities(self) -> ServerCapabilities:
         """The capabilities advertised by the server during initialization.
 
-        Raises [`AttributeError`][AttributeError] when accessed before the toolset has been entered.
+        Raises [`AttributeError`][AttributeError] when accessed before the session has opened, which is
+        when the toolset is entered or, with the [`tools` argument][pydantic_ai.mcp.MCPToolset.__init__], at the first
+        request that needs a session.
         """
         if self._server_capabilities is None:
             raise AttributeError(f'`{self.__class__.__name__}.capabilities` is only available after initialization.')
@@ -1255,7 +1283,9 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
     def instructions(self) -> str | None:
         """The instructions sent by the server during initialization.
 
-        Raises [`AttributeError`][AttributeError] when accessed before the toolset has been entered.
+        Raises [`AttributeError`][AttributeError] when accessed before the session has opened, which is
+        when the toolset is entered or, with the [`tools` argument][pydantic_ai.mcp.MCPToolset.__init__], at the first
+        request that needs a session.
         """
         if not self._initialized:
             raise AttributeError(f'`{self.__class__.__name__}.instructions` is only available after initialization.')
@@ -1263,7 +1293,7 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
 
     @property
     def is_running(self) -> bool:
-        """Whether the toolset is currently entered (the FastMCP session is open)."""
+        """Whether the toolset is currently entered: the FastMCP session is open, unless `tools` defers opening it to the first request that needs it."""
         return self._running_count > 0
 
     def set_sampling_model(self, model: models.Model) -> None:
@@ -1274,7 +1304,7 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
         existing session continue using the previously configured handler.
         """
         self.sampling_model = model
-        self.client.set_sampling_callback(_build_sampling_handler(model))  # pyright: ignore[reportUnknownMemberType]
+        self.client.set_sampling_callback(_build_sampling_handler(self, model))  # pyright: ignore[reportUnknownMemberType]
 
     def _build_client(
         self, *, auth: HTTPAuth | Literal['oauth'] | str | None, headers: dict[str, str] | None
@@ -1293,7 +1323,7 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
         sampling_handler = options['sampling_handler']
         if self.sampling_model is not None:
             # `set_sampling_model` replaces the handler passed to `__init__`, if there was one.
-            sampling_handler = _build_sampling_handler(self.sampling_model)
+            sampling_handler = _build_sampling_handler(self, self.sampling_model)
         return FastMCPClient[Any](
             transport=transport,
             sampling_handler=sampling_handler,
@@ -1344,14 +1374,30 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
 
     @asynccontextmanager
     async def _connected(self) -> AsyncGenerator[None]:
-        """Enter the toolset around a direct request to the server, refusing one that only resolves per run."""
+        """Enter the toolset around a direct request to the server, refusing one that only resolves per run.
+
+        On a kept-alive stdio session, the request's run is recorded while it's in flight (see `_sampling_run_context`).
+        """
         if self._resolves_per_run:
             raise exceptions.UserError(
                 f'{self.label} gets its `auth` or `headers` from the run context, so it can only connect to '
                 'the server as part of an agent run, or through the copy `await toolset.for_run(ctx)` returns.'
             )
         async with self:
-            yield
+            if self._kept_tools is not None:
+                # Entering opens nothing with a kept tool list, so this is where the session opens. It stays open
+                # for as long as the toolset is entered, which an agent run does for its whole length.
+                await self._ensure_session()
+            if (calling := self._calling_run_contexts) is None:
+                yield
+                return
+            run_context = get_current_run_context()
+            calling.append(run_context)
+            try:
+                yield
+            finally:
+                # By identity: `RunContext` equality compares `deps`, which needn't be comparable.
+                del calling[next(i for i, recorded in enumerate(calling) if recorded is run_context)]
 
     @property
     def _initialized(self) -> bool:
@@ -1400,83 +1446,108 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
         server_info = mcp_field(init_result, 'server_info', mcp_types.Implementation)
         return server_info, init_result.capabilities, init_result.instructions
 
+    async def _enter_client(self, exit_stack: AsyncExitStack) -> tuple[bool, RunContext[object] | None]:
+        """Enter the client on `exit_stack`, and return whether it keeps the connection and the run it was opened in.
+
+        Only a kept-alive stdio session keeps its connection, and returns a run.
+        """
+        transport = self.client.transport
+        if isinstance(transport, MCPConfigTransport) and len(transport.config.mcpServers) == 1:
+            transport = transport.transport
+        # A kept-alive stdio transport starts a connection task that outlives this run, and
+        # `asyncio.create_task` snapshots the current context into it: the run's
+        # `RunContext` would pin the agent, toolset and transport until the server stops.
+        # Connect it without the ambient run context; every other transport keeps it.
+        keeps_connection = isinstance(transport, StdioTransport) and transport.keep_alive
+        session_run_context = get_current_run_context() if keeps_connection else None
+        with set_current_run_context(None) if keeps_connection else nullcontext():
+            await exit_stack.enter_async_context(self.client)
+        return keeps_connection, session_run_context
+
     async def __aenter__(self) -> Self:
         if self._resolves_per_run:
             # There's nothing to connect with until a run resolves `auth`/`headers`: each run enters
             # its own copy instead, so entering this one (e.g. via `async with agent:`) is a no-op.
             return self
         async with self._enter_lock:
-            if self._running_count == 0:
-                # Build the exit stack inside an `async with` so any failure after
-                # `enter_async_context(self.client)` cleans up the open session — only commit the
-                # stack and write `_server_info`/`_server_capabilities`/`_instructions` to `self`
-                # once initialization fully succeeds, so `_initialized` can't see stale data from a
-                # session that got torn down mid-setup.
-                async with AsyncExitStack() as exit_stack:
-                    transport = self.client.transport
-                    if isinstance(transport, MCPConfigTransport) and len(transport.config.mcpServers) == 1:
-                        transport = transport.transport
-                    # A kept-alive stdio transport starts a connection task that outlives this run, and
-                    # `asyncio.create_task` snapshots the current context into it: the run's
-                    # `RunContext` would pin the agent, toolset and transport until the server stops.
-                    # Connect it without the ambient run context; every other transport keeps it.
-                    keeps_connection = isinstance(transport, StdioTransport) and transport.keep_alive
-                    with set_current_run_context(None) if keeps_connection else nullcontext():
-                        await exit_stack.enter_async_context(self.client)
-                    # A modern (sessionless) session has no `initialize` handshake, so server
-                    # metadata comes from era-neutral client properties; older clients only populate
-                    # `initialize_result`.
-                    init_result = self.client.initialize_result
-                    server_info, capabilities, instructions = self._server_metadata(init_result)
-                    server_capabilities = ServerCapabilities.from_mcp_sdk(capabilities)
-                    # `logging/setLevel` is handshake-era only: the modern protocol has no such request.
-                    modern_session = init_result is None
-                    if self.log_level is not None:
-                        if modern_session:
-                            warnings.warn(
-                                f'`log_level` was not applied: {self.label} negotiated a modern MCP session, '
-                                'and the modern MCP protocol has no `logging/setLevel` request — the server '
-                                'sends every level and leaves filtering to the client. Filter by level in '
-                                '`log_handler` instead.',
-                                UserWarning,
-                                stacklevel=2,
-                            )
-                        else:
-                            with warnings.catch_warnings():
-                                warnings.filterwarnings(
-                                    'ignore',
-                                    message='The logging capability is deprecated.*',
-                                    category=Warning,
-                                )
-                                await self.client.session.set_logging_level(self.log_level)  # pyright: ignore[reportDeprecated]
-                    self._exit_stack = exit_stack.pop_all()
-                    self._server_info = server_info
-                    self._server_capabilities = server_capabilities
-                    self._instructions = instructions
+            if self._running_count == 0 and self._kept_tools is None:
+                await self._open_session()
             self._running_count += 1
         return self
+
+    async def _ensure_session(self) -> None:
+        """Open the session unless it's open, for a toolset with a kept tool list, whose entering doesn't."""
+        async with self._enter_lock:
+            if self._exit_stack is None:
+                await self._open_session()
+
+    async def _open_session(self) -> None:
+        """Connect to the server and record what it says about itself; the caller holds `_enter_lock`."""
+        # Build the exit stack inside an `async with` so any failure after
+        # `enter_async_context(self.client)` cleans up the open session — only commit the
+        # stack and write `_server_info`/`_server_capabilities`/`_instructions` to `self`
+        # once initialization fully succeeds, so `_initialized` can't see stale data from a
+        # session that got torn down mid-setup.
+        async with AsyncExitStack() as exit_stack:
+            keeps_connection, session_run_context = await self._enter_client(exit_stack)
+            # A modern (sessionless) session has no `initialize` handshake, so server
+            # metadata comes from era-neutral client properties; older clients only populate
+            # `initialize_result`.
+            init_result = self.client.initialize_result
+            server_info, capabilities, instructions = self._server_metadata(init_result)
+            server_capabilities = ServerCapabilities.from_mcp_sdk(capabilities)
+            # `logging/setLevel` is handshake-era only: the modern protocol has no such request.
+            modern_session = init_result is None
+            if self.log_level is not None:
+                if modern_session:
+                    warnings.warn(
+                        f'`log_level` was not applied: {self.label} negotiated a modern MCP session, '
+                        'and the modern MCP protocol has no `logging/setLevel` request — the server '
+                        'sends every level and leaves filtering to the client. Filter by level in '
+                        '`log_handler` instead.',
+                        UserWarning,
+                        stacklevel=3,
+                    )
+                else:
+                    with warnings.catch_warnings():
+                        warnings.filterwarnings(
+                            'ignore',
+                            message='The logging capability is deprecated.*',
+                            category=Warning,
+                        )
+                        await self.client.session.set_logging_level(self.log_level)  # pyright: ignore[reportDeprecated]
+            self._exit_stack = exit_stack.pop_all()
+            self._server_info = server_info
+            self._server_capabilities = server_capabilities
+            self._instructions = instructions
+            self._session_run_context = session_run_context
+            self._calling_run_contexts = [] if keeps_connection else None
 
     async def __aexit__(self, *args: Any) -> bool | None:
         if self._resolves_per_run:
             return None
-        async with self._enter_lock:
-            if self._running_count == 0:
-                raise ValueError(f'`{self.__class__.__name__}.__aexit__` called more times than `__aenter__`')
-            self._running_count -= 1
-            if self._running_count == 0 and self._exit_stack is not None:
-                await self._exit_stack.aclose()
-                self._exit_stack = None
-                self._server_info = None
-                self._server_capabilities = None
-                self._instructions = None
-                self._cached_tools = None
-                self._cached_resources = None
-                self._cached_prompts = None
+        # Shielded so an exit inside a cancelled scope still releases its entry and closes the session.
+        with anyio.CancelScope(shield=True):
+            async with self._enter_lock:
+                if self._running_count == 0:
+                    raise ValueError(f'`{self.__class__.__name__}.__aexit__` called more times than `__aenter__`')
+                self._running_count -= 1
+                if self._running_count == 0 and self._exit_stack is not None:
+                    await self._exit_stack.aclose()
+                    self._exit_stack = None
+                    self._server_info = None
+                    self._server_capabilities = None
+                    self._instructions = None
+                    self._session_run_context = None
+                    self._calling_run_contexts = None
+                    self._cached_tools = None
+                    self._cached_resources = None
+                    self._cached_prompts = None
         return None
 
     async def get_instructions(self, ctx: RunContext[AgentDepsT]) -> messages.InstructionPart | None:
         """Return the server's instructions if `include_instructions` is enabled."""
-        if not self.include_instructions:
+        if not self.include_instructions or self._kept_tools is not None:
             return None
         if not self._initialized:
             return None
@@ -1508,7 +1579,8 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
             return tools
 
     async def get_tools(self, ctx: RunContext[AgentDepsT]) -> dict[str, ToolsetTool[AgentDepsT]]:
-        mcp_tools = await self.list_tools()
+        # A kept tool list is built from as it is, without connecting.
+        mcp_tools = self._kept_tools if self._kept_tools is not None else await self.list_tools()
         tools: dict[str, ToolsetTool[AgentDepsT]] = {}
         for mcp_tool in mcp_tools:
             if not _is_visible_to(mcp_tool, 'model'):
@@ -1534,6 +1606,7 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
                         'task': not _MCP_SDK_V2
                         and (task_support == 'required' or (task_support == 'optional' and self.prefer_tasks)),
                     },
+                    annotations=_map_tool_annotations(mcp_tool.annotations),
                     return_schema=output_schema or None,
                     include_return_schema=self.include_return_schema,
                 ),
@@ -1670,6 +1743,32 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
             _raise_mcp_tool_error(_tool_error_result_message(name, result), self.tool_error_behavior)
 
         return result
+
+    def _sampling_run_context(self) -> RunContext[object] | None:
+        """The run a sampling request on a kept-alive stdio session is served in.
+
+        stdio doesn't link a server's sampling request to the request it was sent during, so this is the run making
+        requests when it's the only caller with requests in flight, and otherwise the run that opened the session.
+        When requests from several callers are in flight, that may not be the caller whose request sent it, so the
+        first time it happens the toolset warns.
+        """
+        calling = self._calling_run_contexts or []
+        # A run's requests can each carry their own `RunContext`, all with the run's `run_id`.
+        calling_runs = {run_context.run_id for run_context in calling if run_context is not None}
+        callers = len(calling_runs) + any(run_context is None for run_context in calling)
+        if callers == 1 and calling_runs:
+            return calling[-1]
+        if callers > 1 and not self._warned_ambiguous_sampling_run:
+            self._warned_ambiguous_sampling_run = True
+            warnings.warn(
+                f'{self.label} got a sampling request while more than one agent run, or an agent run and code outside '
+                "any run, had requests in flight over one kept-alive stdio connection, which doesn't say which "
+                'request sent it, so it was served in the run that opened the connection. Give each concurrent run '
+                'its own stdio `MCPToolset`, or connect over Streamable HTTP.',
+                UserWarning,
+                stacklevel=2,
+            )
+        return self._session_run_context
 
     def _tool_error_in_group(
         self, eg: _utils.BaseExceptionGroup[BaseException]
@@ -1970,6 +2069,20 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
         return hash((self._id, self._id_explicit, id(self.client)))
 
 
+def _validated_kept_tools(
+    tools: Sequence[mcp_types.Tool] | None, *, include_instructions: bool
+) -> list[mcp_types.Tool] | None:
+    """A copy of the kept tool list, refusing one alongside `include_instructions`, which reads them as the session opens."""
+    if tools is None:
+        return None
+    if include_instructions:
+        raise ValueError(
+            "`tools` and `include_instructions` are mutually exclusive: the server's instructions are only "
+            'read when the toolset connects, which `tools` defers until the first tool call.'
+        )
+    return list(tools)
+
+
 def _host_derived_id(client: object) -> str | None:
     """The `id` an `MCPToolset` without one takes from its server URL's hostname, or `None` without a URL."""
     url = getattr(getattr(client, 'transport', None), 'url', None)
@@ -2135,8 +2248,10 @@ class _BorrowedHTTPClient:
         return attr
 
 
-def _build_sampling_handler(sampling_model: models.Model) -> SamplingHandler[Any, Any]:
+def _build_sampling_handler(toolset: MCPToolset[Any], sampling_model: models.Model) -> SamplingHandler[Any, Any]:
     """Build a FastMCP-shaped sampling handler that delegates to a Pydantic AI model."""
+    # Held weakly, like the message handler: a kept-alive stdio connection task keeps this handler alive.
+    toolset_ref = weakref.ref(toolset)
 
     async def handler(
         sampling_messages: list[mcp_types.SamplingMessage],
@@ -2151,8 +2266,18 @@ def _build_sampling_handler(sampling_model: models.Model) -> SamplingHandler[Any
         if stop_sequences is not None:  # pragma: no branch
             model_settings['stop_sequences'] = stop_sequences
 
+        # A kept-alive stdio connection task calls this without a run, so the model request runs in the run
+        # making requests on the session, or the one that opened it (see `_sampling_run_context`), as it runs in
+        # the calling run on every other connection: `ConcurrencyLimitedModel` reads it to refuse the agent's
+        # own limiter, whose slot that run holds.
+        run_context = get_current_run_context()
+        if run_context is None and (current_toolset := toolset_ref()) is not None:
+            run_context = current_toolset._sampling_run_context()  # pyright: ignore[reportPrivateUsage]
         # The server chose these `stop_sequences`, not the user, so a sampling model that ignores them doesn't warn.
-        with suppress_unsupported_setting_warnings(['stop_sequences'] if stop_sequences is not None else []):
+        with (
+            set_current_run_context(run_context),
+            suppress_unsupported_setting_warnings(['stop_sequences'] if stop_sequences is not None else []),
+        ):
             model_response = await model_request(sampling_model, pai_messages, model_settings=model_settings)
         return mcp_types.CreateMessageResult(
             role='assistant',
@@ -2231,6 +2356,22 @@ def _map_mcp_call_tool_result(result: CallToolResult, *, prefer_structured: bool
         return structured
 
     return _map_mcp_tool_results(result.content)
+
+
+def _map_tool_annotations(mcp_annotations: mcp_types.ToolAnnotations | None) -> ToolAnnotations | None:
+    """Map an MCP tool's `ToolAnnotations` to Pydantic AI's [`ToolAnnotations`][pydantic_ai.tools.ToolAnnotations] behavior hints.
+
+    Returns `None` when the server declared no annotations, so unannotated tools keep the all-`None` default.
+    The MCP `title` hint is intentionally not carried here (it's not a behavior hint).
+    """
+    if mcp_annotations is None:
+        return None
+    return ToolAnnotations(
+        read_only=mcp_optional_field(mcp_annotations, 'read_only_hint', bool),
+        destructive=mcp_optional_field(mcp_annotations, 'destructive_hint', bool),
+        idempotent=mcp_optional_field(mcp_annotations, 'idempotent_hint', bool),
+        open_world=mcp_optional_field(mcp_annotations, 'open_world_hint', bool),
+    )
 
 
 def _map_mcp_tool_results(
