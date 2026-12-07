@@ -228,14 +228,16 @@ def _hides_content(file: ReviewedFile) -> bool:
 
 
 def checkout_file(root: Path, path: str) -> Path | None:
-    """`path` under `root`, or `None` when it is rooted, drive-qualified, or resolves outside `root`.
+    """`path` under `root`, or `None` when it is rooted, drive-qualified, or passes through a symlink.
 
-    The anchor check runs before any filesystem lookup, so a UNC path never reaches the network.
+    Nothing follows a link before it is refused, so neither a UNC path nor a link to a share reaches the network.
     """
     if PurePath(path).anchor or PureWindowsPath(path).anchor:
         return None
-    full = root / path
-    return full if full.resolve().is_relative_to(root.resolve()) else None
+    parts = PurePath(path).parts
+    if '..' in parts or any(root.joinpath(*parts[:i]).is_symlink() for i in range(1, len(parts) + 1)):
+        return None
+    return root / path
 
 
 class DiffBrowser:
@@ -1229,7 +1231,7 @@ class DiffBrowser:
             return None
         full = checkout_file(self.bundle.repo_root, path)
         if full is None:
-            self.notice = f'{_safe(path)} is outside the checkout.'
+            self.notice = f'{_safe(path)} is outside the checkout or a symlink.'
             return None
         if not full.exists():
             self.notice = f'{_safe(path)} does not exist on disk.'
