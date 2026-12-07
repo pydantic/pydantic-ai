@@ -11,6 +11,7 @@ from collections.abc import (
     Awaitable,
     Callable,
     Generator,
+    Iterator,
     Mapping,
     Sequence,
 )
@@ -140,6 +141,7 @@ from ._operation_backend import (
     RegisteredOperationBackend,
 )
 from ._runtime_toolsets import (
+    all_tools_opt_out,
     cancellation_token_unsupported_error,
     realtime_in_container_error,
     reject_unsupported_runtime_toolsets,
@@ -315,6 +317,15 @@ def _same_attributes(values: dict[str, object], registered: dict[str, object], *
     """Whether the values compare equal: a function only to itself, a method to one of the same object and function."""
     names = values.keys() - exclude
     return names == registered.keys() - exclude and all(values[name] == registered[name] for name in names)
+
+
+def _operation_holders(capability: AbstractCapability[AgentDepsT]) -> Iterator[AbstractCapability[AgentDepsT]]:
+    """The leaf capabilities, and the capabilities a leaf wrapper stands in for, that may declare durable operations."""
+    for leaf in leaf_capabilities(capability):
+        yield leaf
+        while isinstance(leaf, WrapperCapability):
+            leaf = leaf.wrapped
+            yield leaf
 
 
 def _toolset_leaves(toolset: AbstractToolset[AgentDepsT]) -> list[AbstractToolset[AgentDepsT]]:
@@ -1195,13 +1206,8 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
         def is_non_executing(leaf: AbstractToolset[AgentDepsT]) -> bool:
             # Only leaves known not to execute tools in the workflow are allowed; like `_reject_runtime_toolsets`,
             # this trusts wrapper toolsets to delegate to the leaves they wrap.
-            if not leaf._executes_tools:  # pyright: ignore[reportPrivateUsage]
-                return True
-            return (
-                isinstance(leaf, FunctionToolset)
-                and tool_config_key is not None
-                and bool(leaf.tools)
-                and all((tool.metadata or {}).get(tool_config_key) is False for tool in leaf.tools.values())
+            return not leaf._executes_tools or (  # pyright: ignore[reportPrivateUsage]
+                isinstance(leaf, FunctionToolset) and all_tools_opt_out(leaf, tool_config_key)
             )
 
         def contributes_executing_toolset(capability: AbstractCapability[AgentDepsT]) -> bool:
@@ -1221,7 +1227,7 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
             return (
                 contributes_executing_toolset(capability)
                 or capability._can_wrap_toolset
-                or any(collect_capability_operations(leaf) for leaf in leaf_capabilities(capability))
+                or any(collect_capability_operations(leaf) for leaf in _operation_holders(capability))
                 # Units rebuild the workspace from the construction-time capabilities, losing a per-run policy.
                 or capability._has_get_workspace
                 or capability.has_resolve_model_id

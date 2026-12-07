@@ -6830,7 +6830,7 @@ async def test_per_run_capability_with_executing_toolset_rejected_inside_workflo
     async def run_with_toolset_capability() -> None:
         await agent.run('Hello', capabilities=[Toolset(toolset_factory())])
 
-    with pytest.raises(Exception, match='Capabilities added per-run inside a DBOS workflow are not supported: Toolset'):
+    with pytest.raises(UserError, match='Capabilities added per-run inside a DBOS workflow are not supported: Toolset'):
         await run_with_toolset_capability()
 
 

@@ -4457,6 +4457,47 @@ async def test_durability_register_model_after_construction(client: Client):
     assert output == ['alt-response', 'alt-response']
 
 
+# --- Per-run capabilities in a real workflow ---
+
+
+@dataclass
+class _PerRunInstructions(AbstractCapability[object]):
+    def get_instructions(self) -> str:
+        return 'Answer in French.'
+
+
+_per_run_instructions_agent = Agent(
+    FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart(info.instructions or '')])),
+    name='per_run_instructions',
+    capabilities=[TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG)],
+)
+
+
+@workflow.defn
+class PerRunInstructionsWorkflow:
+    @workflow.run
+    async def run(self, prompt: str) -> str:
+        result = await _per_run_instructions_agent.run(prompt, capabilities=[_PerRunInstructions()])
+        return result.output
+
+
+async def test_per_run_instructions_reach_the_model_activity(client: Client):
+    """A per-run capability that adds only instructions runs in a real workflow, and the model activity sees them."""
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[PerRunInstructionsWorkflow],
+        plugins=[AgentPlugin(_per_run_instructions_agent)],
+    ):
+        output = await client.execute_workflow(
+            PerRunInstructionsWorkflow.run,
+            args=['hello'],
+            id='PerRunInstructionsWorkflow',
+            task_queue=TASK_QUEUE,
+        )
+    assert output == 'Answer in French.'
+
+
 # --- Unregistered `Model` instances are rejected ---
 
 
@@ -4587,12 +4628,14 @@ class _PerRunExternalToolset(AbstractCapability[None]):
 
 @dataclass
 class _PerRunFunctionToolset(AbstractCapability[None]):
-    opt_out: bool = False
+    opt_out: Literal['metadata', 'durable'] | None = None
 
     def get_toolset(self) -> FunctionToolset[None]:
         toolset = FunctionToolset[None](id='per_run_function')
 
-        @toolset.tool_plain(metadata={'temporal': False} if self.opt_out else None)
+        @toolset.tool_plain(
+            metadata={'temporal': False} if self.opt_out == 'metadata' else None, durable=self.opt_out != 'durable'
+        )
         async def per_run_tool() -> str:  # pragma: no cover
             return 'ran'
 
@@ -4670,11 +4713,13 @@ class _ModelWrappingCombined(CombinedCapability[None]):
     ('capability', 'allowed'),
     [
         pytest.param(_PerRunExternalToolset(), True, id='non-executing-toolset'),
-        pytest.param(_PerRunFunctionToolset(opt_out=True), True, id='opted-out-function-toolset'),
+        pytest.param(_PerRunFunctionToolset(opt_out='metadata'), True, id='opted-out-function-toolset'),
+        pytest.param(_PerRunFunctionToolset(opt_out='durable'), True, id='non-durable-function-toolset'),
         pytest.param(_PerRunFunctionToolset(), False, id='function-toolset'),
         pytest.param(_HooksOnlyWrapper(wrapped=_SkipEveryModelRequest()), True, id='hooks-only-wrapper'),
         pytest.param(_PerRunDynamicToolset(), False, id='dynamic-toolset'),
         pytest.param(_PerRunDurableOperation(), False, id='durable-operation'),
+        pytest.param(_HooksOnlyWrapper(wrapped=_PerRunDurableOperation()), False, id='wrapper-over-durable-operation'),
         pytest.param(_PerRunModelResolver(), False, id='resolve-model-id'),
         pytest.param(_PerRunModelSupplier(), False, id='supplies-model'),
         pytest.param(_PerRunModelWrapper(), False, id='wraps-model'),
