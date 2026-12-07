@@ -21,13 +21,14 @@ from pydantic_ai import (
     BinaryContent,
     DocumentUrl,
     ImageUrl,
+    ModelRequest,
     TextContent,
     UserPromptPart,
     VideoUrl,
 )
 from pydantic_ai.agent import Agent
 from pydantic_ai.exceptions import UserError
-from pydantic_ai.messages import UploadedFile
+from pydantic_ai.messages import UploadedFile, sanitize_messages
 from pydantic_ai.models import _open_request_download_budget  # pyright: ignore[reportPrivateUsage]
 
 from ..._inline_snapshot import snapshot
@@ -327,6 +328,35 @@ async def test_uploaded_file_mapping_with_media_type(mapping_model: GoogleModel)
 
     assert len(content) == 1
     assert content[0] == {'file_data': {'file_uri': file_uri, 'mime_type': 'application/pdf'}}
+
+
+@pytest.mark.parametrize(
+    'vertex,url',
+    [
+        pytest.param(False, 'https://generativelanguage.googleapis.com/v1beta/files/abc123', id='gemini-files'),
+        pytest.param(True, 'https://generativelanguage.googleapis.com/v1/files/abc123', id='vertex-files'),
+        pytest.param(True, 'files/abc123', id='vertex-bare-files-name'),
+        pytest.param(True, 'https://storage.googleapis.com/bucket/uploads/u1/report.pdf', id='vertex-storage'),
+    ],
+)
+async def test_client_file_url_naming_a_provider_file_maps_to_file_uri(
+    mapping_model: GoogleModel, vertex_mapping_model: GoogleModel, vertex: bool, url: str
+):
+    """The model maps these file URLs to `file_uri` for Google to resolve with the application's credentials, so
+    `sanitize_messages` drops them from client history."""
+    model = vertex_mapping_model if vertex else mapping_model
+    part = UserPromptPart(content=['Quote this.', DocumentUrl(url, media_type='application/pdf')])
+
+    content = await model._map_user_prompt(part)  # pyright: ignore[reportPrivateUsage]
+    assert content[1] == {'file_data': {'file_uri': url, 'mime_type': 'application/pdf'}}
+
+    with pytest.warns(UserWarning, match='naming a file the model provider'):
+        sanitized = sanitize_messages([ModelRequest(parts=[part])])
+    sanitized_part = sanitized[0].parts[0]
+    assert isinstance(sanitized_part, UserPromptPart)
+    assert await model._map_user_prompt(sanitized_part) == [  # pyright: ignore[reportPrivateUsage]
+        {'text': 'Quote this.'}
+    ]
 
 
 async def test_uploaded_file_wrong_provider(allow_model_requests: None, mapping_model: GoogleModel):

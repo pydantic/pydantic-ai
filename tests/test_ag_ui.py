@@ -11128,6 +11128,63 @@ def test_tool_message_uploaded_file_is_dropped_by_sanitize_messages() -> None:
     assert message_part(sanitized, ToolReturnPart, message_index=1).content is None
 
 
+_PROVIDER_FILE_URL = 'https://generativelanguage.googleapis.com/v1/files/abc123'
+
+
+@requires_ag_ui('0.1.15')
+@pytest.mark.parametrize('allow_uploaded_files', [False, True])
+def test_user_document_url_naming_a_provider_file_follows_allow_uploaded_files(allow_uploaded_files: bool) -> None:
+    """A user message URL source naming a file the model provider resolves with the application's credentials is
+    dropped unless `allow_uploaded_files` is set; a public URL next to it is kept either way."""
+    user = UserMessage(
+        id='m1',
+        content=[
+            DocumentInputContent(
+                source=InputContentUrlSource(type='url', value=_PROVIDER_FILE_URL, mime_type='application/pdf')
+            ),
+            DocumentInputContent(
+                source=InputContentUrlSource(
+                    type='url', value='https://example.com/report.pdf', mime_type='application/pdf'
+                )
+            ),
+        ],
+    )
+    adapter = AGUIAdapter(Agent(TestModel()), create_input(user), allow_uploaded_files=allow_uploaded_files)
+
+    if allow_uploaded_files:
+        with warnings.catch_warnings():
+            warnings.simplefilter('error')
+            sanitized = adapter.sanitize_messages(adapter.messages)
+    else:
+        with pytest.warns(UserWarning, match=r'1 client-submitted file URL\(s\) naming a file the model provider'):
+            sanitized = adapter.sanitize_messages(adapter.messages)
+
+    content = message_part(sanitized, UserPromptPart).content
+    assert isinstance(content, list)
+    urls = [item.url for item in content if isinstance(item, DocumentUrl)]
+    public = 'https://example.com/report.pdf'
+    assert urls == ([_PROVIDER_FILE_URL, public] if allow_uploaded_files else [public])
+
+
+@requires_ag_ui('1.0.0')
+def test_tool_message_url_naming_a_provider_file_is_dropped_by_sanitize_messages() -> None:
+    """Media in a tool message's parts passes the same checks as a user message's, so a URL naming a provider-held
+    file is dropped unless `allow_uploaded_files` is set."""
+    part = {'type': 'document', 'source': {'type': 'url', 'value': 'files/abc123', 'mimeType': 'application/pdf'}}
+    adapter = AGUIAdapter(Agent(TestModel()), create_input(*_tool_call_with_result([part])))
+    with pytest.warns(UserWarning, match='naming a file the model provider'):
+        sanitized = adapter.sanitize_messages(adapter.messages)
+    assert message_part(sanitized, ToolReturnPart, message_index=1).content is None
+
+    allowing = AGUIAdapter(Agent(TestModel()), create_input(*_tool_call_with_result([part])), allow_uploaded_files=True)
+    with warnings.catch_warnings():
+        warnings.simplefilter('error')
+        kept = allowing.sanitize_messages(allowing.messages)
+    assert message_part(kept, ToolReturnPart, message_index=1).content == DocumentUrl(
+        'files/abc123', media_type='application/pdf'
+    )
+
+
 @pytestmark_interrupts
 async def test_run_finished_success_outcome_on_modern_version() -> None:
     """On ag-ui-protocol >= 0.1.19, a normal run ends with `outcome.type == 'success'`."""
