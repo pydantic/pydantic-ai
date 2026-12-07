@@ -2,8 +2,9 @@
 
 import asyncio
 from collections import deque
+from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Literal
+from typing import Any, Literal
 from uuid import uuid4
 
 from pydantic_ai_pax.cli.shell_passthrough import shell_command
@@ -49,6 +50,16 @@ def find_queued(entries: list[QueuedPrompt], input_id: str) -> QueuedPrompt:
     return found
 
 
+def enqueue(entries: deque[Any], entry: QueuedPrompt, runs_ahead: Callable[[str], bool]) -> None:
+    """Append `entry`, or, if it runs ahead, put it before the first queued prompt that does not."""
+    index = len(entries)
+    if runs_ahead(entry.text):
+        index = next(
+            (i for i, item in enumerate(entries) if isinstance(item, QueuedPrompt) and not runs_ahead(item.text)), index
+        )
+    entries.insert(index, entry)
+
+
 class PromptWakeup(Exception):
     """An automated continuation is ready; the editor draft is not a submission."""
 
@@ -66,8 +77,8 @@ class PromptInbox:
         """What waits, oldest first."""
         return list(self._entries)
 
-    def put(self, entry: QueuedPrompt) -> None:
-        self._entries.append(entry)
+    def put(self, entry: QueuedPrompt, runs_ahead: Callable[[str], bool] = lambda _: False) -> None:
+        enqueue(self._entries, entry, runs_ahead)
         self._ready.set()
 
     def remove(self, entry: QueuedPrompt) -> None:

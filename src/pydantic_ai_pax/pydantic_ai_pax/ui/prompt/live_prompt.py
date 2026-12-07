@@ -35,7 +35,7 @@ from pydantic_ai_pax.ui.prompt.prompt_buffer import PromptBuffer
 from pydantic_ai_pax.ui.prompt.prompt_completion import CompletionWorker
 from pydantic_ai_pax.ui.prompt.prompt_keys import PromptKeys, ctrl_enter_steers
 from pydantic_ai_pax.ui.prompt.prompt_questions import PromptQuestions
-from pydantic_ai_pax.ui.prompt.prompt_queue import PromptWakeup, QueuedPrompt, can_steer, input_kind
+from pydantic_ai_pax.ui.prompt.prompt_queue import PromptWakeup, QueuedPrompt, can_steer, enqueue, input_kind
 from pydantic_ai_pax.ui.prompt.prompt_resize import resize_notifications
 from pydantic_ai_pax.ui.prompt.prompt_selection import LINK_END, LINK_START, hyperlink
 from pydantic_ai_pax.ui.prompt.prompt_surface import TRANSCRIPT_KEYS, PromptSurface
@@ -313,10 +313,12 @@ class LivePrompt:
         self.paint()
 
     def _enqueue(self, value: _Submission) -> None:
-        self._submissions.append(value)
-        self._submitted.set()
-        if isinstance(value, QueuedPrompt):
+        if not isinstance(value, QueuedPrompt):
+            self._submissions.append(value)
+        else:
+            enqueue(self._submissions, value, self.commands.runs_ahead)
             self.queue_changed()
+        self._submitted.set()
         self.paint()
 
     def wake(self) -> None:

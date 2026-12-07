@@ -135,6 +135,8 @@ class Command:
     """
     during_turn_subcommands: tuple[str, ...] = ()
     """Subcommands, like `add` in `/model add`, whose bare form also opens its menu mid-turn."""
+    ahead: bool = False
+    """Run ahead of queued prompts when queued, as `/compact` does so they run on the compacted context."""
     live: bool = False
     """Keep the editor live while the handler runs, as it is during a turn.
 
@@ -281,6 +283,11 @@ class Commands(Completer):
         if len(words) == 1:
             return command.during_turn
         return command.args_during_turn or (len(words) == 2 and words[1] in command.during_turn_subcommands)
+
+    def runs_ahead(self, text: str) -> bool:
+        """Whether `text` names an available `ahead` command, which queues before prompts."""
+        command = self.get(text.split(maxsplit=1)[0][1:]) if is_command_input(text) else None
+        return command is not None and command.ahead
 
     def runs_live(self, text: str) -> bool:
         """Whether `text` names an available command that keeps the editor live while it runs."""

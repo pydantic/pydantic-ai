@@ -27,6 +27,7 @@ from pydantic_ai_pax.plugins import PluginHost, QueuedInput
 from pydantic_ai_pax.plugins.process_plugins import LiveRuntime
 from pydantic_ai_pax.runtime.image_codec import decode_images
 from pydantic_ai_pax.runtime.session_runtime import Inbox, create_shell
+from tests.pax.test_compaction import make_plugin
 from tests.pax.test_live_prompt import editor
 from tests.pax.test_web import HEADER, TOKEN, WIRE, MakeWeb, encoded, make_web, png, receive_until
 
@@ -317,6 +318,45 @@ async def test_the_terminal_hands_a_prompt_it_edits_back_to_the_inbox(tmp_path: 
         # The terminal stops showing the session mid-edit: the prompt stays queued, unchanged, as Esc leaves it.
         shell.bind(None)
     assert [entry.text for entry in shell.live_session.queue] == ['queued']
+
+
+async def test_compaction_runs_ahead_of_queued_prompts(tmp_path: Path) -> None:
+    """A queued `/compact` or `/auto-compact` runs before queued prompts, in the inbox and in the editor alike."""
+    shell = create_shell(
+        Agent(TestModel()),
+        deps=None,
+        plugins=(),
+        usage_limits=None,
+        console=Console(file=StringIO()),
+        settings=None,
+        store=SettingsStore(tmp_path / 'config.db'),
+        builtin_plugins=(),
+        project=ProjectSettings(),
+        headless=True,
+    )
+    shell.commands.register_many(make_plugin().commands)
+    for text in ('first', '/help', 'second', '/compact', '/auto-compact 70%'):
+        shell.send_input(text)
+    expected = ['/compact', '/auto-compact 70%', 'first', '/help', 'second']
+    assert [entry.text for entry in shell.live_session.queue] == expected
+    async with editor() as (live, _, _):
+        live.commands = shell.commands
+        shell.bind(live)
+        assert list(live.queued_messages) == expected
+        live.buffer.replace('third')
+        live.feed('enter')
+        live.buffer.replace('/compact keep the tests')
+        live.feed('enter')
+        assert live.queued_messages == (
+            '/compact',
+            '/auto-compact 70%',
+            '/compact keep the tests',
+            'first',
+            '/help',
+            'second',
+            'third',
+        )
+        shell.bind(None)
 
 
 def test_a_live_session_without_a_prompt_queues_nothing() -> None:
