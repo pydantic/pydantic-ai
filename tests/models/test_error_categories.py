@@ -9,6 +9,7 @@ Mock transports use `localhost` base URLs, which VCR ignores.
 from __future__ import annotations as _annotations
 
 import json
+import sys
 from collections.abc import AsyncIterator, Callable
 from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
@@ -34,6 +35,7 @@ from pydantic_ai import (
     ModelTimeoutError,
     ModelUnavailableError,
 )
+from pydantic_ai._model_errors import aws_credential_retrieval_errors
 from pydantic_ai.capabilities import ModelFallback
 from pydantic_ai.exceptions import UnsupportedSettingWarning
 from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, TextPart
@@ -1508,6 +1510,59 @@ CASES = [
         handler=_json(429, {'object': 'error', 'message': 'Requests rate limit exceeded', 'type': 'rate_limited'}),
         categories={ModelHTTPError, ModelRateLimitError},
         attrs={'status_code': 429, 'provider_error_code': None, 'provider_error_type': 'rate_limited'},
+    ),
+    Case(
+        id='mistral-context-window-token-budget-untouched',
+        model=_mistral,
+        handler=_json(
+            429,
+            {
+                'object': 'error',
+                'message': 'Rate limit exceeded',
+                'type': 'rate_limited',
+                'param': None,
+                'code': '1300',
+                'raw_status_code': 429,
+            },
+            headers={'x-ratelimit-limit-tokens-minute': '500000', 'x-ratelimit-remaining-tokens-minute': '500000'},
+        ),
+        categories=_CONTEXT_WINDOW,
+        attrs={'status_code': 429, 'provider_error_code': '1300', 'provider_error_type': 'rate_limited'},
+    ),
+    Case(
+        id='mistral-rate-limit-token-budget-partly-used',
+        model=_mistral,
+        handler=_json(
+            429,
+            {
+                'object': 'error',
+                'message': 'Rate limit exceeded',
+                'type': 'rate_limited',
+                'param': None,
+                'code': '1300',
+                'raw_status_code': 429,
+            },
+            headers={'x-ratelimit-limit-tokens-minute': '500000', 'x-ratelimit-remaining-tokens-minute': '120000'},
+        ),
+        categories={ModelHTTPError, ModelRateLimitError},
+        attrs={'status_code': 429, 'provider_error_code': '1300', 'provider_error_type': 'rate_limited'},
+    ),
+    Case(
+        id='mistral-rate-limit-1300-without-headers',
+        model=_mistral,
+        handler=_json(
+            429,
+            {
+                'object': 'error',
+                'message': 'Rate limit exceeded',
+                'type': 'rate_limited',
+                'param': None,
+                'code': '1300',
+                'raw_status_code': 429,
+            },
+        ),
+        categories={ModelHTTPError, ModelRateLimitError},
+        attrs={'status_code': 429, 'provider_error_code': '1300', 'provider_error_type': 'rate_limited'},
     ),
     Case(
         id='mistral-non-json-error',
@@ -3216,6 +3271,17 @@ async def test_bedrock_error_category(
     for attr, expected in attrs.items():
         assert getattr(exc, attr) == expected, attr
     assert exc.__cause__ is error
+
+
+def test_aws_credential_retrieval_errors_does_not_import_botocore(monkeypatch: pytest.MonkeyPatch):
+    """Model adapters call this in `except` clauses on the event loop, where a first `botocore` import would block.
+
+    Not a VCR test: no request is involved.
+    """
+    monkeypatch.delitem(sys.modules, 'botocore.exceptions')
+
+    assert aws_credential_retrieval_errors() == ()
+    assert 'botocore.exceptions' not in sys.modules
 
 
 def _rpc_error(status: str, details: str) -> grpc.RpcError:

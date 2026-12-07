@@ -1,10 +1,10 @@
-"""Ask a System One decision model about a text, and search code by behavior with it.
+"""Ask a decision model about a text, and search code by behavior with it.
 
 The built-in `system_one` plugin. While the `run.decision_model` setting names a model, such as
-`system-one:nimble`, it adds the `system_one` tool and harness `SmartSearch` judged by that model. The
+`system-one:nimble` or `typesafe:jev-latest`, it adds the `system_one` tool and harness `SmartSearch` judged by that model. The
 `compaction` plugin reads the same setting for harness `RelevanceCompaction`. Unset, it adds nothing.
-The model's endpoint and key are its `/model settings` (`base_url`, and `api_key` naming a `/keys` entry),
-else `SYSTEM_ONE_BASE_URL` and `SYSTEM_ONE_API_KEY`.
+A System One model's endpoint and key are its `/model settings` (`base_url`, and `api_key` naming a `/keys`
+entry), else `SYSTEM_ONE_BASE_URL` and `SYSTEM_ONE_API_KEY`.
 """
 
 from collections.abc import Sequence
@@ -25,8 +25,8 @@ from pydantic_ai.models import Model
 from pydantic_ai.output import OutputSpec
 from pydantic_ai.toolsets import FunctionToolset
 from pydantic_ai_harness._judge import claim_request, claimed_request_limits
+from pydantic_ai_harness._usage import has_request_room
 from pydantic_ai_harness.smart_search import SmartSearch
-from pydantic_ai_harness.smart_search._judge import has_request_room
 from pydantic_ai_pax.models.decision_model import decision_model
 from pydantic_ai_pax.plugins import DepsT, NoSettings, Plugin, PluginHost
 
