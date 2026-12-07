@@ -1039,7 +1039,9 @@ class ToolDefinition:
     in [`RunContext.loaded_capability_ids`][pydantic_ai.tools.RunContext.loaded_capability_ids].
     """
 
-    description_authority: Authority = 'operator'
+    description_authority: Annotated[Authority, Field(exclude_if=lambda authority: authority == 'operator')] = (
+        'operator'
+    )
     """Who wrote this definition's text, and so how much authority it carries: the description, and every description,
     title and example inside the parameter and return JSON schemas.
 

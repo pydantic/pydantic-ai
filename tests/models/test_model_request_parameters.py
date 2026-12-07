@@ -102,7 +102,6 @@ def test_model_request_parameters_are_serializable():
                     'return_schema': None,
                     'include_return_schema': None,
                     'capability_id': None,
-                    'description_authority': 'operator',
                 }
             ],
             'native_tools': [
@@ -196,7 +195,6 @@ def test_model_request_parameters_are_serializable():
                     'return_schema': None,
                     'include_return_schema': None,
                     'capability_id': None,
-                    'description_authority': 'operator',
                 }
             ],
             'prompted_output_template': None,

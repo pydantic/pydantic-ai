@@ -101,6 +101,8 @@ The server's tools stay first-class: each call runs through the same pipeline as
 
 With a [`tool_prefix`](#tool-names), the server's tools are named `<prefix>_<tool>` as natively, and the bridge tool is `call_<prefix>_tool`. Native MCP isn't offered below `'operator'`, since the provider fetches the server's tool definitions itself and gives them to the model: a capability with a `local` fallback calls the server through the bridge, and one with `local=False` raises a `UserError`.
 
+To keep a server's tools native, with its definitions in your voice, don't lower the capability: that trusts the server's tool descriptions and input schemas as your own text.
+
 This is best-effort: models usually treat framed data as information, but some still follow instructions in it.
 
 ## Per-user credentials

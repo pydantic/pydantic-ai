@@ -260,6 +260,9 @@ def _excluded_fields(obj: object, *, is_framework: bool) -> frozenset[str]:
     if isinstance(obj, ToolDefinition) and obj.annotations is None:
         # Left out while unset, so keys stay what they were before the field was added.
         excluded_fields |= {'annotations'}
+    if isinstance(obj, ToolDefinition) and obj.description_authority == 'operator':
+        # Left out while it's the default, for the same reason; a lowered one stays in the key.
+        excluded_fields |= {'description_authority'}
     return excluded_fields
 
 
