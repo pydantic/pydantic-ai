@@ -200,9 +200,10 @@ class Timers(AbstractCapability[AgentDepsT]):
         in_flight_ref, work_ref = weakref.ref(ctx.in_flight), weakref.ref(work)
 
         def settle() -> None:
+            # The handle may be collected while the registry is already calling its callbacks.
             in_flight, live_work = in_flight_ref(), work_ref()
-            assert in_flight is not None and live_work is not None
-            in_flight.settle(live_work)
+            if in_flight is not None and live_work is not None:
+                in_flight.settle(live_work)
 
         unsubscribe = self._binding.on_settled(record.id, settle)
         if on_end == 'drain':

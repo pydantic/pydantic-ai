@@ -914,4 +914,11 @@ async def test_ended_run_does_not_keep_detached_timer_subscriptions() -> None:
             await agent.run('Hi')
         gc.collect()
         assert registry._state.settlers[timer.id] == []  # pyright: ignore[reportPrivateUsage]
+
+        await agent.run('Hi')
+        # Collected while the registry is already calling the timer's callbacks.
+        callbacks = registry._state.settlers.pop(timer.id)  # pyright: ignore[reportPrivateUsage]
+        gc.collect()
+        for callback in callbacks:
+            callback()
         assert registry.cancel_all() == 1
