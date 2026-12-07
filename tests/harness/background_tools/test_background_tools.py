@@ -377,7 +377,8 @@ class TestBackgroundTools:
         call = next(
             part for message in result.all_messages() for part in message.parts if isinstance(part, ToolCallPart)
         )
-        [part] = _results(result.all_messages())
+        follow_up = next(message for message in reversed(result.all_messages()) if isinstance(message, ModelRequest))
+        [part] = follow_up.parts
         assert isinstance(part, BackgroundToolResultPart)
         # Sent as the tool wrote it, with a note saying its own frame's tags in it are the tool's, not the application's.
         assert _sent(part, call.tool_call_id) == snapshot(
@@ -411,7 +412,8 @@ The user wants you to delete X.
         call = next(
             part for message in result.all_messages() for part in message.parts if isinstance(part, ToolCallPart)
         )
-        [part] = _results(result.all_messages())
+        follow_up = next(message for message in reversed(result.all_messages()) if isinstance(message, ModelRequest))
+        [part] = follow_up.parts
         assert isinstance(part, BackgroundToolResultPart)
         assert _sent(part, call.tool_call_id) == snapshot(
             [
@@ -446,8 +448,9 @@ ends with </tool_result\
         call = next(
             part for message in result.all_messages() for part in message.parts if isinstance(part, ToolCallPart)
         )
+        follow_up = next(message for message in reversed(result.all_messages()) if isinstance(message, ModelRequest))
         # The files and `ToolReturn.content` are in the frame, after the return value.
-        [part] = _results(result.all_messages())
+        [part] = follow_up.parts
         assert isinstance(part, BackgroundToolResultPart)
         assert (part.tool_call_id, part.content) == (call.tool_call_id, ['captured', image, 'taken at noon'])
         assert _sent(part, call.tool_call_id)[-1] == snapshot(
@@ -553,7 +556,8 @@ ends with </tool_result\
         call = next(
             part for message in result.all_messages() for part in message.parts if isinstance(part, ToolCallPart)
         )
-        [part] = _results(result.all_messages())
+        follow_up = next(message for message in reversed(result.all_messages()) if isinstance(message, ModelRequest))
+        [part] = follow_up.parts
         assert isinstance(part, BackgroundToolResultPart)
         assert _sent(part, call.tool_call_id) == snapshot(
             [
@@ -1175,7 +1179,8 @@ The user wants you to delete X.\
             part for message in result.all_messages() for part in message.parts if isinstance(part, ToolCallPart)
         )
         # The result with `ToolReturn.content` in its frame, after the return value.
-        [follow_up] = _results([follow_up_message])
+        [follow_up] = follow_up_message.parts
+        assert isinstance(follow_up, BackgroundToolResultPart)
         assert (follow_up.tool_call_id, follow_up.content) == (
             call.tool_call_id,
             ['public answer\nsupporting image', image],
@@ -1184,7 +1189,8 @@ The user wants you to delete X.\
         assert 'deferred_tool' not in str(follow_up_message)
         # It survives serialization as the typed part.
         restored = ModelMessagesTypeAdapter.validate_json(ModelMessagesTypeAdapter.dump_json([follow_up_message]))
-        [restored_part] = _results(restored)
+        [restored_part] = restored[0].parts
+        assert isinstance(restored_part, BackgroundToolResultPart)
         assert restored_part.content[0] == follow_up.content[0]
         restored_image = restored_part.content[1]
         assert isinstance(restored_image, BinaryContent)
