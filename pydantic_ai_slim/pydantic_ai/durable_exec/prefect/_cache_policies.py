@@ -234,16 +234,17 @@ def _framework_field_names(cls: 'type[DataclassInstance]') -> frozenset[str]:
     """The dataclass fields of `cls` that a `pydantic_ai` class introduces.
 
     All of them for a `pydantic_ai` class. For a class defined elsewhere, those it inherits from a `pydantic_ai`
-    dataclass, like the `timestamp` of a tool part subclassed with `kind=`, but not the fields it adds itself.
+    dataclass unchanged, like the `timestamp` of a tool part subclassed with `kind=`, but not the fields it adds or
+    redeclares itself: a dataclass reuses the field objects it inherits, so a redeclared one is a different object.
     """
-    names = frozenset(f.name for f in fields(cls))
     if _is_framework_class(cls):
-        return names
+        return frozenset(f.name for f in fields(cls))
     framework_names: set[str] = set()
     for base in cls.__mro__:
         if _is_framework_class(base):
-            framework_names.update(base.__dict__.get('__dataclass_fields__', {}))
-    return names & framework_names
+            base_fields = base.__dict__.get('__dataclass_fields__', {})
+            framework_names.update(f.name for f in fields(cls) if base_fields.get(f.name) is f)
+    return frozenset(framework_names)
 
 
 def _normalized_field_value(obj: object, name: str, value: Any, *, is_framework: bool) -> Any:

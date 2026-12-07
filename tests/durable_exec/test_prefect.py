@@ -2994,6 +2994,27 @@ def test_cache_policy_keys_leave_out_framework_fields_on_an_external_subclass():
     assert key_for(replace(part, run_id='b')) != key_for(part)
 
 
+@dataclass(repr=False)
+class _ExpiringReturnPart(ToolReturnPart):
+    """A tool part subclassed outside `pydantic_ai` that redeclares an inherited field with a meaning of its own."""
+
+    timestamp: datetime = field(default_factory=lambda: datetime(2032, 1, 1, tzinfo=UTC))
+
+
+def test_cache_policy_keys_keep_an_inherited_field_an_external_subclass_redeclares():
+    """A framework field a subclass defined elsewhere redeclares is its own field, so it stays in the key."""
+    cache_policy = PrefectAgentInputs()
+    mock_task_ctx = MagicMock()
+
+    def key_for(part: _ExpiringReturnPart) -> str | None:
+        return cache_policy.compute_key(
+            task_ctx=mock_task_ctx, inputs={'value': [ModelRequest(parts=[part])]}, flow_parameters={}
+        )
+
+    part = _ExpiringReturnPart(tool_name='grant', content='ok', tool_call_id='call_1')
+    assert key_for(replace(part, timestamp=datetime(2032, 1, 3, tzinfo=UTC))) != key_for(part)
+
+
 def test_cache_policy_normalizes_only_framework_tool_call_ids():
     cache_policy = PrefectAgentInputs()
     mock_task_ctx = MagicMock()
