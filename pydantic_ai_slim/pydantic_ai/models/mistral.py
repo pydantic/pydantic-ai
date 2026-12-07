@@ -321,6 +321,7 @@ class MistralModel(Model[Mistral]):
     _unsupported_file_inputs = frozenset({'audio', 'video'})
     # Tool results are text-only here, so a tool's files go on the user channel, framed.
     _relocates_tool_files = True
+    _names_every_tool_file = True
     _supported_media_types = {'document': frozenset({'application/pdf', *TEXT_DOCUMENT_MEDIA_TYPES})}
 
     _model_name: MistralModelName = field(repr=False)

@@ -2,8 +2,8 @@
 
 `CDPBrowser` gives an agent a Chrome tab driven with raw
 [Chrome DevTools Protocol](https://chromedevtools.github.io/devtools-protocol/) (CDP) commands, through one
-`browser_cdp` tool. Each run launches its own Chrome, with a throwaway profile unless you name one to keep, and
-closes it when the run ends.
+`browser_cdp` tool. Each run launches its own Chrome with a throwaway profile and closes it when the run ends, unless
+you name a profile to keep (see [Keeping a profile](#keeping-a-profile)).
 
 Raw CDP is a low-level API: a click is several commands, and extracting data means evaluating JavaScript. Models do
 best with it when they write code that calls `browser_cdp` in loops, so pair it with [Code Mode](../code_mode/). For
@@ -104,7 +104,7 @@ The tool allows three retries in a row, since CDP mistakes are common and the mo
 |---|---|---|
 | `headless` | `True` | Run Chrome without a window. A headed run shares the desktop's clipboard, and the model can paste from it. |
 | `allow_headless_override` | `False` | Let the model pass `headless` to a tool call to show or hide the window (see [Showing the window and keeping it open](#showing-the-window-and-keeping-it-open)). |
-| `allow_keep_open` | `False` | Let the model pass `keep_open=True` to leave Chrome running when the run ends; needs `user_data_dir`. |
+| `allow_keep_open` | `False` | Let the model pass `keep_open=True` to reopen its page's site in a plain window when the run ends; needs `user_data_dir`. |
 | `chrome_path` | `None` | The Chrome or Chromium binary. `None` reads `CHROME_PATH`, then searches the usual install locations. |
 | `chrome_sandbox` | `True` | Run Chrome with its renderer sandbox. Turn it off only where the sandbox cannot start (see [Limitations](#limitations)). |
 | `user_data_dir` | `None` | A Chrome profile directory to use and keep across runs; `None` gives each run a throwaway one (see [Keeping a profile](#keeping-a-profile)). |
@@ -169,8 +169,10 @@ see it. The overlay sends its own commands whatever `allowed_methods` lists: `Pa
 ## Keeping a profile
 
 `user_data_dir` names a profile directory that Chrome uses and keeps, so a site's cookies, sign-ins and storage carry
-over from one run to the next. A missing directory is created readable by its owner only. Without it, each run gets
-a throwaway profile, removed when the run ends.
+over from one run to the next. A missing directory is created readable by its owner only. The first run needs a new
+or empty directory, which it marks as `CDPBrowser`'s; a directory that holds anything else, such as your own Chrome
+profile, fails the run with a `RuntimeError`. Without it, each run gets a throwaway profile, removed when the run
+ends.
 
 ```python
 from pydantic_ai_harness.cdp_browser import CDPBrowser
@@ -199,6 +201,14 @@ the profile restored.
 A kept profile holds whatever the agent signed in to. Anyone who can read the directory can reuse those sessions,
 so keep it private to the user the agent runs as.
 
+Chrome runs with extensions turned off, since an extension's proxy setting would take precedence over the egress
+guard's. Each launch resets the profile's site settings: permissions and their defaults, remembered approvals to open
+desktop apps, and the pages to open at startup. It also removes the stored service workers (with the sites' offline
+data and Background Fetch jobs), pending downloads and reports, and learned preconnects, whose requests Chrome
+would send outside the egress guard. A linked sub-profile such as `Default` fails the run. Tabs also skip service
+workers, which takes the `Network` domain, whose events can carry cookies, so `wait_for_event` then takes only events
+of a domain `allowed_methods` has commands for.
+
 ## Showing the window and keeping it open
 
 Two options hand a choice about the browser window to the model. Without them, the tools' schemas and instructions
@@ -209,9 +219,10 @@ leave these arguments out, and a call that passes one anyway is a retry.
   closes Chrome and starts it again on a blank page, once calls already using the tab finish. A run that attached
   to another run's Chrome cannot switch. A window shares the desktop's clipboard, so this flag also lets the model,
   and any page text that steers it, paste from the clipboard and read what it pasted.
-- `allow_keep_open=True` adds `keep_open` to both tools. Once a call passes `keep_open=True`, Chrome and the run's
-  tab stay running when the run ends, so a person can use the browser, for example to sign in, and the next run on
-  the same `user_data_dir` continues in it. It needs `user_data_dir`, and raises `UserError` without one.
+- `allow_keep_open=True` adds `keep_open` to both tools. Once a call passes `keep_open=True`, the run's Chrome closes
+  as usual when the run ends, and a plain Chrome window then opens the site of the run's page on the same
+  `user_data_dir`, so a person can use it, for example to sign in, and the next run keeps what they did there. It
+  needs `user_data_dir`, and raises `UserError` without one.
 
 ```python
 from pydantic_ai_harness.cdp_browser import CDPBrowser
@@ -221,10 +232,12 @@ browser = CDPBrowser(
 )
 ```
 
-A Chrome left open is no longer guarded. Its egress interception ends with the run, its WebSocket proxy closes, so
-its WebSocket connections fail, and its DevTools endpoint keeps listening on 127.0.0.1 without authentication
-until it exits. The next run that attaches guards it again. A run attaches only to a Chrome in the mode it would
-launch, so a headless run never takes over a window, and the clipboard with it, that another run left open.
+That window is an ordinary Chrome for the person: it has no DevTools port, so no run can control or read it, and
+none of the run's guards apply to it, nor to where the site sends it. It opens only the page's origin, since its URL
+goes on Chrome's command line, which other local users can read, and only if the egress policy allows that URL, and
+`about:blank` otherwise, and runs with Chrome's sandbox even under `chrome_sandbox=False`. While it is open it
+holds the profile, so a run on the same `user_data_dir` fails until the person closes it. A run that attached to
+another run's Chrome cannot keep it open.
 
 ## Two of them
 
@@ -359,9 +372,10 @@ runs it graded fully correct. Cost comes from each run's token counts priced wit
 - Runs sharing a Chrome are not isolated from each other: they share its cookies and storage, and a run's CDP
   commands can read pages in another run's tab, for example through DOM node ids. Give runs that must not see
   each other's pages separate `user_data_dir`s, or none.
-- With `keep_open=True`, Chrome keeps running after the run, unguarded, until a person closes it or a later run
-  attaches (see [Showing the window and keeping it open](#showing-the-window-and-keeping-it-open)).
+- With `keep_open=True`, the window left for the person is outside the egress policy, and runs on its profile fail
+  until it is closed (see [Showing the window and keeping it open](#showing-the-window-and-keeping-it-open)).
 - On Windows, runs never attach to another run's Chrome: `CDPBrowser` cannot tell there whether the launching process is
-  still running, so a second run on a profile in use fails instead.
+  still running, so a second run on a profile in use fails instead. A `user_data_dir` there must be under the home
+  folder, since Windows has no owner and mode bits to check that it is private.
 - Runs in one process find or launch the Chrome on a profile one at a time. Runs in separate processes that start
   on the same idle profile at once can both launch one, and the second Chrome hands over to the first.

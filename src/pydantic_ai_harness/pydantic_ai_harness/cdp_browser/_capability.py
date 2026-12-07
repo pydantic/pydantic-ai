@@ -18,7 +18,12 @@ from pydantic_ai.tools import AgentDepsT
 from pydantic_ai_harness._browser_egress import EgressPolicy
 from pydantic_ai_harness._combine import one_per_id
 from pydantic_ai_harness.cdp_browser._driver_config import CDPDriver
-from pydantic_ai_harness.cdp_browser._toolset import DEFAULT_ALLOWED_CDP_METHODS, CDPBrowserToolset, check_extra_args
+from pydantic_ai_harness.cdp_browser._toolset import (
+    DEFAULT_ALLOWED_CDP_METHODS,
+    CDPBrowserToolset,
+    check_extra_args,
+    check_keep_open,
+)
 
 if TYPE_CHECKING:
     from pydantic_ai.durable_exec import DurabilityEngineSpec
@@ -30,9 +35,10 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
 
     Protocol reference: <https://chromedevtools.github.io/devtools-protocol/>.
 
-    Adds the `browser_cdp` tool, and `browser_drive` when `driver` is set. Each run launches its own Chrome, with a
-    throwaway profile unless `user_data_dir` names one to keep, and closes it when the run ends. Raw CDP is a low-level API, so models do best with it when they
-    write code that calls the tool in loops: combine it with `CodeMode`.
+    Adds the `browser_cdp` tool, and `browser_drive` when `driver` is set. Each run launches its own Chrome with a
+    throwaway profile, closed when the run ends, unless `user_data_dir` names one to keep (see that field for how runs
+    share a kept profile's Chrome). Raw CDP is a low-level API, so models do best with it when they write code that
+    calls the tool in loops: combine it with `CodeMode`.
 
     ```python
     from pydantic_ai import Agent
@@ -72,10 +78,11 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
     """
 
     allow_keep_open: bool = False
-    """Let the model pass `keep_open=True` to a tool call, to leave Chrome and its tab running when the run ends.
+    """Let the model pass `keep_open=True` to a tool call, to reopen its page's site in a plain window when the run ends.
 
-    A person can then use the browser, for example to sign in, and the next run on the same `user_data_dir` attaches to
-    it. Needs `user_data_dir`. Without this, the tools' schemas leave `keep_open` out.
+    A person can then use it, for example to sign in, and the next run on the same `user_data_dir` keeps the sign-in.
+    The window has no DevTools port, so no run controls it. Needs `user_data_dir`. Without this, the tools' schemas
+    leave `keep_open` out.
     """
 
     chrome_path: str | None = None
@@ -93,6 +100,7 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
     user_data_dir: str | Path | None = None
     """A Chrome profile directory to use and keep, so cookies, logins and storage carry over between runs.
 
+    It must be new or empty on first use, never a person's own Chrome profile: each launch resets its site settings.
     `None` (default) gives each run a throwaway profile, removed when the run ends. Chrome runs one process per profile,
     so a run whose `user_data_dir` a running Chrome already uses, such as a concurrent run of the same agent, opens a
     tab of its own in that Chrome instead of launching one. That Chrome keeps the launch options it was started with,
@@ -164,11 +172,7 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
                 'Pass either policy or the allowed_domains/block_private_addresses shorthands, not both: '
                 'set those fields on the policy instead, so one object decides.'
             )
-        if self.allow_keep_open and self.user_data_dir is None:
-            raise UserError(
-                'allow_keep_open leaves Chrome running for a later run to attach to, which it finds through its '
-                'profile: set user_data_dir.'
-            )
+        check_keep_open(self.allow_keep_open, self.user_data_dir)
         if self.overlay and self.headless:
             raise UserError(
                 'overlay shows a person watching the browser where it acts, which needs a window: set headless=False.'
