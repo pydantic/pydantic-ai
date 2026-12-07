@@ -355,8 +355,11 @@ class TestDeferredCapabilityServer:
         agent = deferred_billing(server, FunctionModel(load_then_invoice))
         first = FakeDurableContext()
 
-        with pytest.raises(ConnectionError, match='Client failed to connect'):
+        # The error the engine sees names only the failure's type, as the model's message does, and chains the original.
+        with pytest.raises(RuntimeError, match=r'setting up its tools failed \(ConnectionError\)') as exc_info:
             run_durable(lambda: agent.run('Was my invoice paid?'), context=first)
+        assert isinstance(exc_info.value.__cause__, ConnectionError)
+        assert 'All connection attempts failed' not in str(exc_info.value)
 
         # Only the request that asked for the load was recorded: no response followed the failed load.
         assert first.step_names == ['bill__model.request']
