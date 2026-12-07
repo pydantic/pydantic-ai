@@ -54,6 +54,10 @@ _ASSEMBLYAI_NON_CONTENT_SETTINGS = frozenset(
 
 _ASSEMBLYAI_SECRET_SETTINGS = frozenset({'assemblyai_webhook'})
 _WEBHOOK_EXTRA_BODY_KEYS = frozenset({'webhook_url', 'webhook_auth_header_name', 'webhook_auth_header_value'})
+_PII_EXTRA_BODY_PAIRS = (
+    ('assemblyai_redact_pii', 'redact_pii'),
+    ('assemblyai_redact_pii_policies', 'redact_pii_policies'),
+)
 
 
 class AssemblyAIWebhook(TypedDict, total=False):
@@ -386,6 +390,9 @@ def _build_submit_body(
                 'Cannot combine `assemblyai_webhook` with raw `webhook_*` fields in `extra_body`; '
                 'configure the webhook URL and auth headers together in `assemblyai_webhook`.'
             )
+        for setting_key, wire_key in _PII_EXTRA_BODY_PAIRS:
+            if settings.get(setting_key) is not None and wire_key in extra:
+                raise UserError(f'Cannot set both `{setting_key}` and `extra_body[{wire_key!r}]`.')
         body.update(extra)
     return body
 

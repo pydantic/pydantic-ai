@@ -112,6 +112,7 @@ class GoogleTranscriptionModel(TranscriptionModel):
     _model_name: GoogleTranscriptionModelName = field(repr=False)
     _provider: GoogleCloudProvider = field(repr=False)
     _http_client: AsyncHTTPClient = field(repr=False)
+    _base_url: str | None = field(default=None, repr=False)
     _adc_credentials: Credentials | None = field(default=None, init=False, repr=False)
 
     def __init__(
@@ -122,6 +123,7 @@ class GoogleTranscriptionModel(TranscriptionModel):
         settings: TranscriptionSettings | None = None,
         profile: TranscriptionModelProfileSpec | None = None,
         http_client: AsyncHTTPClient | None = None,
+        base_url: str | None = None,
     ):
         """Initialize a Google Cloud Speech-to-Text v2 transcription model.
 
@@ -131,11 +133,27 @@ class GoogleTranscriptionModel(TranscriptionModel):
             settings: Default [`TranscriptionSettings`][pydantic_ai.transcription.TranscriptionSettings] for this model.
             profile: Optional [`TranscriptionModelProfile`][pydantic_ai.transcription.TranscriptionModelProfile] override.
             http_client: Optional custom `httpx2.AsyncClient` for Speech v2 REST calls.
+            base_url: Optional explicit Speech v2 REST endpoint override (e.g. `'https://gw.example/speech/v2'`).
+                Required when `provider` is configured with a custom non-Google `base_url`.
         """
         self._model_name = model_name
         resolved = infer_provider(provider) if isinstance(provider, str) else provider
         if not isinstance(resolved, GoogleCloudProvider):
             raise UserError('`GoogleTranscriptionModel` requires a `GoogleCloudProvider` or `provider="google-cloud"`.')
+        if base_url is not None:
+            parsed = httpx2.URL(base_url)
+            if parsed.scheme not in {'http', 'https'} or not parsed.host:
+                raise UserError(f'Invalid Google Speech `base_url`: {base_url!r}')
+            self._base_url = base_url.rstrip('/')
+        else:
+            provider_host = httpx2.URL(resolved.base_url).host
+            if provider_host and not (provider_host == 'googleapis.com' or provider_host.endswith('.googleapis.com')):
+                raise UserError(
+                    f'`GoogleCloudProvider` is configured with a custom `base_url` ({resolved.base_url!r}), '
+                    'so `GoogleTranscriptionModel` will not bypass it to call `speech.googleapis.com` directly. '
+                    'Pass an explicit Speech v2 endpoint via `GoogleTranscriptionModel(..., base_url=...)`.'
+                )
+            self._base_url = None
         self._provider = resolved
         self._http_client = http_client or resolved.http_client or create_async_httpx2_client()
         super().__init__(settings=settings, profile=profile)
@@ -173,6 +191,8 @@ class GoogleTranscriptionModel(TranscriptionModel):
 
     @property
     def base_url(self) -> str:
+        if self._base_url is not None:
+            return self._base_url
         location = self._provider.location or 'us'
         return f'https://{location}-speech.googleapis.com/v2'
 
@@ -204,7 +224,7 @@ class GoogleTranscriptionModel(TranscriptionModel):
         location = typed_settings.get('google_location') or self._provider.location or 'us'
         recognizer = typed_settings.get('google_recognizer', '_')
         _validate_google_endpoint_parts(project, location, recognizer)
-        base_url = f'https://{location}-speech.googleapis.com/v2'
+        base_url = self._base_url or f'https://{location}-speech.googleapis.com/v2'
         recognizer_path = f'projects/{project}/locations/{location}/recognizers/{recognizer}'
 
         config = _build_recognition_config(self.model_name, typed_settings, profile)

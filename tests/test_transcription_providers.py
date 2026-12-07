@@ -1227,6 +1227,24 @@ async def test_assemblyai_error_and_timeout_paths(monkeypatch: pytest.MonkeyPatc
     # Rejected before uploading binary audio (no orphan `/v2/upload` request)
     assert len(captured_wh) == before_evil
 
+    # Conflicting raw PII redaction fields in `extra_body` cannot override typed PII settings
+    with pytest.raises(UserError, match='assemblyai_redact_pii'):
+        await Transcriber(
+            AssemblyAITranscriptionModel('universal-2', provider=wh_provider),
+            settings={'extra_body': {'redact_pii': False}},
+        ).transcribe(
+            AudioUrl('https://example.com/a.mp3'),
+            settings=AssemblyAITranscriptionSettings(assemblyai_redact_pii=True),
+        )
+    with pytest.raises(UserError, match='assemblyai_redact_pii_policies'):
+        await Transcriber(
+            AssemblyAITranscriptionModel('universal-2', provider=wh_provider),
+            settings={'extra_body': {'redact_pii_policies': []}},
+        ).transcribe(
+            AudioUrl('https://example.com/a.mp3'),
+            settings=AssemblyAITranscriptionSettings(assemblyai_redact_pii_policies=['person_name']),
+        )
+
     # 3. Missing duration -> unmeasured_requests=1; zero duration -> RequestUsage(); missing words -> []
     for body, expected_usage in [
         ({'id': 'tr_1', 'status': 'completed', 'text': 'ok'}, RequestUsage(unmeasured_requests=1)),
@@ -1771,6 +1789,33 @@ async def test_google_cloud_validation_errors_and_edge_cases(monkeypatch: pytest
         with pytest.raises(UserError, match='synchronous recognition accepts at most'):
             await sync_model.transcribe(AudioUrl('https://example.com/big.ogg'))
     assert seen_limits == [10 * 1024 * 1024, 10 * 1024 * 1024]
+
+    # Custom `GoogleCloudProvider(base_url=...)` fails closed unless an explicit Speech `base_url` is supplied
+    gw_provider = GoogleCloudProvider(
+        project='my-proj', location='us', credentials=creds, base_url='https://gw.internal/vertex'
+    )
+    with pytest.raises(UserError, match='custom `base_url`'):
+        GoogleTranscriptionModel('chirp_3', provider=gw_provider)
+    with pytest.raises(UserError, match='Invalid Google Speech `base_url`'):
+        GoogleTranscriptionModel('chirp_3', provider=gw_provider, base_url='ftp://bad')
+
+    gw_requests: list[httpx2.Request] = []
+    gw_model = GoogleTranscriptionModel(
+        'chirp_3',
+        provider=gw_provider,
+        base_url='https://gw.internal/speech/v2/',
+        http_client=_httpx2_client(
+            lambda req: httpx2.Response(200, json={'results': [{'alternatives': [{'transcript': 'via gw'}]}]}),
+            gw_requests,
+        ),
+    )
+    assert gw_model.base_url == 'https://gw.internal/speech/v2'
+    gw_res = await gw_model.transcribe(AUDIO)
+    assert gw_res.text == 'via gw'
+    assert gw_res.provider_url == 'https://gw.internal/speech/v2'
+    assert (
+        str(gw_requests[0].url) == 'https://gw.internal/speech/v2/projects/my-proj/locations/us/recognizers/_:recognize'
+    )
 
 
 # ---------------------------------------------------------------------------
