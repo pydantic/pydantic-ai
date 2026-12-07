@@ -799,7 +799,7 @@ def test_document_format_uses_the_common_extension(media_type: str, extension: s
 
 
 def test_media_type_table_shape():
-    """Unit test: checks the shape of the checked-in table data."""
+    """Unit test: `EXTENSION_MEDIA_TYPES` and `MEDIA_TYPE_EXTENSIONS` are static data no request reads, so a recording would add nothing."""
     from pydantic_ai._media_types import EXTENSION_MEDIA_TYPES, MEDIA_TYPE_EXTENSIONS
 
     for table in (EXTENSION_MEDIA_TYPES, MEDIA_TYPE_EXTENSIONS):
