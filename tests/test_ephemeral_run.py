@@ -46,6 +46,7 @@ from pydantic_ai import (
     UserError,
     UserPromptPart,
     capture_run_conversation,
+    capture_run_messages,
 )
 from pydantic_ai._run_context import set_current_run_context
 from pydantic_ai.agent import AgentRunResult, WrapperAgent
@@ -892,6 +893,13 @@ async def test_ephemeral_failure_exports_do_not_expose_side_turn_conversation():
             )
     assert exc_info.value.conversation is None
     assert captured.conversation is None
+
+    # An enclosing `capture_run_messages()` stays free for the next regular run.
+    with capture_run_messages() as captured_messages:
+        await agent.run_ephemeral('Secret side question')
+        assert captured_messages == []
+        await agent.run('Main turn')
+    assert 'Main turn' in str(captured_messages)
 
     # 2. Tool exception inside `capture_run_conversation`
     @agent.tool_plain

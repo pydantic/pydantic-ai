@@ -1242,7 +1242,11 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
         if infer_name and self.name is None:
             self._infer_name(inspect.currentframe())
 
-        with ephemeral_run(tools=tools, grounding_conversation_id=prepared.grounding_conversation_id) as pending:
+        # A private capture keeps the side turn out of any enclosing `capture_run_messages()`.
+        with (
+            ephemeral_run(tools=tools, grounding_conversation_id=prepared.grounding_conversation_id) as pending,
+            _agent_graph.capture_run_messages(),
+        ):
             run_result = await self.run(
                 user_prompt,
                 output_type=output_type,
