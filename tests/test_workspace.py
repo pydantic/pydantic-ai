@@ -1330,6 +1330,40 @@ async def test_for_run_returning_a_new_capability_keeps_an_attached_sandbox_work
     assert result.workspace.ref == WorkspaceRef(provider=provider.name, id='env-1')
 
 
+async def test_for_run_returning_a_new_capability_keeps_a_retained_sandbox_backend() -> None:
+    """A capability that hands out the same backend each time isn't swapped when `for_run` attaches it."""
+    provider = InMemoryProvider()
+    backend = provider.backend(None)
+
+    class RetainsBackend(AbstractCapability[Any]):
+        def get_workspace(self, ctx: RunContext[Any], *, ref: WorkspaceRef | None) -> WorkspaceBackend:
+            return backend
+
+        async def for_run(self, ctx: RunContext[Any]) -> AbstractCapability[Any]:
+            await ctx.workspace.working_dir()
+            return RetainsBackend()
+
+    result = await Agent(TestModel(), capabilities=[RetainsBackend()]).run('go')
+
+    assert result.workspace.ref == WorkspaceRef(provider=provider.name, id='env-1')
+
+
+async def test_for_run_cannot_swap_a_sandbox_workspace_for_one_with_another_ref() -> None:
+    provider = InMemoryProvider()
+
+    class OtherRef(AbstractCapability[Any]):
+        def get_workspace(self, ctx: RunContext[Any], *, ref: WorkspaceRef | None) -> WorkspaceBackend:
+            return provider.backend(WorkspaceRef(provider=provider.name, id='env-2'))
+
+    class SwapsWorkspace(AbstractCapability[Any]):
+        async def for_run(self, ctx: RunContext[Any]) -> AbstractCapability[Any]:
+            await ctx.workspace.working_dir()
+            return OtherRef()
+
+    with pytest.raises(UserError, match="A capability's `for_run` changed the workspace"):
+        await Agent(TestModel(), capabilities=[SwapsWorkspace(), provider.capability()]).run('go')
+
+
 async def test_for_run_cannot_swap_a_sandbox_workspace_for_another_one() -> None:
     provider = InMemoryProvider()
 
