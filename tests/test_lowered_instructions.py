@@ -391,6 +391,10 @@ def test_instruction_delta_authority_and_source_are_one_fact():
         InstructionDeltaPart(id=instruction_id, content='Note.', authority='user', source=OperatorSource())  # pyright: ignore[reportCallIssue]
     with pytest.raises(AttributeError):
         lowered.authority = 'operator'  # pyright: ignore[reportAttributeAccessIssue]
+    # An explicit `None` (an unset trust setting) is refused rather than falling back to the operator's source.
+    for not_a_level in (None, 'admin'):
+        with pytest.raises(UserError, match='`authority` must be one of'):
+            InstructionDeltaPart(id=instruction_id, content='Note.', authority=not_a_level)  # pyright: ignore[reportCallIssue]
 
 
 @pytest.mark.parametrize('authority', ['operator', 'user', 'none'])

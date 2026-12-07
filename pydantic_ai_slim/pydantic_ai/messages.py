@@ -3766,9 +3766,14 @@ _instruction_delta_init = InstructionDeltaPart.__init__
 
 
 @wraps(_instruction_delta_init)
-def _init_instruction_delta(self: InstructionDeltaPart, *, authority: Authority | None = None, **kwargs: Any) -> None:
+def _init_instruction_delta(
+    self: InstructionDeltaPart, *, authority: Authority | _utils.Unset = _utils.UNSET, **kwargs: Any
+) -> None:
     # A wrapped `__init__`, not an `InitVar`: `authority` is a read-only property, which `replace()` must not pass back.
-    if authority is not None:
+    if not isinstance(authority, _utils.Unset):
+        if authority not in get_args(Authority):
+            # An explicit `None` or other non-level must not fall back to the default, operator source.
+            raise UserError(f'`authority` must be one of {list(get_args(Authority))}, not {authority!r}.')
         # TODO(v3): remove `authority=`
         warnings.warn(
             '`authority=` on `InstructionDeltaPart` is deprecated and will be removed in v3; pass `source=` instead: '
