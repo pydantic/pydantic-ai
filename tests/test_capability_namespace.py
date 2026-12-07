@@ -955,6 +955,14 @@ def test_a_policy_refuses_a_template_str_its_check_returns():
         )
 
 
+def test_a_policy_refuses_a_config_check_for_a_name_it_cannot_load():
+    """A misspelled `config` name would leave the capability it meant unchecked, so it raises instead."""
+    policy = SpecPolicy.strict(allow=['pydantic_ai.capabilities:MCP'], config={'Mcp': lambda arguments: arguments})
+
+    with pytest.raises(UserError, match=r"`config` checks for \['Mcp'\], which are not capabilities"):
+        Agent.from_spec(_spec({'MCP': {'url': 'https://mcp.corp.example/search'}}), spec_policy=policy)
+
+
 def test_a_policy_refuses_a_bare_string_of_patterns():
     with pytest.raises(TypeError, match=r"use `\['pydantic_ai.capabilities:\*'\]`"):
         SpecPolicy(allow='pydantic_ai.capabilities:*')

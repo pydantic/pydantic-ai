@@ -432,7 +432,7 @@ class SpecPolicy:
     refuse them. Arguments given positionally are passed by the names of the capability's `from_spec`
     parameters. A checked capability's arguments can't be `{{ ... }}` templates, which render per run,
     after the check. A name always resolves to a class of that name, so a check for `MCP` applies to `MCP`
-    whichever target it's loaded from."""
+    whichever target it's loaded from. A name that isn't a capability the spec can load raises a `UserError`."""
 
     def __post_init__(self) -> None:
         # A bare string is a `Sequence[str]` of its characters, which would refuse every target.
@@ -485,7 +485,7 @@ def _checked_arguments(
     uses_default = next(c for c in cls.__mro__ if 'from_spec' in c.__dict__) is AbstractCapability
     if _has_template((spec.args, spec.kwargs)):
         raise UserError(
-            f'Capability {name!r} has a `{{{{ ... }}}}` template in its arguments, which the capability'
+            f'Capability {name!r} has a `{{{{ ... }}}}` template in its arguments, which the spec'
             ' policy checks: a template renders per run, after the check, so it is not allowed here.'
         )
     try:
@@ -844,6 +844,12 @@ class CapabilitySpecContext:
         self.registry = registry
         self.instantiate = instantiate
         self.policy = policy
+        if policy is not None and (unknown := sorted(name for name in policy.config if name not in registry)):
+            # A misspelled name would otherwise leave its capability loading unchecked.
+            raise UserError(
+                f'The spec policy has `config` checks for {unknown}, which are not capabilities this spec can'
+                f' load. Valid choices: {list(registry)}.'
+            )
 
     def load(self, spec: CapabilitySpec) -> AbstractCapability[Any]:
         """Load a capability, top-level or nested, checking it against the policy first.
