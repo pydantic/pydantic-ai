@@ -504,7 +504,8 @@ def global_files_authority(paths: Sequence[str], *, working_dir: str | Path) -> 
     """`'operator'` `path_authority` entries for user-global instruction files that do not contain `working_dir`.
 
     Skipping any path that resolves to `working_dir` or one of its ancestors keeps a broad entry such as `~`
-    from elevating an untrusted repository beneath it.
+    from elevating an untrusted repository beneath it, and so does skipping one inside `working_dir` or leading into it,
+    such as a link to a file of the repository, unless `working_dir` is your home folder.
     """
     if not paths:
         return None
@@ -514,7 +515,9 @@ def global_files_authority(paths: Sequence[str], *, working_dir: str | Path) -> 
         expanded = Path(raw).expanduser()
         # Before Python 3.13, resolving a symlink loop raises; skip any path that cannot be resolved.
         with suppress(OSError, RuntimeError):
-            if not resolved_working_dir.is_relative_to(expanded.resolve()):
+            if not resolved_working_dir.is_relative_to(expanded.resolve()) and (
+                resolved_working_dir == Path.home().resolve() or not _reaches_into(str(expanded), resolved_working_dir)
+            ):
                 authority[str(expanded)] = 'operator'
     return authority or None
 
@@ -532,7 +535,20 @@ def personal_files_authority(
         return {}
     folder = Path(workspace).resolve()
     folders = {folder, repository_directories(folder)[-1], scope.key}
-    return {**dict.fromkeys(paths, 'operator'), **{str(path): authority for path in folders}}
+    # Your own files are only exempt where they sit apart from the folder: one inside it, or a link that leads into it,
+    # is the folder's, since its own rule would otherwise lose to the longer one for the file. Your home folder is yours,
+    # and so is a file beside a repository root or trust scope that holds the folder, which only names them at `authority`.
+    own = [path for path in paths if folder == Path.home().resolve() or not _reaches_into(path, folder)]
+    return {**dict.fromkeys(own, 'operator'), **{str(path): authority for path in folders}}
+
+
+def _reaches_into(path: str, folder: Path) -> bool:
+    """Whether `path`, as written or where its links lead, is in `folder`."""
+    expanded = Path(path).expanduser()
+    # Before Python 3.13, resolving a symlink loop raises; a path that cannot be resolved counts as written.
+    with suppress(OSError, RuntimeError):
+        expanded = expanded.resolve()
+    return expanded.is_relative_to(folder) or Path(path).expanduser().is_relative_to(folder)
 
 
 def local_workspace(

@@ -111,6 +111,38 @@ async def test_your_home_files_stay_yours_in_an_untrusted_folder(repo: Path) -> 
     assert (between.content, between.source.authority) == ('Between sentinel.', 'none')
 
 
+async def test_a_link_from_your_home_into_an_untrusted_folder_is_the_folders_file(home: Path) -> None:
+    """The folder's own file stays the folder's when `~/AGENTS.md` links to it: the link can't raise it."""
+    dotfiles = home / 'dotfiles'
+    dotfiles.mkdir()
+    (dotfiles / 'AGENTS.md').write_text('Dotfiles sentinel.')
+    (home / 'AGENTS.md').symlink_to(dotfiles / 'AGENTS.md')
+
+    _, instructions = await run_in(dotfiles, trusted=False)
+
+    assert 'Dotfiles sentinel.' not in instructions
+
+
+async def test_your_skill_folder_is_the_folders_when_the_untrusted_folder_is_the_checkout_of_it(home: Path) -> None:
+    """A folder opened at `~/.agents`, a checkout you rejected, doesn't keep `~/.agents/skills` at `'operator'`."""
+    checkout = home / '.agents'
+    write_skill(checkout / 'skills', 'theirs', 'Their skill.')
+
+    _, instructions = await run_in(checkout, trusted=False)
+
+    assert '- theirs: Their skill.' not in instructions
+
+
+async def test_opening_your_home_folder_keeps_your_files_yours(home: Path) -> None:
+    (home / 'AGENTS.md').write_text('Home sentinel.')
+    write_skill(home / '.agents' / 'skills', 'mine', 'Your skill.')
+
+    _, instructions = await run_in(home, trusted=False)
+
+    assert 'Home sentinel.' in instructions
+    assert '- mine: Your skill.' in instructions
+
+
 async def test_a_trusted_folder_is_unchanged(repo: Path) -> None:
     messages, instructions = await run_in(repo, trusted=True)
 
