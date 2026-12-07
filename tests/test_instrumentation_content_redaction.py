@@ -95,7 +95,7 @@ from pydantic_ai.native_tools import AbstractNativeTool, CodeExecutionTool, File
 from pydantic_ai.output import PromptedOutput
 from pydantic_ai.realtime import RealtimeModelSettings
 from pydantic_ai.realtime.codec import InputTranscript, OutputTranscript, ResponseDone, ToolCall
-from pydantic_ai.tools import Tool, ToolDefinition
+from pydantic_ai.tools import EphemeralTurn, Tool, ToolDefinition
 
 from .conftest import try_import
 from .manifests import assert_classified
@@ -276,6 +276,16 @@ def test_unrelated_request_telemetry_matches_the_existing_serializer() -> None:
     assert expected['function_tools'][0]['metadata'] == {'x': 1}
     assert expected['native_tools'][0]['files'][0]['file_id'] == 'file-123'
     assert expected['native_tools'][1]['provider_settings']['xai']['instructions'] == 'search only these files'
+
+
+def test_request_telemetry_redacts_the_side_turn_grounding_conversation() -> None:
+    turn = EphemeralTurn(grounding_conversation_id='tenant-42', restricts_tools=True)
+    serialized = model_request_parameters_attributes(ModelRequestParameters(ephemeral_turn=turn))
+    assert json.loads(str(serialized['model_request_parameters']))['ephemeral_turn'] == {
+        'grounding_conversation_id': '<redacted>',
+        'restricts_tools': True,
+        'nested': False,
+    }
 
 
 @pytest.mark.usefixtures('restore_native_tool_types')

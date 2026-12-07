@@ -22,6 +22,7 @@ from pydantic import JsonValue, TypeAdapter
 
 from pydantic_ai import Agent, ModelRequestContext, RunContext, UserError
 from pydantic_ai.capabilities import AbstractCapability
+from pydantic_ai.models import ModelRequestParameters
 from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.models.wrapper import WrapperModel
@@ -153,6 +154,18 @@ async def test_openai_conversation_id_rejected_during_run_ephemeral(allow_model_
 
     with pytest.raises(UserError, match=r'`openai_conversation_id` cannot be used during `run_ephemeral\(\)`'):
         await host.run_ephemeral('Side question', tools=['ask_sub'])
+
+    # A model whose `customize_request_parameters` returns fresh parameters keeps the side-turn marker.
+    class FreshParamsModel(OpenAIResponsesModel):
+        def customize_request_parameters(
+            self, model_request_parameters: ModelRequestParameters
+        ) -> ModelRequestParameters:
+            return ModelRequestParameters(output_mode=model_request_parameters.output_mode)
+
+    fresh = FreshParamsModel('gpt-5', provider=OpenAIProvider(openai_client=MockOpenAIResponses.create_mock([])))
+    fresh_agent = Agent(fresh, model_settings=OpenAIResponsesModelSettings(openai_conversation_id='conv_server'))
+    with pytest.raises(UserError, match=r'`openai_conversation_id` cannot be used during `run_ephemeral\(\)`'):
+        await fresh_agent.run_ephemeral('Side question')
 
 
 @pytest.mark.skipif(not openai_imports_successful(), reason='openai not installed')

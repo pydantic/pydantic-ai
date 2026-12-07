@@ -2022,6 +2022,8 @@ class Model(AbstractModel, Generic[InterfaceClient]):
                 | model_request_parameters._telemetry_mcp_url_toolset_ids  # pyright: ignore[reportPrivateUsage]
             ),
             _telemetry_mcp_url_tool_names=tool_names,
+            # The side-turn marker isn't the model's to drop: adapters refuse durable provider state by it.
+            ephemeral_turn=model_request_parameters.ephemeral_turn,
         )
         params = prepare_return_schemas(
             params, supports_tool_return_schema=self.profile.get('supports_tool_return_schema', False)
