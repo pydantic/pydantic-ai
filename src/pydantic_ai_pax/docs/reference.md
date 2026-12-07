@@ -4018,7 +4018,7 @@ configured with `/plugins configure cdp_browser` or turned off with
 values to `run.decision_model` to reach a goal, and to the main model to write
 form text and break ties (an unset or unbuildable decision model prints `Browser
 driver is off`); **Profile directory** keeps Chrome's
-profile, so sign-ins carry over and anyone who can read it can use them; **Model
+profile (a relative path is under Pax's state directory), so sign-ins carry over and anyone who can read it can use them; **Model
 shows window** lets the model pass `headless=False`; **Model keeps Chrome open**
 (with a profile directory) lets it pass `keep_open=True`, after which Chrome has no
 egress guard and its DevTools port on 127.0.0.1 takes no authentication until the

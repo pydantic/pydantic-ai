@@ -32,6 +32,7 @@ from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.models.decision_model import DECISION_MODEL
 from pydantic_ai_pax.plugins import PluginHost, SessionStart
 from pydantic_ai_pax.plugins.loader import PluginLoader
+from pydantic_ai_pax.runtime.capability_guard import PluginGuard
 from pydantic_ai_pax.runtime.permissions import TOOL_UNANSWERED, approval_handler, session_permissions, unattended_only
 from tests.function_model_prefix import TOOLS_CHANGE_MID_RUN
 from tests.harness.cdp_browser._fake_chrome import PAGE_SESSION, FakeChrome
@@ -339,7 +340,7 @@ async def test_disable_via_settings_persists_and_unloads(tmp_path: Path, monkeyp
         await reloaded.close('exit')
 
 
-async def test_settings_forwarded_to_cdp_browser() -> None:
+async def test_settings_forwarded_to_cdp_browser(tmp_path: Path) -> None:
     """Not a VCR test: forwarding plugin settings onto `CDPBrowser` fields makes no model request to record."""
     loaded = await load_prepared(
         CDPBrowserPlugin,
@@ -373,8 +374,13 @@ async def test_settings_forwarded_to_cdp_browser() -> None:
     )
     browsers = [cap for cap in loaded.capabilities if isinstance(cap, CDPBrowser)]
     [browser] = browsers
-    assert browser.user_data_dir == '/srv/chrome-profile'
+    assert browser.user_data_dir == Path('/srv/chrome-profile')
     assert (browser.allow_headless_override, browser.allow_keep_open) == (True, True)
+
+    loaded = await load_prepared(CDPBrowserPlugin, _host({'user_data_dir': 'chrome'}))
+    browsers = [cap for cap in loaded.capabilities if isinstance(cap, CDPBrowser)]
+    [browser] = browsers
+    assert browser.user_data_dir == tmp_path / 'state' / 'pydantic-ai-pax' / 'chrome', 'kept out of the workspace'
 
     with pytest.raises(ValidationError, match='needs a profile directory'):
         CDPBrowserSettings(keep_open=True)
@@ -552,7 +558,9 @@ async def test_permissions_hold_browser_cdp_outside_full(
 
 
 @pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
-@pytest.mark.parametrize('narrowed_by', ['plan_mode', 'run_permissions', 'agent_full_permissions_first'])
+@pytest.mark.parametrize(
+    'narrowed_by', ['plan_mode', 'run_permissions', 'agent_full_permissions_first', 'plugin_permissions']
+)
 async def test_browser_cdp_held_when_the_run_narrows_full_permissions(
     fake_chrome: FakeChrome, narrowed_by: str
 ) -> None:
@@ -561,12 +569,14 @@ async def test_browser_cdp_held_when_the_run_narrows_full_permissions(
     Not a VCR test: `FunctionModel` drives the run and Chrome is the in-process `FakeChrome`, so nothing is recorded.
     """
     loaded = await load_prepared(CDPBrowserPlugin, _host(permission_mode='full'))
-    run_mode: PermissionMode = 'full' if narrowed_by == 'plan_mode' else 'read-only'
+    run_mode: PermissionMode = 'full' if narrowed_by in ('plan_mode', 'plugin_permissions') else 'read-only'
     extra: list[AbstractCapability[None]] = []
     if narrowed_by == 'plan_mode':
         extra.append(PlanMode[None](planning=False))
     elif narrowed_by == 'agent_full_permissions_first':
         extra.append(Permissions[None]('full'))
+    elif narrowed_by == 'plugin_permissions':
+        extra.append(PluginGuard[None](Permissions[None]('read-only'), plugin='policy'))
 
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         if 'browser_cdp' not in {tool.name for tool in info.function_tools}:

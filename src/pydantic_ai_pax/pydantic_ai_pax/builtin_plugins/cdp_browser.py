@@ -24,12 +24,14 @@ from pydantic_ai.exceptions import ModelRetry, SkipToolExecution, UserError
 from pydantic_ai.messages import ToolCallPart
 from pydantic_ai.models import Model
 from pydantic_ai.tools import ToolDefinition, ToolDenied
+from pydantic_ai_harness._capability_tree import capabilities_of_type
 from pydantic_ai_harness.cdp_browser import CDPBrowser
 from pydantic_ai_harness.cdp_browser._client import find_chrome
 from pydantic_ai_harness.permissions import Permissions
 from pydantic_ai_harness.plan_mode import PlanModeGuard
 from pydantic_ai_pax.config import PERMISSIONS_SETTING
 from pydantic_ai_pax.models.decision_model import decision_model
+from pydantic_ai_pax.paths import state_dir
 from pydantic_ai_pax.plugins import DepsT, Plugin, PluginHost
 from pydantic_ai_pax.plugins.menus import FieldRow, SettingsMenu
 from pydantic_ai_pax.runtime.permissions import require_tool_approval
@@ -64,7 +66,10 @@ class CDPBrowserSettings(BaseModel):
     )
     user_data_dir: str | None = Field(
         default=None,
-        description='Chrome profile directory kept across sessions, sign-ins included; leave blank for a throwaway one.',
+        description=(
+            "Chrome profile directory kept across sessions, sign-ins included, relative to Pax's state directory; "
+            'leave blank for a throwaway one.'
+        ),
     )
     drive: bool = Field(
         default=False,
@@ -198,10 +203,10 @@ class _CDPBrowserGuard(AbstractCapability[DepsT]):
         The run's `Permissions` modes win over the saved setting, so a mode the session narrows for a turn, such as
         read-only after plan mode is switched on mid-turn, applies here too.
         """
-        bound = list(ctx.capabilities.values())
-        modes: set[str] = {capability.mode_for(ctx) for capability in bound if isinstance(capability, Permissions)}
+        bound = ctx.capabilities.values()
+        modes = {permissions.mode_for(ctx) for permissions in capabilities_of_type(bound, Permissions)}
         modes = modes or {self.permission_mode()}
-        if any(isinstance(capability, PlanModeGuard) and capability.is_active(ctx) for capability in bound):
+        if any(guard.is_active(ctx) for guard in capabilities_of_type(bound, PlanModeGuard)):
             modes.add('plan')
         return modes
 
@@ -246,7 +251,7 @@ class CDPBrowserPlugin(Plugin[CDPBrowserSettings, DepsT]):
                 allow_keep_open=settings.keep_open,
                 chrome_path=settings.chrome_path,
                 chrome_sandbox=settings.chrome_sandbox,
-                user_data_dir=settings.user_data_dir,
+                user_data_dir=settings.user_data_dir and state_dir() / Path(settings.user_data_dir).expanduser(),
                 allowed_domains=settings.allowed_domains,
                 block_private_addresses=settings.block_private_addresses,
                 driver=self.driver,
@@ -292,7 +297,7 @@ _ROWS: tuple[FieldRow, ...] = (
     FieldRow(
         key='user_data_dir',
         label='Profile directory',
-        description='Chrome profile directory kept across sessions, sign-ins included. Reset for a throwaway one.',
+        description='Chrome profile kept across sessions, sign-ins included; a relative path is under the state directory.',
         default='',
     ),
     FieldRow(
