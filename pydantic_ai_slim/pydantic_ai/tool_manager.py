@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import inspect
-from collections.abc import Awaitable, Callable, Generator, Mapping
+from collections.abc import Awaitable, Callable, Generator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
@@ -106,7 +106,23 @@ def _check_tool_definition_kind(tool_def: ToolDefinition) -> None:
             )
 
 
-def _drop_superseded_tools(tools: dict[str, ToolsetTool[AgentDepsT]]) -> dict[str, ToolsetTool[AgentDepsT]]:
+async def _unloaded_tool_kinds(toolset: AbstractToolset[AgentDepsT], ctx: RunContext[AgentDepsT]) -> list[str]:
+    """The kinds deferred capabilities not yet loaded will offer, which only `_drop_superseded_tools` sees."""
+    from .toolsets._capability_owned import CapabilityOwnedToolset
+
+    owned: list[CapabilityOwnedToolset[AgentDepsT]] = []
+
+    def collect(ts: AbstractToolset[AgentDepsT]) -> None:
+        if isinstance(ts, CapabilityOwnedToolset):
+            owned.append(ts)
+
+    toolset.apply(collect)
+    return [kind for ts in owned for kind in await ts._unloaded_tool_kinds(ctx)]  # pyright: ignore[reportPrivateUsage]
+
+
+def _drop_superseded_tools(
+    tools: dict[str, ToolsetTool[AgentDepsT]], unloaded_kinds: Sequence[str] = ()
+) -> dict[str, ToolsetTool[AgentDepsT]]:
     """Leave out each tool whose `unless_tool_kind` names the kind of another tool that stays.
 
     Every collected tool counts, including deferred ones not yet revealed, so revealing a tool doesn't
@@ -117,21 +133,30 @@ def _drop_superseded_tools(tools: dict[str, ToolsetTool[AgentDepsT]]) -> dict[st
     every rule at once (A unless B, B unless C, C unless A). There a tool is never left out without a tool
     it names staying, so the rule given up is the other one: a tool can stay beside a tool it names. The
     result is deterministic from toolset order.
+
+    `unloaded_kinds` are the kinds of tools a deferred capability will offer once loaded. They supersede like any
+    tool's kind, so a tool a deferred tool would supersede isn't offered before the load, but they are not tools:
+    they are never left out and never part of the result.
     """
-    suppliers = _suppliers_of_named_kinds(tools)
+    unloaded = {f'\0unloaded:{i}': kind for i, kind in enumerate(unloaded_kinds)}
+    suppliers = _suppliers_of_named_kinds(tools, unloaded)
     if not suppliers:
         return tools
-    stays = _decide_which_tools_stay(list(tools), suppliers)
+    stays = _decide_which_tools_stay([*tools, *unloaded], suppliers)
     _restore_tools_without_a_replacement(stays, suppliers)
     return {name: tool for name, tool in tools.items() if stays[name]}
 
 
-def _suppliers_of_named_kinds(tools: Mapping[str, ToolsetTool[AgentDepsT]]) -> dict[str, list[str]]:
+def _suppliers_of_named_kinds(
+    tools: Mapping[str, ToolsetTool[AgentDepsT]], unloaded: Mapping[str, str]
+) -> dict[str, list[str]]:
     """Map each tool whose `unless_tool_kind` names another tool's kind to those other tools, in toolset order."""
     names_by_kind: dict[str, list[str]] = {}
     for name, tool in tools.items():
         if (kind := tool.tool_def.tool_kind) is not None:
             names_by_kind.setdefault(kind, []).append(name)
+    for name, kind in unloaded.items():
+        names_by_kind.setdefault(kind, []).append(name)
 
     suppliers: dict[str, list[str]] = {}
     for name, tool in tools.items():
@@ -528,7 +553,7 @@ class ToolManager(Generic[AgentDepsT]):
 
         tools = await toolset.get_tools(ctx)
         _check_tool_kinds(tools)
-        tools = _drop_superseded_tools(tools)
+        tools = _drop_superseded_tools(tools, await _unloaded_tool_kinds(toolset, ctx))
         new_tm = self.__class__(
             toolset=toolset,
             root_capability=self.root_capability,

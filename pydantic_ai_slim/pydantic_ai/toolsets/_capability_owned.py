@@ -10,6 +10,7 @@ import anyio
 from .._run_context import AgentDepsT, RunContext
 from ..messages import InstructionPart
 from .abstract import AbstractToolset, ToolsetTool
+from .combined import CombinedToolset
 from .wrapper import WrapperToolset
 
 if TYPE_CHECKING:
@@ -124,6 +125,32 @@ class CapabilityOwnedToolset(WrapperToolset[AgentDepsT]):
                 return {}
             await self._activate(ctx)
         return await self.list_tools(ctx)
+
+    async def _unloaded_tool_kinds(self, ctx: RunContext[AgentDepsT]) -> list[str]:
+        """The kinds of the tools this deferred capability will offer once loaded, if they're known without entering.
+
+        These only let `unless_tool_kind` see what a load will bring, so a tool that a deferred tool supersedes
+        isn't offered meanwhile. They aren't tools: nothing is listed, revealed or callable before the load.
+        An MCP server or dynamic toolset can't list without being entered, so it contributes none.
+        """
+        if self._gate is None or self._is_active(ctx) or not self._lists_without_entering():
+            return []
+        tools = await self.list_tools(ctx)
+        return [tool.tool_def.tool_kind for tool in tools.values() if tool.tool_def.tool_kind is not None]
+
+    def _lists_without_entering(self) -> bool:
+        """Whether every toolset beneath this one lists its tools without being entered, like a `FunctionToolset`."""
+        needs_entering = False
+
+        def visit(toolset: AbstractToolset[AgentDepsT]) -> None:
+            nonlocal needs_entering
+            if not isinstance(toolset, WrapperToolset | CombinedToolset) and (
+                type(toolset).__aenter__ is not AbstractToolset.__aenter__
+            ):
+                needs_entering = True
+
+        self.wrapped.apply(visit)
+        return not needs_entering
 
     async def activate_and_list_tools(self, ctx: RunContext[AgentDepsT]) -> dict[str, ToolsetTool[AgentDepsT]]:
         """Enter the toolset if the capability hasn't been active yet, and list its tools: what a load does first.
