@@ -464,7 +464,7 @@ You can also skip Pax and use what it is built on. [`Coder`](coder.md) is a capa
 other, so adding it to an agent of your own gives that agent the same file, shell and context
 tools Pax drives, with no terminal involved:
 
-```python
+```python {run_agent="agent"}
 from pydantic_ai import Agent
 from pydantic_ai.capabilities import LocalWorkspace
 from pydantic_ai_harness import Coder

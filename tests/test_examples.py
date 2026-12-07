@@ -35,6 +35,7 @@ from pytest_mock import MockerFixture
 
 from pydantic_ai import (
     AbstractToolset,
+    Agent,
     BinaryImage,
     Citation,
     ContentCitationAnchor,
@@ -789,18 +790,47 @@ def test_docs_examples(
     elif opt_test.startswith('ci_only') and os.getenv('GITHUB_ACTIONS', '').lower() != 'true':
         pytest.skip(opt_test[7:].lstrip(' -') or 'running code skipped in local tests')  # pragma: lax no cover
     else:
-        test_globals: dict[str, str] = {'__name__': dunder_name}
+        test_globals: dict[str, Any] = {'__name__': dunder_name}
 
         # Lint the example as written, but run it against the models its aliases stand for.
         source = example.source
         example.source = resolved = resolve_model_aliases(source)
         try:
             if eval_example.update_examples:  # pragma: lax no cover
-                eval_example.run_print_update(example, call=call_name, module_globals=test_globals)
+                module_dict = eval_example.run_print_update(example, call=call_name, module_globals=test_globals)
             else:
-                eval_example.run_print_check(example, call=call_name, module_globals=test_globals)
+                module_dict = eval_example.run_print_check(example, call=call_name, module_globals=test_globals)
+            _run_agent_setting(prefix_settings, module_dict)
         finally:
             example.source = restore_model_aliases(source, resolved, example.source)
+
+
+def _run_agent_setting(prefix_settings: dict[str, str], module_dict: dict[str, Any]) -> None:
+    """Run the agent named by the fence's `run_agent` setting through `TestModel`.
+
+    This exercises what constructing the agent skips: capability and toolset assembly, tool-name
+    conflicts and model settings. The output is not compared with anything. `run_agent="skip - <reason>"`
+    opts out, and `run_prompt` overrides the default `'Hello'` prompt.
+    """
+    name = prefix_settings.get('run_agent', '')
+    if not name or name.startswith('skip'):
+        return
+    agent = module_dict.get(name)
+    assert isinstance(agent, Agent), f'`run_agent="{name}"` must name a module-level `Agent`, got {agent!r}'
+    with agent.override(model=TestModel()):
+        agent.run_sync(prefix_settings.get('run_prompt', 'Hello'))
+
+
+def test_run_agent_setting():
+    agent = Agent()
+    _run_agent_setting({}, {})
+    _run_agent_setting({'run_agent': 'skip - builds an agent to show configuration'}, {})
+    _run_agent_setting({'run_agent': 'agent'}, {'agent': agent})
+    _run_agent_setting({'run_agent': 'agent', 'run_prompt': 'Something else'}, {'agent': agent})
+    with pytest.raises(AssertionError, match='must name a module-level `Agent`'):
+        _run_agent_setting({'run_agent': 'agent'}, {})
+    with pytest.raises(AssertionError, match='must name a module-level `Agent`'):
+        _run_agent_setting({'run_agent': 'agent'}, {'agent': 'not an agent'})
 
 
 def print_callback(s: str) -> str:

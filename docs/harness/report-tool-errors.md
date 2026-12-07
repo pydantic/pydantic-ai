@@ -15,7 +15,7 @@ Send an exception a tool raises back to the model as a failed tool result, so th
 pip/uv-add pydantic-ai-harness
 ```
 
-```python
+```python {run_agent="agent"}
 from pydantic_ai import Agent
 from pydantic_ai_harness import ReportToolErrors
 
