@@ -355,8 +355,12 @@ class RunContext(Generic[RunContextAgentDepsT]):
     account against the parent conversation while mutable per-run state stays isolated on
     `ctx.conversation_id`. Not inherited by nested runs.
     """
-    _ephemeral_restricts_tools: bool = dataclasses.field(default=False, repr=False)
-    """Whether this ephemeral side turn restricts tools (not `'all'`); read by models to drop passthrough native tools."""
+    ephemeral_restricts_tools: bool = False
+    """Whether this ephemeral side turn restricts its tools (`tools` is not `'all'`).
+
+    Models drop provider-native passthrough tools and `CodeMode` makes `'read-write'` mounts read-only when set.
+    Not inherited by nested runs.
+    """
     run_id: str | None = None
     """Unique identifier for the agent run.
 

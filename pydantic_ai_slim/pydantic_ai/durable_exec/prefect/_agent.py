@@ -25,8 +25,6 @@ from pydantic_ai.agent import (
     AgentRun,
     AgentRunResult,
     CompactionRunResult,
-    EphemeralRunResult,
-    EphemeralTools,
     EventStreamHandler,
     WrapperAgent,
 )
@@ -59,8 +57,7 @@ from pydantic_ai.workspaces import Workspace, WorkspaceBackend, WorkspaceRef
 from .._runtime_toolsets import (
     realtime_in_container_error,
     reject_cancellation_token,
-    reject_ephemeral_run,
-    reject_run_timeout,
+    reject_unsupported_run,
     reject_unsupported_runtime_toolsets,
 )
 from .._workspace import RejectWorkspaceInContainer
@@ -413,7 +410,7 @@ class PrefectAgent(WrapperAgent[AgentDepsT, OutputDataT]):
             The result of the run.
         """
         reject_cancellation_token(cancellation_token, engine='Prefect')
-        reject_run_timeout(timeout, wrapper='PrefectAgent', capability='PrefectDurability')
+        reject_unsupported_run(timeout, wrapper='PrefectAgent', capability='PrefectDurability')
 
         @flow(name=f'{self._name} Run')
         async def wrapped_run_flow() -> AgentRunResult[Any]:
@@ -503,97 +500,6 @@ class PrefectAgent(WrapperAgent[AgentDepsT, OutputDataT]):
             capabilities=capabilities,
             spec=spec,
         )
-
-    @overload
-    async def run_ephemeral(
-        self,
-        user_prompt: str | Sequence[_messages.UserContent],
-        *,
-        output_type: None = None,
-        conversation: Conversation | None = None,
-        message_history: Sequence[_messages.ModelMessage] | None = None,
-        tools: EphemeralTools[AgentDepsT] = 'none',
-        record_summary: bool | Callable[[OutputDataT], str] = False,
-        side_conversation_id: str | None = None,
-        run_id: str | None = None,
-        model: models.Model | models.KnownModelName | str | None = None,
-        instructions: _instructions.AgentInstructions[AgentDepsT] = None,
-        deps: AgentDepsT = None,
-        model_settings: AgentModelSettings[AgentDepsT] | None = None,
-        usage_limits: _usage.UsageLimits | None = None,
-        cancellation_token: CancellationToken | None = None,
-        timeout: float | None = None,
-        usage: _usage.RunUsage | None = None,
-        metadata: AgentMetadata[AgentDepsT] | None = None,
-        retries: int | AgentRetries | None = None,
-        infer_name: bool = True,
-        toolsets: Sequence[AbstractToolset[AgentDepsT]] | None = None,
-        event_stream_handler: EventStreamHandler[AgentDepsT] | None = None,
-        capabilities: Sequence[AgentCapability[AgentDepsT]] | None = None,
-        workspace: WorkspaceBackend | WorkspaceRef | Literal['new'] | None = None,
-        spec: dict[str, Any] | AgentSpec | None = None,
-    ) -> EphemeralRunResult[OutputDataT]: ...
-
-    @overload
-    async def run_ephemeral(
-        self,
-        user_prompt: str | Sequence[_messages.UserContent],
-        *,
-        output_type: OutputSpec[RunOutputDataT],
-        conversation: Conversation | None = None,
-        message_history: Sequence[_messages.ModelMessage] | None = None,
-        tools: EphemeralTools[AgentDepsT] = 'none',
-        record_summary: bool | Callable[[RunOutputDataT], str] = False,
-        side_conversation_id: str | None = None,
-        run_id: str | None = None,
-        model: models.Model | models.KnownModelName | str | None = None,
-        instructions: _instructions.AgentInstructions[AgentDepsT] = None,
-        deps: AgentDepsT = None,
-        model_settings: AgentModelSettings[AgentDepsT] | None = None,
-        usage_limits: _usage.UsageLimits | None = None,
-        cancellation_token: CancellationToken | None = None,
-        timeout: float | None = None,
-        usage: _usage.RunUsage | None = None,
-        metadata: AgentMetadata[AgentDepsT] | None = None,
-        retries: int | AgentRetries | None = None,
-        infer_name: bool = True,
-        toolsets: Sequence[AbstractToolset[AgentDepsT]] | None = None,
-        event_stream_handler: EventStreamHandler[AgentDepsT] | None = None,
-        capabilities: Sequence[AgentCapability[AgentDepsT]] | None = None,
-        workspace: WorkspaceBackend | WorkspaceRef | Literal['new'] | None = None,
-        spec: dict[str, Any] | AgentSpec | None = None,
-    ) -> EphemeralRunResult[RunOutputDataT]: ...
-
-    async def run_ephemeral(
-        self,
-        user_prompt: str | Sequence[_messages.UserContent],
-        *,
-        output_type: OutputSpec[RunOutputDataT] | None = None,
-        conversation: Conversation | None = None,
-        message_history: Sequence[_messages.ModelMessage] | None = None,
-        tools: EphemeralTools[AgentDepsT] = 'none',
-        record_summary: bool | Callable[[Any], str] = False,
-        side_conversation_id: str | None = None,
-        run_id: str | None = None,
-        model: models.Model | models.KnownModelName | str | None = None,
-        instructions: _instructions.AgentInstructions[AgentDepsT] = None,
-        deps: AgentDepsT = None,
-        model_settings: AgentModelSettings[AgentDepsT] | None = None,
-        usage_limits: _usage.UsageLimits | None = None,
-        cancellation_token: CancellationToken | None = None,
-        timeout: float | None = None,
-        usage: _usage.RunUsage | None = None,
-        metadata: AgentMetadata[AgentDepsT] | None = None,
-        retries: int | AgentRetries | None = None,
-        infer_name: bool = True,
-        toolsets: Sequence[AbstractToolset[AgentDepsT]] | None = None,
-        event_stream_handler: EventStreamHandler[AgentDepsT] | None = None,
-        capabilities: Sequence[AgentCapability[AgentDepsT]] | None = None,
-        workspace: WorkspaceBackend | WorkspaceRef | Literal['new'] | None = None,
-        spec: dict[str, Any] | AgentSpec | None = None,
-    ) -> EphemeralRunResult[Any]:
-        """Unsupported on the deprecated `PrefectAgent`; use `PrefectDurability` on `Agent` instead."""
-        reject_ephemeral_run(wrapper='PrefectAgent', capability='PrefectDurability')
 
     @overload
     def run_sync(
@@ -743,7 +649,7 @@ class PrefectAgent(WrapperAgent[AgentDepsT, OutputDataT]):
 
         reject_cancellation_token(cancellation_token, engine='Prefect')
 
-        reject_run_timeout(timeout, wrapper='PrefectAgent', capability='PrefectDurability')
+        reject_unsupported_run(timeout, wrapper='PrefectAgent', capability='PrefectDurability')
 
         @flow(name=f'{self._name} Sync Run')
         def wrapped_run_sync_flow() -> AgentRunResult[Any]:
@@ -928,7 +834,7 @@ class PrefectAgent(WrapperAgent[AgentDepsT, OutputDataT]):
             The result of the run.
         """
         reject_cancellation_token(cancellation_token, engine='Prefect')
-        reject_run_timeout(timeout, wrapper='PrefectAgent', capability='PrefectDurability')
+        reject_unsupported_run(timeout, wrapper='PrefectAgent', capability='PrefectDurability')
         if FlowRunContext.get() is not None:
             raise UserError(
                 '`agent.run_stream()` cannot be used inside a Prefect flow. '
@@ -1119,7 +1025,7 @@ class PrefectAgent(WrapperAgent[AgentDepsT, OutputDataT]):
             handle over `AgentStreamEvent`s ending with a final `AgentRunResultEvent` carrying the run result.
         """
         reject_cancellation_token(cancellation_token, engine='Prefect')
-        reject_run_timeout(timeout, wrapper='PrefectAgent', capability='PrefectDurability')
+        reject_unsupported_run(timeout, wrapper='PrefectAgent', capability='PrefectDurability')
         super_run_stream_events = super().run_stream_events
 
         @asynccontextmanager
@@ -1348,7 +1254,7 @@ class PrefectAgent(WrapperAgent[AgentDepsT, OutputDataT]):
             The result of the run.
         """
         reject_cancellation_token(cancellation_token, engine='Prefect')
-        reject_run_timeout(timeout, wrapper='PrefectAgent', capability='PrefectDurability')
+        reject_unsupported_run(timeout, wrapper='PrefectAgent', capability='PrefectDurability')
         if model is not None and not isinstance(model, PrefectModel):
             raise UserError(
                 'Non-Prefect model cannot be set at agent run time inside a Prefect flow, it must be set at agent creation time.'

@@ -196,11 +196,7 @@ def _project_run_context(value: RunContext[object]) -> dict[str, Any]:
             if value.ephemeral_grounding_conversation_id is not None
             else {}
         ),
-        **(
-            {'_ephemeral_restricts_tools': True}
-            if value._ephemeral_restricts_tools  # pyright: ignore[reportPrivateUsage]
-            else {}
-        ),
+        **({'ephemeral_restricts_tools': True} if value.ephemeral_restricts_tools else {}),
     }
 
 

@@ -56,7 +56,7 @@ from pydantic_core import to_json
 from typing_extensions import TypedDict
 
 from ... import ModelHTTPError, UnexpectedModelBehavior, _utils, usage
-from ..._ephemeral import ephemeral_tools_restricted, in_ephemeral_run
+from ..._ephemeral import active_run_restricts_tools, in_ephemeral_run
 from ..._file_input import NamedToolFiles
 from ..._http import to_httpx2_timeout
 from ..._instrumentation import current_model_request_span, get_instructions
@@ -1638,7 +1638,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         function_tools, tool_choice = self._get_responses_tool_choice(
             resolved_tool_choice, model_settings, wire_request_parameters
         )
-        extra_native_tools = () if ephemeral_tools_restricted() else model_settings.get('openai_native_tools', ())
+        extra_native_tools = () if active_run_restricts_tools() else model_settings.get('openai_native_tools', ())
         tools: list[responses.ToolParam] = (
             self._get_native_tools(wire_request_parameters) + list(extra_native_tools) + function_tools
         )

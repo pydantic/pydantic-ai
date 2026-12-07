@@ -823,11 +823,11 @@ def test_durable_run_context_ephemeral_serialization():
     serialized_normal = DurableRunContext.serialize_run_context(normal_ctx)
     assert 'ephemeral' not in serialized_normal
     assert 'ephemeral_grounding_conversation_id' not in serialized_normal
-    assert '_ephemeral_restricts_tools' not in serialized_normal
+    assert 'ephemeral_restricts_tools' not in serialized_normal
     restored_normal = DurableRunContext.deserialize_run_context(serialized_normal, deps=None)
     assert restored_normal.ephemeral is False
     assert restored_normal.ephemeral_grounding_conversation_id is None
-    assert restored_normal._ephemeral_restricts_tools is False  # pyright: ignore[reportPrivateUsage]
+    assert restored_normal.ephemeral_restricts_tools is False
 
     ephemeral_ctx = RunContext(
         deps=None,
@@ -835,16 +835,16 @@ def test_durable_run_context_ephemeral_serialization():
         usage=RunUsage(),
         ephemeral=True,
         ephemeral_grounding_conversation_id='conv-parent',
-        _ephemeral_restricts_tools=True,
+        ephemeral_restricts_tools=True,
     )
     serialized_ephemeral = DurableRunContext.serialize_run_context(ephemeral_ctx)
     assert serialized_ephemeral['ephemeral'] is True
     assert serialized_ephemeral['ephemeral_grounding_conversation_id'] == 'conv-parent'
-    assert serialized_ephemeral['_ephemeral_restricts_tools'] is True
+    assert serialized_ephemeral['ephemeral_restricts_tools'] is True
     restored_ephemeral = DurableRunContext.deserialize_run_context(serialized_ephemeral, deps=None)
     assert restored_ephemeral.ephemeral is True
     assert restored_ephemeral.ephemeral_grounding_conversation_id == 'conv-parent'
-    assert restored_ephemeral._ephemeral_restricts_tools is True  # pyright: ignore[reportPrivateUsage]
+    assert restored_ephemeral.ephemeral_restricts_tools is True
 
 
 async def test_ephemeral_inherits_from_ambient_durable_run_context():

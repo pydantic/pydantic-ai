@@ -3519,7 +3519,7 @@ def test_cache_key_run_context_projection_is_exhaustive():
         'deadline',  # so keys of runs without a `timeout=` don't change
         'ephemeral',  # so keys of normal runs don't change
         'ephemeral_grounding_conversation_id',  # so keys of normal runs don't change
-        '_ephemeral_restricts_tools',  # so keys of normal runs don't change
+        'ephemeral_restricts_tools',  # so keys of normal runs don't change
     }
     ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage())
     projected = set(_replace_run_context({'ctx': ctx})['ctx'])
@@ -3567,7 +3567,7 @@ def test_cache_key_run_context_projection_is_exhaustive():
         _tool_name_path=('prefix_',),
         ephemeral=True,
         ephemeral_grounding_conversation_id='conv-parent',
-        _ephemeral_restricts_tools=True,
+        ephemeral_restricts_tools=True,
     )
     assert projected_cache_inputs({'ctx': populated}) == snapshot(
         {
@@ -3615,7 +3615,7 @@ def test_cache_key_run_context_projection_is_exhaustive():
                 'deadline': datetime(2030, 1, 1, tzinfo=UTC),
                 'ephemeral': True,
                 'ephemeral_grounding_conversation_id': 'conv-parent',
-                '_ephemeral_restricts_tools': True,
+                'ephemeral_restricts_tools': True,
             }
         }
     )

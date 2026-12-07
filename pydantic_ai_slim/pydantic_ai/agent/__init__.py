@@ -182,12 +182,11 @@ from ..toolsets._dynamic import (
 )
 from ..toolsets._instruction_collection import collect_toolset_instructions
 from ..toolsets._tool_search import parse_discovered_tools
-from ..toolsets.abstract import AGENT_TOOLSET_ID, ToolsetTool
+from ..toolsets.abstract import AGENT_TOOLSET_ID
 from ..toolsets.combined import CombinedToolset
 from ..toolsets.filtered import FilteredToolset
 from ..toolsets.function import FunctionToolset
 from ..toolsets.prepared import PreparedToolset
-from ..toolsets.wrapper import WrapperToolset
 from ..workspaces import UnavailableWorkspace, Workspace, WorkspaceBackend, WorkspaceRef
 from ..workspaces.unavailable import HOST_WORKSPACE, NO_WORKSPACE
 from ..workspaces.workspace import workspace_layers
@@ -256,8 +255,6 @@ __all__ = (
     'PydanticAIDeprecationWarning',
     'ToolsPrepareFunc',
     'ToolDenied',
-    'WrapperToolset',
-    'ToolsetTool',
 )
 
 _ACTIVE_AGENT_LIMITERS: ContextVar[tuple[tuple[int, _concurrency.ConcurrencyLimiter], ...]] = ContextVar(
@@ -2316,7 +2313,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             run_step=0,
             ephemeral=ephemeral,
             ephemeral_grounding_conversation_id=ephemeral_grounding_conversation_id,
-            _ephemeral_restricts_tools=restricts_ephemeral_tools(ephemeral_tools),
+            ephemeral_restricts_tools=restricts_ephemeral_tools(ephemeral_tools),
             pending_messages=state.pending_messages,
             run_id=state.run_id,
             conversation_id=state.conversation_id,

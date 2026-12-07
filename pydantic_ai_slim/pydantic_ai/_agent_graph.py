@@ -6575,7 +6575,7 @@ def build_run_context(ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT
         run_step=ctx.state.run_step,
         ephemeral=ctx.deps.ephemeral,
         ephemeral_grounding_conversation_id=ctx.deps.ephemeral_grounding_conversation_id,
-        _ephemeral_restricts_tools=ctx.deps.ephemeral_restricts_tools,
+        ephemeral_restricts_tools=ctx.deps.ephemeral_restricts_tools,
         run_id=ctx.state.run_id,
         conversation_id=ctx.state.conversation_id,
         metadata=ctx.state.metadata,

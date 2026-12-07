@@ -226,10 +226,6 @@ _UNFORWARDED_BY_DESIGN: dict[tuple[str, str], frozenset[str] | None] = {
     ('AbstractAgent', 'system_prompt_parts'): None,
     # `run_stream_events()` is unsupported under DBOS -- the body raises `UserError`.
     ('DBOSAgent', 'run_stream_events'): None,
-    # `run_ephemeral()` is unsupported on the deprecated durable wrappers -- each raises `UserError` up front.
-    ('DBOSAgent', 'run_ephemeral'): None,
-    ('PrefectAgent', 'run_ephemeral'): None,
-    ('TemporalAgent', 'run_ephemeral'): None,
     # `infer_name` drives name inference off the *calling* frame, which only this call can see, so
     # every method resolves the name itself and hands the inner call `infer_name=False` (or nothing)
     # precisely so it does not re-infer against the wrong frame.

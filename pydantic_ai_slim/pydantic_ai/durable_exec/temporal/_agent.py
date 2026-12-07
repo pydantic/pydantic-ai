@@ -31,8 +31,6 @@ from pydantic_ai.agent import (
     AgentRun,
     AgentRunResult,
     CompactionRunResult,
-    EphemeralRunResult,
-    EphemeralTools,
     EventStreamHandler,
     WrapperAgent,
 )
@@ -64,8 +62,7 @@ from pydantic_ai.workspaces import Workspace, WorkspaceBackend, WorkspaceRef
 
 from .._runtime_toolsets import (
     realtime_in_container_error,
-    reject_ephemeral_run,
-    reject_run_timeout,
+    reject_unsupported_run,
     reject_unsupported_runtime_toolsets,
 )
 from .._workspace import RejectWorkspaceInContainer
@@ -546,7 +543,7 @@ class TemporalAgent(WrapperAgent[AgentDepsT, OutputDataT]):
         Returns:
             The result of the run.
         """
-        reject_run_timeout(timeout, wrapper='TemporalAgent', capability='TemporalDurability')
+        reject_unsupported_run(timeout, wrapper='TemporalAgent', capability='TemporalDurability')
         if workflow.in_workflow():
             if event_stream_handler is not None:
                 raise UserError(
@@ -632,97 +629,6 @@ class TemporalAgent(WrapperAgent[AgentDepsT, OutputDataT]):
             capabilities=capabilities,
             spec=spec,
         )
-
-    @overload
-    async def run_ephemeral(
-        self,
-        user_prompt: str | Sequence[_messages.UserContent],
-        *,
-        output_type: None = None,
-        conversation: Conversation | None = None,
-        message_history: Sequence[_messages.ModelMessage] | None = None,
-        tools: EphemeralTools[AgentDepsT] = 'none',
-        record_summary: bool | Callable[[OutputDataT], str] = False,
-        side_conversation_id: str | None = None,
-        run_id: str | None = None,
-        model: models.Model | models.KnownModelName | str | None = None,
-        instructions: _instructions.AgentInstructions[AgentDepsT] = None,
-        deps: AgentDepsT = None,
-        model_settings: AgentModelSettings[AgentDepsT] | None = None,
-        usage_limits: _usage.UsageLimits | None = None,
-        cancellation_token: CancellationToken | None = None,
-        timeout: float | None = None,
-        usage: _usage.RunUsage | None = None,
-        metadata: AgentMetadata[AgentDepsT] | None = None,
-        retries: int | AgentRetries | None = None,
-        infer_name: bool = True,
-        toolsets: Sequence[AbstractToolset[AgentDepsT]] | None = None,
-        event_stream_handler: EventStreamHandler[AgentDepsT] | None = None,
-        capabilities: Sequence[AgentCapability[AgentDepsT]] | None = None,
-        workspace: WorkspaceBackend | WorkspaceRef | Literal['new'] | None = None,
-        spec: dict[str, Any] | AgentSpec | None = None,
-    ) -> EphemeralRunResult[OutputDataT]: ...
-
-    @overload
-    async def run_ephemeral(
-        self,
-        user_prompt: str | Sequence[_messages.UserContent],
-        *,
-        output_type: OutputSpec[RunOutputDataT],
-        conversation: Conversation | None = None,
-        message_history: Sequence[_messages.ModelMessage] | None = None,
-        tools: EphemeralTools[AgentDepsT] = 'none',
-        record_summary: bool | Callable[[RunOutputDataT], str] = False,
-        side_conversation_id: str | None = None,
-        run_id: str | None = None,
-        model: models.Model | models.KnownModelName | str | None = None,
-        instructions: _instructions.AgentInstructions[AgentDepsT] = None,
-        deps: AgentDepsT = None,
-        model_settings: AgentModelSettings[AgentDepsT] | None = None,
-        usage_limits: _usage.UsageLimits | None = None,
-        cancellation_token: CancellationToken | None = None,
-        timeout: float | None = None,
-        usage: _usage.RunUsage | None = None,
-        metadata: AgentMetadata[AgentDepsT] | None = None,
-        retries: int | AgentRetries | None = None,
-        infer_name: bool = True,
-        toolsets: Sequence[AbstractToolset[AgentDepsT]] | None = None,
-        event_stream_handler: EventStreamHandler[AgentDepsT] | None = None,
-        capabilities: Sequence[AgentCapability[AgentDepsT]] | None = None,
-        workspace: WorkspaceBackend | WorkspaceRef | Literal['new'] | None = None,
-        spec: dict[str, Any] | AgentSpec | None = None,
-    ) -> EphemeralRunResult[RunOutputDataT]: ...
-
-    async def run_ephemeral(
-        self,
-        user_prompt: str | Sequence[_messages.UserContent],
-        *,
-        output_type: OutputSpec[RunOutputDataT] | None = None,
-        conversation: Conversation | None = None,
-        message_history: Sequence[_messages.ModelMessage] | None = None,
-        tools: EphemeralTools[AgentDepsT] = 'none',
-        record_summary: bool | Callable[[Any], str] = False,
-        side_conversation_id: str | None = None,
-        run_id: str | None = None,
-        model: models.Model | models.KnownModelName | str | None = None,
-        instructions: _instructions.AgentInstructions[AgentDepsT] = None,
-        deps: AgentDepsT = None,
-        model_settings: AgentModelSettings[AgentDepsT] | None = None,
-        usage_limits: _usage.UsageLimits | None = None,
-        cancellation_token: CancellationToken | None = None,
-        timeout: float | None = None,
-        usage: _usage.RunUsage | None = None,
-        metadata: AgentMetadata[AgentDepsT] | None = None,
-        retries: int | AgentRetries | None = None,
-        infer_name: bool = True,
-        toolsets: Sequence[AbstractToolset[AgentDepsT]] | None = None,
-        event_stream_handler: EventStreamHandler[AgentDepsT] | None = None,
-        capabilities: Sequence[AgentCapability[AgentDepsT]] | None = None,
-        workspace: WorkspaceBackend | WorkspaceRef | Literal['new'] | None = None,
-        spec: dict[str, Any] | AgentSpec | None = None,
-    ) -> EphemeralRunResult[Any]:
-        """Unsupported on the deprecated `TemporalAgent`; use `TemporalDurability` on `Agent` instead."""
-        reject_ephemeral_run(wrapper='TemporalAgent', capability='TemporalDurability')
 
     @overload
     def run_sync(
@@ -866,7 +772,7 @@ class TemporalAgent(WrapperAgent[AgentDepsT, OutputDataT]):
         Returns:
             The result of the run.
         """
-        reject_run_timeout(timeout, wrapper='TemporalAgent', capability='TemporalDurability')
+        reject_unsupported_run(timeout, wrapper='TemporalAgent', capability='TemporalDurability')
         if workflow.in_workflow():
             raise UserError(
                 '`agent.run_sync()` cannot be used inside a Temporal workflow. Use `await agent.run()` instead.'
@@ -1039,7 +945,7 @@ class TemporalAgent(WrapperAgent[AgentDepsT, OutputDataT]):
         Returns:
             The result of the run.
         """
-        reject_run_timeout(timeout, wrapper='TemporalAgent', capability='TemporalDurability')
+        reject_unsupported_run(timeout, wrapper='TemporalAgent', capability='TemporalDurability')
         if workflow.in_workflow():
             raise UserError(
                 '`agent.run_stream()` cannot be used inside a Temporal workflow. '
@@ -1231,7 +1137,7 @@ class TemporalAgent(WrapperAgent[AgentDepsT, OutputDataT]):
             An async context manager that yields an [`AgentRunEvents`][pydantic_ai.agent.AgentRunEvents]
             handle over `AgentStreamEvent`s ending with a final `AgentRunResultEvent` carrying the run result.
         """
-        reject_run_timeout(timeout, wrapper='TemporalAgent', capability='TemporalDurability')
+        reject_unsupported_run(timeout, wrapper='TemporalAgent', capability='TemporalDurability')
         super_run_stream_events = super().run_stream_events
 
         @asynccontextmanager
@@ -1462,7 +1368,7 @@ class TemporalAgent(WrapperAgent[AgentDepsT, OutputDataT]):
         Returns:
             The result of the run.
         """
-        reject_run_timeout(timeout, wrapper='TemporalAgent', capability='TemporalDurability')
+        reject_unsupported_run(timeout, wrapper='TemporalAgent', capability='TemporalDurability')
         if workflow.in_workflow():
             if not self._temporal_overrides_active.get():
                 raise UserError(

@@ -36,8 +36,9 @@ __all__ = (
     'PreparedEphemeralInputs',
     'build_ephemeral_note',
     'claim_ephemeral_run',
+    'ephemeral_run_pending',
     'ephemeral_run',
-    'ephemeral_tools_restricted',
+    'active_run_restricts_tools',
     'filter_ephemeral_native_tools',
     'in_ephemeral_run',
     'prepare_ephemeral_inputs',
@@ -277,14 +278,14 @@ def in_ephemeral_run() -> bool:
     return ambient is not None and ambient.ephemeral
 
 
-def ephemeral_tools_restricted() -> bool:
+def active_run_restricts_tools() -> bool:
     """Whether the active run is an ephemeral side turn that restricts tools.
 
     Unlike `in_ephemeral_run()`, this is `False` for `tools='all'` and for nested runs started inside
     a delegated tool, so models drop provider-native passthrough tool settings only on restricted turns.
     """
     ambient = get_current_run_context()
-    return ambient is not None and ambient._ephemeral_restricts_tools  # pyright: ignore[reportPrivateUsage]
+    return ambient is not None and ambient.ephemeral_restricts_tools
 
 
 @contextmanager
@@ -302,6 +303,11 @@ def ephemeral_run(
     finally:
         _in_ephemeral.reset(active_token)
         _ephemeral.reset(pending_token)
+
+
+def ephemeral_run_pending() -> bool:
+    """Whether a `run_ephemeral()` call is waiting for the run started in this context to claim it."""
+    return _ephemeral.get() is not None
 
 
 @contextmanager
