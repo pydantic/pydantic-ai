@@ -16,7 +16,6 @@ import anyio
 import httpx
 import httpx2
 import pytest
-from mcp.types import Tool as MCPTool
 from pydantic import HttpUrl, JsonValue, ValidationError
 from rich.console import Console
 
@@ -517,7 +516,7 @@ def _stall_tool_listing(monkeypatch: pytest.MonkeyPatch) -> anyio.Event:
     """Hold tools/list after the stdio toolset has been entered."""
     started = anyio.Event()
 
-    async def stalled_list_tools(self: MCPToolset[None]) -> list[MCPTool]:
+    async def stalled_list_tools(self: MCPToolset[None]) -> None:
         started.set()
         await anyio.sleep_forever()
 
