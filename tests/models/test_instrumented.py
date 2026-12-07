@@ -368,6 +368,24 @@ class MalformedPortModel(MyModel):
         return 'https://example.com:notaport/foo'
 
 
+async def test_instrumented_model_malformed_base_url_port(capfire: CaptureLogfire):
+    """A `base_url` whose port isn't an integer omits the server attributes instead of failing the request.
+
+    `urlparse` accepts the URL and only raises when `hostname`/`port` are read, so this is a unit test:
+    no real provider produces a `base_url` that survives client construction and fails at attribute-building.
+    """
+    model = InstrumentedModel(MalformedPortModel(), InstrumentationSettings())
+
+    await model.request(
+        [ModelRequest(parts=[UserPromptPart('user_prompt')])],
+        model_settings=None,
+        model_request_parameters=ModelRequestParameters(),
+    )
+
+    [span] = capfire.exporter.exported_spans_as_dict()
+    assert {k: v for k, v in span['attributes'].items() if k.startswith('server.')} == snapshot({})
+
+
 def test_agent_run_span_aggregates_reasoning_output_tokens(capfire: CaptureLogfire):
     """The run span sums `gen_ai.usage.reasoning.output_tokens` under the aggregated namespace, like the other counts."""
 
@@ -391,24 +409,6 @@ def test_agent_run_span_aggregates_reasoning_output_tokens(capfire: CaptureLogfi
     )
     [chat_span] = [span for span in spans if 'gen_ai.usage.output_tokens' in span['attributes']]
     assert chat_span['attributes']['gen_ai.usage.reasoning.output_tokens'] == 30
-
-
-async def test_instrumented_model_malformed_base_url_port(capfire: CaptureLogfire):
-    """A `base_url` whose port isn't an integer omits the server attributes instead of failing the request.
-
-    `urlparse` accepts the URL and only raises when `hostname`/`port` are read, so this is a unit test:
-    no real provider produces a `base_url` that survives client construction and fails at attribute-building.
-    """
-    model = InstrumentedModel(MalformedPortModel(), InstrumentationSettings())
-
-    await model.request(
-        [ModelRequest(parts=[UserPromptPart('user_prompt')])],
-        model_settings=None,
-        model_request_parameters=ModelRequestParameters(),
-    )
-
-    [span] = capfire.exporter.exported_spans_as_dict()
-    assert {k: v for k, v in span['attributes'].items() if k.startswith('server.')} == snapshot({})
 
 
 async def test_instrumented_model_wrapped_model_server_attributes(capfire: CaptureLogfire):
