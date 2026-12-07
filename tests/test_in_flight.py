@@ -1002,7 +1002,7 @@ async def test_a_refused_durable_wait_raises_without_waiting_for_drain_work(emit
     exporter = InMemorySpanExporter()
     provider = TracerProvider()
     provider.add_span_processor(SimpleSpanProcessor(exporter))
-    handles: dict[str, InFlightWork[None] | InFlightWork[bool]] = {}
+    handles: dict[str, InFlightWork[bool]] = {}
     states_when_asked: dict[str, InFlightWorkState] = {}
 
     agent = Agent(
