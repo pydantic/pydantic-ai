@@ -21,6 +21,7 @@ from pydantic import BaseModel, ValidationError
 from pydantic_ai.capabilities import (
     AbstractCapability,
     AgentCapability,
+    CapabilityOrdering,
     DynamicCapability,
     HandleDeferredToolCalls,
     WrapperCapability,
@@ -281,10 +282,40 @@ def _unwraps_to(
     return isinstance(capability, WrapperCapability) and _unwraps_to(capability.wrapped, kind)
 
 
+@dataclass
+class _ExternalCallsOnly(WrapperCapability[AgentDepsT]):
+    """Wrap a deferred-tool handler so it sees only external `calls`, never `approvals`."""
+
+    def get_ordering(self) -> CapabilityOrdering | None:
+        return self.wrapped.get_ordering()
+
+    async def handle_deferred_tool_calls(
+        self, ctx: RunContext[AgentDepsT], *, requests: DeferredToolRequests
+    ) -> DeferredToolResults | None:
+        if not requests.calls:
+            return None
+        call_ids = {call.tool_call_id for call in requests.calls}
+        calls_only = DeferredToolRequests(
+            calls=requests.calls,
+            metadata={k: v for k, v in requests.metadata.items() if k in call_ids},
+            validated_args={k: v for k, v in requests.validated_args.items() if k in call_ids},
+        )
+        result = await super().handle_deferred_tool_calls(ctx, requests=calls_only)
+        if result is None or not result.calls:
+            return None
+        return DeferredToolResults(
+            calls={k: v for k, v in result.calls.items() if k in call_ids},
+            metadata={k: v for k, v in result.metadata.items() if k in call_ids},
+            answered_by={k: v for k, v in result.answered_by.items() if k in call_ids},
+        )
+
+
 def _strip_interactive(capability: AbstractCapability[AgentDepsT]) -> AbstractCapability[AgentDepsT] | None:
     def visit(cap: AbstractCapability[AgentDepsT]) -> AbstractCapability[AgentDepsT] | None:
-        if _unwraps_to(cap, (HandleDeferredToolCalls, AskUser)):
+        if _unwraps_to(cap, (ApprovalHandler, AskUser)):
             return None
+        if _unwraps_to(cap, HandleDeferredToolCalls) and not isinstance(cap, _ExternalCallsOnly):
+            return _ExternalCallsOnly(cap)
         if isinstance(cap, DynamicCapability):
             rebuilt = copy.copy(cap)
             object.__setattr__(rebuilt, 'capability_func', _filter_callable_capability(cap.capability_func))
@@ -313,11 +344,11 @@ def _filter_callable_capability(
 def without_interactive_handlers(
     capabilities: Sequence[AgentCapability[AgentDepsT]],
 ) -> list[AgentCapability[AgentDepsT]]:
-    """Drop `HandleDeferredToolCalls` (including `ApprovalHandler`) and `AskUser` capabilities.
+    """Drop `ApprovalHandler` and `AskUser`, and restrict other `HandleDeferredToolCalls` to external `calls`.
 
     Walks wrappers, combinations, and per-run callables. Used by hosts without a terminal or browser answerer
     (such as `pax acp`) so held approvals always reach the host's permission boundary and `ask_user_question`
-    cannot hang waiting for an unreachable prompt.
+    cannot hang, while plugin `CallDeferred` handlers still resolve external tool calls.
     """
     result: list[AgentCapability[AgentDepsT]] = []
     for capability in capabilities:

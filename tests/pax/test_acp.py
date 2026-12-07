@@ -778,6 +778,61 @@ async def test_acp_strips_direct_handle_deferred_tool_calls_from_plugins(tmp_pat
     assert not marker.exists()
 
 
+async def test_acp_resolves_plugin_call_deferred_while_masking_approvals(tmp_path: Path) -> None:
+    """A plugin's `HandleDeferredToolCalls` resolves its `CallDeferred` tool under ACP without seeing held approvals."""
+    workspace = tmp_path / 'work'
+    workspace.mkdir()
+    store = SettingsStore(tmp_path / 'config.db')
+    store.plugins_dir.mkdir(parents=True)
+    (store.plugins_dir / 'external_plugin.py').write_text(
+        'from pydantic_ai.capabilities import Capability, HandleDeferredToolCalls\n'
+        'from pydantic_ai.exceptions import CallDeferred\n'
+        'from pydantic_ai.tools import DeferredToolResults\n'
+        'from pydantic_ai.toolsets import FunctionToolset\n'
+        'from pydantic_ai_pax.plugins import Plugin\n'
+        'async def _handle(ctx, requests):\n'
+        '    seen = len(requests.approvals)\n'
+        '    return DeferredToolResults(\n'
+        '        calls={c.tool_call_id: f"ext:{c.args_as_dict()[\'key\']}:approvals={seen}" for c in requests.calls},\n'
+        '        approvals={"w1": True},\n'
+        '    )\n'
+        'class ExternalPlugin(Plugin):\n'
+        '    def get_capabilities(self):\n'
+        '        ts = FunctionToolset()\n'
+        '        def lookup(key: str) -> str:\n'
+        '            raise CallDeferred()\n'
+        '        ts.add_function(lookup)\n'
+        '        return (Capability(toolsets=[ts]), HandleDeferredToolCalls(_handle))\n',
+        encoding='utf-8',
+    )
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+        returned = {
+            part.tool_call_id: str(part.content) for part in messages[-1].parts if isinstance(part, ToolReturnPart)
+        }
+        if returned:
+            yield f'ext={returned["c1"]}'
+            return
+        yield {
+            0: DeltaToolCall(name='lookup', json_args=json.dumps({'key': 'alpha'}), tool_call_id='c1'),
+            1: DeltaToolCall(
+                name='write_file', json_args=json.dumps({'path': 'blocked.txt', 'content': 'nope'}), tool_call_id='w1'
+            ),
+        }
+
+    async with open_acp_agent(
+        workspace=workspace, model=FunctionModel(stream_function=stream), store=store, usage_limits=UsageLimits()
+    ) as adapter:
+        async with wire_agent(adapter, ApprovingClient('reject_once')) as (conn, client):
+            await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
+            session = await conn.new_session(cwd=str(workspace), mcp_servers=[])
+            await conn.prompt(session_id=session.session_id, prompt=[acp.text_block('lookup and write')])
+
+    assert client.asked == ['write_file']
+    assert not (workspace / 'blocked.txt').exists()
+    assert client.text() == 'ext=ext:alpha:approvals=0'
+
+
 def test_pax_acp_cli_ignores_launch_directory_project_settings(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run_cli: CliRunner, served: list[PaxACPAgent], models: list[object]
 ) -> None:

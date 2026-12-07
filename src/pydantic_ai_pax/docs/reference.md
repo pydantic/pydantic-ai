@@ -4572,7 +4572,9 @@ What it serves:
   folder the client opened (`session.cwd`). Their `get_capabilities()` and `get_model_providers()`
   apply, and `on_session_start` / `on_session_end` fire when each session opens and closes.
   Terminal and shell-owned surfaces do not apply: `ask_user` and `project_hooks` are skipped (and
-  `-x ask_user` / `-x project_hooks` are rejected), project `.pax/settings.json` is not read, and
+  `-x ask_user` / `-x project_hooks` are rejected), plugin `ApprovalHandler` and `AskUser`
+  capabilities are stripped (other `HandleDeferredToolCalls` handlers still resolve `CallDeferred`
+  external tools, without seeing held approvals), project `.pax/settings.json` is not read, and
   `/commands`, `render`, status segments,
   spinners, side panels, and shell turn moments do not run (leaving plugins that rely on them, such
   as `hooks` turn hooks, `persistence`, and `notifications`, inert). See

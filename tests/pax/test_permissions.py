@@ -10,7 +10,13 @@ import pytest
 from rich.console import Console
 
 from pydantic_ai import Agent, DeferredToolRequests, RunContext, Tool, ToolDenied
-from pydantic_ai.capabilities import AgentCapability, Capability, DynamicCapability, LocalWorkspace
+from pydantic_ai.capabilities import (
+    AgentCapability,
+    Capability,
+    DynamicCapability,
+    HandleDeferredToolCalls,
+    LocalWorkspace,
+)
 from pydantic_ai.exceptions import SkipToolExecution
 from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart, ToolReturnPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
@@ -640,3 +646,17 @@ async def test_without_interactive_handlers_preserves_dynamic_capability_authori
     assert model.last_model_request_parameters is not None
     instruction_text = '\n'.join(part.content for part in model.last_model_request_parameters.instruction_parts or [])
     assert 'UNTRUSTED_HINT' not in instruction_text
+
+
+async def test_without_interactive_handlers_preserves_declining_external_handler_and_is_idempotent() -> None:
+    """A wrapped `HandleDeferredToolCalls` returns `None` when declining and is not double-wrapped."""
+    handler = HandleDeferredToolCalls[None](lambda ctx, requests: None)
+    once = without_interactive_handlers([handler])
+    twice = without_interactive_handlers(once)
+    assert twice == once
+
+    wrapped = once[0]
+    assert not callable(wrapped)
+    ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage())
+    pending = DeferredToolRequests(calls=[ToolCallPart('ext', {}, tool_call_id='c1')])
+    assert await wrapped.handle_deferred_tool_calls(ctx, requests=pending) is None
