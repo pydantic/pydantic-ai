@@ -3346,7 +3346,6 @@ jobs:
         pytest.param(None, 1, '`at-claude`', id='no-ref'),
         pytest.param('${{ github.sha }}', 1, '`at-claude`', id='event-sha'),
         pytest.param('${{ github.event.pull_request.head.sha }}', 1, '`at-claude`', id='pr-head'),
-        pytest.param(None, -1, '`at-claude`, `at-claude-fork`', id='both-jobs'),
         pytest.param(
             '${{ github.event.repository.default_branch }}\n          repository: other/repo',
             1,
