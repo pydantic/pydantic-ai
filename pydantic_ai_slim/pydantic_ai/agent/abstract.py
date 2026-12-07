@@ -306,7 +306,9 @@ class AgentRunEvents(
             agent_run.ctx.deps,
         )
         cancelled._pydantic_ai_conversation = (  # pyright: ignore[reportPrivateUsage]
-            None if agent_run.ctx.deps.ephemeral else failed_run_conversation(agent_run.ctx.state, agent_run.ctx.deps)
+            None
+            if agent_run.ctx.deps.ephemeral_turn is not None
+            else failed_run_conversation(agent_run.ctx.state, agent_run.ctx.deps)
         )
         cancelled._attach_to(exc)  # pyright: ignore[reportPrivateUsage]
 
@@ -1180,7 +1182,7 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
         """Run a disposable side turn without appending it to durable conversation or step-persistence history.
 
         Uses this agent's model, instructions, capabilities, and (optionally) a restricted tool set, grounded in a
-        read-only copy of `conversation` or `message_history`. The side turn runs with `RunContext.ephemeral=True`,
+        read-only copy of `conversation` or `message_history`. The side turn runs with `RunContext.ephemeral_turn` set,
         an isolated `conversation_id`, and its own `usage` accounting so it never mutates or inflates the parent
         conversation or writes to persistence capabilities such as `StepPersistence` or `WorkLog`.
 
@@ -1204,7 +1206,9 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
             record_summary: Opt in to appending a single compact [`EphemeralTurnSummaryPart`][pydantic_ai.messages.EphemeralTurnSummaryPart]
                 (`DataCapabilityPart`, data voice / `'none'` authority, `ModelSource`) host note to
                 `result.all_messages()`, `result.new_messages()`, and `result.conversation`: `True` records the
-                prompt and answer, or a callable formats `result.output`.
+                prompt as the run recorded it (after input processing such as a guardrail's redaction) and the
+                answer, or only the answer when a capability answered in place of the model, like a guardrail's
+                block; a callable formats `result.output`.
             side_conversation_id: Optional explicit conversation ID for the side turn itself (exposed as
                 `result.side_conversation_id`); defaults to a fresh ID (`'new'`) so capabilities keyed by
                 `conversation_id` stay isolated from the parent conversation.

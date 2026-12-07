@@ -75,7 +75,8 @@ _agent: Agent[None, str] = Agent(
 @_agent.tool
 async def read_item(ctx: RunContext[None]) -> str:
     assert activity.in_activity()
-    return f'{ctx.ephemeral}:{ctx.ephemeral_grounding_conversation_id}'
+    turn = ctx.ephemeral_turn
+    return f'{turn is not None}:{turn.grounding_conversation_id if turn else None}'
 
 
 @_agent.tool_plain
@@ -115,7 +116,7 @@ class EphemeralWorkflow:
 
 @pytest.mark.moves_cache_prefix(reason="tests `tools=['read_item']` narrowing tools on a grounded ephemeral turn")
 async def test_temporal_durability_run_ephemeral_propagates_context_and_replays(client: Client) -> None:
-    """`run_ephemeral()` under `TemporalDurability` carries `ctx.ephemeral` across activities and replays cleanly."""
+    """`run_ephemeral()` under `TemporalDurability` carries `ctx.ephemeral_turn` across activities and replays cleanly."""
     async with Worker(client, task_queue=TASK_QUEUE, workflows=[EphemeralWorkflow], plugins=[AgentPlugin(_agent)]):
         handle = await client.start_workflow(
             EphemeralWorkflow.run,

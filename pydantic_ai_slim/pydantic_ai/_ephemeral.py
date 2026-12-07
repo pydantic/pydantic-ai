@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, Any, Literal, TypeAlias, TypeVar
 from pydantic_core import to_json
 
 from . import messages as _messages
-from ._run_context import RunContext, get_current_run_context
+from ._run_context import EphemeralTurn, RunContext, get_current_run_context
 from .exceptions import ModelRetry, UserError
 from .tools import AgentDepsT, ToolSelector
 from .toolsets.abstract import ToolsetTool
@@ -38,7 +38,7 @@ __all__ = (
     'claim_ephemeral_run',
     'ephemeral_run_pending',
     'ephemeral_run',
-    'active_run_restricts_tools',
+    'resolve_ephemeral_turn',
     'filter_ephemeral_native_tools',
     'in_ephemeral_run',
     'prepare_ephemeral_inputs',
@@ -293,17 +293,17 @@ def in_ephemeral_run() -> bool:
     if _in_ephemeral.get():
         return True
     ambient = get_current_run_context()
-    return ambient is not None and ambient.ephemeral
+    return ambient is not None and ambient.ephemeral_turn is not None
 
 
-def active_run_restricts_tools() -> bool:
-    """Whether the active run is an ephemeral side turn that restricts tools.
-
-    Unlike `in_ephemeral_run()`, this is `False` for `tools='all'` and for nested runs started inside
-    a delegated tool, so models drop provider-native passthrough tool settings only on restricted turns.
-    """
-    ambient = get_current_run_context()
-    return ambient is not None and ambient.ephemeral_restricts_tools
+def resolve_ephemeral_turn(claimed: EphemeralRun | None) -> EphemeralTurn | None:
+    """The `RunContext.ephemeral_turn` of a run that claimed `claimed`, or of one started inside a side turn."""
+    if claimed is not None:
+        return EphemeralTurn(
+            grounding_conversation_id=claimed.grounding_conversation_id,
+            restricts_tools=restricts_ephemeral_tools(claimed.tools),
+        )
+    return EphemeralTurn(nested=True) if in_ephemeral_run() else None
 
 
 @contextmanager

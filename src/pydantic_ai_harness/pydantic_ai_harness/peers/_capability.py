@@ -200,7 +200,7 @@ class Peers(AbstractCapability[AgentDepsT]):
 
     async def _take(self, ctx: RunContext[AgentDepsT]) -> None:
         # A side turn's transcript is discarded, so it leaves shared messages for the next regular turn.
-        if self.inbox is None or ctx.ephemeral:
+        if self.inbox is None or ctx.ephemeral_turn is not None:
             return
         assert ctx.run_id is not None
         self._reading = True

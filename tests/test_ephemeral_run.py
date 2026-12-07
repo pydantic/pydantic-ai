@@ -1,7 +1,7 @@
 """`AbstractAgent.run_ephemeral()` and `run_ephemeral_sync()`: disposable side turns.
 
 Not VCR tests: what's under test is core's history isolation, usage separation,
-tool-policy enforcement, `EphemeralTurnSummaryPart` recording, and `RunContext.ephemeral`
+tool-policy enforcement, `EphemeralTurnSummaryPart` recording, and `RunContext.ephemeral_turn`
 propagation, driven deterministically with `FunctionModel` and `TestModel`.
 """
 
@@ -25,6 +25,7 @@ from pydantic_ai import (
     ConversationTypeAdapter,
     DeferredToolRequests,
     EphemeralRunResult,
+    EphemeralTurn,
     EphemeralTurnSummaryPart,
     ExternalToolset,
     FunctionToolCallEvent,
@@ -728,8 +729,8 @@ async def test_ephemeral_validation_and_error_cases():
 
 
 async def test_ephemeral_context_flag_nested_run_wrapper_and_event_stream():
-    """`ctx.ephemeral` is True in the side turn and nested runs (without leaking `tools` policy), False after."""
-    seen_ephemeral: list[tuple[str, bool]] = []
+    """`ctx.ephemeral_turn` is set in the side turn and nested runs (without leaking `tools` policy), unset after."""
+    seen_ephemeral: list[tuple[str, EphemeralTurn | None]] = []
     sub_agent_seen_tools: list[list[str]] = []
 
     def sub_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -745,16 +746,16 @@ async def test_ephemeral_context_flag_nested_run_wrapper_and_event_stream():
     @dataclass
     class EphemeralObserver(AbstractCapability[Any]):
         async def for_run(self, ctx: RunContext[Any]) -> AbstractCapability[Any]:
-            seen_ephemeral.append(('for_run', ctx.ephemeral))
+            seen_ephemeral.append(('for_run', ctx.ephemeral_turn))
             return self
 
         async def wrap_run(self, ctx: RunContext[Any], *, handler: WrapRunHandler) -> AgentRunResult[Any]:
-            seen_ephemeral.append(('wrap_run', ctx.ephemeral))
+            seen_ephemeral.append(('wrap_run', ctx.ephemeral_turn))
             return await handler()
 
     @sub_agent.instructions
     def sub_inst(ctx: RunContext[Any]) -> str:
-        seen_ephemeral.append(('sub_agent', ctx.ephemeral))
+        seen_ephemeral.append(('sub_agent', ctx.ephemeral_turn))
         return ''
 
     async def stream_sub(messages: list[ModelMessage], info: AgentInfo):
@@ -768,7 +769,7 @@ async def test_ephemeral_context_flag_nested_run_wrapper_and_event_stream():
 
     @agent.tool
     async def ask_sub(ctx: RunContext[Any]) -> str:
-        seen_ephemeral.append(('tool', ctx.ephemeral))
+        seen_ephemeral.append(('tool', ctx.ephemeral_turn))
         res = await sub_agent.run('nested check')
         return res.output
 
@@ -783,7 +784,7 @@ async def test_ephemeral_context_flag_nested_run_wrapper_and_event_stream():
             streamed_events.append(event)
 
     # Outer ephemeral turn restricts tools to ['ask_sub'], while the nested `sub_agent.run()` inherits
-    # `ctx.ephemeral == True` without inheriting the outer `tools` restriction.
+    # a nested `ctx.ephemeral_turn` without the outer `tools` restriction.
     wrapper = WrapperAgent(agent)
     side = await wrapper.run_ephemeral('check nested', tools=['ask_sub'], event_stream_handler=on_events)
     assert side.output == 'parent-done'
@@ -791,11 +792,12 @@ async def test_ephemeral_context_flag_nested_run_wrapper_and_event_stream():
     assert any(isinstance(e, PartDeltaEvent) for e in streamed_events)
     assert any(isinstance(e, FunctionToolCallEvent) for e in streamed_events)
     assert sub_agent_seen_tools == [['sub_tool']]
+    side_turn = EphemeralTurn(restricts_tools=True)
     assert seen_ephemeral == [
-        ('for_run', True),
-        ('wrap_run', True),
-        ('tool', True),
-        ('sub_agent', True),
+        ('for_run', side_turn),
+        ('wrap_run', side_turn),
+        ('tool', side_turn),
+        ('sub_agent', EphemeralTurn(nested=True)),
     ]
 
     # A second call on the already-named wrapper covers the non-inferring branch.
@@ -806,7 +808,7 @@ async def test_ephemeral_context_flag_nested_run_wrapper_and_event_stream():
     seen_ephemeral.clear()
     normal = await agent.run('normal', model=TestModel(call_tools=['ask_sub'], custom_output_text='normal-done'))
     assert normal.output == 'normal-done'
-    assert seen_ephemeral == [('for_run', False), ('wrap_run', False), ('tool', False), ('sub_agent', False)]
+    assert seen_ephemeral == [('for_run', None), ('wrap_run', None), ('tool', None), ('sub_agent', None)]
 
 
 def test_run_ephemeral_sync():
@@ -824,58 +826,48 @@ def test_run_ephemeral_sync():
 
 
 def test_durable_run_context_ephemeral_serialization():
-    """`DurableRunContext` omits ephemeral fields when unset and carries them when set."""
+    """`DurableRunContext` omits `ephemeral_turn` when unset and carries it when set."""
     normal_ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage())
     serialized_normal = DurableRunContext.serialize_run_context(normal_ctx)
-    assert 'ephemeral' not in serialized_normal
-    assert 'ephemeral_grounding_conversation_id' not in serialized_normal
-    assert 'ephemeral_restricts_tools' not in serialized_normal
-    restored_normal = DurableRunContext.deserialize_run_context(serialized_normal, deps=None)
-    assert restored_normal.ephemeral is False
-    assert restored_normal.ephemeral_grounding_conversation_id is None
-    assert restored_normal.ephemeral_restricts_tools is False
+    assert 'ephemeral_turn' not in serialized_normal
+    assert DurableRunContext.deserialize_run_context(serialized_normal, deps=None).ephemeral_turn is None
 
-    ephemeral_ctx = RunContext(
-        deps=None,
-        model=TestModel(),
-        usage=RunUsage(),
-        ephemeral=True,
-        ephemeral_grounding_conversation_id='conv-parent',
-        ephemeral_restricts_tools=True,
-    )
+    turn = EphemeralTurn(grounding_conversation_id='conv-parent', restricts_tools=True)
+    ephemeral_ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage(), ephemeral_turn=turn)
     serialized_ephemeral = DurableRunContext.serialize_run_context(ephemeral_ctx)
-    assert serialized_ephemeral['ephemeral'] is True
-    assert serialized_ephemeral['ephemeral_grounding_conversation_id'] == 'conv-parent'
-    assert serialized_ephemeral['ephemeral_restricts_tools'] is True
-    restored_ephemeral = DurableRunContext.deserialize_run_context(serialized_ephemeral, deps=None)
-    assert restored_ephemeral.ephemeral is True
-    assert restored_ephemeral.ephemeral_grounding_conversation_id == 'conv-parent'
-    assert restored_ephemeral.ephemeral_restricts_tools is True
+    assert serialized_ephemeral['ephemeral_turn'] == {
+        'grounding_conversation_id': 'conv-parent',
+        'restricts_tools': True,
+        'nested': False,
+    }
+    restored = DurableRunContext.deserialize_run_context(serialized_ephemeral, deps=None)
+    assert restored.ephemeral_turn == turn
+    assert restored.durable_conversation_id == 'conv-parent'
 
 
 async def test_ephemeral_inherits_from_ambient_durable_run_context():
-    """Nested runs started inside a restored durable worker context inherit `ephemeral=True`."""
-    seen: list[bool] = []
+    """Nested runs started inside a restored durable worker context are nested in its side turn."""
+    seen: list[EphemeralTurn | None] = []
     nested = Agent(TestModel(custom_output_text='worker-sub'))
 
     @nested.instructions
     def observe(ctx: RunContext[Any]) -> str:
-        seen.append(ctx.ephemeral)
+        seen.append(ctx.ephemeral_turn)
         return ''
 
-    ephemeral_ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage(), ephemeral=True)
+    ephemeral_ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage(), ephemeral_turn=EphemeralTurn())
     wire = DurableRunContext.serialize_run_context(ephemeral_ctx)
     restored = DurableRunContext.deserialize_run_context(wire, deps=None)
 
     with set_current_run_context(restored):
         result = await nested.run('inside worker')
         assert result.output == 'worker-sub'
-    assert seen == [True]
+    assert seen == [EphemeralTurn(nested=True)]
 
     # Outside the restored scope, a normal run is not ephemeral.
     seen.clear()
     await nested.run('outside worker')
-    assert seen == [False]
+    assert seen == [None]
 
 
 async def test_ephemeral_failure_exports_do_not_expose_side_turn_conversation():

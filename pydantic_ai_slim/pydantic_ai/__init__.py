@@ -261,6 +261,7 @@ from .tools import (
     AgentNativeTool,
     DeferredToolRequests,
     DeferredToolResults,
+    EphemeralTurn,
     RunContext,
     Tool,
     ToolAnnotations,
@@ -591,6 +592,7 @@ __all__: tuple[str, ...] = (
     'AgentRunResultEvent',
     'CompactionRunResult',
     'EphemeralRunResult',
+    'EphemeralTurn',
     'Conversation',
     'ConversationTypeAdapter',
 )

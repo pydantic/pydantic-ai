@@ -137,6 +137,7 @@ from ._instructions import (
 )
 from ._run_context import (
     AnchoredEvidence,
+    EphemeralTurn,
     EventStreamBuffer,
     dispatch_event_stream,
     recorded_workspace_ref,
@@ -1640,12 +1641,8 @@ class GraphAgentDeps(Generic[DepsT, OutputDataT]):
     compaction_only: bool = dataclasses.field(default=False, repr=False)
     """Whether the run is one of [`compact_history`][pydantic_ai.agent.AbstractAgent.compact_history]'s, which ends
     after its first request step's compaction instead of sending that request."""
-    ephemeral: bool = dataclasses.field(default=False, repr=False)
-    """Whether this run is an ephemeral side turn (propagated to `RunContext.ephemeral`)."""
-    ephemeral_grounding_conversation_id: str | None = dataclasses.field(default=None, repr=False)
-    """Durable conversation ID this ephemeral side turn is grounded on, if any."""
-    ephemeral_restricts_tools: bool = dataclasses.field(default=False, repr=False)
-    """Whether this ephemeral side turn restricts tools (stripping provider-native tool settings)."""
+    ephemeral_turn: EphemeralTurn | None = dataclasses.field(default=None, repr=False)
+    """The ephemeral side turn this run is part of, if any (propagated to `RunContext.ephemeral_turn`)."""
     added_compaction_request: _messages.ModelRequest | None = dataclasses.field(default=None, repr=False)
     """The request a `compact_history` run added after the history's last response to compact it with, which the run
     removes when it ends, with whatever it holds, like the statement of an appending dynamic system prompt that
@@ -2444,6 +2441,7 @@ async def _prepare_request_parameters(
             deferred_capability_ids=deferred_capability_ids,
             loaded_capability_ids=run_context.loaded_capability_ids,
         ),
+        ephemeral_turn=None if (turn := ctx.deps.ephemeral_turn) is None or turn.nested else turn,
         output_mode=output_schema.mode,
         output_tools=output_tools,
         output_object=output_schema.object_def,
@@ -6573,9 +6571,7 @@ def build_run_context(ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT
         if ctx.deps.instrumentation_settings
         else DEFAULT_INSTRUMENTATION_VERSION,
         run_step=ctx.state.run_step,
-        ephemeral=ctx.deps.ephemeral,
-        ephemeral_grounding_conversation_id=ctx.deps.ephemeral_grounding_conversation_id,
-        ephemeral_restricts_tools=ctx.deps.ephemeral_restricts_tools,
+        ephemeral_turn=ctx.deps.ephemeral_turn,
         run_id=ctx.state.run_id,
         conversation_id=ctx.state.conversation_id,
         metadata=ctx.state.metadata,

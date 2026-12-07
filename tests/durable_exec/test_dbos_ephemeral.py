@@ -1,6 +1,6 @@
 """`AbstractAgent.run_ephemeral()` under `DBOSDurability` (sqlite): child-workflow context and recovery replay.
 
-Not VCR tests: the behavior under test is `RunContext.ephemeral` and `ephemeral_grounding_conversation_id`
+Not VCR tests: the behavior under test is `RunContext.ephemeral_turn`
 crossing a DBOS child-workflow boundary and deterministic step replay on workflow recovery.
 """
 
@@ -85,8 +85,9 @@ def _ephemeral_model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelR
 
 
 async def _dbos_read_item(ctx: RunContext[None]) -> str:
-    _ephemeral_tool_calls.append((ctx.ephemeral, ctx.ephemeral_grounding_conversation_id))
-    return f'{ctx.ephemeral}:{ctx.ephemeral_grounding_conversation_id}'
+    call = ((turn := ctx.ephemeral_turn) is not None, turn.grounding_conversation_id if turn else None)
+    _ephemeral_tool_calls.append(call)
+    return f'{call[0]}:{call[1]}'
 
 
 def _dbos_write_item() -> str:
@@ -144,7 +145,7 @@ async def _ephemeral_dbos_workflow() -> tuple[str, str, str, str, str, str, str]
 
 @pytest.mark.moves_cache_prefix(reason="tests `tools=['read_item']` narrowing tools on a grounded ephemeral turn")
 async def test_dbos_durability_run_ephemeral_propagates_context_and_replays(dbos: DBOS) -> None:
-    """`run_ephemeral()` under `DBOSDurability` propagates `ctx.ephemeral` and replays deterministically on recovery."""
+    """`run_ephemeral()` under `DBOSDurability` propagates `ctx.ephemeral_turn` and replays deterministically on recovery."""
     global _ephemeral_crash_once, _ephemeral_model_calls
     _ephemeral_tool_calls.clear()
     _ephemeral_attempts.clear()

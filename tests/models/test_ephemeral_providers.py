@@ -23,6 +23,7 @@ from pydantic import JsonValue, TypeAdapter
 from pydantic_ai import Agent, ModelRequestContext, RunContext, UserError
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.models.fallback import FallbackModel
+from pydantic_ai.models.test import TestModel
 from pydantic_ai.models.wrapper import WrapperModel
 from pydantic_ai.settings import ModelSettings
 
@@ -137,6 +138,21 @@ async def test_openai_conversation_id_rejected_during_run_ephemeral(allow_model_
     auto_agent = Agent(model, model_settings=OpenAIResponsesModelSettings(openai_conversation_id='auto'))
     with pytest.raises(UserError, match=r'`openai_conversation_id` cannot be used during `run_ephemeral\(\)`'):
         await auto_agent.run_ephemeral('Side question')
+
+    # A sub-agent a selected tool runs inside the side turn keeps its own provider-side conversation.
+    sub_client = MockOpenAIResponses.create_mock([resp.Response.model_validate(_MINIMAL_CODEX_RESPONSE)])
+    sub_agent = Agent(
+        OpenAIResponsesModel('gpt-5', provider=OpenAIProvider(openai_client=sub_client)),
+        model_settings=OpenAIResponsesModelSettings(openai_conversation_id='conv_sub'),
+    )
+    host = Agent(TestModel(call_tools=['ask_sub']))
+
+    @host.tool_plain
+    async def ask_sub() -> str:
+        return (await sub_agent.run('Nested question')).output
+
+    await host.run_ephemeral('Side question', tools=['ask_sub'])
+    assert 'conv_sub' in str(get_mock_responses_kwargs(sub_client)[0]['conversation'])
 
 
 @pytest.mark.skipif(not openai_imports_successful(), reason='openai not installed')

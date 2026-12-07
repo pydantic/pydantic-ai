@@ -115,7 +115,7 @@ from .._json_schema import (
 from .._output import StructuredTextOutputSchema
 from .._parts_manager import ModelResponsePartsManager
 from .._removed_names import removed_names_getattr
-from .._run_context import RunContext
+from .._run_context import EphemeralTurn, RunContext
 from .._special_tokens import (
     StreamRestorer,
     break_special_tokens,
@@ -540,6 +540,13 @@ class ModelRequestParameters:
     Like [`thinking`][pydantic_ai.models.ModelRequestParameters.thinking], this is the requested
     unified value: provider-specific cache settings take precedence in the model's request mapping
     without changing it.
+    """
+
+    ephemeral_turn: EphemeralTurn | None = None
+    """The [`run_ephemeral`][pydantic_ai.agent.AbstractAgent.run_ephemeral] side turn this request belongs to, if any.
+
+    Set only on the side turn's own requests, not on those of runs nested inside it. Models refuse provider-side
+    conversation state for it and, when it restricts tools, drop provider-native passthrough tools from their settings.
     """
 
     def instruction_visibility_of(self, part: InstructionPart) -> InstructionVisibility:

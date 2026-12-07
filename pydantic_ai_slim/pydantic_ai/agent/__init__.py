@@ -89,12 +89,12 @@ from .._ephemeral import (
     EphemeralTools,
     claim_ephemeral_run,
     filter_ephemeral_native_tools,
-    in_ephemeral_run,
-    restricts_ephemeral_tools,
+    resolve_ephemeral_turn,
 )
 from .._instructions import AgentInstructions, lowered_block_id
 from .._output import OutputToolset
 from .._run_context import (
+    EphemeralTurn,
     RealtimeEventBuffer,
     check_realtime_durability,
     dispatch_event_stream,
@@ -2081,11 +2081,8 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
                 workspace=workspace,
                 compact=compact,
                 compaction_only=compaction_only,
-                ephemeral=ephemeral_config is not None or in_ephemeral_run(),
+                ephemeral_turn=resolve_ephemeral_turn(ephemeral_config),
                 ephemeral_tools=None if ephemeral_config is None else ephemeral_config.tools,
-                ephemeral_grounding_conversation_id=(
-                    None if ephemeral_config is None else ephemeral_config.grounding_conversation_id
-                ),
                 spec=spec,
             )
             async with prepared.open() as agent_run:
@@ -2119,9 +2116,8 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         workspace: WorkspaceBackend | WorkspaceRef | Literal['new'] | None = None,
         compact: bool | CompactionOptions = False,
         compaction_only: bool = False,
-        ephemeral: bool = False,
+        ephemeral_turn: EphemeralTurn | None = None,
         ephemeral_tools: EphemeralTools[Any] | None = None,
-        ephemeral_grounding_conversation_id: str | None = None,
         spec: dict[str, Any] | AgentSpec | None = None,
     ) -> _PreparedAgentRun[AgentDepsT, Any]:
         # Consume the pending `AgentRunEvents` binding before ANY user-supplied code (capability /
@@ -2311,9 +2307,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             prompt=user_prompt,
             messages=state.message_history,
             run_step=0,
-            ephemeral=ephemeral,
-            ephemeral_grounding_conversation_id=ephemeral_grounding_conversation_id,
-            ephemeral_restricts_tools=restricts_ephemeral_tools(ephemeral_tools),
+            ephemeral_turn=ephemeral_turn,
             pending_messages=state.pending_messages,
             run_id=state.run_id,
             conversation_id=state.conversation_id,
@@ -2557,9 +2551,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             in_flight=InFlightRegistry(state.event_stream_buffer),
             deadline=deadline,
             compaction_only=compaction_only,
-            ephemeral=ephemeral,
-            ephemeral_grounding_conversation_id=ephemeral_grounding_conversation_id,
-            ephemeral_restricts_tools=restricts_ephemeral_tools(ephemeral_tools),
+            ephemeral_turn=ephemeral_turn,
         )
 
         user_prompt_node = _agent_graph.UserPromptNode[AgentDepsT](
@@ -5477,7 +5469,7 @@ class _PreparedAgentRun(Generic[_PreparedDepsT, _PreparedOutputT]):
     def _run_cancelled(self, message: str, *, timed_out: bool = False) -> exceptions.RunCancelled:
         cancelled = _agent_graph.run_cancelled_snapshot(message, self.state, self.graph_deps, timed_out=timed_out)
         cancelled._pydantic_ai_conversation = (  # pyright: ignore[reportPrivateUsage]
-            None if self.graph_deps.ephemeral else failed_run_conversation(self.state, self.graph_deps)
+            None if self.graph_deps.ephemeral_turn is not None else failed_run_conversation(self.state, self.graph_deps)
         )
         return cancelled
 
@@ -5708,7 +5700,7 @@ class _PreparedAgentRun(Generic[_PreparedDepsT, _PreparedOutputT]):
 def _capture_failed_conversation(
     state: _agent_graph.GraphAgentState, graph_deps: _agent_graph.GraphAgentDeps[Any, Any]
 ) -> Callable[[], Conversation] | None:
-    if graph_deps.ephemeral:
+    if graph_deps.ephemeral_turn is not None:
         return None
     build = functools.partial(failed_run_conversation, state, graph_deps)
     capture_conversation_of(build)

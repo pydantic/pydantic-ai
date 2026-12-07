@@ -1,6 +1,6 @@
 """`AbstractAgent.run_ephemeral()` under `PrefectDurability`: context propagation and deterministic flow retry.
 
-Not VCR tests: the behavior under test is `RunContext.ephemeral` and `ephemeral_grounding_conversation_id`
+Not VCR tests: the behavior under test is `RunContext.ephemeral_turn`
 propagation across Prefect tasks and deterministic replay of ephemeral IDs and note timestamps on flow retry.
 """
 
@@ -33,7 +33,7 @@ def blockbuster_excluded_modules() -> tuple[str, ...]:
 
 @pytest.mark.moves_cache_prefix(reason="tests `tools=['read_item']` narrowing tools on a grounded ephemeral turn")
 async def test_prefect_durability_run_ephemeral_survives_flow_retry_and_propagates_context() -> None:
-    """`run_ephemeral()` under `PrefectDurability` propagates `ctx.ephemeral` and replays IDs/timestamps deterministically."""
+    """`run_ephemeral()` under `PrefectDurability` propagates `ctx.ephemeral_turn` and replays IDs/timestamps deterministically."""
     observed_in_tool: list[tuple[bool, str | None]] = []
     seen_ephemeral_tools: list[list[str]] = []
     write_calls: list[str] = []
@@ -58,7 +58,9 @@ async def test_prefect_durability_run_ephemeral_survives_flow_retry_and_propagat
 
     @agent.tool
     async def read_item(ctx: RunContext[object]) -> str:
-        observed_in_tool.append((ctx.ephemeral, ctx.ephemeral_grounding_conversation_id))
+        observed_in_tool.append(
+            ((turn := ctx.ephemeral_turn) is not None, turn.grounding_conversation_id if turn else None)
+        )
         return 'read-ok'
 
     @agent.tool_plain

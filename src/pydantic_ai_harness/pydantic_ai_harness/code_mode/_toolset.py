@@ -1542,7 +1542,8 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
     ) -> tuple[Callable[[], Awaitable[Snapshot]], BlockingPortal | None]:
         """How to start feeding `code`, and the portal to call Monty through: in turns, or on the live session."""
         # A side turn with restricted tools must not write through mounts the selected tools never granted.
-        read_only_mounts = ctx.ephemeral_restricts_tools or requires_read_only_mounts(
+        side_turn = ctx.ephemeral_turn
+        read_only_mounts = (side_turn is not None and side_turn.restricts_tools) or requires_read_only_mounts(
             tuple(ctx.capabilities.values()), ctx
         )
         if in_workflow and run_state.stores_sessions and (run_turn := self._durable_turn(ctx)) is not None:

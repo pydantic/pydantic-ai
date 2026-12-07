@@ -144,7 +144,7 @@ class Timers(AbstractCapability[AgentDepsT]):
                 registry = TimerRegistry(clock=self.clock, sleep=self.sleep)
                 await stack.enter_async_context(registry.opened())
             # A side turn's transcript is discarded, so it doesn't receive wake-ups: they stay for the next regular turn.
-            if not ctx.ephemeral:
+            if ctx.ephemeral_turn is None:
                 self._binding = stack.enter_context(
                     bind_timer_run(
                         registry,
