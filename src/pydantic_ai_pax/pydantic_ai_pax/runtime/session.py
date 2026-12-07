@@ -535,10 +535,15 @@ def personal_files_authority(
         return {}
     folder = Path(workspace).resolve()
     folders = {folder, repository_directories(folder)[-1], scope.key}
-    # Your own files are only exempt where they sit apart from the folder: one inside it, or a link that leads into it,
-    # is the folder's, since its own rule would otherwise lose to the longer one for the file. Your home folder is yours,
-    # and so is a file beside a repository root or trust scope that holds the folder, which only names them at `authority`.
-    own = [path for path in paths if folder == Path.home().resolve() or not _reaches_into(path, folder)]
+    # Your own files are only exempt where they sit apart from the folder, its repository and its trust scope: one inside
+    # any of them, or a link that leads into one, is theirs, since its own rule would otherwise lose to the longer one for
+    # the file. Your home folder is yours, even when it is the repository (a dotfiles checkout) or the scope.
+    home = Path.home().resolve()
+    own = [
+        path
+        for path in paths
+        if folder == home or not any(_reaches_into(path, root) for root in folders if root != home)
+    ]
     return {**dict.fromkeys(own, 'operator'), **{str(path): authority for path in folders}}
 
 

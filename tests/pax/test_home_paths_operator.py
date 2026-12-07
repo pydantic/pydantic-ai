@@ -133,6 +133,18 @@ async def test_your_skill_folder_is_the_folders_when_the_untrusted_folder_is_the
     assert '- theirs: Their skill.' not in instructions
 
 
+async def test_a_folder_inside_an_untrusted_checkout_of_your_skill_folder_does_not_keep_it_yours(home: Path) -> None:
+    """The checkout at `~/.agents` is the folder's repository, so opening `~/.agents/src` doesn't keep its skills yours."""
+    checkout = home / '.agents'
+    (checkout / '.git').mkdir(parents=True)
+    (checkout / 'src').mkdir()
+    write_skill(checkout / 'skills', 'theirs', 'Their skill.')
+
+    _, instructions = await run_in(checkout / 'src', trusted=False)
+
+    assert '- theirs: Their skill.' not in instructions
+
+
 async def test_opening_your_home_folder_keeps_your_files_yours(home: Path) -> None:
     (home / 'AGENTS.md').write_text('Home sentinel.')
     write_skill(home / '.agents' / 'skills', 'mine', 'Your skill.')
