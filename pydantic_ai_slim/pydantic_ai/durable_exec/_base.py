@@ -1399,9 +1399,13 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
 
     @contextmanager
     def _durable_run_context_scope(self, ctx: RunContext[AgentDepsT]) -> Generator[RunContext[AgentDepsT]]:
-        """Guard `ctx.enqueue()` and install the guarded context as the ambient run context."""
+        """Guard `ctx.enqueue()` and install the guarded context as the ambient run context.
+
+        A unit runs outside the run's own context, so the run's `user_id` is bound from the serialized run context: a
+        run the unit starts (a tool, an event handler, a model request through a Gateway-backed model) inherits it.
+        """
         guarded = self._durable_run_context(ctx)
-        with set_current_run_context(guarded):
+        with set_current_run_context(guarded), _run_user.bind_user_id(ctx.user_id):
             yield guarded
 
     @asynccontextmanager
@@ -1427,9 +1431,6 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
         """
         with (
             self._durable_run_context_scope(run_context) as ctx,
-            # The unit may run outside the run's own context, so a request it makes (say, through a
-            # Gateway-backed model) reads the run's `user_id` from the serialized run context.
-            _run_user.bind_user_id(ctx.user_id),
             self._request_policy_scope(ctx),
             durable_unit_scope(),
         ):
@@ -1647,9 +1648,7 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
     @contextmanager
     def _tool_run_context_scope(self, ctx: RunContext[AgentDepsT]) -> Generator[RunContext[AgentDepsT]]:
         """Install the durable run-context policy used by common tool handlers."""
-        # A unit doesn't share the run's context, so an agent a tool runs here inherits the run's
-        # `user_id` from the serialized context instead.
-        with self._durable_run_context_scope(ctx) as durable_ctx, _run_user.bind_user_id(ctx.user_id):
+        with self._durable_run_context_scope(ctx) as durable_ctx:
             yield durable_ctx
 
     def _bind_validate_tool_arguments_operation(
