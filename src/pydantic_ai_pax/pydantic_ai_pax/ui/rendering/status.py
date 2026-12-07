@@ -243,10 +243,6 @@ class Status:
             if self.last_text_at is not None
             else ''
         )
-        count = self.queued()
-        queued = f'queued: {count}' if count else ''
-        if queued and (queued_at := self.queued_at()) is not None and (waited := self.clock() - queued_at) >= 60:
-            queued += f', oldest waiting {format_duration(waited // 60 * 60)}'
         # A POSIX path can contain terminal controls; sanitize it on every painter.
         path = _short_path(terminal_text(shown.workspace, keep=''))
         folder = f'…/{PurePath(path).name}'
@@ -268,10 +264,18 @@ class Status:
             'plugins': self._plugin_fragments(),
             'updates': [(theme.MUTED, self.updates())],
             'live': [(theme.MUTED, self.live())],
-            'queued': [(theme.MUTED, queued)],
+            'queued': [(theme.MUTED, self._queued_text())],
             'assistant_age': [(theme.MUTED, age)],
             'permissions': _permission_fragments(self.permissions(), plan_mode=self.plan_mode()),
         }, shorter
+
+    def _queued_text(self) -> str:
+        """The queued count, with the oldest entry's wait in whole minutes once it reaches one."""
+        if not (count := self.queued()):
+            return ''
+        if (queued_at := self.queued_at()) is None or (waited := self.clock() - queued_at) < 60:
+            return f'queued: {count}'
+        return f'queued: {count}, oldest waiting {format_duration(waited // 60 * 60)}'
 
     def _plugin_fragments(self) -> list[tuple[str, str]]:
         """Plugin fragments separated by ` | `: plain text runs as one fragment, and each link as its own, keeping its URL."""
