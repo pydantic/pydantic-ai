@@ -134,12 +134,13 @@ def create_async_httpx2_client(
         # The transport keeps `trust_env` on for the destination's own TLS settings, such as
         # `SSL_CERT_FILE`; an explicit `proxy` is the only route it can take. `trust_env=False` on the
         # client then drops the `.netrc` credentials HTTPX would otherwise apply by itself.
+        proxy_transport = httpx2.AsyncHTTPTransport(proxy=httpx_proxy, limits=limits)
         if httpx_proxy.url.scheme in ('http', 'https') and any(
             name.lower() != b'proxy-authorization' for name, _ in httpx_proxy.headers.raw
         ):
-            transport = _build_tunnel_only_http_proxy_transport(httpx_proxy, limits=limits)
+            transport = _CustomHeaderHTTPProxyTransport(proxy_transport)
         else:
-            transport = httpx2.AsyncHTTPTransport(proxy=httpx_proxy, limits=limits)
+            transport = proxy_transport
 
     client_timeout = httpx2.Timeout(timeout)
     return httpx2.AsyncClient(
@@ -152,88 +153,27 @@ def create_async_httpx2_client(
     )
 
 
-def _build_tunnel_only_http_proxy_transport(
-    httpx_proxy: httpx2.Proxy, *, limits: httpx2.Limits
-) -> httpx2.AsyncHTTPTransport:
-    """Build an HTTP proxy transport that tunnels plain `http://` via `CONNECT` so custom proxy headers stay on the proxy hop."""
-    from collections.abc import Mapping
+class _CustomHeaderHTTPProxyTransport(httpx2.AsyncBaseTransport):
+    """Reject plain `http://` requests when `EgressProxy.headers` carries non-`Proxy-Authorization` headers.
 
-    import httpcore2 as _hc
-    from httpcore2._async.http_proxy import AsyncTunnelHTTPConnection, merge_headers
+    `httpcore2`'s forward-HTTP proxy connection merges `proxy_headers` into the forwarded `GET http://...`
+    request, which HTTP proxies forward to the `http://` origin. Failing closed on plain `http://` keeps custom
+    proxy headers strictly on `https://` `CONNECT` handshakes.
+    """
 
-    def _extensions(message: _hc.Request | _hc.Response) -> Mapping[str, object]:
-        return message.extensions  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
+    def __init__(self, wrapped: httpx2.AsyncHTTPTransport) -> None:
+        self._wrapped = wrapped
 
-    class _AsyncPlainTunnelHTTPConnection(AsyncTunnelHTTPConnection):
-        async def handle_async_request(self, request: _hc.Request) -> _hc.Response:
-            async with self._connect_lock:
-                if not self._connected:
-                    target = b'%b:%d' % (self._remote_origin.host, self._remote_origin.port)
-                    connect_url = _hc.URL(
-                        scheme=self._proxy_origin.scheme,
-                        host=self._proxy_origin.host,
-                        port=self._proxy_origin.port,
-                        target=target,
-                    )
-                    connect_headers = merge_headers([(b'Host', target), (b'Accept', b'*/*')], self._proxy_headers)
-                    connect_request = _hc.Request(
-                        method=b'CONNECT',
-                        url=connect_url,
-                        headers=connect_headers,
-                        extensions={k: v for k, v in _extensions(request).items() if k != 'sni_hostname'},
-                    )
-                    connect_response = await self._connection.handle_async_request(connect_request)
-                    resp_ext = _extensions(connect_response)
-                    if connect_response.status < 200 or connect_response.status > 299:
-                        raw_reason = resp_ext.get('reason_phrase', b'')
-                        assert isinstance(raw_reason, bytes)
-                        reason = raw_reason.decode('ascii', errors='ignore')
-                        await self._connection.aclose()
-                        raise _hc.ProxyError(f'{connect_response.status} {reason}'.strip())
-                    stream = resp_ext['network_stream']
-                    assert isinstance(stream, _hc.AsyncNetworkStream)
-                    self._connection = _hc.AsyncHTTP11Connection(
-                        origin=self._remote_origin,
-                        stream=stream,
-                        keepalive_expiry=self._keepalive_expiry,
-                    )
-                    self._connected = True
-            return await self._connection.handle_async_request(request)
+    async def handle_async_request(self, request: httpx2.Request) -> httpx2.Response:
+        if request.url.scheme == 'http':
+            raise httpx2.ProxyError(
+                'Plain `http://` destinations cannot be requested when `EgressProxy.headers` sets custom headers '
+                '(other than `Proxy-Authorization`); use `https://` destinations or `Proxy-Authorization`.'
+            )
+        return await self._wrapped.handle_async_request(request)
 
-    class _TunnelOnlyHTTPProxy(_hc.AsyncHTTPProxy):
-        def create_connection(self, origin: _hc.Origin) -> _hc.AsyncConnectionInterface:
-            if origin.scheme == b'http':
-                return _AsyncPlainTunnelHTTPConnection(
-                    proxy_origin=self._proxy_url.origin,
-                    proxy_headers=self._proxy_headers,
-                    remote_origin=origin,
-                    proxy_ssl_context=self._proxy_ssl_context,
-                    keepalive_expiry=self._keepalive_expiry,
-                    http1=self._http1,
-                    http2=False,
-                    network_backend=self._network_backend,
-                )
-            return super().create_connection(origin)
-
-    transport = httpx2.AsyncHTTPTransport(proxy=httpx_proxy, limits=limits)
-    transport._pool = _TunnelOnlyHTTPProxy(  # pyright: ignore[reportPrivateUsage]
-        proxy_url=_hc.URL(
-            scheme=httpx_proxy.url.raw_scheme,
-            host=httpx_proxy.url.raw_host,
-            port=httpx_proxy.url.port,
-            target=httpx_proxy.url.raw_path,
-        ),
-        proxy_auth=httpx_proxy.raw_auth,
-        proxy_headers=httpx_proxy.headers.raw,
-        proxy_ssl_context=httpx_proxy.ssl_context,
-        ssl_context=httpx2.create_ssl_context(verify=True, trust_env=True),
-        max_connections=limits.max_connections,
-        max_keepalive_connections=limits.max_keepalive_connections,
-        keepalive_expiry=limits.keepalive_expiry,
-        http1=True,
-        http2=False,
-    )
-    return transport
+    async def aclose(self) -> None:
+        await self._wrapped.aclose()
 
 
 class ConnectPoolTimeoutCap:

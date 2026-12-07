@@ -43,7 +43,9 @@ egress = Egress(
 - `url`: `http://`, `https://`, `socks5://` or `socks5h://`. Credentials in the URL are sent as Basic auth (or SOCKS5
   username/password auth). For `httpx2`-backed HTTP fetches and clients, `socks5://` and `socks5h://` require `socksio`
   (`pip install "httpx2[socks]"`).
-- `headers`: extra headers sent to an `http://` or `https://` proxy on the proxy connection only.
+- `headers`: extra headers sent to an `http://` or `https://` proxy on the proxy connection only. When any header
+  other than `Proxy-Authorization` is set, HTTP clients refuse plain `http://` destinations so custom proxy headers are
+  never forwarded to an `http://` origin (`https://` destinations send them on the `CONNECT` handshake only).
 - `verify`: TLS verification for a `https://` proxy connection, as `True`, `False`, a CA bundle path or an
   `ssl.SSLContext`. It covers the hop to the proxy, not the destination.
 
@@ -82,7 +84,9 @@ With a proxy, the destination is its call. Pydantic AI still applies what it kno
   [RFC 3986](https://www.rfc-editor.org/rfc/rfc3986.html#section-5) and checked again on every hop.
 - `allowed_domains` and `blocked_domains` still apply, to the percent-decoded hostname the URL named.
 - Literal cloud-metadata IP addresses (`169.254.169.254`, `fd00:ec2::254`, `100.100.100.200`, and IPv6 transition forms) remain blocked client-side.
-- Credentials are still stripped from a redirect that crosses origins, and custom `EgressProxy.headers` are sent on `CONNECT` handshakes so they never reach plain `http://` destinations.
+- Credentials are still stripped from a redirect that crosses origins, and HTTP clients refuse plain `http://`
+  destinations when custom non-`Proxy-Authorization` `EgressProxy.headers` are set so proxy headers never reach an
+  origin.
 - The size limit from `max_bytes` still applies.
 
 `allow_local`, and the browsers' `block_private_addresses`, no longer decide anything: an address check needs a

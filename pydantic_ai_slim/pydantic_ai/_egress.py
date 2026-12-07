@@ -68,27 +68,24 @@ async def prepare_egress_proxy_for_async(proxy: EgressProxy) -> EgressProxy:
     return proxy
 
 
-def _build_proxy_ssl_context(verify: ssl.SSLContext | str | bool) -> ssl.SSLContext:
-    """Build the `ssl.SSLContext` for a `https://` proxy hop without deprecated `httpx2` `verify=<str>` warnings."""
-    if isinstance(verify, ssl.SSLContext):
-        return verify
-    if verify is False:
-        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-        context.check_hostname = False
-        context.verify_mode = ssl.CERT_NONE
-        return context
-    if isinstance(verify, str):
-        return ssl.create_default_context(cafile=verify)
-    return httpx2.create_ssl_context(verify=True)
-
-
 def to_httpx2_proxy(proxy: EgressProxy) -> httpx2.Proxy:
     """Build the `httpx2.Proxy` that sends a client's requests through `proxy`."""
     validate_egress_proxy(proxy)
     scheme = _parse_proxy_url(proxy.url).scheme
     if scheme in _SOCKS_SCHEMES and importlib.util.find_spec('socksio') is None:
         raise UserError('SOCKS5 egress proxies require `socksio`: install `httpx2[socks]`.')
-    ssl_context = _build_proxy_ssl_context(proxy.verify) if scheme == 'https' else None
+    ssl_context: ssl.SSLContext | None = None
+    if scheme == 'https':
+        if isinstance(proxy.verify, ssl.SSLContext):
+            ssl_context = proxy.verify
+        elif proxy.verify is False:
+            ssl_context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            ssl_context.check_hostname = False
+            ssl_context.verify_mode = ssl.CERT_NONE
+        elif isinstance(proxy.verify, str):
+            ssl_context = ssl.create_default_context(cafile=proxy.verify)
+        else:
+            ssl_context = httpx2.create_ssl_context(verify=True)
     return httpx2.Proxy(
         proxy.url,
         headers=dict(proxy.headers) if proxy.headers else None,

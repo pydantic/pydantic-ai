@@ -211,7 +211,6 @@ class Origin:
         default_factory=lambda: {'/hello': b'<html><body><p>proxied hello</p></body></html>'}
     )
     redirects: dict[str, str] = field(default_factory=dict[str, str])
-    keep_alive: bool = False
     hits: list[str] = field(default_factory=list[str])
     received_headers: list[dict[str, str]] = field(default_factory=list[dict[str, str]])
     connections: set[asyncio.Task[None]] = field(default_factory=set[asyncio.Task[None]])
@@ -241,25 +240,21 @@ class Origin:
 
     async def _handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         try:
-            while True:
-                _, target, headers = _parse_head(await _read_head(reader))
-                self.hits.append(target)
-                self.received_headers.append(headers)
-                if location := self.redirects.get(target):
-                    writer.write(
-                        f'HTTP/1.1 302 Found\r\nlocation: {location}\r\ncontent-length: 0\r\n\r\n'.encode('latin-1')
-                    )
-                    await writer.drain()
-                else:
-                    body = self.pages.get(target, b'<html><body><p>default</p></body></html>')
-                    writer.write(
-                        b'HTTP/1.1 200 OK\r\ncontent-type: text/html\r\n'
-                        + f'content-length: {len(body)}\r\n\r\n'.encode()
-                        + body
-                    )
-                    await writer.drain()
-                if not self.keep_alive:
-                    break
+            _, target, headers = _parse_head(await _read_head(reader))
+            self.hits.append(target)
+            self.received_headers.append(headers)
+            if location := self.redirects.get(target):
+                writer.write(
+                    f'HTTP/1.1 302 Found\r\nlocation: {location}\r\ncontent-length: 0\r\n\r\n'.encode('latin-1')
+                )
+            else:
+                body = self.pages.get(target, b'<html><body><p>default</p></body></html>')
+                writer.write(
+                    b'HTTP/1.1 200 OK\r\ncontent-type: text/html\r\n'
+                    + f'content-length: {len(body)}\r\n\r\n'.encode()
+                    + body
+                )
+            await writer.drain()
         except (ConnectionResetError, asyncio.IncompleteReadError):
             pass
         finally:
@@ -364,44 +359,36 @@ class TestEgressProxyRouting:
         assert origin.hits == ['/hello']
 
     async def test_proxy_headers_and_basic_auth_reach_the_proxy(self) -> None:
-        """`EgressProxy.headers` and URL credentials stay strictly on the proxy `CONNECT` hop, even over plain `http://` and redirects."""
-        from pydantic_ai.models import create_async_httpx2_client
-
+        """`EgressProxy.headers` and URL credentials stay on the proxy hop: custom headers work on `CONNECT` (`https://`) and refuse plain `http://`."""
         async with proxied_origin() as (proxy, origin):
-            origin.redirects['/start'] = 'http://origin.internal/hello'
             url = proxy.url.replace('http://', 'http://user:p%40ss@')
-            egress_proxy = EgressProxy(url, headers={'X-Egress-Token': 'secret'})
-            response = await pydantic_ai._ssrf.safe_download('http://origin.internal/start', proxy=egress_proxy)
+            # URL Basic auth on plain `http://` reaches the proxy and is stripped before `Origin`.
+            response = await pydantic_ai._ssrf.safe_download('http://origin.internal/hello', proxy=EgressProxy(url))
+            assert response.status_code == 200
 
-            # Reuse a single pooled `_AsyncPlainTunnelHTTPConnection` across two consecutive requests.
-            origin.keep_alive = True
-            before_keepalive = len(proxy.requests)
-            async with create_async_httpx2_client(proxy=egress_proxy) as client:
-                r1 = await client.get('http://origin.internal/hello')
-                r2 = await client.get('http://origin.internal/hello')
-            assert r1.status_code == 200 and r2.status_code == 200
-            assert len(proxy.requests) - before_keepalive == 1
+            # Custom non-`Proxy-Authorization` headers refuse plain `http://` fail-closed before touching the network.
+            custom_proxy = EgressProxy(url, headers={'X-Egress-Token': 'secret'})
+            with pytest.raises(httpx2.RequestError, match='Plain `http://` destinations cannot be requested'):
+                await pydantic_ai._ssrf.safe_download('http://origin.internal/hello', proxy=custom_proxy)
 
-        assert response.status_code == 200
         expected_auth = 'Basic ' + base64.b64encode(b'user:p@ss').decode()
-        for recorded in proxy.requests:
-            assert recorded.method == 'CONNECT'
-            assert recorded.target == 'origin.internal:80'
-            assert recorded.headers['x-egress-token'] == 'secret'
-            assert recorded.headers['proxy-authorization'] == expected_auth
-        assert origin.hits == ['/start', '/hello', '/hello', '/hello']
-        for origin_headers in origin.received_headers:
-            assert 'x-egress-token' not in origin_headers
-            assert 'proxy-authorization' not in origin_headers
+        (http_recorded,) = proxy.requests
+        assert http_recorded.method == 'GET'
+        assert http_recorded.headers['proxy-authorization'] == expected_auth
+        assert origin.hits == ['/hello']
+        assert 'proxy-authorization' not in origin.received_headers[0]
 
         async with proxied_origin(connect_status=403) as (refusing_proxy, refusing_origin):
-            custom_proxy = EgressProxy(refusing_proxy.url, headers={'X-Egress-Token': 'secret'})
+            auth_url = refusing_proxy.url.replace('http://', 'http://user:p%40ss@')
+            custom_https_proxy = EgressProxy(auth_url, headers={'X-Egress-Token': 'secret'})
             with pytest.raises(httpx2.RequestError, match='403'):
-                await pydantic_ai._ssrf.safe_download('http://origin.internal/hello', proxy=custom_proxy)
-            with pytest.raises(httpx2.RequestError, match='403'):
-                await pydantic_ai._ssrf.safe_download('https://origin.internal/hello', proxy=custom_proxy)
+                await pydantic_ai._ssrf.safe_download('https://origin.internal/hello', proxy=custom_https_proxy)
 
-        assert [r.method for r in refusing_proxy.requests] == ['CONNECT', 'CONNECT']
+        (connect_recorded,) = refusing_proxy.requests
+        assert connect_recorded.method == 'CONNECT'
+        assert connect_recorded.target == 'origin.internal:443'
+        assert connect_recorded.headers['x-egress-token'] == 'secret'
+        assert connect_recorded.headers['proxy-authorization'] == expected_auth
         assert refusing_origin.hits == []
 
     async def test_nothing_is_resolved_locally_in_proxy_mode(self, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -746,11 +733,13 @@ class TestEgressConstruction:
             Egress(EgressProxy('http://proxy.internal:3128', headers={'Bad Name': '1'}))
 
     def test_a_native_only_web_fetch_cannot_take_a_proxy(self) -> None:
-        """Native fetching runs on the provider's servers, where a local proxy or `proxy=False` cannot apply."""
-        with pytest.raises(UserError, match='provider-native web fetch runs on the model'):
+        """Native fetching runs on the provider's servers, so an explicit `WebFetch(proxy=...)` requires `native=False` and `local=True`."""
+        with pytest.raises(UserError, match='requires `native=False` and `local=True`'):
             WebFetch(proxy='http://127.0.0.1:4750')
-        with pytest.raises(UserError, match='provider-native web fetch runs on the model'):
+        with pytest.raises(UserError, match='requires `native=False` and `local=True`'):
             WebFetch(local=False, proxy='http://127.0.0.1:4750')
+        with pytest.raises(UserError, match='requires `native=False` and `local=True`'):
+            WebFetch(local=True, proxy='http://127.0.0.1:4750')
         with pytest.raises(UserError, match='only configures the bundled local web fetch tool'):
             WebFetch(proxy=False)
         with pytest.raises(UserError, match='only configures the bundled local web fetch tool'):

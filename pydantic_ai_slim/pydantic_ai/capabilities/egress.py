@@ -61,7 +61,10 @@ class EgressProxy:
     headers: Mapping[str, str] | None = None
     """Extra headers sent to an `http://` or `https://` proxy on the proxy connection.
 
-    A credential belongs here when the proxy expects a header rather than Basic auth.
+    A credential belongs here when the proxy expects a header rather than Basic auth. Because HTTP forward
+    proxies forward non-`Proxy-Authorization` headers on plain `http://` requests to the origin, HTTP clients
+    fail closed on plain `http://` destinations when custom headers are set; use `https://` destinations (which
+    send custom headers only on the `CONNECT` handshake) or `Proxy-Authorization`.
     """
 
     verify: ssl.SSLContext | str | bool = True
