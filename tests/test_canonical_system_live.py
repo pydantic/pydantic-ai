@@ -154,7 +154,7 @@ async def test_openai_continues_from_codex_compaction(
     )
     assert result.output == snapshot('pelican')
     assert input_shape(request_capture.body('/v1/responses')) == snapshot(
-        [('compaction', True), ('system', False), ('user', False)]
+        [('compaction', True), ('user', False), ('system', False)]
     )
 
 

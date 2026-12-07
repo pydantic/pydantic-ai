@@ -1700,7 +1700,7 @@ class Model(AbstractModel, Generic[InterfaceClient]):
         """`messages` with the request's instructions sent again after the latest compaction item this model sends."""
         instruction_parts = model_request_parameters.instruction_parts if model_request_parameters else None
         instructions = InstructionPart.join(_render_append_parts(instruction_parts or []))
-        if instructions is None:
+        if instructions is None or not self._honors_compaction_boundaries:
             return messages
         return _restate_instructions_after_compaction(
             messages,
@@ -5079,12 +5079,13 @@ def _restate_instructions_after_compaction(
     *,
     requires_encrypted_content: bool,
 ) -> list[ModelMessage]:
-    """Send the current instructions again right after the latest provider compaction this model honors.
+    """Send the current instructions again at the end of the request after the latest provider compaction.
 
     A provider's compaction item carries the instructions in force when it was made, at the authority the
     provider gives it, after the instruction prefix. An instruction changed since then (the prefix is sent fresh
     on every request) lost to the stale one in the item, on both OpenAI and Anthropic. Restating the current
-    instructions after the item makes them the latest the model reads. It's the same text on every request
+    instructions after the item makes them the latest the model reads. Closing the request, never opening it,
+    keeps the restatement out of the standing prompt an adapter hoists. It's the same text on every request
     after that compaction, so the prompt cache keeps it: its tokens are paid once per compaction.
     """
     compaction_index = _latest_sent_compaction_index(
@@ -5092,17 +5093,17 @@ def _restate_instructions_after_compaction(
     )
     if compaction_index is None:
         return messages
-    request_index = next(
-        (index for index in range(compaction_index + 1, len(messages)) if isinstance(messages[index], ModelRequest)),
+    found = next(
+        ((index, m) for index, m in enumerate(messages) if index > compaction_index and isinstance(m, ModelRequest)),
         None,
     )
-    if request_index is None:
+    if found is None:
         return messages
-    request = cast(ModelRequest, messages[request_index])
+    request_index, request = found
     restatement = SystemPromptPart(content=instructions, timestamp=request.timestamp or _utils.now_utc())
     return [
         *messages[:request_index],
-        replace(request, parts=[restatement, *request.parts]),
+        replace(request, parts=[*request.parts, restatement]),
         *messages[request_index + 1 :],
     ]
 
