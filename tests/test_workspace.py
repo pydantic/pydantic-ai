@@ -1192,6 +1192,23 @@ async def test_a_lower_path_that_is_a_link_out_of_the_workspace_does_not_stop_ot
 
 
 @posix_only
+async def test_a_lower_path_inside_a_lowered_directory_cannot_raise_what_a_link_in_it_leads_to(
+    authority_root: Path,
+) -> None:
+    """Through the link the level is the lowest of every layer covering it; the target's own path is unchanged."""
+    root = authority_root
+    (root / 'AGENTS.md').write_text('root')
+    (root / 'vendor' / 'rules').symlink_to(root / 'AGENTS.md')
+    plain = Workspace(LocalWorkspaceBackend(root))
+    capped = AuthorityWorkspace(plain, lower={'vendor': 'none'})
+    named = AuthorityWorkspace(plain, lower={'vendor': 'none', 'vendor/rules': 'operator'})
+
+    assert await named.authority_of('vendor/rules') == 'none'
+    # Naming the link again at `operator` changes nothing, for the link or for its target.
+    assert await named.authority_of('AGENTS.md') == await capped.authority_of('AGENTS.md') == 'operator'
+
+
+@posix_only
 async def test_lower_and_lower_all_only_lower_the_level(authority_root: Path) -> None:
     root = authority_root
     plain = Workspace(LocalWorkspaceBackend(root))
