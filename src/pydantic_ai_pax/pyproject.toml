@@ -48,8 +48,8 @@ dependencies = [
     # it needs only pydantic.
     "agent-client-protocol>=0.11,<0.12",
     # Speculative execution runs CodeMode's Monty sandbox. Pinned directly rather than via
-    # `pydantic-ai-harness[code-mode]`, which also pulls a web-search client Pax does not use. 1.7.0 matches that
-    # extra's floor: the first Monty to import every module the `run_code` description lists.
+    # `pydantic-ai-harness[code-mode]`, for the same reason. 1.7.0 matches that extra's floor: the first Monty to
+    # import every module the `run_code` description lists.
     "pydantic-monty>=1.7.0,<2",
     # `/update` reads which extras of Pax, harness, and core the install's own extras require, from their metadata.
     "packaging>=24",

@@ -4392,12 +4392,12 @@ async def test_image_url_input_invalid_mime_type(allow_model_requests: None, ant
 
 
 async def test_image_url_force_download() -> None:
-    """Test that force_download=True calls download_item for ImageUrl."""
+    """Test that force_download=True calls _download_item for ImageUrl."""
     from unittest.mock import AsyncMock, patch
 
     m = AnthropicModel('claude-sonnet-4-5', provider=AnthropicProvider(api_key='test-key'))
 
-    with patch('pydantic_ai.models.anthropic.download_item', new_callable=AsyncMock) as mock_download:
+    with patch('pydantic_ai.models.anthropic._download_item', new_callable=AsyncMock) as mock_download:
         mock_download.return_value = {
             'data': b'\x89PNG\r\n\x1a\n fake image data',
             'content_type': 'image/png',
@@ -4427,12 +4427,12 @@ async def test_image_url_force_download() -> None:
 
 
 async def test_image_url_no_force_download() -> None:
-    """Test that force_download=False does not call download_item for ImageUrl."""
+    """Test that force_download=False does not call _download_item for ImageUrl."""
     from unittest.mock import AsyncMock, patch
 
     m = AnthropicModel('claude-sonnet-4-5', provider=AnthropicProvider(api_key='test-key'))
 
-    with patch('pydantic_ai.models.anthropic.download_item', new_callable=AsyncMock) as mock_download:
+    with patch('pydantic_ai.models.anthropic._download_item', new_callable=AsyncMock) as mock_download:
         messages = [
             ModelRequest(
                 parts=[
@@ -4456,12 +4456,12 @@ async def test_image_url_no_force_download() -> None:
 
 
 async def test_document_url_pdf_force_download() -> None:
-    """Test that force_download=True calls download_item for DocumentUrl (PDF)."""
+    """Test that force_download=True calls _download_item for DocumentUrl (PDF)."""
     from unittest.mock import AsyncMock, patch
 
     m = AnthropicModel('claude-sonnet-4-5', provider=AnthropicProvider(api_key='test-key'))
 
-    with patch('pydantic_ai.models.anthropic.download_item', new_callable=AsyncMock) as mock_download:
+    with patch('pydantic_ai.models.anthropic._download_item', new_callable=AsyncMock) as mock_download:
         mock_download.return_value = {
             'data': b'%PDF-1.4 fake pdf data',
             'content_type': 'application/pdf',
@@ -4491,12 +4491,12 @@ async def test_document_url_pdf_force_download() -> None:
 
 
 async def test_document_url_text_force_download() -> None:
-    """Test that force_download=True calls download_item for DocumentUrl (text/plain)."""
+    """Test that force_download=True calls _download_item for DocumentUrl (text/plain)."""
     from unittest.mock import AsyncMock, patch
 
     m = AnthropicModel('claude-sonnet-4-5', provider=AnthropicProvider(api_key='test-key'))
 
-    with patch('pydantic_ai.models.anthropic.download_item', new_callable=AsyncMock) as mock_download:
+    with patch('pydantic_ai.models.anthropic._download_item', new_callable=AsyncMock) as mock_download:
         mock_download.return_value = {
             'data': 'Sample text content',
             'content_type': 'text/plain',
@@ -4916,7 +4916,7 @@ async def test_anthropic_citations_tool_return_documents(allow_model_requests: N
         ),
     ]
 
-    with patch('pydantic_ai.models.anthropic.download_item', new_callable=AsyncMock) as mock_download:
+    with patch('pydantic_ai.models.anthropic._download_item', new_callable=AsyncMock) as mock_download:
         mock_download.return_value = {'data': b'%PDF-1.4 policy', 'content_type': 'application/pdf'}
         await Agent(model, model_settings=ModelSettings(citations=citations)).run(message_history=history)
 

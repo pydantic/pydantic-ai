@@ -24,6 +24,7 @@ everything it does, in detail. For an overview with screenshots, start with the
 | `/help` | List every command, including those plugins add |
 | `/model [NAME]` | Pick a saved model or fallback chain, or select `NAME`, adding it first if needed |
 | `/model add [NAME]` | Browse providers and their models |
+| `/model decision [NAME\|off]` | Pick, set, or turn off the [decision model](#a-decision-model) |
 | `/model settings [NAME]` | Edit a saved model's request and thinking settings |
 | `/model chains` | Open the `/model` picker on its fallback chains (alias `/chain`) |
 | `/effort [VALUE\|reset]` | View or set the active model's reasoning effort |
@@ -78,7 +79,7 @@ Plugins add their own commands, such as `/notion login` or `/google_workspace`. 
 | `--output-format text\|json` | With a prompt, how the answer is printed; see [Headless mode](#headless-mode) |
 | `-a`, `--agent MODULE:ATTR\|FILE` | Chat with your own Pydantic AI agent or an agent spec file such as `agent.yml`; see [Your own agent](#your-own-agent) |
 | `--minimal` | Load only the `coder`, `ask_user`, and `persistence` plugins for this launch; see [Startup](#startup) |
-| `-x`, `--plugin NAME` | Load this plugin for this launch only, even if disabled, without saving it; repeatable; see [Plugins for one launch](#plugins-for-one-launch) |
+| `-x`, `--plugin NAME` | Load this plugin for this launch only, even if disabled, without saving it; repeatable; with `--agent`, only these plugins load; see [Plugins for one launch](#plugins-for-one-launch) |
 | `--resume [SESSION-ID]` | Restore a saved session; no ID opens the browser |
 | `-c`, `--continue` | Restore the most recent saved session in this directory; see [Saved sessions](#saved-sessions-and-resume) |
 | `--resume-claude [SESSION-ID]`, `--resume-codex [SESSION-ID]` | Import and restore a Claude Code or Codex session |
@@ -131,7 +132,7 @@ Change these with `/set KEY VALUE`, or open `/set` to browse them. See
 | `sessions.naming` | `true` | Name saved sessions in the background using a model, at extra cost. By default only sessions held with the current model are named; once saved, even as true, every session from any workspace is. |
 | `sessions.naming_model` | `null` | Naming model override; null uses the current model. |
 | `sessions.import_external` | `true` | List Claude Code and Codex sessions in the /resume browser next to saved ones. Off, /resume claude and /resume codex still import them. |
-| `run.decision_model` | `null` | System One decision model, such as system-one:nimble, that judges smart_search and relevance compaction and answers the system_one tool; null turns them off. Its /model settings set its base_url and api_key. Applies at next start or /reload. See [A System One decision model](#a-system-one-decision-model). |
+| `run.decision_model` | `null` | Decision model, such as system-one:nimble or typesafe:jev-latest, that judges smart_search and relevance compaction and answers the system_one tool; null turns them off. Its /model settings set its base_url and api_key. Applies at next start or /reload. See [A decision model](#a-decision-model). |
 | `updates.channel` | `stable` | Where /update looks: stable PyPI releases, or main for the newest Pax commit on main. |
 | `repo_context.walk_up_roots` | `["~"]` | User-only JSON list of inclusive stops for instruction autoload when the plugin's `walk_up` is on; the nearest one containing the workspace applies, and with none the walk stops at the repository root. |
 | `repo_context.autoload_symlink_roots` | `[]` | User-only JSON list of authorized external instruction-symlink target directories, for autoload only. |
@@ -536,8 +537,8 @@ immediately, the same as `/set KEY VALUE`; **Save & close** only leaves the menu
 with those edits already saved. `/settings` is
 an alias of `/set` and accepts the same arguments.
 
-While a turn is running, `/set`, `/settings`, `/system_prompt`, `/model`, `/model add`, `/model settings`,
-`/model chains`, `/accounts`, `/theme`, `/spinner`, `/tasks`, `/keys`, `/login`, `/resume`, and the
+While a turn is running, `/set`, `/settings`, `/system_prompt`, `/model`, `/model add`, `/model decision`,
+`/model settings`, `/model chains`, `/accounts`, `/theme`, `/spinner`, `/tasks`, `/keys`, `/login`, `/resume`, and the
 `/google_workspace`, `/grain`, and `/pylon` settings menus typed without further
 arguments open right away instead of queueing.
 The turn keeps running: its output is held while the menu is open
@@ -736,7 +737,7 @@ repository symlinks can select any readable file beneath it. See
 [Repo Context](../../../docs/harness/repo-context.md#shared-instruction-symlinks)
 for symlink loading, scope, and backend requirements.
 
-Interactive commands: `/login`, `/set` (alias `/settings`), `/system_prompt`, `/theme`, `/model`, `/model add`, `/model settings`, `/model chains`, `/help`, `/clear` (alias `/new`), `/resume`, `/exit`, `/config`,
+Interactive commands: `/login`, `/set` (alias `/settings`), `/system_prompt`, `/theme`, `/model`, `/model add`, `/model decision`, `/model settings`, `/model chains`, `/help`, `/clear` (alias `/new`), `/resume`, `/exit`, `/config`,
 `/plugins`, `/reload`, `/update`, `/usage`, `/cost`, `/fork`, `/forks`, `/compact` and `/auto-compact` from the built-in `compaction` plugin, and `/refine` and `/reflect` from the built-in `refinement` plugin.
 Tab completion suggests commands, settings, boolean values, plugin identifiers,
 and paths after `@`. Suggestions match any substring, case-sensitively. While
@@ -817,8 +818,8 @@ added. **New fallback chain...** creates a chain in the same picker.
 `/model PROVIDER:NAME` switches directly to any model. A model not yet in your
 list is added and selected; Pax does not check that it exists, so a mistyped
 name fails on the next prompt with the provider's error. Tab completes the saved
-list and the `add`, `settings`, and `chains` subcommands. Model names normally start with a
-provider (`openai:gpt-5`), so no real model is called `add`, `settings`, or `chains`.
+list and the `add`, `decision`, `settings`, and `chains` subcommands. Model names normally start with a
+provider (`openai:gpt-5`), so no real model is called `add`, `decision`, `settings`, or `chains`.
 The currently configured model is kept in the list when upgrading.
 
 | Command | What it does |
@@ -827,6 +828,9 @@ The currently configured model is kept in the list when upgrading.
 | `/model NAME` | Select `NAME`, adding it first if needed |
 | `/model add` | Browse providers and their models |
 | `/model add NAME` | The same as `/model NAME` |
+| `/model decision` | Pick the [decision model](#a-decision-model), type one, or turn it off |
+| `/model decision NAME` | Set `run.decision_model` to `NAME` |
+| `/model decision off` | Unset `run.decision_model` |
 | `/model settings` | Choose a saved model to configure |
 | `/model settings NAME` | Configure `NAME` |
 | `/model chains` | Open the picker on its fallback chains |
@@ -2584,7 +2588,8 @@ that code mode's sandbox keeps the folder as the turn mounted it until the next 
 
 The mode is the `run.permissions` setting: `/permissions MODE` saves it as the default for new sessions too,
 and Settings, General edits it. It is harness [`Permissions`](../../../docs/harness/permissions.md), which checks
-the coding tools' file writes and commands only; other tools, such as MCP servers', run as before. File tools
+the coding tools' file writes and commands, plus the built-in `cdp_browser` plugin holding each `browser_cdp` call
+for approval outside `full` mode and while plan mode is on; other tools, such as MCP servers', run as before. File tools
 only reach files inside the session's folder, so `auto` lets them write. In `full` and `auto`, where code mode's
 sandbox mounts the folder read-write, `pathlib` there can also delete and rename files in it without asking; in
 `read-only`, the sandbox gets the folder read-only for the run. The command patterns are a convenience, not a sandbox. A session no one
@@ -2611,20 +2616,25 @@ Approving `exit_plan_mode` turns plan mode off and lets the same run continue im
 Plan mode is backed by harness [`PlanMode`](../../../docs/harness/plan-mode.md) and works both on Pax's stock agent
 and with `pax --agent`.
 
-### A System One decision model
+### A decision model
 
 A [decision model](https://pydantic.dev/docs/ai/models/decision/) answers typed questions about a text with
-probabilities and writes no text, so it is never the model a conversation runs on. Name one served over the
-[System One API](https://pydantic.dev/docs/ai/models/system-one/) with `run.decision_model`, such as Nimble from a
-local Ollama:
+probabilities and writes no text, so it is never the model a conversation runs on. Name one with
+`run.decision_model`: a `system-one:` model served over the
+[System One API](https://pydantic.dev/docs/ai/models/system-one/), such as Nimble from a local Ollama, or a
+`typesafe:` model such as TypeSafe's `typesafe:jev-latest`, which needs the `typesafe` extra and reads `TYPESAFE_API_KEY`:
 
 ```text
-/set run.decision_model system-one:nimble
+/model decision system-one:nimble
 /model settings system-one:nimble
 ```
 
-Its endpoint and key are its own `/model settings`: `base_url` (`http://localhost:11434` for Ollama) and
-`api_key`, the name of a `/keys` entry. Left unset, `SYSTEM_ONE_BASE_URL` and `SYSTEM_ONE_API_KEY` apply; with
+`/model decision` with no name, or the **Decision model** row of the `/model` picker, lists a few known decision
+models, takes a custom name (then opens its `/model settings`), and turns the decision model off. It saves
+`run.decision_model`, as `/set run.decision_model NAME` does.
+
+A System One model's endpoint and key are its own `/model settings`: `base_url` (`http://localhost:11434` for
+Ollama) and `api_key`, the name of a `/keys` entry. Left unset, `SYSTEM_ONE_BASE_URL` and `SYSTEM_ONE_API_KEY` apply; with
 no endpoint at all, the `system_one` plugin fails to load and says so, and compaction says relevance
 compaction is off and runs as before. From the next start or `/reload`, the model:
 
@@ -3987,8 +3997,8 @@ the plugin saved its settings meanwhile. If it fails to load, `/plugins` and the
 web UI show it as `failed` with the error, and `/plugins list` reads `disabled,
 failed for this launch: ERROR`. `/plugins disable NAME` or
 `/plugins remove NAME` turns it off for the rest of the launch, also through
-`/reload` and `/update`, and is saved as usual. `-x` can't be combined with
-`--agent`, which loads no plugins.
+`/reload` and `/update`, and is saved as usual. With `--agent`, `-x` names the
+only plugins that load; see [Your own agent](#your-own-agent).
 
 ### Built-in plugins at a glance
 
@@ -3997,6 +4007,12 @@ The coding tools,
 default, `/plugins disable coder` for a chat-only shell. The model can also ask
 you multiple-choice questions mid-run through the built-in `ask_user` plugin;
 see [Questions from the model](#questions-from-the-model). The built-in
+`cdp_browser` plugin is on by default with deferred loading: it exposes harness
+[`CDPBrowser`](../../../docs/harness/cdp-browser.md) (`browser_cdp`) only when
+the model loads `cdp_browser`, starts no browser until it is used, requires a
+local Chrome or Chromium binary (returning an error on load if unavailable), and
+can be configured with `/plugins configure cdp_browser` or turned off with
+`/plugins disable cdp_browser`. The built-in
 `repo_context` plugin reads the instruction files (`AGENTS.md`, else `CLAUDE.md`)
 of the launch directory and its ancestors into the agent's
 instructions, and a subdirectory's as the agent works there; `/plugins disable
@@ -4365,7 +4381,9 @@ A path ending in `.yaml`, `.yml`, or `.json` is an
 [agent spec](https://pydantic.dev/docs/ai/core-concepts/agent-spec/) instead, loaded with
 `AgentSpec.from_file` and `Agent.from_spec`, as `clai --agent` loads one. A spec whose
 `deps_schema` declares `required` properties is refused at launch, like an agent whose
-`deps_type` needs deps. For example, `agent.yml`:
+`deps_type` needs deps. So is a spec whose `model` has a
+[configured provider](https://pydantic.dev/docs/ai/core-concepts/agent-spec/#models-with-a-configured-provider):
+give the model by name instead. For example, `agent.yml`:
 
 ```yaml
 model: anthropic:claude-sonnet-4-6
@@ -4374,21 +4392,22 @@ instructions: Review code changes for bugs and unclear names.
 
 Pax names the file in the error when it is missing or not a valid spec.
 
-For that session
-only, no plugins load: no built-ins (including the stock coder tools), no saved or
-drop-in user plugins, and no project plugins, and `/plugins` reports that they are
-off. Nothing saved changes, so plain `pax` loads plugins as before. The agent
-keeps its own model unless `-m` or `PAX_MODEL` selects another, and code mode
-starts off, whatever is saved; `/set run.code_mode true` turns it on. `-p`, `--resume`,
-`--web`, and `--worktree` still apply; `config` and `plugins` subcommands reject `--agent`.
-With `--web`, every session of the [web UI](#several-sessions-in-the-web-ui-alpha) runs the agent,
-including the ones the sidebar opens, and the model picker switches its model as `/model`
-does. The `web` plugin is the one plugin that loads, with its saved settings. It adds no
-tool or instructions of its own, so the model sees only the tools the agent defines. It
+For that session only, no plugins load unless `-x` names some: no built-ins
+(including the stock coder tools), no saved or drop-in user plugins, and no
+project plugins, and `/plugins` reports that they are off. Nothing saved
+changes, so plain `pax` loads plugins as before. The agent keeps its own model
+unless `-m` or `PAX_MODEL` selects another, and code mode starts off, whatever
+is saved; `/set run.code_mode true` turns it on. `-p`, `--resume`, `--web`, and
+`--worktree` still apply; `config` and `plugins` subcommands reject `--agent`.
+With `--web`, every session of the [web UI](#several-sessions-in-the-web-ui-alpha)
+runs the agent, including the ones the sidebar opens, and the model picker
+switches its model as `/model` does. The `web` plugin is the one plugin that
+loads unless `-x` names others, with its saved settings. It adds no tool or
+instructions of its own, so the model sees only the tools the agent defines. It
 asks in the browser about each call that needs approval, such as a call to a
-`requires_approval=True` tool: **Approve** runs it, and **Deny** or a typed reason tells
-the model it was denied. With `web`'s `ask_user` setting off, such calls are denied
-without asking.
+`requires_approval=True` tool: **Approve** runs it, and **Deny** or a typed
+reason tells the model it was denied. With `web`'s `ask_user` setting off, such
+calls are denied without asking.
 
 If your agent pairs [`LocalWorkspace`](https://pydantic.dev/docs/ai/core-concepts/workspace/)
 with [`Coder`](https://pydantic.dev/docs/ai/harness/coder/) (for example,
@@ -4396,7 +4415,8 @@ with [`Coder`](https://pydantic.dev/docs/ai/harness/coder/) (for example,
 its `shell` tool to `root`: `Coder`'s file tools stay inside `root` (unless you pass
 `unrestricted_filesystem=True`), while its `shell` tool runs unrestricted commands on
 your machine as you and can reach paths outside `root`. Pax does not add a sandbox around
-supplied agents. When you need confinement, give the agent a
+supplied agents. `-x sandbox` enables `/sandbox PROVIDER` and lets you resume a sandboxed
+conversation; it does not isolate a fresh run. When you need confinement, give the agent a
 [sandbox workspace](https://pydantic.dev/docs/ai/core-concepts/workspace/#supported-workspaces)
 for isolation, add [`Permissions`](https://pydantic.dev/docs/ai/harness/permissions/)
 (on the agent or with [`/permissions`](#permissions)) to require approval or rules for
@@ -4404,8 +4424,19 @@ for isolation, add [`Permissions`](https://pydantic.dev/docs/ai/harness/permissi
 without [`Shell`](https://pydantic.dev/docs/ai/harness/shell/) to limit the agent to file
 tools scoped to `root`.
 
-To pass deps or plugins, write a launcher that calls `chat` (see
-`customization.md`).
+To give the agent some of Pax's plugins, name them with `-x`, as in
+`pax --agent my_agents:reviewer -x sandbox -x observability`, in the terminal, with `-p`,
+or with `--web` (which also loads `web`). Then only those plugins load, whether enabled or
+not: nothing else does, and the stock `coder` and `ask_user` plugins load only if you name
+them. Plugin names work as for [`-x`](#plugins-for-one-launch): an unknown one fails before
+the first prompt, and naming a plugin the project declares fails until `/plugins enable NAME`
+approves it. `/plugins enable` and `/plugins add` can load more plugins for the rest of the
+launch, and `/reload` and `/update` keep the launch's restriction. Pax does not check the
+plugins' tools against the agent's own, so a plugin that adds a tool the agent already has
+fails with the usual duplicate tool name error. If the agent already configures history
+compaction, Pax skips the `compaction` plugin with a notice instead of running a second
+compaction chain. To pass deps or plugins from code instead, write a launcher that calls
+`chat` (see `customization.md`).
 
 ### Headless mode
 

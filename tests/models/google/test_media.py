@@ -28,6 +28,7 @@ from pydantic_ai import (
 from pydantic_ai.agent import Agent
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import UploadedFile
+from pydantic_ai.models import _open_request_download_budget  # pyright: ignore[reportPrivateUsage]
 
 from ..._inline_snapshot import snapshot
 from ...conftest import try_import
@@ -430,7 +431,7 @@ async def test_gcs_video_url_raises_error_on_google(mapping_model: GoogleModel):
 
     video = VideoUrl(url='gs://bucket/video.mp4')
 
-    with pytest.raises(ValueError, match='URL protocol "gs" is not allowed'):
+    with _open_request_download_budget(), pytest.raises(ValueError, match='URL protocol "gs" is not allowed'):
         await mapping_model._map_user_prompt(UserPromptPart(content=[video]))  # pyright: ignore[reportPrivateUsage]
 
 
@@ -446,7 +447,7 @@ async def test_gcs_video_url_raises_error_on_google(mapping_model: GoogleModel):
 async def test_http_video_url_downloads_on_google(mapping_model: GoogleModel, mocker: MockerFixture):
     """HTTP VideoUrls are downloaded on the Gemini API (google) with video_metadata preserved."""
     mock_download = mocker.patch(
-        'pydantic_ai.models.google.download_item',
+        'pydantic_ai.models.google._download_item',
         return_value={'data': b'fake video data', 'data_type': 'video/mp4'},
     )
 

@@ -77,11 +77,11 @@ Gotchas:
   capability, or pass `store=LocalFileOverflowStore()` (`from pydantic_ai_harness.tool_output_limits import
   LocalFileOverflowStore`) to spill on the agent's host. Custom delegates need their own store.
 - `Researcher` has no search-backend parameter. For Exa or You.com, compose the parts yourself:
-  `Capability(instructions=...)`, the search capability, `SubAgents(agents=[...], agent_folders=None)`,
+  `Capability(instructions=...)`, the search capability, `SubAgents(agents=[...])`,
   `ToolOutputLimits()`. The search capability goes on the delegate that searches (see the Exa
   example below).
 - `researcher_agent` (`pydantic_ai_harness.researcher`) is a model-less `Agent` for CLIs:
-  `uvx --with 'pydantic-ai-harness[researcher]' clai -a pydantic_ai_harness.researcher:researcher_agent -m <model>`.
+  `uvx --with 'pydantic-ai-harness[researcher]' pydantic-ai-pax --agent pydantic_ai_harness.researcher:researcher_agent -m <model>`.
 - For typed findings, give the agent an `output_type`; for parallel fan-out, add `DynamicWorkflow`.
 
 ## ExaSearch and ExaAgent
@@ -162,7 +162,7 @@ orchestrator = Agent(
     instructions='Split the question, delegate each part, then write a cited answer.',
     capabilities=[
         LocalWorkspace('.'),  # ToolOutputLimits spills oversized results here
-        SubAgents(agents=[SubAgent(researcher)], agent_folders=None),
+        SubAgents(agents=[SubAgent(researcher)]),
     ],
 )
 ```
@@ -361,10 +361,13 @@ non-web frame other than an inline `srcdoc`/`data:`/`blob:` one, such as an exte
 `chrome-extension://` UI (use a profile whose extensions do not inject frames); for a tracked tab that
 moves to one or gets such a frame, the call that finds it returns an error naming the page by its scheme and host only, and
 the agent stops using that tab, which stays open in the browser. A frame that appears during a call can still be
-captured by that call's `snapshot` or `screenshot_on_navigate` image, but in the default CDP context is left out of the page
-text a tool returns; the next call drops the tab. Loaded tabs and frames must pass the egress policy
-(each document once, at most five seconds per call; a call that runs out asks the model to retry), and new service-worker
-registrations are refused; downloads follow the browser's settings.
+captured by that call's `snapshot` or `screenshot_on_navigate` image, but in the default CDP context is left out of what
+tools report and act on: page text, `wait_for` and `network_requests` leave it out, a tab holding it has its console
+messages, page errors and dialogs left out of `console_messages` and its `alert`, `confirm` and `prompt` dialogs
+dismissed, selectors that switch frames (`internal:control`) are refused, and a selector that uses an `aria-ref` must be
+the handle alone, as `snapshot` issues it; the next call drops the tab. Loaded tabs
+and frames must pass the egress policy (each document once, at most five seconds per call; a call that runs out asks
+the model to retry), and new service-worker registrations are refused; downloads follow the browser's settings.
 Playwright routes service-worker requests through the guards unless
 `PLAYWRIGHT_DISABLE_SERVICE_WORKER_NETWORK` is set. Connections opened before attachment bypass
 them, as does a new WebSocket opened through the native `WebSocket` constructor that script running
@@ -432,8 +435,9 @@ Fields: `headless=True`, `chrome_path=None` (`CHROME_PATH`, then the usual insta
 `block_private_addresses=True`, `policy=None` (the same `EgressPolicy` as `PlaywrightBrowser`, exported from
 `pydantic_ai_harness.cdp_browser` too), `overlay=False`, `driver=None`.
 
-- Chrome launches when the run starts, even if the tool is never called, and closes when it ends; each run gets
-  its own. A missing Chrome fails the run with `FileNotFoundError`.
+- By default Chrome launches when the run starts, even if the tool is never called, and closes when it ends; each
+  run gets its own. A missing Chrome fails the run with `FileNotFoundError`. With `defer_loading=True`, Chrome
+  launches on the first `browser_cdp` (or `browser_drive`) call instead, and a launch failure is a retry.
 - Commands outside `allowed_methods`, non-http(s) `Page.navigate` URLs, URLs the egress policy refuses,
   protocol errors and commands that time out (`timeout=30` covers the command and `wait_for_event`) are retries.
 - The egress policy applies to every request of the tab, its frames, popups and workers through CDP `Fetch`
