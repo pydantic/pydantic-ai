@@ -25,7 +25,7 @@ import dataclasses
 import functools
 import threading
 import weakref
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Generator, MutableMapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import datetime
@@ -412,22 +412,22 @@ def claim_run_work(func: Callable[_P, CoroutineType[Any, Any, _R]]) -> Callable[
     @functools.wraps(func)
     async def wrapper(*args: _P.args, **kwargs: _P.kwargs) -> _R:
         work = _run_work.get()
-        if work is None:
-            return await func(*args, **kwargs)
+        # Outside a step of a run, nothing delivers to the scope: the function just runs in it.
+        claims: MutableMapping[asyncio.Task[Any], anyio.CancelScope | None] = work.claims if work is not None else {}
         task = asyncio.current_task()
         assert task is not None
         scope = anyio.CancelScope()
         try:
             with scope:
-                work.claims[task] = scope
+                claims[task] = scope
                 return await func(*args, **kwargs)
             # Only reached when the scope swallowed its own cancellation: the task still ends cancelled.
             raise asyncio.CancelledError
         finally:
-            work.claims.pop(task, None)
+            claims.pop(task, None)
             # An escaping exception's traceback keeps this frame alive: don't let it hold the task (and its scope,
             # which references the task), or the task, which holds that exception, can only be freed by the gc.
-            del task, scope, work
+            del task, scope, work, claims
 
     return wrapper
 

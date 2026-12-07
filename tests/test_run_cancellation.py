@@ -68,7 +68,7 @@ from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.run import AgentRun, AgentRunResult
-from pydantic_ai.tools import RunContext
+from pydantic_ai.tools import RunContext, ToolDefinition
 from pydantic_ai.toolsets import AbstractToolset, FunctionToolset, WrapperToolset
 from pydantic_ai.usage import RequestUsage, RunUsage
 from tests._timeouts import READINESS_WAIT_TIMEOUT
@@ -3326,6 +3326,36 @@ async def test_cancel_from_a_request_hook_inside_a_shield_lets_the_shielded_work
 
     assert log == ['audit written']
     assert model_calls == []
+
+
+class _CancelBeforeToolExecute(AbstractCapability[None]):
+    async def before_tool_execute(
+        self, ctx: RunContext[None], *, call: ToolCallPart, tool_def: ToolDefinition, args: dict[str, Any]
+    ) -> dict[str, Any]:
+        ctx.cancel()
+        return args
+
+
+async def test_cancel_from_before_tool_execute_without_awaiting_skips_the_tool():
+    """A `before_tool_execute` hook that cancels and returns its arguments without awaiting stops the tool before it runs."""
+    log: list[str] = []
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('writes', {})])
+        return ModelResponse(parts=[TextPart('done')])  # pragma: no cover
+
+    agent = Agent(FunctionModel(model), deps_type=type(None), capabilities=[_CancelBeforeToolExecute()])
+
+    @agent.tool_plain
+    async def writes() -> str:
+        log.append('side effect')  # pragma: no cover
+        return 'written'  # pragma: no cover
+
+    with pytest.raises(RunCancelled):
+        await agent.run('go')
+
+    assert log == []
 
 
 async def test_cancel_from_a_tool_lets_its_cleanup_await():
