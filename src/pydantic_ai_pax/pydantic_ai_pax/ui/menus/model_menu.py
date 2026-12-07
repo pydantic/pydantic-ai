@@ -81,7 +81,7 @@ class ModelSettingsSource:
                 FieldRow(
                     key=key,
                     label=setting_label(key),
-                    allow_custom=False,
+                    allow_custom=key == 'claude_agent_inherit_mcp_servers',
                     description=info.description or '',
                     default=shown(
                         model_defaults(model=self._settings_as, saved=with_codex_speed(saved, None)).get(key)
@@ -199,6 +199,7 @@ def setting_label(key: str) -> str:
         'glm_thinking': 'Thinking (GLM)',
         'glm_clear_thinking': 'Clear Thinking (GLM)',
         'glm_reasoning_effort': 'Reasoning Effort (GLM)',
+        'claude_agent_inherit_mcp_servers': 'Claude Code MCP Servers',
     }
     return labels.get(key, key.removeprefix('openai_').removeprefix('anthropic_').replace('_', ' ').title())
 

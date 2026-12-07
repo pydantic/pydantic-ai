@@ -21,6 +21,7 @@ if TYPE_CHECKING:
     )
 
     from pydantic_ai.models.anthropic import AnthropicModelSettings
+    from pydantic_ai.models.claude_agent import ClaudeAgentModelSettings
     from pydantic_ai.models.openai import OpenAIResponsesModelSettings
 
 ULTRAFAST_CODEX_MODELS = frozenset(
@@ -149,6 +150,14 @@ class ModelSettingsForm(BaseModel):
     glm_reasoning_effort: Literal['max', 'xhigh', 'high', 'medium', 'low', 'minimal', 'none'] | None = Field(
         default=None, description='GLM chain-of-thought effort (GLM-5.2 and newer).'
     )
+    claude_agent_inherit_mcp_servers: bool | list[str] | None = Field(
+        default=None,
+        description=(
+            'Bring the MCP servers and claude.ai connectors you set up for Claude Code: true for all, or their '
+            'names, comma-separated, as `claude mcp list` shows them. Off by default: each adds its tools to '
+            'every request.'
+        ),
+    )
 
     context_window: int | None = Field(
         default=None,
@@ -178,6 +187,12 @@ class ModelSettingsForm(BaseModel):
             if url.scheme not in ('http', 'https') or not url.netloc:
                 raise ValueError('must be an http:// or https:// URL, such as https://gateway.example/v1')
         return value
+
+    @field_validator('claude_agent_inherit_mcp_servers', mode='before')
+    @classmethod
+    def server_names(cls, value: object) -> object:
+        """Take comma-separated names as typed in the settings menu."""
+        return [name.strip() for name in value.split(',') if name.strip()] if isinstance(value, str) else value
 
     @field_validator('custom_params')
     @classmethod
@@ -220,6 +235,7 @@ class ModelSettingsForm(BaseModel):
             settings['cache'] = self.cache
         settings.update(self._openai_settings())
         settings.update(self._anthropic_settings())
+        settings.update(self._claude_agent_settings())
         body = self._glm_body()
         if self.custom_params:
             body.update(expand_params(pairs=self.custom_params))
@@ -260,6 +276,10 @@ class ModelSettingsForm(BaseModel):
         if betas:
             anthropic['extra_headers'] = {'anthropic-beta': ','.join(betas)}
         return anthropic
+
+    def _claude_agent_settings(self) -> 'ClaudeAgentModelSettings':
+        inherit = self.claude_agent_inherit_mcp_servers
+        return {} if inherit is None else {'claude_agent_inherit_mcp_servers': inherit}
 
     def _anthropic_thinking(self) -> 'BetaThinkingConfigParam | None':
         """The `thinking` object, carrying the `display` and `block_binding` keys.
