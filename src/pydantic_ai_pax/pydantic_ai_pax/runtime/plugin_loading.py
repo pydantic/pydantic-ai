@@ -1,8 +1,8 @@
 """Let the model load a drop-in plugin it just wrote, and call its tools in the same run.
 
 `LoadAuthoredPlugin` gives the model `load_plugin(name)`. It loads (or reloads) a plugin file in Pax's drop-in
-folder through `SessionPlugins.reload`, the path `/plugins reload NAME` takes, so a failure leaves the session as
-it was and every other live session follows. Then:
+folder through `SessionPlugins.reload_here`, the path `/plugins reload NAME` takes in this session only, so a
+failure leaves the session as it was and other live sessions are untouched. Then:
 
 - The run that loaded it can call its tools from the next model request: a per-step dynamic toolset serves the
   toolsets of the plugins this run loaded, except a capability that hooks tool calls, whose tools wait for its hooks.
@@ -88,7 +88,7 @@ class LoadAuthoredPlugin(AbstractCapability[DepsT]):
         if not (_full_access(ctx) or ctx.tool_call_approved):
             raise ApprovalRequired()
         try:
-            await self.plugins.reload(name)
+            await self.plugins.reload_here(name)
         except PluginSettingsError:
             # Its message can quote a pasted secret.
             return f'{name} rejected its settings; nothing was loaded. /plugins shows why.'

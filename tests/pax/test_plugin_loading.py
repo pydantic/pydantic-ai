@@ -122,10 +122,13 @@ async def converse(
     source: str = GREETER,
     load: str = 'greeter',
     loader_type: type[PluginLoader[None]] = PluginLoader[None],
+    preload: bool = False,
 ) -> tuple[Script, Session[None, str], PluginLoader[None]]:
     store = SettingsStore(tmp_path / 'config.db')
     store.plugins_dir.mkdir()
     script = Script(store.plugins_dir / 'greeter.py', source=source, load=load)
+    if preload:
+        script.plugin_file.write_text(source, encoding='utf-8')
     agent = Agent(FunctionModel(stream_function=script), instructions='You are Pax.', tools=[write_file])
     loader = loader_type(
         store=store,
@@ -225,13 +228,8 @@ async def test_reloading_binds_the_new_capabilities_appended(tmp_path: Path) -> 
 
 
 class _Rejecting(PluginLoader[None]):
-    async def reload(self, name: str) -> None:
+    async def reload_here(self, name: str) -> None:
         raise PluginSettingsError(name, ValueError('token=sk-secret is invalid'))
-
-
-class _Off(PluginLoader[None]):
-    async def reload(self, name: str) -> None:
-        raise ValueError(f'Plugin {name!r} is off.')
 
 
 @pytest.mark.parametrize(
@@ -239,7 +237,6 @@ class _Off(PluginLoader[None]):
     [
         ('missing', PluginLoader[None], 'No drop-in plugin named'),
         ('greeter', _Rejecting, 'greeter rejected its settings; nothing was loaded. /plugins shows why.'),
-        ('greeter', _Off, "Plugin 'greeter' is off.\nNothing was loaded"),
     ],
 )
 async def test_a_failed_load_tells_the_model_without_settings_values(
@@ -248,6 +245,18 @@ async def test_a_failed_load_tells_the_model_without_settings_values(
     script, _, loader = await converse(tmp_path, load=load, loader_type=loader_type)
     assert reply in returns(script.requests[2])[0]
     assert 'sk-secret' not in returns(script.requests[2])[0]
+    await loader.close('exit')
+
+
+async def test_a_process_scoped_plugin_is_left_to_the_user(tmp_path: Path) -> None:
+    shared = GREETER.replace(
+        'class Greeter(Plugin[NoSettings, None]):', "class Greeter(Plugin[NoSettings, None]):\n    scope = 'process'"
+    )
+    script, _, loader = await converse(tmp_path, source=shared, preload=True)
+    assert returns(script.requests[2]) == [
+        'Plugin greeter is shared by every session; reload it with /plugins reload greeter.'
+        '\nNothing was loaded; fix the file and call load_plugin again.'
+    ]
     await loader.close('exit')
 
 

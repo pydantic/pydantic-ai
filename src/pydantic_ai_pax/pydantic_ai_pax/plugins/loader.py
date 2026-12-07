@@ -1029,6 +1029,13 @@ class SessionPlugins(Generic[DepsT]):
         """Unload, re-import the module, and load again, in every live session."""
         await self._process.change(name, lambda: self._reload(name), origin=self, again=True)
 
+    async def reload_here(self, name: str) -> None:
+        """`reload` in this session only, for a load the model asked for; a process-scoped plugin is refused."""
+        if self._process.shared(name) is not None:
+            raise ValueError(f'Plugin {name} is shared by every session; reload it with /plugins reload {name}.')
+        async with self._process.changing:
+            await self._reload(name)
+
     async def _reload(self, name: str) -> None:
         if not self.wanted(self._entry(name)):
             raise ValueError(f'Plugin {name} is disabled; enable it before reloading.')
