@@ -369,9 +369,9 @@ class TestSkillFoldersAboveTheLaunchDirectory:
         assert '- session: Session repo.' in seen.instructions
         assert 'Launch repo.' not in seen.instructions
         assert 'Session repo.' not in (await run_once(loaded, nested)).instructions
-        # The boundary found first holds, as the folder's trust does: losing `.git` doesn't reach the outer repository.
+        # The git root is found again each run, as launching Pax there would.
         (nested / '.git').rmdir()
-        assert 'Session repo.' not in (await run_once(loaded, nested)).instructions
+        assert '- session: Session repo.' in (await run_once(loaded, nested)).instructions
 
     async def test_the_walk_stops_at_the_git_root(self, tmp_path: Path, project: Path) -> None:
         write_skill(tmp_path / '.agents' / 'skills', 'outside')
