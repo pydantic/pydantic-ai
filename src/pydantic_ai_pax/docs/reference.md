@@ -132,7 +132,7 @@ Change these with `/set KEY VALUE`, or open `/set` to browse them. See
 | `sessions.naming` | `true` | Name saved sessions in the background using a model, at extra cost. By default only sessions held with the current model are named; once saved, even as true, every session from any workspace is. |
 | `sessions.naming_model` | `null` | Naming model override; null uses the current model. |
 | `sessions.import_external` | `true` | List Claude Code and Codex sessions in the /resume browser next to saved ones. Off, /resume claude and /resume codex still import them. |
-| `run.decision_model` | `null` | Decision model, such as system-one:nimble or typesafe:jev-latest, that judges smart_search and relevance compaction and answers the system_one tool; null turns them off. Its /model settings set its base_url and api_key. Applies at next start or /reload. See [A decision model](#a-decision-model). |
+| `run.decision_model` | `null` | Decision model, such as system-one:nimble or typesafe:jev-latest, that judges smart_search and relevance compaction, answers the system_one tool, and drives browser_drive when cdp_browser turns it on; null turns them off. Its /model settings set its base_url and api_key. Applies at next start or /reload. See [A decision model](#a-decision-model). |
 | `updates.channel` | `stable` | Where /update looks: stable PyPI releases, or main for the newest Pax commit on main. |
 | `repo_context.walk_up_roots` | `["~"]` | User-only JSON list of inclusive stops for instruction autoload when the plugin's `walk_up` is on; the nearest one containing the workspace applies, and with none the walk stops at the repository root. |
 | `repo_context.autoload_symlink_roots` | `[]` | User-only JSON list of authorized external instruction-symlink target directories, for autoload only. |
@@ -2591,9 +2591,8 @@ and Settings, General edits it. It is harness [`Permissions`](../../../docs/harn
 the coding tools' file writes and commands, plus the built-in `cdp_browser` plugin holding each `browser_cdp` and
 `browser_drive` call for approval outside `full` mode and while plan mode is on (`browser_drive` is refused in plan and
 read-only modes); other tools, such as MCP servers', run as before. File tools only reach files inside the session's
-folder, so `auto` lets them write. In `full` and `auto`, where code mode's
-sandbox mounts the folder read-write, `pathlib` there can also delete and rename files in it without asking; in
-`read-only`, the sandbox gets the folder read-only for the run. The command patterns are a convenience, not a sandbox. A session no one
+folder, so `auto` lets them write. In `full` and `auto`, where code mode's sandbox mounts the folder read-write,
+`pathlib` there can also delete and rename files in it without asking; in `read-only`, the sandbox gets the folder read-only for the run. The command patterns are a convenience, not a sandbox. A session no one
 can be asked in, such as `pax -p` or a web session with questions turned off, uses harness
 [`DenyUnanswered`](../../../docs/harness/deny-unanswered.md): it denies the calls `Permissions` held, saying
 `/permissions full` lets them run, denies any other call that needs approval (such as an MCP tool's) with the
@@ -2647,10 +2646,12 @@ compaction is off and runs as before. From the next start or `/reload`, the mode
   reads `run.decision_model` itself, so this holds with `system_one` off): it keeps, reduces, or drops
   each older step by what the task still needs, reducing with the summary (or, with `strategy` `truncation`,
   by cutting tool results), and a failed judgment falls back to the rest of the chain. `/compact` runs the
-  chain without it: it keeps a history that already fits its target, which would leave `/compact` nothing to do.
+  chain without it: it keeps a history that already fits its target, which would leave `/compact` nothing to do;
+- picks each `browser_drive` step, from the `cdp_browser` plugin, while its **Browser driver** setting is on.
 
-The searched code, the texts the `system_one` tool is asked about, and the conversation's older steps go to that
-model's server. `/set run.decision_model null` turns all three off.
+The searched code, the texts the `system_one` tool is asked about, the conversation's older steps and, with
+**Browser driver** on, page text, URLs and form values go to that model's server. `/set run.decision_model null`
+turns them all off.
 
 ### Planning: a todo plan per conversation
 
@@ -4017,13 +4018,13 @@ configured with `/plugins configure cdp_browser` or turned off with
 **Browser driver** adds `browser_drive`, which sends page text, URLs and form
 values to `run.decision_model` to reach a goal, and to the main model to write
 form text and break ties (an unset or unbuildable decision model prints `Browser
-driver is off`); **Profile directory** keeps Chrome's
-profile (a relative path is under Pax's state directory), so sign-ins carry over and anyone who can read it can use them; **Model
-shows window** lets the model pass `headless=False`; **Model keeps Chrome open**
-(with a profile directory) lets it pass `keep_open=True`, after which Chrome has no
-egress guard and its DevTools port on 127.0.0.1 takes no authentication until the
-next turn attaches to it. Without a local Chrome, **Download Chrome** there
-downloads Google's [Chrome for Testing](https://googlechromelabs.github.io/chrome-for-testing/)
+driver is off`); **Profile directory** keeps Chrome's profile (a relative path is
+under Pax's state directory), so sign-ins carry over and anyone who can read it
+can use them; **Model shows window** lets the model pass `headless=False`;
+**Model keeps Chrome open** (with a profile directory) lets it pass
+`keep_open=True`, after which Chrome has no egress guard and its DevTools port on
+127.0.0.1 takes no authentication until the next turn attaches to it. Without a
+local Chrome, **Download Chrome** there downloads Google's [Chrome for Testing](https://googlechromelabs.github.io/chrome-for-testing/)
 for your system over HTTPS into Pax's state directory, with no checksum to verify
 since Google publishes none, and saves it as the Chrome path. The built-in
 `repo_context` plugin reads the instruction files (`AGENTS.md`, else `CLAUDE.md`)
