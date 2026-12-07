@@ -251,7 +251,7 @@ Relay the page's requests with `call_tool_for_app(name, arguments)` (app-visible
 
 - Blocks with no `audience` or with `'assistant'` in `audience` become the model-visible return value. Blocks with `audience == ['user']` are kept out of the model-visible return value and stored in `ToolReturnPart.metadata['mcp_user_content']` as `str` or `BinaryContent`. Blocks with `audience == []` are omitted from both.
 - Result-level `_meta` (excluding `'fastmcp'` and `'io.modelcontextprotocol/serverInfo'`) goes in `ToolReturnPart.metadata['mcp_meta']`. Per-block `_meta` goes in `ToolReturnPart.metadata['mcp_content_meta']` (aligned with assistant-visible blocks; `EmbeddedResource` shallow-merges outer + inner with inner winning) and `ToolReturnPart.metadata['mcp_user_content_meta']` (aligned with `'mcp_user_content'`).
-- When any of those keys is present, `direct_call_tool` (and `process_tool_call` hooks / `WrapperToolset` wrappers) receives a `ToolReturn`; plain results with none of them keep returning the bare mapped value. On MCP Apps tools, `'mcp_app'` is merged into the same `metadata` dict.
+- When any of those keys is present, `direct_call_tool` returns a `ToolReturn` (which `process_tool_call` hooks and `WrapperToolset` wrappers receive, so inspect or edit `result.return_value` after checking `isinstance(result, ToolReturn)`); plain results with none of them keep returning the bare mapped value. On MCP Apps tools, `'mcp_app'` is merged into the same `metadata` dict.
 
 ## Use Embeddings for RAG
 

@@ -21,7 +21,6 @@ from pydantic_ai.messages import (
     ToolCallPart,
     ToolReturn,
     ToolReturnPart,
-    UserPromptPart,
 )
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 
@@ -396,7 +395,6 @@ async def test_error_result_respects_audience_and_omits_meta(
 async def test_agent_run_and_roundtrip_do_not_leak_meta_or_user_audience(meta_server: FastMCP[None]):
     """Full agent loop + JSON round-trip: neither `_meta` nor `audience=['user']` reaches the model."""
     seen_tool_returns: list[tuple[str, str, dict[str, Any]]] = []
-    seen_user_prompts: list[Any] = []
 
     def model_func(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         if len(messages) == 1:
@@ -409,10 +407,10 @@ async def test_agent_run_and_roundtrip_do_not_leak_meta_or_user_audience(meta_se
             )
         last = messages[-1]
         assert isinstance(last, ModelRequest)
+        # Every part in the follow-up request must be a ToolReturnPart (no extra UserPromptPart for `audience=['user']`).
         for part in last.parts:
-            if isinstance(part, ToolReturnPart):
-                seen_tool_returns.append((part.tool_name, part.model_response_str(), part.model_response_object()))
-        seen_user_prompts.extend(part.content for part in last.parts if isinstance(part, UserPromptPart))
+            assert isinstance(part, ToolReturnPart)
+            seen_tool_returns.append((part.tool_name, part.model_response_str(), part.model_response_object()))
         return ModelResponse(parts=[TextPart('done')])
 
     toolset = MCPToolset(meta_server)
@@ -421,8 +419,6 @@ async def test_agent_run_and_roundtrip_do_not_leak_meta_or_user_audience(meta_se
         result = await agent.run('Run tools')
 
     assert result.output == 'done'
-    # No extra UserPromptPart is ever emitted for `audience=['user']` blocks.
-    assert seen_user_prompts == []
     assert seen_tool_returns == snapshot(
         [
             (
