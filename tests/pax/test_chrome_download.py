@@ -236,6 +236,25 @@ async def test_an_oversized_download_or_archive_is_refused(tmp_path: Path, monke
 
 
 @pytest.mark.usefixtures('linux')
+async def test_a_new_version_replaces_older_ones(tmp_path: Path) -> None:
+    url = ZIP_URL.replace('150.0.1', '150.0.2')
+    zipped = archive(('chrome-linux64/chrome', b'#!/bin/sh\n', stat.S_IFREG | 0o755))
+    async with client({CFT_MANIFEST_URL: manifest(version='150.0.2', url=url), url: zipped}) as http:
+        await anyio.Path(tmp_path / '150.0.1' / 'chrome-linux64').mkdir(parents=True)
+        await download_chrome_for_testing(tmp_path, client=http)
+    assert sorted(path.name for path in tmp_path.iterdir()) == ['150.0.2']
+
+
+def test_publishing_keeps_an_install_another_download_finished(tmp_path: Path) -> None:
+    binary = Path('chrome-linux64/chrome')
+    for folder, content in (('150.0.1', b'saved'), ('staged', b'later')):
+        (tmp_path / folder / binary).parent.mkdir(parents=True)
+        (tmp_path / folder / binary).write_bytes(content)
+    chrome_download._publish(tmp_path / 'staged', tmp_path / '150.0.1', binary)  # pyright: ignore[reportPrivateUsage]
+    assert (tmp_path / '150.0.1' / binary).read_bytes() == b'saved'
+
+
+@pytest.mark.usefixtures('linux')
 async def test_a_list_without_this_platform_or_unreachable_fails(tmp_path: Path) -> None:
     async with client({CFT_MANIFEST_URL: manifest(platform_name='mac-arm64')}) as http:
         with pytest.raises(RuntimeError, match='no stable download for linux64'):

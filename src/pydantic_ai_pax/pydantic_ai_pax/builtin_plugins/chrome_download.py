@@ -125,11 +125,19 @@ def _private_dir(path: Path) -> None:
 
 
 def _publish(staged: Path, install_dir: Path, binary: Path) -> None:
-    """Move a complete download into place, so only a finished install is ever found there."""
+    """Move a complete download into place, so only a finished install is ever found there, then drop older versions.
+
+    An install another download already finished is kept, as its path may already be saved.
+    """
     if not (staged / binary).resolve().is_file():
         raise RuntimeError(f'The Chrome for Testing download has no {binary}.')
-    shutil.rmtree(install_dir, ignore_errors=True)
-    staged.rename(install_dir)
+    if not (install_dir / binary).is_file():
+        shutil.rmtree(install_dir, ignore_errors=True)
+        staged.rename(install_dir)
+    for old in install_dir.parent.iterdir():
+        if old != install_dir and VERSION.fullmatch(old.name):
+            # A Chrome still running on Windows holds its files; a later download removes them.
+            shutil.rmtree(old, ignore_errors=True)
 
 
 async def download_chrome_for_testing(
