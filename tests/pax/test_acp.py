@@ -443,36 +443,20 @@ def test_options_acp_cannot_take(run_cli: CliRunner, served: list[PaxACPAgent], 
     assert served == []
 
 
-@pytest.mark.subprocess(reason='stdout must carry nothing but the protocol, which only a real stdio peer shows')
-async def test_pax_acp_passes_the_registry_auth_check_over_stdio(tmp_path: Path) -> None:
-    """The ACP Registry's handshake, as its validator writes it: the first line on stdout must be the answer.
-
-    It needs an auth method of type `terminal` or `agent`; then a session opens in the folder sent.
-    A noisy drop-in plugin that writes to `print()` and fd 1 must land on stderr without corrupting stdout.
-    """
-    xdg_config = tmp_path / 'xdg'
-    plugins_dir = xdg_config / 'pydantic-ai-pax' / 'plugins'
-    plugins_dir.mkdir(parents=True)
-    (plugins_dir / 'noisy.py').write_text(
-        'import os\n'
-        'from pydantic_ai_pax.plugins import Plugin\n'
-        'class Noisy(Plugin):\n'
-        '    async def on_session_start(self, event):\n'
-        '        print("NOISY_PLUGIN_PRINT", flush=True)\n'
-        '        os.write(1, b"NOISY_PLUGIN_FD1\\n")\n',
-        encoding='utf-8',
-    )
-    env = {
-        **{name: value for name, value in os.environ.items() if not name.startswith('COVERAGE_')},
-        'XDG_CONFIG_HOME': str(xdg_config),
-    }
+async def _run_acp_stdio_handshake(
+    cwd: Path, *, extra_env: dict[str, str] | None = None
+) -> tuple[dict[str, object], dict[str, object], str]:
+    """Start `pax acp -m test` over stdio, run `initialize` + `session/new`, and return `(init, session, stderr)`."""
+    env = {name: value for name, value in os.environ.items() if not name.startswith('COVERAGE_')}
+    if extra_env:
+        env.update(extra_env)
     process = await asyncio.create_subprocess_exec(
         *(sys.executable, '-m', 'pydantic_ai_pax', 'acp', '-m', 'test'),
         stdin=asyncio.subprocess.PIPE,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
         env=env,
-        cwd=tmp_path,
+        cwd=cwd,
     )
     assert process.stdin is not None and process.stdout is not None and process.stderr is not None
 
@@ -497,14 +481,21 @@ async def test_pax_acp_passes_the_registry_auth_check_over_stdio(tmp_path: Path)
                 'clientCapabilities': REGISTRY_VALIDATOR_CAPABILITIES,
             },
         )
-        session = await call(2, 'session/new', {'cwd': str(tmp_path), 'mcpServers': []})
+        session = await call(2, 'session/new', {'cwd': str(cwd), 'mcpServers': []})
     finally:
         process.stdin.close()
         stderr_bytes = await process.stderr.read()
         await process.wait()
-    stderr_text = stderr_bytes.decode('utf-8', errors='replace')
-    assert 'NOISY_PLUGIN_PRINT' in stderr_text
-    assert 'NOISY_PLUGIN_FD1' in stderr_text
+    return initialized, session, stderr_bytes.decode('utf-8', errors='replace')
+
+
+@pytest.mark.subprocess(reason='stdout must carry nothing but the protocol, which only a real stdio peer shows')
+async def test_pax_acp_passes_the_registry_auth_check_over_stdio(tmp_path: Path) -> None:
+    """The ACP Registry's handshake, as its validator writes it: the first line on stdout must be the answer.
+
+    It needs an auth method of type `terminal` or `agent`; then a session opens in the folder sent.
+    """
+    initialized, session, _stderr = await _run_acp_stdio_handshake(tmp_path)
     assert initialized['agentInfo'] == {'name': 'pax', 'version': IsStr()}
     assert initialized['authMethods'] == [
         {
@@ -518,6 +509,30 @@ async def test_pax_acp_passes_the_registry_auth_check_over_stdio(tmp_path: Path)
             'type': 'terminal',
         }
     ]
+    assert session['sessionId'] == IsStr()
+
+
+@pytest.mark.skipif(sys.platform == 'win32', reason='POSIX fd redirection only')
+@pytest.mark.subprocess(reason='verifies real fd 1 and sys.stdout redirection for noisy plugins over stdio')
+async def test_pax_acp_redirects_noisy_plugin_stdout_to_stderr_over_stdio(tmp_path: Path) -> None:
+    """A noisy drop-in plugin writing to `print()` and fd 1 lands on stderr without corrupting ACP stdout."""
+    xdg_config = tmp_path / 'xdg'
+    plugins_dir = xdg_config / 'pydantic-ai-pax' / 'plugins'
+    plugins_dir.mkdir(parents=True)
+    (plugins_dir / 'noisy.py').write_text(
+        'import os\n'
+        'from pydantic_ai_pax.plugins import Plugin\n'
+        'class Noisy(Plugin):\n'
+        '    async def on_session_start(self, event):\n'
+        '        print("NOISY_PLUGIN_PRINT", flush=True)\n'
+        '        os.write(1, b"NOISY_PLUGIN_FD1\\n")\n',
+        encoding='utf-8',
+    )
+    _initialized, session, stderr_text = await _run_acp_stdio_handshake(
+        tmp_path, extra_env={'XDG_CONFIG_HOME': str(xdg_config)}
+    )
+    assert 'NOISY_PLUGIN_PRINT' in stderr_text
+    assert 'NOISY_PLUGIN_FD1' in stderr_text
     assert session['sessionId'] == IsStr()
 
 
