@@ -4478,3 +4478,28 @@ async def test_a_callable_description_is_resolved_once_per_step():
         (2, ['load_capability', 'refund_status']),
         (3, ['load_capability', 'refund_status']),
     ]
+
+
+async def test_deferred_group_holds_back_a_user_member_instructions_until_loaded():
+    """A `'user'`-authority member of a deferred group states its instructions only once the group is loaded."""
+
+    @dataclass
+    class UserNote(AbstractCapability[None]):
+        authority = 'user'  # pyright: ignore[reportAssignmentType]
+
+        def get_instructions(self) -> str:
+            return 'USER-MEMBER-INSTRUCTION'
+
+    seen: list[str] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        seen.append(repr(messages) + repr(info.instructions))
+        if len(seen) == 1:
+            return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'notes'})])
+        return ModelResponse(parts=[TextPart('ok')])
+
+    group = CombinedCapability[None]([UserNote()], id='notes', description='Notes group.', defer_loading=True)
+    await Agent(FunctionModel(respond), capabilities=[group]).run('hi')
+
+    assert 'USER-MEMBER-INSTRUCTION' not in seen[0]
+    assert 'USER-MEMBER-INSTRUCTION' in seen[1]

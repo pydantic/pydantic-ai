@@ -417,6 +417,9 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
         # Each source is judged on its own: `with_authority` lowers a container's children too. A container whose
         # subclass took `get_instructions` over decides what it says instead of its lowered children, whose toolsets'
         # instructions are still stated; below operator authority, what it says is a block of its own.
+        if self.defer_loading is True:
+            # A deferred group's members' instructions are delivered when the group is loaded.
+            return []
         children = [
             source
             for capability in self._ordered_instruction_sources()
