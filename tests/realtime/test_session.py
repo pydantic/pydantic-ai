@@ -13391,3 +13391,47 @@ async def test_agent_max_tool_concurrency_bounds_realtime_tool_calls(limited: bo
         events.cancel()
 
     assert peak == (2 if limited else 3)
+
+
+async def test_agent_max_tool_concurrency_frees_the_slot_while_a_realtime_approval_is_pending() -> None:
+    """A call waiting on its approval handler doesn't hold a `max_tool_concurrency` slot; it takes one again to run.
+
+    Not a VCR test: the claim is about which call holds the slot while a handler waits, which a recording can't schedule.
+    """
+    executed: list[str] = []
+    agent: Agent[None, str] = Agent(max_tool_concurrency=1)
+    answer: asyncio.Future[bool] = asyncio.get_running_loop().create_future()
+
+    @agent.tool_plain(requires_approval=True)
+    def transfer_funds() -> str:
+        executed.append('ran')
+        return 'transferred'
+
+    @agent.tool_plain
+    def look_up_balance() -> str:
+        return 'balance'
+
+    async def ask_a_person(ctx: RunContext[Any], requests: DeferredToolRequests) -> DeferredToolResults:
+        return DeferredToolResults(approvals={call.tool_call_id: await answer for call in requests.approvals})
+
+    conn = FakeRealtimeConnection(
+        [
+            ToolCall(tool_call_id='transfer', tool_name='transfer_funds', args='{}'),
+            ToolCall(tool_call_id='balance', tool_name='look_up_balance', args='{}'),
+            ResponseDone(),
+        ]
+    )
+    results: list[str] = []
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        async with agent.realtime(
+            FakeRealtimeModel(conn), capabilities=[HandleDeferredToolCalls(handler=ask_a_person)]
+        ).session() as session:
+            async for event in session:
+                if isinstance(event, FunctionToolResultEvent):
+                    results.append(event.part.tool_call_id)
+                    # The balance call ran with the only slot free while the transfer waited on its approval.
+                    if not answer.done():
+                        answer.set_result(True)
+
+    assert results == ['balance', 'transfer']
+    assert executed == ['ran']

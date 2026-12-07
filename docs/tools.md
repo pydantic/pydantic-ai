@@ -537,7 +537,8 @@ The limit applies across function and output tools, including tools routed throu
 [durable execution](durable_execution/overview.md) integration. An integer or
 [`ConcurrencyLimit`][pydantic_ai.ConcurrencyLimit] creates an independent limiter for every run;
 pass an [`AbstractConcurrencyLimiter`][pydantic_ai.AbstractConcurrencyLimiter] to deliberately
-share a limit across runs or agents.
+share a limit across runs or agents. A tool that calls other tools, such as [code mode](harness/code-mode.md)'s `run_code`, holds
+one slot for all of the calls it makes.
 
 [`Agent.parallel_tool_call_execution_mode()`][pydantic_ai.agent.AbstractAgent.parallel_tool_call_execution_mode]
 controls ordering separately. The numeric bound applies to both `'parallel'` and

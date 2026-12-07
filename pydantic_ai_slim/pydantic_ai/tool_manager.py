@@ -566,9 +566,11 @@ class ToolManager(Generic[AgentDepsT]):
         """Hold one of the run's `max_tool_concurrency` slots for a tool call while the returned context is open.
 
         Every executor of the run's tool calls (the agent graph and a realtime session) enters it around each call.
-        The limiter sees the call as `tool:<tool_name>`. Without a limit, the context does nothing.
+        The limiter sees the call as `tool:<tool_name>`, or `tool:unknown` for a name the model made up, so a waiting
+        span never carries arbitrary model output. Without a limit, the context does nothing.
         """
-        return get_concurrency_context(self._tool_concurrency_limiter, f'tool:{tool_name}')
+        source = f'tool:{tool_name}' if self.get_tool_def(tool_name) is not None else 'tool:unknown'
+        return get_concurrency_context(self._tool_concurrency_limiter, source)
 
     def is_sequential(self, call: ToolCallPart) -> bool:
         """Whether a tool call must run as a barrier (`sequential=True`), executing alone.

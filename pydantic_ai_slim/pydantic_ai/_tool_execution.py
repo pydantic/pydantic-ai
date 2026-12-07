@@ -796,7 +796,8 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
             for event in self._record_output_part(call, part, args_valid=None):
                 yield event
         else:
-            r = await self._run_output_tool_call(call)
+            async with self.tool_manager.acquire_tool_call_capacity(call.tool_name):
+                r = await self._run_output_tool_call(call)
             if r.raise_exc is not None:
                 self.ctx.state.output_retries_used += self.output_retries_increment
                 self.ctx.state.check_incomplete_tool_call()  # pragma: lax no cover

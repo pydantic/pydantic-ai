@@ -228,6 +228,40 @@ async def test_max_tool_concurrency_counts_output_tools(max_concurrent: int | No
     assert peak == expected_peak
 
 
+@pytest.mark.parametrize('end_strategy', ['early', 'graceful'])
+async def test_max_tool_concurrency_slot_sources(end_strategy: EndStrategy) -> None:
+    """Output tools take a slot under every end strategy, and a made-up tool name reaches the limiter as `tool:unknown`.
+
+    Not a VCR test: it records what a limiter is asked for, which a recording doesn't exercise.
+    """
+    sources: list[str] = []
+
+    class RecordingLimiter(ConcurrencyLimiter):
+        async def acquire(self, source: str) -> None:
+            sources.append(source)
+            await super().acquire(source)
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('made_up_tool')])
+        return ModelResponse(parts=[ToolCallPart('finish', {'value': 1})])
+
+    async def finish(value: int) -> int:
+        return value
+
+    agent = Agent(
+        FunctionModel(model),
+        output_type=ToolOutput(finish, name='finish'),
+        end_strategy=end_strategy,
+        max_tool_concurrency=RecordingLimiter(1),
+    )
+
+    result = await agent.run('run tools')
+
+    assert result.output == 1
+    assert sources == ['tool:unknown', 'tool:finish']
+
+
 async def test_max_tool_concurrency_queue_limit_fails_the_run() -> None:
     """A `ConcurrencyLimit` whose queue is full fails the run with `ConcurrencyLimitExceeded` from the tool call.
 
