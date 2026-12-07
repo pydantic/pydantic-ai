@@ -59,6 +59,10 @@ Search persisted conversation history: earlier turns of this conversation \
 (including messages that context compaction dropped from the live context) and \
 past runs reachable under the configured scope.
 
+When the conversation is compacted, older messages are replaced by a summary in \
+the active context, but the persisted step history keeps the originals. Use this \
+tool to find specific details the live context no longer carries.
+
 """
 
 _DESCRIPTION_WHEN = """\
@@ -74,10 +78,6 @@ When NOT to use:
 SEARCH_HISTORY_DESCRIPTION = (
     _DESCRIPTION_INTRO
     + """\
-When the conversation is compacted, older messages are replaced by a summary in \
-the active context, but the persisted step history keeps the originals. Use this \
-tool to find specific details the live context no longer carries.
-
 Results are ranked by relevance using BM25 -- rare terms and exact matches \
 score higher. Multi-word queries search each word independently. Each result \
 names the run it came from; pass `run_id` to search only one run, e.g. a run a \

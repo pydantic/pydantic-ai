@@ -84,8 +84,8 @@ class ConversationSearch(AbstractCapability[AgentDepsT]):
     Search is conversation-scoped by default (see `scope`), so reaching a past run
     requires both runs to share a `conversation_id`. A run inherits the id from
     `message_history`, so threading history through follow-up runs keeps them in one
-    conversation. History a run inherits is indexed under the run that first
-    persisted it, except a request a later run adds an instruction change to, which is
+    conversation. Over a `HistorySource`, history a run inherits is indexed under the
+    run that first persisted it, except a request a later run adds an instruction change to, which is
     indexed again with that change.
 
     `StepPersistence` snapshots each step boundary before the next compaction runs, so
@@ -126,10 +126,11 @@ class ConversationSearch(AbstractCapability[AgentDepsT]):
 
     bm25_k1: float = DEFAULT_BM25_K1
     """BM25 term-frequency saturation, non-negative. This capability's default; Lucene's
-    `BM25Similarity` uses `1.2`."""
+    `BM25Similarity` uses `1.2`. Applies to a `HistorySource` only."""
 
     bm25_b: float = DEFAULT_BM25_B
-    """BM25 length-normalization, between `0.0` and `1.0` (Lucene/Elasticsearch default)."""
+    """BM25 length-normalization, between `0.0` and `1.0` (Lucene/Elasticsearch default).
+    Applies to a `HistorySource` only."""
 
     add_instructions: bool = True
     """Emit a short instruction telling the model the recall tool exists."""
@@ -140,7 +141,7 @@ class ConversationSearch(AbstractCapability[AgentDepsT]):
 
     Ranking runs on the event loop, so this bounds how long one search can hold it. When the
     corpus is larger, older messages are not searched and the tool result says so. Raise it
-    to search further back at the cost of slower searches.
+    to search further back at the cost of slower searches. Applies to a `HistorySource` only.
     """
 
     id: str | None = 'conversation_search'

@@ -171,6 +171,8 @@ User: first\
                 """\
 Search persisted conversation history: earlier turns of this conversation (including messages that context compaction dropped from the live context) and past runs reachable under the configured scope.
 
+When the conversation is compacted, older messages are replaced by a summary in the active context, but the persisted step history keeps the originals. Use this tool to find specific details the live context no longer carries.
+
 Results are ordered by relevance. A result may name the run it came from; pass `run_id` to search only one run, e.g. a run a compaction receipt references as its full transcript.
 
 When to use:
