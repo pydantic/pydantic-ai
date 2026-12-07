@@ -28,8 +28,10 @@ class TestSummarizingCompaction:
             model=TestModel(custom_output_text='summary of both prompts'),
         )
 
-        # Only the standing system prompt goes ahead of a summary: it summarizes both prompts and the answers.
-        [summary] = result
+        # Only the standing system prompt goes ahead of a summary: it summarizes both prompts and the first answer.
+        # Compacting between turns keeps the last response, as the run that continues the history would.
+        summary, kept = result
+        assert isinstance(kept, ModelResponse) and kept.parts == [TextPart('last answer')]
         assert isinstance(summary, ModelRequest) and summary.run_id is None
         assert summary.timestamp is not None
         assert summary.parts == [
