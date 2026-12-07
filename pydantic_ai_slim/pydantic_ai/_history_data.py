@@ -2,12 +2,14 @@
 
 from __future__ import annotations as _annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import Literal
 
 from ._capability_parts import effective_authority
-from ._framing import DataTag, RegisteredTag, wrap as _wrap
+from ._framing import DataTag, RegisteredTag, neutralize_tags, wrap as _wrap
+from .exceptions import UserError
 from .messages import (
+    Authority,
     CapabilityPart,
     CompactionPart,
     ModelMessage,
@@ -39,6 +41,10 @@ HISTORY_AS_DATA_NOTE = (
 )
 """What to tell a model that reads a conversation rendered by [`render_history_as_data`][pydantic_ai.framing.render_history_as_data], in its instructions."""
 
+PartDescriber = Callable[[ModelRequestPart | ModelResponsePart], tuple[str, Authority, Mapping[str, str | None]] | None]
+"""A relabeling of a part: its `(role, authority, attributes)`, or `None` to keep the default."""
+
+_AUTHORITY_RANK: dict[str, int] = {'none': 0, 'user': 1, 'operator': 2}
 _ELISION = 'earlier conversation left out'
 _TRUNCATION = ' [cut]'
 
@@ -52,6 +58,7 @@ def render_history_as_data(
     include_system: bool = False,
     include: Callable[[ModelRequestPart | ModelResponsePart], bool] | None = None,
     part_max_chars: int | None = None,
+    describe: PartDescriber | None = None,
 ) -> str:
     """Render a conversation as data for another model to read, one escaped element per part.
 
@@ -74,8 +81,21 @@ def render_history_as_data(
         include: Called with each part the reader would otherwise be shown; return `False` to leave it out.
         part_max_chars: The most characters of one part's text to include, cut after escaping with a marker, or `None`
             for all of it. Bounds each element, as `max_chars` bounds the whole.
+        describe: Called with each part the reader is shown, to relabel it: return `(role, authority, attributes)`, or
+            `None` to keep the default. The `attributes` are added to the element's. A harness uses it to say that a
+            user-channel part it added is its own data, at authority `'none'`. It can only lower: the `authority` is
+            clamped to the lower of the one returned and the part's own (`effective_authority`), and a `role` of
+            `'system'` or `'operator'` raises a `UserError` naming the part, since nothing can make a part look more
+            authoritative than it is.
     """
-    elements = _elements(messages, tag, include_system=include_system, include=include, part_max_chars=part_max_chars)
+    elements = _elements(
+        messages,
+        tag,
+        include_system=include_system,
+        include=include,
+        part_max_chars=part_max_chars,
+        describe=describe,
+    )
     if max_chars is None:
         return '\n'.join(elements)
     return _clamped(elements, _wrap(tag, '', role='elided', note=_ELISION), max_chars, keep=keep)
@@ -88,6 +108,7 @@ def _elements(
     include_system: bool,
     include: Callable[[ModelRequestPart | ModelResponsePart], bool] | None,
     part_max_chars: int | None,
+    describe: PartDescriber | None,
 ) -> list[str]:
     elements: list[str] = []
     step = 0
@@ -95,7 +116,7 @@ def _elements(
         if isinstance(message, ModelResponse):
             step += 1
         for part in message.parts:
-            element = _element(part, tag, step, include_system, include, part_max_chars)
+            element = _element(part, tag, step, include_system, include, part_max_chars, describe)
             if element is not None:
                 elements.append(element)
     return elements
@@ -108,15 +129,17 @@ def _element(
     include_system: bool,
     include: Callable[[ModelRequestPart | ModelResponsePart], bool] | None,
     part_max_chars: int | None,
+    describe: PartDescriber | None,
 ) -> str | None:
     """The element for `part`, or `None` when the reader isn't shown it."""
     if include is not None and not include(part):
         return None
     if (described := _describe(part, include_system=include_system)) is None:
         return None
-    role, text, attributes = described
-    if part_max_chars is not None and len(text) > part_max_chars:
-        text = text[:part_max_chars] + _TRUNCATION
+    role, text, attributes = _relabeled(part, described, describe)
+    if part_max_chars is not None:
+        # Escape before cutting, so the cap bounds what the reader receives. A cut inside `&lt;` leaves no `<`.
+        text = _cut(neutralize_tags(text), part_max_chars)
     return _wrap(tag, text, role=role, step=str(step), **attributes)
 
 
@@ -262,3 +285,27 @@ def _describe_capability(
     if base['authority'] == 'operator':
         return ('system', text, base) if include_system else None
     return 'data', text, {**base, 'kind': part.kind}
+
+
+def _cut(text: str, max_chars: int) -> str:
+    return text if len(text) <= max_chars else text[:max_chars] + _TRUNCATION
+
+
+def _relabeled(
+    part: ModelRequestPart | ModelResponsePart,
+    described: tuple[str, str, dict[str, str | None]],
+    describe: PartDescriber | None,
+) -> tuple[str, str, dict[str, str | None]]:
+    """`described`, relabeled by `describe` when it returns a label, which can only lower the part's authority."""
+    role, text, attributes = described
+    if describe is None or (label := describe(part)) is None:
+        return described
+    new_role, new_authority, extra = label
+    if new_role in ('system', 'operator'):
+        raise UserError(
+            f"`describe` gave a {type(part).__name__} the role {new_role!r}, which speaks in the application's voice: "
+            'a part can be relabeled to a lower authority, never a higher one.'
+        )
+    own = effective_authority(part)  # pyright: ignore[reportArgumentType]
+    authority = new_authority if _AUTHORITY_RANK[new_authority] <= _AUTHORITY_RANK[own] else own
+    return new_role, text, {**attributes, 'authority': authority, **extra}

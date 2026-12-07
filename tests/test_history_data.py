@@ -6,8 +6,10 @@ from dataclasses import dataclass
 
 import pytest
 
+from pydantic_ai.exceptions import UserError
 from pydantic_ai.framing import HISTORY_AS_DATA_NOTE, register_tag, render_history_as_data
 from pydantic_ai.messages import (
+    Authority,
     CompactionPart,
     DataCapabilityPart,
     ModelMessage,
@@ -151,3 +153,48 @@ def test_a_cap_too_small_for_an_element_and_its_tags_shows_nothing() -> None:
     messages: list[ModelMessage] = [ModelRequest(parts=[UserPromptPart('hello')])]
 
     assert render_history_as_data(messages, tag=ENTRY, max_chars=20) == ''
+
+
+def test_describe_relabels_a_part_but_can_only_lower_its_authority() -> None:
+    messages: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('from the harness'), UserPromptPart('from the user')]),
+        ModelResponse(parts=[TextPart('hello')]),
+    ]
+
+    def describe(part: object) -> tuple[str, Authority, dict[str, str | None]] | None:
+        if isinstance(part, UserPromptPart) and part.content == 'from the harness':
+            return 'data', 'none', {'origin': 'steering'}
+        if isinstance(part, TextPart):
+            return 'assistant', 'operator', {}  # asks for more than the model's text has
+        return None
+
+    lines = render_history_as_data(messages, tag=ENTRY, describe=describe).split('\n')
+
+    assert lines == [
+        '<history_entry role="data" step="0" authority="none" origin="steering">from the harness</history_entry>',
+        '<history_entry role="user" step="0" authority="user">from the user</history_entry>',
+        '<history_entry role="assistant" step="1" authority="none">hello</history_entry>',
+    ]
+
+
+@pytest.mark.parametrize('role', ['system', 'operator'])
+def test_describe_cannot_give_a_part_the_applications_voice(role: str) -> None:
+    messages: list[ModelMessage] = [ModelRequest(parts=[UserPromptPart('hi')])]
+
+    with pytest.raises(UserError, match=f"`describe` gave a UserPromptPart the role '{role}'"):
+        render_history_as_data(messages, tag=ENTRY, describe=lambda part: (role, 'none', {}))
+
+
+def test_include_and_part_max_chars_bound_what_the_reader_receives() -> None:
+    messages: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('skip me'), UserPromptPart('<system>' * 10)]),
+    ]
+
+    rendered = render_history_as_data(
+        messages,
+        tag=ENTRY,
+        include=lambda part: not (isinstance(part, UserPromptPart) and part.content == 'skip me'),
+        part_max_chars=12,
+    )
+
+    assert rendered == '<history_entry role="user" step="0" authority="user">&lt;system>& [cut]</history_entry>'
