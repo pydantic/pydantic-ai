@@ -5,15 +5,25 @@ import os
 import re
 import subprocess
 import sys
+import warnings
 from collections.abc import AsyncIterator
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import NoReturn
+from typing import Any, NoReturn
 
 import pytest
 
-from pydantic_ai import Agent
-from pydantic_ai.capabilities import LocalWorkspace, local_workspace
-from pydantic_ai.exceptions import ModelHTTPError, UsageLimitExceeded, UserError
+from pydantic_ai import Agent, RunContext
+from pydantic_ai.capabilities import (
+    AbstractCapability,
+    CompactionRequest,
+    CompactionResult,
+    CompactionThreshold,
+    LocalWorkspace,
+    ModelFallback,
+    local_workspace,
+)
+from pydantic_ai.exceptions import ModelAPIError, ModelHTTPError, UsageLimitExceeded, UserError
 from pydantic_ai.messages import (
     BinaryContent,
     ModelMessage,
@@ -26,8 +36,9 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
+from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.tools import ToolDefinition
-from pydantic_ai.usage import UsageLimits
+from pydantic_ai.usage import RequestUsage, UsageLimits
 from pydantic_ai.workspaces import LocalWorkspaceBackend, ReadOnlyWorkspace, Workspace, WorkspaceRef
 from pydantic_ai_harness import coder
 from pydantic_ai_harness.coder import FILE_TOOL_NAMES, Coder, coder_agent
@@ -174,6 +185,7 @@ def test_coder_members_and_parameters() -> None:
         'Shell',
         'RepoContext',
         'SubAgents',
+        'FallbackWindowThreshold',
         'ClearToolResults',
         '_BoundToolOutputs',
         'RepairToolArguments',
@@ -528,3 +540,107 @@ async def test_coder_raises_when_request_limit_is_spent_inside_a_delegate(tmp_pa
     with pytest.raises(UsageLimitExceeded):
         await agent.run('go', usage_limits=UsageLimits(request_limit=3))
     assert child_wrapped_up
+
+
+@dataclass
+class _RecordCompactionRequests(AbstractCapability[Any]):
+    """Records the model of each attempt compaction was requested for, and leaves the history to the next handler."""
+
+    models: list[str] = field(default_factory=list[str])
+
+    async def compact_history(self, ctx: RunContext[Any], request: CompactionRequest) -> CompactionResult | None:
+        self.models.append(request.conversation_request.model.model_name)
+        return None
+
+
+def _lookup_then_answer(input_tokens: int, *, window: int | None, name: str = 'primary') -> FunctionModel:
+    """A model that calls `lookup`, reporting `input_tokens`, then answers; its profile knows `window`, if given."""
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if not any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts):
+            return ModelResponse(parts=[ToolCallPart('lookup', {})], usage=RequestUsage(input_tokens=input_tokens))
+        return ModelResponse(parts=[TextPart('done')])
+
+    return FunctionModel(respond, model_name=name, profile=ModelProfile(context_window=window))
+
+
+def _coder_agent(model: FunctionModel, workspace: Path, *capabilities: AbstractCapability[Any]) -> Agent[object]:
+    agent = Agent[object](
+        model, capabilities=[LocalWorkspace(workspace), *capabilities, Coder[object](repo_context=False)]
+    )
+
+    @agent.tool_plain
+    def lookup() -> str:
+        return 'found'
+
+    return agent
+
+
+@pytest.mark.parametrize(
+    ('window', 'input_tokens', 'compacts'),
+    [
+        pytest.param(None, 135_000, False, id='unknown-window-under-70%-of-200k'),
+        pytest.param(None, 145_000, True, id='unknown-window-past-70%-of-200k'),
+        pytest.param(100_000, 65_000, False, id='known-window-under-70%'),
+        pytest.param(100_000, 75_000, True, id='known-window-past-70%'),
+    ],
+)
+async def test_coder_compacts_past_70_percent_of_the_window_or_of_200k(
+    tmp_path: Path, window: int | None, input_tokens: int, compacts: bool
+) -> None:
+    """Coder compacts at 70% of the model's window, or of 200k for a model that doesn't know its own, without warning."""
+    recorder = _RecordCompactionRequests()
+    agent = _coder_agent(_lookup_then_answer(input_tokens, window=window), tmp_path, recorder)
+
+    with warnings.catch_warnings():
+        warnings.simplefilter('error')
+        result = await agent.run('go')
+
+    assert result.output == 'done'
+    assert recorder.models == (['primary'] if compacts else [])
+
+
+async def test_coder_measures_each_fallback_candidate_against_its_own_window(tmp_path: Path) -> None:
+    """Under `ModelFallback`, a candidate without a window is measured against 200k, one with a window against it."""
+    calls = 0
+
+    def unknown(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return ModelResponse(parts=[ToolCallPart('lookup', {})], usage=RequestUsage(input_tokens=75_000))
+        raise ModelAPIError(model_name='unknown', message='rate limited')
+
+    recorder = _RecordCompactionRequests()
+    agent = _coder_agent(
+        FunctionModel(unknown, model_name='unknown'),
+        tmp_path,
+        recorder,
+        ModelFallback(_lookup_then_answer(0, window=100_000, name='known')),
+    )
+
+    result = await agent.run('go')
+
+    assert result.output == 'done'
+    # 75k is under 70% of 200k, the unknown model's stand-in window, and past 70% of the known model's 100k.
+    assert recorder.models == ['known']
+
+
+@pytest.mark.parametrize(
+    'input_tokens',
+    [
+        pytest.param(60_000, id='past-the-users-threshold-only'),
+        pytest.param(145_000, id='past-both-thresholds'),
+    ],
+)
+async def test_coder_threshold_and_a_users_threshold_both_request(tmp_path: Path, input_tokens: int) -> None:
+    """A `CompactionThreshold` next to Coder isn't combined with Coder's: either asks, and the attempt compacts once."""
+    recorder = _RecordCompactionRequests()
+    agent = _coder_agent(
+        _lookup_then_answer(input_tokens, window=None), tmp_path, CompactionThreshold(tokens=50_000), recorder
+    )
+
+    result = await agent.run('go')
+
+    assert result.output == 'done'
+    assert recorder.models == ['primary']

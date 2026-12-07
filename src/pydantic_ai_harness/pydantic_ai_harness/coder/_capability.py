@@ -8,7 +8,7 @@ from dataclasses import KW_ONLY, dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeVar, get_args
 
-from pydantic_ai.capabilities import AbstractCapability, CombinedCapability, CompactionThreshold, ValidatedToolArgs
+from pydantic_ai.capabilities import AbstractCapability, CombinedCapability, ValidatedToolArgs
 from pydantic_ai.exceptions import ModelRetry, ToolFailed, UnexpectedModelBehavior
 from pydantic_ai.messages import InstructionPart, ToolCallPart
 from pydantic_ai.models.fallback import FallbackModel
@@ -23,6 +23,7 @@ from pydantic_ai_harness.coder._instructions import (
     model_specific_instructions,
 )
 from pydantic_ai_harness.compaction import ClearToolResults
+from pydantic_ai_harness.compaction._fallback_window import FallbackWindowThreshold
 from pydantic_ai_harness.detect_loops import DetectLoops
 from pydantic_ai_harness.file_system import FileSystem
 from pydantic_ai_harness.repair_tool_arguments import RepairToolArguments
@@ -390,7 +391,8 @@ class Coder(CombinedCapability[AgentDepsT]):
             if delegation.dynamic_agents is not None:
                 tool_names.add(CREATE_AGENT_TOOL_NAME)
         capabilities += [
-            CompactionThreshold(fraction=0.7),
+            # 200k stands in for the window of a model that doesn't know its own, so Coder still compacts there.
+            FallbackWindowThreshold(fraction=0.7),
             ClearToolResults[AgentDepsT](),
             _BoundToolOutputs[AgentDepsT](
                 id='coder_tool_output_limits',

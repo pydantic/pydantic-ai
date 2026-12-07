@@ -56,9 +56,6 @@ from pydantic_ai_pax.runtime.session import Session, SessionStepStore, step_stor
 from pydantic_ai_pax.runtime.sessions import Sessions
 from tests.function_model_prefix import COMPACTION_REWRITES_HISTORY
 
-# Coder compacts past a share of the context window, which the test models don't know, so it warns.
-pytestmark = pytest.mark.filterwarnings('ignore:`CompactionThreshold` measures a `fraction`:UserWarning')
-
 
 def _init_repo(path: Path) -> Path:
     (path / '.git').mkdir(parents=True)

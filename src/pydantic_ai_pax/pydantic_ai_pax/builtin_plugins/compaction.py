@@ -45,6 +45,7 @@ from pydantic_ai_harness.compaction import (
     estimate_context_tokens,
     estimate_message_tokens,
 )
+from pydantic_ai_harness.compaction._fallback_window import FallbackWindowThreshold
 from pydantic_ai_pax.commands import Command
 from pydantic_ai_pax.models.decision_model import decision_model
 from pydantic_ai_pax.plugins import Conversation, ConversationChanged, Plugin, PluginHost, SessionEnd, TurnEnd
@@ -341,11 +342,16 @@ def build_chain(
     )
 
 
-def build_threshold(config: CompactionSettings) -> CompactionThreshold:
-    """Request compaction at `threshold_tokens` when set, else at `threshold` of the window."""
+def build_threshold(config: CompactionSettings) -> CompactionThreshold | FallbackWindowThreshold:
+    """Request compaction at `threshold_tokens` when set, else at `threshold` of the window.
+
+    The window is `context_window` when set, else the model's, or 200k for a model that doesn't know its own.
+    """
     if config.threshold_tokens is not None:
         return CompactionThreshold(tokens=config.threshold_tokens)
-    return CompactionThreshold(fraction=config.threshold, context_window=config.context_window)
+    if config.context_window is not None:
+        return CompactionThreshold(fraction=config.threshold, context_window=config.context_window)
+    return FallbackWindowThreshold(fraction=config.threshold)
 
 
 @dataclass
