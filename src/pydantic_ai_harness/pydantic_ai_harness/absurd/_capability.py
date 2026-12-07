@@ -26,9 +26,9 @@ from pydantic_ai.durable_exec import (
     JSON_CODEC,
     BaseDurabilityCapability,
     DurabilityEngineSpec,
+    UnitRunner,
     conversation_id_from_run_id,
 )
-from pydantic_ai.durable_exec._base import UnitRunner
 from pydantic_ai.external_events import external_event_scope
 from pydantic_ai.models import Model
 from pydantic_ai.run import AgentRunResult
@@ -127,6 +127,9 @@ class AbsurdDurability(BaseDurabilityCapability[AgentDepsT]):
         # Only called in the durable context, which guarantees a task.
         assert task_ctx is not None
         await task_ctx.sleep_for(scoped_step_name(f'{self.name}__sleep'), max(seconds, 0))
+
+    async def can_scope_concurrent_units(self) -> bool:
+        return True
 
     async def dispatch_concurrent_unit(self, ctx: RunContext[AgentDepsT], key: str) -> UnitRunner:
         """Scope the steps the unit uses under `key`, so they're numbered apart from other concurrent work's."""

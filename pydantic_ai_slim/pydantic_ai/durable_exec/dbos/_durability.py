@@ -164,7 +164,8 @@ class DBOSDurability(BaseDurabilityCapability[AgentDepsT]):
             parallel_execution_mode: Tool-call execution mode applied for the duration
                 of every run. Defaults to `'parallel_ordered_events'` so events
                 replay deterministically. Set to `'sequential'` for strict ordering.
-                A tool call that can run alongside others runs in a workflow of its own.
+                A run with a workspace runs each tool call that runs alongside others in a workflow of
+                its own.
             register_legacy_workflows: Register the workflow names used by the deprecated
                 `DBOSAgent` so in-flight wrapper-era workflows can recover during migration.
         """
@@ -482,11 +483,17 @@ class DBOSDurability(BaseDurabilityCapability[AgentDepsT]):
 
     # --- Capability hooks ---
 
+    def _isolates_tool_calls(self, ctx: RunContext[AgentDepsT]) -> bool:
+        # Only where a tool's steps are known to interleave with another's: workspace calls are steps. Other parallel
+        # tools keep running in the run's workflow, as documented.
+        return ctx.workspace.attached
+
     async def prepare_tools(self, ctx: RunContext[AgentDepsT], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
         """In a workflow recorded before units, with a workspace and child-workflow tools, run other tools alone.
 
         DBOS numbers steps as they start, so steps from concurrent tools could replay into the wrong call.
         """
+        tool_defs = await super().prepare_tools(ctx, tool_defs)
         if not (self._child_workflow_toolsets and self.in_durable_context and ctx.workspace.attached):
             return tool_defs
         if await self._units_patched():

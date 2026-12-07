@@ -21,9 +21,9 @@ from pydantic_ai.capabilities import WrapRunHandler
 from pydantic_ai.durable_exec import (
     BaseDurabilityCapability,
     DurabilityEngineSpec,
+    UnitRunner,
     conversation_id_from_run_id,
 )
-from pydantic_ai.durable_exec._base import UnitRunner
 from pydantic_ai.external_events import external_event_scope
 from pydantic_ai.models import Model
 from pydantic_ai.run import AgentRunResult
@@ -122,6 +122,9 @@ class PGTaskDurability(BaseDurabilityCapability[AgentDepsT]):
         assert steps is not None
         # pgtask rejects a negative delay.
         await steps.sleep_for(f'{self.name}__sleep', max(seconds, 0))
+
+    async def can_scope_concurrent_units(self) -> bool:
+        return True
 
     async def dispatch_concurrent_unit(self, ctx: RunContext[AgentDepsT], key: str) -> UnitRunner:
         """Scope the steps the unit uses under `key`, so they're numbered apart from other concurrent work's."""

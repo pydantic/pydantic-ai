@@ -255,25 +255,22 @@ async def test_recovery_during_a_wait_in_workflow_code(dbos: DBOS, dbos_config: 
     handle: WorkflowHandleAsync[str] = await DBOS.retrieve_workflow_async(workflow_id)
     assert await handle.get_result(polling_interval_sec=0.01) == 'done'
 
-    # Each tool call recorded its steps in a workflow of its own, and its result at a step of the run's reserved in
-    # call order.
+    # The background call recorded its steps in a workflow of its own, and its result at a step of the run's
+    # reserved before the tools started; the foreground call's steps are the run's own.
     steps = [step['function_name'] for step in await DBOS.list_workflow_steps_async(workflow_id)]
-    assert steps[:4] == [
+    assert steps[:5] == [
         'background_tools_dbos__model.request',
         'DBOS.patch-pydantic_ai:concurrent_units',
         'background_tools_dbos__concurrent_unit',
-        'background_tools_dbos__concurrent_unit',
+        'prepare',
+        'DBOS.sleep',
     ]
     # The background result comes with the foreground one or in a request of its own, after the recovery point.
-    assert set(steps[4:]) == {'background_tools_dbos__model.request'}
+    assert set(steps[5:]) == {'background_tools_dbos__model.request'}
     tool_workflows = {w.workflow_id.rsplit('-', 1)[1]: w.workflow_id for w in await DBOS.list_workflows_async()}
     assert [s['function_name'] for s in await DBOS.list_workflow_steps_async(tool_workflows['research'])] == [
         'search',
         'summarize',
-    ]
-    assert [s['function_name'] for s in await DBOS.list_workflow_steps_async(tool_workflows['pause'])] == [
-        'prepare',
-        'DBOS.sleep',
     ]
 
 

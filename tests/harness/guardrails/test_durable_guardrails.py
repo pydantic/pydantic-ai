@@ -167,6 +167,53 @@ async def test_dbos_replays_the_recorded_verdicts(dbos: DBOS) -> None:
     assert _calls == ['input', 'args', 'result', 'output'], 'the replay called the guards again'
 
 
+_parallel_guards: list[str] = []
+
+
+async def _allow(prompt: str) -> GuardrailResult:
+    _parallel_guards.append('allow')
+    return GuardrailResult.allow()
+
+
+async def _refuse(prompt: str) -> GuardrailResult:
+    _parallel_guards.append('refuse')
+    return GuardrailResult.block('not this one')
+
+
+_parallel_guards_agent: Agent[None, str] = Agent(
+    FunctionModel(_respond),
+    name='parallel_input_guards',
+    deps_type=type(None),
+    capabilities=[
+        InputGuardrail(guard=_allow, parallel=True, id='first'),
+        InputGuardrail(guard=_refuse, parallel=True, id='second'),
+        DBOSDurability[None](),
+    ],
+)
+
+
+@DBOS.workflow(name='parallel_input_guards')
+async def _parallel_guards_workflow() -> str:
+    return (await _parallel_guards_agent.run('go')).output
+
+
+async def test_dbos_parallel_input_guards_each_run_in_a_unit_of_their_own(dbos: DBOS) -> None:
+    """Each parallel guard runs in a workflow of its own, so the second one's block isn't lost to the first one's."""
+    _parallel_guards.clear()
+    workflow_id = str(uuid.uuid4())
+    with SetWorkflowID(workflow_id):
+        assert await _parallel_guards_workflow() == 'not this one'
+    assert sorted(_parallel_guards) == ['allow', 'refuse']
+    units = [w for w in await DBOS.list_workflows_async() if w.workflow_id.startswith(f'{workflow_id}-input-guard-')]
+    assert len(units) == 2
+
+    # Recovery replays each guard's recorded verdict without calling it again.
+    steps = await dbos.list_workflow_steps_async(workflow_id)
+    handle = await DBOS.fork_workflow_async(workflow_id, len(steps) + 1)
+    assert await handle.get_result(polling_interval_sec=0.01) == 'not this one'
+    assert sorted(_parallel_guards) == ['allow', 'refuse']
+
+
 @pytest.mark.parametrize(
     'capability',
     [InputGuardrail(guard=_input_guard), OutputGuardrail(guard=_output_guard), ToolGuardrail(guard=_args_guard)],

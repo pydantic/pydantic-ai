@@ -40,7 +40,7 @@ from pydantic_ai.messages import (
 from pydantic_ai.models import Model
 from pydantic_ai.tools import AgentDepsT
 from pydantic_ai.toolsets.abstract import SchemaValidatorProt, ToolsetTool
-from pydantic_ai.usage import UsageLimits
+from pydantic_ai.usage import RunUsage, UsageLimits
 from pydantic_ai_harness.deny_unanswered._capability import find_deny_unanswered
 
 try:
@@ -940,7 +940,7 @@ class DynamicWorkflowToolset(AbstractToolset[AgentDepsT]):
         if self._call_count >= self.max_agent_calls:
             raise _BudgetExhaustedError(self.max_agent_calls)
         self._call_count += 1
-        dispatch_key = f'{ctx.run_id}-{ctx.run_step}-{ctx.tool_call_id}-{self._call_count}'
+        dispatch_key = f'sub-agent-{ctx.run_id}-{ctx.run_step}-{ctx.tool_call_id}-{self._call_count}'
         agent = self._by_name[agent_name].agent
         # Also suspension-free: concurrent dispatches join the batch in dispatch order.
         branch = branches.submit(agent, partial(self._run_recorded, agent_name, task, ctx)) if branches else None
@@ -949,11 +949,19 @@ class DynamicWorkflowToolset(AbstractToolset[AgentDepsT]):
             if 'error' in recorded:
                 raise RuntimeError(recorded['error'])
             return recorded['output']
-        run = partial(self._run_sub_agent, agent_name, task, ctx)
         if (durability := BaseDurabilityCapability.from_agent(agent)) is None:
-            return await run()
+            return await self._run_sub_agent(agent_name, task, ctx)
+
+        async def run() -> tuple[Any, RunUsage | None]:
+            # Forwarded usage is recorded with the unit's result, so a replay of the unit charges it too.
+            usage = RunUsage() if self.forward_usage else None
+            return await self._run_sub_agent(agent_name, task, ctx, usage=usage), usage
+
         # Dispatched in dispatch order, before the call first waits, so concurrent calls' units keep their results.
-        return await (await durability.dispatch_concurrent_unit(ctx, dispatch_key))(run)
+        output, usage = await (await durability.dispatch_concurrent_unit(ctx, dispatch_key))(run)
+        if usage is not None:
+            ctx.usage.incr(usage)
+        return output
 
     async def _run_recorded(self, agent_name: str, task: str, ctx: RunContext[AgentDepsT]) -> dict[str, Any]:
         """Run one sub-agent with its failure carried as data, so its branch records it rather than failing."""
@@ -962,8 +970,13 @@ class DynamicWorkflowToolset(AbstractToolset[AgentDepsT]):
         except RuntimeError as exc:
             return {'error': str(exc)}
 
-    async def _run_sub_agent(self, agent_name: str, task: str, ctx: RunContext[AgentDepsT]) -> Any:
-        """Run one sub-agent and return its output as JSON-compatible data."""
+    async def _run_sub_agent(
+        self, agent_name: str, task: str, ctx: RunContext[AgentDepsT], *, usage: RunUsage | None = None
+    ) -> Any:
+        """Run one sub-agent and return its output as JSON-compatible data.
+
+        With `usage`, forwarded usage goes there instead of to the parent's, which the caller then charges.
+        """
         # `ctx.model` is an `AbstractModel`; only a request-response `Model` can drive a sub-agent
         # run. A realtime run's model isn't one, so fall back to the sub-agent's own default rather
         # than forwarding a model it cannot run with. Bind to a local, then `cast` to recover
@@ -983,7 +996,7 @@ class DynamicWorkflowToolset(AbstractToolset[AgentDepsT]):
                 task,
                 deps=ctx.deps,
                 model=inherited_model,
-                usage=ctx.usage if self.forward_usage else None,
+                usage=usage if usage is not None else ctx.usage if self.forward_usage else None,
                 usage_limits=usage_limits,
                 capabilities=[serving_model, *([deny] if deny is not None else [])],
             )

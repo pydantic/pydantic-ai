@@ -63,7 +63,8 @@ async def units_patched() -> bool:
     if workflow_id in _running_units:
         return True
     if (probe := _units_patched.get(workflow_id)) is not None:
-        return await probe
+        # Shielded, so a waiter that's cancelled doesn't cancel the probe other runs share.
+        return await asyncio.shield(probe)
     probe = _units_patched[workflow_id] = asyncio.get_running_loop().create_future()
     try:
         patched = await DBOS.patch_async(CONCURRENT_UNITS_PATCH)

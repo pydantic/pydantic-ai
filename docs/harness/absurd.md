@@ -229,9 +229,9 @@ step names, so let in-flight tasks finish on the previous version before deployi
 ## Parallel execution
 
 Tool calls run sequentially by default. Pass `parallel_execution_mode='parallel_ordered_events'` to
-run them concurrently; plain `'parallel'` is not supported. Each tool call then names its steps after the call, run step and
-run (`<step>@<run>-<run step>-<execution>-<tool call>`), so concurrent calls' steps are numbered apart
-and replay to their own checkpoints whatever order they start in.
+run them concurrently; plain `'parallel'` is not supported. Each tool call then names its steps after its own unit (`<step>.unit-<hash>`), so concurrent calls' steps are
+numbered apart and replay to their own checkpoints whatever order they start in. A task in flight across the upgrade
+that introduced this runs those steps again, so let in-flight tasks finish before deploying it.
 
 Inside a task, [`BackgroundTools`](background-tools.md) refuses this mode with a `UserError`: a
 suspension ends the run, which would cancel background tasks and lose their results.

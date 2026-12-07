@@ -17,6 +17,7 @@ import pydantic_core
 from anyio.streams.memory import MemoryObjectReceiveStream, MemoryObjectSendStream
 from pydantic import ValidationError
 
+from pydantic_ai import CallToolsNode
 from pydantic_ai._run_context import find_durability
 from pydantic_ai.capabilities import (
     AbstractCapability,
@@ -446,10 +447,6 @@ class BackgroundTools(AbstractCapability[AgentDepsT]):
         task_id = call.tool_call_id
         tool_name = call.tool_name
         dispatched = (ctx.run_step, _position_in_response(ctx, call))
-        if (durability := find_durability(ctx.root_capability)) is not None:
-            # The call runs alongside the run, so in a durable run its units are named now, before it starts, and
-            # keep their recorded results on recovery.
-            await durability.dispatch_tool_call(ctx, call)
 
         def failure(error: _SignalledError, *, retry: Exception | None = None) -> _Completion:
             result = _format_background_failure(tool_name, task_id, error)
@@ -551,6 +548,13 @@ class BackgroundTools(AbstractCapability[AgentDepsT]):
         self, ctx: RunContext[AgentDepsT], *, node: AgentNode[AgentDepsT]
     ) -> AgentNode[AgentDepsT]:
         self._settle(ctx)
+        if isinstance(node, CallToolsNode) and (durability := find_durability(ctx.root_capability)) is not None:
+            # A background call runs alongside the run, so in a durable run its units are named now, in call order
+            # before any tool starts, and keep their recorded results on recovery.
+            for call in node.model_response.tool_calls:
+                mode = self._prepared_modes.get(call.tool_name)
+                if mode == 'always' or (mode == 'optional' and call.args_as_dict().get(_RUN_IN_BACKGROUND) is True):
+                    await durability.dispatch_tool_call(ctx, call)
         # Keep only the results a pause could still take back, so a long run doesn't hold every delivered one.
         still_queued = {message.enqueue_id for message in ctx.pending_messages or ()}
         self._queued = {enqueue_id: c for enqueue_id, c in self._queued.items() if enqueue_id in still_queued}
