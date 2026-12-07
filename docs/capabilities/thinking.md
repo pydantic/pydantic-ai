@@ -171,6 +171,7 @@ Models that support it can additionally use a `pro` [reasoning mode](../models/o
 By default, the unique IDs of reasoning, text, and function call parts from the message history are sent to the model, which can result in errors like `"Item 'rs_123' of type 'reasoning' was provided without its required following item."`
 if the message history you're sending does not match exactly what was received from the Responses API in a previous response, for example if you're using a [history processor](../message-history.md#processing-message-history).
 To disable this, you can disable the [`OpenAIResponsesModelSettings.openai_send_reasoning_ids`][pydantic_ai.models.openai.OpenAIResponsesModelSettings.openai_send_reasoning_ids] [model setting](../agent.md#model-run-settings).
+Disable it as well when a gateway or proxy can route the requests of one conversation to different OpenAI organizations: the encrypted reasoning content sent back with those IDs only verifies in the organization that produced it, so another organization rejects the request with an `invalid_encrypted_content` error.
 
 ```python {title="openai_thinking_part.py"}
 from pydantic_ai import Agent
