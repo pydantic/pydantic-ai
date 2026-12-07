@@ -4,6 +4,7 @@ from collections.abc import AsyncGenerator, Iterable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import timedelta
+from decimal import Decimal
 from itertools import chain
 from typing import Annotated, Any, Literal, TypeAlias, cast
 
@@ -11,6 +12,7 @@ from pydantic import BaseModel, Discriminator, ValidationError, field_validator
 from typing_extensions import TypedDict, override
 
 from .. import _model_errors, usage
+from .._gateway_cost import parse_cost
 from .._run_context import RunContext
 from .._utils import is_str_dict
 from ..exceptions import (
@@ -41,11 +43,11 @@ from ..tools import ToolDefinition
 from . import (
     ModelRequestParameters,
     StreamedResponse,
+    _download_item,  # pyright: ignore[reportPrivateUsage]
     _effort_window_baseline,  # pyright: ignore[reportPrivateUsage]
     _request_scoped_suffix_start,  # pyright: ignore[reportPrivateUsage]
     _request_scoped_tail_texts,  # pyright: ignore[reportPrivateUsage]
     _without_model_settings_deltas,  # pyright: ignore[reportPrivateUsage]
-    download_item,
 )
 from ._prompt_cache import (
     excess_cache_points,
@@ -228,7 +230,7 @@ OpenRouterProviderName = str | KnownOpenRouterProviders
 
 Since OpenRouter is constantly updating their list of providers, we explicitly list some known providers but
 allow any name in the type hints.
-See [the OpenRouter API](https://openrouter.ai/docs/api-reference/list-available-providers) for a full list.
+See [the OpenRouter API](https://openrouter.ai/docs/api/api-reference/providers/list-all-providers) for a full list.
 """
 
 OpenRouterTransforms = Literal['middle-out']
@@ -764,11 +766,35 @@ def _map_openrouter_usage(
 ) -> usage.RequestUsage:
     request_usage = _map_openai_usage(response, provider, provider_url, model)
 
-    if response.usage and (details := response.usage.prompt_tokens_details):
-        if cache_write_tokens := details.cache_write_tokens:
-            request_usage.cache_write_tokens = cache_write_tokens
+    if not (response_usage := response.usage):
+        return request_usage
+
+    if (details := response_usage.prompt_tokens_details) and (cache_write_tokens := details.cache_write_tokens):
+        request_usage.cache_write_tokens = cache_write_tokens
+
+    # OpenRouter's reported cost takes precedence over the `genai-prices` estimate, as the Pydantic AI Gateway's does.
+    cost_details = response_usage.cost_details
+    if (
+        cost := _reported_cost(
+            response_usage.cost, response_usage.is_byok, cost_details.upstream_inference_cost if cost_details else None
+        )
+    ) is not None:
+        request_usage.cost = cost
 
     return request_usage
+
+
+def _reported_cost(cost: object, is_byok: bool | None, upstream_inference_cost: object) -> Decimal | None:
+    """What a request cost, from the `usage` OpenRouter reports on it, or `None` if it reports no cost.
+
+    `cost` is what OpenRouter charged. With a BYOK key the upstream provider bills the inference to that key
+    instead: that's `cost_details.upstream_inference_cost`, and `cost` only holds OpenRouter's BYOK fee.
+    """
+    if (total := parse_cost(cost)) is None:
+        return None
+    if is_byok and (upstream_cost := parse_cost(upstream_inference_cost)) is not None:
+        total += upstream_cost
+    return total
 
 
 def _openrouter_settings_to_openai_settings(
@@ -1492,7 +1518,7 @@ class OpenRouterModel(OpenAIChatModel):
         return None
 
     @override
-    def _validate_completion(self, response: chat.ChatCompletion) -> _OpenRouterChatCompletion:
+    def validate_completion(self, response: chat.ChatCompletion) -> _OpenRouterChatCompletion:
         response_dict = response.model_dump(warnings=False)
 
         try:
@@ -1579,7 +1605,7 @@ class OpenRouterModel(OpenAIChatModel):
 
     @property
     @override
-    def _streamed_response_cls(self):
+    def streamed_response_cls(self):
         return OpenRouterStreamedResponse
 
     @override
@@ -1608,7 +1634,7 @@ class OpenRouterModel(OpenAIChatModel):
         """Map a VideoUrl to a chat completion content part for OpenRouter."""
         video_url: _VideoURL = {'url': item.url}
         if item.force_download:
-            video_content = await download_item(item, data_format='base64_uri', type_format='extension')
+            video_content = await _download_item(item, data_format='base64_uri', type_format='extension')
             video_url['url'] = video_content['data']
         # OpenRouter extends OpenAI's API to support video_url, but it's not in the OpenAI client types.
         # At runtime, the OpenAI client accepts dicts that match the expected structure.
@@ -1690,14 +1716,14 @@ class OpenRouterStreamedResponse(OpenAIStreamedResponse):
     _annotations: list[dict[str, Any]] = field(default_factory=list[dict[str, Any]], init=False)
 
     @override
-    async def _validate_response(self):
+    async def validate_chunks(self):
         try:
             async for chunk in self._response:
                 chunk_dict = chunk.model_dump()
                 try:
                     validated = _OpenRouterChatCompletionChunk.model_validate(chunk_dict)
                 except ValidationError as exc:
-                    # Parity with `OpenRouterModel._validate_completion`: the same no-completion body can
+                    # Parity with `OpenRouterModel.validate_completion`: the same no-completion body can
                     # arrive mid-stream. `_OpenRouterChatCompletionChunk.choices` is required and non-null,
                     # so a null-`choices` chunk has always been terminal here — unlike `OpenAIStreamedResponse`,
                     # which skips such chunks (https://github.com/pydantic/pydantic-ai/issues/5165). This only
@@ -1706,7 +1732,7 @@ class OpenRouterStreamedResponse(OpenAIStreamedResponse):
                     # Classification only: `FallbackModel`'s window is `Model.request_stream`'s own
                     # `__aenter__`, which returns before any chunk is validated, so this never falls back.
                     # Only the no-completion shape is mapped here: it is the only one of the three shapes
-                    # `_validate_completion` knows that has been reproduced on a stream. An error-envelope
+                    # `validate_completion` knows that has been reproduced on a stream. An error-envelope
                     # chunk never reaches this branch — the openai SDK raises `APIError` at SSE decode for
                     # any body carrying a truthy `error`, handled below — and the nested-provider shape
                     # carries `message`, not `delta`, so it cannot arrive as a chunk at all.

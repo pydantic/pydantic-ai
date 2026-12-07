@@ -1089,6 +1089,40 @@ class TestModelRequestHooks:
         assert result.output == 'from swap model'
         assert after_models[0] is swap_target
 
+    async def test_hooks_registers_process_history_functions_in_order(self):
+        """Constructor kwarg, bare decorator and parameterized decorator, sync and async, run in registration order."""
+        log: list[str] = []
+
+        def first(ctx: RunContext[Any], messages: list[ModelMessage]) -> list[ModelMessage]:
+            log.append('kwarg')
+            return messages
+
+        hooks = Hooks(process_history=first)
+
+        @hooks.on.process_history
+        async def second(ctx: RunContext[Any], messages: list[ModelMessage]) -> list[ModelMessage]:
+            log.append('decorator')
+            return messages
+
+        @hooks.on.process_history(timeout=5)
+        async def third(ctx: RunContext[Any], messages: list[ModelMessage]) -> list[ModelMessage]:
+            log.append('decorator with timeout')
+            return messages[-1:]
+
+        history: list[ModelMessage] = [
+            ModelRequest(parts=[UserPromptPart('first')]),
+            ModelResponse(parts=[TextPart('a')]),
+        ]
+        result = await Agent(FunctionModel(simple_model_function), capabilities=[hooks]).run(
+            'hi', message_history=history
+        )
+
+        assert log == ['kwarg', 'decorator', 'decorator with timeout']
+        first_message = result.all_messages()[0]
+        assert isinstance(first_message, ModelRequest)
+        assert [part.content for part in first_message.parts if isinstance(part, UserPromptPart)] == ['hi']
+        assert repr(hooks) == "Hooks({'process_history': 3})"
+
 
 class TestToolValidateHooks:
     async def test_tool_validate_hooks_fire(self):
