@@ -14,7 +14,7 @@ from pydantic import Field, TypeAdapter
 from pydantic_ai import Agent
 from pydantic_ai._framing import second_model_prompt
 from pydantic_ai._utils import is_str_dict
-from pydantic_ai.capabilities import AbstractCapability, WrapRunHandler, durable_operation
+from pydantic_ai.capabilities import AbstractCapability, durable_operation
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.in_flight import InFlightWork
 from pydantic_ai.messages import (
@@ -47,7 +47,6 @@ from pydantic_ai_harness._judge import claim_offset_limits
 from pydantic_ai_harness._message_text import CHARS_PER_TOKEN, user_prompt_text
 
 if TYPE_CHECKING:
-    from pydantic_ai.agent import AgentRunResult
     from pydantic_ai.models import ModelRequestContext
 
 
@@ -176,8 +175,8 @@ class TrajectoryJudge(AbstractCapability[AgentDepsT]):
     `usage_limits`: each launch claims one request on the shared usage before the
     evaluation starts, so the parent's next preflight and sibling launches account for the
     in-flight call, and a launch the request budget cannot fit is skipped. Outside durable
-    execution, an evaluation failure is raised on the run once the step it fails during has finished, or
-    at run end; inside a workflow or flow it is raised from the request that launched it. Give the
+    execution, an evaluation failure is raised on the run once the step it fails during has finished;
+    inside a workflow or flow it is raised from the request that launched it. Give the
     judge a fallback model (via `agent`) if you need it to degrade instead.
 
     ```python
@@ -344,13 +343,6 @@ class TrajectoryJudge(AbstractCapability[AgentDepsT]):
             return False
         ctx.usage.requests += 1
         return True
-
-    async def wrap_run(self, ctx: RunContext[AgentDepsT], *, handler: WrapRunHandler) -> AgentRunResult[Any]:
-        """Run the agent, then raise the failure of an evaluation that failed too late for the run to raise it."""
-        result = await handler()
-        if self._work is not None and self._work.state == 'failed':
-            await self._work.result()
-        return result
 
     async def _evaluate(self, ctx: RunContext[AgentDepsT], prompt: str, usage_limits: UsageLimits | None) -> None:
         """Run the judge once and enqueue attributed steering when it says to steer.

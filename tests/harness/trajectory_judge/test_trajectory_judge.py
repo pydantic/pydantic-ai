@@ -15,7 +15,7 @@ from dirty_equals import IsStr
 from inline_snapshot import snapshot
 from pydantic import BaseModel, TypeAdapter, ValidationError
 
-from pydantic_ai import Agent
+from pydantic_ai import Agent, AgentRunResult
 from pydantic_ai._framing import lookalike_note_announcement
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.exceptions import UsageLimitExceeded, UserError
@@ -1147,6 +1147,36 @@ class TestFailureHandling:
         with pytest.raises(RuntimeError, match='judge exploded'):
             await agent.run('go')
 
+    async def test_a_recovered_judge_failure_stays_recovered(self) -> None:
+        """A judge failure the run raised and a capability's `on_run_error` recovered from isn't raised again."""
+        failed = asyncio.Event()
+
+        async def judge_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            failed.set()
+            raise RuntimeError('judge exploded')
+
+        def main_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            return ModelResponse(parts=[ToolCallPart('work', {})])
+
+        @dataclass
+        class Recover(AbstractCapability[None]):
+            async def on_run_error(self, ctx: RunContext[None], *, error: BaseException) -> AgentRunResult[Any]:
+                assert str(error) == 'judge exploded'
+                return AgentRunResult(output='recovered')
+
+        agent = Agent(
+            FunctionModel(main_fn),
+            capabilities=[TrajectoryJudge(model=FunctionModel(judge_fn), every=1), Recover()],
+        )
+
+        @agent.tool_plain
+        async def work() -> str:
+            await asyncio.wait_for(failed.wait(), timeout=READINESS_WAIT_TIMEOUT)
+            await asyncio.sleep(0)
+            return 'worked'
+
+        assert (await agent.run('go')).output == 'recovered'
+
     async def test_run_end_cancels_an_in_flight_evaluation(self) -> None:
         """A run that ends mid-evaluation completes normally; the registry cancels the evaluation."""
         works: list[InFlightWork] = []
@@ -1224,24 +1254,6 @@ class TestFailureHandling:
 
         with pytest.raises(RuntimeError, match='run exploded'):
             await run_cap.wrap_run(ctx, handler=handler)
-
-    async def test_failure_settled_after_the_last_step_is_raised_at_run_end(self) -> None:
-        async def judge_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-            raise RuntimeError('judge exploded')
-
-        ctx = _ctx()
-        run_cap = await TrajectoryJudge(model=FunctionModel(judge_fn), every=1).for_run(ctx)
-
-        async def handler() -> Any:
-            await run_cap.after_model_request(
-                ctx, request_context=_request_context(ctx, _hi_request()), response=_text_response()
-            )
-            await asyncio.wait_for(ctx.in_flight.wait_idle(), timeout=READINESS_WAIT_TIMEOUT)
-            return 'run-result'
-
-        with pytest.raises(RuntimeError, match='judge exploded'):
-            await run_cap.wrap_run(ctx, handler=handler)
-        assert ctx.usage.requests == 0
 
     async def test_run_failure_without_an_evaluation(self) -> None:
         cap = TrajectoryJudge(model=_steer_model(), every=1)
