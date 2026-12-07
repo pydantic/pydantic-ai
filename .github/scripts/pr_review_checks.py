@@ -65,6 +65,16 @@ GENERAL = ReviewCheck(
     scope='every changed source, workflow and configuration file that no other security check owns',
 )
 
+AREA_LABELER = ReviewCheck(
+    name='area-labeler',
+    title='Area labeler',
+    scope='which review areas the pull request touches, so that each area is reviewed by its own owner',
+    security_rubric=False,
+    max_steps=60,
+    max_minutes=15,
+)
+"""Labels the pull request with `area-review:<id>` for every area it touches. It never reports findings or fails the status."""
+
 SPECIALIST_CHECKS: tuple[SpecialistCheck, ...] = (
     SpecialistCheck(
         name='url-fetch',
@@ -141,7 +151,7 @@ SPECIALIST_CHECKS: tuple[SpecialistCheck, ...] = (
     ),
 )
 
-CHECKS: tuple[ReviewCheck, ...] = (GENERAL, *SPECIALIST_CHECKS)
+CHECKS: tuple[ReviewCheck, ...] = (GENERAL, AREA_LABELER, *SPECIALIST_CHECKS)
 
 # Mirrors `is_non_test_content` in the `classify` job of `ci.yml`.
 _CONTENT = (
@@ -189,7 +199,7 @@ def _general_reviews(file: ChangedFile) -> bool:
 
 
 def select(files: list[ChangedFile]) -> dict[str, list[str]]:
-    """Map each selected check to the paths it reviews, in `CHECKS` order."""
+    """Map each selected security check to the paths it reviews."""
     selected: dict[str, list[str]] = {}
     owned: set[str] = set()
     for check in SPECIALIST_CHECKS:
@@ -221,6 +231,14 @@ def select(files: list[ChangedFile]) -> dict[str, list[str]]:
     if general:
         return {GENERAL.name: general, **selected}
     return selected
+
+
+def select_checks(files: list[ChangedFile]) -> dict[str, list[str]]:
+    """`select`, plus the area labeler, which reads every changed file: an area's docs and tests belong to it."""
+    selected = select(files)
+    if not files:
+        return selected
+    return {AREA_LABELER.name: [file.path for file in files], **selected}
 
 
 HUNK = re.compile(r'@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@')
@@ -304,7 +322,7 @@ def check_named(name: str) -> ReviewCheck:
 def main() -> None:
     """Print the review matrix as JSON: one `{"check": name, "job_minutes": n}` entry per selected check."""
     repository, base, head = sys.argv[1:4]
-    selection = select(changed_files(Path(repository), base, head))
+    selection = select_checks(changed_files(Path(repository), base, head))
     matrix = [{'check': name, 'job_minutes': check_named(name).max_minutes + SETUP_MINUTES} for name in selection]
     print(json.dumps(matrix, separators=(',', ':')))
 

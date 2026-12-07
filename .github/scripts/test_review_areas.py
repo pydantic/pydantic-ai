@@ -1,0 +1,77 @@
+"""The review area table and its path floor."""
+
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).parent))
+
+from review_areas import AREA_IDS, AREAS, floor_areas, valid_claims
+
+EXPECTED = {
+    'models-providers',
+    'message-history',
+    'agent-loop',
+    'tools-mcp',
+    'capabilities',
+    'durable-exec',
+    'realtime',
+    'ui-adapters',
+    'instrumentation',
+    'storage-memory',
+    'harness',
+    'pax',
+    'evals-graph',
+    'ci-meta',
+}
+
+
+def test_the_table_has_exactly_the_fourteen_areas() -> None:
+    """The gate and the labeler read these ids, so the set is fixed."""
+    assert AREA_IDS == EXPECTED and len(AREAS) == len(EXPECTED)
+    assert all(area.label == f'area-review:{area.id}' for area in AREAS)
+
+
+@pytest.mark.parametrize(
+    ('path', 'area'),
+    [
+        ('pydantic_ai_slim/pydantic_ai/models/openai/__init__.py', 'models-providers'),
+        ('pydantic_ai_slim/pydantic_ai/messages.py', 'message-history'),
+        ('pydantic_ai_slim/pydantic_ai/_agent_graph.py', 'agent-loop'),
+        ('pydantic_ai_slim/pydantic_ai/toolsets/combined.py', 'tools-mcp'),
+        ('pydantic_ai_slim/pydantic_ai/capabilities/hooks.py', 'capabilities'),
+        ('pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_agent.py', 'durable-exec'),
+        ('pydantic_ai_slim/pydantic_ai/realtime/_utils.py', 'realtime'),
+        ('pydantic_ai_slim/pydantic_ai/ui/vercel_ai/_adapter.py', 'ui-adapters'),
+        ('pydantic_ai_slim/pydantic_ai/_instrumentation.py', 'instrumentation'),
+        ('pydantic_ai_slim/pydantic_ai/conversation_store.py', 'storage-memory'),
+        ('src/pydantic_ai_harness/pydantic_ai_harness/guardrails/x.py', 'harness'),
+        ('src/pydantic_ai_pax/pydantic_ai_pax/cli/main.py', 'pax'),
+        ('pydantic_graph/pydantic_graph/graph.py', 'evals-graph'),
+        ('.github/workflows/ci.yml', 'ci-meta'),
+    ],
+)
+def test_floor_areas_by_path(path: str, area: str) -> None:
+    """Each area has a path the floor recognizes."""
+    assert area in floor_areas([path])
+
+
+def test_floor_ignores_unrelated_and_empty_paths() -> None:
+    """Docs and root files put a pull request in no area."""
+    assert floor_areas(['README.md', 'docs/index.md', '']) == {}
+
+
+def test_floor_gives_every_area_a_path_in_table_order() -> None:
+    """Each area appears once, with the first path that matched."""
+    found = floor_areas(['.github/x.yml', 'pydantic_evals/x.py', 'pydantic_ai_slim/pydantic_ai/messages.py'])
+    assert list(found) == ['message-history', 'evals-graph', 'ci-meta']
+    assert found['ci-meta'] == '.github/x.yml'
+
+
+def test_valid_claims_keep_only_table_ids_and_the_first_evidence() -> None:
+    """A model id must equal a table id exactly."""
+    claims = [('nope', 'a'), ('pax', 'first'), ('pax', 'second'), ('area-review:pax', 'c'), ('', 'd')]
+    assert valid_claims(claims) == {'pax': 'first'}

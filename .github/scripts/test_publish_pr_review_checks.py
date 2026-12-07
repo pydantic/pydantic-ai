@@ -24,14 +24,15 @@ from publish_pr_review_checks import (
     MARKER,
     RUN_LABEL,
     Actor,
+    AreaClaim,
     CheckResult,
     CommitStatus,
     LivePullRequest,
     PullFile,
     ReviewFinding,
     gate,
-    publish,
     is_trusted,
+    publish,
     review_payload,
     verdict,
 )
@@ -76,6 +77,17 @@ class FakeGitHub:
     statuses: list[tuple[str, CommitStatus, str, str]] = field(default_factory=list[tuple[str, CommitStatus, str, str]])
     reviews: list[PostedReview] = field(default_factory=list[PostedReview])
     removed: list[str] = field(default_factory=list[str])
+    added: list[str] = field(default_factory=list[str])
+    declined: set[str] = field(default_factory=set[str])
+    label_error: bool = False
+
+    def add_labels(self, labels: list[str]) -> None:
+        if self.label_error:
+            raise GateError('`gh api labels` failed')
+        self.added.extend(labels)
+
+    def labels_removed_by_users(self) -> set[str]:
+        return self.declined
 
     def pull_files(self) -> list[PullFile]:
         return self.files
@@ -511,3 +523,104 @@ def test_a_different_finding_on_the_same_line_is_still_posted(tmp_path: Path) ->
     assert [str(comment['body']).split('\n\n')[1] for comment in second.comments] == ['Another problem.']
     assert '1 more findings repeat findings an earlier run posted.' in second.body
     assert second.commit_id == 'c' * 40 and first.commit_id == HEAD
+
+
+def _labeler(*claims: tuple[str, str], outcome: str = 'COMPLETE') -> CheckResult:
+    return _result('area-labeler', outcome=outcome).model_copy(
+        update={'areas': [AreaClaim(area=area, evidence=evidence) for area, evidence in claims]}
+    )
+
+
+def test_labeler_adds_area_labels_and_lists_the_evidence(tmp_path: Path) -> None:
+    """Each claimed area becomes an `area-review:<id>` label, and the review body says why."""
+    github = FakeGitHub()
+    publish(github, _publish_env(tmp_path, _labeler(('message-history', 'Changes a part type in `a.py`.'))))
+    assert github.added == ['area-review:message-history']
+    [review] = github.reviews
+    assert "- `area-review:message-history`: Changes a part type in 'a.py'." in review.body
+    assert _states(github) == [(HEAD, 'success')]
+
+
+def test_labeler_rejects_an_id_outside_the_area_table(tmp_path: Path) -> None:
+    """The model's ids are untrusted data: an unknown or look-alike id never becomes a label."""
+    github = FakeGitHub()
+    claims = [
+        ('trusted:ci-run', 'x'),
+        ('area-review:pax', 'x'),
+        ('Pax', 'x'),
+        ('', 'x'),
+        ('pax ', 'x'),
+        ('agent-loop', 'ok'),
+    ]
+    publish(github, _publish_env(tmp_path, _labeler(*claims)))
+    assert github.added == ['area-review:agent-loop']
+
+
+def test_labeler_never_removes_or_duplicates_a_label(tmp_path: Path) -> None:
+    """Add-only: a label already on the pull request is left alone, and no label is ever removed."""
+    github = FakeGitHub(labels=['area-review:agent-loop', 'area:durable-exec', 'bug'])
+    publish(github, _publish_env(tmp_path, _labeler(('agent-loop', 'x'), ('realtime', 'y'))))
+    assert github.added == ['area-review:realtime']
+    assert github.removed == []
+
+
+def test_labeler_does_not_re_add_a_label_a_user_removed(tmp_path: Path) -> None:
+    """A maintainer's removal is the waiver, so the next push must not put the label back."""
+    github = FakeGitHub(declined={'area-review:realtime'})
+    publish(github, _publish_env(tmp_path, _labeler(('realtime', 'y'), ('pax', 'z'))))
+    assert github.added == ['area-review:pax']
+
+
+def test_path_floor_labels_come_from_the_changed_paths(tmp_path: Path) -> None:
+    """The floor is deterministic, covers a renamed file's old path, and needs no labeler result."""
+    github = FakeGitHub(
+        files=[
+            PullFile(filename='pydantic_ai_slim/pydantic_ai/models/openai.py', patch='@@ -1 +1 @@\n-a\n+b'),
+            PullFile(filename='docs/x.md', previous_filename='pydantic_evals/old.md'),
+        ]
+    )
+    publish(github, _publish_env(tmp_path))
+    assert github.added == ['area-review:evals-graph', 'area-review:models-providers']
+    [review] = github.reviews
+    assert 'path floor' in review.body
+
+
+def test_a_failed_labeler_leaves_the_floor_and_never_fails_the_status(tmp_path: Path) -> None:
+    """A missing or incomplete labeler result adds only the floor, and its failure does not fail the head."""
+    files = [PullFile(filename='pydantic_ai_slim/pydantic_ai/realtime/x.py', patch='@@ -1 +1 @@\n-a\n+b')]
+    missing = FakeGitHub(files=files)
+    env = {**_publish_env(tmp_path), 'REVIEW_CHECKS': json.dumps(['area-labeler'])}
+    publish(missing, env)
+    assert missing.added == ['area-review:realtime']
+    assert _states(missing) == [(HEAD, 'success')]
+    incomplete = FakeGitHub(files=files)
+    publish(incomplete, _publish_env(tmp_path, _labeler(outcome='INCOMPLETE')))
+    assert incomplete.added == ['area-review:realtime']
+    assert _states(incomplete) == [(HEAD, 'success')]
+
+
+def test_malformed_labeler_output_is_rejected_when_loaded(tmp_path: Path) -> None:
+    """An evidence line over its limit never reaches a label or a comment."""
+    result = _labeler(('pax', 'x'))
+    payload = json.loads(result.model_dump_json())
+    payload['areas'][0]['evidence'] = 'x' * 1000
+    (tmp_path / 'area-labeler.json').write_text(json.dumps(payload))
+    with pytest.raises(ValueError):
+        publish(FakeGitHub(), {**_publish_env(tmp_path), 'REVIEW_CHECKS': json.dumps(['area-labeler'])})
+
+
+def test_a_label_failure_does_not_fail_the_publish(tmp_path: Path) -> None:
+    """GitHub refusing a label leaves the status and the findings as they were."""
+    github = FakeGitHub(label_error=True)
+    publish(github, _publish_env(tmp_path, _labeler(('pax', 'x'))))
+    assert github.added == []
+    assert _states(github) == [(HEAD, 'success')]
+
+
+def test_evidence_cannot_mention_or_open_markup() -> None:
+    """Evidence is model text in a pull request comment."""
+    payload = review_payload(
+        [_labeler(('pax', 'x'))], HEAD, 1, inline=True, lines={}, areas={'area-review:pax': 'ping @maintainer <b>\n`x`'}
+    )
+    body = PostedReview.model_validate_json(payload).body
+    assert "ping @\u200bmaintainer &lt;b> 'x'" in body

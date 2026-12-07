@@ -16,6 +16,7 @@ from typing import Literal, Protocol
 
 from pr_gates import Commit, GateError, GhCli, Label
 from pydantic import BaseModel, Field, TypeAdapter
+from review_areas import LABEL_PREFIX, floor_areas, valid_claims
 
 CONTEXT = 'PR Review Checks'
 RUN_LABEL = 'trusted:ci-run'
@@ -28,6 +29,9 @@ WRITE_PERMISSIONS = frozenset({'admin', 'write'})
 Severity = Literal['critical', 'high', 'medium']
 BLOCKING: frozenset[Severity] = frozenset({'critical', 'high'})
 CommitStatus = Literal['pending', 'success', 'failure']
+# The check that labels the pull request with the areas it touches. Its result never decides the status.
+LABELER = 'area-labeler'
+EVIDENCE_LIMIT = 300
 
 
 class ReviewFinding(BaseModel):
@@ -38,6 +42,13 @@ class ReviewFinding(BaseModel):
     side: Literal['LEFT', 'RIGHT']
     severity: Severity
     body: str = Field(min_length=1)
+
+
+class AreaClaim(BaseModel):
+    """One review area the labeler says the pull request touches. The id is model output, so the publisher validates it."""
+
+    area: str = Field(max_length=100)
+    evidence: str = Field(max_length=EVIDENCE_LIMIT)
 
 
 class CheckResult(BaseModel):
@@ -54,6 +65,8 @@ class CheckResult(BaseModel):
     tokens: int
     """Telemetry only: input, output, reasoning and cache tokens summed over every step."""
     seconds: int
+    areas: list[AreaClaim] = []
+    """The areas the `area-labeler` check claims; empty for every other check."""
 
 
 class Actor(BaseModel):
@@ -87,6 +100,8 @@ class PullFile(BaseModel):
 
     filename: str
     patch: str = ''
+    previous_filename: str = ''
+    """Set for a renamed file."""
 
 
 _HUNK = re.compile(r'@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@')
@@ -130,6 +145,8 @@ class ReviewChecksGitHub(Protocol):
     def permission(self, login: str) -> str: ...
     def labeler(self, label: str) -> Actor | None: ...
     def remove_label(self, label: str) -> None: ...
+    def add_labels(self, labels: list[str]) -> None: ...
+    def labels_removed_by_users(self) -> set[str]: ...
     def status(self, head: str, state: CommitStatus, description: str, url: str) -> None: ...
     def post_review(self, payload: str) -> str | None: ...
     def posted_finding_keys(self) -> set[str]: ...
@@ -202,7 +219,11 @@ def load_results(directory: Path, checks: list[str]) -> dict[str, CheckResult]:
 
 
 def verdict(checks: list[str], results: Mapping[str, CheckResult]) -> tuple[CommitStatus, str]:
-    """Fail on a blocking finding, an incomplete review, or a check that did not report."""
+    """Fail on a blocking finding, an incomplete review, or a check that did not report.
+
+    The area labeler is left out: a labeler that failed leaves only the path floor, and never blocks a pull request.
+    """
+    checks = [check for check in checks if check != LABELER]
     blocking = [
         check for check in checks if check in results and any(f.severity in BLOCKING for f in results[check].findings)
     ]
@@ -230,6 +251,7 @@ def review_payload(
     inline: bool,
     lines: Mapping[str, Mapping[tuple[str, int], str]],
     posted: Set[str] = frozenset(),
+    areas: Mapping[str, str] = {},
 ) -> str:
     """One `COMMENT` review for every check's findings that no earlier run posted, bound to this run and head."""
     comments: list[dict[str, object]] = []
@@ -250,11 +272,49 @@ def review_payload(
     body = '## PR Review Checks\n\n' + '\n'.join(
         f'- `{result.check}` ({result.outcome.lower()}): {result.coverage}' for result in results
     )
+    if areas:
+        body += '\n\nAdded area labels, so that each area is reviewed by its owner:\n\n' + '\n'.join(
+            f'- `{label}`: {_one_line(evidence)}' for label, evidence in areas.items()
+        )
     if repeated:
         body += f'\n\n{repeated} more findings repeat findings an earlier run posted.'
     body += '\n\n<details><summary>Usage</summary>\n\n' + usage_table(results) + '\n\n</details>' + sections
     body += f'\n\n<!-- pr-review-checks run={run_id} head={head} -->'
     return json.dumps({'commit_id': head, 'event': 'COMMENT', 'body': body, 'comments': comments})
+
+
+def _one_line(text: str) -> str:
+    """Model text as one line that mentions nobody and opens no tag or code span."""
+    return ' '.join(text.split()).replace('`', "'").replace('@', '@\u200b').replace('<', '&lt;')[:EVIDENCE_LIMIT]
+
+
+def area_labels(
+    github: ReviewChecksGitHub, files: list[PullFile], result: CheckResult | None, existing: set[str]
+) -> dict[str, str]:
+    """Add the `area-review:<id>` labels the path floor and the labeler's claims call for, and return the new ones.
+
+    This only adds. A label an account with write access removed stays off, because that removal is a decision;
+    the gate recomputes the path floor itself. The labeler's ids come from model output, so only ids in the area table
+    count, and a label failure never fails the publish.
+    """
+    wanted: dict[str, str] = {}
+    if result is not None:
+        claims = [(claim.area, claim.evidence) for claim in result.areas]
+        accepted = valid_claims(claims)
+        if len(claims) != len(accepted):
+            print(f'{LABELER}: discarded {len(claims) - len(accepted)} claims that name no area or repeat one.')
+        wanted = {f'{LABEL_PREFIX}{area}': evidence for area, evidence in accepted.items()}
+    floor = floor_areas(path for file in files for path in (file.filename, file.previous_filename))
+    wanted |= {f'{LABEL_PREFIX}{area}': f'path floor, `{path}` changed' for area, path in floor.items()}
+    try:
+        declined = github.labels_removed_by_users()
+        new = {label: evidence for label, evidence in wanted.items() if label not in existing and label not in declined}
+        if new:
+            github.add_labels(sorted(new))
+    except GateError as error:
+        print(f'Could not add the area labels: {error}')
+        return {}
+    return dict(sorted(new.items()))
 
 
 def publish(github: ReviewChecksGitHub, env: Mapping[str, str]) -> None:
@@ -289,15 +349,16 @@ def publish(github: ReviewChecksGitHub, env: Mapping[str, str]) -> None:
         results[check] = result.model_copy(update=update)
     state, description = verdict(checks, results)
     ordered = [results[check] for check in checks if check in results]
+    added = area_labels(github, files, results.get(LABELER), {label.name for label in pull.labels})
     # A finding an earlier run already posted still counts toward the verdict, but is not posted again.
     posted = github.posted_finding_keys() if any(result.findings for result in ordered) else set[str]()
-    if any(finding_key(r.check, f, changed) not in posted for r in ordered for f in r.findings):
+    if added or any(finding_key(r.check, f, changed) not in posted for r in ordered for f in r.findings):
         run_id = int(env['GITHUB_RUN_ID'])
-        review = review_payload(ordered, head, run_id, inline=True, lines=changed, posted=posted)
+        review = review_payload(ordered, head, run_id, inline=True, lines=changed, posted=posted, areas=added)
         review_url = github.post_review(review)
         if review_url is None:
             print('GitHub rejected the inline review; retrying with findings in the review body.')
-            review = review_payload(ordered, head, run_id, inline=False, lines=changed, posted=posted)
+            review = review_payload(ordered, head, run_id, inline=False, lines=changed, posted=posted, areas=added)
             review_url = github.post_review(review)
         if review_url is None:
             raise GateError('GitHub rejected the review with its findings in the body.')
@@ -373,6 +434,23 @@ class ReviewChecksGhCli(GhCli):
 
     def remove_label(self, label: str) -> None:
         self._api('--method', 'DELETE', f'{self._issue}/labels/{label}')
+
+    def add_labels(self, labels: list[str]) -> None:
+        self._api('--method', 'POST', '--input', '-', f'{self._issue}/labels', input=json.dumps({'labels': labels}))
+
+    def labels_removed_by_users(self) -> set[str]:
+        """The area labels an account of type `User` ever removed from this pull request."""
+        pages = _EVENT_PAGES.validate_json(self._api('--paginate', '--slurp', f'{self._issue}/events?per_page=100'))
+        return {
+            event.label.name
+            for page in pages
+            for event in page
+            if event.event == 'unlabeled'
+            and event.label is not None
+            and event.label.name.startswith(LABEL_PREFIX)
+            and event.actor is not None
+            and event.actor.type == 'User'
+        }
 
     def status(self, head: str, state: CommitStatus, description: str, url: str) -> None:
         payload = {'context': CONTEXT, 'state': state, 'description': description, 'target_url': url}
