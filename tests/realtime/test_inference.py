@@ -172,23 +172,21 @@ def test_infer_realtime_model_elevenlabs_agents_with_a_provider_factory() -> Non
     assert getattr(model, '_provider') is provider
 
 
-@pytest.mark.parametrize('prefix', ['fishaudio-agents', 'fish-audio-agents'])
-def test_infer_realtime_model_fishaudio_agents(prefix: str, env: TestEnv) -> None:
+def test_infer_realtime_model_fishaudio_agents(env: TestEnv) -> None:
     env.set('FISH_API_KEY', 'test')
     with try_import() as livekit_installed:
         import livekit  # noqa: F401  # pyright: ignore[reportUnusedImport]
     if not livekit_installed():  # pragma: lax no cover
         pytest.skip('livekit not installed')
 
-    model = infer_realtime_model(f'{prefix}:agent_fish_123')
+    model = infer_realtime_model('fishaudio-agents:agent_fish_123')
     assert type(model).__name__ == 'FishAudioAgentsRealtimeModel'
     assert model.model_name == 'agent_fish_123'
     assert getattr(model, '_provider').name == 'fishaudio'
     assert getattr(model, '_provider').base_url == 'https://api.fish.audio'
 
 
-@pytest.mark.parametrize('prefix', ['fishaudio-agents', 'fish-audio-agents'])
-def test_infer_realtime_model_fishaudio_agents_with_provider_factory(prefix: str) -> None:
+def test_infer_realtime_model_fishaudio_agents_with_provider_factory() -> None:
     with try_import() as livekit_installed:
         import livekit  # noqa: F401  # pyright: ignore[reportUnusedImport]
     if not livekit_installed():  # pragma: lax no cover
@@ -202,9 +200,9 @@ def test_infer_realtime_model_fishaudio_agents_with_provider_factory(prefix: str
         seen.append(name)
         return provider
 
-    model = infer_realtime_model(f'{prefix}:agent_fish_123', provider_factory=factory)
+    model = infer_realtime_model('fishaudio-agents:agent_fish_123', provider_factory=factory)
     assert getattr(model, '_provider') is provider
-    assert seen == [prefix]
+    assert seen == ['fishaudio-agents']
 
 
 def test_infer_realtime_model_gateway_openai(env: TestEnv) -> None:
@@ -350,8 +348,8 @@ def test_infer_realtime_model_unknown_provider() -> None:
     assert messages == snapshot(
         [
             "Unknown realtime model provider 'anthropic'. Supported providers are `openai`, `azure`, `xai`, "
-            '`elevenlabs`, `google`, `google-cloud`, `elevenlabs-agents`, and `fishaudio-agents` '
-            '(`fish-audio-agents`), or `gateway/openai` / `gateway/google` '
+            '`elevenlabs`, `google`, `google-cloud`, `elevenlabs-agents`, and `fishaudio-agents`, '
+            'or `gateway/openai` / `gateway/google` '
             'to route OpenAI or Gemini Live realtime through the Pydantic AI Gateway.',
             "Realtime model identifiers use the `provider:model` format (e.g. `openai:gpt-realtime`); got 'openai'.",
             "Realtime model identifiers use the `provider:model` format (e.g. `openai:gpt-realtime`); got 'openai:'.",

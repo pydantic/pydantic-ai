@@ -56,7 +56,6 @@ with try_import() as imports_successful:
         ('deepseek', DeepSeekProvider, 'DEEPSEEK_API_KEY'),
         ('elevenlabs', ElevenLabsProvider, 'ELEVENLABS_API_KEY'),
         ('fishaudio', FishAudioProvider, 'FISH_API_KEY'),
-        ('fish-audio', FishAudioProvider, 'FISH_API_KEY'),
         ('openrouter', OpenRouterProvider, 'OPENROUTER_API_KEY'),
         ('vercel', VercelProvider, 'VERCEL_AI_GATEWAY_API_KEY'),
         ('openai', OpenAIProvider, 'OPENAI_API_KEY'),

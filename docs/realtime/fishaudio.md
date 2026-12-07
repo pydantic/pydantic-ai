@@ -4,7 +4,7 @@ description: "Connect a Pydantic AI agent to Fish Audio Hosted Voice Agents over
 
 # Fish Audio
 
-Use a `fishaudio-agents:<agent_id>` (or `fish-audio-agents:<agent_id>`) model string, or
+Use a `fishaudio-agents:<agent_id>` model string, or
 [`FishAudioAgentsRealtimeModel`][pydantic_ai.realtime.fishaudio_agents.FishAudioAgentsRealtimeModel] for
 model-level configuration, to connect an agent to [Fish Audio](https://fish.audio)'s
 [Hosted Voice Agents](https://docs.fish.audio/developer-guide/agents/overview) platform. Start with the
@@ -74,7 +74,7 @@ realtime_agent = agent.realtime(
 
 ## Model names
 
-Use `fishaudio-agents:<agent_id>` (or the `fish-audio-agents:<agent_id>` alias) as a model string, or
+Use `fishaudio-agents:<agent_id>` as a model string, or
 pass `<agent_id>` directly to
 [`FishAudioAgentsRealtimeModel`][pydantic_ai.realtime.fishaudio_agents.FishAudioAgentsRealtimeModel].
 Every [`ModelResponse`][pydantic_ai.messages.ModelResponse] is stamped with the agent id as its

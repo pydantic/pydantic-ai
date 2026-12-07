@@ -622,7 +622,7 @@ def infer_realtime_model(
 
     The provider is one of `openai`, `azure`, `xai`, `elevenlabs`, `google` (the Gemini Developer API),
     `google-cloud` (Vertex AI), `elevenlabs-agents` (whose "model name" is an agent id, e.g.
-    `elevenlabs-agents:agent_0101...`), or `fishaudio-agents` / `fish-audio-agents` (whose "model name" is
+    `elevenlabs-agents:agent_0101...`), or `fishaudio-agents` (whose "model name" is
     a Fish Audio agent id) — e.g. `openai:gpt-realtime` — or a
     [Pydantic AI Gateway](../gateway.md) route (`gateway/openai:gpt-realtime`,
     `gateway/google:gemini-live-2.5-flash`), which connects through the gateway's built-in provider —
@@ -685,7 +685,7 @@ def infer_realtime_model(
             return ElevenLabsAgentsRealtimeModel(
                 model_name, provider=_default_provider_name(resolved_provider, 'elevenlabs')
             )
-        case 'fishaudio-agents' | 'fish-audio-agents':
+        case 'fishaudio-agents':
             from .fishaudio_agents import FishAudioAgentsRealtimeModel
 
             # The model string names the model class; the provider is Fish Audio's own.
@@ -702,7 +702,7 @@ def infer_realtime_model(
         case _:
             raise UserError(
                 f'Unknown realtime model provider {provider!r}. Supported providers are `openai`, `azure`, '
-                '`xai`, `elevenlabs`, `google`, `google-cloud`, `elevenlabs-agents`, and `fishaudio-agents` '
-                '(`fish-audio-agents`), or `gateway/openai` / `gateway/google` to route OpenAI or Gemini Live '
+                '`xai`, `elevenlabs`, `google`, `google-cloud`, `elevenlabs-agents`, and `fishaudio-agents`, '
+                'or `gateway/openai` / `gateway/google` to route OpenAI or Gemini Live '
                 'realtime through the Pydantic AI Gateway.'
             )

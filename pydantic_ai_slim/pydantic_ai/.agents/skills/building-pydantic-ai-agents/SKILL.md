@@ -293,7 +293,7 @@ ElevenLabs Agents wraps an agent hosted on ElevenLabs, addressed as `elevenlabs-
 permit the conversation overrides the session sends (instructions, voice, ...) in its Security tab, and its client
 tools must match the session's unless `elevenlabs_agents_tool_sync` is `'sync'` (which updates the agent) or `'off'`.
 Fish Audio Agents wraps a published agent hosted on Fish Audio over LiveKit WebRTC, addressed as
-`fishaudio-agents:<agent_id>` (or `fish-audio-agents:<agent_id>`): install `pydantic-ai-slim[fishaudio-agents-realtime]`,
+`fishaudio-agents:<agent_id>`: install `pydantic-ai-slim[fishaudio-agents-realtime]`,
 enable any session overrides in the agent's `overrides_allowed`, and reconcile client tools with
 `fishaudio_agents_tool_sync` (`'error'` default, `'sync'`, or `'off'`).
 Eleven Realtime (`elevenlabs:eleven_realtime_v1_mini` / `elevenlabs:eleven_realtime_v1_max`) instead takes its
