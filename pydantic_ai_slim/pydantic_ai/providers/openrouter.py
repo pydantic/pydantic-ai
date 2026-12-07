@@ -72,7 +72,7 @@ class OpenRouterModelProfile(OpenAIModelProfile, total=False):
     """Whether a mid-conversation `system` message must go right before an assistant turn or at the end of the request, as on Anthropic's API.
 
     On these routes `OpenRouterModel` moves each one past the user and tool messages that follow it, as
-    `AnthropicModel` does on Anthropic's API. Only meaningful together with
+    `AnthropicModel` does. Only meaningful together with
     `supports_inline_system_prompts`."""
     openrouter_lowest_reasoning_effort: Literal['minimal', 'low']
     """The lowest `reasoning.effort` the route accepts, which `thinking=False` sends when `thinking_always_enabled`.
