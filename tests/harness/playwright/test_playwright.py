@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import json
 import socket
 import sys
 from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
@@ -348,22 +349,38 @@ class _FakeWebSocketRoute:
 
 
 class _FakeCDPSession:
-    """Answers the setup calls an enforced policy makes, for a browser with one context."""
+    """Records what the session sends, and lets a test deliver CDP events to it."""
+
+    child_frames: list[dict[str, object]] = []
+
+    def __init__(self) -> None:
+        self.sent: list[tuple[str, dict[str, object] | None]] = []
+        self.handlers: dict[str, Callable[..., Awaitable[None] | None]] = {}
+        self.targets: list[dict[str, object]] = []
 
     def on(self, event: str, f: Callable[..., Awaitable[None] | None]) -> None:
-        pass
+        self.handlers[event] = f
+
+    async def emit(self, event: str, params: dict[str, object]) -> None:
+        self.handlers[event](params)
+        await anyio.wait_all_tasks_blocked()
 
     async def send(self, method: str, params: dict[str, object] | None = None) -> object:
+        self.sent.append((method, params))
         if method == 'Target.getTargetInfo':
             return {'targetInfo': {'browserContextId': 'context'}}
         if method == 'Page.getFrameTree':
-            return {'frameTree': {'frame': {'id': 'frame'}}}
+            return {'frameTree': {'frame': {'id': 'frame'}, 'childFrames': self.child_frames}}
+        if method == 'Target.getTargets':
+            return {'targetInfos': self.targets}
         return {}
 
 
 class _FakeBrowserContext:
     async def new_cdp_session(self, page: _FakePage) -> _FakeCDPSession:
-        return _FakeCDPSession()
+        cdp = _FakeCDPSession()
+        self.cdp_sessions.append(cdp)
+        return cdp
 
     def __init__(
         self,
@@ -384,6 +401,7 @@ class _FakeBrowserContext:
         self.websocket_handler: Callable[[_FakeWebSocketRoute], Awaitable[None]] | None = None
         self.init_scripts: list[str] = []
         self.init_scripts_at_first_page: list[str] | None = None
+        self.cdp_sessions: list[_FakeCDPSession] = []
 
     @property
     def pages(self) -> list[_FakePage]:
@@ -618,9 +636,6 @@ class _FakePage:
             raise self._aria_snapshot_error
         return self._aria_snapshot_tree
 
-    async def new_browser_cdp_session(self) -> _FakeCDPSession:
-        return _FakeCDPSession()
-
     async def close(self) -> None:
         self.closed = True
         if self._close_error is not None:
@@ -810,6 +825,7 @@ class _FakePlaywrightBrowser:
         self._close_error = close_error
         self.closed = False
         self.contexts: list[_FakeBrowserContext] = []
+        self.cdp = _FakeCDPSession()
 
     async def new_context(
         self,
@@ -829,7 +845,7 @@ class _FakePlaywrightBrowser:
         return context
 
     async def new_browser_cdp_session(self) -> _FakeCDPSession:
-        return _FakeCDPSession()
+        return self.cdp
 
     async def close(self) -> None:
         self.closed = True
@@ -5891,3 +5907,143 @@ class TestSequentialExecution:
 def test_url_host_parses_up_to_the_query(url: str, reason: str) -> None:
     policy = EgressPolicy(blocked_domains=['example.com'])
     assert policy.refuse(EgressRequest(url=url, kind='navigation')) == reason
+
+
+def _paused(url: str, *, frame_id: str = 'frame', resource_type: str = 'XHR') -> dict[str, object]:
+    return {
+        'requestId': 'request',
+        'frameId': frame_id,
+        'resourceType': resource_type,
+        'request': {'url': url, 'method': 'GET'},
+    }
+
+
+@asynccontextmanager
+async def _cdp_browser(
+    monkeypatch: pytest.MonkeyPatch, *, cdp_url: str | None = None, cdp_context: CdpContextMode = 'new'
+) -> AsyncGenerator[tuple[PlaywrightBrowserSession, _FakePlaywrightBrowser]]:
+    cm = _install_fake_driver(monkeypatch, _FakePage())
+    if cdp_context == 'default':
+        _populate_default_context(monkeypatch, tabs=1)
+    async with PlaywrightBrowserSession(cdp_url=cdp_url, cdp_context=cdp_context) as session:
+        await session.ensure_page()
+        browser = cm.driver.chromium.browser
+        assert browser is not None
+        yield session, browser
+
+
+class TestBrowserWideRequestCheck:
+    """The CDP side of the egress policy, which `test_playwright_chromium.py` runs against Chromium where installed."""
+
+    @pytest.mark.parametrize(
+        ('url', 'method'),
+        [
+            ('https://example.com/', 'Fetch.continueRequest'),
+            ('data:text/plain,x', 'Fetch.continueRequest'),
+            ('http://127.0.0.1/', 'Fetch.failRequest'),
+        ],
+    )
+    async def test_a_paused_request_gets_the_policy_decision(
+        self, url: str, method: str, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        async with _cdp_browser(monkeypatch) as (_, browser):
+            await browser.cdp.emit('Fetch.requestPaused', _paused(url))
+
+        assert browser.cdp.sent[-1][0] == method
+
+    @pytest.mark.parametrize(
+        ('target', 'frame_id', 'method'),
+        [
+            ({'targetId': 'tab', 'type': 'page', 'browserContextId': 'context'}, 'tab', 'Fetch.failRequest'),
+            ({'targetId': 'tab', 'type': 'page', 'browserContextId': 'other'}, 'tab', 'Fetch.continueRequest'),
+            (None, 'frame', 'Fetch.failRequest'),
+            (None, 'child', 'Fetch.failRequest'),
+            (None, 'attached', 'Fetch.failRequest'),
+            (None, 'unknown', 'Fetch.continueRequest'),
+        ],
+    )
+    async def test_a_shared_browser_is_checked_for_the_sessions_context(
+        self, target: dict[str, object] | None, frame_id: str, method: str, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(_FakeCDPSession, 'child_frames', [{'frame': {'id': 'child'}}])
+        async with _cdp_browser(monkeypatch, cdp_url='http://cdp.example') as (_, browser):
+            await browser.contexts[0].cdp_sessions[0].emit('Page.frameAttached', {'frameId': 'attached'})
+            browser.cdp.targets = [] if target is None else [target]
+            await browser.cdp.emit('Fetch.requestPaused', _paused('http://127.0.0.1/', frame_id=frame_id))
+
+        assert browser.cdp.sent[-1][0] == method
+
+    async def test_the_default_context_records_only_the_origin(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        async with _cdp_browser(monkeypatch, cdp_url='http://cdp.example', cdp_context='default') as (session, browser):
+            await browser.cdp.emit('Fetch.requestPaused', _paused('http://127.0.0.1/private?q=1'))
+
+        assert [event.url for event in session.events if event.kind == 'request_blocked'] == ['http://127.0.0.1']
+
+    @pytest.mark.parametrize(
+        ('headers', 'method'),
+        [
+            ([{'name': 'Content-Type', 'value': 'text/html'}], 'Fetch.continueRequest'),
+            ([{'name': 'Speculation-Rules', 'value': '"/r"'}], 'Fetch.continueResponse'),
+        ],
+    )
+    async def test_a_paused_document_response(
+        self, headers: list[dict[str, str]], method: str, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        async with _cdp_browser(monkeypatch) as (_, browser):
+            response = {'responseStatusCode': 200, 'responseHeaders': headers}
+            await browser.cdp.emit('Fetch.requestPaused', {**_paused('https://example.com/'), **response})
+
+        assert browser.cdp.sent[-1][0] == method
+
+    async def test_child_targets_are_set_up_before_they_run(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        attached = {'sessionId': 'child', 'targetInfo': {'type': 'worker'}}
+        nested: dict[str, object] = {'method': 'Target.attachedToTarget', 'params': {**attached, 'sessionId': 'inner'}}
+        deeper: dict[str, object] = {
+            'method': 'Target.receivedMessageFromTarget',
+            'params': {'sessionId': 'inner', 'message': json.dumps(nested)},
+        }
+        async with _cdp_browser(monkeypatch) as (_, browser):
+            cdp = browser.contexts[0].cdp_sessions[0]
+            cdp.sent.clear()
+            await cdp.emit('Target.attachedToTarget', {**attached, 'targetInfo': {'type': 'iframe'}})
+            assert len(cdp.sent) == 2
+            reply: dict[str, object] = {'id': 1, 'result': {}}
+            for message in (nested, deeper, reply):
+                await cdp.emit(
+                    'Target.receivedMessageFromTarget', {'sessionId': 'child', 'message': json.dumps(message)}
+                )
+
+        assert [method for method, _ in cdp.sent] == ['Target.sendMessageToTarget'] * 8
+
+    async def test_later_tabs_are_tracked(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        async with _cdp_browser(monkeypatch) as (session, browser):
+            await session.open_tab()
+
+        assert len(browser.contexts[0].cdp_sessions) == 2
+
+    async def test_a_refuse_override_installs_the_guards(self) -> None:
+        class Refusing(toolset_module.EgressPolicy):
+            def refuse(self, request: toolset_module.EgressRequest) -> str | None:
+                return None  # pragma: no cover
+
+        assert Refusing(block_private_addresses=False).enforced()
+
+    @pytest.mark.parametrize('tool', ['get_text', 'snapshot', 'screenshot'])
+    async def test_read_tools_refuse_a_page_the_policy_refuses(self, tool: str) -> None:
+        toolset = _toolset(_FakePage(url='http://127.0.0.1/'))
+        read = {'get_text': toolset.get_text, 'snapshot': toolset.snapshot, 'screenshot': toolset.screenshot}[tool]
+
+        assert str(await read()).startswith(f'Error: {tool} reached a')
+
+    async def test_a_session_with_nothing_to_enforce_tracks_no_popup(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        page = _FakePage()
+        cm = _install_fake_driver(monkeypatch, page)
+        policy = toolset_module.EgressPolicy(block_private_addresses=False)
+        async with PlaywrightBrowserSession(policy=policy) as session:
+            await session.ensure_page()
+            page.emit('popup', _FakePage())
+            assert len(session.pages) == 2
+
+        browser = cm.driver.chromium.browser
+        assert browser is not None
+        assert browser.contexts[0].cdp_sessions == []
