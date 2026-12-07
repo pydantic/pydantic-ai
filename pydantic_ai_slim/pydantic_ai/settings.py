@@ -480,6 +480,7 @@ class ModelSettings(TypedDict, total=False):
 
     * OpenAI
     * Anthropic (`'required'` and specific tools not supported with thinking enabled)
+    * Claude Agent (`'none'` and `'auto'` only; a value that forces a tool call raises a `UserError`)
     * Google
     * Groq
     * Cohere (a named subset is honored by filtering the tool list, not sent as a parameter)

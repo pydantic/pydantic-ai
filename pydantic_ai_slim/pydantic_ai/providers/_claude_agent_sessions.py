@@ -134,6 +134,12 @@ _ENV = {
             'ANTHROPIC_API_KEY',
             'ANTHROPIC_AUTH_TOKEN',
             'ANTHROPIC_BASE_URL',
+            'CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR',
+            # A profile or workload identity of the `ant` CLI's, which Claude Code also prefers over the login.
+            'ANTHROPIC_PROFILE',
+            'ANTHROPIC_IDENTITY_TOKEN',
+            'ANTHROPIC_IDENTITY_TOKEN_FILE',
+            'ANTHROPIC_FEDERATION_RULE_ID',
             'CLAUDE_CODE_USE_BEDROCK',
             'CLAUDE_CODE_USE_VERTEX',
             'CLAUDE_CODE_USE_FOUNDRY',

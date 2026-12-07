@@ -153,6 +153,7 @@ jobs:
             .github/scripts/publish_douwebot_review.py
             .github/scripts/publish_pr_review_checks.py
             .github/scripts/check_api_compatibility.py
+            .github/scripts/compliance_lock.py
             .github/scripts/requirements.txt
           sparse-checkout-cone-mode: false
       - name: Install pinned script dependencies
