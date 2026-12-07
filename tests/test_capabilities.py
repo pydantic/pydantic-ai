@@ -5243,3 +5243,28 @@ async def test_a_result_hook_rejecting_an_answer_raises_raw_from_handle_call_whe
     result = await agent.run('go')
 
     assert result.output == f'raw {type(error).__name__}: {error}'
+
+
+async def test_for_run_sees_root_capability_without_workspace_capability() -> None:
+    """`ctx.root_capability` holds the agent's and the run's capabilities in `for_run`, workspace or not."""
+
+    @dataclass
+    class Sibling(AbstractCapability[Any]):
+        name: str
+
+    seen: list[list[str]] = []
+
+    @dataclass
+    class Inspector(AbstractCapability[Any]):
+        async def for_run(self, ctx: RunContext[Any]) -> AbstractCapability[Any]:
+            assert ctx.root_capability is not None
+            names: list[str] = []
+            ctx.root_capability.apply(lambda cap: names.append(cap.name) if isinstance(cap, Sibling) else None)
+            seen.append(names)
+            return self
+
+    agent = Agent(TestModel(), capabilities=[Inspector(), Sibling('agent')])
+    await agent.run('hi', capabilities=[Sibling('run')])
+    await agent.run('hi')
+
+    assert seen == [['agent', 'run'], ['agent']]
