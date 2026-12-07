@@ -35,15 +35,15 @@ jobs:
           persist-credentials: false
 
       # The tests and packages below use this build, not the committed bundle, which `main`
-      # refreshes only after a web UI change merges (`clai2-web-bundle.yml`).
-      - uses: ./.github/actions/build-clai2-web-ui
+      # refreshes only after a web UI change merges (`pax-web-bundle.yml`).
+      - uses: ./.github/actions/build-pax-web-ui
         with:
           npm-cache: ${{ inputs.use-caches }}
 
       # Two pull requests that each commit a rebuilt minified bundle conflict on it even when their
       # sources merge cleanly, which kept ejecting them from the merge queue (#11554). So a pull
       # request changes the bundle only to commit the build of `main`'s sources, as
-      # `clai2-web-bundle.yml` does, and changes nothing else. `HEAD` is the pull request's merge
+      # `pax-web-bundle.yml` does, and changes nothing else. `HEAD` is the pull request's merge
       # commit, or its merge group entry, so its first parent is what it merges into. The merge
       # queue checks again, so a bundle refresh a later web UI change made stale does not land.
       - name: Check the pull request leaves the built web UI to `main`
@@ -67,7 +67,7 @@ jobs:
             exit 1
           fi
 
-      # `clai2-bleeding.yml` and the release build in `ci.yml` publish this build, so the jobs that
+      # `pax-bleeding.yml` and the release build in `ci.yml` publish this build, so the jobs that
       # package and publish run no npm code.
       - id: upload
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

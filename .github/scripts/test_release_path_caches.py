@@ -21,8 +21,8 @@ from workflow_caches import GITHUB, Call, Job, Step, Triggers, Workflow, called_
 SHIPPING_JOBS = {
     ('ci.yml', 'release'): 'tag',
     ('ci.yml', 'gh-aw-engine-pin-bump'): 'tag',
-    ('clai2-bleeding.yml', 'publish'): 'branch',
-    ('clai2-web-bundle.yml', 'pull-request'): 'branch',
+    ('pax-bleeding.yml', 'publish'): 'branch',
+    ('pax-web-bundle.yml', 'pull-request'): 'branch',
 }
 PUBLISHES = re.compile(
     r'pypa/gh-action-pypi-publish@|\bgh release (?:create|upload)\b|\buv publish\b|\btwine upload\b|\bnpm publish\b'
@@ -113,10 +113,10 @@ def test_release_path_follows_artifacts():
         for shipping, ref_type in SHIPPING_JOBS.items()
     }
     assert paths == {
-        ('ci.yml', 'release'): ['release', 'release-build', 'test-clai2-web / web-ui'],
+        ('ci.yml', 'release'): ['release', 'release-build', 'test-pax-web / web-ui'],
         ('ci.yml', 'gh-aw-engine-pin-bump'): ['gh-aw-engine-pin', 'gh-aw-engine-pin-bump'],
-        ('clai2-bleeding.yml', 'publish'): ['publish', 'validate / web-ui'],
-        ('clai2-web-bundle.yml', 'pull-request'): ['build', 'pull-request'],
+        ('pax-bleeding.yml', 'publish'): ['publish', 'validate / web-ui'],
+        ('pax-web-bundle.yml', 'pull-request'): ['build', 'pull-request'],
     }
 
 
@@ -125,19 +125,19 @@ def test_every_publishing_job_is_a_shipping_job():
     publishing_files = {
         path.relative_to(GITHUB).as_posix() for path in files if PUBLISHES.search(path.read_text('utf-8'))
     }
-    assert publishing_files == {'workflows/ci.yml', 'workflows/clai2-bleeding.yml'}
+    assert publishing_files == {'workflows/ci.yml', 'workflows/pax-bleeding.yml'}
     publishing = {
         (workflow, name)
-        for workflow in ('ci.yml', 'clai2-bleeding.yml')
+        for workflow in ('ci.yml', 'pax-bleeding.yml')
         for name, job in _workflow(workflow).jobs.items()
         if any(PUBLISHES.search(f'{step.uses} {step.run}') for step in job.steps)
     }
-    assert publishing == {('ci.yml', 'release'), ('clai2-bleeding.yml', 'publish')}
+    assert publishing == {('ci.yml', 'release'), ('pax-bleeding.yml', 'publish')}
     assert publishing <= SHIPPING_JOBS.keys()
 
 
 def test_web_ui_job_keeps_its_caches_on_branches():
-    web_ui = _run_jobs('ci.yml', {'github.ref_type': 'branch'})['test-clai2-web / web-ui']
+    web_ui = _run_jobs('ci.yml', {'github.ref_type': 'branch'})['test-pax-web / web-ui']
     assert list(possible_caches(web_ui.job.steps, web_ui.context)) == [
         "actions/setup-node needs `cache` '', not 'npm'",
         # The local `setup-uv` action runs `setup-uv` once more when the first run fails.
@@ -192,7 +192,7 @@ def test_a_download_in_a_called_workflow_is_reported():
             ),
             id='unknown expression',
         ),
-        pytest.param(Step(uses='./.github/actions/build-clai2-web-ui'), id='local action default'),
+        pytest.param(Step(uses='./.github/actions/build-pax-web-ui'), id='local action default'),
     ],
 )
 def test_a_step_that_may_restore_a_cache_on_tags_is_reported(step: Step):
