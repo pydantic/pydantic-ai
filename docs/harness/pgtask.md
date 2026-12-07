@@ -233,13 +233,11 @@ one model response at the same time, pass `parallel_execution_mode='parallel_ord
 events are sent in the order the model asked for the calls, once all of them finish. Plain
 `'parallel'` isn't supported, because the step numbers have to come out the same after a crash.
 
-Keep the default if another capability's `before_tool_execute` or `wrap_tool_execute` hook waits on
-something before the tool runs. With tools running at the same time, that wait can change which
-call of a tool gets which number, so after a crash a call could get another call's saved result.
+Each call then names its steps after the call, run step and run, so after a crash each call gets
+its own saved results, whatever order the calls start in.
 
-Inside a task, tool calls still run one at a time when the run has a [workspace](../workspace.md), as
-concurrent tools' workspace calls could read each other's saved results after a crash, and
-[`BackgroundTools`](background-tools.md) runs background tools in the foreground, each alone.
+Inside a task, [`BackgroundTools`](background-tools.md) refuses this mode with a `UserError`: a
+suspension ends the run, which would cancel background tasks and lose their results.
 
 ## Code Mode
 

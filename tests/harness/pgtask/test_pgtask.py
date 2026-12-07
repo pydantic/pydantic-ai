@@ -971,29 +971,37 @@ class TestParallelExecutionMode:
             {'result': 'second', 'kind': 'tool_return'},
         )
 
-    async def test_background_tools_run_in_the_foreground_when_tools_run_concurrently(
-        self, pgtask_db: PGTaskDatabase
-    ) -> None:
-        # pgtask identifies steps by start order (https://github.com/pydantic/pydantic-ai/issues/14500), and suspending
-        # ends the run, which would cancel a background task (#14493), so the tool runs in the foreground.
+    async def test_background_tools_are_refused_when_tools_run_concurrently(self, pgtask_db: PGTaskDatabase) -> None:
+        # Suspending ends the run, which would cancel a background task and lose its result
+        # (https://github.com/pydantic/pydantic-ai/issues/14493), so the run refuses before its first request.
+        requests = {'calls': 0}
         agent = Agent(
-            _tool_calling_model(ToolCallPart('research', {})),
+            _tool_calling_model(ToolCallPart('research', {}), counter=requests),
             name='bg',
             capabilities=[PGTaskDurability(parallel_execution_mode='parallel_ordered_events'), BackgroundTools()],
         )
 
         @agent.tool_plain(metadata={'background': True})
         async def research() -> str:
-            return 'findings'
+            return 'findings'  # pragma: no cover
 
-        outputs: list[str] = []
+        errors: list[UserError] = []
 
         async def body(attempt: int) -> None:
-            with pytest.warns(UserWarning, match=r"runs 'research' in the foreground because pgtask identifies"):
-                outputs.append((await agent.run('go')).output)
+            with pytest.raises(UserError) as error:
+                await agent.run('go')
+            errors.append(error.value)
 
-        await run_in_task(pgtask_db, body)
-        assert outputs == ['done']
+        task_id = await run_in_task(pgtask_db, body)
+        assert requests == {'calls': 0}
+        assert await checkpoints(pgtask_db, task_id) == {}
+        assert [str(error) for error in errors] == snapshot(
+            [
+                "`BackgroundTools` cannot run 'research' in the background under pgtask with tools running concurrently: "
+                'suspending the run ends it, which would cancel background tasks and lose their results. Use the '
+                "engine's default `parallel_execution_mode='sequential'`, where background tools run in the foreground."
+            ]
+        )
 
 
 class TestMcp:

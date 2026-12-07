@@ -4,6 +4,7 @@ import asyncio
 import copy
 import uuid
 from abc import abstractmethod
+from collections import Counter
 from collections.abc import (
     AsyncGenerator,
     AsyncIterable,
@@ -45,8 +46,10 @@ from pydantic_ai.capabilities import ModelFallback, ProcessEventStream, SetToolM
 from pydantic_ai.capabilities.abstract import (
     AbstractCapability,
     CapabilityOrdering,
+    ValidatedToolArgs,
     WrapModelRequestHandler,
     WrapRunHandler,
+    WrapToolExecuteHandler,
     leaf_capabilities,
     select_workspace,
 )
@@ -664,6 +667,7 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
         self._event_stream_handler = event_stream_handler
         self._process_event_stream = ProcessEventStream(event_stream_handler) if event_stream_handler else None
         self._toolsets_by_id: dict[str, WrapperToolset[AgentDepsT]] = {}
+        self._tool_call_executions: dict[str | None, Counter[tuple[int, str | None]]] = {}
         self._wrapper_toolset_leaf_ids: frozenset[str] = frozenset()
         self._bound_model_operations: _BoundModelOperations | None = None
         self._bound_event_operation: BoundDurableOperation[EventStreamHandlerParams, Any, None] | None = None
@@ -1567,22 +1571,65 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
         sleep_scope = (
             set_agent_graph_sleep(partial(self._sleep_in_container, ctx.run_id)) if has_timer else nullcontext()
         )
-        with _refuse_unsupported_external_events(self.engine_name), sleep_scope:
-            if not self._runs_tools_sequentially(ctx) or agent is None:
-                return await handler()
-            with agent.parallel_tool_call_execution_mode('sequential'):
-                return await handler()
+        self._tool_call_executions[ctx.run_id] = Counter()
+        try:
+            with _refuse_unsupported_external_events(self.engine_name), sleep_scope:
+                if not self.engine_spec.sequential_tools_in_durable_context or agent is None:
+                    return await handler()
+                with agent.parallel_tool_call_execution_mode('sequential'):
+                    return await handler()
+        finally:
+            self._tool_call_executions.pop(ctx.run_id, None)
 
-    def _runs_tools_sequentially(self, ctx: RunContext[AgentDepsT]) -> bool:
-        """Whether the run's tool calls run one at a time in the durable container.
+    async def run_concurrent_unit(self, ctx: RunContext[AgentDepsT], key: str, body: Callable[[], Awaitable[_T]]) -> _T:
+        """Run `body`, work that runs alongside other work of the run, so its durable units are identified by `key`.
 
-        On an engine that identifies recorded units by start order, they do with a workspace: concurrent tools'
-        workspace calls could otherwise read each other's recorded results on recovery (#14500).
+        On an engine that identifies each recorded unit by the order units start in, concurrent work could start its
+        units in another order on recovery and read another unit's recorded result
+        (https://github.com/pydantic/pydantic-ai/issues/14500). Such an engine overrides this to scope the units
+        `body` calls under `key`, which must name the work the same way on every execution of the run. Here, `body`
+        just runs.
         """
-        spec = self.engine_spec
-        return spec.sequential_tools_in_durable_context or (
-            spec._steps_identified_by_start_order and ctx.workspace.attached  # pyright: ignore[reportPrivateUsage]
+        return await body()
+
+    @property
+    def scopes_concurrent_units(self) -> bool:
+        """Whether work run through `run_concurrent_unit` keeps its own recorded results on recovery.
+
+        Only not on an engine that identifies recorded units by start order and has no way to scope them, such as
+        AWS Lambda: work there must not run alongside other work.
+        """
+        return (
+            not self.engine_spec._steps_identified_by_start_order  # pyright: ignore[reportPrivateUsage]
+            or type(self).run_concurrent_unit is not BaseDurabilityCapability.run_concurrent_unit
         )
+
+    def _concurrent_tool_call_key(self, ctx: RunContext[AgentDepsT], tool_def: ToolDefinition) -> str | None:
+        """The key naming this execution of a tool call for `run_concurrent_unit`, if it can run alongside others."""
+        manager = ctx.tool_manager
+        executions = self._tool_call_executions.get(ctx.run_id)
+        if tool_def.sequential or manager is None or executions is None or not self.in_durable_context:
+            return None
+        if manager.get_parallel_execution_mode() == 'sequential':
+            return None
+        # A capability can execute a tool call more than once, and each execution gets its own key.
+        call = (ctx.run_step, ctx.tool_call_id)
+        execution = executions[call]
+        executions[call] += 1
+        return f'{ctx.run_id}-{ctx.run_step}-{execution}-{ctx.tool_call_id}'
+
+    async def _execute_tool_call(
+        self,
+        ctx: RunContext[AgentDepsT],
+        tool_def: ToolDefinition,
+        args: ValidatedToolArgs,
+        handler: WrapToolExecuteHandler,
+    ) -> Any:
+        """Execute a tool call through `run_concurrent_unit` when it can run alongside others."""
+        key = self._concurrent_tool_call_key(ctx, tool_def)
+        if key is None:
+            return await handler(args)
+        return await self.run_concurrent_unit(ctx, key, lambda: handler(args))
 
     async def durable_sleep(self, seconds: float) -> None:
         """Wait `seconds` in the durable container, for a delay the agent graph makes during a run.

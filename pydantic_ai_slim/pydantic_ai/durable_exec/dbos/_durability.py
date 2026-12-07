@@ -2,12 +2,12 @@ from __future__ import annotations
 
 import asyncio
 from collections import deque
-from collections.abc import Callable, Coroutine, Mapping
+from collections.abc import Awaitable, Callable, Coroutine, Mapping
 from contextlib import nullcontext
 from contextvars import Context, ContextVar
 from dataclasses import dataclass, replace
 from datetime import datetime
-from typing import TYPE_CHECKING, Any, Literal, cast
+from typing import TYPE_CHECKING, Any, Literal, TypeVar, cast
 from weakref import WeakKeyDictionary
 
 import anyio
@@ -19,11 +19,17 @@ from dbos._error import (
 from pydantic import TypeAdapter, ValidationError
 
 from pydantic_ai._cancel import provide_run_deadline
+from pydantic_ai._enqueue import unit_bodies_run_here
 from pydantic_ai._utils import now_utc
 from pydantic_ai.agent import EventStreamHandler, ParallelExecutionMode
 from pydantic_ai.agent.abstract import AbstractAgent
 from pydantic_ai.capabilities import SetToolMetadata
-from pydantic_ai.capabilities.abstract import AbstractCapability, WrapRunHandler
+from pydantic_ai.capabilities.abstract import (
+    AbstractCapability,
+    ValidatedToolArgs,
+    WrapRunHandler,
+    WrapToolExecuteHandler,
+)
 from pydantic_ai.durable_exec._base import (
     REJECTED_EVENT_DISPATCH_PATCH,
     BaseDurabilityCapability,
@@ -42,7 +48,7 @@ from pydantic_ai.durable_exec._toolset import (
 )
 from pydantic_ai.durable_exec._workspace import DurableWorkspace
 from pydantic_ai.exceptions import UserError
-from pydantic_ai.messages import AgentStreamEvent, ModelResponseRejectedEvent
+from pydantic_ai.messages import AgentStreamEvent, ModelResponseRejectedEvent, ToolCallPart
 from pydantic_ai.models import Model
 from pydantic_ai.run import AgentRunResult
 from pydantic_ai.tools import AgentDepsT, RunContext, ToolDefinition, matches_tool_selector
@@ -50,6 +56,7 @@ from pydantic_ai.toolsets import AbstractToolset, FunctionToolset, ToolsetTool
 from pydantic_ai.toolsets.function import FunctionToolsetTool
 
 from ._agent import DBOSParallelExecutionMode
+from ._concurrent_units import end_units_probe, probe_units_patch, run_handed_over_unit, run_unit, units_enabled
 from ._function_toolset import ToolInstanceDefaultsGateToolset
 from ._operation_backend import DBOSBoundOperation, DBOSOperationBackend, DBOSOperationConfig
 from ._operation_names import DBOSOperationNamer
@@ -58,6 +65,8 @@ from ._utils import ChildWorkflowConfig, StepConfig, guard_enqueue_in_workflow, 
 
 if TYPE_CHECKING:
     from dbos import StepReservation
+
+_T = TypeVar('_T')
 
 _child_workflow_executions: WeakKeyDictionary[DBOSContext, dict[tuple[str | None, int, str | None], int]] = (
     WeakKeyDictionary()
@@ -154,8 +163,7 @@ class DBOSDurability(BaseDurabilityCapability[AgentDepsT]):
             parallel_execution_mode: Tool-call execution mode applied for the duration
                 of every run. Defaults to `'parallel_ordered_events'` so events
                 replay deterministically. Set to `'sequential'` for strict ordering.
-                A run with a workspace runs its tool calls sequentially, except that tools
-                that run in a child workflow run in parallel.
+                A tool call that can run alongside others runs in a workflow of its own.
             register_legacy_workflows: Register the workflow names used by the deprecated
                 `DBOSAgent` so in-flight wrapper-era workflows can recover during migration.
         """
@@ -173,6 +181,7 @@ class DBOSDurability(BaseDurabilityCapability[AgentDepsT]):
             tuple[str | None, str | None], dict[int, deque[StepReservation | None]]
         ] = {}
         self._child_workflow_toolsets: dict[str, DurableFunctionToolset[AgentDepsT]] = {}
+        self._concurrent_unit_workflow: Callable[[], Coroutine[Any, Any, Any]] | None = None
         self._child_workflow_metadata_capability = False
         self._init_legacy_context_vars()
 
@@ -211,6 +220,13 @@ class DBOSDurability(BaseDurabilityCapability[AgentDepsT]):
             event = self._bind_event_operation(self._operation_backend)
             assert isinstance(event, DBOSBoundOperation)
             self._bound_event_operation = event
+
+        @DBOS.workflow(name=f'{self.name}__concurrent_unit')
+        async def concurrent_unit_workflow() -> Any:
+            # DBOS hashes registered workflow source into the application version, so the body lives elsewhere.
+            return await run_handed_over_unit()
+
+        self._concurrent_unit_workflow = concurrent_unit_workflow
 
         # --- MCP toolset wrapping ---
         self._register_toolsets(agent)
@@ -264,6 +280,10 @@ class DBOSDurability(BaseDurabilityCapability[AgentDepsT]):
     async def durable_sleep(self, seconds: float) -> None:
         """Wait with `DBOS.sleep_async`, a recorded step, so recovery skips a completed wait."""
         await sleep_in_workflow(seconds)
+
+    @property
+    def scopes_concurrent_units(self) -> bool:
+        return not self.in_durable_context or units_enabled()
 
     @property
     def in_durable_unit(self) -> bool:
@@ -465,16 +485,14 @@ class DBOSDurability(BaseDurabilityCapability[AgentDepsT]):
 
     # --- Capability hooks ---
 
-    def _runs_tools_sequentially(self, ctx: RunContext[AgentDepsT]) -> bool:
-        # With child-workflow tools, `prepare_tools` runs every other tool alone instead.
-        return super()._runs_tools_sequentially(ctx) and not self._child_workflow_toolsets
-
     async def prepare_tools(self, ctx: RunContext[AgentDepsT], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
-        """With a workspace and child-workflow tools, run each tool outside a child workflow alone.
+        """In a workflow recorded before units, with a workspace and child-workflow tools, run other tools alone.
 
         DBOS numbers steps as they start, so steps from concurrent tools could replay into the wrong call.
         """
         if not (self._child_workflow_toolsets and self.in_durable_context and ctx.workspace.attached):
+            return tool_defs
+        if units_enabled():
             return tool_defs
         assert ctx.root_capability is not None
         set_metadata: list[SetToolMetadata[AgentDepsT]] = []
@@ -509,6 +527,39 @@ class DBOSDurability(BaseDurabilityCapability[AgentDepsT]):
                 metadata = {**metadata, **capability.metadata}
         return selects_child_workflow(metadata, 'dbos')
 
+    async def wrap_tool_execute(
+        self,
+        ctx: RunContext[AgentDepsT],
+        *,
+        call: ToolCallPart,
+        tool_def: ToolDefinition,
+        args: ValidatedToolArgs,
+        handler: WrapToolExecuteHandler,
+    ) -> Any:
+        """Run a tool call that can run alongside others in a workflow of its own, so recovery replays its own steps."""
+        key = self._concurrent_tool_call_key(ctx, tool_def)
+        # A tool that runs in a child workflow of its own already has its own steps.
+        if key is None or selects_child_workflow(tool_def.metadata, 'dbos') or not units_enabled():
+            return await handler(args)
+        with unit_bodies_run_here() as run_here:
+            payload = await self.run_concurrent_unit(ctx, key, lambda: record_tool_call_result(handler(args)))
+        return await self._recorded_tool_result(payload, ctx, run_here=run_here)
+
+    async def run_concurrent_unit(self, ctx: RunContext[AgentDepsT], key: str, body: Callable[[], Awaitable[_T]]) -> _T:
+        """Run `body` in a workflow of its own, whose ID is derived from the workflow's and `key`.
+
+        DBOS numbers steps in the order they start, and matches a child workflow to the step position it started at,
+        so `body` runs in a workflow started outside the run's workflow: the run's workflow records nothing for it,
+        and recovery attaches to the unit's workflow by its ID, or returns its recorded result. The unit's workflow
+        runs `body` in this process, with the run's context variables; one DBOS recovers by itself waits for the run,
+        recovered alongside it, to hand `body` over again.
+        """
+        if not self.in_durable_context or not units_enabled():
+            return await body()
+        workflow = self._concurrent_unit_workflow
+        assert workflow is not None
+        return await run_unit(workflow, f'{DBOS.workflow_id}-{key}', body)
+
     async def wrap_run(
         self,
         ctx: RunContext[AgentDepsT],
@@ -520,6 +571,13 @@ class DBOSDurability(BaseDurabilityCapability[AgentDepsT]):
         if agent is None:  # pragma: no cover
             return await handler()
         mode = self._parallel_execution_mode
+        probe = None
+        if self.in_durable_context and not self._in_legacy_workflow.get():
+            probe = await probe_units_patch()
+            # A workflow recorded before units runs tools that make several workspace steps each alone, unless
+            # child-workflow tools run alongside them (see `prepare_tools`).
+            if not units_enabled() and ctx.workspace.attached and not self._child_workflow_toolsets:
+                mode = 'sequential'
         key = (DBOS.workflow_id, ctx.run_id)
         reserve_events = (
             self.in_durable_context and self._event_stream_handler is not None and not self._in_legacy_workflow.get()
@@ -532,6 +590,8 @@ class DBOSDurability(BaseDurabilityCapability[AgentDepsT]):
         finally:
             if reserve_events:
                 self._event_step_reservations.pop(key)
+            if probe is not None:
+                end_units_probe(probe)
 
 
 _child_workflow_config_adapter = TypeAdapter(ChildWorkflowConfig)

@@ -10,18 +10,20 @@ except ImportError as _import_error:
         'you can use the `pgtask` optional group -- `pip install "pydantic-ai-harness[pgtask]"`'
     ) from _import_error
 
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from contextlib import ExitStack
 from dataclasses import dataclass
 from typing import Any, ClassVar, Literal
 
 from pydantic_ai.agent import EventStreamHandler, ParallelExecutionMode
-from pydantic_ai.capabilities import WrapRunHandler
+from pydantic_ai.capabilities import ValidatedToolArgs, WrapRunHandler, WrapToolExecuteHandler
 from pydantic_ai.durable_exec import BaseDurabilityCapability, DurabilityEngineSpec, conversation_id_from_run_id
 from pydantic_ai.external_events import external_event_scope
+from pydantic_ai.messages import ToolCallPart
 from pydantic_ai.models import Model
 from pydantic_ai.run import AgentRunResult
-from pydantic_ai.tools import AgentDepsT, RunContext
+from pydantic_ai.tools import AgentDepsT, RunContext, ToolDefinition
+from pydantic_ai_harness._durable import T, run_in_unit_scope
 
 from ._context import ENGINE_NAME, TaskSuspended, current_task_steps
 from ._external_events import PGTaskExternalEventWaiter
@@ -115,6 +117,21 @@ class PGTaskDurability(BaseDurabilityCapability[AgentDepsT]):
         assert steps is not None
         # pgtask rejects a negative delay.
         await steps.sleep_for(f'{self.name}__sleep', max(seconds, 0))
+
+    async def run_concurrent_unit(self, ctx: RunContext[AgentDepsT], key: str, body: Callable[[], Awaitable[T]]) -> T:
+        """Scope the steps `body` uses under `key`, so they're numbered apart from other concurrent work's."""
+        return await run_in_unit_scope(key, body) if self.in_durable_context else await body()
+
+    async def wrap_tool_execute(
+        self,
+        ctx: RunContext[AgentDepsT],
+        *,
+        call: ToolCallPart,
+        tool_def: ToolDefinition,
+        args: ValidatedToolArgs,
+        handler: WrapToolExecuteHandler,
+    ) -> Any:
+        return await self._execute_tool_call(ctx, tool_def, args, handler)
 
     def get_default_run_id(self) -> str | None:
         steps = current_task_steps()

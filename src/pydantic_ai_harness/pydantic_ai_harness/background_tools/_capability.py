@@ -25,6 +25,7 @@ from pydantic_ai.capabilities import (
     RawToolArgs,
     SetToolMetadata,
 )
+from pydantic_ai.durable_exec import BaseDurabilityCapability
 from pydantic_ai.exceptions import (
     ApprovalRequired,
     CallDeferred,
@@ -47,7 +48,6 @@ from pydantic_ai.tools import (
 )
 from pydantic_ai.toolsets import AbstractToolset, PreparedToolset
 from pydantic_ai_harness._background_completion import BackgroundToolResultPart, make_background_result
-from pydantic_ai_harness._durable import start_order_engine_spec
 
 if TYPE_CHECKING:
     from pydantic_ai._instructions import AgentInstructions
@@ -75,26 +75,28 @@ _backgrounded_call: ContextVar[ToolCallPart | None] = ContextVar(
 """The tool call a background task is running, so another `BackgroundTools` instance does not schedule it again."""
 
 
-def _foreground_reason(ctx: RunContext[Any]) -> str | None:
-    """Why no tool can run in the background in this run, or `None` if one can."""
-    if ctx.tool_manager is not None and ctx.tool_manager.get_parallel_execution_mode() == 'sequential':
-        return (
-            'this run executes tools sequentially (parallel execution mode `sequential`, which a durable engine such '
-            'as AWS Lambda, Absurd or pgtask sets)'
-        )
-    if (spec := start_order_engine_spec(ctx)) is not None:
-        unit = spec.durable_unit_noun
-        return (
-            f'{spec.engine_name} identifies each recorded {unit} by the order it starts in, so on recovery a '
-            f'background call could read the recorded result of another {unit} '
-            '(https://github.com/pydantic/pydantic-ai/issues/14500)'
-        )
-    return None
+def _runs_tools_sequentially(ctx: RunContext[Any]) -> bool:
+    """Whether the run executes its tool calls one at a time, so no tool can run in the background."""
+    return ctx.tool_manager is not None and ctx.tool_manager.get_parallel_execution_mode() == 'sequential'
+
+
+def _engine_suspending_by_ending_run(ctx: RunContext[Any]) -> str | None:
+    """The name of the durable engine running this code, if it suspends a run by ending it, which cancels its tasks."""
+    return next(
+        (
+            capability.engine_name
+            for capability in ctx.capabilities.values()
+            if isinstance(capability, BaseDurabilityCapability)
+            and capability.in_durable_context
+            and capability.engine_spec.control_flow_error_types
+        ),
+        None,
+    )
 
 
 def _instructions(ctx: RunContext[Any]) -> str | None:
-    # No call runs in the background in a realtime session or a foreground-only run; see `_background_mode`.
-    return None if ctx.realtime or _foreground_reason(ctx) else _INSTRUCTIONS
+    # No call runs in the background in a realtime session or a sequential run; see `_background_mode`.
+    return None if ctx.realtime or _runs_tools_sequentially(ctx) else _INSTRUCTIONS
 
 
 def _position_in_response(ctx: RunContext[Any], call: ToolCallPart) -> int:
@@ -261,7 +263,7 @@ class BackgroundTools(AbstractCapability[AgentDepsT]):
     """
 
     tools: ToolSelector[AgentDepsT] = _marked_or_long_running
-    """Which tools always run in the background, unless the run keeps tools in the foreground (see the guide).
+    """Which tools always run in the background, unless the run executes tools sequentially.
 
     Use `'all'`, a list of names, matching metadata, or a function that chooses each tool. The
     default selects tools with `metadata={'background': True}`, or `long_running=True` in their
@@ -312,7 +314,7 @@ class BackgroundTools(AbstractCapability[AgentDepsT]):
         default_factory=dict[str, Literal['always', 'optional'] | None], init=False, repr=False, compare=False
     )
     _warned_foreground: bool = field(default=False, init=False, repr=False, compare=False)
-    """Whether this run has warned that its background tools run in the foreground."""
+    """Whether this run has warned that its tools run in the foreground because it executes them sequentially."""
 
     def get_instructions(self) -> AgentInstructions[AgentDepsT] | None:
         return _instructions
@@ -332,7 +334,7 @@ class BackgroundTools(AbstractCapability[AgentDepsT]):
         self, ctx: RunContext[AgentDepsT], tool_def: ToolDefinition
     ) -> Literal['always', 'optional'] | None:
         """Whether `tool_def` always runs in the background, may on request, or cannot in this run."""
-        return None if _foreground_reason(ctx) else await self._selected_mode(ctx, tool_def)
+        return None if _runs_tools_sequentially(ctx) else await self._selected_mode(ctx, tool_def)
 
     async def _selected_mode(
         self, ctx: RunContext[AgentDepsT], tool_def: ToolDefinition
@@ -360,23 +362,30 @@ class BackgroundTools(AbstractCapability[AgentDepsT]):
         # Core skips a deferred capability's hooks until it is loaded, but not its wrapper toolset.
         if self.defer_loading is True and self.id not in ctx.active_capability_ids:
             return tool_defs
-        reason = _foreground_reason(ctx)
+        sequential = _runs_tools_sequentially(ctx)
         prepared: list[ToolDefinition] = []
         foreground: list[str] = []
         for tool_def in tool_defs:
             mode = await self._selected_mode(ctx, tool_def)
-            if reason and mode is not None:
+            if sequential and mode is not None:
                 foreground.append(tool_def.name)
-                # It runs alone, so its units don't interleave with other tools' either.
-                tool_def = replace(tool_def, sequential=True)
                 mode = None
             self._prepared_modes[tool_def.name] = mode
             prepared.append(_with_run_in_background(tool_def) if mode == 'optional' else tool_def)
+        background = [name for name, mode in self._prepared_modes.items() if mode is not None]
+        if background and (engine := _engine_suspending_by_ending_run(ctx)):
+            raise UserError(
+                f'`BackgroundTools` cannot run {", ".join(map(repr, background))} in the background under {engine} '
+                'with tools running concurrently: suspending the run ends it, which would cancel background tasks '
+                "and lose their results. Use the engine's default `parallel_execution_mode='sequential'`, where "
+                'background tools run in the foreground.'
+            )
         if foreground and not self._warned_foreground:
             self._warned_foreground = True
             warnings.warn(
-                f'`BackgroundTools` runs {", ".join(map(repr, foreground))} in the foreground because {reason}, '
-                'and does not tell the model about background calls.',
+                f'`BackgroundTools` runs {", ".join(map(repr, foreground))} in the foreground because this run '
+                'executes tools sequentially (parallel execution mode `sequential`, which a durable engine such as '
+                'AWS Lambda, Absurd or pgtask sets), and does not tell the model about background calls.',
                 UserWarning,
             )
         return prepared

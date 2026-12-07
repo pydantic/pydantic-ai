@@ -51,7 +51,6 @@ except ImportError as _import_error:  # pragma: no cover
         'Install it with: uv add "pydantic-ai-harness[dynamic-workflow]"'
     ) from _import_error
 
-from pydantic_ai_harness._durable import start_order_engine_spec
 from pydantic_ai_harness._monty_exec import (
     DispatchFn,
     MontyExecutor,
@@ -337,6 +336,12 @@ class _LambdaBranches:
             for branch, result in zip(group, results):
                 if not branch.future.done():  # pragma: no branch - only a cancelled dispatch is done early
                     branch.future.set_result(result)
+
+
+def _cannot_run_concurrently(agent: AbstractAgent[Any, object]) -> bool:
+    """Whether the agent runs durably on an engine where concurrent runs could read each other's recorded results."""
+    durability = BaseDurabilityCapability.from_agent(agent)
+    return durability is not None and durability.in_durable_context and not durability.scopes_concurrent_units
 
 
 def _agent_return_schema(agent: AbstractAgent[AgentDepsT, object]) -> dict[str, Any] | None:
@@ -933,6 +938,7 @@ class DynamicWorkflowToolset(AbstractToolset[AgentDepsT]):
         if self._call_count >= self.max_agent_calls:
             raise _BudgetExhaustedError(self.max_agent_calls)
         self._call_count += 1
+        dispatch_key = f'{ctx.run_id}-{ctx.run_step}-{ctx.tool_call_id}-{self._call_count}'
         agent = self._by_name[agent_name].agent
         # Also suspension-free: concurrent dispatches join the batch in dispatch order.
         branch = branches.submit(agent, partial(self._run_recorded, agent_name, task, ctx)) if branches else None
@@ -941,7 +947,10 @@ class DynamicWorkflowToolset(AbstractToolset[AgentDepsT]):
             if 'error' in recorded:
                 raise RuntimeError(recorded['error'])
             return recorded['output']
-        return await self._run_sub_agent(agent_name, task, ctx)
+        run = partial(self._run_sub_agent, agent_name, task, ctx)
+        durability = BaseDurabilityCapability.from_agent(agent)
+        # On an engine that identifies steps by start order, concurrent sub-agents' steps are scoped to each call.
+        return await (durability.run_concurrent_unit(ctx, dispatch_key, run) if durability is not None else run())
 
     async def _run_recorded(self, agent_name: str, task: str, ctx: RunContext[AgentDepsT]) -> dict[str, Any]:
         """Run one sub-agent with its failure carried as data, so its branch records it rather than failing."""
@@ -1057,11 +1066,8 @@ class DynamicWorkflowToolset(AbstractToolset[AgentDepsT]):
         in_temporal = in_temporal_workflow()
         bridge = _lambda_bridge()
         branches = _LambdaBranches(bridge, self.tool_name) if bridge is not None else None
-        # Without Lambda's branches, an engine that identifies steps by start order could replay one concurrent
-        # sub-agent's results into another call.
-        sequential = branches is None and any(
-            start_order_engine_spec(w.agent) is not None for w in self._by_name.values()
-        )
+        # Without Lambda's branches, concurrent sub-agents on an engine that can't scope their steps run one at a time.
+        sequential = branches is None and any(_cannot_run_concurrently(w.agent) for w in self._by_name.values())
         scheduled_dispatch, flush = self._schedule(ctx, dispatch, branches, sequential=sequential)
         limits = _resolve_resource_limits(self.resource_limits)
         capture = PrintCapture()

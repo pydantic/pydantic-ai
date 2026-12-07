@@ -233,13 +233,9 @@ step names, so let in-flight tasks finish on the previous version before deployi
 ## Parallel execution
 
 Tool calls run sequentially by default. Pass `parallel_execution_mode='parallel_ordered_events'` to
-run them concurrently; plain `'parallel'` is not supported. Stay sequential if a capability hook
-such as `before_tool_execute` or `wrap_tool_execute` awaits before the tool runs, as that can
-reorder concurrent calls of the same tool on replay.
-
-Inside a task, tool calls still run one at a time when the run has a workspace, as concurrent tools'
-workspace calls could read each other's saved results after a crash, and `BackgroundTools` runs
-background tools in the foreground, each alone.
+run them concurrently; plain `'parallel'` is not supported. Each tool call then names its steps after the call, run step and
+run (`<step>@<run>-<run step>-<execution>-<tool call>`), so concurrent calls' steps are numbered apart
+and replay to their own checkpoints whatever order they start in.
 
 ## Code Mode
 

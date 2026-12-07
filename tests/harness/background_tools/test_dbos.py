@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 
 try:
-    from dbos import DBOS, DBOSConfig, SetWorkflowID
+    from dbos import DBOS, DBOSConfig, SetWorkflowID, WorkflowHandleAsync
 
     from pydantic_ai.durable_exec.dbos import DBOSDurability
 except ImportError:  # pragma: lax no cover
@@ -31,26 +31,28 @@ class _ProcessCrash(BaseException):
 
 
 class _Gates:
-    """Orders the steps so that, run concurrently, the background tool's second step would start while the run waits."""
+    """Orders the first run's steps, so the background tool's second step starts while the run waits."""
 
-    def __init__(self, *, crash: bool) -> None:
+    def __init__(self, *, crash: bool = True) -> None:
         self.crash = crash
-        self.pause_started = False
         self.may_sleep = asyncio.Event()
         """Set once `search` is under way: its body started (first run), or it returned its recorded result (replay)."""
         self.may_finish_search = asyncio.Event()
         """Set as the foreground tool starts its durable sleep."""
         self.summarized = asyncio.Event()
+        if not crash:
+            # On recovery each tool's own workflow resumes from its last recorded step, and the other may not run.
+            self.may_sleep.set()
+            self.summarized.set()
 
 
-_gates = _Gates(crash=True)
+_gates = _Gates()
 
 
 @DBOS.step()
 async def search() -> str:
     _gates.may_sleep.set()
-    if _gates.pause_started:  # a slow step: run alongside `pause`, it finishes only once the run is waiting
-        await _gates.may_finish_search.wait()
+    await _gates.may_finish_search.wait()  # a slow step: it finishes only once the run is waiting
     return 'found'
 
 
@@ -62,7 +64,8 @@ async def summarize() -> str:
 async def research() -> str:
     """Research the topic."""
     await search()
-    # On replay `search` returns its recorded result without running its body.
+    # On replay `search` returns its recorded result without running its body, so this lets the foreground tool sleep,
+    # and `summarize` reserves its step number before that tool resumes: the race the replay loses, made deterministic.
     _gates.may_sleep.set()
     summary = await summarize()
     _gates.summarized.set()
@@ -76,7 +79,6 @@ async def prepare() -> str:
 
 async def pause() -> str:
     """Wait a while in workflow code."""
-    _gates.pause_started = True
     await prepare()
     await _gates.may_sleep.wait()
     # `DBOS.sleep_async` reserves its step number before it first yields, so `search` finishes after that.
@@ -116,43 +118,53 @@ async def _workflow() -> str:
 
 
 @pytest.fixture
-def dbos(tmp_path: Path) -> Generator[DBOS, None, None]:
+def dbos_config(tmp_path: Path) -> Generator[DBOSConfig, None, None]:
     config: DBOSConfig = {
         'name': 'background_tools_dbos',
         'system_database_url': f'sqlite:///{tmp_path / "dbos.sqlite"}',
     }
-    instance = DBOS(config=config)
+    DBOS(config=config)
     DBOS.launch()
     try:
-        yield instance
+        yield config
     finally:
         DBOS.destroy()
 
 
-async def test_recovery_during_a_wait_in_workflow_code(dbos: DBOS) -> None:
-    """A background tool runs in the foreground, alone, so recovery replays its steps at their recorded numbers.
+async def test_recovery_during_a_wait_in_workflow_code(dbos_config: DBOSConfig) -> None:
+    """A background tool's step that starts while the run waits in workflow code keeps its recorded result on recovery.
 
-    DBOS numbers steps in the order they start. Run alongside `pause`, `summarize` would start during its durable
+    DBOS numbers steps in the order they start. Run in the run's workflow, `summarize` would start during the durable
     sleep, and on replay, where `search` returns its recorded result at once, before it, taking the sleep's step
-    number (https://github.com/pydantic/pydantic-ai/issues/14500).
+    number (https://github.com/pydantic/pydantic-ai/issues/14500). Each tool call runs in a workflow of its own.
     """
     global _gates
-    _gates = _Gates(crash=True)
+    _gates = _Gates()
     workflow_id = str(uuid.uuid4())
-    with pytest.warns(
-        UserWarning, match=r"runs 'research' in the foreground because DBOS identifies each recorded step"
-    ):
-        with SetWorkflowID(workflow_id), pytest.raises(_ProcessCrash):
-            await _workflow()
-        steps = await dbos.list_workflow_steps_async(workflow_id)
-        assert [(step['function_id'], step['function_name']) for step in steps[1:]] == [
-            (2, 'search'),
-            (3, 'summarize'),
-            (4, 'prepare'),
-            (5, 'DBOS.sleep'),
-        ]
+    with SetWorkflowID(workflow_id), pytest.raises(_ProcessCrash):
+        await _workflow()
 
-        _gates = _Gates(crash=False)
-        # Resuming the pending workflow re-executes it under the same ID, the way recovery does.
-        handle = await DBOS.resume_workflow_async(workflow_id)
-        assert await handle.get_result(polling_interval_sec=0.01) == 'done'
+    _gates = _Gates(crash=False)
+    # The process dies, and relaunching DBOS recovers every pending workflow: the run's and its `pause` tool call's.
+    DBOS.destroy(destroy_registry=False)
+    DBOS(config=dbos_config)
+    DBOS.launch()
+    handle: WorkflowHandleAsync[str] = await DBOS.retrieve_workflow_async(workflow_id)
+    assert await handle.get_result(polling_interval_sec=0.01) == 'done'
+
+    # Each tool call recorded its steps in a workflow of its own; the run's records only its model requests.
+    steps = await DBOS.list_workflow_steps_async(workflow_id)
+    assert [step['function_name'] for step in steps] == [
+        'DBOS.patch-pydantic_ai:concurrent_units',
+        'background_tools_dbos__model.request',
+        'background_tools_dbos__model.request',
+    ]
+    tool_workflows = {w.workflow_id.rsplit('-', 1)[1]: w.workflow_id for w in await DBOS.list_workflows_async()}
+    assert [s['function_name'] for s in await DBOS.list_workflow_steps_async(tool_workflows['research'])] == [
+        'search',
+        'summarize',
+    ]
+    assert [s['function_name'] for s in await DBOS.list_workflow_steps_async(tool_workflows['pause'])] == [
+        'prepare',
+        'DBOS.sleep',
+    ]

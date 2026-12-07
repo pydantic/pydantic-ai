@@ -138,12 +138,6 @@ class RecordingDurability(BaseDurabilityCapability[object]):
         )
 
 
-class StartOrderDurability(RecordingDurability):
-    """Identifies each recorded unit by the order units start in, as DBOS, AWS Lambda, Absurd and pgtask do."""
-
-    engine_spec = replace(RecordingDurability.engine_spec, _steps_identified_by_start_order=True)
-
-
 class FunctionToolsetRejectingDurability(RecordingDurability):
     """Rejects executing function toolsets added per-run, as Temporal and Prefect do."""
 

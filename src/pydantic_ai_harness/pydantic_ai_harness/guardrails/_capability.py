@@ -32,10 +32,12 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import KW_ONLY, dataclass, field, replace
+from functools import partial
 from typing import TYPE_CHECKING, Any, assert_never
 
 import anyio
 
+from pydantic_ai._run_context import find_durability
 from pydantic_ai.capabilities import (
     AbstractCapability,
     CapabilityOrdering,
@@ -48,7 +50,6 @@ from pydantic_ai.exceptions import ModelRetry, SkipModelRequest, UserError
 from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, UserContent, UserPromptPart
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai_harness._background_completion import get_background_completion
-from pydantic_ai_harness._durable import start_order_engine_spec
 from pydantic_ai_harness._peer_message import is_peer_message
 from pydantic_ai_harness._task_report import is_task_report
 from pydantic_ai_harness._warn import positional_args_deprecated
@@ -447,8 +448,8 @@ class InputGuardrail(AbstractCapability[AgentDepsT]):
         """Check the prompt before the first model call.
 
         Sequential mode runs the guard then the model. `parallel=True` races
-        the guard against the model call and cancels it on a violation, except in a durable run on an engine
-        that identifies recorded units by start order, where the guard runs first.
+        the guard against the model call and cancels it on a violation. In a durable run, the guard runs in a
+        unit of its own (see `BaseDurabilityCapability.run_concurrent_unit`), or first on an engine without them.
         """
         if ctx.run_step > 1:
             return await handler(request_context)
@@ -462,15 +463,22 @@ class InputGuardrail(AbstractCapability[AgentDepsT]):
         if content is None:
             return await handler(request_context)
         prompt = _prompt_text(content)
-        if not self.parallel or start_order_engine_spec(ctx) is not None:
+        durability = find_durability(ctx.root_capability)
+        if durability is not None and not durability.in_durable_context:
+            durability = None
+        # An engine that can't scope the guard's recorded steps apart from the model's runs the guard first.
+        if not self.parallel or (durability is not None and not durability.scopes_concurrent_units):
             await self._run_guard(ctx, parts, original, prompt, prompt_parts=prompt_parts)
             return await handler(request_context)
 
         async def run_handler() -> ModelResponse:
             return await handler(request_context)
 
+        guard = partial(self._run_guard, ctx, parts, original, prompt, prompt_parts=prompt_parts)
         guard_task: asyncio.Task[None] = asyncio.create_task(
-            self._run_guard(ctx, parts, original, prompt, prompt_parts=prompt_parts)
+            durability.run_concurrent_unit(ctx, f'{ctx.run_id}-input-guard-{self.id}', guard)
+            if durability is not None
+            else guard()
         )
         self._parallel_verdict = guard_task
         handler_task: asyncio.Task[ModelResponse] = asyncio.create_task(run_handler())

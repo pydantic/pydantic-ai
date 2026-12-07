@@ -10,16 +10,15 @@ To carry more control-flow exceptions than `ModelRetry`, see `guardrails._shared
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Protocol, TypeVar, runtime_checkable
 
-from pydantic_ai._run_context import find_durability
 from pydantic_ai.exceptions import ModelRetry
 from pydantic_ai.messages import ToolReturn
 from pydantic_ai.tools import RunContext
 
 if TYPE_CHECKING:
-    from pydantic_ai.agent import AbstractAgent
     from pydantic_ai.durable_exec import DurabilityEngineSpec
 
 T = TypeVar('T')
@@ -93,17 +92,24 @@ def durable_engine_spec(ctx: RunContext[Any]) -> DurabilityEngineSpec | None:
     )
 
 
-def start_order_engine_spec(source: RunContext[Any] | AbstractAgent[Any, Any]) -> DurabilityEngineSpec | None:
-    """The spec of the engine a run or agent runs this code durably on, if it identifies recorded units by start order.
+_unit_scope: ContextVar[str | None] = ContextVar('_unit_scope', default=None)
 
-    A run's own capability tree is searched, so an engine passed to `run(capabilities=...)` counts too.
 
-    Concurrent units could start in a different order on recovery there and read each other's recorded results, so
-    features that would run units concurrently run them one at a time instead
-    (https://github.com/pydantic/pydantic-ai/issues/14500).
+def scoped_step_name(name: str) -> str:
+    """`name`, scoped to the concurrent unit running now, if any, so its occurrences are counted apart from others'."""
+    scope = _unit_scope.get()
+    return name if scope is None else f'{name}@{scope}'
+
+
+async def run_in_unit_scope(key: str, body: Callable[[], Awaitable[T]]) -> T:
+    """Run `body` with the step names it uses scoped under `key`, within the unit it runs in, if any.
+
+    For an engine that identifies a step by its name and occurrence, so concurrent units can't read each other's
+    recorded results on recovery (https://github.com/pydantic/pydantic-ai/issues/14500).
     """
-    durability = find_durability(source.root_capability)
-    if durability is None or not durability.in_durable_context:
-        return None
-    spec = durability.engine_spec
-    return spec if spec._steps_identified_by_start_order else None  # pyright: ignore[reportPrivateUsage]
+    outer = _unit_scope.get()
+    token = _unit_scope.set(key if outer is None else f'{outer}/{key}')
+    try:
+        return await body()
+    finally:
+        _unit_scope.reset(token)
