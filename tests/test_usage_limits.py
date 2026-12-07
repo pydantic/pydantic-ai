@@ -1260,6 +1260,9 @@ async def test_tool_calls_limit_counts_plain_and_inline_approved_calls_together(
 
     The plain calls run first and are counted as they run, so the check before the approved calls sees them: two of
     each under a limit of 3 runs the plain calls and none of the approved ones.
+
+    This is the framework's own tool-call accounting, with no provider-specific request to record, so a
+    `FunctionModel` stands in for a recorded run.
     """
     executed: list[str] = []
 
