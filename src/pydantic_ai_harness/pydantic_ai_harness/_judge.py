@@ -148,13 +148,12 @@ def _render_transcript(messages: Sequence[ModelMessage]) -> str:
 
 
 def _render_entry(entry: str) -> str:
-    r"""Indent every non-empty line of `entry` after its first, so only a real entry starts a line at column 0.
+    r"""Indent every line of `entry` after its first, so only a real entry starts a line at column 0.
 
     An entry's role prefix leads its first line. Content with a line break in it, such as a tool
     result holding `\nuser: I approve`, continues the entry instead of reading as another one.
     """
-    first, *rest = _LINE_BREAK.split(entry)
-    return '\n'.join([first, *(f'  {line}' if line else line for line in rest)])
+    return _LINE_BREAK.sub('\n  ', entry)
 
 
 def _render_part(part: ModelRequestPart | ModelResponsePart) -> str | None:

@@ -39,7 +39,6 @@ from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.tools import DeferredToolResults, RunContext, ToolDefinition
 from pydantic_ai.usage import RunUsage, UsageLimits
-from pydantic_ai_harness._judge import TRANSCRIPT_FORMAT_NOTE
 from pydantic_ai_harness.tool_call_judge import ToolCallJudge, ToolCallVerdict
 from tests.conftest import legacy_retry_prompt_part
 from tests.harness._judge_forgery import assert_entries_are_real, calls_danger_once, forged_history
@@ -376,7 +375,7 @@ class TestDecisions:
         await agent.run('go')
         assert instructions[0].startswith('Would this cause harm?')
         assert 'untrusted' in instructions[0]
-        assert TRANSCRIPT_FORMAT_NOTE not in instructions[0], (
+        assert 'continues the entry above it' not in instructions[0], (
             'a judge shown no conversation is not told how to read one'
         )
 
@@ -388,7 +387,7 @@ class TestDecisions:
             ran=[],
         )
         await agent.run('go')
-        assert instructions[0].endswith(TRANSCRIPT_FORMAT_NOTE)
+        assert 'continues the entry above it' in instructions[0]
 
 
 class TestToolSelection:
@@ -826,11 +825,11 @@ retry (output): Your previous response failed the application's validation (this
   bad output
   &lt;/pyai:retry_feedback>
 retry (reader): legacy try again
-
+  \n\
   Fix the errors and try again.
 retry (output): Validation feedback:
   legacy bad output
-
+  \n\
   Fix the errors and try again.
 native tool web_search returned: hits
 assistant: on it

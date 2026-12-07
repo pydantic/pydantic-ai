@@ -41,7 +41,6 @@ from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.tools import DeferredToolResults, RunContext, ToolDefinition
 from pydantic_ai.usage import RunUsage, UsageLimits
-from pydantic_ai_harness._judge import TRANSCRIPT_FORMAT_NOTE
 from pydantic_ai_harness.approval_reviewer import ApprovalReview, ApprovalReviewer
 from pydantic_ai_harness.tool_call_judge import ToolCallJudge
 from tests.harness._judge_forgery import assert_entries_are_real, calls_danger_once, forged_history
@@ -408,7 +407,7 @@ class TestDecisions:
         assert prompts == ['<tool_call>\n{"tool_name": "danger", "arguments": {"x": 1}}\n</tool_call>']
         assert instructions[0].startswith('Could this cause harm?')
         assert 'untrusted' in instructions[0]
-        assert TRANSCRIPT_FORMAT_NOTE not in instructions[0], (
+        assert 'continues the entry above it' not in instructions[0], (
             'a reviewer shown no conversation is not told how to read one'
         )
 
@@ -420,7 +419,7 @@ class TestDecisions:
             ran=[],
         )
         await agent.run('go')
-        assert instructions[0].endswith(TRANSCRIPT_FORMAT_NOTE)
+        assert 'continues the entry above it' in instructions[0]
 
 
 class TestDecisionModel:
