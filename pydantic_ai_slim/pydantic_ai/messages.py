@@ -3720,6 +3720,14 @@ class InstructionDeltaPart:
         """The [authority][pydantic_ai.messages.Authority] the block's text carries, derived from its `source`."""
         return self.source.authority
 
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        # A part pickled before `source` existed, as a durable engine's codec or a stored workflow input holds it, has
+        # `authority` in its state instead: it loads as the matching source, as a stored history does.
+        state = dict(state)
+        if 'authority' in state and 'source' not in state:
+            state['source'] = _delta_source_for_authority(state.get('id'), state.pop('authority'))
+        self.__dict__.update(state)
+
     __repr__ = _utils.dataclasses_no_defaults_repr
 
 

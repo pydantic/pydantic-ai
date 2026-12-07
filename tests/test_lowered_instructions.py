@@ -11,11 +11,13 @@ offline: the claim is about which channel the text goes out on, which a cassette
 from __future__ import annotations as _annotations
 
 import json
+import pickle
 import warnings
 from dataclasses import dataclass, field, replace
 from typing import Any
 
 import pytest
+from pydantic import TypeAdapter
 
 from pydantic_ai import Agent, RunContext
 from pydantic_ai._warnings import PydanticAIDeprecationWarning
@@ -31,6 +33,7 @@ from pydantic_ai.messages import (
     ModelMessage,
     ModelMessagesTypeAdapter,
     ModelRequest,
+    ModelRequestPart,
     ModelResponse,
     OperatorSource,
     SystemPromptPart,
@@ -388,6 +391,34 @@ def test_instruction_delta_authority_and_source_are_one_fact():
         InstructionDeltaPart(id=instruction_id, content='Note.', authority='user', source=OperatorSource())  # pyright: ignore[reportCallIssue]
     with pytest.raises(AttributeError):
         lowered.authority = 'operator'  # pyright: ignore[reportAttributeAccessIssue]
+
+
+@pytest.mark.parametrize('authority', ['operator', 'user', 'none'])
+def test_a_part_pickled_before_source_existed_loads_as_the_matching_source(authority: Authority):
+    """A durable engine's codec pickles parts, so one a workflow stored before the upgrade has `authority`, not `source`."""
+    instruction_id = InstructionId(CapabilityInstructionSource('mcp'))
+    old = object.__new__(InstructionDeltaPart)
+    old.__dict__.update(
+        {
+            'id': instruction_id,
+            'content': 'Note.',
+            'base_hash': None,
+            'authority': authority,
+            'part_kind': 'instruction-delta',
+        }
+    )
+
+    loaded = pickle.loads(pickle.dumps(old))
+
+    assert loaded.authority == authority
+    assert loaded.source == (
+        OperatorSource() if authority == 'operator' else CapabilitySource(capability_id='mcp', authority=authority)
+    )
+    assert 'authority' not in loaded.__dict__
+    dumped = TypeAdapter(ModelRequestPart).dump_json(loaded)
+    assert TypeAdapter(ModelRequestPart).validate_json(dumped) == loaded
+    # A part pickled after the upgrade round-trips as it is.
+    assert pickle.loads(pickle.dumps(loaded)) == loaded
 
 
 @pytest.mark.skipif(not temporal_imports_successful(), reason='temporalio not installed')
