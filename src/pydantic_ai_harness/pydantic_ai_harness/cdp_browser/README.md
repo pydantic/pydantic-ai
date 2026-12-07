@@ -106,6 +106,7 @@ The tool allows three retries in a row, since CDP mistakes are common and the mo
 | `allowed_domains` | `None` | Egress allowlist for navigation and data requests; `None` allows every public host (see [Egress](#egress-and-ssrf)). |
 | `block_private_addresses` | `True` | Refuse private, loopback, link-local and other reserved addresses, written as an IP or reached through a hostname that resolves to one. |
 | `policy` | `None` | Full `EgressPolicy`, for rules the two shorthands cannot express. Mutually exclusive with them. |
+| `proxy` | `None` | An `EgressProxy` or proxy URL every connection goes through; `None` inherits the run's `Egress`, and `False` connects directly (see [Egress](#through-an-egress-proxy)). |
 | `overlay` | `False` | Show a cursor and a labelled box where each command acts, for a person watching; needs `headless=False` (see [Overlay](#overlay)). |
 | `driver` | `None` | A decision model, or a `CDPDriver`, that adds the `browser_drive` tool (see [Driving toward a goal](#driving-toward-a-goal)). |
 
@@ -209,6 +210,23 @@ every WebSocket and nothing else. The proxy applies the same policy to the socke
 the addresses it checked. A socket it refuses fails to connect. A custom `EgressPolicy.refuse` sees the socket as
 `ws://host:port/`, without its real scheme or path. Chrome's own proxy settings are replaced, so a system proxy is
 not used.
+
+### Through an egress proxy
+
+`proxy=` sends every connection Chrome makes through an `EgressProxy`, and an
+`Egress` on the agent sets it for the run. Two loopback SOCKS5 tunnels carry it,
+because Chrome's own `--proxy-server` flags cannot hold a proxy credential, a custom header or a TLS setting: `http`
+and `https` go through one, `ws` and `wss` through the other, which applies the whole egress policy to the socket.
+`<-loopback>` removes Chrome's implicit exemption for loopback and link-local destinations, and non-proxied WebRTC UDP
+is disabled.
+
+The proxy resolves the destination and enforces its own allowlist, so a connection carries the hostname as written and
+this capability stops looking names up: `block_private_addresses` no longer adds a check, while `allowed_domains` and
+`blocked_domains` still apply to each hostname, at the tunnels and in `Fetch` interception. DNS rebinding is the
+proxy's to refuse, since it is the only party that resolves the name.
+
+See [network egress](https://pydantic.dev/docs/ai/production/egress/) for the other paths `Egress` covers.
+
 
 ## Lifecycle
 

@@ -20,6 +20,7 @@ import truststore
 from anyio.abc import SocketAttribute, SocketStream
 from truststore import _api as truststore_api  # pyright: ignore[reportPrivateUsage]
 
+from pydantic_ai.exceptions import UserError
 from pydantic_ai.models import create_async_http_client, create_async_httpx2_client, get_user_agent
 
 
@@ -72,6 +73,14 @@ async def test_httpx2_client_custom_transport(transport_limits: list[httpx.Limit
     assert requests[0].extensions['timeout'] == {'connect': 5, 'read': 30, 'write': 30, 'pool': 30}
     # The given transport owns the connection pool: the client builds no transport of its own.
     assert transport_limits == []
+
+
+def test_httpx2_client_rejects_transport_and_proxy_together() -> None:
+    with pytest.raises(UserError, match='Cannot specify both `transport` and `proxy`'):
+        create_async_httpx2_client(
+            transport=httpx2.MockTransport(lambda _: httpx2.Response(200)),
+            proxy='http://127.0.0.1:3128',
+        )
 
 
 async def test_httpx2_client_concurrent_first_requests_configure_tls_one_at_a_time(monkeypatch: pytest.MonkeyPatch):

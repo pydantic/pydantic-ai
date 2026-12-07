@@ -344,7 +344,7 @@ agent = Agent(
 ```
 
 Fields: `headless=True`, `allowed_domains=None` (exact host plus subdomains), `policy=None` (full
-`EgressPolicy`), `block_private_addresses=True`, `screenshot_on_navigate=False`,
+`EgressPolicy`), `proxy=None` (`EgressProxy`, URL, `False` to opt out, or `None` to inherit run-level `Egress`; incompatible with `cdp_url` unless `proxy=False`), `block_private_addresses=True`, `screenshot_on_navigate=False`,
 `max_content_tokens=4000`, `action_timeout_ms=5000`, `navigation_timeout_ms=60000` (`0` disables
 either), `chromium_sandbox=True`, `auto_install_chromium=False`, `storage_state=None` (Playwright
 cookies + localStorage object, for logged-in runs), `cdp_url=None` (attach to a running Chromium).
@@ -433,7 +433,7 @@ agent = Agent('test', capabilities=[CDPBrowser(allowed_domains=['example.com']),
 Fields: `headless=True`, `chrome_path=None` (`CHROME_PATH`, then the usual install locations),
 `chrome_sandbox=True`, `allowed_methods=DEFAULT_ALLOWED_CDP_METHODS`, `allowed_domains=None`,
 `block_private_addresses=True`, `policy=None` (the same `EgressPolicy` as `PlaywrightBrowser`, exported from
-`pydantic_ai_harness.cdp_browser` too), `overlay=False`, `driver=None`.
+`pydantic_ai_harness.cdp_browser` too), `proxy=None` (`EgressProxy`, URL, `False` to opt out, or `None` to inherit run-level `Egress`), `overlay=False`, `driver=None`.
 
 - By default Chrome launches when the run starts, even if the tool is never called, and closes when it ends; each
   run gets its own. A missing Chrome fails the run with `FileNotFoundError`. With `defer_loading=True`, Chrome

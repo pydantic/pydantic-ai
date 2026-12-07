@@ -9,10 +9,11 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import KW_ONLY, dataclass, field, replace
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from pydantic_ai import AgentRunResult, RunContext
 from pydantic_ai.capabilities import AbstractCapability, WrapRunHandler
+from pydantic_ai.capabilities.egress import EgressProxy, EgressProxyParam
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.tools import AgentDepsT
 from pydantic_ai_harness._combine import one_per_id
@@ -107,9 +108,19 @@ class PlaywrightBrowser(AbstractCapability[AgentDepsT]):
     loopback, link-local and other reserved addresses even under open egress.
     Each blocks what the docs say it blocks, and nothing more: an unanswered DNS
     lookup is refused but Chromium resolves the name again before it connects, so
-    rebinding is not closed, and a proxy-based enforcement mode is tracked in
-    https://github.com/pydantic/pydantic-ai/issues/9204. Set
-    `allowed_domains` when the agent may act on untrusted input.
+    rebinding is not closed. Set `allowed_domains` when the agent may act on
+    untrusted input.
+
+    Set `proxy` -- or run under [`Egress`][pydantic_ai.capabilities.Egress] -- to
+    send every connection the browser makes (`http`, `https`, `ws` and `wss`)
+    through an [`EgressProxy`][pydantic_ai.capabilities.EgressProxy] instead. Chromium reaches
+    it through a local SOCKS5 tunnel, since its own proxy flags cannot carry a
+    credential, a header or a TLS setting, and it connects there or not at all. The
+    hostname goes to the proxy, which resolves it and decides what may be reached,
+    so a name that only resolves on its network works and DNS rebinding is its
+    problem; `allowed_domains` and `blocked_domains` still apply. A `cdp_url`
+    browser is already running under its own network configuration, so it cannot
+    be routed this way: pass `proxy=False` to attach it under `Egress`.
 
     The first browser-tool call launches Chromium or connects through CDP. At
     run end, a local browser is closed or a CDP connection is disconnected. Runs
@@ -160,6 +171,13 @@ class PlaywrightBrowser(AbstractCapability[AgentDepsT]):
     build the default policy when this is unset. Subclass `EgressPolicy` and
     override `refuse` for a decision the fields do not cover. Absent from
     `from_spec`, since a policy can carry arbitrary code.
+    """
+
+    proxy: EgressProxyParam = None
+    """An [`EgressProxy`][pydantic_ai.capabilities.EgressProxy] or proxy URL every connection goes through, `False` to connect
+    directly even when the run has one, or `None` to use the run's.
+
+    Ignored with `cdp_url`, which cannot be routed: that combination raises `UserError` unless `proxy=False`.
     """
 
     block_private_addresses: bool = True
@@ -293,6 +311,16 @@ class PlaywrightBrowser(AbstractCapability[AgentDepsT]):
     _run_ctx: RunContext[AgentDepsT] | None = field(default=None, init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
+        if isinstance(self.proxy, str):
+            self.proxy = EgressProxy(self.proxy)
+        if isinstance(self.proxy, EgressProxy):
+            # A malformed proxy fails where it is written, not inside the first tool call.
+            self.proxy.validate()
+        if self.proxy is not None and self.proxy is not False and self.cdp_url is not None:
+            raise UserError(
+                '`PlaywrightBrowser(cdp_url=...)` cannot route an external browser through `Egress`: configure the '
+                'proxy on that browser and pass `proxy=False` to `PlaywrightBrowser`.'
+            )
         if self.policy is not None and (self.allowed_domains is not None or not self.block_private_addresses):
             raise UserError(
                 'Pass either policy or the allowed_domains/block_private_addresses shorthands, not both: '
@@ -310,6 +338,7 @@ class PlaywrightBrowser(AbstractCapability[AgentDepsT]):
             auto_install_chromium=self.auto_install_chromium,
             chromium_sandbox=self.chromium_sandbox,
             launch_timeout_ms=self.navigation_timeout_ms,
+            proxy=self.proxy,
         )
         self._toolset = PlaywrightBrowserToolset[AgentDepsT](
             session=self._session,
@@ -383,6 +412,7 @@ class PlaywrightBrowser(AbstractCapability[AgentDepsT]):
         chromium_sandbox: bool = True,
         cdp_url: str | None = None,
         cdp_context: CdpContextMode = 'new',
+        proxy: str | Literal[False] | None = None,
         id: str | None = 'playwright_browser',
         description: str | None = None,
         defer_loading: bool = False,
@@ -408,6 +438,7 @@ class PlaywrightBrowser(AbstractCapability[AgentDepsT]):
             chromium_sandbox=chromium_sandbox,
             cdp_url=cdp_url,
             cdp_context=cdp_context,
+            proxy=proxy,
             id=id,
             description=description,
             defer_loading=defer_loading,

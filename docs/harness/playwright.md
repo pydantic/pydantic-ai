@@ -192,6 +192,7 @@ not raised to abort the agent run.
 | `auto_install_chromium` | `False` | Fetch Chromium automatically when the binary is missing. |
 | `storage_state` | `None` | Playwright storage state (cookies + localStorage) loaded at launch; see [Authenticated sites](#authenticated-sites). |
 | `cdp_url` | `None` | Attach to a Chromium already running at this CDP endpoint, or at the one a function of the run context returns, instead of launching one; see [Attaching to a running browser](#attaching-to-a-running-browser). |
+| `proxy` | `None` | An `EgressProxy` or proxy URL every connection goes through; `None` inherits the run's [`Egress`][pydantic_ai.capabilities.Egress], and `False` connects directly (see [Egress](#through-an-egress-proxy)). Ignored with `cdp_url`, which raises unless it is `False`. |
 | `cdp_context` | `'new'` | Choose `'new'` for an isolated context or `'default'` for the default context's sign-ins and tabs. Only `'default'` requires a CDP endpoint and excludes `storage_state`. |
 
 ## Two of them
@@ -660,6 +661,24 @@ For untrusted-input scenarios, also run the browser in a container or VM with
 an egress firewall, or front it with a proxy, and pair it with the harness's
 tool-approval hooks for consequential actions, to cover what the policy
 doesn't.
+
+### Through an egress proxy
+
+`proxy=` sends every connection the browser makes -- `http`, `https`, `ws` and `wss` -- through an
+[`EgressProxy`][pydantic_ai.capabilities.EgressProxy], and an [`Egress`][pydantic_ai.capabilities.Egress] on the agent sets it for
+the run. Chromium reaches it through a loopback SOCKS5 tunnel, because its own `--proxy-server` flags cannot carry a
+proxy credential, a custom header or a TLS setting, and it connects there or not at all: `<-loopback>` removes its
+implicit exemption for loopback and link-local destinations, and non-proxied WebRTC UDP is disabled.
+
+In this mode the proxy resolves the destination and enforces its own allowlist, so the hostname goes to it as written
+and this session does not look anything up: `block_private_addresses` no longer adds a check, and a name that only
+resolves on the proxy's network works. `allowed_domains` and `blocked_domains` still apply to the hostname before the
+connection is dialed. DNS rebinding is the proxy's to refuse, since it is the only party that resolves the name.
+
+A browser already running behind `cdp_url` owns its own network configuration, so it cannot be routed from Python:
+that combination raises `UserError` unless you pass `proxy=False`, which is how to attach such a browser under
+`Egress`. See [network egress](../egress.md) for the other paths `Egress` covers.
+
 
 ## Further reading
 

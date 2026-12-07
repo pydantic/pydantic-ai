@@ -880,6 +880,11 @@ navigation:
           - "persistence"
           - "core-concepts/storage"
           - "capabilities/persistence"
+      - page: "Network Egress"
+        path: "egress.md"
+        slug: "production/egress"
+        aliases:
+          - "egress"
       - section: "Durable Execution"
         slug: ""
         contents:

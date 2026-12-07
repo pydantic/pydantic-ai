@@ -40,7 +40,7 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
-from pydantic_ai_harness import CDPBrowser, _browser_egress as egress_module
+from pydantic_ai_harness import CDPBrowser, _browser_egress as egress_module, _egress_tunnel as tunnel_module
 from pydantic_ai_harness.cdp_browser import (
     DEFAULT_ALLOWED_CDP_METHODS,
     CDPBrowserToolset,
@@ -48,7 +48,6 @@ from pydantic_ai_harness.cdp_browser import (
     EgressRequest,
     _client as client_module,
     _toolset as toolset_module,
-    _websocket_proxy as proxy_module,
 )
 from tests._ports import reserve_loopback_port
 from tests._timeouts import READINESS_WAIT_TIMEOUT
@@ -911,7 +910,7 @@ class TestWebSocketGuard:
     async def test_a_peer_that_stops_reading_cannot_hold_a_socket_open(
         self, chrome: FakeChrome, monkeypatch: pytest.MonkeyPatch
     ):
-        monkeypatch.setattr(proxy_module, 'CLOSE_GRACE_SECONDS', 0)
+        monkeypatch.setattr(tunnel_module, 'CLOSE_GRACE_SECONDS', 0)
         stalled: set[asyncio.StreamWriter] = set()
         both_sides_stalled = anyio.Event()
         real_drain = asyncio.StreamWriter.drain
@@ -950,7 +949,7 @@ class TestWebSocketGuard:
     async def test_a_closing_socket_still_delivers_what_it_holds(
         self, chrome: FakeChrome, monkeypatch: pytest.MonkeyPatch
     ):
-        monkeypatch.setattr(proxy_module, 'CLOSE_GRACE_SECONDS', READINESS_WAIT_TIMEOUT)
+        monkeypatch.setattr(tunnel_module, 'CLOSE_GRACE_SECONDS', READINESS_WAIT_TIMEOUT)
         unsent_at_close = anyio.Event()
         real_close = asyncio.StreamWriter.close
 

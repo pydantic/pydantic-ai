@@ -47,6 +47,7 @@ from .compaction_threshold import CompactionThreshold
 from .content_filter import RaiseContentFilterError
 from .deferred_tool_handler import HandleDeferredToolCalls
 from .durable_operation import durable_operation
+from .egress import Egress, EgressProxy
 from .file_understanding import FileUnderstanding
 from .hooks import Hooks, HookTimeoutError
 from .image_generation import ImageGeneration
@@ -95,6 +96,7 @@ CAPABILITY_TYPES: dict[str, type[AbstractCapability[Any]]] = {
         Citations,
         CompactionThreshold,
         RaiseContentFilterError,
+        Egress,
         FileUnderstanding,
         ImageGeneration,
         IncludeToolReturnSchemas,
@@ -202,6 +204,8 @@ __all__ = [
     'CompactionThreshold',
     'NativeCompaction',
     'DynamicCapability',
+    'Egress',
+    'EgressProxy',
     'durable_operation',
     'RequestInput',
     'HandleDeferredToolCalls',

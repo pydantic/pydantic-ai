@@ -8,9 +8,10 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import KW_ONLY, dataclass, field
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 from pydantic_ai.capabilities import AbstractCapability
+from pydantic_ai.capabilities.egress import EgressProxy, EgressProxyParam
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.models import KnownModelName, Model
 from pydantic_ai.tools import AgentDepsT
@@ -102,6 +103,15 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
     policy subclass can carry arbitrary code.
     """
 
+    proxy: EgressProxyParam = None
+    """An [`EgressProxy`][pydantic_ai.capabilities.EgressProxy] or proxy URL every connection goes through, `False` to connect
+    directly even when the run has one, or `None` to use the run's.
+
+    Chrome reaches the proxy through a local SOCKS5 tunnel for `http`, `https`, `ws` and `wss`, since its own proxy
+    flags cannot carry a credential, a header or a TLS setting. With a proxy the destination is the proxy's to vet:
+    `allowed_domains` and `blocked_domains` still apply, and `block_private_addresses` no longer adds a local lookup.
+    """
+
     overlay: bool = False
     """Show a moving cursor and a labelled box on the element each interaction acts on, for someone watching.
 
@@ -137,6 +147,11 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
             raise UserError(
                 'overlay shows a person watching the browser where it acts, which needs a window: set headless=False.'
             )
+        if isinstance(self.proxy, str):
+            self.proxy = EgressProxy(self.proxy)
+        if isinstance(self.proxy, EgressProxy):
+            # A malformed proxy fails where it is written, not inside the first tool call.
+            self.proxy.validate()
         # A tuple, so the same commands given as a list and as a tuple compare equal in `combine`.
         self.allowed_methods = tuple(self.allowed_methods)
         self._policy = self.policy or EgressPolicy(
@@ -173,6 +188,7 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
             overlay=self.overlay,
             driver=self._driver,
             id=self.id,
+            proxy=self.proxy,
         )
         toolset._lazy = self.defer_loading  # pyright: ignore[reportPrivateUsage]
         return toolset
@@ -189,6 +205,7 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
         block_private_addresses: bool = True,
         overlay: bool = False,
         driver: str | None = None,
+        proxy: str | Literal[False] | None = None,
         id: str | None = 'cdp_browser',
         description: str | None = None,
         defer_loading: bool = False,
@@ -203,6 +220,7 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
             block_private_addresses=block_private_addresses,
             overlay=overlay,
             driver=driver,
+            proxy=proxy,
             id=id,
             description=description,
             defer_loading=defer_loading,

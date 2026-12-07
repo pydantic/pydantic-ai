@@ -17,6 +17,7 @@ if sys.platform != 'emscripten':
     import httpcore2  # noqa: F401  # pyright: ignore[reportUnusedImport]
 
 from ._warnings import PydanticAIDeprecationWarning
+from .exceptions import UserError
 
 __all__ = (
     'DEFAULT_HTTP_LIMITS',
@@ -47,6 +48,8 @@ except ImportError:
 
 if TYPE_CHECKING:
     import httpx
+
+    from .capabilities.egress import EgressProxy
 
     AsyncHTTPClient: TypeAlias = httpx.AsyncClient | httpx2.AsyncClient
     HTTPAuth: TypeAlias = httpx.Auth | httpx2.Auth
@@ -82,6 +85,7 @@ def create_async_httpx2_client(
     timeout: float | httpx2.Timeout = httpx2.Timeout(DEFAULT_HTTP_TIMEOUT, connect=5),
     limits: httpx2.Limits = DEFAULT_HTTP_LIMITS,
     transport: httpx2.AsyncBaseTransport | None = None,
+    proxy: EgressProxy | str | None = None,
 ) -> httpx2.AsyncClient:
     """Create an `httpx2.AsyncClient` with Pydantic AI's default timeouts, connection limits and user agent.
 
@@ -105,6 +109,10 @@ def create_async_httpx2_client(
             `HTTP_PROXY`, `HTTPS_PROXY` and `ALL_PROXY` environment variables; give the transport a `proxy`
             to use one, and its `limits` too, since an `httpx2.AsyncHTTPTransport` you build has HTTPX's
             default pool of 100 connections, 20 kept alive. The timeouts and user agent still apply.
+        proxy: An [`EgressProxy`][pydantic_ai.capabilities.EgressProxy] or proxy URL every request goes through, with
+            `limits` applied to its connection pool. Proxy mode fails closed: the environment's proxy
+            variables, `NO_PROXY` and `.netrc` are not consulted, and a proxy that refuses or cannot be
+            reached is an error rather than a direct connection. Not used together with `transport`.
 
     A request timeout whose phases are all equal, such as a number of seconds, can shorten the
     client's connect and pool timeouts but never lengthen them; see
@@ -112,11 +120,24 @@ def create_async_httpx2_client(
     """
     from .models import get_user_agent
 
+    if proxy is not None:
+        if transport is not None:
+            raise UserError('Cannot specify both `transport` and `proxy` in `create_async_httpx2_client`.')
+        # Imported here: this module is imported while `pydantic_ai` itself is still initializing.
+        from .capabilities.egress import EgressProxy
+
+        egress_proxy = EgressProxy(proxy) if isinstance(proxy, str) else proxy
+        # The transport keeps `trust_env` on for the destination's own TLS settings, such as
+        # `SSL_CERT_FILE`; an explicit `proxy` is the only route it can take. `trust_env=False` on the
+        # client then drops the `.netrc` credentials HTTPX would otherwise apply by itself.
+        transport = httpx2.AsyncHTTPTransport(proxy=egress_proxy.to_httpx2_proxy(), limits=limits)
+
     client_timeout = httpx2.Timeout(timeout)
     return httpx2.AsyncClient(
         timeout=client_timeout,
         limits=limits,
         transport=transport,
+        trust_env=proxy is None,
         headers={'User-Agent': get_user_agent()},
         event_hooks={'request': [ConnectPoolTimeoutCap(connect=client_timeout.connect, pool=client_timeout.pool)]},
     )

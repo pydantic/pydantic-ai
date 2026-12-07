@@ -6,7 +6,7 @@ import asyncio
 import base64
 from collections.abc import Sequence
 from contextlib import AsyncExitStack, nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Annotated, Self
 from urllib.parse import urlparse
 
@@ -14,6 +14,7 @@ import anyio
 from pydantic import Field
 
 from pydantic_ai import RunContext
+from pydantic_ai.capabilities.egress import EgressProxyParam, resolve_egress_proxy
 from pydantic_ai.exceptions import ModelRetry
 from pydantic_ai.messages import BinaryContent, ToolReturn
 from pydantic_ai.tools import AgentDepsT
@@ -25,6 +26,7 @@ from pydantic_ai_harness._browser_egress import (
     refusal_reason,
     request_kind,
 )
+from pydantic_ai_harness._egress_tunnel import egress_proxy_tunnel, proxied_chromium_args
 from pydantic_ai_harness._typeguards import is_str_keyed_dict
 from pydantic_ai_harness.cdp_browser._client import CDPClient, CDPError, CDPSession, launch_chrome
 from pydantic_ai_harness.cdp_browser._driver import PageDriver
@@ -169,8 +171,13 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
         overlay: bool = False,
         driver: CDPDriver | None = None,
         id: str | None = None,
+        proxy: EgressProxyParam = None,
     ):
         self.policy = policy if policy is not None else EgressPolicy()
+        self.proxy: EgressProxyParam = proxy
+        """The proxy every connection goes through, or `None` to connect directly (or use the run's)."""
+        self._request_policy: EgressPolicy = self.policy
+        """What a paused request is judged by: `policy`, without the address block when a proxy owns it."""
         # CDP mistakes are common and cheap to correct, so allow a few in a row
         super().__init__(id=id, instructions=self._describe_tool, max_retries=3)
         self.headless = headless
@@ -211,17 +218,31 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
             overlay=self.overlay,
             driver=self.driver,
             id=self.id,
+            proxy=self.proxy,
         )
         toolset._lazy = self._lazy
         return toolset
 
     async def _start(self) -> None:
         stack = AsyncExitStack()
+        effective_proxy = resolve_egress_proxy(self.proxy)
         try:
-            proxy_port = await stack.enter_async_context(websocket_proxy(self.policy))
+            if effective_proxy is None:
+                # WebSockets go through the guard; `http`/`https` are guarded by `Fetch` interception.
+                args = [*proxy_args(await stack.enter_async_context(websocket_proxy(self.policy))), *GUARD_ARGS]
+            else:
+                # Both tunnels dial the proxy, because Chrome's proxy flags cannot carry its credentials,
+                # headers or TLS settings. WebSockets get the full policy, since `Fetch` never sees them.
+                http_port = await stack.enter_async_context(egress_proxy_tunnel(effective_proxy))
+                ws_port = await stack.enter_async_context(websocket_proxy(self.policy, upstream_proxy=effective_proxy))
+                args = [*proxied_chromium_args(http_port, ws_port), *GUARD_ARGS]
+                # The proxy resolves and classifies the destination, so the policy keeps only its domain lists:
+                # a lookup here would decide on an address the proxy may never use, and could refuse a name that
+                # only resolves on its network.
+                self._request_policy = replace(self.policy, block_private_addresses=False)
             self._client = await stack.enter_async_context(
                 launch_chrome(
-                    extra_args=[*proxy_args(proxy_port), *GUARD_ARGS],
+                    extra_args=args,
                     headless=self.headless,
                     chrome_path=self.chrome_path,
                     sandbox=self.chrome_sandbox,
@@ -322,7 +343,7 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
             top_level=top_level,
         )
         session = CDPSession(self._client, session_id)
-        if await refusal_reason(self.policy, egress) is None:
+        if await refusal_reason(self._request_policy, egress) is None:
             await session.send('Fetch.continueRequest', {'requestId': request_id})
         else:
             await session.send('Fetch.failRequest', {'requestId': request_id, 'errorReason': 'BlockedByClient'})
@@ -451,5 +472,6 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
             raise ModelRetry(f'{url!r} is not a valid URL') from None
         if scheme not in ('http', 'https'):
             raise ModelRetry(f'Only http and https URLs can be opened, got {url!r}')
-        if (reason := await refusal_reason(self.policy, EgressRequest(url=url, kind='navigation'))) is not None:
+        request = EgressRequest(url=url, kind='navigation')
+        if (reason := await refusal_reason(self._request_policy, request)) is not None:
             raise ModelRetry(f'{url!r} is refused by the egress policy: {reason}')
