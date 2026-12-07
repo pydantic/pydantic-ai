@@ -169,8 +169,10 @@ see it. The overlay sends its own commands whatever `allowed_methods` lists: `Pa
 ## Keeping a profile
 
 `user_data_dir` names a profile directory that Chrome uses and keeps, so a site's cookies, sign-ins and storage carry
-over from one run to the next. A missing directory is created readable by its owner only. Without it, each run gets
-a throwaway profile, removed when the run ends.
+over from one run to the next. A missing directory is created readable by its owner only. The first run needs a new
+or empty directory, which it marks as `CDPBrowser`'s; a directory that holds anything else, such as your own Chrome
+profile, fails the run with a `RuntimeError`. Without it, each run gets a throwaway profile, removed when the run
+ends.
 
 ```python
 from pydantic_ai_harness.cdp_browser import CDPBrowser
@@ -203,9 +205,9 @@ Chrome runs with extensions turned off, since an extension's proxy setting would
 guard's. Each launch resets the profile's site settings: permissions and their defaults, remembered approvals to open
 desktop apps, and the pages to open at startup. It also removes the stored service workers (with the sites' offline
 data and Background Fetch jobs) and pending downloads and reports, whose requests Chrome would send outside the
-egress guard. So name a directory kept for the agent, not your own Chrome profile. A linked sub-profile such as
-`Default` fails the run. Tabs also skip service workers, which takes the `Network` domain, whose events can carry
-cookies, so `wait_for_event` then takes only events of a domain `allowed_methods` has commands for.
+egress guard. A linked sub-profile such as `Default` fails the run. Tabs also skip service workers, which takes the
+`Network` domain, whose events can carry cookies, so `wait_for_event` then takes only events of a domain
+`allowed_methods` has commands for.
 
 ## Showing the window and keeping it open
 
@@ -373,6 +375,7 @@ runs it graded fully correct. Cost comes from each run's token counts priced wit
 - With `keep_open=True`, the window left for the person is outside the egress policy, and runs on its profile fail
   until it is closed (see [Showing the window and keeping it open](#showing-the-window-and-keeping-it-open)).
 - On Windows, runs never attach to another run's Chrome: `CDPBrowser` cannot tell there whether the launching process is
-  still running, so a second run on a profile in use fails instead.
+  still running, so a second run on a profile in use fails instead. A `user_data_dir` there must be under the home
+  folder, since Windows has no owner and mode bits to check that it is private.
 - Runs in one process find or launch the Chrome on a profile one at a time. Runs in separate processes that start
   on the same idle profile at once can both launch one, and the second Chrome hands over to the first.

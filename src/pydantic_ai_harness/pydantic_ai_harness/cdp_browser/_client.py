@@ -87,7 +87,7 @@ SITE_STATE = (
 """Preferences reset at each launch on a kept profile: site permissions and their defaults, remembered approvals to open
 desktop apps, and the pages to open at startup."""
 
-STARTUP_STATE = ('Service Worker', 'Download Service', 'Reporting and NEL')
+STARTUP_STATE = ('Service Worker', 'Download Service', 'Reporting and NEL', 'Network/Reporting and NEL')
 """Sub-profile files removed at each launch on a kept profile, since Chrome would send their requests outside the egress
 guard: stored service workers and their Background Fetch jobs, and pending downloads and reports."""
 
@@ -249,6 +249,7 @@ async def _attach_or_launch(
     launch: Callable[[], AbstractAsyncContextManager[CDPClient]],
 ) -> tuple[CDPClient, bool]:
     await anyio.to_thread.run_sync(check_private, profile)
+    await anyio.to_thread.run_sync(claim_profile, profile)
     if (ws_url := await existing_devtools_url(profile)) is not None:
         attach = AsyncExitStack()
         try:
@@ -292,8 +293,13 @@ def check_private(profile: Path) -> None:
     and writable by no one else unless sticky, as `/tmp` is, so no other user can swap the profile for their own.
     """
     getuid = getattr(os, 'getuid', None)
-    # Windows has no POSIX owner or mode bits to check.
-    if getuid is None:  # pragma: no cover
+    # Windows has no POSIX owner or mode bits to check, but a home folder is private to its user by default.
+    if getuid is None:
+        if not profile.resolve().is_relative_to(Path.home().resolve()):
+            raise RuntimeError(
+                f'{profile} is outside your home folder, which on Windows is the only place CDPBrowser can rely on '
+                'being private to you: use a user_data_dir under it.'
+            )
         return
     uid = getuid()
     info = profile.stat()
@@ -309,6 +315,22 @@ def check_private(profile: Path) -> None:
                 f'{parent}, above {profile}, can be changed by another user, so CDPBrowser does not use a Chrome found '
                 'there: use a user_data_dir under a directory only you can change.'
             )
+
+
+def claim_profile(profile: Path) -> None:
+    """Mark an empty profile directory as `CDPBrowser`'s, and refuse one that holds a profile it did not create.
+
+    Each launch resets a kept profile's site settings and removes its service workers, so it must never be a person's
+    own Chrome profile.
+    """
+    if (profile / OWNER_FILE).exists():
+        return
+    if any(profile.iterdir()):
+        raise RuntimeError(
+            f'{profile} is not empty and CDPBrowser did not create it: CDPBrowser resets the site settings of the '
+            'profile it keeps, so give it a new or empty user_data_dir.'
+        )
+    write_replacing(profile / OWNER_FILE, '{}')
 
 
 async def check_own_browser(client: CDPClient, process: Process) -> None:
@@ -337,23 +359,46 @@ def reset_site_state(profile: Path) -> None:
     """
     for sub_profile in {path.parent for path in profile.glob('*/*Preferences')}:
         prefs_files = [sub_profile / name for name in ('Preferences', 'Secure Preferences')]
-        if sub_profile.is_symlink() or any(path.is_symlink() for path in prefs_files):
-            raise RuntimeError(
-                f'{sub_profile.name} in {profile} is a link, so CDPBrowser cannot reset its site state: '
-                'replace it with a directory, or use another user_data_dir.'
-            )
-        for name in STARTUP_STATE:
-            for state in sub_profile.glob(f'{name}*'):
-                if state.is_dir() and not state.is_symlink():
-                    shutil.rmtree(state)
-                else:
-                    state.unlink()
+        for path in (sub_profile, *prefs_files):
+            refuse_link(path, profile)
+        for state in [state for name in STARTUP_STATE for state in sub_profile.glob(f'{name}*')]:
+            refuse_link(state.parent, profile)
+            remove(state)
         for path in prefs_files:
-            with suppress(OSError, ValueError):
-                prefs: object = json.loads(path.read_text(encoding='utf-8'))
-                dropped = [dict_at(prefs, *keys[:-1]).pop(keys[-1], None) for keys in SITE_STATE]
-                if any(value is not None for value in dropped):
-                    write_replacing(path, json.dumps(prefs))
+            reset_prefs(path)
+
+
+def remove(path: Path) -> None:
+    """Remove a file, link or directory tree."""
+    if path.is_dir() and not path.is_symlink():
+        shutil.rmtree(path)
+    else:
+        path.unlink()
+
+
+def reset_prefs(path: Path) -> None:
+    """Drop `SITE_STATE` from a preferences file, if there is one."""
+    try:
+        prefs: object = json.loads(path.read_text(encoding='utf-8'))
+    except FileNotFoundError:
+        return
+    except ValueError:
+        raise RuntimeError(
+            f'{path} is not valid JSON, so CDPBrowser cannot reset its site settings: remove it, or use another '
+            'user_data_dir.'
+        ) from None
+    dropped = [dict_at(prefs, *keys[:-1]).pop(keys[-1], None) for keys in SITE_STATE]
+    if any(value is not None for value in dropped):
+        write_replacing(path, json.dumps(prefs))
+
+
+def refuse_link(path: Path, profile: Path) -> None:
+    """Refuse a link inside `profile`, which could make the reset change files outside it."""
+    if path.is_symlink():
+        raise RuntimeError(
+            f'{path.relative_to(profile)} in {profile} is a link, so CDPBrowser cannot reset its site state: '
+            'replace it with a directory, or use another user_data_dir.'
+        )
 
 
 def dict_at(value: object, *keys: str) -> dict[str, object]:

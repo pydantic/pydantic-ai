@@ -93,6 +93,13 @@ def commands(chrome: FakeChrome, session_id: str | None) -> list[str]:
     return [method for session, method, _ in chrome.received if session == session_id]
 
 
+def claimed_profile(path: Path) -> Path:
+    """A profile directory an earlier `CDPBrowser` run created, which a run may fill in before launching on it."""
+    path.mkdir(mode=0o700, parents=True)
+    (path / 'pydantic-ai-cdp-browser.json').write_text('{}')
+    return path
+
+
 class TestCDPBrowser:
     async def test_each_run_gets_its_own_browser(self, chrome: FakeChrome):
         agent = Agent(
@@ -1190,8 +1197,7 @@ class TestDeferredLoading:
 
 class TestCDPBrowserProfile:
     async def test_a_profile_directory_is_kept_and_extra_args_reach_chrome(self, chrome: FakeChrome, tmp_path: Path):
-        profile = tmp_path / 'profile'
-        profile.mkdir()
+        profile = claimed_profile(tmp_path / 'profile')
         (profile / 'Cookies').write_text('kept')
         # A port file a crashed Chrome left behind is removed, so it is not read as this launch's port.
         (profile / 'DevToolsActivePort').write_text(f'{reserve_loopback_port()}\n/devtools/browser/gone\n')
@@ -1206,7 +1212,7 @@ class TestCDPBrowserProfile:
         assert 'Browser.close' in commands(chrome, None)
 
     async def test_a_launch_resets_the_site_state_the_profile_holds(self, chrome: FakeChrome, tmp_path: Path):
-        profile = tmp_path / 'profile'
+        profile = claimed_profile(tmp_path / 'profile')
         kept = {'browser': {'theme': 'dark'}}
         reset: dict[str, object] = {
             'profile': {'content_settings': {'exceptions': {'geolocation': {}}}, 'default_content_setting_values': {}},
@@ -1217,7 +1223,6 @@ class TestCDPBrowserProfile:
             'Default': json.dumps({**kept, **reset}),
             'Profile 1': json.dumps(kept),
             'Profile 2': '[]',
-            'Profile 3': '{',
         }
         for name, text in preferences.items():
             (profile / name).mkdir(parents=True)
@@ -1225,6 +1230,8 @@ class TestCDPBrowserProfile:
         (profile / 'Default' / 'Service Worker' / 'Database').mkdir(parents=True)
         (profile / 'Default' / 'Reporting and NEL').write_text('reports')
         (profile / 'Default' / 'Reporting and NEL-journal').symlink_to(tmp_path / 'elsewhere')
+        (profile / 'Default' / 'Network').mkdir()
+        (profile / 'Default' / 'Network' / 'Reporting and NEL').write_text('reports')
         (profile / 'Default' / 'Cookies').write_text('kept')
         (profile / 'Default' / 'Sessions').mkdir()
         (profile / 'Default' / 'Secure Preferences').write_text(json.dumps(reset))
@@ -1236,26 +1243,62 @@ class TestCDPBrowserProfile:
         }
         assert sorted(path.name for path in (profile / 'Default').iterdir()) == [
             'Cookies',
+            'Network',
             'Preferences',
             'Secure Preferences',
             'Sessions',
         ]
+        assert not any((profile / 'Default' / 'Network').iterdir())
         assert json.loads((profile / 'Default' / 'Secure Preferences').read_text()) == {
             'profile': {'content_settings': {}},
             'protocol_handler': {},
         }
-        for name in ('Profile 1', 'Profile 2', 'Profile 3'):
+        for name in ('Profile 1', 'Profile 2'):
             assert (profile / name / 'Preferences').read_text() == preferences[name]
+
+    async def test_a_profile_whose_preferences_cannot_be_read_is_refused(self, chrome: FakeChrome, tmp_path: Path):
+        profile = claimed_profile(tmp_path / 'profile')
+        (profile / 'Default').mkdir()
+        (profile / 'Default' / 'Preferences').write_text('{')
+        with pytest.raises(RuntimeError, match='Preferences is not valid JSON'):
+            await Agent(calls_then_reply(), capabilities=[CDPBrowser(user_data_dir=profile)]).run('hi')
+        assert chrome.launches == []
+
+    async def test_a_profile_outside_home_is_refused_where_modes_cannot_be_checked(
+        self, chrome: FakeChrome, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        """Windows has no POSIX modes, but a home folder is private to its user by default."""
+        monkeypatch.delattr(os, 'getuid')
+        monkeypatch.setenv('HOME', str(tmp_path / 'home'))
+        with pytest.raises(RuntimeError, match='outside your home folder'):
+            await Agent(calls_then_reply(), capabilities=[CDPBrowser(user_data_dir=tmp_path / 'shared')]).run('hi')
+        await Agent(calls_then_reply(), capabilities=[CDPBrowser(user_data_dir='~/profile')]).run('hi')
+        assert len(chrome.launches) == 1
+
+    async def test_a_profile_cdp_browser_did_not_create_is_refused(self, chrome: FakeChrome, tmp_path: Path):
+        """Such as a person's own Chrome profile, whose site settings a launch would reset."""
+        profile = tmp_path / 'profile'
+        (profile / 'Default').mkdir(mode=0o700, parents=True)
+        with pytest.raises(RuntimeError, match='is not empty and CDPBrowser did not create it'):
+            await Agent(calls_then_reply(), capabilities=[CDPBrowser(user_data_dir=profile)]).run('hi')
+        assert [path.name for path in profile.iterdir()] == ['Default'] and chrome.launches == []
 
     async def test_a_linked_sub_profile_is_refused(self, chrome: FakeChrome, tmp_path: Path):
         """Chrome would load it, but its permissions are another profile's, so they cannot be cleared."""
         (tmp_path / 'elsewhere').mkdir()
         (tmp_path / 'elsewhere' / 'Preferences').write_text('{}')
-        (tmp_path / 'profile').mkdir(mode=0o700)
+        claimed_profile(tmp_path / 'profile')
         (tmp_path / 'profile' / 'Default').symlink_to(tmp_path / 'elsewhere')
         with pytest.raises(RuntimeError, match=r'Default in .* is a link'):
             await Agent(calls_then_reply(), capabilities=[CDPBrowser(user_data_dir=tmp_path / 'profile')]).run('hi')
-        assert chrome.launches == []
+        (tmp_path / 'profile' / 'Default').unlink()
+        (tmp_path / 'profile' / 'Default').mkdir()
+        (tmp_path / 'profile' / 'Default' / 'Preferences').write_text('{}')
+        (tmp_path / 'elsewhere' / 'Reporting and NEL').write_text('reports')
+        (tmp_path / 'profile' / 'Default' / 'Network').symlink_to(tmp_path / 'elsewhere')
+        with pytest.raises(RuntimeError, match=r'Default.Network in .* is a link'):
+            await Agent(calls_then_reply(), capabilities=[CDPBrowser(user_data_dir=tmp_path / 'profile')]).run('hi')
+        assert (tmp_path / 'elsewhere' / 'Reporting and NEL').exists() and chrome.launches == []
 
     async def test_a_missing_profile_directory_is_created_for_its_owner_only(self, chrome: FakeChrome, tmp_path: Path):
         profile = tmp_path / 'new' / 'profile'
@@ -1264,8 +1307,7 @@ class TestCDPBrowserProfile:
         assert chrome.launches[0][1:3] == ['--headless=new', f'--user-data-dir={profile}']
 
     async def test_a_port_file_naming_no_valid_port_is_ignored(self, chrome: FakeChrome, tmp_path: Path):
-        profile = tmp_path / 'profile'
-        profile.mkdir(mode=0o700)
+        profile = claimed_profile(tmp_path / 'profile')
         (profile / 'DevToolsActivePort').write_text('99999\n/devtools/browser/gone\n')
         await Agent(calls_then_reply(), capabilities=[CDPBrowser(user_data_dir=profile)]).run('hi')
         assert len(chrome.launches) == 1
@@ -1323,15 +1365,13 @@ class TestCDPBrowserProfile:
             await Agent(calls_then_reply(), capabilities=[CDPBrowser(user_data_dir=profile)]).run('hi')
         assert len(chrome.launches) == 1
 
-    @pytest.mark.parametrize('owner_file', [None, 'not json', '[]', '{"devtools": "ws://elsewhere"}'])
+    @pytest.mark.parametrize('owner_file', ['{}', 'not json', '[]', '{"devtools": "ws://elsewhere"}'])
     async def test_a_chrome_cdp_browser_did_not_launch_is_not_adopted(
-        self, chrome: FakeChrome, tmp_path: Path, owner_file: str | None
+        self, chrome: FakeChrome, tmp_path: Path, owner_file: str
     ):
-        profile = tmp_path / 'shared'
-        profile.mkdir()
+        profile = claimed_profile(tmp_path / 'shared')
         (profile / 'DevToolsActivePort').write_text(f'{chrome.port}\n/devtools/browser/fake\n')
-        if owner_file is not None:
-            (profile / 'pydantic-ai-cdp-browser.json').write_text(owner_file)
+        (profile / 'pydantic-ai-cdp-browser.json').write_text(owner_file)
         with pytest.raises(RuntimeError, match='did not start with these settings'):
             await Agent(calls_then_reply(), capabilities=[CDPBrowser(user_data_dir=profile)]).run('hi')
         assert chrome.launches == []
@@ -1348,8 +1388,7 @@ class TestCDPBrowserProfile:
     async def test_a_port_file_without_a_chrome_behind_it_launches_one(
         self, chrome: FakeChrome, tmp_path: Path, port_file: str
     ):
-        profile = tmp_path / 'profile'
-        profile.mkdir()
+        profile = claimed_profile(tmp_path / 'profile')
         if port_file == 'closed':
             port_file = f'{reserve_loopback_port()}\n/devtools/browser/gone\n'
         (profile / 'DevToolsActivePort').write_text(port_file)
@@ -1513,7 +1552,7 @@ class TestCDPBrowserProfile:
         chrome.browser_pid = 4321
         with pytest.raises(RuntimeError, match='Another Chrome took over the profile'):
             await Agent(calls_then_reply(), capabilities=[CDPBrowser(user_data_dir=tmp_path / 'profile')]).run('hi')
-        assert not (tmp_path / 'profile' / 'pydantic-ai-cdp-browser.json').exists()
+        assert (tmp_path / 'profile' / 'pydantic-ai-cdp-browser.json').read_text() == '{}'
         # The other Chrome is left running: only the process this launch started is stopped.
         assert 'Browser.close' not in commands(chrome, None)
 
