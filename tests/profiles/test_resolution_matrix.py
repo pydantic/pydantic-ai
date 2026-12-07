@@ -3436,6 +3436,35 @@ def test_litellm_openai_gpt():
 
 
 @pytest.mark.skipif(not openai_imports(), reason='openai not installed')
+@pytest.mark.parametrize(
+    ('litellm_name', 'vendor_name'),
+    [
+        pytest.param('gemini/gemini-3.6-flash', 'google/gemini-3.6-flash', id='gemini'),
+        pytest.param('vertex_ai/gemini-3.6-flash', 'google/gemini-3.6-flash', id='vertex_ai-gemini'),
+        pytest.param('vertex_ai/claude-sonnet-5', 'anthropic/claude-sonnet-5', id='vertex_ai-claude'),
+    ],
+)
+def test_litellm_own_prefixes_resolve_like_the_vendor(litellm_name: str, vendor_name: str):
+    """LiteLLM's own `gemini/` and `vertex_ai/` prefixes get the family profile the vendor's `google/` and
+    `anthropic/` names get, thinking included. https://github.com/pydantic/pydantic-ai/issues/12075"""
+    profile = LiteLLMProvider.model_profile(litellm_name)
+    assert profile == LiteLLMProvider.model_profile(vendor_name)
+    assert profile.get('supports_thinking') is True
+
+
+@pytest.mark.skipif(not openai_imports(), reason='openai not installed')
+def test_litellm_vertex_ai_other_models_keep_the_shared_profile():
+    """A `vertex_ai/` model that's neither Gemini nor Claude, and LiteLLM's prefixes on other OpenAI-compatible
+    providers, keep the profile OpenAI-compatible endpoints share."""
+    assert LiteLLMProvider.model_profile('vertex_ai/llama-4-maverick') == LiteLLMProvider.model_profile(
+        'llama-4-maverick'
+    )
+    assert OpenAICompatibleProvider.model_profile('gemini/gemini-3.6-flash') == (
+        OpenAICompatibleProvider.model_profile('gemini-3.6-flash')
+    )
+
+
+@pytest.mark.skipif(not openai_imports(), reason='openai not installed')
 def test_litellm_magistral():
     """Magistral's always-on flags survive the LiteLLM route. The sparse family profile skips the
     OpenAI baseline (structured output), a pre-existing gap shared with deepseek and cohere."""
