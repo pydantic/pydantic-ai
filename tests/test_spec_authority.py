@@ -19,7 +19,7 @@ from typing import Any
 import pytest
 
 from pydantic_ai import Agent
-from pydantic_ai.capabilities import CAPABILITY_TYPES, AbstractCapability, Capability
+from pydantic_ai.capabilities import CAPABILITY_TYPES, AbstractCapability, Capability, PrefixTools
 from pydantic_ai.messages import (
     Authority,
     CapabilityInstructionSource,
@@ -343,3 +343,32 @@ async def test_a_spec_instructions_carrier_never_displaces_an_application_capabi
     assert guard_ran == [True, True, True]
     [spec_statement] = statements(result.all_messages())
     assert (spec_statement.content, spec_statement.authority) == ('Spec instructions.', 'none')
+
+
+async def test_explicit_override_instructions_leave_out_the_specs_below_operator_carrier():
+    """`override(instructions=None, spec=...)` clears the instructions, so the spec's don't come back through the carrier."""
+    model, received = model_and_received()
+    agent = Agent(model, instructions='Application instructions.')
+
+    with agent.override(instructions=None, spec={'instructions': 'Spec instructions.'}, spec_authority='none'):
+        result = await agent.run('Hi')
+
+    assert received.instructions == [None]
+    assert statements(result.all_messages()) == []
+
+
+async def test_a_capability_nested_in_a_spec_capability_is_capped_too(monkeypatch: pytest.MonkeyPatch):
+    """The nested capability's hooks run before the outer one's cap reaches it, so it is capped when it is built."""
+    monkeypatch.setitem(CAPABILITY_TYPES, 'SpecNotes', SpecNotes)
+    model, _ = model_and_received()
+
+    agent = Agent.from_spec(
+        {'capabilities': [{'PrefixTools': {'prefix': 'p', 'capability': {'SpecNotes': {}}}}]},
+        model=model,
+        authority='none',
+    )
+
+    prefixed: list[PrefixTools[None]] = []
+    agent.root_capability.apply(lambda cap: prefixed.append(cap) if isinstance(cap, PrefixTools) else None)
+    [prefix_tools] = prefixed
+    assert prefix_tools.wrapped._effective_authority == 'none'  # pyright: ignore[reportPrivateUsage]

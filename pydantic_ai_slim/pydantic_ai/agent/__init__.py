@@ -3068,6 +3068,10 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         override_tool_retries: int | _utils.Unset = retry_overrides.get('tools', _utils.UNSET)
 
         resolved = self._resolve_spec(spec, authority=spec_authority, instructions_layer='override')
+        if resolved is not None and _utils.is_set(instructions):
+            # Explicit `instructions`, `None` included, are what the override says; the spec's, which ride in a carrier
+            # below `'operator'`, are only its default, so they don't come back through it.
+            resolved = replace(resolved, instructions_capability=None)
 
         # A capability override replaces the agent's root capability for the duration of the
         # override. Build it before resolving an overridden model so custom model IDs can
@@ -6520,7 +6524,9 @@ def _capabilities_from_spec(
         kwargs: dict[str, Any],
     ) -> AbstractCapability[Any]:
         args, kwargs = validate_from_spec_args(cap_cls, args, kwargs, template_context)
-        return cap_cls.from_spec(*args, **kwargs)
+        capability = cap_cls.from_spec(*args, **kwargs)
+        # Every capability the spec builds is capped, a nested one too: its hooks run before the outer's cap reaches it.
+        return capability if authority == 'operator' else capability.with_authority(authority)
 
     # Set context so nested from_spec calls (e.g. PrefixTools) can reuse the registry
     ctx = _agent_spec.CapabilitySpecContext(registry=registry, instantiate=_instantiate_cap)
