@@ -30,7 +30,13 @@ from pydantic_ai_pax.builtin_plugins.web.protocol import (
     dump_session,
     questions_info,
 )
-from pydantic_ai_pax.runtime.permissions import approval_question, call_approval_question, decision, proposed_diff
+from pydantic_ai_pax.runtime.permissions import (
+    approval_action,
+    approval_question,
+    call_approval_question,
+    decision,
+    proposed_diff,
+)
 from pydantic_ai_pax.runtime.plan_mode import plan_approval_decision, plan_approval_question
 
 QUEUE_LIMIT = 10_000
@@ -192,7 +198,7 @@ class BrowserAnswerer:
         """Ask whether a call `/permissions` holds may run, as an approval card here and a question in the terminal."""
         approval = ApprovalInfo(
             tool=request.call.tool_name,
-            action=request.action,
+            action=approval_action(request),
             subject=request.subject,
             reason=request.reason,
             diff=None if (diff := proposed_diff(request)) is None else Diff(path=request.subject, diff=diff),

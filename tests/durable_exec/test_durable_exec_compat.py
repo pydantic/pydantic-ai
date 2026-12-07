@@ -226,6 +226,19 @@ def test_public_engine_builder_exports() -> None:
     assert all(getattr(durable_exec, name) is not None for name in durable_exec.__all__)
 
 
+def test_engine_spec_orchestrator_code_defaults() -> None:
+    """An engine that declares nothing runs container code once, on an ordinary loop, with no engine bound on blocking.
+
+    Not a VCR test: these are static declared defaults that involve no provider request for a cassette to cover.
+    """
+    spec = DurabilityEngineSpec(engine_name='Defaults', durable_unit_noun='unit', durable_container_noun='container')
+    assert (spec.replays_orchestrator_code, spec.thread_wakeable_loop, spec.bounds_blocking_orchestrator_code) == (
+        False,
+        True,
+        False,
+    )
+
+
 def test_unwrap_model_removes_nested_wrappers() -> None:
     model = TestModel()
     assert unwrap_model(WrapperModel(WrapperModel(model))) is model
@@ -1690,6 +1703,8 @@ async def test_tool_return_with_non_user_content_payload_golden() -> None:
         'kind': 'tool_return_with_raw_content',
         'content_file_digests': ['121350cdb00ce0673d307818fd6600c69b6a889c5329d44defba578cd3e6a849'],
     }
+    # A payload recorded without side effects loads as carrying none.
+    assert JSON_CODEC.load(CallToolResult, payload).side_effects is None
     for codec in (JSON_CODEC, IDENTITY_CODEC):
         recorded = codec.load(
             CallToolResult, codec.dump(CallToolResult, await wrap_tool_call_result(_async_value(_mixed_content_tool())))

@@ -204,10 +204,15 @@ class CommandContext:
         updated = self.settings.model_dump(exclude_unset=True)
         updated[SETTING_FIELDS[key]] = value
         settings = Settings.model_validate(updated)
-        if key == 'model' and settings.model:
+        checked = settings.model if key == 'model' else settings.decision_model if key == 'run.decision_model' else None
+        if checked:
             from pydantic_ai_pax.models.model_catalog import check_installed
 
-            check_installed(settings.model)
+            try:
+                check_installed(checked)
+            except ValueError as exc:
+                # The name can come from an approved project file, and the message is printed to the terminal.
+                raise ValueError(terminal_text(str(exc), keep='')) from exc
         return value, settings
 
     def model_settings(self, model: str) -> ModelSettings | None:

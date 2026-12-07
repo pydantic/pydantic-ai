@@ -17,12 +17,12 @@ from temporalio.workflow import ActivityConfig, ChildWorkflowConfig
 from typing_extensions import TypedDict, TypeIs
 
 from pydantic_ai import AbstractToolset, FunctionToolset, ToolsetTool, WrapperToolset
+from pydantic_ai.durable_exec._engine_support import revalidate_function_args
 from pydantic_ai.durable_exec._non_retryable import NON_RETRYABLE_ERRORS, is_non_retryable as _shared_is_non_retryable
 from pydantic_ai.durable_exec._toolset import (
     CallToolResult,
     DurableToolsetBase,
     resolve_tool_durable_config,
-    revalidate_function_args,
     unwrap_tool_call_result,
     wrap_tool_call_result,
 )
