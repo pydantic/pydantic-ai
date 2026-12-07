@@ -597,6 +597,7 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
         cwd: Path | None = None,
         max_retries: int | None = None,
         max_image_side: int | None = None,
+        max_media_bytes: int = MAX_MEDIA_BYTES,
     ) -> None:
         super().__init__(id=id, max_retries=max_retries)
         if cwd is not None:
@@ -609,9 +610,12 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
         # A workspace path, absolute or relative to the workspace's working directory, resolved
         # against the workspace a call acts on; `None` bounds calls by the working directory itself.
         self._root_spelling = root_spelling(root_dir)
-        # The bounds each workspace's first call resolved, reused by later calls against it. Keyed
-        # weakly by the workspace, so one toolset serves concurrent runs and holds no finished one.
-        self._bounds: weakref.WeakKeyDictionary[Workspace, _Bounds] = weakref.WeakKeyDictionary()
+        # The bounds each workspace's first call resolved, reused by later calls against it. Keyed by
+        # the identity of the workspace as given (the run's `Workspace`, or the backend passed to a
+        # direct call) and dropped when it is collected, so one toolset serves concurrent runs and
+        # holds no finished one. A backend may be unhashable or equal to another, which rules out a
+        # `WeakKeyDictionary` on it.
+        self._bounds: dict[int, _Bounds] = {}
         # One lock per file a write or edit is in progress on, keyed by the identity of the workspace
         # the call was given and the resolved path. An entry lives only while a call holds or awaits
         # it, and that call keeps the workspace alive, so the identity cannot be reused meanwhile.
@@ -628,6 +632,7 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
         if max_image_side is not None:
             require_pillow()
         self._max_image_side = max_image_side
+        self._max_media_bytes = max_media_bytes
         self._tools = tuple(tools)
         if unknown := sorted(set(self._tools) - set(FILE_SYSTEM_TOOL_NAMES)):
             raise ValueError(
@@ -682,7 +687,8 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
         working directory is outside `root_dir`.
         """
         facade = workspace if isinstance(workspace, Workspace) else Workspace(workspace)
-        if (bounds := self._bounds.get(facade)) is not None:
+        key = id(workspace)
+        if (bounds := self._bounds.get(key)) is not None:
             return _Scope(facade, bounds, workspace)
         paths = facade.paths
         cwd = paths.normpath(await facade.working_dir())
@@ -703,7 +709,13 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
         bounds = _Bounds(
             root=root, cwd=cwd, checks_realpath=not _is_filesystem_root(paths, root) or bool(self._patterns)
         )
-        self._bounds[facade] = bounds
+        try:
+            # The entry goes when the workspace does, before its identity can be reused.
+            weakref.finalize(workspace, self._bounds.pop, key, None)
+        except TypeError:
+            # No telling when a workspace without weak references is gone, so it resolves on every call.
+            return _Scope(facade, bounds, workspace)
+        self._bounds[key] = bounds
         return _Scope(facade, bounds, workspace)
 
     @asynccontextmanager
@@ -1006,7 +1018,7 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
     async def _read_binary(
         self, path: str, raw: bytes, media_type: str | None, content_hash: str
     ) -> str | list[str | BinaryContent]:
-        """A recognized file as file content when it fits `MAX_MEDIA_BYTES`, anything else described in text.
+        """A recognized file as file content when it fits `max_media_bytes`, anything else described in text.
 
         An image larger than `max_image_side` is downscaled first; the header still
         reports the size and hash of the file in the workspace.
@@ -1033,9 +1045,9 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
                 (width, height), (shown_width, shown_height) = downscaled.original, downscaled.shown
                 header += f'Shown downscaled from {width}x{height} to {shown_width}x{shown_height} pixels.\n'
                 raw = downscaled.data
-        if len(raw) <= MAX_MEDIA_BYTES:
+        if len(raw) <= self._max_media_bytes:
             return [header, BinaryContent(data=raw, media_type=media_type)]
-        return f'{header}Too large to view: the limit is {MAX_MEDIA_BYTES} bytes.\n'
+        return f'{header}Too large to view: the limit is {self._max_media_bytes} bytes.\n'
 
     def _path_label(self, path: str) -> str:
         if self._max_read_chars is not None and len(path) > self._max_read_chars // 4:
