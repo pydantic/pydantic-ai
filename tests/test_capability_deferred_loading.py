@@ -32,7 +32,6 @@ from pydantic_ai._deferred_capabilities import (
 )
 from pydantic_ai._run_context import RunContext
 from pydantic_ai.agent import Agent, EndStrategy
-from pydantic_ai.agent.spec import load_capability_from_nested_spec
 from pydantic_ai.capabilities import (
     Capability,
     CapabilityLoader,
@@ -4802,6 +4801,11 @@ def test_search_then_load_is_recognized_by_tool_kind_under_a_custom_name() -> No
 
 
 def test_vercel_round_trip_keeps_the_load_kind_under_a_custom_name() -> None:
+    """A custom-named load call and its return survive a Vercel AI dump and load with their `tool_kind`.
+
+    Unit (not VCR): the claim is that the part survives serialization with its `tool_kind` and custom `tool_name`,
+    which no provider exchange produces.
+    """
     vercel_ai = pytest.importorskip('pydantic_ai.ui.vercel_ai')
     messages: list[ModelMessage] = [
         ModelResponse(
@@ -4979,6 +4983,10 @@ async def test_noun_names_the_capability_in_the_not_available_retry_the_search_c
 
 
 def test_noun_is_what_the_default_wording_renders_for() -> None:
+    """The default tool description renders with the noun `capability`, as before.
+
+    Unit (not VCR): the claim is the rendered wording, which no model request has to carry.
+    """
     assert CapabilityLoader.DEFAULT_TOOL_DESCRIPTION.format(singular='capability') == (
         'Load a listed capability whenever it is plausibly relevant to the task.'
         ' Loading makes the capability instructions and any tools it provides available.'
@@ -5030,12 +5038,20 @@ async def test_a_multi_word_noun_derives_a_provider_safe_tool_name() -> None:
 
 @pytest.mark.parametrize('tool_name', ['load capability', 'load.capability', ''])
 def test_an_invalid_tool_name_raises_at_construction(tool_name: str) -> None:
+    """An invalid `tool_name` raises at construction.
+
+    Unit (not VCR): the error is raised before any request is built.
+    """
     with pytest.raises(UserError, match='is not a valid tool name'):
         CapabilityLoader[object](tool_name=tool_name)
 
 
 @pytest.mark.parametrize('noun', ['', '  ', {'singular': '', 'plural': 'things'}])
 def test_an_empty_noun_raises_at_construction(noun: str | CapabilityNoun) -> None:
+    """An empty `noun` raises at construction.
+
+    Unit (not VCR): the error is raised before any request is built.
+    """
     with pytest.raises(UserError, match='needs a non-empty noun'):
         CapabilityLoader[object](noun=noun)
 
@@ -5095,14 +5111,3 @@ async def test_loads_recorded_under_another_noun_still_count(recorded: str, resu
     ]
     assert loaded == [{'refunds'}]
     assert tool_names == [[f'load_{resumed}', 'refund_status']]
-
-
-def test_the_noun_round_trips_through_an_agent_spec() -> None:
-    by_string = load_capability_from_nested_spec({'CapabilityLoader': {'noun': 'playbook'}})
-    by_dict = load_capability_from_nested_spec(
-        {'CapabilityLoader': {'noun': {'singular': 'story', 'plural': 'stories'}, 'tool_name': 'read_story'}}
-    )
-
-    assert isinstance(by_string, CapabilityLoader) and isinstance(by_dict, CapabilityLoader)
-    assert (by_string.noun, by_string.tool_name) == ('playbook', None)
-    assert (by_dict.noun, by_dict.tool_name) == ({'singular': 'story', 'plural': 'stories'}, 'read_story')

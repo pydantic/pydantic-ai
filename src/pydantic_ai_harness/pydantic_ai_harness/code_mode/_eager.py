@@ -6,7 +6,7 @@ import asyncio
 from collections import deque
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
-from typing import Any, Generic
+from typing import Any, Generic, TypeGuard
 
 import anyio
 
@@ -34,7 +34,7 @@ from ._streaming import (
 from ._toolset import CodeModeToolset, RunCodeExecution
 
 
-def _is_run_code_call(part: ToolCallPart[Any]) -> bool:
+def _is_run_code_call(part: ToolCallPart[Any]) -> TypeGuard[ToolCallPart[Any]]:
     """Whether `part` calls `run_code`: the capability-load tool is renamable, but never to a name `CodeMode` owns."""
     return part.tool_name == RUN_CODE_TOOL_NAME and not isinstance(part, LoadCapabilityCallPart)
 
