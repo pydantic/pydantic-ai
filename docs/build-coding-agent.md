@@ -11,29 +11,26 @@ This guide starts from `Coder` in a few lines, takes it apart into the capabilit
 
 ## Start from `Coder`
 
-Install the Harness with the `coder` extra, a model provider, and the CLI:
+Install the Harness with the `coder` extra and a model provider, plus [Pax](harness/pax.md), the coding-agent terminal:
 
 ```bash
-pip/uv-add "pydantic-ai-harness[coder,anthropic,cli]"
+pip/uv-add "pydantic-ai-harness[coder,anthropic]" pydantic-ai-pax
 ```
 
 Then write `coding_agent.py`, and set `ANTHROPIC_API_KEY`:
 
-```python {title="coding_agent.py" dunder_name="not_main" lint="skip"}
+```python {title="coding_agent.py"}
 from pydantic_ai import Agent
 from pydantic_ai.capabilities import LocalWorkspace
 from pydantic_ai_harness.coder import Coder
 
 agent = Agent('{{ anthropic:large }}', name='coder', capabilities=[LocalWorkspace('.'), Coder()])
-
-if __name__ == '__main__':
-    agent.to_cli_sync()
 ```
 
-Run it in a project and talk to it:
+Run it in your project with Pax and talk to it:
 
 ```bash
-python coding_agent.py
+pax --agent coding_agent:agent
 ```
 
 Give it a real task, such as "Find out why `tests/test_parser.py` fails, fix the cause without weakening the test, and rerun it." The agent explores the repository, reads and edits files, and runs the test to check its fix; review the diff before you keep it. To run one task from code instead, call `agent.run_sync('Fix the failing test in tests/test_parser.py.')` and print `result.output`.
@@ -52,7 +49,7 @@ It also loads the repository's `AGENTS.md` and `CLAUDE.md` into the instructions
 
 `Coder` is not a black box. It is a regular combined [capability](capabilities/overview.md): a list of other capabilities, each of which you can use on its own. This agent is built from the same pieces:
 
-```python {title="coding_agent.py" dunder_name="not_main" lint="skip"}
+```python {title="coding_agent.py"}
 from pydantic_ai import Agent
 from pydantic_ai.capabilities import Caching, LocalWorkspace
 from pydantic_ai_harness import (
@@ -104,7 +101,7 @@ Each change below works on the `Coder` agent and on the taken-apart one alike, b
 
 Capabilities compose, so adding behavior means adding entries to the list:
 
-```python {lint="skip"}
+```python
 import asyncio
 
 from pydantic_ai import Agent
@@ -143,7 +140,7 @@ Other capabilities slot in the same way: [Memory](harness/memory.md) across sess
 `LocalWorkspace` runs the model's commands on your machine. To isolate them, swap it for a sandbox capability; the tools stay the same and now run in the sandbox. A local [Docker container](harness/docker-container.md) with your project mounted at `/workspace`, where commands start, and no network:
 
 <!-- test="skip": needs a Docker daemon, which the docs test job does not have -->
-```python {test="skip" lint="skip"}
+```python {test="skip"}
 from pathlib import Path
 
 from pydantic_ai import Agent
@@ -163,7 +160,7 @@ The mount is writable, so the agent's edits land in your project while the rest 
 Or a cloud sandbox, such as [Modal](harness/modal-sandbox.md), [E2B](harness/e2b-sandbox.md), [Daytona](harness/daytona-sandbox.md), [Sprites](harness/sprites-sandbox.md), [boxd](harness/boxd-sandbox.md), [Render](harness/render-sandbox.md), [Kubernetes](harness/kubernetes-sandbox.md), or [OpenSandbox](harness/opensandbox-sandbox.md). For isolation without leaving your machine, local micro-VMs such as [smol](harness/smol-sandbox.md) and [BoxLite](harness/boxlite-sandbox.md) work the same way:
 
 <!-- test="skip": needs Modal credentials and network access -->
-```python {test="skip" lint="skip"}
+```python {test="skip"}
 from pydantic_ai import Agent
 from pydantic_ai_harness.coder import Coder
 from pydantic_ai_harness.modal_sandbox import ModalSandbox
@@ -177,7 +174,7 @@ A cloud sandbox starts empty: have the agent clone your repository, bake your co
 
 The model is a string. Swap it for a model from [any provider](models/overview.md) Pydantic AI supports, install that provider's extra, and set its API key:
 
-```python {lint="skip"}
+```python
 from pydantic_ai import Agent
 from pydantic_ai.capabilities import LocalWorkspace
 from pydantic_ai_harness.coder import Coder
@@ -191,9 +188,10 @@ Models differ in how well they edit code and check their own work, so try a few 
 
 `Coder` can already run tests through `shell`, but a dedicated tool pins down your project's exact test command. A tool is a Python function, and it gets the run's workspace through [`ctx.workspace`][pydantic_ai.tools.RunContext.workspace], so this one runs the tests on your machine or in the sandbox, whichever the agent has:
 
-```python {lint="skip"}
+```python
 from pydantic_ai import Agent, RunContext
 from pydantic_ai.capabilities import LocalWorkspace
+from pydantic_ai.workspaces import WorkspaceTimeoutError
 from pydantic_ai_harness.coder import Coder
 
 agent = Agent('{{ anthropic:large }}', name='coder', capabilities=[LocalWorkspace('.'), Coder()])
@@ -202,7 +200,10 @@ agent = Agent('{{ anthropic:large }}', name='coder', capabilities=[LocalWorkspac
 @agent.tool
 async def run_tests(ctx: RunContext, path: str = 'tests') -> str:
     """Run the test suite, or the tests under one path, and return the report."""
-    result = await ctx.workspace.run(['uv', 'run', 'pytest', '-x', '-q', path], timeout=600)
+    try:
+        result = await ctx.workspace.run(['uv', 'run', 'pytest', '-x', '-q', path], timeout=600)
+    except WorkspaceTimeoutError:
+        return 'The tests timed out after 600 seconds.'
     return f'[exit {result.exit_code}]\n{result.stdout}{result.stderr}'
 ```
 
@@ -212,7 +213,7 @@ async def run_tests(ctx: RunContext, path: str = 'tests') -> str:
 
 When a tool comes with instructions, bundle them into a [`Capability`][pydantic_ai.capabilities.Capability] ([custom capabilities](capabilities/custom.md)) so any agent can reuse the pair:
 
-```python {lint="skip"}
+```python
 from pydantic_ai import Agent, RunContext
 from pydantic_ai.capabilities import Capability, LocalWorkspace
 from pydantic_ai_harness.coder import Coder
@@ -247,16 +248,14 @@ The agent is one `Agent` object. The same module serves the terminal, an editor,
 
 ### In the terminal
 
-[`agent.to_cli_sync()`][pydantic_ai.agent.AbstractAgent.to_cli_sync] above opens Pydantic AI's [CLI](cli.md): an interactive chat in your terminal, with commands such as `/multiline` and `/usage`. The [`clai`](cli.md#custom-agents) command runs the same agent with `clai --agent coding_agent:agent`.
-
-For a full coding-agent terminal, with sessions, worktrees, sandboxes and plugins, run it in [Pax](harness/pax.md): `pax --agent coding_agent:agent`, or `pax -a coding_agent:agent -p "..."` for a single headless task.
+[Pax](harness/pax.md) above gives the agent sessions, worktrees, sandboxes and plugins; `pax -a coding_agent:agent -p "..."` runs a single headless task. For a plain chat from your own code, [`agent.to_cli_sync()`][pydantic_ai.agent.AbstractAgent.to_cli_sync] opens the legacy [`clai`](cli.md#custom-agents) CLI (install the `cli` extra).
 
 ### In your editor
 
 Editors like [Zed](https://zed.dev/docs/ai/external-agents) run external coding agents over the [Agent Client Protocol](harness/acp.md) (ACP). Serve the agent over stdio, working in the directory the editor opened:
 
 <!-- test="skip": run_acp_stdio_sync blocks waiting for an ACP client on stdin -->
-```python {title="coding_agent_acp.py" test="skip" dunder_name="not_main" lint="skip"}
+```python {title="coding_agent_acp.py" test="skip" dunder_name="not_main"}
 from pydantic_ai import Agent
 from pydantic_ai.workspaces import LocalWorkspaceBackend
 from pydantic_ai_harness.coder import Coder
@@ -279,13 +278,13 @@ Install the `acp` extra and register `python /absolute/path/to/coding_agent_acp.
 
 [`agent.to_web()`][pydantic_ai.agent.Agent.to_web] serves a chat UI for the agent as an ASGI app:
 
-```python {requires="coding_agent.py" lint="skip"}
+```python {title="coding_agent_web.py" requires="coding_agent.py"}
 from coding_agent import agent
 
 app = agent.to_web()
 ```
 
-Install `pydantic-ai-slim[web]` and run it with `uvicorn coding_agent:app`. With `LocalWorkspace`, every message works in the same directory; see the [web chat UI](web.md). To put the agent behind your own frontend, the [AG-UI](ui/ag-ui.md) and [Vercel AI](ui/vercel-ai.md) adapters stream its text, tool calls and approvals to the browser.
+Install `pydantic-ai-slim[web]` and run it with `uvicorn coding_agent_web:app`, or skip the module and run `pax --agent coding_agent:agent --web`. With `LocalWorkspace`, every message works in the same directory; see the [web chat UI](web.md). To put the agent behind your own frontend, the [AG-UI](ui/ag-ui.md) and [Vercel AI](ui/vercel-ai.md) adapters stream its text, tool calls and approvals to the browser.
 
 ### In CI
 
@@ -295,7 +294,7 @@ Install `pydantic-ai-slim[web]` and run it with `uvicorn coding_agent:app`. With
 
 A coding run can take an hour. To survive a crashed worker or a deploy mid-run, run the agent under a [durable execution](durable_execution/overview.md) engine. With Temporal, add its [`TemporalDurability`][pydantic_ai.durable_exec.temporal.TemporalDurability] capability next to the workspace:
 
-```python {lint="skip"}
+```python
 from pydantic_ai import Agent
 from pydantic_ai.capabilities import LocalWorkspace
 from pydantic_ai.durable_exec.temporal import TemporalDurability
