@@ -1,4 +1,4 @@
-"""Resolve `--agent MODULE:ATTR` to a Pydantic AI agent instance and the deps it runs with."""
+"""Resolve `--agent MODULE:ATTR`, or an agent spec file, to a Pydantic AI agent and the deps it runs with."""
 
 import importlib
 import inspect
@@ -10,23 +10,42 @@ from pathlib import Path
 from types import NoneType, UnionType
 from typing import Any, Union, get_args, get_origin
 
-from pydantic_ai.agent import AbstractAgent
+import yaml
+from pydantic import ValidationError
+
+from pydantic_ai import Agent, AgentSpec
+from pydantic_ai.agent import AbstractAgent, ModelSpec
+from pydantic_ai.exceptions import UserError
+
+SPEC_SUFFIXES = ('.yaml', '.yml', '.json')
+"""File extensions `--agent` reads as an [agent spec](https://pydantic.dev/docs/ai/core-concepts/agent-spec/)."""
 
 
 @dataclass(frozen=True, kw_only=True)
 class ImportedAgent:
-    """An agent named by `--agent`, with the deps its factory returned (`None` when it returned none)."""
+    """An agent named by `--agent`, with the deps its factory returned and the model name its spec file declares."""
 
     agent: AbstractAgent[object, object]
     deps: object = None
+    spec_model: str | None = None
+    """Moved off a spec file's agent so Pax's model resolver handles it; `None` for `MODULE:ATTR`."""
+
+
+def is_spec_file(path: str) -> bool:
+    """Whether `path` names a YAML or JSON agent spec file rather than `MODULE:ATTR`."""
+    return Path(path).suffix.lower() in SPEC_SUFFIXES
 
 
 def import_agent(path: str) -> ImportedAgent:
-    """Import `MODULE:ATTR` and return the agent it names, with its deps.
+    """Import `MODULE:ATTR`, or load an agent spec file, and return the agent with its deps.
 
     `ATTR` is an agent instance, or a zero-argument callable returning an agent or an `(agent, deps)` tuple.
-    An agent without deps runs with `deps=None`, so one whose `deps_type` needs deps is refused here,
-    before any model request.
+    A path ending in `.yaml`, `.yml`, or `.json` is an agent spec, built with `AgentSpec.from_file` and
+    `Agent.from_spec`; any model name it declares is moved off the agent into `spec_model`, so Pax's model
+    resolver handles `-m`, `/keys`, and `/login` instead of `Agent.__aenter__` resolving it eagerly.
+
+    An agent without deps runs with `deps=None`, so one whose `deps_type` needs deps, or a spec whose
+    `deps_schema` declares `required` properties, is refused here before any model request.
 
     The launch directory is appended to `sys.path`, after installed packages, only when nothing installed has the
     module's top-level name, so a module there resolves without installing it and an installed agent's later
@@ -34,9 +53,17 @@ def import_agent(path: str) -> ImportedAgent:
     against the installed package instead, so it usually fails with "module not found".
     (`python -m pydantic_ai_pax` already puts it first, as for any script.)
     """
+    return _from_spec_file(path) if is_spec_file(path) else _from_module(path)
+
+
+def _from_module(path: str) -> ImportedAgent:
+    """The agent, and any deps, `MODULE:ATTR` names."""
     module_name, _, attr = path.partition(':')
     if not module_name or not attr:
-        raise ValueError(f'--agent expects MODULE:ATTR, for example pydantic_ai.main:my_cool_agent; got {path!r}')
+        raise ValueError(
+            '--agent expects MODULE:ATTR, for example pydantic_ai.main:my_cool_agent, '
+            f'or a YAML or JSON agent spec file; got {path!r}'
+        )
     top_level = module_name.partition('.')[0]
     cwd = str(Path.cwd())
     if top_level not in sys.modules and find_spec(top_level) is None and cwd not in sys.path:
@@ -68,6 +95,36 @@ def import_agent(path: str) -> ImportedAgent:
     raise TypeError(
         f'--agent {path}: expected {attr!r} to return an Agent or an (agent, deps) tuple, got {type(result).__name__}'
     )
+
+
+def _from_spec_file(path: str) -> ImportedAgent:
+    """The agent the spec file at `path` describes, and its model name for Pax's resolver."""
+    if not Path(path).is_file():
+        raise FileNotFoundError(f'--agent {path}: no such agent spec file')
+    try:
+        spec = AgentSpec.from_file(path)
+    except (UserError, ValidationError, ValueError, yaml.YAMLError) as exc:
+        raise ValueError(f'--agent {path}: not a valid agent spec: {exc}') from exc
+    required: object = spec.deps_schema.get('required') if spec.deps_schema else None
+    if isinstance(required, list) and required:
+        fields: list[object] = required  # pyright: ignore[reportUnknownVariableType]
+        raise TypeError(
+            f'--agent {path}: the agent needs deps ({", ".join(str(field) for field in fields)}); '
+            'pass deps from Python with chat(agent, deps=...) instead'
+        )
+    if isinstance(spec.model, ModelSpec):
+        # Pax's model resolver takes a model name, so a configured provider would be dropped without a word.
+        raise TypeError(
+            f'--agent {path}: a model with a configured provider is not supported yet; '
+            "give the model by name, as 'provider:model', or pass the agent from Python with chat(agent)"
+        )
+    try:
+        agent = Agent.from_spec(spec, defer_model_check=True)
+    except (UserError, ValidationError, ValueError) as exc:
+        raise ValueError(f'--agent {path}: not a valid agent spec: {exc}') from exc
+    model = agent.model if isinstance(agent.model, str) else None
+    agent.model = None
+    return ImportedAgent(agent=agent, spec_model=model)
 
 
 def _call_factory(path: str, attr: str, factory: Callable[[], object]) -> object:
@@ -105,7 +162,7 @@ def _without_deps(path: str, agent: AbstractAgent[object, object]) -> ImportedAg
     deps_type: object = agent.deps_type
     # Only a union's arguments say it admits `None`: `Callable[[str], None]` has `NoneType` among its own.
     optional = get_origin(deps_type) in (Union, UnionType) and NoneType in get_args(deps_type)
-    if deps_type not in (NoneType, object, Any) and not optional:
+    if deps_type not in (None, NoneType, object, Any) and not optional:
         name = deps_type.__name__ if isinstance(deps_type, type) else str(deps_type)
         raise TypeError(
             f'--agent {path}: the agent needs deps of type {name}; point --agent at a '

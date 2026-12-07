@@ -3,10 +3,11 @@
 import json
 import re
 import shlex
-from collections.abc import Awaitable, Callable, Iterable, Iterator
+from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Self, Unpack
 
 from pydantic import JsonValue, TypeAdapter
 from termflow.tui.completion import (
@@ -15,6 +16,7 @@ from termflow.tui.completion import (
     Completion,
     Document,
 )
+from typing_extensions import TypedDict
 
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.models import known_model_names
@@ -28,7 +30,7 @@ from pydantic_ai_pax.config import (
     resolve_settings,
 )
 from pydantic_ai_pax.config.project_settings import SAFE_PROJECT_KEYS, widens
-from pydantic_ai_pax.config.settings_store import SettingsStore
+from pydantic_ai_pax.config.settings_store import SettingsStore, canonical_plugin_declarations
 from pydantic_ai_pax.ui import telemetry
 from pydantic_ai_pax.ui.rendering.spinners import BUILTIN_SPINNERS
 from pydantic_ai_pax.ui.rendering.theme import names as theme_names
@@ -67,6 +69,42 @@ def is_silent(result: str) -> bool:
 def expand_bare_command(text: str) -> str:
     """Map bare `clear` to `/clear`, as Code Puppy does, so every input path dispatches it as a command."""
     return '/clear' if text.strip().lower() == 'clear' else text
+
+
+SubcommandHandler = Callable[[], str | Awaitable[str]]
+"""Handler for one subcommand (or the bare command) in `Command.subcommands`."""
+
+
+def _dispatch_subcommand(
+    args: list[str],
+    *,
+    table: Mapping[str, SubcommandHandler],
+    default: SubcommandHandler | None,
+    usage: str,
+) -> str | Awaitable[str]:
+    if not args:
+        if default is None:
+            raise ValueError(usage)
+        return default()
+    if len(args) == 1 and args[0] in table:
+        return table[args[0]]()
+    raise ValueError(usage)
+
+
+class CommandOptions(TypedDict, total=False):
+    """Optional `Command` flags forwarded by `Command.subcommands`."""
+
+    available: Callable[[], bool]
+    during_turn: bool
+    args_during_turn: bool
+    during_turn_subcommands: tuple[str, ...]
+    live: bool
+    overridable: bool
+    menu: 'Callable[[], SettingsMenu] | None'
+
+
+def _complete_subcommand(args: list[str], *, names: tuple[str, ...]) -> tuple[str, ...]:
+    return names if len(args) <= 1 else ()
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -117,6 +155,46 @@ class Command:
     web UI shows this one in the page instead, so its edits must save and apply as the command's do.
     Built each time it is shown.
     """
+
+    async def run(self, args: list[str]) -> str:
+        """Invoke `handler(args)`, awaiting the result when it is asynchronous."""
+        result = self.handler(args)
+        return result if isinstance(result, str) else await result
+
+    @classmethod
+    def subcommands(
+        cls,
+        name: str,
+        description: str,
+        handlers: Mapping[str, SubcommandHandler],
+        *,
+        default: str | SubcommandHandler | None = None,
+        usage: str | None = None,
+        **options: Unpack[CommandOptions],
+    ) -> Self:
+        """Build a command that dispatches single-word subcommands with completion and a usage error.
+
+        `handlers` maps each subcommand name to a zero-argument sync or async handler. When `default`
+        is a subcommand name, bare `/NAME` runs that handler; when it is a callable, bare `/NAME` runs
+        it; when `None`, bare `/NAME` raises `ValueError` with the usage line.
+        """
+        table = dict(handlers)
+        if not table:
+            raise ValueError('Command.subcommands requires at least one subcommand.')
+        if isinstance(default, str) and default not in table:
+            raise ValueError(f'Unknown default subcommand {default!r}.')
+        names = tuple(table)
+        default_handler = table[default] if isinstance(default, str) else default
+        joined = ' | '.join(names)
+        default_usage = f'Usage: /{name} [{joined}]' if default_handler is not None else f'Usage: /{name} <{joined}>'
+        usage_text = default_usage if usage is None else usage
+        return cls(
+            name=name,
+            description=description,
+            handler=partial(_dispatch_subcommand, table=table, default=default_handler, usage=usage_text),
+            complete=partial(_complete_subcommand, names=names),
+            **options,
+        )
 
 
 class Commands(Completer):
@@ -303,7 +381,7 @@ def config_command(store: SettingsStore, args: list[str]) -> str:
         store.set(args[1], _typed(args[1], args[2]))
     else:
         raise ValueError('Usage: config show|get KEY|set KEY VALUE|reset KEY')
-    return 'Saved. Applies when you restart Pax.'
+    return 'Saved. Applies when you restart Pax or run /reload.'
 
 
 def _typed(key: str, raw: str) -> JsonValue:
@@ -388,12 +466,33 @@ def added_plugin(args: list[str]) -> PluginSettings:
     return PluginSettings(id=args[1], factory=args[2], settings=settings)
 
 
-def plugins_command(store: SettingsStore, args: list[str]) -> str:
-    """`pax plugins`: list plugin declarations without importing plugins; only `/plugins` changes them."""
+def plugins_command(
+    store: SettingsStore,
+    args: list[str],
+    *,
+    builtin: Sequence[PluginSettings] = (),
+    project: Sequence[PluginSettings] = (),
+) -> str:
+    """`pax plugins`: list what a session would see, without importing plugins; only `/plugins` changes them.
+
+    That is the saved declarations, the drop-in files, and the `project` and `builtin` ones they override.
+    """
     match args:
         case [] | ['list']:
+            from rich.console import Console
+
+            from pydantic_ai_pax.plugins.process_plugins import ProcessPlugins
+            from pydantic_ai_pax.ui.rendering.tool_output import terminal_text
+
+            process = ProcessPlugins[None](store=store, builtin=builtin)
+            pinned = canonical_plugin_declarations(project)
+            entries = process.declared_entries(pinned, console=Console(stderr=True))
             return (
-                '\n'.join(f'{p.id}: {p.factory} ({"enabled" if p.enabled else "disabled"})' for p in store.plugins())
+                '\n'.join(
+                    f'{terminal_text(e.name, keep="")}: {terminal_text(e.source, keep="")} '
+                    f'({"enabled" if e.declaration.enabled else "disabled"})'
+                    for e in entries
+                )
                 or 'No plugins.'
             )
         case ['add' | 'enable' | 'disable' | 'remove', *_]:

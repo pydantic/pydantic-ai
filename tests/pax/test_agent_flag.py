@@ -1,4 +1,4 @@
-"""`pax --agent MODULE:ATTR`: resolution, deps, CLI wiring, and the session-only plugin switch-off."""
+"""`pax --agent`: resolution, deps, spec files, CLI wiring, and the session-only plugin switch-off."""
 
 import gc
 import importlib
@@ -50,6 +50,7 @@ def fixture_module(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
         'def with_deps():\n'
         "    return deps_agent, Deps(api_key='secret')\n"
         'optional_deps_agent = Agent(TestModel(), deps_type=Deps | None)\n'
+        'none_deps_agent = Agent(TestModel(), deps_type=None)\n'
         'object_deps_agent = Agent(TestModel(), deps_type=object)\n'
         'any_deps_agent = Agent(TestModel(), deps_type=Any)\n'
         'listed_deps_agent = Agent(TestModel(), deps_type=list[Deps])\n'
@@ -79,6 +80,12 @@ def fixture_module(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
         "structured_agent = Agent(TestModel(custom_output_args={'city': 'Utrecht'}), output_type=Answer)\n"
     )
     (tmp_path / 'clai_agent_flag_broken.py').write_text('import clai_agent_flag_missing_dependency\n')
+    (tmp_path / 'empty.yml').write_text('', encoding='utf-8')
+    (tmp_path / 'needs_deps.yml').write_text(
+        'model: test\ndeps_schema:\n  type: object\n  properties:\n    user_name:\n      type: string\n'
+        '  required: [user_name]\n',
+        encoding='utf-8',
+    )
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(sys, 'path', [path for path in sys.path if path != str(tmp_path)])
     for name in (_MODULE, 'clai_agent_flag_broken'):
@@ -90,6 +97,7 @@ def test_import_agent_resolves_instance_from_launch_directory(fixture_module: Pa
     imported = import_agent(f'{_MODULE}:agent')
     assert isinstance(imported.agent, Agent)
     assert imported.deps is None
+    assert imported.spec_model is None
     assert sys.path[-1] == str(fixture_module)
     # A second resolution does not add the launch directory again.
     assert import_agent(f'{_MODULE}:agent').agent is imported.agent
@@ -213,12 +221,15 @@ def test_import_agent_closes_an_async_factory_coroutine() -> None:
 
 
 @pytest.mark.parametrize(
-    'attr', ['optional_deps_agent', 'typing_optional_deps_agent', 'object_deps_agent', 'any_deps_agent']
+    'attr',
+    ['none_deps_agent', 'optional_deps_agent', 'typing_optional_deps_agent', 'object_deps_agent', 'any_deps_agent'],
 )
 @pytest.mark.usefixtures('fixture_module')
-def test_import_agent_accepts_an_agent_whose_deps_may_be_none_without_deps(attr: str) -> None:
+def test_import_agent_accepts_an_agent_whose_deps_may_be_none(attr: str) -> None:
     imported = import_agent(f'{_MODULE}:{attr}')
+    assert isinstance(imported.agent, Agent)
     assert imported.deps is None
+    assert imported.spec_model is None
 
 
 @pytest.mark.parametrize(
@@ -227,6 +238,10 @@ def test_import_agent_accepts_an_agent_whose_deps_may_be_none_without_deps(attr:
         ['--agent', 'no_colon'],
         ['-a', f'{_MODULE}:number'],
         ['-a', f'{_MODULE}:make_without_key'],
+        ['-a', f'{_MODULE}:with_deps', '--web'],
+        ['-a', 'missing.yml'],
+        ['-a', 'empty.yml'],
+        ['-a', 'needs_deps.yml'],
         ['--agent', f'{_MODULE}:agent', 'config'],
     ],
 )
@@ -405,3 +420,112 @@ def test_cli_terminal_runs_factory_agent_with_deps(fixture_module: Path, run_cli
     )
     assert result.returncode == 0, result.stderr
     assert 'key is secret' in result.stdout
+
+
+@pytest.mark.parametrize(
+    ('name', 'text', 'extra_args'),
+    [
+        ('agent.yml', 'model: test\ninstructions: Answer briefly.\n', ()),
+        ('agent.yaml', 'model: test\n', ()),
+        ('agent.json', '{"model": "test"}', ()),
+        ('provider.yml', 'model: anthropic:claude-sonnet-4-6\n', ('-m', 'test')),
+        ('nomodel.yml', 'instructions: Answer briefly.\n', ('-m', 'test')),
+        (
+            'optional_deps.yml',
+            'model: test\ndeps_schema:\n  type: object\n  properties:\n    user_name:\n      type: string\n',
+            (),
+        ),
+    ],
+)
+def test_cli_prompt_runs_an_agent_spec_file(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    run_cli: CliRunner,
+    name: str,
+    text: str,
+    extra_args: tuple[str, ...],
+) -> None:
+    """`--agent` takes a YAML or JSON agent spec, as `clai --agent` does, deferring provider model checks."""
+    monkeypatch.delenv('ANTHROPIC_API_KEY', raising=False)
+    monkeypatch.delenv('CLAI_MODEL', raising=False)
+    (tmp_path / name).write_text(text, encoding='utf-8')
+    result = run_cli('--database', str(tmp_path / 'config.db'), '--agent', name, *extra_args, '-p', 'hi', cwd=tmp_path)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == 'success (no tool calls)\n'
+
+
+def test_cli_terminal_opens_provider_spec_without_api_key(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run_cli: CliRunner
+) -> None:
+    """A spec naming a real provider model opens Pax without that provider's env key, so `-m`/`/keys`/`/login` apply."""
+    monkeypatch.delenv('ANTHROPIC_API_KEY', raising=False)
+    monkeypatch.delenv('CLAI_MODEL', raising=False)
+    (tmp_path / 'provider.yml').write_text('model: anthropic:claude-sonnet-4-6\n', encoding='utf-8')
+    result = run_cli('--database', str(tmp_path / 'config.db'), '--agent', 'provider.yml', cwd=tmp_path)
+    assert result.returncode == 0, result.stderr
+
+
+def test_import_agent_defers_model_check_for_spec_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A spec naming a real provider model loads without its API key and returns its model name for Pax's resolver."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv('ANTHROPIC_API_KEY', raising=False)
+    (tmp_path / 'provider.yml').write_text('model: anthropic:claude-sonnet-4-6\n', encoding='utf-8')
+    imported = import_agent('provider.yml')
+    assert imported.agent.model is None
+    assert imported.spec_model == 'anthropic:claude-sonnet-4-6'
+
+
+@pytest.mark.parametrize(
+    ('name', 'text', 'error', 'message'),
+    [
+        ('missing.yml', None, FileNotFoundError, r'^--agent missing\.yml: no such agent spec file$'),
+        ('broken.yml', 'model: [test\n', ValueError, r'^--agent broken\.yml: not a valid agent spec: '),
+        (
+            'empty.yml',
+            '',
+            ValueError,
+            r'^--agent empty\.yml: not a valid agent spec: Agent spec must parse to an object',
+        ),
+        (
+            'array.json',
+            '[]',
+            ValueError,
+            r'^--agent array\.json: not a valid agent spec: Agent spec must parse to an object',
+        ),
+        (
+            'typed.json',
+            '{"model": 3}',
+            ValueError,
+            r'^--agent typed\.json: not a valid agent spec: 2 validation errors for AgentSpec\nmodel\.str\n',
+        ),
+        (
+            'unknown.yaml',
+            'model: test\ncapabilities:\n  - NoSuchCapability\n',
+            ValueError,
+            r"^--agent unknown\.yaml: not a valid agent spec: Capability 'NoSuchCapability'",
+        ),
+        (
+            'needs_deps.yml',
+            'model: test\ndeps_schema:\n  type: object\n  properties:\n    user_name:\n      type: string\n'
+            '  required: [user_name]\n',
+            TypeError,
+            r'^--agent needs_deps\.yml: the agent needs deps \(user_name\); '
+            r'pass deps from Python with chat\(agent, deps=\.\.\.\) instead$',
+        ),
+        (
+            'model_spec.yml',
+            'model:\n  name: openai-chat:qwen/qwen3\n  provider:\n    OpenAICompatible:\n'
+            '      name: my-service\n      base_url: https://example.com/v1\n      api_key: {env: MY_UNSET_API_KEY}\n',
+            TypeError,
+            r'^--agent model_spec\.yml: a model with a configured provider is not supported yet; ',
+        ),
+    ],
+)
+def test_import_agent_reports_a_bad_spec_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str, text: str | None, error: type[Exception], message: str
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    if text is not None:
+        (tmp_path / name).write_text(text, encoding='utf-8')
+    with pytest.raises(error, match=message):
+        import_agent(name)

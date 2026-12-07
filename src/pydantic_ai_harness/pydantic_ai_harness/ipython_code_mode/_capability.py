@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import KW_ONLY, dataclass, field
+from typing import TYPE_CHECKING
 
 from pydantic_ai import AbstractToolset
 from pydantic_ai.capabilities import AbstractCapability, CapabilityOrdering, ToolSearch
@@ -12,6 +13,9 @@ from pydantic_ai_harness._judge import SerializableToolSelector
 from pydantic_ai_harness.ipython_code_mode._kernel import IPythonKernel
 from pydantic_ai_harness.ipython_code_mode._toolset import IPythonCodeModeToolset
 from pydantic_ai_harness.tool_bridge import ToolBridge
+
+if TYPE_CHECKING:
+    from pydantic_ai.durable_exec import DurabilityEngineSpec
 
 
 @dataclass
@@ -105,6 +109,10 @@ class IPythonCodeMode(AbstractCapability[AgentDepsT]):
     def __init_subclass__(cls, **kwargs: object) -> None:
         super().__init_subclass__(**kwargs)
         use_default_from_spec(cls, IPythonCodeMode)
+
+    def durable_unsupported_reason(self, spec: DurabilityEngineSpec) -> str | None:
+        """Refuse every durable engine: it replays a workflow's code on recovery, which can't rebuild a kernel's state."""
+        return "a kernel's state cannot be replayed"
 
     def get_ordering(self) -> CapabilityOrdering:
         """Wrap around `ToolSearch`, so `search_tools` stays native, and `ToolBridge`, so its dispatchers are sandboxed."""

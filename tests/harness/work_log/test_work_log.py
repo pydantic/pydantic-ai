@@ -12,10 +12,11 @@ from pathlib import Path
 
 import anyio
 import pytest
-from pydantic import TypeAdapter
+from inline_snapshot import snapshot
+from pydantic import BaseModel, TypeAdapter
 
 import pydantic_ai_harness.work_log
-from pydantic_ai import Agent, RunContext, ToolReturn
+from pydantic_ai import Agent, RunContext, ToolOutput, ToolReturn
 from pydantic_ai.capabilities import AbstractCapability, LocalWorkspace, ValidatedToolArgs
 from pydantic_ai.exceptions import CallDeferred, ModelRetry, ToolFailed, UserError
 from pydantic_ai.messages import (
@@ -26,6 +27,8 @@ from pydantic_ai.messages import (
     ModelRequest,
     ModelResponse,
     ModelResponsePart,
+    NativeToolCallPart,
+    NativeToolReturnPart,
     OperatorSource,
     TextContent,
     TextPart,
@@ -99,6 +102,15 @@ def _scripted(*turns: Sequence[ModelResponsePart]) -> FunctionModel:
 
 def _tool_entries(entries: list[WorkLogEntry]) -> list[tuple[str | None, str | None, str]]:
     return [(entry['tool_name'], entry['outcome'], entry['content']) for entry in entries if entry['kind'] == 'tool']
+
+
+def _tool_calls(entries: list[WorkLogEntry]) -> list[tuple[str | None, str | None, str | None, str | None, str]]:
+    """Each tool entry with the call it records: name, call id, arguments, outcome and content."""
+    return [
+        (entry['tool_name'], entry['tool_call_id'], entry['args'], entry['outcome'], entry['content'])
+        for entry in entries
+        if entry['kind'] == 'tool'
+    ]
 
 
 def _returned(messages: Sequence[ModelMessage], tool_call_id: str) -> object:
@@ -333,6 +345,164 @@ class TestWorkLog:
         assert isinstance(result.output, DeferredToolRequests)
         assert await store.read(_CONVERSATION) == []
 
+    async def test_a_native_tool_call_is_logged_with_its_result(self) -> None:
+        store = InMemoryWorkLogStore()
+        agent = Agent(
+            _scripted(
+                [
+                    NativeToolCallPart('web_search', {'query': 'paris'}, tool_call_id='n1', provider_name='function'),
+                    NativeToolReturnPart(
+                        'web_search',
+                        [{'title': 'Paris', 'snippet': '31C'}],
+                        tool_call_id='n1',
+                        provider_name='function',
+                    ),
+                    NativeToolCallPart('code_execution', {'code': '1/0'}, tool_call_id='n2', provider_name='function'),
+                    NativeToolReturnPart(
+                        'code_execution',
+                        'ZeroDivisionError',
+                        tool_call_id='n2',
+                        provider_name='function',
+                        outcome='failed',
+                    ),
+                    # A result whose call came in another response has no arguments to record.
+                    NativeToolReturnPart('web_fetch', 'page', tool_call_id='n3', provider_name='function'),
+                    TextPart('Paris is hot.'),
+                ]
+            ),
+            capabilities=[WorkLog(store)],
+        )
+
+        await agent.run('Weather?', conversation_id=_CONVERSATION)
+
+        assert [
+            (
+                entry['kind'],
+                entry['tool_name'],
+                entry['tool_call_id'],
+                entry['args'],
+                entry['outcome'],
+                entry['content'],
+            )
+            for entry in await store.read(_CONVERSATION)
+        ] == snapshot(
+            [
+                (
+                    'tool',
+                    'web_search',
+                    'n1',
+                    '{"query":"paris"}',
+                    'success',
+                    """\
+[
+  {
+    "title": "Paris",
+    "snippet": "31C"
+  }
+]\
+""",
+                ),
+                ('tool', 'code_execution', 'n2', '{"code":"1/0"}', 'failed', 'ZeroDivisionError'),
+                ('tool', 'web_fetch', 'n3', None, 'success', 'page'),
+                ('text', None, None, None, None, 'Paris is hot.'),
+            ]
+        )
+
+    async def test_an_output_tool_call_is_logged_with_its_output(self) -> None:
+        class Plan(BaseModel):
+            city: str
+            days: int
+
+        store = InMemoryWorkLogStore()
+        agent = Agent(
+            _scripted([ToolCallPart('final_result', {'city': 'Paris', 'days': 2}, tool_call_id='o1')]),
+            capabilities=[WorkLog(store)],
+            output_type=Plan,
+        )
+
+        await agent.run('Plan it.', conversation_id=_CONVERSATION)
+
+        assert _tool_calls(await store.read(_CONVERSATION)) == snapshot(
+            [
+                (
+                    'final_result',
+                    'o1',
+                    '{"city":"Paris","days":2}',
+                    'success',
+                    """\
+{
+  "city": "Paris",
+  "days": 2
+}\
+""",
+                )
+            ]
+        )
+
+    async def test_an_output_functions_return_value_is_not_logged(self) -> None:
+        def book(city: str) -> str:
+            return 'booking reference SECRET-42'
+
+        store = InMemoryWorkLogStore()
+        agent = Agent(
+            _scripted([ToolCallPart('book', {'city': 'Paris'}, tool_call_id='o1')]),
+            capabilities=[WorkLog(store)],
+            output_type=ToolOutput(book, name='book'),
+        )
+
+        result = await agent.run('Book it.', conversation_id=_CONVERSATION)
+
+        # The application gets the return value; the model only wrote the arguments, and only those are logged.
+        assert result.output == 'booking reference SECRET-42'
+        entries = await store.read(_CONVERSATION)
+        assert not any('SECRET-42' in entry['content'] for entry in entries)
+        assert _tool_calls(entries) == snapshot(
+            [
+                (
+                    'book',
+                    'o1',
+                    '{"city":"Paris"}',
+                    'success',
+                    """\
+{
+  "city": "Paris"
+}\
+""",
+                )
+            ]
+        )
+
+    async def test_streamed_output_is_logged_once_not_per_partial(self) -> None:
+        class Plan(BaseModel):
+            city: str
+
+        async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls]:
+            yield {0: DeltaToolCall(name='final_result', json_args='{"city": "Pa', tool_call_id='o1')}
+            yield {0: DeltaToolCall(json_args='ris"}')}
+
+        store = InMemoryWorkLogStore()
+        agent = Agent(FunctionModel(stream_function=stream), capabilities=[WorkLog(store)], output_type=Plan)
+
+        async with agent.run_stream('Plan it.', conversation_id=_CONVERSATION) as result:
+            await result.get_output()
+
+        # One entry for the call, as a call that isn't streamed gets, not one per partial output.
+        assert _tool_calls(await store.read(_CONVERSATION)) == snapshot(
+            [
+                (
+                    'final_result',
+                    'o1',
+                    '{"city":"Paris"}',
+                    'success',
+                    """\
+{
+  "city": "Paris"
+}\
+""",
+                )
+            ]
+        )
+
     @pytest.mark.parametrize(
         ('record_text', 'record_thinking', 'expected'),
         [
@@ -544,6 +714,22 @@ class TestWorkLog:
             'agent__capability__work_log.append',
         ]
         assert len(await store.read(_CONVERSATION)) == 2
+
+    async def test_append_input_is_the_same_when_the_run_runs_again(self) -> None:
+        """An engine that keys a unit by its input, as Prefect does, finds the first run's `append` on a retry."""
+        store = InMemoryWorkLogStore()
+        model = _scripted([ToolCallPart('lookup', {'city': 'Paris'}, tool_call_id='c1')])
+        inputs: list[list[object]] = []
+        for _ in range(2):
+            durability = RecordingDurability()
+            agent = Agent(model, name='agent', capabilities=[WorkLog(store), durability], tools=[lookup])
+            await agent.run('Go', conversation_id=_CONVERSATION, run_id='run-1')
+            inputs.append([key[1] for name, key in durability.calls if name == 'agent__capability__work_log.append'])
+
+        assert len(inputs[0]) == 2
+        assert inputs[0] == inputs[1]
+        entries = await store.read(_CONVERSATION)
+        assert [entry['timestamp'] for entry in entries] == [IsStr(), IsStr()]
 
 
 class TestWorkLogCodeMode:

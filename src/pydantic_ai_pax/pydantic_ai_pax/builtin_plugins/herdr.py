@@ -106,7 +106,7 @@ class _Reporter:
 
     def refresh(self) -> None:
         title = self.title()
-        total = session_usage(self.host.conversation.messages).total
+        total = session_usage(self.host.conversation.messages, auxiliary=self.host.conversation.auxiliary_usage).total
         tokens: dict[str, JsonValue] = {
             'model': self.host.status.model,
             'tokens': f'{total.total_tokens:,}',

@@ -320,8 +320,8 @@ def is_private_ip(ip_str: str) -> bool:
     """Check if an IP address is in a private/internal range.
 
     Handles both IPv4 and IPv6 addresses, including IPv6 transition forms that embed an
-    IPv4 address (IPv4-mapped, IPv4-compatible, 6to4, NAT64, ISATAP) and zone-scoped
-    literals.
+    IPv4 address (IPv4-mapped, IPv4-compatible, 6to4, ISATAP, and NAT64 under
+    `64:ff9b::/96` and `64:ff9b:1::/48`) and zone-scoped literals.
     """
     ip = _parse_ip(ip_str)
     if ip is None:

@@ -65,7 +65,7 @@ model because `models/bedrock.py` cannot import from `models/anthropic/` without
 """
 
 _COUNTING_STRICT_SCHEMAS: ContextVar[bool] = ContextVar('pydantic_ai_counting_strict_schemas', default=False)
-"""Set while schemas are transformed only to count them against Anthropic's strict schema limits.
+"""Set while schemas are transformed on trial, or only to count them against Anthropic's strict schema limits.
 
 The transformer then doesn't warn about a strict schema that may not be sent. It lives here, rather than beside either
 model, because `models/bedrock.py` cannot import from `models/anthropic/` without the `anthropic` SDK.
