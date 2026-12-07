@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, field, replace
+from dataclasses import KW_ONLY, dataclass, field, replace
 from typing import TYPE_CHECKING
 
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import ModelMessage, ModelRequest, ToolReturnPart
 from pydantic_ai.tools import AgentDepsT, RunContext
+from pydantic_ai_harness._warn import positional_args_deprecated
 from pydantic_ai_harness.compaction._context_window import DEFAULT_CONTEXT_WINDOW
 from pydantic_ai_harness.compaction._shared import (
     PartPosition,
@@ -33,6 +34,16 @@ if TYPE_CHECKING:
     from pydantic_ai.models import ModelRequestContext
 
 
+@positional_args_deprecated(
+    'max_messages',
+    'max_tokens',
+    'keep_pairs',
+    'placeholder',
+    'exclude_tools',
+    'clear_tool_inputs',
+    'min_clear_tokens',
+    'tokenizer',
+)
 @dataclass
 class ClearToolResults(AbstractCapability[AgentDepsT]):
     """Zero-cost in-place clearing of old tool results.
@@ -62,6 +73,7 @@ class ClearToolResults(AbstractCapability[AgentDepsT]):
         ```
     """
 
+    _: KW_ONLY
     max_messages: int | None = None
     """Trigger clearing when the messages since the last cleared tool result exceed this value. `None` disables.
 

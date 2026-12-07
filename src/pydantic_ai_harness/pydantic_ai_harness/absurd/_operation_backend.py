@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
+from functools import partial
 from typing import TypeGuard
 
 from absurd_sdk import AsyncTaskContext
@@ -13,7 +14,14 @@ from pydantic_ai.durable_exec import (
     ToolsetCallToolId,
 )
 
-from .._retry_after import MINIMUM_RETRY_AFTER_CAP, MODEL_OPERATION_IDS, step_waiting_retry_after
+from .._non_retryable import (
+    is_recorded_failure,
+    journals_failure,
+    raise_recorded_failure,
+    recorded_failure,
+    step_recording_non_retryable,
+)
+from .._retry_after import MINIMUM_RETRY_AFTER_CAP, MODEL_OPERATION_IDS, Step, step_waiting_retry_after
 from ._context import current_async_task_context
 
 # A tool-call checkpoint holds the raw return value; a `ToolReturn` has no raw form, so it goes under this key.
@@ -23,6 +31,9 @@ _RAW_RESULT_KINDS = frozenset({'tool_return', 'tool_content_result'})
 _CONTROL_FLOW_KINDS = frozenset(
     {'approval_required', 'call_deferred', 'model_retry', 'validation_error', 'tool_failed', 'run_cancelled'}
 )
+# Nor is a `ToolReturn` whose `content` holds items that aren't `UserContent`, so the call runs again on replay.
+# Stored under the reserved key, it could not be told apart from a raw value an earlier version stored there.
+_UNCHECKPOINTED_KINDS = _CONTROL_FLOW_KINDS | {'tool_return_with_raw_content'}
 
 # Absurd steps take no per-operation options.
 _NO_CONFIG = RoleBasedOperationConfig[None](model=None, event=None, capability=None, tool=None)
@@ -42,14 +53,19 @@ def _is_envelope(stored: object) -> TypeGuard[dict[str, object]]:
 def _to_checkpoint(payload: dict[str, object]) -> object:
     """Reduce an encoded `CallToolResult` to the stored checkpoint: the raw return value."""
     result = payload['result']
-    # A raw value shaped like the envelope is enveloped too, so it reads back as itself.
-    if _is_envelope(result) or (payload['kind'] == 'tool_return' and _is_tool_return_object(result)):
+    # A raw value shaped like the envelope or a recorded failure is enveloped too, so it reads back as itself.
+    if (
+        _is_envelope(result)
+        or is_recorded_failure(result)
+        or (payload['kind'] == 'tool_return' and _is_tool_return_object(result))
+    ):
         return {_ENVELOPE_KEY: payload}
     return result
 
 
 def _from_checkpoint(stored: object) -> object:
-    """Rebuild the encoded `CallToolResult` for a stored checkpoint, raw or enveloped."""
+    """Rebuild the encoded `CallToolResult` for a stored checkpoint, raw or enveloped, or raise its recorded failure."""
+    raise_recorded_failure(stored)
     if _is_envelope(stored):
         return stored[_ENVELOPE_KEY]
     if _is_tool_return_object(stored):
@@ -111,21 +127,33 @@ class AbsurdOperationBackend(JournalCallableOperationBackend[None]):
         del cache_key, config
         task_ctx = current_async_task_context()
         assert task_ctx is not None
+        # Absurd retries a task, not a step, whatever the error, so a step that a retry can't fix records its failure.
         if isinstance(operation_id, MODEL_OPERATION_IDS):
             max_waits, maximum = _retry_after_limits(task_ctx)
-            return await step_waiting_retry_after(
-                name, body, step=task_ctx.step, sleep=task_ctx.sleep_for, max_waits=max_waits, maximum=maximum
+            step: Step = partial(
+                step_waiting_retry_after,
+                step=task_ctx.step,
+                sleep=task_ctx.sleep_for,
+                max_waits=max_waits,
+                maximum=maximum,
             )
+            return await step_recording_non_retryable(name, body, step=step)
         if not isinstance(operation_id, ToolsetCallToolId):
-            return await task_ctx.step(name, body)
+            return await step_recording_non_retryable(name, body, step=task_ctx.step)
 
         handle = await task_ctx.begin_step(name)
         if handle.done:
             return _from_checkpoint(handle.state)
-        payload = await body()
+        try:
+            payload = await body()
+        except Exception as error:
+            if not journals_failure(error):
+                raise
+            await task_ctx.complete_step(handle, recorded_failure(error))
+            raise
         assert is_str_dict(payload)
         kind = payload.get('kind')
-        if kind in _CONTROL_FLOW_KINDS:
+        if kind in _UNCHECKPOINTED_KINDS:
             return payload
         # Fail on a result kind this backend doesn't know, rather than silently not checkpointing it.
         assert kind in _RAW_RESULT_KINDS, kind

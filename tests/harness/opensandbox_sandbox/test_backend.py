@@ -6,6 +6,7 @@ Each test pins one behavior of OpenSandbox the backend has to handle; the confor
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import itertools
 import logging
 import os
@@ -28,6 +29,8 @@ from pydantic_ai.exceptions import UserError
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.usage import RunUsage
 from pydantic_ai.workspaces import (
+    FileEntry,
+    Workspace,
     WorkspaceError,
     WorkspaceOutputLimitError,
     WorkspaceRef,
@@ -645,6 +648,27 @@ class TestTransport:
             release.touch()
         assert server.closed_transports == server.opened_transports
 
+    async def test_a_close_deferred_by_an_operation_applies_once(
+        self, server: FakeOpenSandbox, owned_connection: ConnectionConfig, working_dir: str
+    ) -> None:
+        """Not a VCR test: the deferral depends on an operation in flight, which the fake server holds open."""
+        backend = OpenSandboxBackend(image='fake-image', connection=owned_connection, working_dir=working_dir)
+        started, release = Path(working_dir, 'started'), Path(working_dir, 'release')
+        script = f'touch {started}; while [ ! -e {release} ]; do sleep 0.01; done'
+        async with anyio.create_task_group() as group:
+            group.start_soon(backend.run, ['sh', '-c', script])
+            await _wait_for(started)
+            await backend.aclose()
+            release.touch()
+        assert server.closed_transports == server.opened_transports
+        assert backend.ref is not None
+        server.requests.clear()
+        await backend.run(['true'])
+        await backend.run(['true'])
+        assert server.requests.count(f'GET /v1/sandboxes/{backend.ref.id}') == 1
+        assert server.opened_transports == server.closed_transports + 1
+        await backend.aclose()
+
 
 class TestDestroy:
     async def test_destroying_a_missing_sandbox_returns_quietly(self, server: FakeOpenSandbox) -> None:
@@ -670,3 +694,181 @@ async def test_trio_is_refused_before_any_request(server: FakeOpenSandbox, worki
     with pytest.raises(UserError, match='OpenSandbox needs the asyncio event loop'):
         await OpenSandbox[None](connection=server.connection).destroy(WorkspaceRef(provider='opensandbox', id='x'))
     assert server.requests == []
+
+
+async def test_workspace_binary_round_trip_uses_native_files(server: FakeOpenSandbox, working_dir: str) -> None:
+    """A binary round trip uses execd's file API instead of shell transfers."""
+    backend = _create(server, working_dir)
+    workspace = Workspace(backend)
+    payload = bytes(range(256)) * 300
+    await workspace.write_bytes('blob.bin', payload)
+    assert await workspace.read_bytes('blob.bin') == payload
+    assert any('/files/upload' in request for request in server.requests)
+    assert any('/files/download' in request for request in server.requests)
+    await backend.aclose()
+
+
+async def test_workspace_filesystem_contract_preserves_symlinks_and_errors(
+    server: FakeOpenSandbox, working_dir: str
+) -> None:
+    """Workspace file operations keep local semantics through execd's file API."""
+    backend = _create(server, working_dir)
+    workspace = Workspace(backend)
+    await workspace.write_bytes('new.bin', b'x')
+    await backend.run(['chmod', '600', 'new.bin'])
+    await workspace.write_bytes('new.bin', b'y')
+    assert await workspace.read_bytes('new.bin') == b'y'
+    result = await backend.run(['stat', '-c', '%a', 'new.bin'])
+    assert result.stdout.strip() == '600'
+
+    await workspace.write_bytes('target.bin', b'old')
+    await backend.run(['ln', '-s', 'target.bin', 'link.bin'])
+    await workspace.write_bytes('link.bin', b'new')
+    assert await workspace.read_bytes('target.bin') == b'new'
+    await workspace.remove('link.bin')
+    assert await workspace.read_bytes('target.bin') == b'new'
+    assert not await workspace.exists('link.bin')
+
+    await workspace.make_dir('sub')
+    await backend.run(['ln', '-s', 'sub', 'sublink'])
+    assert [entry.name for entry in await workspace.list_dir('sublink')] == []
+
+    await backend.run(['mkfifo', 'pipe'])
+    with pytest.raises(OSError, match='not a regular file'):
+        await workspace.write_bytes('pipe', b'x')
+    with pytest.raises(OSError, match='not a regular file'):
+        await workspace.read_bytes('pipe')
+
+    with pytest.raises(FileNotFoundError):
+        await workspace.read_bytes('missing.bin')
+    with pytest.raises(IsADirectoryError):
+        await workspace.read_bytes(working_dir)
+    with pytest.raises(FileNotFoundError):
+        await workspace.remove('missing.bin')
+    with pytest.raises(ValueError, match='ancestor'):
+        await workspace.remove(working_dir)
+    await backend.aclose()
+
+
+async def test_workspace_rewrite_keeps_a_zero_mode(server: FakeOpenSandbox, working_dir: str) -> None:
+    """A mode-000 file is rewritten with mode `0`, which execd leaves alone, not the new-file `644`."""
+    backend = _create(server, working_dir)
+    workspace = Workspace(backend)
+    await workspace.write_bytes('locked.bin', b'x')
+    await backend.run(['chmod', '000', 'locked.bin'])
+    # Only root may open a mode-000 file; either way the upload must not widen its mode.
+    with contextlib.suppress(PermissionError):
+        await workspace.write_bytes('locked.bin', b'y')
+    assert server.upload_modes[-1] == 0
+    assert (await backend.run(['stat', '-c', '%a', 'locked.bin'])).stdout.strip() == '0'
+    await backend.aclose()
+
+
+async def test_workspace_lists_a_broken_symlink_without_a_size(server: FakeOpenSandbox, working_dir: str) -> None:
+    """A broken child link is a file of unknown size, not one the length of its target text."""
+    backend = _create(server, working_dir)
+    workspace = Workspace(backend)
+    await workspace.make_dir('dir')
+    await backend.run(['ln', '-s', 'nowhere-at-all', 'dir/broken'])
+    assert await workspace.list_dir('dir') == [
+        FileEntry(name='broken', path=f'{working_dir}/dir/broken', is_dir=False, size=None)
+    ]
+    await backend.aclose()
+
+
+async def test_workspace_paths_with_a_dollar_go_through_the_shell(server: FakeOpenSandbox, working_dir: str) -> None:
+    """execd expands `$NAME` in a path, so a path holding `$` never reaches its file API."""
+    backend = _create(server, working_dir)
+    workspace = Workspace(backend)
+    await backend.run(['true'])
+    server.requests.clear()
+    await workspace.make_dir('$HOME')
+    await workspace.write_bytes('$HOME/a.txt', b'literal')
+    assert await workspace.read_bytes('$HOME/a.txt') == b'literal'
+    assert (await workspace.stat('$HOME/a.txt')).size == 7
+    assert [entry.name for entry in await workspace.list_dir('$HOME')] == ['a.txt']
+    assert await workspace.exists('$HOME/a.txt')
+    await workspace.remove('$HOME')
+    assert not await workspace.exists('$HOME')
+    assert not [request for request in server.requests if '/files' in request or '/directories' in request]
+    assert not Path(working_dir, '$HOME').exists()
+    await backend.aclose()
+
+
+async def test_a_rejected_key_on_a_file_operation_stays_redacted(server: FakeOpenSandbox, working_dir: str) -> None:
+    """A 403 whose message says "permission denied" is still an authentication failure, not a file error."""
+    backend = _create(server, working_dir)
+    await backend.run(['true'])
+    server.refuse = (403, 'permission denied')
+    with pytest.raises(WorkspaceUnavailableError, match='rejected the API key') as raised:
+        await Workspace(backend).read_bytes('a.txt')
+    assert 'refused' not in str(raised.value)
+    server.refuse = None
+    await backend.aclose()
+
+
+async def test_workspace_removes_a_symlink_itself_through_the_shell(server: FakeOpenSandbox, working_dir: str) -> None:
+    """execd's file delete follows a link, so links to a directory and broken links are removed with `rm`."""
+    backend = _create(server, working_dir)
+    workspace = Workspace(backend)
+    await workspace.make_dir('dir')
+    await backend.run(['ln', '-s', 'dir', 'dirlink'])
+    await backend.run(['ln', '-s', 'nowhere-at-all', 'broken'])
+    await workspace.remove('dirlink')
+    await workspace.remove('broken')
+    assert sorted(os.listdir(working_dir)) == ['dir']
+    await backend.aclose()
+
+
+async def test_workspace_path_under_a_file_is_not_a_directory(server: FakeOpenSandbox, working_dir: str) -> None:
+    """execd reports a path under a file as a 500, which is the builtin `NotADirectoryError`."""
+    backend = _create(server, working_dir)
+    workspace = Workspace(backend)
+    await workspace.write_bytes('file.txt', b'x')
+    assert not await workspace.exists('file.txt/sub')
+    with pytest.raises(NotADirectoryError, match='not a directory'):
+        await workspace.read_bytes('file.txt/sub')
+    await backend.aclose()
+
+
+async def test_workspace_file_operation_on_a_killed_sandbox_is_unavailable(
+    server: FakeOpenSandbox, working_dir: str
+) -> None:
+    """A file request to a sandbox that is gone fails to connect, which is the sandbox's unavailability."""
+    backend = _create(server, working_dir)
+    await backend.run(['true'])
+    assert backend.ref is not None
+    await server.kill(backend.ref.id)
+    with pytest.raises(WorkspaceUnavailableError, match='no longer exists'):
+        await Workspace(backend).read_bytes('a.txt')
+    await backend.aclose()
+
+
+async def test_workspace_file_server_failure_propagates(server: FakeOpenSandbox, working_dir: str) -> None:
+    """A 500 that names no path error is the server's, left for a durable engine to retry."""
+    backend = _create(server, working_dir)
+    await backend.run(['true'])
+    server.refuse = (500, 'RUNTIME_ERROR')
+    with pytest.raises(SandboxApiException, match='RUNTIME_ERROR'):
+        await Workspace(backend).read_bytes('a.txt')
+    server.refuse = None
+    await backend.aclose()
+
+
+async def test_workspace_new_files_and_directories_follow_the_umask(server: FakeOpenSandbox, working_dir: str) -> None:
+    """A new file is `666` and a new directory `777` under the sandbox's umask, as the shell creates them."""
+    backend = _create(server, working_dir)
+    workspace = Workspace(backend)
+    await backend.run(['true'])
+    previous = os.umask(0o077)
+    try:
+        await workspace.write_bytes('new/file.txt', b'x')
+        await workspace.write_bytes('new/other.txt', b'y')
+        await workspace.make_dir('made')
+    finally:
+        os.umask(previous)
+    modes = await backend.run(['stat', '-c', '%a', 'new', 'new/file.txt', 'new/other.txt', 'made'])
+    assert modes.stdout.split() == ['700', '600', '600', '700']
+    # The umask is asked for once.
+    assert server.upload_modes == [600, 600]
+    await backend.aclose()

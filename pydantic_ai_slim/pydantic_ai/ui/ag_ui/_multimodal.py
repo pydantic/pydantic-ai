@@ -146,11 +146,13 @@ def multimodal_input_to_content(
             identifier=identifier,
         )
     if isinstance(source, InputContentDataSource):
-        return BinaryContent(
-            data=b64decode(source.value),
-            media_type=source.mime_type,
-            vendor_metadata=vendor_metadata,
-            identifier=identifier,
+        return BinaryContent.narrow_type(
+            BinaryContent(
+                data=b64decode(source.value),
+                media_type=source.mime_type,
+                vendor_metadata=vendor_metadata,
+                identifier=identifier,
+            )
         )
     assert isinstance(source, FileSource)  # url, data and file are the only sources the SDK accepts
     provider_name = _UPLOADED_FILE_PROVIDERS.get(source.provider) if source.provider is not None else None

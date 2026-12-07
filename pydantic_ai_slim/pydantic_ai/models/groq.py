@@ -13,7 +13,6 @@ from pydantic_core import from_json
 
 from .. import ModelHTTPError, _model_errors, _utils, usage
 from .._gateway_cost import gateway_reported_cost
-from .._output import DEFAULT_OUTPUT_TOOL_NAME
 from .._run_context import RunContext
 from .._thinking_part import split_content_into_text_and_thinking
 from .._utils import generate_tool_call_id, guard_tool_call_id as _guard_tool_call_id, number_to_datetime
@@ -49,7 +48,7 @@ from ..messages import (
     VideoUrl,
 )
 from ..native_tools import AbstractNativeTool, WebSearchTool
-from ..output import OutputObjectDefinition
+from ..output import DEFAULT_OUTPUT_TOOL_NAME, OutputObjectDefinition
 from ..profiles import DEFAULT_THINKING_TAGS, ModelProfile, ModelProfileSpec, merge_profile
 from ..profiles.groq import GROQ_GPT_OSS_REASONING_EFFORT_MAP
 from ..providers import Provider, infer_provider
@@ -59,6 +58,7 @@ from . import (
     Model,
     ModelRequestParameters,
     StreamedResponse,
+    _download_item,  # pyright: ignore[reportPrivateUsage]
     _sendable_request_parts,  # pyright: ignore[reportPrivateUsage]
     _suggest_known_model_id_from_provider_error,  # pyright: ignore[reportPrivateUsage]
     _unconverted_speech_part_error,  # pyright: ignore[reportPrivateUsage]
@@ -66,7 +66,6 @@ from . import (
     _UnpreparedPart,  # pyright: ignore[reportPrivateUsage]
     _unprojected_instruction_delta_error,  # pyright: ignore[reportPrivateUsage]
     check_allow_model_requests,
-    download_item,
     get_user_agent,
 )
 from ._decode_errors import MapStreamDecodeErrors, check_json_response, map_decode_errors
@@ -229,6 +228,7 @@ class GroqModel(Model[AsyncGroq]):
     _unsupported_file_inputs = frozenset({'document', 'audio', 'video'})
     # Tool results are text-only here, so a tool's files go on the user channel, framed.
     _relocates_tool_files = True
+    _names_every_tool_file = True
 
     unsupported_settings = frozenset({'top_k'})
 
@@ -866,7 +866,7 @@ class GroqModel(Model[AsyncGroq]):
     async def _map_image_url(item: ImageUrl) -> chat.ChatCompletionContentPartImageParam:
         image_url_str = item.url
         if item.force_download:
-            downloaded = await download_item(item, data_format='base64_uri')
+            downloaded = await _download_item(item, data_format='base64_uri')
             image_url_str = downloaded['data']
         image_url: ImageURL = {'url': image_url_str}
         if metadata := item.vendor_metadata:

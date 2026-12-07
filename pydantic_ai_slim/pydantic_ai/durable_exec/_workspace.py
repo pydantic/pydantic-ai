@@ -47,6 +47,7 @@ from ._operation import CacheIdentity, CapabilityOperationId
 
 if TYPE_CHECKING:
     from ._base import BaseDurabilityCapability
+    from ._spec import DurabilityEngineSpec
 
 __all__ = ('DurableWorkspace',)
 
@@ -423,18 +424,25 @@ class WorkspaceEnsurer(AbstractCapability[AgentDepsT]):
 
 
 class RejectWorkspaceInContainer(AbstractCapability[AgentDepsT]):
-    """Refuse a workspace inside the container for the deprecated wrapper agents, which cannot make it durable."""
+    """Refuse a workspace inside the container for the deprecated wrapper agents, which cannot make it durable.
+
+    Added to every run inside the container, it also gives the run its engine's spec, so the run refuses a
+    capability that can't run durably as it does under the durability capability.
+    """
 
     _safe_at_runtime = True
 
-    def __init__(self, *, engine: str, container_noun: str, capability: str) -> None:
-        self._engine = engine
-        self._container_noun = container_noun
+    def __init__(self, *, spec: DurabilityEngineSpec, capability: str) -> None:
+        self._spec = spec
         self._capability = capability
 
+    def _durable_container_spec(self) -> DurabilityEngineSpec:
+        return self._spec
+
     def _prepare_workspace(self, ctx: RunContext[AgentDepsT], workspace: Workspace, *, explicit: bool) -> Workspace:
+        spec = self._spec
         raise UserError(
-            f'Workspaces are not supported inside a {self._engine} {self._container_noun} through the deprecated '
+            f'Workspaces are not supported inside a {spec.engine_name} {spec.durable_container_noun} through the deprecated '
             f'wrapper agent. Use `Agent(..., capabilities=[{self._capability}()])`, which runs every workspace '
             f'operation as a durable unit, and attach the workspace through a capability such as `LocalWorkspace`.'
         )
