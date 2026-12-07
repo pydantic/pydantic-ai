@@ -301,10 +301,16 @@ class WorkspaceTools:
         return 'Interrupted.' if stopped else 'Nothing was running.'
 
     async def session_answer(self, workspace: str, request: str, answers: list[SessionAnswer] | None = None) -> str:
-        """Answer a question request the session asks with `answers`, one per question; none declines them all."""
+        """Answer a question request the session asks with `answers`, one per question; none declines them all.
+
+        An approval only a person may give, such as a change to Pax's own settings, is left to the user.
+        """
         view = await self.view(workspace)
-        if request not in view.questions:
+        asked = view.questions.get(request)
+        if asked is None:
             return f'Workspace {workspace} has no open question {request!r}.'
+        if asked.approval is not None and asked.approval.person_only:
+            return f'Only the user may answer request {request!r}: ask them to, in workspace {workspace}.'
         given = None if answers is None else [_answer(answer) for answer in answers]
         await view.answer(request, given)
         return 'Answered. Wait with `session_wait`.'
