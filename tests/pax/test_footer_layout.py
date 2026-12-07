@@ -443,7 +443,7 @@ async def test_shell_saves_last_streamed_text_time_and_restores_it_on_resume(tmp
 
 class PreferencesProbe(Plugin):
     async def on_session_start(self, event: SessionStart) -> None:
-        if 'footer_fields' in event.settings.model_fields_set:
+        if self.host.setting(FOOTER_SETTING) != list(DEFAULT_FOOTER_FIELDS):
             return
         menu = self.host.command_menu('set')
         assert menu is not None

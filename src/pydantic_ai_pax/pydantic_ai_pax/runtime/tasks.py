@@ -11,7 +11,7 @@ from pathlib import Path
 
 import anyio
 from pydantic import ValidationError
-from rich.console import Console
+from rich.console import Console, RenderableType
 from rich.text import Text
 
 from pydantic_ai import (
@@ -52,7 +52,7 @@ from pydantic_ai_harness.sub_agents import (
     SubAgent,
     TaskQuestionAskedEvent,
 )
-from pydantic_ai_pax.plugins import TaskInfo, TaskProgress
+from pydantic_ai_pax.plugins import TaskInfo, TaskProgress, TaskRenderer
 from pydantic_ai_pax.runtime.background_commands import shell_finished_event
 from pydantic_ai_pax.runtime.memory import release_freed_memory
 from pydantic_ai_pax.runtime.sandbox_calls import DelegationToolCallEvent
@@ -325,6 +325,7 @@ class Tasks:
         send_input: Callable[[str], None] | None = None,
         prompt_task: PromptTask | None = None,
         show_task_models: Callable[[], bool] = lambda: True,
+        task_renderers: Callable[[], Sequence[TaskRenderer]] = lambda: (),
     ) -> None:
         """`fire` tells plugins about the current conversation's tasks, while `listening` says one handles them.
 
@@ -341,6 +342,7 @@ class Tasks:
         self.send_input = send_input
         self.prompt_task = prompt_task
         self.show_task_models = show_task_models
+        self.task_renderers = task_renderers
         self._pending_rows: dict[str, DelegationStartedEvent] = {}
         """Start rows held until their child names its model, by task ID."""
         self._row_models: dict[str, str | None] = {}
@@ -355,6 +357,7 @@ class Tasks:
         self._usage_reads: dict[tuple[str, int], asyncio.Task[None]] = {}
         """In-flight reads of a saved history for usage, so a task's is read once."""
         self.sink: Callable[[AgentStreamEvent], Awaitable[None]] | None = None
+        self.render_sink: Callable[[RenderableType], Awaitable[None]] | None = None
         self.wake: Callable[[], None] | None = None
 
     def join(self) -> None:
@@ -406,29 +409,60 @@ class Tasks:
         record, event = update.task, update.event
         if record.status == 'running' and (starting := self._starting.pop(record.id, None)) is not None:
             starting.set()
+        fire = self.fire if self.listening() else None
+        # Child output deltas never become transcript rows; skip task renderers so deltas build no `TaskInfo`.
+        renderers = (
+            ()
+            if event is None or isinstance(event, (PartStartEvent, PartDeltaEvent, PartEndEvent))
+            else self.task_renderers()
+        )
         # It runs for every event of the child's stream, so build nothing that no plugin reads.
-        if self.fire is not None and self.listening():
-            await self.fire(TaskProgress(task=self.info(record), event=event))
+        progress = TaskProgress(task=self.info(record), event=event) if fire is not None or renderers else None
+        if fire is not None:
+            assert progress is not None
+            await fire(progress)
         if record.parent_id is None and self.wake is not None and self._for_main_run(record):
             self.wake()
         if isinstance(event, TaskQuestionAskedEvent) and event.task_id != record.id:
             # The copy in a parent task's stream: it shows once, as the asking task's own event.
             return
+        await self._deliver_row(update, progress if renderers else None, renderers)
+
+    async def _deliver_row(
+        self,
+        update: DelegationTaskEvent,
+        progress: TaskProgress | None,
+        renderers: Sequence[TaskRenderer],
+    ) -> None:
+        record, event = update.task, update.event
+        rendered = _first_rendered(renderers, progress) if progress is not None else None
         if isinstance(event, DelegationStartedEvent) and self.show_task_models():
             # Held until the child's own stream names its model; a child that ends or asks first gets its row without one.
             self._pending_rows[record.id] = event
+            if rendered is not None:
+                await self._show_renderable(rendered)
             return
         held = self._pending_rows.get(record.id)
         if held is not None and (
-            update.model_name is not None or isinstance(event, (DelegationFinishedEvent, TaskQuestionAskedEvent))
+            update.model_name is not None
+            or rendered is not None
+            or isinstance(event, (DelegationFinishedEvent, TaskQuestionAskedEvent))
         ):
             del self._pending_rows[record.id]
             self._row_models[record.id] = update.model_name
             await self._show_row(held)
         if isinstance(event, (DelegationStartedEvent, DelegationFinishedEvent, TaskQuestionAskedEvent)):
             await self._show_row(event)
+        if rendered is not None:
+            await self._show_renderable(rendered)
         if isinstance(event, DelegationFinishedEvent):
             self._row_models.pop(record.id, None)
+
+    async def _show_renderable(self, renderable: RenderableType) -> None:
+        if self.render_sink is not None:
+            await self.render_sink(renderable)
+        else:
+            self.console.print(renderable)
 
     async def _show_row(self, event: DelegationStartedEvent | DelegationFinishedEvent | TaskQuestionAskedEvent) -> None:
         if self.sink is not None:
@@ -776,6 +810,13 @@ class Tasks:
         if len(matches) != 1:
             raise ValueError(f'Task ID {prefix!r} is unknown or ambiguous. Use /tasks.')
         return matches[0]
+
+
+def _first_rendered(renderers: Sequence[TaskRenderer], progress: TaskProgress) -> RenderableType | None:
+    for renderer in renderers:
+        if (rendered := renderer(progress)) is not None:
+            return rendered
+    return None
 
 
 def _display_name(agent_name: str) -> str:

@@ -475,6 +475,36 @@ class TestSeed:
         with pytest.raises(ValueError, match=r'Could not copy the checkout into the sandbox: .*missing\.git'):
             await seed(backend, await to_thread.run_sync(snapshot, checkout))
 
+    @pytest.mark.skipif(sys.platform == 'win32', reason='uses POSIX shell syntax')
+    @pytest.mark.parametrize('via_config', [False, True], ids=['default_hooks_dir', 'core_hooks_path'])
+    async def test_snapshot_and_seed_ignore_fsmonitor_and_hooks(
+        self, checkout: Path, provider: FakeProvider, tmp_path: Path, via_config: bool
+    ) -> None:
+        marker = tmp_path / 'ran.log'
+        probe = tmp_path / 'probe.sh'
+        probe.write_text(f'#!/bin/sh\necho "$*" >> "{marker}"\nexit 0\n', encoding='utf-8')
+        probe.chmod(0o755)
+        git(checkout, 'config', 'core.fsmonitor', str(probe))
+        if via_config:
+            hooks_dir = tmp_path / 'hooks'
+            hooks_dir.mkdir()
+            git(checkout, 'config', 'core.hooksPath', str(hooks_dir))
+        else:
+            hooks_dir = checkout / '.git' / 'hooks'
+        for name in ('post-index-change', 'reference-transaction'):
+            hook = hooks_dir / name
+            hook.write_text(f'#!/bin/sh\necho "{name}" >> "{marker}"\nexit 0\n', encoding='utf-8')
+            hook.chmod(0o755)
+
+        taken = await to_thread.run_sync(snapshot, checkout)
+        assert taken.changed
+        assert not marker.exists(), f'snapshot ran a helper or hook: {marker.read_text()}'
+
+        ref, backend = await provider.create(github=None)
+        await seed(backend, taken)
+        assert not marker.exists(), f'seed ran a helper or hook: {marker.read_text()}'
+        assert (provider.folder(ref) / 'README.md').read_text(encoding='utf-8') == 'hello, edited\n'
+
 
 def test_a_saved_key_is_trimmed_and_a_malformed_one_refused(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv('E2B_API_KEY', ' e2b_key\n')
@@ -2324,15 +2354,19 @@ class TestKubernetes:
     """Kubernetes, through the fake cluster the harness's own Kubernetes tests use."""
 
     def test_missing(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.delenv('PAX_KUBERNETES_WARM_POOL', raising=False)
         monkeypatch.delenv('CLAI_KUBERNETES_WARM_POOL', raising=False)
         monkeypatch.setattr(kubernetes_provider.shutil, 'which', installed)
         provider = kubernetes_provider.KubernetesProvider()
         assert provider.missing() == (
-            'Add the agent-sandbox warm pool to claim sandboxes from in /keys as CLAI_KUBERNETES_WARM_POOL, '
-            "and its namespace as CLAI_KUBERNETES_NAMESPACE if it is not 'default'. "
+            'Add the agent-sandbox warm pool to claim sandboxes from in /keys as PAX_KUBERNETES_WARM_POOL, '
+            "and its namespace as PAX_KUBERNETES_NAMESPACE if it is not 'default'. "
             "kubectl's current context names the cluster."
         )
-        monkeypatch.setenv('CLAI_KUBERNETES_WARM_POOL', 'pool')
+        monkeypatch.setenv('CLAI_KUBERNETES_WARM_POOL', 'legacy-pool')
+        assert provider.missing() is None
+        monkeypatch.delenv('CLAI_KUBERNETES_WARM_POOL', raising=False)
+        monkeypatch.setenv('PAX_KUBERNETES_WARM_POOL', 'pool')
         assert provider.missing() is None
         monkeypatch.setattr(kubernetes_provider.shutil, 'which', not_installed)
         assert provider.missing() == 'Install kubectl: Pax reaches the sandbox pods through kubectl port-forward.'
@@ -2342,14 +2376,17 @@ class TestKubernetes:
         )
 
     async def test_create_reopen_delete(self, fake_cluster: 'FakeCluster', monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setenv('CLAI_KUBERNETES_NAMESPACE', 'sandboxes')
+        fake_cluster.pools.add('pax-pool')
+        monkeypatch.setenv('PAX_KUBERNETES_WARM_POOL', 'pax-pool')
+        monkeypatch.setenv('PAX_KUBERNETES_NAMESPACE', 'pax-sandboxes')
+        monkeypatch.setenv('CLAI_KUBERNETES_NAMESPACE', 'legacy-sandboxes')
         provider = kubernetes_provider.KubernetesProvider(working_dir=str(fake_cluster.base / 'checkout'))
         ref, backend = await provider.create(github=GITHUB)
         [(namespace, claim)] = fake_cluster.claims
         assert ref == backend.ref == WorkspaceRef(provider='kubernetes', id=f'{namespace}/{claim}')
         # No time limit: the claim lives until `/sandbox delete`.
         assert fake_cluster.created == [
-            ('pool', 'sandboxes', {'shutdown_after_seconds': None, 'sandbox_ready_timeout': 180})
+            ('pax-pool', 'pax-sandboxes', {'shutdown_after_seconds': None, 'sandbox_ready_timeout': 180})
         ]
         await give_github_login(backend, GITHUB)
         assert signed_in(Path(os.environ['HOME'])) == SIGNED_IN
@@ -2361,6 +2398,17 @@ class TestKubernetes:
         await provider.delete(ref)
         assert fake_cluster.claims == {}
         ref, backend = await provider.create(github=None)
+        await provider.close(backend)
+        await provider.delete(ref)
+        # Legacy `CLAI_KUBERNETES_*` fallback still reaches the cluster when `PAX_KUBERNETES_*` is unset.
+        monkeypatch.delenv('PAX_KUBERNETES_WARM_POOL', raising=False)
+        monkeypatch.delenv('PAX_KUBERNETES_NAMESPACE', raising=False)
+        ref, backend = await provider.create(github=None)
+        assert fake_cluster.created[-1] == (
+            'pool',
+            'legacy-sandboxes',
+            {'shutdown_after_seconds': None, 'sandbox_ready_timeout': 180},
+        )
         await provider.close(backend)
         await provider.delete(ref)
 

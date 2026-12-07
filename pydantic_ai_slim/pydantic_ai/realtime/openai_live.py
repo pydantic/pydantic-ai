@@ -90,6 +90,7 @@ from ..models import (
     Model,
     ModelRequestParameters,
     _conversation_summary_text,  # pyright: ignore[reportPrivateUsage]
+    _within_request_download_budget,  # pyright: ignore[reportPrivateUsage]
     infer_model,
     parse_model_id,
 )
@@ -2273,6 +2274,7 @@ def _b64(data: bytes) -> str:
 _UserContentPart = ResponseInputTextContentParam | ResponseInputImageContentParam | ResponseInputFileContentParam
 
 
+@_within_request_download_budget
 async def _tool_result_follow_up(result: ToolResult, *, provider_name: str) -> dict[str, Any] | None:
     """The backend input message carrying a tool result's `content`, sent after its output.
 

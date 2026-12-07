@@ -10,11 +10,8 @@ from bisect import bisect_left, bisect_right
 from collections.abc import AsyncIterable, Callable, Mapping, Sequence
 from dataclasses import KW_ONLY, dataclass, field, replace
 from datetime import UTC, datetime
-from functools import cache
 from string import Formatter
 from typing import TYPE_CHECKING, Any, ClassVar, Generic, Literal, TypeAlias, TypeGuard, cast
-
-from pydantic import ConfigDict, TypeAdapter, with_config
 
 # `EventStreamHandler` holds the forward reference `'AsyncIterable[_messages.AgentStreamEvent]'`, which the
 # `AgentSpec` schema resolves against this module's globals.
@@ -55,8 +52,12 @@ from pydantic_ai.models import Model
 from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.models.wrapper import WrapperModel
 from pydantic_ai.output import TextOutput
-from pydantic_ai.settings import ModelSettings, ToolOrOutput, merge_model_settings
+from pydantic_ai.settings import ModelSettings, merge_model_settings
 from pydantic_ai.tools import AgentDepsT, RunContext
+from pydantic_ai_harness._inherited_settings import (
+    inherit_run_model_settings,
+    inherited_settings_adapter,
+)
 from pydantic_ai_harness._message_text import capability_part_text, tool_return_text, user_prompt_text, with_text
 from pydantic_ai_harness._provenance import harness_origin
 from pydantic_ai_harness._usage import reserved_usage_limits
@@ -108,7 +109,6 @@ if TYPE_CHECKING:
     from pydantic_ai.agent.abstract import AgentModelSettings
     from pydantic_ai.messages import AgentStreamEvent, ModelRequestPart, ModelResponsePart, UserContent
     from pydantic_ai.models import AbstractModel, ModelRequestContext
-    from pydantic_ai.realtime import RealtimeModelSettings
 
 _DEFAULT_SUMMARY_PROMPT = """\
 You are a context summarization assistant.  The conversation below will be replaced by \
@@ -1195,66 +1195,10 @@ class SummarizingCompaction(AbstractCapability[AgentDepsT]):
         )
 
 
-@with_config(ConfigDict(arbitrary_types_allowed=True))
-class _InheritedSummarySettings(ModelSettings, total=False):
-    """`ModelSettings` extended with the allowlisted provider-specific keys for `model=None` summaries."""
-
-    # Storage opt-outs, retention limits, and provider data-handling policy.
-    openai_store: object
-    openai_prompt_cache_retention: object
-    xai_store_messages: object
-    openrouter_provider: object
-    # User/safety identifiers, moderation, and audit metadata/labels.
-    openai_user: object
-    openai_safety_identifier: object
-    openai_moderation: object
-    xai_user: object
-    anthropic_metadata: object
-    google_labels: object
-    bedrock_request_metadata: object
-    # Data residency, safety settings, guardrails, and regional routing.
-    anthropic_inference_geo: object
-    bedrock_guardrail_config: object
-    bedrock_inference_profile: object
-    google_safety_settings: object
-    google_model_armor_config: object
-    google_interactions_safety_settings: object
-
-
-# Run settings inherited by a `model=None` summary request: data-handling, safety/compliance,
-# attribution/metadata, residency/routing, and request headers. Output-shaping, timeout, retry,
-# reasoning, tool, and server-side conversation settings stay scoped to the outer run.
-_INHERITED_SUMMARY_SETTINGS: frozenset[str] = (
-    _InheritedSummarySettings.__optional_keys__ - ModelSettings.__optional_keys__
-) | {'extra_headers'}
-
-
-@cache
-def _inherited_summary_settings_adapter() -> TypeAdapter[_InheritedSummarySettings]:
-    return TypeAdapter(_InheritedSummarySettings)
-
-
 def _unwrap_model(model: AbstractModel) -> AbstractModel:
     while isinstance(model, WrapperModel):
         model = model.wrapped
     return model
-
-
-def inherit_run_model_settings(
-    ctx_settings: ModelSettings | RealtimeModelSettings | None,
-) -> dict[str, object] | None:
-    """Copy allowlisted data-handling settings from the run for a `model=None` summary."""
-    if not ctx_settings:
-        return None
-    # Compaction runs in the classic request pipeline, where `ctx.model_settings` never holds `RealtimeModelSettings`.
-    raw: Mapping[str, object] = ctx_settings
-    inherited: dict[str, object] = {k: v for k, v in raw.items() if k in _INHERITED_SUMMARY_SETTINGS}
-    # Preserve an explicit tools-off choice (normalized to `'none'`, since static `[]` is rejected by
-    # `Agent._prepare_run`) so native tools configured on `model.settings` stay disabled on the summary request.
-    tool_choice = raw.get('tool_choice')
-    if tool_choice in ('none', []) or (isinstance(tool_choice, ToolOrOutput) and not tool_choice.function_tools):
-        inherited['tool_choice'] = 'none'
-    return inherited or None
 
 
 def _scope_summary_settings(
@@ -1318,7 +1262,7 @@ async def write_summary(
     if summarizer.model is None and inherited_settings:
         model_settings: AgentModelSettings[None] | None = _scope_summary_settings(
             ctx.model,
-            _inherited_summary_settings_adapter().validate_python(inherited_settings),
+            inherited_settings_adapter().validate_python(inherited_settings),
             summarizer.model_settings,
         )
     else:

@@ -64,8 +64,8 @@ async def test_fork_copies_and_leaves_the_original(tmp_path: Path) -> None:
     assert store is not None
     await session.prompt('original work')
     original = session.summary
-    notice = await session._fork(NEW_ID)  # pyright: ignore[reportPrivateUsage]
-    assert notice == f'Forked original work ({original.id}) into {NEW_ID}.'
+    forked = await session.fork(NEW_ID)
+    assert forked.id == NEW_ID
     assert session.conversation_id == NEW_ID
     assert session.title == 'original work'
     await session.prompt('only in the copy')
@@ -75,11 +75,11 @@ async def test_fork_copies_and_leaves_the_original(tmp_path: Path) -> None:
     assert len(copy.messages) > len(source.messages)
     assert source.summary.revision == original.revision
 
-    assert UUID(await session._fork() and session.conversation_id)  # pyright: ignore[reportPrivateUsage]
+    assert UUID((await session.fork()).id)
     with pytest.raises(ValueError, match='already uses the ID'):
-        await session._fork(original.id)  # pyright: ignore[reportPrivateUsage]
+        await session.fork(original.id)
     with pytest.raises(ValueError, match='not configured'):
-        await Session(Agent(TestModel()), deps=None)._fork()  # pyright: ignore[reportPrivateUsage]
+        await Session(Agent(TestModel()), deps=None).fork()
 
 
 async def test_fork_refuses_a_running_conversation(tmp_path: Path) -> None:
@@ -103,7 +103,7 @@ async def test_fork_refuses_a_running_conversation(tmp_path: Path) -> None:
         tasks.start_soon(session.prompt, 'go')
         await started.wait()
         with pytest.raises(RuntimeError, match='Cannot fork a running conversation'):
-            await session._fork()  # pyright: ignore[reportPrivateUsage]
+            await session.fork()
         release.set()
 
 
