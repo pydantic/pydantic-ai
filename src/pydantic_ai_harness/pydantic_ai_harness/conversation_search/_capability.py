@@ -1,4 +1,4 @@
-"""The `ConversationSearch` capability: BM25 recall over persisted step history."""
+"""The `ConversationSearch` capability: recall over persisted conversation history."""
 
 from __future__ import annotations
 
@@ -12,8 +12,10 @@ from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.toolsets import AgentToolset
 from pydantic_ai_harness._combine import one_per_id
 from pydantic_ai_harness._warn import warn_default_changed
-from pydantic_ai_harness.conversation_search._source import HistorySource
+from pydantic_ai_harness.conversation_search._source import HistorySource, SearchableHistorySource
 from pydantic_ai_harness.conversation_search._toolset import (
+    DEFAULT_BM25_B,
+    DEFAULT_BM25_K1,
     DEFAULT_MAX_SCANNED_MESSAGES,
     SCOPE_DEFAULT_CHANGE_IMPACT,
     ConversationSearchToolset,
@@ -48,10 +50,11 @@ class _OperationToolset(ConversationSearchToolset[AgentDepsT]):
 
 @dataclass
 class ConversationSearch(AbstractCapability[AgentDepsT]):
-    """Search persisted conversation history with a dependency-free BM25 tool.
+    """Search persisted conversation history, ranked with dependency-free BM25 or by the source itself.
 
     This capability persists nothing itself: it reads whatever history a persistence
-    capability already stores, through a `HistorySource`. Pair it with
+    capability already stores, through a `HistorySource`, or asks a
+    `SearchableHistorySource` to search its own index. Pair it with
     `StepPersistence` sharing the same store, and the model can recall what
     compaction dropped from the live context as well as anything from past runs in
     the same conversation:
@@ -90,9 +93,11 @@ class ConversationSearch(AbstractCapability[AgentDepsT]):
     The capabilities can be listed in any order: the tool reads the store when called.
     """
 
-    source: HistorySource
-    """Where the search corpus comes from. Use `SnapshotHistorySource` over the
-    store a `StepPersistence` capability writes to."""
+    source: HistorySource | SearchableHistorySource
+    """Where search results come from. Use `SnapshotHistorySource` over the store a
+    `StepPersistence` capability writes to, or a `SearchableHistorySource` that searches its own
+    index. `max_scanned_messages`, `bm25_k1` and `bm25_b` apply only to a `HistorySource`;
+    setting one with a searchable source raises a `UserError`."""
 
     scope: SearchScope | None = None
     """How much of the store one search may reach.
@@ -119,11 +124,11 @@ class ConversationSearch(AbstractCapability[AgentDepsT]):
     context_lines: int = 5
     """Number of surrounding messages shown around each search match, within the match's run. Must be non-negative."""
 
-    bm25_k1: float = 1.5
+    bm25_k1: float = DEFAULT_BM25_K1
     """BM25 term-frequency saturation, non-negative. This capability's default; Lucene's
     `BM25Similarity` uses `1.2`."""
 
-    bm25_b: float = 0.75
+    bm25_b: float = DEFAULT_BM25_B
     """BM25 length-normalization, between `0.0` and `1.0` (Lucene/Elasticsearch default)."""
 
     add_instructions: bool = True

@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING, Literal, assert_never
 from pydantic_core import ErrorDetails
 
 from pydantic_ai import RunContext
+from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
     CapabilityLoadDeltaPart,
     CapabilityPart,
@@ -45,13 +46,33 @@ from pydantic_ai.toolsets import FunctionToolset
 from pydantic_ai_harness._history_bm25 import Bm25Params, bm25_rank, check_query, clip, tokenize
 from pydantic_ai_harness._message_text import capability_part_text, tool_return_text, user_prompt_texts
 from pydantic_ai_harness._warn import warn_default_changed
-from pydantic_ai_harness.conversation_search._source import SUMMARY_PREFIX, HistorySource, message_hash
+from pydantic_ai_harness.conversation_search._source import (
+    SUMMARY_PREFIX,
+    HistorySource,
+    SearchableHistorySource,
+    message_hash,
+)
 
-SEARCH_HISTORY_DESCRIPTION = """\
+_DESCRIPTION_INTRO = """\
 Search persisted conversation history: earlier turns of this conversation \
 (including messages that context compaction dropped from the live context) and \
 past runs reachable under the configured scope.
 
+"""
+
+_DESCRIPTION_WHEN = """\
+When to use:
+- You need to recall exact details from earlier in the conversation
+- The conversation summary or a compaction receipt lacks a detail you need
+- You need specific code, file paths, or decisions from a past run
+
+When NOT to use:
+- The information is still in the current conversation context
+- You need external or real-time information (use web tools instead)"""
+
+SEARCH_HISTORY_DESCRIPTION = (
+    _DESCRIPTION_INTRO
+    + """\
 When the conversation is compacted, older messages are replaced by a summary in \
 the active context, but the persisted step history keeps the originals. Use this \
 tool to find specific details the live context no longer carries.
@@ -61,14 +82,20 @@ score higher. Multi-word queries search each word independently. Each result \
 names the run it came from; pass `run_id` to search only one run, e.g. a run a \
 compaction receipt references as its full transcript.
 
-When to use:
-- You need to recall exact details from earlier in the conversation
-- The conversation summary or a compaction receipt lacks a detail you need
-- You need specific code, file paths, or decisions from a past run
+"""
+    + _DESCRIPTION_WHEN
+)
 
-When NOT to use:
-- The information is still in the current conversation context
-- You need external or real-time information (use web tools instead)"""
+_SEARCHABLE_DESCRIPTION = (
+    _DESCRIPTION_INTRO
+    + """\
+Results are ordered by relevance. A result may name the run it came from; pass \
+`run_id` to search only one run, e.g. a run a compaction receipt references as \
+its full transcript.
+
+"""
+    + _DESCRIPTION_WHEN
+)
 
 _CONVERSATION_SCOPE_NOTE = (
     '\n\nThis search covers only the current conversation; runs belonging to other '
@@ -229,19 +256,29 @@ def _format_message(message: ModelMessage, *, terms: frozenset[str] | None) -> s
     return '\n'.join(lines)
 
 
+DEFAULT_BM25_K1 = 1.5
+DEFAULT_BM25_B = 0.75
+
+
+def _section_label(run_id: str | None, conversation_id: str | None) -> str:
+    named = (('run', run_id), ('conversation', conversation_id))
+    return ' | '.join(f'{name}: {value}' for name, value in named if value is not None)
+
+
 @dataclass
 class _RunSection:
     """One run's slice of the corpus.
 
     `messages` and `index_lines` are index-aligned. `first_index` is the position of
     `messages[0]` in the run's full record, so excerpt numbering matches a `run_id` search
-    even when history inherited from earlier runs was left out of this section.
+    even when history inherited from earlier runs was left out of this section. It is
+    `None` for a match whose source gave no position, which leaves its lines unnumbered.
     """
 
     label: str
     messages: list[ModelMessage]
     index_lines: list[str]
-    first_index: int
+    first_index: int | None
 
     def display_line(self, index: int, terms: frozenset[str]) -> str:
         """The numbered excerpt line for `messages[index]`.
@@ -252,7 +289,8 @@ class _RunSection:
         thinking-only response) gets a placeholder so excerpts do not show bare numbered blanks.
         """
         line = _format_message(self.messages[index], terms=terms)
-        return f'[{self.first_index + index}] {line or "[no text content]"}'
+        number = '' if self.first_index is None else f'[{self.first_index + index}] '
+        return f'{number}{line or "[no text content]"}'
 
 
 def _adds_instruction_change(message: ModelMessage, earlier: ModelMessage) -> bool:
@@ -318,12 +356,24 @@ def _construction_stacklevel() -> int:
     return level
 
 
+def _reject_scan_options(*, max_scanned_messages: int, bm25_k1: float, bm25_b: float) -> None:
+    """Raise if an option that only configures the scan was set for a `SearchableHistorySource`."""
+    scan_options = (
+        ('max_scanned_messages', max_scanned_messages, DEFAULT_MAX_SCANNED_MESSAGES),
+        ('bm25_k1', bm25_k1, DEFAULT_BM25_K1),
+        ('bm25_b', bm25_b, DEFAULT_BM25_B),
+    )
+    ignored = ', '.join(f'`{name}`' for name, value, default in scan_options if value != default)
+    if ignored:
+        raise UserError(f'{ignored} cannot be set with a `SearchableHistorySource`, which ranks its own matches.')
+
+
 class ConversationSearchToolset(FunctionToolset[AgentDepsT]):
-    """A single `search_conversation_history` tool over a `HistorySource`."""
+    """A single `search_conversation_history` tool over a history source."""
 
     def __init__(
         self,
-        source: HistorySource,
+        source: HistorySource | SearchableHistorySource,
         *,
         tool_id: str,
         max_matches: int,
@@ -362,17 +412,20 @@ class ConversationSearchToolset(FunctionToolset[AgentDepsT]):
             raise ValueError(f'bm25_b must be between 0.0 and 1.0, got {bm25_b!r}.')
         if max_scanned_messages < 1:
             raise ValueError(f'max_scanned_messages must be positive, got {max_scanned_messages!r}.')
+        searchable = isinstance(source, SearchableHistorySource)
+        if searchable:
+            _reject_scan_options(max_scanned_messages=max_scanned_messages, bm25_k1=bm25_k1, bm25_b=bm25_b)
         self._source = source
         self._max_scanned_messages = max_scanned_messages
         self._max_matches = max_matches
         self._context_lines = context_lines
         self._params = Bm25Params(k1=bm25_k1, b=bm25_b)
         self._scope: SearchScope = scope
-        description = SEARCH_HISTORY_DESCRIPTION
+        description = _SEARCHABLE_DESCRIPTION if searchable else SEARCH_HISTORY_DESCRIPTION
         if scope == 'conversation':
             description += _CONVERSATION_SCOPE_NOTE
         self.add_function(
-            self.search_conversation_history,
+            self._search_own_index if searchable else self.search_conversation_history,
             name='search_conversation_history',
             description=description,
         )
@@ -396,6 +449,18 @@ class ConversationSearchToolset(FunctionToolset[AgentDepsT]):
         check_query(query)
         return await self._search(ctx, query, run_id)
 
+    async def _search_own_index(self, ctx: RunContext[AgentDepsT], query: str, run_id: str | None = None) -> str:
+        """Search persisted conversation history.
+
+        Args:
+            ctx: The active run context.
+            query: Text to search for. At most 1,000 characters and 32 unique terms.
+            run_id: Search only this run's history. Use it to resolve a run
+                another tool or a compaction receipt referenced.
+        """
+        # The parameter descriptions the model sees come from this docstring, so they promise no ranking method.
+        return await self.search_conversation_history(ctx, query, run_id)
+
     async def _search(self, ctx: RunContext[AgentDepsT], query: str, run_id: str | None) -> str:
         conversation_id: str | None = None
         if self._scope == 'conversation':
@@ -410,7 +475,11 @@ class ConversationSearchToolset(FunctionToolset[AgentDepsT]):
                 )
             conversation_id = ctx.conversation_id
 
-        sections, total_messages = await self._load_sections(run_id, conversation_id)
+        source = self._source
+        if isinstance(source, SearchableHistorySource):
+            return await self._search_source(source, query, run_id, conversation_id)
+
+        sections, total_messages = await self._load_sections(source, run_id, conversation_id)
         if run_id is not None and not sections:
             # Same answer whether the run is absent or out of scope: a distinct
             # message would tell the model which run ids exist in other conversations.
@@ -434,6 +503,35 @@ class ConversationSearchToolset(FunctionToolset[AgentDepsT]):
             )
 
         return self._render_matches(query, sections, total_messages)
+
+    async def _search_source(
+        self, source: SearchableHistorySource, query: str, run_id: str | None, conversation_id: str | None
+    ) -> str:
+        matches = await source.search(
+            query,
+            conversation_id=conversation_id,
+            run_id=run_id,
+            limit=self._max_matches,
+            context_lines=self._context_lines,
+        )
+        if conversation_id is not None:
+            matches = [match for match in matches if match.conversation_id == conversation_id]
+        matches = matches[: self._max_matches]
+        echoed = _echo_query(query)
+        if not matches:
+            return f"No matches for '{echoed}' in persisted history."
+        terms = frozenset(tokenize(query))
+        results: list[str] = []
+        for match in matches:
+            section = _RunSection(
+                label=_section_label(match.run_id, match.conversation_id),
+                messages=list(match.messages),
+                index_lines=[],
+                first_index=match.first_index,
+            )
+            excerpt = '\n'.join(section.display_line(index, terms) for index in range(len(section.messages)))
+            results.append(f'[{section.label}]\n{excerpt}' if section.label else excerpt)
+        return f"Found {len(results)} match(es) for '{echoed}':\n\n" + '\n\n---\n\n'.join(results)
 
     def _render_matches(self, query: str, sections: list[_RunSection], total_messages: int) -> str:
         # Rank on the untruncated rendering so terms past the display cutoff stay
@@ -479,9 +577,11 @@ class ConversationSearchToolset(FunctionToolset[AgentDepsT]):
         header = f"Found {len(results)} match(es) for '{echoed}' in {searched}:\n\n"
         return header + '\n\n---\n\n'.join(results)
 
-    async def _load_sections(self, run_id: str | None, conversation_id: str | None) -> tuple[list[_RunSection], int]:
+    async def _load_sections(
+        self, source: HistorySource, run_id: str | None, conversation_id: str | None
+    ) -> tuple[list[_RunSection], int]:
         """The sections to score, newest `max_scanned_messages` only, and how many messages are in scope in total."""
-        runs = await self._source.list_runs()
+        runs = await source.list_runs()
         if conversation_id is not None:
             runs = [run for run in runs if run.conversation_id == conversation_id]
         if run_id is not None:
@@ -498,15 +598,12 @@ class ConversationSearchToolset(FunctionToolset[AgentDepsT]):
         # changed request onward once more.
         seen: dict[str, ModelMessage] = {}
         for run in runs:
-            messages = await self._source.run_history(run_id=run.run_id)
+            messages = await source.run_history(run_id=run.run_id)
             hashes = [message_hash(message) for message in messages]
             inherited = _inherited_prefix(messages, hashes, seen)
             seen.update(zip(hashes, messages))
             messages = messages[inherited:]
             if not messages:
                 continue
-            label = f'run: {run.run_id}'
-            if run.conversation_id is not None:
-                label += f' | conversation: {run.conversation_id}'
-            loaded.append((label, messages, inherited))
+            loaded.append((_section_label(run.run_id, run.conversation_id), messages, inherited))
         return _newest_sections(loaded, self._max_scanned_messages)

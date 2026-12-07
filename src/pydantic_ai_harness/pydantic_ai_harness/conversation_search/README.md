@@ -52,8 +52,8 @@ async def ask(question: str, conversation_id: str) -> str:
 
 Compaction keeps the live history inside the context window, so an exact detail (a file path, a value, a decision) can end up only in a summary's paraphrase, and nothing from earlier runs is in context at all. `ConversationSearch` writes nothing itself. It reads what `StepPersistence` stored, through a `HistorySource`, and lets the model pull exact excerpts back on demand. Give both capabilities the same store instance; they can be listed in any order.
 
-- Ranking is BM25, implemented in pure Python with no extra dependencies. Rare terms score higher, and each word of a multi-word query is scored independently.
-- Ranking runs on the event loop, so one search is bounded. A query over 1,000 characters or 32 unique terms goes back to the model to retry, and only the newest `max_scanned_messages` in-scope messages (2,000 by default) are scored. When older messages fall outside that window the result says so (`in the newest 2000 of 5000 persisted messages; older messages were not searched`). A `run_id` search scores the newest messages of that one run, so it still reaches an older run. The result repeats at most 200 characters of the query.
+- Over a `HistorySource`, ranking is BM25, implemented in pure Python with no extra dependencies. Rare terms score higher, and each word of a multi-word query is scored independently.
+- That ranking runs on the event loop, so one search is bounded. A query over 1,000 characters or 32 unique terms goes back to the model to retry, and only the newest `max_scanned_messages` in-scope messages (2,000 by default) are scored. When older messages fall outside that window the result says so (`in the newest 2000 of 5000 persisted messages; older messages were not searched`). A `run_id` search scores the newest messages of that one run, so it still reaches an older run. The result repeats at most 200 characters of the query.
 - Each result names its run (`run: ... | conversation: ...`). The tool's optional `run_id` argument searches one run's full record, so a run a compaction receipt references is directly resolvable.
 - The tool reads the store when called, so it sees everything persisted so far, including earlier steps of the current run.
 - History a run inherits through `message_history` is indexed under the run that first persisted it, so threaded runs do not return the same message once per run (with the instruction-change exception under [Limitations](#limitations)).
@@ -72,6 +72,52 @@ Compaction keeps the live history inside the context window, so an exact detail 
 `SnapshotHistorySource` replays a run's `complete` snapshots in order, drops summary artifacts, and appends only what each snapshot adds past its longest overlap with what it has collected so far. `interrupted` snapshots (unsettled tool work, synthesized tool returns) stay out. Overlap is matched on a content hash of each message, because durable executors (Temporal, DBOS) re-instantiate messages between steps. The hash leaves out what core adds to a message after it is first saved (timestamps, run ids, instruction changes appended by `on_change='append'`), and the later copy is kept.
 
 `SnapshotHistorySource` is one implementation of `HistorySource`. A store that keeps an append-only message log can implement `HistorySource` by replaying that log instead; the search works unchanged.
+
+## Indexed search
+
+A search over a `HistorySource` loads every in-scope run and scores only the newest `max_scanned_messages`. To search the whole history without loading it, pass a `SearchableHistorySource` instead: a source with a `search` method that finds and ranks matches in its own index, such as SQLite FTS5, PostgreSQL full-text search or a vector store. Pydantic AI Harness ships no searchable source; you write one against your own storage.
+
+```python
+from collections.abc import Sequence
+from typing import Protocol
+
+from pydantic_ai import Agent
+from pydantic_ai_harness import ConversationSearch
+from pydantic_ai_harness.conversation_search import HistoryMatch
+
+
+class ChatIndex(Protocol):
+    async def find(
+        self, query: str, *, conversation_id: str | None, run_id: str | None, limit: int, context_lines: int
+    ) -> list[HistoryMatch]: ...
+
+
+class IndexedChatSource:
+    def __init__(self, index: ChatIndex) -> None:
+        self.index = index
+
+    async def search(
+        self, query: str, *, conversation_id: str | None, run_id: str | None, limit: int, context_lines: int
+    ) -> Sequence[HistoryMatch]:
+        return await self.index.find(
+            query, conversation_id=conversation_id, run_id=run_id, limit=limit, context_lines=context_lines
+        )
+
+
+def build_agent(index: ChatIndex) -> Agent:
+    return Agent('openai:gpt-5', capabilities=[ConversationSearch(IndexedChatSource(index), scope='conversation')])
+```
+
+What the source is responsible for:
+
+- **Scope.** Return only matches from `conversation_id` (`None` only under `scope='all'`) and, when given, `run_id`. The search drops a match labeled with another conversation, which catches a mistake but cannot check what the messages contain.
+- **Results.** Up to `limit` matches, best first, each with `context_lines` messages either side and no message repeated across matches.
+- **Corpus.** The original messages, not compaction summaries.
+- **Failures.** An exception from `search` propagates like any other tool error.
+
+The search still rejects over-long queries, refuses a conversation-scoped search from a run with no `conversation_id`, and renders and clips the excerpts. The tool description given to the model does not mention BM25, and results carry no score. `max_scanned_messages`, `bm25_k1` and `bm25_b` configure the scan, so setting one with a searchable source raises a `UserError`.
+
+A source counts as searchable when it has a `search` method, even if it also implements `HistorySource`.
 
 ## Scope
 
@@ -106,7 +152,7 @@ warnings.filterwarnings('ignore', category=HarnessDeprecationWarning)
 
 | Option | Default | Purpose |
 | --- | --- | --- |
-| `source` | (required) | Where the corpus comes from. Use `SnapshotHistorySource(store)` over the store `StepPersistence` writes to. |
+| `source` | (required) | Where results come from. Use `SnapshotHistorySource(store)` over the store `StepPersistence` writes to, or a [searchable source](#indexed-search). |
 | `scope` | `'conversation'` (unset warns) | Restricts search to the calling run's `conversation_id`. Use `'all'` only for a store isolated to one principal. |
 | `max_matches` | `10` | Maximum matching excerpts the search tool returns. |
 | `context_lines` | `5` | Messages shown around each match (within the match's run). |
@@ -136,7 +182,7 @@ use two, give each its own `id` and wrap them in [PrefixTools](https://pydantic.
 - If a snapshot that dropped a prefix also repeats the exchange that ends the accumulated history, the repeat is absorbed into the overlap and indexed once.
 - An inherited request that gets an instruction change in a later run is indexed again with that change, so its other parts can match twice. A run that branches from before such a change, followed by one that continues past it, indexes from the changed request onward once more.
 - The tokenizer splits on word characters, so scripts written without spaces (Chinese, Japanese, Thai) match only a whole unbroken run, not a word inside it.
-- The corpus is rebuilt on each call from every in-scope run's snapshots, and every run record in the store is listed to apply the scope. A large store or history makes each search proportionally slower, even though only the newest `max_scanned_messages` are scored ([#9361](https://github.com/pydantic/pydantic-ai/issues/9361)).
+- Over a `HistorySource`, the corpus is rebuilt on each call from every in-scope run's snapshots, and every run record in the store is listed to apply the scope. A large store or history makes each search proportionally slower, even though only the newest `max_scanned_messages` are scored. A [searchable source](#indexed-search) avoids both.
 - Reading snapshots restores externalized media even though the index only names files; stores with remote media backends pay that fetch per search.
 
 ## Further reading
