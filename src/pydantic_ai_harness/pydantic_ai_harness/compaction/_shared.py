@@ -818,8 +818,9 @@ def keep_standing_system_prompt(
     empty. When that request holds no user prompt, as in a run started without one, or it isn't kept, a compaction
     that drops it would send every later request without the operator's instructions.
 
-    The parts *compacted* lacks go first in its first request when that request is the compaction's own, or in a
-    request of their own ahead of it when it's one of *kept_tail*, which are kept as they were.
+    The parts *compacted* lacks go first in its first request when that request is the compaction's own, where an
+    appended prompt's earlier statement is swapped for its latest, or in a request of their own ahead of it when it's
+    one of *kept_tail*, which are kept as they were.
     """
     present = {id(part) for message in compacted if isinstance(message, ModelRequest) for part in message.parts}
     missing = [part for part in _standing_system_prompts(original) if id(part) not in present]
@@ -827,7 +828,17 @@ def keep_standing_system_prompt(
         return compacted
     first = compacted[0] if compacted else None
     if isinstance(first, ModelRequest) and not any(first is message for message in kept_tail):
-        return [replace(first, parts=[*missing, *first.parts]), *compacted[1:]]
+        latest = {part.context_id: part for part in missing if part.context_id is not None}
+        parts: list[ModelRequestPart] = []
+        for part in first.parts:
+            context_id = part.context_id if isinstance(part, SystemPromptPart) else None
+            if context_id not in latest:
+                parts.append(part)
+            elif id(statement := latest[context_id]) not in present:
+                present.add(id(statement))
+                parts.append(statement)
+        missing = [part for part in missing if id(part) not in present]
+        return [replace(first, parts=[*missing, *parts]), *compacted[1:]]
     return [ModelRequest(parts=missing), *compacted]
 
 
@@ -850,7 +861,8 @@ def _standing_system_prompts(messages: Sequence[ModelMessage]) -> list[SystemPro
         for part in message.parts
         if isinstance(part, SystemPromptPart) and part.context_id is not None
     }
-    return [standing for part in opening if (standing := _as_standing(part, latest)) is not None]
+    standing = (standing for part in opening if (standing := _as_standing(part, latest)) is not None)
+    return list({id(part): part for part in standing}.values())
 
 
 def _as_standing(part: ModelRequestPart, latest: Mapping[str, SystemPromptPart]) -> SystemPromptPart | None:

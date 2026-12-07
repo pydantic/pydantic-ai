@@ -210,3 +210,27 @@ async def test_an_appended_prompt_that_opened_empty_still_reaches_the_model_afte
         await agent.run('again', message_history=first.all_messages())
 
     assert any('Mode: careful.' in content for content in model_saw), model_saw
+
+
+def test_a_kept_opening_request_has_its_appended_prompt_swapped_for_the_latest_statement():
+    """The kept first request holds one statement per appended prompt, its latest, and a second compaction keeps it."""
+    opening = SystemPromptPart('Use the staging database.', context_id='system_prompt:db')
+    restated = SystemPromptPart('Use the test database.', context_id='system_prompt:db')
+    changed = SystemPromptPart('Use the production database.', context_id='system_prompt:db')
+    first_request = ModelRequest(parts=[SystemPromptPart(SYSTEM_PROMPT), opening, restated, UserPromptPart('first')])
+    last = ModelRequest(parts=[UserPromptPart('latest')])
+    original: list[ModelMessage] = [
+        first_request,
+        ModelResponse(parts=[TextPart('ok')]),
+        ModelRequest(parts=[changed, UserPromptPart('go')]),
+        ModelResponse(parts=[TextPart('ok')]),
+        last,
+    ]
+
+    compacted = keep_standing_system_prompt(original, [last], [first_request, last])
+    again = keep_standing_system_prompt(compacted, [last], [compacted[0], last])
+
+    for history in (compacted, again):
+        head = history[0]
+        assert isinstance(head, ModelRequest)
+        assert head.parts == [first_request.parts[0], changed, first_request.parts[3]]
