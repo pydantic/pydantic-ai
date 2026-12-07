@@ -272,7 +272,11 @@ async def test_leaderless_process_group_legacy_identity_and_deleted_directory(tm
         shutil.rmtree(handle.directory)
         assert await handle.status() == CommandStatus(state='running')
         await _kill_job(pid, pgid)
-        assert await handle.status() == CommandStatus(state='lost')
+        # The orphaned child lingers as a zombie until init reaps it.
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            while (status := await handle.status()) == CommandStatus(state='running'):
+                await anyio.sleep(0.01)  # pragma: lax no cover
+        assert status == CommandStatus(state='lost')
     finally:
         await _kill_job(pid, pgid)
 
