@@ -160,10 +160,11 @@ async def fail_external_event(token: str, reason: str, *, client: DBOSClient | N
 async def _send(workflow_id: str, event_key: str, message: _Resolution | _Failure, client: DBOSClient | None) -> None:
     topic = f'{_TOPIC_PREFIX}{event_key}'
     portable = WorkflowSerializationFormat.PORTABLE
+    # Keyed on the wait, so DBOS stores only its first resolution or failure.
     if client is None:
-        await DBOS.send_async(workflow_id, message, topic, serialization_type=portable)
+        await DBOS.send_async(workflow_id, message, topic, idempotency_key=topic, serialization_type=portable)
     else:
-        await client.send_async(workflow_id, message, topic, serialization_type=portable)
+        await client.send_async(workflow_id, message, topic, idempotency_key=topic, serialization_type=portable)
 
 
 def _parse_token(token: str) -> tuple[str, str]:

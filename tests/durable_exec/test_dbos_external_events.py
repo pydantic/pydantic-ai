@@ -18,6 +18,7 @@ from datetime import timedelta
 
 import anyio
 import pytest
+import sqlalchemy as sa
 from anyio.streams.memory import MemoryObjectReceiveStream, MemoryObjectSendStream
 
 from pydantic_ai import Agent, RunContext
@@ -344,6 +345,14 @@ async def test_a_resolution_for_a_wait_that_ended_is_discarded(dbos: DBOS, recor
     assert await handle.get_result() == 'deleted a.txt, deleted b.txt'
     assert records.asked_about == [['call-a.txt'], ['call-b.txt']]
     assert records.deleted == ['a.txt', 'b.txt']
+    # DBOS stores only the first message for each wait.
+    sys_db = dbos._sys_db  # pyright: ignore[reportPrivateUsage]
+    notifications = sys_db.tables.notifications
+    with sys_db.engine.connect() as connection:
+        topics = connection.execute(
+            sa.select(notifications.c.topic).where(notifications.c.destination_uuid == handle.workflow_id)
+        ).scalars()
+        assert sorted(topics) == sorted(f'{_TOPIC_PREFIX}{token.rpartition(":")[2]}' for token in (first, second))
 
 
 async def test_a_token_from_elsewhere_is_refused(dbos: DBOS) -> None:
