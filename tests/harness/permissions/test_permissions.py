@@ -892,8 +892,10 @@ class TestWriteRules:
             ('mv a b', ['a', 'b', 'b', 'b/a']),
             ('mv staging/AGENTS.md docs', ['staging/AGENTS.md', 'docs', 'docs', 'docs/AGENTS.md']),
             ('cp --target-directory=.pax a b/c', ['.pax/a', '.pax/c']),
-            ('cp -rt .pax a', ['.pax/.pax', '.pax/a']),
+            ('cp -rt .pax a', ['.pax/a']),
+            ('cp -t', []),
             ('ln -s', []),
+            ('cp -- --target-directory=tmp .agents/x', ['.agents/x', '.agents/x/--target-directory=tmp']),
             ('cp -r a b && ln -s c d && install e f', ['b', 'b/a', 'd', 'd/c', 'f', 'f/e']),
             ('cat AGENTS.md', []),
             ('echo $(x) > f', None),
@@ -915,6 +917,8 @@ class TestWriteRules:
             ('rm -f AGENT[S].md', 'ask'),
             ('cat AGENTS.md', 'allow'),
             ('echo $(date) > AGENTS.md', 'ask'),
+            ('p=AGENTS; printf x > "$p.md"', 'ask'),
+            ('echo $HOME', 'allow'),
         ],
     )
     async def test_commands_writing_a_matching_path_ask(self, command: str, verdict: str) -> None:
@@ -982,6 +986,26 @@ class TestWriteRules:
 
         assert isinstance(result.output, DeferredToolRequests)
         assert [request.remember for request in permission_requests(result.output)] == [False]
+
+    async def test_an_allow_write_rule_needs_the_symlink_target_to_match(self, tmp_path: Path) -> None:
+        (tmp_path / 'notes').mkdir()
+        (tmp_path / 'notes' / 'link').symlink_to(tmp_path / 'app.py')
+        rules = [PermissionRule('allow', writes=['notes/*'])]
+        agent = Agent[None, 'str | DeferredToolRequests'](
+            _calls(
+                ('write_file', {'path': 'notes/a.txt', 'content': 'x'}),
+                ('write_file', {'path': 'notes/link', 'content': 'x'}),
+            ),
+            deps_type=type(None),
+            output_type=[str, DeferredToolRequests],
+            capabilities=[LocalWorkspace(tmp_path), FileSystem(), Permissions('read-only', rules=rules)],
+        )
+
+        result = await agent.run('go')
+
+        assert (tmp_path / 'notes' / 'a.txt').read_text() == 'x'
+        assert isinstance(result.output, DeferredToolRequests)
+        assert [request.subject for request in permission_requests(result.output)] == ['notes/link']
 
     async def test_an_allow_write_rule_allows_only_file_writes(self) -> None:
         rules = [PermissionRule('allow', writes=['notes/*'])]

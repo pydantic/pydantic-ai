@@ -381,11 +381,28 @@ _WRITERS = _WRITE_EVERY_OPERAND | _WRITE_DESTINATION | _WRITE_IN_PLACE
 _TARGET_DIRECTORY = re.compile(r'--target-directory(?:=(.*))?|-[A-Za-z]*t(.*)')
 
 
-def _destinations(args: Sequence[str], operands: Sequence[str]) -> list[str]:
+def _split_options(args: Sequence[str]) -> tuple[list[str], list[str]]:
+    """`args`' options and operands, a `-t` option holding its directory; every argument after `--` is an operand."""
+    options: list[str] = []
+    operands: list[str] = []
+    words = iter(args)
+    for arg in words:
+        if arg == '--':
+            operands += words
+        elif not arg.startswith('-'):
+            operands.append(arg)
+        elif (match := _TARGET_DIRECTORY.fullmatch(arg)) and not (match[1] or match[2]):
+            options.append(f'--target-directory={next(words, "")}')
+        else:
+            options.append(arg)
+    return options, operands
+
+
+def _destinations(options: Sequence[str], operands: Sequence[str]) -> list[str]:
     """What `cp`, `install`, `ln` or `mv` writes: each operand in a `-t` directory, else the last one, also as a directory."""
-    for arg, following in itertools.pairwise([*args, '']):
+    for arg in options:
         if match := _TARGET_DIRECTORY.fullmatch(arg):
-            directory = match[1] or match[2] or following
+            directory = match[1] or match[2]
             return [posixpath.join(directory, posixpath.basename(operand)) for operand in operands]
     if not operands:
         return []
@@ -418,11 +435,10 @@ def shell_write_targets(command: str) -> list[str] | None:
         if found is None:
             continue
         index, name = found
-        rest = segment.words[index + 1 :]
-        operands = [arg for arg in rest if not arg.startswith('-')]
+        options, operands = _split_options(segment.words[index + 1 :])
         if name in _WRITE_DESTINATION:
-            targets += [*(operands if name == 'mv' else ()), *_destinations(rest, operands)]
-        elif name in _WRITE_EVERY_OPERAND or any(_IN_PLACE_OPTION.fullmatch(arg) for arg in rest):
+            targets += [*(operands if name == 'mv' else ()), *_destinations(options, operands)]
+        elif name in _WRITE_EVERY_OPERAND or any(_IN_PLACE_OPTION.fullmatch(arg) for arg in options):
             targets += operands
     return targets
 
@@ -434,6 +450,8 @@ def _written(command: str | None, paths: Sequence[str], *, posix: bool) -> list[
     targets = shell_write_targets(command) if posix else None
     if targets is None:
         targets = _loose([re.sub(r'[\'"\\]' if posix else r'[\'"`]', '', command)])
+        if _expands(command) and ('>' in command or not _WRITERS.isdisjoint(targets)):
+            return None  # an expanded word may be the file written
     return None if any(_GLOB.search(target) for target in targets) else targets
 
 
@@ -444,8 +462,10 @@ def _writes_match(
     if not rule.writes:
         return True
     if rule.verdict == 'allow':
-        return command is None and any(
-            _arg_matches(rule, path, glob, posix=posix) for path in paths[:1] for glob in rule.writes
+        return (
+            command is None
+            and bool(paths)
+            and all(any(_arg_matches(rule, path, glob, posix=posix) for glob in rule.writes) for path in paths)
         )
     return written is None or any(
         _arg_matches(rule, value, glob, posix=posix) for value in written for glob in rule.writes
@@ -464,7 +484,7 @@ def decide(
     """The rule deciding a call to a tool `rules` all apply to, or `None` when no rule does.
 
     An allow rule that globs the shell command argument (`command_arg`) is skipped: only `command` splits a command.
-    `paths` are the spellings of the file a file write tool writes, as given first. With `posix=False`, for a Windows
+    `paths` are the spellings of the file a file write tool writes: an allow needs every one to match. With `posix=False`, for a Windows
     workspace, a command is never split, since PowerShell quotes differently. An ask is never remembered when any
     matching ask rule says so.
     """

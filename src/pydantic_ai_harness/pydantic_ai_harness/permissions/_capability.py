@@ -363,16 +363,23 @@ def _subject(
 async def _written_paths(
     ctx: RunContext[Any], rules: Sequence[PermissionRule[Any]], subject: tuple[PermissionAction, str] | None
 ) -> list[str]:
-    """The path a file write names, and where its symlinks lead when an ask or deny rule globs written paths."""
+    """The path a file write names, and when a rule globs written paths, where its symlinks lead.
+
+    That is relative to the working directory when inside it; a path that can't be resolved is left unnamed, so an
+    allow rule can't vouch for it.
+    """
     if subject is None or subject[0] != 'write':
         return []
     path = subject[1]
-    if not any(rule.writes and rule.verdict != 'allow' for rule in rules):
+    if not any(rule.writes for rule in rules):
         return [path]
+    workspace = ctx.workspace
     try:
-        return [path, await ctx.workspace.realpath(path)]
+        root, real = await workspace.realpath(await workspace.working_dir()), await workspace.realpath(path)
     except (OSError, WorkspaceError):
-        return [path]
+        return [path, '']
+    inside = real.startswith(workspace.paths.join(root, ''))
+    return [path, workspace.paths.relpath(real, root) if inside else real]
 
 
 def _rule_asks(rule: PermissionRule[Any], subject: tuple[PermissionAction, str] | None) -> _Asked | None:
