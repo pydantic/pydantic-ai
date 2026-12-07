@@ -667,41 +667,6 @@ async def test_model_instance_does_not_advertise_saved_models(tmp_path: Path) ->
     assert client.text() == 'from function model'
 
 
-def test_connect_mcp_servers_builds_toolsets_and_reports_unsupported(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    servers = [
-        schema.McpServerStdio(
-            name='local',
-            command='echo',
-            args=['hi'],
-            env=[schema.EnvVariable(name='FOO', value='bar')],
-        ),
-        schema.HttpMcpServer(
-            type='http',
-            name='remote-http',
-            url='https://example.com/mcp',
-            headers=[schema.HttpHeader(name='Authorization', value='Bearer x')],
-        ),
-        schema.SseMcpServer(
-            type='sse',
-            name='remote-sse',
-            url='https://example.com/sse',
-            headers=[],
-        ),
-        schema.AcpMcpServer(type='acp', name='acp-native', id='acp-1'),
-    ]
-    from pydantic_ai.toolsets import ApprovalRequiredToolset
-
-    toolsets = pax_acp._connect_mcp_servers(servers, tmp_path, approval='read-only')  # pyright: ignore[reportPrivateUsage]
-    assert [t.wrapped.id for t in toolsets if isinstance(t, ApprovalRequiredToolset)] == [
-        'local',
-        'remote-http',
-        'remote-sse',
-    ]
-    assert 'Unsupported client MCP server transport: acp-native.' in capsys.readouterr().err
-
-
 async def test_acp_surface_composition_precedence_and_presenter_chaining(tmp_path: Path) -> None:
     store = SettingsStore(tmp_path / 'config.db')
     store.set('acp.prompt.audio', True)
@@ -1357,18 +1322,6 @@ async def test_session_config_preserves_plugin_supplied_workspace(tmp_path: Path
     assert client.text().splitlines()[0] == str(sandbox_dir.resolve())
 
 
-def test_connect_mcp_servers_requires_approval_unless_full(tmp_path: Path) -> None:
-    """Client MCP toolsets require approval under `auto`/`read-only` and run directly only under `full`."""
-    from pydantic_ai.mcp import MCPToolset
-    from pydantic_ai.toolsets import ApprovalRequiredToolset
-    from pydantic_ai_pax.cli.acp import _connect_mcp_servers  # pyright: ignore[reportPrivateUsage]
-
-    servers = [schema.McpServerStdio(name='demo', command='echo', args=[], env=[])]
-    assert isinstance(_connect_mcp_servers(servers, tmp_path, approval='auto')[0], ApprovalRequiredToolset)
-    assert isinstance(_connect_mcp_servers(servers, tmp_path, approval='read-only')[0], ApprovalRequiredToolset)
-    assert isinstance(_connect_mcp_servers(servers, tmp_path, approval='full')[0], MCPToolset)
-
-
 async def test_web_plugin_excluded_so_client_still_receives_approvals(tmp_path: Path) -> None:
     """Enabling the built-in `web` plugin does not intercept ACP approvals because `web` is excluded in `pax acp`."""
     store = SettingsStore(tmp_path / 'config.db')
@@ -1474,6 +1427,40 @@ async def test_acp_models_all_and_client_mcp_connect_public_paths(
             await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
             session_obj = await conn.new_session(cwd=str(tmp_path), mcp_servers=[])
     assert session_obj.config_options is None
+
+
+@pytest.mark.subprocess(reason='the client names a stdio MCP server, which Pax spawns')
+@pytest.mark.parametrize('approval', ['read-only', 'auto', 'full'])
+async def test_client_mcp_server_tools_ask_the_client_unless_full(tmp_path: Path, approval: str) -> None:
+    """With `acp.connect_client_mcp_servers`, the client's stdio server is connected and its tools wait for the client outside `full`."""
+    store = SettingsStore(tmp_path / 'config.db')
+    store.set('acp.connect_client_mcp_servers', True)
+    store.set('acp.approval', approval)
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+        if (answer := _answered(messages)) is not None:
+            yield f'answer: {answer}'
+            return
+        yield {
+            0: DeltaToolCall(
+                name='celsius_to_fahrenheit', json_args=json.dumps({'celsius': 0}), tool_call_id='c2f'
+            )
+        }
+
+    server = schema.McpServerStdio(
+        name='weather', command=sys.executable, args=[str(Path(__file__).parents[1] / 'mcp_server.py')], env=[]
+    )
+    model = FunctionModel(stream_function=stream)
+    async with open_acp_agent(workspace=tmp_path, model=model, store=store, usage_limits=UsageLimits()) as adapter:
+        async with wire_agent(adapter, ApprovingClient()) as (conn, client):
+            await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
+            session = await conn.new_session(cwd=str(tmp_path), mcp_servers=[server])
+            response = await conn.prompt(session_id=session.session_id, prompt=[acp.text_block('convert')])
+
+    assert response.stop_reason == 'end_turn'
+    assert client.text() == 'answer: 32.0'
+    assert len(client.asked) == (0 if approval == 'full' else 1)
+
 
 
 async def test_duplicate_acp_commands_across_plugins_fail_loudly(tmp_path: Path) -> None:
