@@ -203,7 +203,6 @@ from typing import Any
 
 from pydantic_ai import Agent, SpecPolicy
 
-
 CORPORATE_MCP_SERVERS = {'https://mcp.corp.example/search'}
 
 
@@ -230,9 +229,11 @@ agent = Agent.from_spec(
 )
 ```
 
-The check sees the URL the spec names, not where the MCP client ends up: if an allowed endpoint can redirect, the transport has to enforce the destination, as the check can't.
+The check sees the URL the spec names, not where the MCP client ends up: if an allowed endpoint can redirect, the transport has to enforce the destination, as the check can't. Nor does it see the tool names a spec's [`PrefixTools`][pydantic_ai.capabilities.PrefixTools] gives the server's tools: an application that uses tool names for authorization should leave `PrefixTools` out of the policy, or enforce authorization against the original tool identity.
 
-In a pattern, `*` matches within one part of a target, not across a `.` or `:`, `?` matches one character within a part, and `**` matches across parts. A built-in's target is `pydantic_ai.capabilities:<Name>`; any other class's is the module that defines it and its name. A pattern that covers a whole package, like `pydantic_ai.capabilities:*` or `pydantic_ai_harness.**:*`, allows everything in it, including capabilities that reach the network or run commands, so start a narrow policy from `SpecPolicy.strict()` and add only what you've checked. To start from nothing instead, construct `SpecPolicy(allow=[...], config={...})` directly. A capability a policy doesn't allow raises a [`UserError`][pydantic_ai.exceptions.UserError], and for a name from `names` or `entry_points`, before its module is imported, so its import-time code never runs. A `modules` capability can only be checked once its module is imported.
+In a pattern, `*` matches within one part of a target, not across a `.` or `:`, `?` matches one character within a part, and `**` matches across parts. For `names` and `entry_points`, the target is the registered `module:attribute`, even if it re-exports a class defined elsewhere. For classes supplied directly or discovered through `modules`, the target is the defining module and qualified name, except that built-ins use `pydantic_ai.capabilities:<Name>`. A package-wide pattern can admit capabilities that reach the network or run commands, including re-exports. Start with `SpecPolicy.strict()` and add only targets you've reviewed, or use `SpecPolicy(allow=[...], config={...})` to build an explicit allowlist from scratch.
+
+A capability the policy denies raises a [`UserError`][pydantic_ai.exceptions.UserError]. For `names` and `entry_points`, this happens before the loader imports the denied target for that lookup; it does not prevent other imports from loading the same module. The `modules` tier imports modules during discovery, before the policy checks their capabilities.
 
 A `config` check can be a function, which gets the arguments as a dict and returns the ones to use, or raises a `ValueError` or `TypeError` to refuse them. Or it can be a Pydantic model, which validates them: all of its fields, defaults included, are what the capability gets, so a field defaulting to `None` passes `None`. A positional argument reaches the check under its parameter name. Refuse the arguments a check doesn't look at, since they reach the capability as given: `MCP`'s `local` and `native`, for example, connect somewhere other than its `url`. A name always resolves to a class of that name, so a check for `MCP` applies to `MCP` whichever target it's loaded from, and a `config` name that isn't a capability the spec can load raises a `UserError`, so a misspelled one can't leave its capability unchecked. A checked capability's arguments can't be [template strings](#template-strings), which render per run, after the check.
 
