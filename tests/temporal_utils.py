@@ -34,10 +34,12 @@ def release_workflow_references() -> Iterator[None]:
     """
     # Not imported here: a test that never imported Temporal durability has nothing to release.
     backend = sys.modules.get('pydantic_ai.durable_exec.temporal._operation_backend')
-    registered = set(vars(backend)) if backend else set[str]()
+    registered = dict(vars(backend)) if backend else {}
     yield
     for clear in typing._cleanups:  # pyright: ignore[reportAttributeAccessIssue,reportUnknownMemberType,reportUnknownVariableType]
         clear()
     if backend:
-        for name in vars(backend).keys() - registered:
+        # A sandboxed re-import overwrites the entries made when the test module was first imported.
+        vars(backend).update(registered)
+        for name in vars(backend).keys() - registered.keys():
             delattr(backend, name)
