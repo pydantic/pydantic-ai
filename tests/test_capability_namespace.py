@@ -710,6 +710,9 @@ def test_the_strict_policy_allows_only_built_ins():
         'FileUnderstanding',
         'ImageGeneration',
         'XSearch',
+        'WebSearch',
+        'SetToolMetadata',
+        'BatchModelRequests',
     ],
 )
 def test_the_strict_policy_refuses_built_ins_that_reach_past_the_model(name: str):
@@ -820,7 +823,6 @@ def test_the_strict_policy_allows_exactly_its_listed_built_ins():
     allow = SpecPolicy.strict().allow
     assert allow == snapshot(
         [
-            'pydantic_ai.capabilities:BatchModelRequests',
             'pydantic_ai.capabilities:Caching',
             'pydantic_ai.capabilities:Citations',
             'pydantic_ai.capabilities:IncludeToolReturnSchemas',
@@ -829,10 +831,8 @@ def test_the_strict_policy_allows_exactly_its_listed_built_ins():
             'pydantic_ai.capabilities:RaiseContentFilterError',
             'pydantic_ai.capabilities:ReinjectSystemPrompt',
             'pydantic_ai.capabilities:RetryOnModelErrors',
-            'pydantic_ai.capabilities:SetToolMetadata',
             'pydantic_ai.capabilities:Thinking',
             'pydantic_ai.capabilities:ToolSearch',
-            'pydantic_ai.capabilities:WebSearch',
         ]
     )
     built_ins = {f'pydantic_ai.capabilities:{cls.__name__}' for cls in CAPABILITY_TYPES.values()}
@@ -970,21 +970,44 @@ def test_a_policy_refuses_a_bare_string_of_patterns():
         SpecPolicy.strict(allow='pydantic_ai.capabilities:MCP')
 
 
-def test_a_policy_checks_aliased_arguments_once_per_object():
-    """YAML aliases share one object across many paths; the template check visits it once, not once per path."""
-    levels = ['l0: &l0 ["a"]'] + [f'l{i}: &l{i} [*l{i - 1}, *l{i - 1}]' for i in range(1, 60)]
-    spec = AgentSpec.from_text(
+def _aliased_greeting_spec(extra: str) -> AgentSpec:
+    return AgentSpec.from_text(
         'model: test\ncapabilities:\n  - Greeting:\n      greeting: hi\n      extra:\n'
-        + ''.join(f'        {level}\n' for level in levels),
+        + ''.join(f'        {line}\n' for line in extra.splitlines()),
         fmt='yaml',
     )
 
+
+def _load_checked_greeting(spec: AgentSpec) -> None:
+    Agent.from_spec(
+        spec,
+        custom_capability_types=[Greeting],
+        spec_policy=SpecPolicy(config={'Greeting': lambda arguments: arguments}),
+    )
+
+
+def test_a_policy_checks_shared_arguments_once_per_object():
+    """YAML aliases share one object across paths; the checks count it once and get to the argument check."""
+    spec = _aliased_greeting_spec('l0: &l0 ["a"]\nl1: [*l0, *l0, *l0]')
+
     with pytest.raises(UserError, match='does not allow the arguments'):
-        Agent.from_spec(
-            spec,
-            custom_capability_types=[Greeting],
-            spec_policy=SpecPolicy(config={'Greeting': lambda arguments: arguments}),
-        )
+        _load_checked_greeting(spec)
+
+
+def test_a_policy_refuses_arguments_that_expand_past_the_limit():
+    """A check copies a shared object once per reference, so 60 levels of doubling aliases would never finish."""
+    levels = ['l0: &l0 ["a"]'] + [f'l{i}: &l{i} [*l{i - 1}, *l{i - 1}]' for i in range(1, 60)]
+    spec = _aliased_greeting_spec('\n'.join(levels))
+
+    with pytest.raises(UserError, match='expand to more than 100000 values'):
+        _load_checked_greeting(spec)
+
+
+def test_a_policy_refuses_arguments_that_refer_to_themselves():
+    spec = _aliased_greeting_spec('loop: &loop [*loop]')
+
+    with pytest.raises(UserError, match='or refer to themselves'):
+        _load_checked_greeting(spec)
 
 
 def test_a_policy_refuses_a_template_hidden_in_bytes():

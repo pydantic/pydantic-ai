@@ -182,7 +182,7 @@ A namespace decides which classes a spec can name, not which arguments it can gi
 
 ### Limiting what a spec may load
 
-A namespace says what each name means; a [`SpecPolicy`][pydantic_ai.agent.SpecPolicy] in `spec_policy` says what the code loading this spec allows, so one process can load specs from callers it trusts differently. `SpecPolicy.strict()` allows the built-in capabilities that only shape the model's requests, such as `Thinking`, `Caching` and `PrefixTools`. It leaves out the ones that connect to what the spec names (`MCP`, `NativeTool`, `WebFetch`), take the models to call (`ModelFallback`, `FileUnderstanding`, `ImageGeneration`, `XSearch`), run commands on this machine (`LocalWorkspace`, `WindowsWorkspace`) or decide where traces go (`Instrumentation`):
+A namespace says what each name means; a [`SpecPolicy`][pydantic_ai.agent.SpecPolicy] in `spec_policy` says what the code loading this spec allows, so one process can load specs from callers it trusts differently. `SpecPolicy.strict()` allows the built-in capabilities that only shape the model's requests, such as `Thinking`, `Caching` and `PrefixTools`. It leaves out the ones that connect to what the spec names (`MCP`, `NativeTool`, `WebFetch`), take the models to call (`ModelFallback`, `FileUnderstanding`, `ImageGeneration`, `XSearch`), run commands on this machine (`LocalWorkspace`, `WindowsWorkspace`) or decide where traces go (`Instrumentation`). It also leaves out `WebSearch`, whose local fallback searches from this machine, `SetToolMetadata`, which can change metadata a tool's approval check reads, and `BatchModelRequests`, which uploads requests to a provider's files API:
 
 ```python {title="spec_policy_strict.py"}
 from pydantic_ai import Agent, SpecPolicy

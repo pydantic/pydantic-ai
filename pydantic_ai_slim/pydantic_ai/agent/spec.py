@@ -448,8 +448,10 @@ class SpecPolicy:
         It allows the built-ins that can't pick a model, a network endpoint or a way onto this machine, and
         nothing else. That leaves out `MCP`, `NativeTool` and `WebFetch`, which connect to what the spec names;
         `ModelFallback`, `FileUnderstanding`, `ImageGeneration` and `XSearch`, which take the models to call;
-        `LocalWorkspace` and `WindowsWorkspace`, which run commands here; and `Instrumentation`, which decides
-        where traces go. A built-in added later isn't allowed until it's added here.
+        `LocalWorkspace` and `WindowsWorkspace`, which run commands here; `Instrumentation`, which decides
+        where traces go; `WebSearch`, whose local fallback searches from this machine; `SetToolMetadata`, which
+        can change metadata an approval check reads; and `BatchModelRequests`, which uploads requests to a
+        provider's files API. A built-in added later isn't allowed until it's added here.
 
         Args:
             allow: More patterns to allow on top of these built-ins, for example `'pydantic_ai.capabilities:MCP'`
@@ -483,6 +485,11 @@ def _checked_arguments(
 
     # The default `from_spec` takes `*args, **kwargs` and passes them to the class, so its parameters are the class's.
     uses_default = next(c for c in cls.__mro__ if 'from_spec' in c.__dict__) is AbstractCapability
+    if not _expands_within((spec.args, spec.kwargs), _MAX_CHECKED_ARGUMENT_VALUES):
+        raise UserError(
+            f'Capability {name!r} has arguments that expand to more than {_MAX_CHECKED_ARGUMENT_VALUES} values'
+            ' or refer to themselves, which the spec policy does not check.'
+        )
     if _has_template((spec.args, spec.kwargs)):
         raise UserError(
             f'Capability {name!r} has a `{{{{ ... }}}}` template in its arguments, which the spec'
@@ -512,7 +519,6 @@ def _checked_arguments(
 
 
 _STRICT_BUILT_INS = (
-    'BatchModelRequests',
     'Caching',
     'Citations',
     'IncludeToolReturnSchemas',
@@ -521,10 +527,8 @@ _STRICT_BUILT_INS = (
     'RaiseContentFilterError',
     'ReinjectSystemPrompt',
     'RetryOnModelErrors',
-    'SetToolMetadata',
     'Thinking',
     'ToolSearch',
-    'WebSearch',
 )
 """The built-in capabilities `SpecPolicy.strict()` allows."""
 
@@ -549,6 +553,39 @@ def _target_pattern(pattern: str) -> re.Pattern[str]:
     parts = re.split(r'(\*\*|\*|\?)', pattern)
     wildcards = {'**': '.*', '*': '[^.:]*', '?': '[^.:]'}
     return re.compile(''.join(wildcards.get(part, re.escape(part)) for part in parts))
+
+
+_MAX_CHECKED_ARGUMENT_VALUES = 100_000
+"""How many values a checked capability's arguments may expand to, counting each reference to a YAML alias."""
+
+
+def _expands_within(value: Any, limit: int) -> bool:
+    """Whether `value` expands to at most `limit` values and has no cycle.
+
+    A check validates and dumps the arguments as a tree, copying a shared object once per reference, so a
+    few YAML anchors can expand to far more values than the spec text holds. Sizes are counted once per
+    object, so this takes time in proportion to the objects, not to what they expand to.
+    """
+    sizes: dict[int, int] = {}
+    in_progress: set[int] = set()
+    pending: list[tuple[Any, bool]] = [(value, False)]
+    while pending:
+        item, children_counted = pending.pop()
+        children = _template_children(item)
+        if children is None or (not children_counted and id(item) in sizes):
+            continue
+        if children_counted:
+            in_progress.discard(id(item))
+            sizes[id(item)] = 1 + sum(sizes.get(id(child), 1) for child in children)
+            if sizes[id(item)] > limit:
+                return False
+        elif id(item) in in_progress:
+            return False  # A cycle: it would expand forever.
+        else:
+            in_progress.add(id(item))
+            pending.append((item, True))
+            pending.extend((child, False) for child in children)
+    return True
 
 
 def _has_template(value: Any) -> bool:
