@@ -1521,7 +1521,9 @@ async def test_a_held_commit_is_new_to_the_conversation() -> None:
     """A commit held back still joins the conversation with the next request, so a held-back tool follow-up isn't stale.
 
     On OpenAI the commit goes out at once and counts as new there; xAI's must count too, or the follow-up to a
-    tool batch would be skipped and the user's committed turn would wait for a later request.
+    tool batch would be skipped and the user's committed turn would wait for a later request. It's scripted rather than
+    recorded: a commit held mid-response followed by a skipped tool follow-up can't be produced on demand against xAI,
+    so the flag the skip rule reads is asserted directly.
     """
     ws = FakeWebSocket([])
     conn = _manual(ws)

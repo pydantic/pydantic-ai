@@ -29,7 +29,7 @@ with try_import() as imports_successful:
     from pydantic_ai.realtime.openai import OpenAIRealtimeConnection
     from pydantic_ai.realtime.xai import XaiRealtimeConnection
 
-    from .test_openai import PushWebSocket, _drain, _QueuedWebSocket, _response_frames, _settle
+    from .test_openai import PushWebSocket, QueuedWebSocket, drain, response_frames, settle
 
 pytestmark = pytest.mark.skipif(not imports_successful(), reason='openai / websockets not installed')
 
@@ -63,7 +63,7 @@ def _tool_call_frames(response_id: str, call_id: str) -> tuple[dict[str, Any], d
     return arguments, item
 
 
-async def _wait_for_output(ws: _QueuedWebSocket, call_id: str) -> None:
+async def _wait_for_output(ws: QueuedWebSocket, call_id: str) -> None:
     with anyio.fail_after(READINESS_WAIT_TIMEOUT):
         while not any('function_call_output' in frame and call_id in frame for frame in ws.sent):
             ws.sent_changed.clear()
@@ -83,7 +83,7 @@ async def test_a_follow_up_held_back_with_nothing_new_in_the_conversation_is_ski
     the second call's result. Sent anyway, it started a response with nothing new, which repeated its last tool call.
     When the second result lands only after the first follow-up went out, that one hadn't seen it: it is sent.
     """
-    ws = _QueuedWebSocket()
+    ws = QueuedWebSocket()
     connection = connection_type(ws)  # type: ignore[arg-type]
     release = {'call-1': asyncio.Event(), 'call-2': asyncio.Event()}
 
@@ -115,11 +115,11 @@ async def test_a_follow_up_held_back_with_nothing_new_in_the_conversation_is_ski
         ws.push({'type': 'response.done', 'response': {'id': 'resp-2', 'status': 'completed', 'output': [item]}})
         await ws.wait_for_creates(3)  # the first call's follow-up, which has the second's result when it can
         release['call-2'].set()
-        for frame in _response_frames('resp-3', 'Done.'):
+        for frame in response_frames('resp-3', 'Done.'):
             ws.push(frame)
         if not tool_answers_before_response_ends:
             await ws.wait_for_creates(4)  # it hadn't seen the second result: that one is answered too
-            for frame in _response_frames('resp-4', 'Both added.'):
+            for frame in response_frames('resp-4', 'Both added.'):
                 ws.push(frame)
         with anyio.fail_after(READINESS_WAIT_TIMEOUT):
             await session.wait_for_reply()
@@ -131,7 +131,7 @@ async def test_a_follow_up_held_back_with_nothing_new_in_the_conversation_is_ski
 @pytest.mark.parametrize('connection_type', CONNECTION_TYPES)
 async def test_a_skipped_follow_up_settles_its_tool_round(connection_type: type[OpenAIRealtimeConnection]) -> None:
     """The response that answered a skipped follow-up's results counts as answering them, as a merged request would."""
-    ws = _QueuedWebSocket()
+    ws = QueuedWebSocket()
     connection = connection_type(ws)  # type: ignore[arg-type]
 
     async def runner(name: str, args: dict[str, Any], call_id: str) -> str:
@@ -155,7 +155,7 @@ async def test_a_skipped_follow_up_settles_its_tool_round(connection_type: type[
         await _wait_for_output(ws, 'call-2')
         ws.push({'type': 'response.done', 'response': {'id': 'resp-2', 'status': 'completed', 'output': [item]}})
         await ws.wait_for_creates(3)
-        for frame in _response_frames('resp-3', 'Done.'):
+        for frame in response_frames('resp-3', 'Done.'):
             ws.push(frame)
         with anyio.fail_after(READINESS_WAIT_TIMEOUT):
             await session.wait_for_reply()
@@ -180,7 +180,7 @@ async def test_a_held_back_follow_up_is_sent_if_something_joined_the_conversatio
     """
     ws = PushWebSocket()
     conn = connection_type(ws)  # type: ignore[arg-type]
-    task = asyncio.create_task(_drain(conn))
+    task = asyncio.create_task(drain(conn))
 
     def creates() -> int:
         return ws.sent_types().count('response.create')
@@ -190,24 +190,24 @@ async def test_a_held_back_follow_up_is_sent_if_something_joined_the_conversatio
     ws.push({'type': 'response.created', 'response': {'id': 'resp-1'}})
     arguments, item = _tool_call_frames('resp-1', 'call-1')
     ws.push(arguments)
-    await _settle()
+    await settle()
     await conn.send(ToolResult(tool_call_id='call-1', output='added'))
     ws.push({'type': 'response.done', 'response': {'id': 'resp-1', 'status': 'completed', 'output': [item]}})
-    await _settle()
+    await settle()
     assert creates() == 2  # "Add eggs", with the first call's follow-up held back behind it
 
     ws.push({'type': 'response.created', 'response': {'id': 'resp-2'}})
     arguments, item = _tool_call_frames('resp-2', 'call-2')
     ws.push(arguments)
-    await _settle()
+    await settle()
     await conn.send(ToolResult(tool_call_id='call-2', output='added'))
     ws.push({'type': 'response.done', 'response': {'id': 'resp-2', 'status': 'completed', 'output': [item]}})
-    await _settle()
+    await settle()
     assert creates() == 3  # the first follow-up, which the second result joined the conversation after
 
     # The second call's follow-up is now held back behind it, and that one has seen the second result.
     ws.push({'type': 'response.created', 'response': {'id': 'resp-3'}})
-    await _settle()
+    await settle()
     if new_input == 'spoken_turn':
         ws.push({'type': 'input_audio_buffer.committed', 'item_id': 'item_u1', 'previous_item_id': None})
     elif new_input == 'text_context':
@@ -215,7 +215,7 @@ async def test_a_held_back_follow_up_is_sent_if_something_joined_the_conversatio
     elif new_input == 'create_response':
         await conn.send(CreateResponse())
     ws.push({'type': 'response.done', 'response': {'id': 'resp-3', 'status': 'completed', 'output': []}})
-    await _settle()
+    await settle()
     # Eleven Realtime lets the response that starts meanwhile answer the held-back request (its `_answer_held_request`),
     # so by the time the new input joins, nothing is held back: only a request the caller makes is sent.
     held_back_until_done = connection_type is not ElevenLabsRealtimeConnection or new_input == 'create_response'
@@ -233,15 +233,15 @@ async def test_an_explicit_response_request_is_sent_when_nothing_is_new_in_the_c
     """`create_response()` behind an active response goes out even with nothing new, e.g. to ask for a greeting."""
     ws = PushWebSocket()
     conn = connection_type(ws)  # type: ignore[arg-type]
-    task = asyncio.create_task(_drain(conn))
+    task = asyncio.create_task(drain(conn))
 
     await conn.send(CreateResponse())
     ws.push({'type': 'response.created', 'response': {'id': 'resp-1'}})
-    await _settle()
+    await settle()
     await conn.send(CreateResponse())  # nothing joined the conversation since the first one
     assert ws.sent_types().count('response.create') == 1
     ws.push({'type': 'response.done', 'response': {'id': 'resp-1', 'status': 'completed', 'output': []}})
-    await _settle()
+    await settle()
     assert ws.sent_types().count('response.create') == 2
 
     task.cancel()
