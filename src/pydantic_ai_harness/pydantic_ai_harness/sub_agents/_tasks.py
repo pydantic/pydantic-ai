@@ -614,10 +614,10 @@ class DelegationTasks:
 
     async def _drain(self) -> None:
         """Cancel running workers and wait for all of them at once, then save the children changed since saved."""
-        for task_id, worker in self._workers.items():
+        for task_id in self._workers:
             # A worker whose run ended is saving its record, which a cancellation would cut short.
             if self.records[task_id].status == 'running':
-                worker.cancel()
+                self._stop(task_id)
         # Only these, so a worker whose error already reached its caller isn't reported again.
         pending = {task_id: worker for task_id, worker in self._workers.items() if not worker.done()}
         if pending:
