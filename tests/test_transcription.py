@@ -1280,10 +1280,11 @@ async def test_instrumentation_strips_webhook_secrets_across_models(capfire: Cap
     await transcriber.transcribe(AUDIO)
 
     span = capfire.exporter.exported_spans_as_dict()[0]
-    recorded = span['attributes'].get('model_request_parameters', '')
-    assert 'super-secret' not in str(recorded)
-    assert 'hook.example' not in str(recorded)
-    assert 'X-Secret' not in str(recorded)
+    recorded = str(span['attributes']['transcription_settings'])
+    assert 'en' in recorded
+    assert 'super-secret' not in recorded
+    assert 'hook.example' not in recorded
+    assert 'X-Secret' not in recorded
 
 
 @requires_openai

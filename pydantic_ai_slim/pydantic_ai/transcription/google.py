@@ -25,6 +25,8 @@ from .result import TranscriptionResult
 from .settings import TranscriptionSettings
 
 try:
+    import google.auth
+    from google.auth.credentials import Credentials
     from google.auth.transport.requests import Request as GoogleAuthRequest
 except ImportError as _import_error:
     raise ImportError(
@@ -103,6 +105,7 @@ class GoogleTranscriptionModel(TranscriptionModel):
     _model_name: GoogleTranscriptionModelName = field(repr=False)
     _provider: GoogleCloudProvider = field(repr=False)
     _http_client: AsyncHTTPClient = field(repr=False)
+    _adc_credentials: Credentials | None = field(default=None, init=False, repr=False)
 
     def __init__(
         self,
@@ -297,16 +300,20 @@ class GoogleTranscriptionModel(TranscriptionModel):
 
     async def _auth_headers(self, settings: GoogleTranscriptionSettings) -> dict[str, str]:
         headers: dict[str, str] = {}
-        credentials = self._provider.credentials
-        if credentials is not None:
-            if not credentials.valid or not credentials.token:
-                await anyio.to_thread.run_sync(
-                    credentials.refresh,  # pyright: ignore[reportUnknownMemberType,reportUnknownArgumentType]
-                    GoogleAuthRequest(),
-                )
-            headers['Authorization'] = f'Bearer {credentials.token}'
         if extra_headers := settings.get('extra_headers'):
             headers.update(extra_headers)
+        if any(key.lower() == 'authorization' for key in headers):
+            return headers
+        credentials: Credentials | None = self._provider.credentials or self._adc_credentials
+        if credentials is None:
+            credentials = await anyio.to_thread.run_sync(_default_google_credentials)
+            self._adc_credentials = credentials
+        if not credentials.valid or not credentials.token:
+            await anyio.to_thread.run_sync(
+                credentials.refresh,  # pyright: ignore[reportUnknownMemberType,reportUnknownArgumentType]
+                GoogleAuthRequest(),
+            )
+        headers['Authorization'] = f'Bearer {credentials.token}'
         return headers
 
     async def _request_json(
@@ -376,6 +383,14 @@ class GoogleTranscriptionModel(TranscriptionModel):
             provider_response_id=response_id,
             provider_details=provider_details or None,
         )
+
+
+def _default_google_credentials() -> Credentials:
+    result = cast(
+        tuple[Credentials, str | None],
+        google.auth.default(scopes=['https://www.googleapis.com/auth/cloud-platform']),  # pyright: ignore[reportUnknownMemberType]
+    )
+    return result[0]
 
 
 def _extract_batch_transcript(completed: dict[str, Any], model_name: str) -> dict[str, Any]:

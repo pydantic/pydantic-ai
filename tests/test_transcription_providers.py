@@ -624,6 +624,7 @@ async def test_deepgram_transcription_url_binary_query_params_and_errors():
             deepgram_paragraphs=True,
             deepgram_multichannel=True,
             deepgram_redact=['pii'],
+            deepgram_redact_usage=True,
             deepgram_mip_opt_out=True,
             deepgram_encoding='linear16',
             deepgram_sample_rate=16000,
@@ -634,6 +635,20 @@ async def test_deepgram_transcription_url_binary_query_params_and_errors():
     assert json.loads(requests[0].content) == {'url': 'https://example.com/call.wav', 'custom': 'val'}
     q = str(requests[0].url.query)
     assert 'language=multi' in q and 'language_hint=en' in q and 'keyterm=Pydantic' in q and 'utterances=true' in q
+    assert 'redact_usage=true' in q
+
+    # Self-hosted Deepgram defaults `supports_url_passthrough=False` (downloads locally instead of forwarding URL)
+    sh_requests: list[httpx2.Request] = []
+    sh_provider = DeepgramProvider(
+        api_key='dg-test',
+        base_url='http://deepgram.internal:8080',
+        http_client=_httpx2_client(lambda req: httpx2.Response(200, json=dg_response), sh_requests),
+    )
+    sh_model = DeepgramTranscriptionModel('nova-3', provider=sh_provider)
+    assert sh_model.profile.get('supports_url_passthrough') is False
+    sh_opt_in = DeepgramTranscriptionModel('nova-3', provider=sh_provider, profile={'supports_url_passthrough': True})
+    await sh_opt_in.transcribe(AudioUrl('https://example.com/call.wav'))
+    assert json.loads(sh_requests[0].content) == {'url': 'https://example.com/call.wav'}
     assert res.text == 'Hello world.\nSecond channel.'
     assert res.language == 'en'
     assert res.provider_response_id == 'dg_req_1'
@@ -913,20 +928,41 @@ async def test_assemblyai_error_and_timeout_paths(monkeypatch: pytest.MonkeyPatc
             AudioUrl('https://example.com/a.mp3'), settings={'timeout': 0.0}
         )
 
-    # Late response arriving after deadline raises ModelTimeoutError even if `completed`
+    # Late response arriving after deadline raises ModelTimeoutError even if `completed`,
+    # while still honoring `assemblyai_delete_after_transcribe=True`.
     ticks = iter([100.0, 100.5, 102.0])
+    late_requests: list[httpx2.Request] = []
     late_provider = AssemblyAIProvider(
         api_key='k',
         http_client=_httpx2_client(
-            lambda req: httpx2.Response(200, json={'id': 'tr_late', 'status': 'completed', 'text': 'late'}), []
+            lambda req: httpx2.Response(200, json={'id': 'tr_late', 'status': 'completed', 'text': 'late'}),
+            late_requests,
         ),
     )
     with monkeypatch.context() as mp:
         mp.setattr('pydantic_ai.transcription.assemblyai.time.monotonic', lambda: next(ticks, 102.0))
         with pytest.raises(ModelTimeoutError, match='tr_late'):
             await AssemblyAITranscriptionModel('universal-2', provider=late_provider).transcribe(
-                AudioUrl('https://example.com/a.mp3'), settings={'timeout': 1.0}
+                AudioUrl('https://example.com/a.mp3'),
+                settings=AssemblyAITranscriptionSettings(timeout=1.0, assemblyai_delete_after_transcribe=True),
             )
+    assert any(r.method == 'DELETE' and r.url.path == '/v2/transcript/tr_late' for r in late_requests)
+
+    ticks_no_del = iter([100.0, 100.5, 102.0])
+    with monkeypatch.context() as mp:
+        mp.setattr('pydantic_ai.transcription.assemblyai.time.monotonic', lambda: next(ticks_no_del, 102.0))
+        with pytest.raises(ModelTimeoutError, match='tr_late'):
+            await AssemblyAITranscriptionModel('universal-2', provider=late_provider).transcribe(
+                AudioUrl('https://example.com/a.mp3'),
+                settings=AssemblyAITranscriptionSettings(timeout=1.0),
+            )
+
+    # `assemblyai_delete_after_transcribe=True` is rejected with `UploadedFile` so pre-existing uploads aren't wiped
+    with pytest.raises(UserError, match='assemblyai_delete_after_transcribe'):
+        await AssemblyAITranscriptionModel('universal-2', provider=late_provider).transcribe(
+            UploadedFile(file_id='https://cdn.assemblyai.com/upload/pre', provider_name='assemblyai'),
+            settings=AssemblyAITranscriptionSettings(assemblyai_delete_after_transcribe=True),
+        )
 
     # Path-traversal / non-opaque transcript_id rejected in get_transcript and delete_transcript
     aai_model = AssemblyAITranscriptionModel('universal-2', provider=err_provider)
@@ -955,7 +991,10 @@ async def test_assemblyai_error_and_timeout_paths(monkeypatch: pytest.MonkeyPatc
     )
     await wh_transcriber.transcribe(
         AudioUrl('https://example.com/a.mp3'),
-        settings=AssemblyAITranscriptionSettings(assemblyai_webhook_url='https://other.example/hook'),
+        settings=AssemblyAITranscriptionSettings(
+            assemblyai_webhook_url='https://other.example/hook',
+            assemblyai_webhook_auth_header_name='X-Other-Header',
+        ),
     )
     wh_body = json.loads(captured_wh[0].content)
     assert wh_body['webhook_url'] == 'https://other.example/hook'
@@ -1340,7 +1379,11 @@ async def test_google_cloud_validation_errors_and_edge_cases(monkeypatch: pytest
     no_cred_client = GoogleGenAIClient(vertexai=True, api_key='express-key')
     no_cred_client._api_client.project = 'p'  # pyright: ignore[reportPrivateUsage]
     no_cred_provider = GoogleCloudProvider(client=no_cred_client)
-    no_ts_google = await GoogleTranscriptionModel(
+    adc_creds = MagicMock(spec=GoogleCredentials)
+    adc_creds.valid = True
+    adc_creds.token = 'adc-tok'
+    adc_requests: list[httpx2.Request] = []
+    adc_model = GoogleTranscriptionModel(
         'chirp_3',
         provider=no_cred_provider,
         http_client=_httpx2_client(
@@ -1360,11 +1403,30 @@ async def test_google_cloud_validation_errors_and_edge_cases(monkeypatch: pytest
                     'metadata': {'totalBilledDuration': '0s'},
                 },
             ),
-            [],
+            adc_requests,
         ),
-    ).transcribe(AUDIO, settings=GoogleTranscriptionSettings(google_location='us', timestamps=False))
+    )
+
+    def _fake_adc(scopes: list[str] | None = None) -> tuple[Any, str]:
+        return adc_creds, 'p'
+
+    with monkeypatch.context() as mp:
+        mp.setattr('pydantic_ai.transcription.google.google.auth.default', _fake_adc)
+        no_ts_google = await adc_model.transcribe(
+            AUDIO, settings=GoogleTranscriptionSettings(google_location='us', timestamps=False)
+        )
+    assert adc_requests[0].headers['authorization'] == 'Bearer adc-tok'
     assert no_ts_google.usage == RequestUsage()
     assert no_ts_google.timestamps == []
+
+    # Explicit Authorization header bypasses ADC lookup
+    await adc_model.transcribe(
+        AUDIO,
+        settings=GoogleTranscriptionSettings(
+            google_location='us', extra_headers={'Authorization': 'Bearer custom-hdr'}
+        ),
+    )
+    assert adc_requests[1].headers['authorization'] == 'Bearer custom-hdr'
 
     # Batch with metadata inside file entry
     file_meta_op = _httpx2_client(

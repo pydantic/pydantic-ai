@@ -97,13 +97,13 @@ def merge_transcription_settings(
     # `extra_query` included, rather than being merged key by key. Matches `merge_model_settings`.
     if base and overrides:
         merged: dict[str, object] = {**base, **overrides}
-        # Bind webhook auth headers to the webhook URL they were configured alongside: overriding only
-        # `assemblyai_webhook_url` to a different destination must not send inherited credentials there.
+        # Bind webhook auth headers to the webhook URL they were configured alongside: overriding
+        # `assemblyai_webhook_url` to a different destination without explicitly supplying a new
+        # `assemblyai_webhook_auth_header_value` must not send inherited credentials there.
         if (
             'assemblyai_webhook_url' in overrides
             and overrides.get('assemblyai_webhook_url') != base.get('assemblyai_webhook_url')
             and 'assemblyai_webhook_auth_header_value' not in overrides
-            and 'assemblyai_webhook_auth_header_name' not in overrides
         ):
             merged.pop('assemblyai_webhook_auth_header_name', None)
             merged.pop('assemblyai_webhook_auth_header_value', None)

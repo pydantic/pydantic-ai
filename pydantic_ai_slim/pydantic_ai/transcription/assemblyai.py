@@ -220,6 +220,11 @@ class AssemblyAITranscriptionModel(TranscriptionModel):
     ) -> TranscriptionResult:
         """Submit and poll an AssemblyAI transcription job until completion."""
         typed_settings = cast(AssemblyAITranscriptionSettings, self.prepare_transcribe(audio, settings))
+        if typed_settings.get('assemblyai_delete_after_transcribe') and isinstance(audio, UploadedFile):
+            raise UserError(
+                'Cannot combine `assemblyai_delete_after_transcribe=True` with `UploadedFile`, because deleting an '
+                'AssemblyAI transcript also deletes its referenced upload; call `delete_transcript()` explicitly.'
+            )
         timeout = typed_settings.get('timeout')
         deadline = time.monotonic() + timeout if timeout is not None else None
         transcript_id = await self.submit(audio, settings=typed_settings)
@@ -240,12 +245,14 @@ class AssemblyAITranscriptionModel(TranscriptionModel):
         while True:
             remaining = _remaining_timeout(deadline, self.model_name, f'AssemblyAI transcript {transcript_id!r}')
             payload = await self.get_transcript(transcript_id, extra_headers=extra_headers, timeout=remaining)
+            status = payload.get('status')
             if deadline is not None and time.monotonic() >= deadline:
+                if status == 'completed' and settings.get('assemblyai_delete_after_transcribe'):
+                    await self.delete_transcript(transcript_id, extra_headers=extra_headers)
                 raise ModelTimeoutError(
                     model_name=self.model_name,
                     message=f'Timed out waiting for AssemblyAI transcript {transcript_id!r}',
                 )
-            status = payload.get('status')
             if status == 'completed':
                 return payload
             if status == 'error':

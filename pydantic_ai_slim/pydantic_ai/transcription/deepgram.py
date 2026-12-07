@@ -51,6 +51,7 @@ _DEEPGRAM_NON_CONTENT_SETTINGS = frozenset(
         'deepgram_detect_language',
         'deepgram_multichannel',
         'deepgram_redact',
+        'deepgram_redact_usage',
         'deepgram_mip_opt_out',
         'deepgram_encoding',
         'deepgram_sample_rate',
@@ -83,6 +84,9 @@ class DeepgramTranscriptionSettings(TranscriptionSettings, total=False):
 
     deepgram_redact: list[str]
     """Redaction policies to apply (e.g. `['pci', 'pii', 'ssn']`)."""
+
+    deepgram_redact_usage: bool
+    """Redact user-supplied text query parameters (such as `keyterm` and `keywords`) from Deepgram usage logs."""
 
     deepgram_mip_opt_out: bool
     """Opt out of Deepgram's Model Improvement Program."""
@@ -135,9 +139,10 @@ class DeepgramTranscriptionModel(TranscriptionModel):
 
     def _default_profile(self) -> TranscriptionModelProfile:
         is_nova3 = self._model_name.startswith('nova-3')
+        is_cloud = httpx2.URL(self.base_url).host in {'api.deepgram.com', 'api.eu.deepgram.com'}
         return {
             'supports_multiple_languages': is_nova3,
-            'supports_url_passthrough': True,
+            'supports_url_passthrough': is_cloud,
             'supports_uploaded_files': False,
             'supports_diarization': True,
             'supports_timestamps': True,
@@ -226,7 +231,11 @@ class DeepgramTranscriptionModel(TranscriptionModel):
         settings: DeepgramTranscriptionSettings,
         headers: dict[str, str],
     ) -> tuple[dict[str, Any] | None, bytes | None]:
-        if isinstance(audio, (AudioUrl, VideoUrl)) and not audio.force_download:
+        if (
+            isinstance(audio, (AudioUrl, VideoUrl))
+            and not audio.force_download
+            and self.profile.get('supports_url_passthrough')
+        ):
             body: dict[str, Any] = {'url': audio.url}
             if isinstance(extra_body := settings.get('extra_body'), dict):
                 body.update(cast(dict[str, Any], extra_body))
@@ -321,6 +330,7 @@ def _append_provider_params(params: list[tuple[str, str]], settings: DeepgramTra
         ('deepgram_utterances', 'utterances'),
         ('deepgram_paragraphs', 'paragraphs'),
         ('deepgram_multichannel', 'multichannel'),
+        ('deepgram_redact_usage', 'redact_usage'),
         ('deepgram_mip_opt_out', 'mip_opt_out'),
     )
     params.extend(

@@ -686,6 +686,8 @@ filterwarnings = [
     # TODO: Drop once starlette moves to `anyio.from_thread.BlockingPortal`.
     # https://github.com/Kludex/starlette/issues/3497
     "ignore:The anyio.abc.BlockingPortal alias is deprecated:DeprecationWarning:starlette.testclient",
+    # `mistralai.client.audio` imports `jsonpath`, which probes `hasattr(ast, "Num")` on Python 3.13.
+    "ignore:ast\\.(Index|Num|Str|Bytes|NameConstant) is deprecated:DeprecationWarning",
 ]
 
 # https://coverage.readthedocs.io/en/latest/config.html#run
