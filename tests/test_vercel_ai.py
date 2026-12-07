@@ -45,6 +45,7 @@ from pydantic_ai.messages import (
     DocumentUrl,
     EnqueuedMessagesEvent,
     FilePart,
+    FinalResultEvent,
     FunctionToolCallEvent,
     FunctionToolResultEvent,
     ImageUrl,
@@ -16825,6 +16826,44 @@ async def test_a_response_that_does_not_complete_closes_its_tool_call(
         ),
     }
     assert actual == expected[status, sdk_version]
+
+
+async def test_a_failed_response_closes_its_output_tool_call():
+    """A failed response's output tool call is closed as the output tool it is, on SDK v6, as the run never runs it."""
+    origin = ModelResponseOrigin(run_id='run', run_step=1)
+    call = ToolCallPart(tool_name='final_result', args='{"city": "Paris"}', tool_call_id='call-1')
+
+    async def event_generator():
+        yield ModelResponseStartEvent(origin=origin, model_name='m', provider_name=None)
+        yield PartStartEvent(index=0, part=call)
+        yield FinalResultEvent(tool_name='final_result', tool_call_id='call-1')
+        yield ModelResponseEndEvent(
+            origin=origin, status='failed', response=ModelResponse(parts=[call]), error='RuntimeError: lost'
+        )
+
+    event_stream = VercelAIEventStream(sdk_version=6)
+    chunks = [
+        json.loads(event.removeprefix('data: '))
+        async for event in event_stream.encode_stream(event_stream.transform_stream(event_generator()))
+        if '[DONE]' not in event
+    ]
+    assert chunks == snapshot(
+        [
+            {'type': 'start'},
+            {'type': 'start-step'},
+            {'type': 'tool-input-start', 'toolCallId': 'call-1', 'toolName': 'final_result'},
+            {'type': 'tool-input-delta', 'toolCallId': 'call-1', 'inputTextDelta': '{"city": "Paris"}'},
+            {
+                'type': 'tool-input-error',
+                'toolCallId': 'call-1',
+                'toolName': 'final_result',
+                'input': {'city': 'Paris'},
+                'errorText': 'Tool execution was interrupted by an error.',
+            },
+            {'type': 'finish-step'},
+            {'type': 'finish'},
+        ]
+    )
 
 
 async def _call_tool_then_answer(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls | str]:
