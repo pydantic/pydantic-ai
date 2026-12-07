@@ -2483,6 +2483,9 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
     ) -> None:
         """Run the agent in a CLI chat interface.
 
+        With [Pax](../harness/pax.md) installed (`pydantic-ai-pax`), this opens Pax's terminal on the agent, unless
+        `message_history` is given; otherwise it opens the deprecated `clai` chat.
+
         Args:
             deps: The dependencies to pass to the agent.
             prog_name: The name of the program to use for the CLI. Defaults to 'pydantic-ai'.
@@ -2501,6 +2504,18 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
             await agent.to_cli()
         ```
         """
+        try:
+            from pydantic_ai_pax import chat
+        except ImportError:
+            chat = None
+        if chat is not None and message_history is None:
+            with self.override(
+                model=_utils.UNSET if model is None else model,
+                model_settings=_utils.UNSET if model_settings is None else model_settings,
+            ):
+                await chat(self, deps=deps, usage_limits=usage_limits, load_plugins=False)
+            return
+
         from rich.console import Console
 
         from pydantic_ai._cli import run_chat

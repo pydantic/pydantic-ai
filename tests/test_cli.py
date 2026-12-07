@@ -63,6 +63,12 @@ def blockbuster_excluded_modules() -> tuple[str, ...]:
 
 
 @pytest.fixture(autouse=True)
+def no_pax(monkeypatch: pytest.MonkeyPatch) -> None:
+    """`Agent.to_cli()` opens Pax when it is installed; these tests cover `clai`."""
+    monkeypatch.setitem(sys.modules, 'pydantic_ai_pax', None)
+
+
+@pytest.fixture(autouse=True)
 def reset_sniffio_cvar() -> Iterator[None]:
     # The anyio pytest plugin sets `current_async_library_cvar` to 'asyncio' at session
     # start and the value leaks into sync tests, causing `anyio.run` to refuse to start.
@@ -81,7 +87,7 @@ def test_cli_version(capfd: CaptureFixture[str]):
 def test_cli_exit_warns_deprecated(capfd: CaptureFixture[str], monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(sys, 'argv', ['clai', '--version'])
     with (
-        pytest.warns(PydanticAIDeprecationWarning, match='deprecated in favour of Pax'),
+        pytest.warns(PydanticAIDeprecationWarning, match=r'^`clai` .* `uv tool install pydantic-ai-pax` and run `pax`'),
         pytest.raises(SystemExit) as exc_info,
     ):
         cli_exit()
@@ -1986,3 +1992,26 @@ def test_auto_suggest_completes_a_slash_command():
 def test_auto_suggest_falls_back_to_history_for_a_non_command():
     """Text matching no slash command leaves the history suggestion in place — here, none."""
     assert CustomAutoSuggest(['/exit']).get_suggestion(Buffer(), Document('hello')) is None
+
+
+@pytest.mark.parametrize('model', [None, TestModel(custom_output_text='override')])
+async def test_agent_to_cli_opens_pax(monkeypatch: pytest.MonkeyPatch, model: TestModel | None):
+    outputs: list[str] = []
+
+    async def chat(agent: Agent[None, str], **kwargs: Any) -> None:
+        assert kwargs == {'deps': None, 'usage_limits': UsageLimits(request_limit=3), 'load_plugins': False}
+        outputs.append((await agent.run('hi')).output)
+
+    monkeypatch.setitem(sys.modules, 'pydantic_ai_pax', types.SimpleNamespace(chat=chat))
+    agent = Agent(TestModel(custom_output_text='own'))
+    await agent.to_cli(model=model, model_settings={'temperature': 0}, usage_limits=UsageLimits(request_limit=3))
+    assert outputs == ['own' if model is None else 'override']
+
+
+async def test_agent_to_cli_with_message_history_keeps_clai(mocker: MockerFixture, monkeypatch: pytest.MonkeyPatch):
+    pax_chat = mocker.AsyncMock()
+    monkeypatch.setitem(sys.modules, 'pydantic_ai_pax', types.SimpleNamespace(chat=pax_chat))
+    mock_run_chat = mocker.patch('pydantic_ai._cli.run_chat')
+    await Agent(TestModel()).to_cli(message_history=[])
+    mock_run_chat.assert_awaited_once()
+    pax_chat.assert_not_awaited()

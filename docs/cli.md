@@ -7,7 +7,7 @@ description: "Chat with LLMs from your terminal using clai, Pydantic AI's legacy
 Pydantic AI's legacy command line interface is `clai` (pronounced "clay"). You can use it to chat with various LLMs and quickly get answers, right from the command line, or spin up a uvicorn server to chat with your Pydantic AI agents from your browser.
 
 !!! warning "`clai` is deprecated in favour of Pax"
-    `clai` (and its `pai` alias) warns when it starts and will be removed in Pydantic AI v3. [Pax](harness/pax.md) (`uv tool install pydantic-ai-pax`) runs any Pydantic AI agent with `pax --agent module:agent`, and one prompt with `pax -p "..."`. [`Agent.to_cli()`](#custom-agents) and [`Agent.to_web()`](web.md) are not deprecated.
+    `clai` (and its `pai` alias) warns when it starts and will be removed in Pydantic AI v3. [Pax](harness/pax.md) (`uv tool install pydantic-ai-pax`) runs any Pydantic AI agent or [agent spec](agent-spec.md) file with `pax --agent module:agent` (`--web` for your browser), and one prompt with `pax -p "..."`. [`Agent.to_cli()`](#custom-agents), which opens Pax when it is installed, and [`Agent.to_web()`](web.md) are not deprecated.
 
 ## Installation
 
@@ -148,8 +148,9 @@ async def main():
 
 _(To run this example, ensure `asyncio` is imported and add `asyncio.run(main())`; no other changes are needed.)_
 
-Both run the same chat interface as `clai`, so an agent with tools shows each call as it runs and
-marks it done when the result arrives, exactly as described under [CLI Usage](#cli-usage).
+With [Pax](harness/pax.md) installed (`pydantic-ai-pax`), both open Pax's terminal on the agent, with no Pax plugins.
+Without it, or with `message_history`, they run the same chat interface as `clai`, so an agent with tools shows each
+call as it runs and marks it done when the result arrives, exactly as described under [CLI Usage](#cli-usage).
 
 ### Message History
 

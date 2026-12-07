@@ -44,7 +44,7 @@ uvicorn my_module:app --host 127.0.0.1 --port 7932
 ## From the CLI with `clai web` {#clai-web}
 
 The deprecated [`clai`](cli.md) CLI serves this same UI, with no Python file to write. It needs `clai`
-installed; see [its installation](cli.md#installation).
+installed; see [its installation](cli.md#installation). [Pax](harness/pax.md) replaces it: `pax --agent my_module:agent --web`.
 
 ```bash
 clai web -m {{ openai:medium }}
