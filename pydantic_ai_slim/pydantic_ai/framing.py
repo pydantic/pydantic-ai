@@ -21,20 +21,9 @@ from __future__ import annotations as _annotations
 
 from . import _framing
 from ._framing import DataTag, RegisteredTag, neutralize_tags, register_tag
-from ._history_data import HISTORY_AS_DATA_NOTE, render_history_as_data
 from .exceptions import UserError
 
-__all__ = (
-    'HISTORY_AS_DATA_NOTE',
-    'DataTag',
-    'RegisteredTag',
-    'close_tag',
-    'neutralize_tags',
-    'open_tag',
-    'register_tag',
-    'render_history_as_data',
-    'wrap',
-)
+__all__ = ('DataTag', 'RegisteredTag', 'close_tag', 'neutralize_tags', 'open_tag', 'register_tag', 'wrap')
 
 
 def _refuse_framework_tag(tag: str) -> None:
