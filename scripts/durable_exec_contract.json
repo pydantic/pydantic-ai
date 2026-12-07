@@ -8091,6 +8091,17 @@
         "pydantic_ai_slim/pydantic_ai/durable_exec/hatchet/_durability.py::HatchetDurability.wrap_run"
       ]
     },
+    "ToolManager.tools": {
+      "engines": [
+        "durable_exec"
+      ],
+      "kinds": [
+        "attribute_read"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::BaseDurabilityCapability.before_node_run"
+      ]
+    },
     "_parallel_execution_mode_ctx_var": {
       "engines": [
         "hatchet"

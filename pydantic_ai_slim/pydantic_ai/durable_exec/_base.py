@@ -1623,6 +1623,8 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
             not isinstance(node, CallToolsNode)
             or not self.in_durable_context
             or manager is None
+            # A run resumed with deferred tool results gets here before its tools are prepared for the step.
+            or manager.tools is None
             or manager.get_parallel_execution_mode() == 'sequential'
         ):
             return node
