@@ -247,12 +247,14 @@ class LivePrompt:
         self._editing = entry
 
     def _put_back(self, entry: QueuedPrompt) -> None:
-        """Return the prompt taken out to edit to its place, keeping the `ahead` order as if it were entered anew."""
-        index, queue, ahead = self._return_index(), self._submissions, self.commands.runs_ahead
-        if ahead(entry.text):
-            index = queue_index(list(queue)[:index], text=entry.text, runs_ahead=ahead)
-        elif input_kind(entry.text) == 'prompt':
-            while index < len(queue) and isinstance(item := queue[index], QueuedPrompt) and ahead(item.text):
+        """Return the prompt taken out to edit to its place in the queue, after any `/compact` queued meanwhile."""
+        index, queue = self._return_index(), self._submissions
+        if input_kind(entry.text) == 'prompt':
+            while (
+                index < len(queue)
+                and isinstance(item := queue[index], QueuedPrompt)
+                and self.commands.runs_ahead(item.text)
+            ):
                 index += 1
         queue.insert(index, entry)
         self._editing = None
@@ -301,10 +303,19 @@ class LivePrompt:
         self._enqueue(QueuedPrompt(value) if isinstance(value, str) else value)
 
     def rewrite(self, entry: QueuedPrompt, text: str) -> None:
-        """Replace a queued prompt's text, keeping its place, as Enter on a recalled one does."""
+        """Replace a queued prompt's text, as Enter on a recalled one does, keeping its place unless it now runs ahead or no longer does."""
+        requeue = entry is not self._editing and self._requeues(entry, text)
         entry.text = text
-        self.queue_changed()
-        self.paint()
+        if requeue:
+            self._discard(entry)
+            self._enqueue(entry)
+        else:
+            self.queue_changed()
+            self.paint()
+
+    def _requeues(self, entry: QueuedPrompt, text: str) -> bool:
+        """Whether rewriting `entry` to `text` changes whether it runs ahead, so it queues anew rather than in place."""
+        return self.commands.runs_ahead(entry.text) != self.commands.runs_ahead(text)
 
     def discard(self, entry: QueuedPrompt) -> None:
         """Drop a queued prompt, as clearing a recalled one before Enter does.
@@ -921,9 +932,13 @@ class LivePrompt:
                 self.queue_changed()
             return 'run now'
         if target is not None:
+            requeue = self._requeues(target, command)
             target.text, target.recorded = command, recorded
-            self._put_back(target)
-            self.queue_changed()
+            if requeue:
+                self._enqueue(target)
+            else:
+                self._put_back(target)
+                self.queue_changed()
             return 'edited queued'
         route = 'queued' if self.interrupts.active else 'submitted'
         self._enqueue(QueuedPrompt(command, recorded=recorded))

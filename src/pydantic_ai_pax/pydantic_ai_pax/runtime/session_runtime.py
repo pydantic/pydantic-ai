@@ -1001,7 +1001,10 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         return [QueuedInput(id=entry.id, text=entry.text) for entry in self._queued_prompts()]
 
     def edit_queued(self, input_id: str, text: str) -> None:
-        """Rewrite a waiting input in place, as Enter on a recalled queued prompt does; blank text is refused."""
+        """Rewrite a waiting input, as Enter on a recalled queued prompt does; blank text is refused.
+
+        It keeps its place, unless the rewrite changes whether it runs ahead (see `Command.ahead`): then it queues anew.
+        """
         text = expand_bare_command(text.strip())
         if not text:
             raise ValueError('Type a prompt or a /command.')
@@ -1009,7 +1012,11 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         if self.editor is not None:
             self.editor.rewrite(entry, text)  # which tells `host.live` through its `queue_changed`
         else:
+            requeue = self.commands.runs_ahead(entry.text) != self.commands.runs_ahead(text)
             entry.text = text
+            if requeue:
+                self._inbox.remove(entry)
+                self._inbox.put(entry, runs_ahead=self.commands.runs_ahead)
             self.live_session.changed()
 
     def remove_queued(self, input_id: str) -> None:
