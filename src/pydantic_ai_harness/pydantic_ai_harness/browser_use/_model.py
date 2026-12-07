@@ -287,8 +287,8 @@ def resolve_chat_model(llm: BaseChatModel | Model | KnownModelName | str | None)
     """A browser-use chat model from whatever the user configured.
 
     A browser-use `BaseChatModel` passes through; a Pydantic AI `Model` or a
-    model name string is wrapped in `PydanticAIChatModel`; `None` stays `None`
-    (browser-use's own default model selection).
+    model name string is wrapped in `PydanticAIChatModel`; `None` stays `None`, so the
+    caller picks the default.
     """
     if llm is None or isinstance(llm, BaseChatModel):
         return llm

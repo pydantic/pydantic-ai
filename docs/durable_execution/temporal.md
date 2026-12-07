@@ -316,7 +316,7 @@ become activities of the same agent. Any `SubAgents` with `include_self=True` do
 model across. Without `include_self`, delegations run in a tool activity, where the parent run's model is
 unavailable, so each delegate needs a model of its own or a `models` option. Sub-agents read from
 `agent_folders` are not supported: reading the folders at run start adds a toolset at run time, which Temporal
-refuses, so pass `SubAgents(include_self=True, agent_folders=None)` when you compose `SubAgents` yourself.
+refuses, so leave `agent_folders` unset when you compose `SubAgents` yourself.
 
 #### Command timeouts {#harness-command-timeouts}
 
