@@ -641,6 +641,16 @@ async def test_process_history_sees_reevaluated_dynamic_system_prompts() -> None
     assert model.messages is not None
     assert 'Fresh system prompt.' not in str(model.messages)
 
+    # A processor reading `ctx.messages` rather than its argument sees the re-evaluated prompt too.
+    from_ctx: list[str] = []
+
+    def read_ctx(ctx: RunContext[None], messages: list[ModelMessage]) -> list[ModelMessage]:
+        from_ctx.append(str(ctx.messages[0].parts))
+        return messages
+
+    await _drain(agent, _RecordingModel(), capabilities=[ProcessHistory(read_ctx)], message_history=seeded)
+    assert 'secret-99' in from_ctx[0]
+
 
 async def test_process_history_skipped_without_seeded_history() -> None:
     """With nothing to seed, there's nothing for the processors to transform."""
@@ -1195,6 +1205,32 @@ async def test_on_run_error_recovers_connect_failure() -> None:
 
     assert session.result is not None
     assert session.result.output == 'recovered before connecting'
+
+
+async def test_session_recovered_after_processing_keeps_the_processed_seed() -> None:
+    """A session recovered from a failed connect records the processed seed, not what the processors removed."""
+
+    class _FailingConnectModel(_RecordingModel):
+        @asynccontextmanager
+        async def connect(
+            self,
+            *,
+            messages: Sequence[ModelMessage],
+            model_settings: RealtimeModelSettings | None,
+            model_request_parameters: ModelRequestParameters,
+        ) -> AsyncGenerator[RealtimeConnection]:
+            raise RuntimeError('connect failed')
+            yield  # pragma: no cover
+
+    class RecoveryCapability(AbstractCapability[None]):
+        async def on_run_error(self, ctx: RunContext[None], *, error: BaseException) -> AgentRunResult[str]:
+            return AgentRunResult(output='recovered')
+
+    agent = Agent(capabilities=[ProcessHistory(_redact_secret), RecoveryCapability()], deps_type=type(None))
+    async with agent.realtime(_FailingConnectModel(), message_history=_SECRET_HISTORY).session() as session:
+        pass
+
+    assert session.all_messages() == [_REDACTED, _SECRET_HISTORY[1]]
 
 
 async def test_on_run_error_recovers_toolset_enter_failure() -> None:
@@ -2437,17 +2473,6 @@ def _unchanged(messages: list[ModelMessage]) -> list[ModelMessage]:
     return messages  # pragma: no cover
 
 
-async def test_process_history_hook_warns() -> None:
-    """A session doesn't process its history yet, so a history processor never runs."""
-    with pytest.warns(UserWarning) as record:
-        await _drain(
-            Agent[None, str](capabilities=[ProcessHistory(_unchanged)], deps_type=type(None)), _RecordingModel()
-        )
-    assert [str(warning.message) for warning in record] == [
-        _uncalled_hooks_warning('`ProcessHistory`', '`process_history`')
-    ]
-
-
 async def test_batching_warns_that_a_session_sends_no_model_requests() -> None:
     """A session sends no model requests, so `BatchModelRequests`' `get_wrapper_model` has nothing to wrap."""
     with pytest.warns(UserWarning) as record:
@@ -2506,6 +2531,7 @@ async def test_subclass_of_exempt_built_in_warns_for_its_own_hooks() -> None:
         pytest.param([], id='default-agent'),
         pytest.param([Instrumentation()], id='instrumentation'),
         pytest.param([_ToolHookCap()], id='supported-hooks'),
+        pytest.param([ProcessHistory(_unchanged)], id='process-history'),
         pytest.param([Hooks(before_tool_execute=_before_tool_execute)], id='hooks-supported'),
         pytest.param([PrefixTools(wrapped=_ToolHookCap(), prefix='x')], id='wrapper-supported'),
         pytest.param(

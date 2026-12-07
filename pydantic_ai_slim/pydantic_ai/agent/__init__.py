@@ -5058,7 +5058,9 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
                     tool_manager=resolved.tool_manager,
                     usage=resolved.run_context.usage,
                     usage_limits=usage_limits,
-                    message_history=message_history,
+                    # The run's own history, as `_run_cancelled` hands back: the processed seed once the history
+                    # processors have run, so a recovery after them never returns what they removed.
+                    message_history=list(resolved.run_context.messages),
                     conversation_id=resolved.conversation_id,
                     run_id=resolved.run_id,
                     metadata=resolved.run_context.metadata,
@@ -5846,6 +5848,9 @@ async def _process_realtime_seed(
     """
     if not seeded_history:
         return seeded_history
+    # The seed's dynamic system prompts were re-evaluated into a copy, so `ctx.messages` is brought up to date first,
+    # as a standard run's is before its processors run.
+    run_context.messages[:] = seeded_history
     processed = await run_capability.process_history(run_context, list(seeded_history))
     run_context.messages[:] = processed
     return list(processed)

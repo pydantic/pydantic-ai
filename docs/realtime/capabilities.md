@@ -216,7 +216,10 @@ with, so the processors also run, outside any run, when
 return, and again when the sideband session opens with the same history. Keep them deterministic: on
 [GPT-Live](openai.md), which takes its history when the offer starts the call, a sideband whose processed seed
 differs from the offer's raises [`UserError`][pydantic_ai.exceptions.UserError], so a processor that summarizes with a
-model or depends on the time can't be used there.
+model or depends on the time can't be used there. That check compares the conversation only: the seed's standing
+system prompt goes to GPT-Live as the session's instructions, so a processor that changes it differently for the
+offer and the sideband isn't caught. Since the offer starts the call, a redaction has to apply when the offer is
+answered, including one that depends on state a `before_run` hook sets, which signaling doesn't run.
 
 ## Deferred capability loading
 
