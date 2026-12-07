@@ -7,8 +7,8 @@ description: "Give a Pydantic AI agent a throwaway Chrome tab it drives with raw
 
 `CDPBrowser` gives an agent a Chrome tab driven with raw
 [Chrome DevTools Protocol](https://chromedevtools.github.io/devtools-protocol/) (CDP) commands, through one
-`browser_cdp` tool. Each run launches its own Chrome, with a throwaway profile unless you name one to keep, and
-closes it when the run ends.
+`browser_cdp` tool. Each run launches its own Chrome with a throwaway profile and closes it when the run ends, unless
+you name a profile to keep (see [Keeping a profile](#keeping-a-profile)).
 
 Raw CDP is a low-level API: a click is several commands, and extracting data means evaluating JavaScript. Models do
 best with it when they write code that calls `browser_cdp` in loops, so pair it with [Code Mode](code-mode.md). For
@@ -71,9 +71,7 @@ instructions on extracting data with `Runtime.evaluate`, and owns the Chrome pro
 
 `browser_cdp(method, params, wait_for_event, timeout)` sends one CDP command to the tab and returns its result.
 With `wait_for_event`, such as `'Page.loadEventFired'`, it waits for that event after the command and returns
-`{'result': ..., 'event': ...}`. The event must be of a domain `allowed_methods` has commands for, so by default no
-`Network` or `Fetch` event, which can carry cookies. `timeout` (30 seconds by default) bounds the command and the
-event together.
+`{'result': ..., 'event': ...}`. `timeout` (30 seconds by default) bounds the command and the event together.
 
 - Only the commands in `allowed_methods` can be sent; anything else is a retry naming the allowed ones. The
   defaults, `DEFAULT_ALLOWED_CDP_METHODS`, read and interact with the page through `Page`, `Runtime`, `DOM` and
@@ -195,9 +193,11 @@ A kept profile holds whatever the agent signed in to. Anyone who can read the di
 so keep it private to the user the agent runs as.
 
 Chrome runs with extensions turned off, since an extension's proxy setting would take precedence over the egress
-guard's, and each launch removes the access to the host's files, camera, microphone and other devices that sites
-hold in the profile. Tabs skip the service workers a
-site stored there, so their navigations go through the egress guard.
+guard's. Each launch removes the access sites hold in the profile to the host's files, camera, microphone and other
+devices, and their remembered approvals to open desktop apps; a linked sub-profile such as `Default` fails the run.
+Tabs skip the service workers sites stored there, so their navigations go through the egress guard. That needs the
+`Network` domain, whose events can carry cookies, so `wait_for_event` then takes only events of a domain
+`allowed_methods` has commands for.
 
 ## Two of them
 

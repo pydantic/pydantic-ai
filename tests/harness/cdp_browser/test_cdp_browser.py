@@ -133,10 +133,10 @@ class TestCDPBrowser:
                 'Fetch.enable',
                 'Page.enable',
                 'Page.addScriptToEvaluateOnNewDocument',
-                'Network.enable',
-                'Network.setBypassServiceWorker',
                 'Target.setAutoAttach',
                 'Runtime.runIfWaitingForDebugger',
+                'Page.navigate',
+                'Fetch.continueRequest',
             ]
         )
         assert [params for _, method, params in chrome.received if method == 'Browser.setDownloadBehavior'] == [
@@ -144,6 +144,8 @@ class TestCDPBrowser:
         ] * 2
         # Chrome exited when it was asked to, so there was no process group left to kill.
         assert chrome.killed_groups == []
+        # Only a kept profile has stored service workers to skip, which takes the `Network` domain.
+        assert not [method for _, method, _ in chrome.received if method.startswith('Network.')]
 
     async def test_launch_options_reach_chrome(self, chrome: FakeChrome):
         capability = CDPBrowser(headless=False, chrome_sandbox=False, chrome_path='/opt/chrome/chrome')
@@ -194,17 +196,21 @@ class TestCDPBrowser:
         )
         assert 'Page.navigate' not in commands(chrome, PAGE_SESSION)
 
-    async def test_only_events_of_allowed_domains_are_awaited(self, chrome: FakeChrome):
+    async def test_a_kept_profile_skips_service_workers_and_hides_network_events(
+        self, chrome: FakeChrome, tmp_path: Path
+    ):
         navigate = {'method': 'Page.navigate', 'params': {'url': 'https://example.com'}}
         agent = Agent(
             calls_then_reply({**navigate, 'wait_for_event': 'Network.requestWillBeSentExtraInfo'}),
-            capabilities=[CDPBrowser()],
+            capabilities=[CDPBrowser(user_data_dir=tmp_path / 'profile')],
         )
         result = await agent.run('go')
         assert tool_returns(result.all_messages()) == [
             'Network.requestWillBeSentExtraInfo is not allowed: wait only for events of DOM, Input, Page, Runtime'
         ]
-        assert 'Page.navigate' not in commands(chrome, PAGE_SESSION)
+        sent = [method for _, method, _ in chrome.received]
+        assert sent.index('Network.enable') < sent.index('Network.setBypassServiceWorker')
+        assert 'Page.navigate' not in sent
 
     async def test_allowed_methods_can_be_narrowed(self, chrome: FakeChrome):
         agent = Agent(
@@ -301,8 +307,6 @@ class TestCDPBrowser:
                 'Fetch.enable',
                 'Page.enable',
                 'Page.addScriptToEvaluateOnNewDocument',
-                'Network.enable',
-                'Network.setBypassServiceWorker',
                 'Target.setAutoAttach',
                 'Runtime.runIfWaitingForDebugger',
                 'Fetch.failRequest',
@@ -1204,31 +1208,35 @@ class TestCDPBrowserProfile:
     async def test_a_launch_drops_the_host_grants_the_profile_holds(self, chrome: FakeChrome, tmp_path: Path):
         profile = tmp_path / 'profile'
         kept: dict[str, object] = {'geolocation': {}}
-        granted = json.dumps(
-            {
-                'profile': {
-                    'content_settings': {'exceptions': {**kept, 'file_system_write_guard': {}, 'media_stream_mic': {}}}
-                }
-            }
-        )
+        exceptions: dict[str, object] = {**kept, 'file_system_write_guard': {}, 'media_stream_mic': {}}
+        approvals = {'allowed_origin_protocol_pairs': {'https://a.example': {'zoommtg': True}}}
         preferences = {
-            'Default': granted,
-            'Profile 1': json.dumps({'profile': {'content_settings': {'exceptions': kept}}}),
-            'Profile 2': '[]',
-            'Profile 3': '{',
+            'Default': json.dumps({'profile': {'content_settings': {'exceptions': exceptions}}}),
+            'Profile 1': json.dumps({'protocol_handler': approvals}),
+            'Profile 2': json.dumps({'profile': {'content_settings': {'exceptions': kept}}}),
+            'Profile 3': '[]',
+            'Profile 4': '{',
         }
-        for name, text in {**preferences, '../elsewhere': granted}.items():
+        for name, text in preferences.items():
             (profile / name).mkdir(parents=True)
             (profile / name / 'Preferences').write_text(text)
-        # A linked sub-profile is another profile's, so it is left as it is.
-        (profile / 'Linked').symlink_to(tmp_path / 'elsewhere')
         await Agent(calls_then_reply(), capabilities=[CDPBrowser(user_data_dir=profile)]).run('hi')
         assert json.loads((profile / 'Default' / 'Preferences').read_text()) == {
             'profile': {'content_settings': {'exceptions': kept}}
         }
-        for name in ('Profile 1', 'Profile 2', 'Profile 3'):
+        assert json.loads((profile / 'Profile 1' / 'Preferences').read_text()) == {'protocol_handler': {}}
+        for name in ('Profile 2', 'Profile 3', 'Profile 4'):
             assert (profile / name / 'Preferences').read_text() == preferences[name]
-        assert (tmp_path / 'elsewhere' / 'Preferences').read_text() == granted
+
+    async def test_a_linked_sub_profile_is_refused(self, chrome: FakeChrome, tmp_path: Path):
+        """Chrome would load it, but its permissions are another profile's, so they cannot be cleared."""
+        (tmp_path / 'elsewhere').mkdir()
+        (tmp_path / 'elsewhere' / 'Preferences').write_text('{}')
+        (tmp_path / 'profile').mkdir(mode=0o700)
+        (tmp_path / 'profile' / 'Default').symlink_to(tmp_path / 'elsewhere')
+        with pytest.raises(RuntimeError, match=r'Default in .* is a link'):
+            await Agent(calls_then_reply(), capabilities=[CDPBrowser(user_data_dir=tmp_path / 'profile')]).run('hi')
+        assert chrome.launches == []
 
     async def test_a_missing_profile_directory_is_created_for_its_owner_only(self, chrome: FakeChrome, tmp_path: Path):
         profile = tmp_path / 'new' / 'profile'

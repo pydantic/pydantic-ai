@@ -300,24 +300,29 @@ async def check_own_browser(client: CDPClient, process: Process) -> None:
 
 
 def drop_host_grants(profile: Path) -> None:
-    """Remove the `HOST_GRANTS` a kept profile holds, so a site reaches the host's files or devices only by asking again.
+    """Remove the `HOST_GRANTS` and remembered external-app approvals a kept profile holds, so a site asks again.
 
-    A linked sub-profile is skipped: it is another profile's, outside `profile`.
+    A linked sub-profile is refused: Chrome would load it, but it is another profile's, not this one's to change.
     """
     for path in profile.glob('*/Preferences'):
-        if path.parent.is_symlink():
-            continue
+        if path.is_symlink() or path.parent.is_symlink():
+            raise RuntimeError(
+                f'{path.parent.name} in {profile} is a link, so CDPBrowser cannot clear its site permissions: '
+                'replace it with a directory, or use another user_data_dir.'
+            )
         with suppress(OSError, ValueError):
             prefs: object = json.loads(path.read_text(encoding='utf-8'))
-            exceptions = prefs
-            for key in ('profile', 'content_settings', 'exceptions'):
-                exceptions = exceptions.get(key) if is_str_keyed_dict(exceptions) else None
-            if not is_str_keyed_dict(exceptions):
-                continue
-            if grants := [key for key in exceptions if key.startswith(HOST_GRANTS)]:
-                for key in grants:
-                    del exceptions[key]
+            grants = dict_at(prefs, 'profile', 'content_settings', 'exceptions')
+            dropped = [grants.pop(key) for key in [key for key in grants if key.startswith(HOST_GRANTS)]]
+            if dropped or dict_at(prefs, 'protocol_handler').pop('allowed_origin_protocol_pairs', None) is not None:
                 write_replacing(path, json.dumps(prefs))
+
+
+def dict_at(value: object, *keys: str) -> dict[str, object]:
+    """The dict at `keys` in nested JSON, or an empty one when there is none."""
+    for key in keys:
+        value = value.get(key) if is_str_keyed_dict(value) else None
+    return value if is_str_keyed_dict(value) else {}
 
 
 def write_replacing(path: Path, text: str) -> None:
