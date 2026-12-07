@@ -25,7 +25,10 @@ from pathlib import Path
 from typing import Any, Self
 
 from pydantic_ai.capabilities import AbstractCapability, AgentCapability, LocalWorkspace, WrapperCapability
+from pydantic_ai.capabilities.combined import CombinedCapability
 from pydantic_ai.messages import Authority
+from pydantic_ai.tools import RunContext
+from pydantic_ai.workspaces import WorkspaceBackend, WorkspaceRef
 from pydantic_ai_pax.config import TrustLevel
 from pydantic_ai_pax.config.project_settings import PROJECT_FILES, repository_directories
 from pydantic_ai_pax.config.settings_store import SettingsStore
@@ -106,6 +109,43 @@ def needs_folder_trust(capabilities: Sequence[AgentCapability[Any]], launch_dire
     return not local or any(_is_pax_pick(workspace, launch_directory) for _, workspace in local)
 
 
+@dataclass
+class _YieldsToEarlier(WrapperCapability[Any]):
+    """A lowered copy of the agent's own `LocalWorkspace`, which doesn't take the run from a workspace listed before it.
+
+    Core asks the capabilities a run adds before the agent's, so a copy added to the run would otherwise win over a
+    sandbox the agent lists ahead of its `LocalWorkspace`, moving the run out of it.
+    """
+
+    earlier: tuple[AbstractCapability[Any], ...] = ()
+
+    def get_workspace(self, ctx: RunContext[Any], *, ref: WorkspaceRef | None) -> WorkspaceBackend | None:
+        if any(capability.get_workspace(ctx, ref=ref) is not None for capability in self.earlier):
+            return None
+        return super().get_workspace(ctx, ref=ref)
+
+
+def trust_folder(capabilities: Sequence[AgentCapability[Any]], session_folder: Path) -> Path:
+    """The folder the trust decision is about: the one Pax picked for the agent's workspace, else the session's.
+
+    `LocalWorkspace('.')` stays where `--agent` was imported when `--worktree` or `--resume` moves the session, and the
+    answer is about the workspace it lowers, so it is kept for that folder.
+    """
+    picked = folder_pax_picked(session_folder)
+    if any(_is_pax_pick(workspace, picked) for _, workspace in _local_workspaces(capabilities)):
+        return picked
+    return session_folder
+
+
+def _supplies_workspace_itself(capability: AbstractCapability[Any]) -> bool:
+    """Whether `capability`, not only a capability inside it, supplies a workspace the run could start in."""
+    if capability.defer_loading:
+        return False
+    if isinstance(capability, CombinedCapability | WrapperCapability):
+        return type(capability).get_workspace not in (CombinedCapability.get_workspace, WrapperCapability.get_workspace)
+    return capability._has_get_workspace  # pyright: ignore[reportPrivateUsage]
+
+
 def lowered_folder_workspaces(
     capabilities: Sequence[AgentCapability[Any]], launch_directory: Path, authority: Authority
 ) -> list[AbstractCapability[Any]]:
@@ -113,15 +153,24 @@ def lowered_folder_workspaces(
 
     The copies keep their `id`, so adding them to a run replaces the agent's own: answering "No" reaches a workspace
     the agent supplies, as it does Pax's. It only lowers: nothing for `'operator'`, and a workspace the agent chose
-    keeps what it declared.
+    keeps what it declared. A copy gives way to a workspace the agent lists before it, so the run stays where the agent
+    put it.
     """
     if authority == 'operator':
         return []
-    return [
-        _rebuilt(registered, workspace, replace(workspace, authority=authority))
-        for registered, workspace in _local_workspaces(capabilities)
-        if _is_pax_pick(workspace, launch_directory)
-    ]
+    registered: list[AbstractCapability[Any]] = []
+    for capability in capabilities:
+        if isinstance(capability, AbstractCapability):
+            capability.apply(registered.append)  # pyright: ignore[reportUnknownMemberType]
+    lowered: list[AbstractCapability[Any]] = []
+    for original, workspace in _local_workspaces(capabilities):
+        if not _is_pax_pick(workspace, launch_directory):
+            continue
+        before = registered[: registered.index(original)] if original in registered else []
+        earlier = tuple(capability for capability in before if _supplies_workspace_itself(capability))
+        copy = _rebuilt(original, workspace, replace(workspace, authority=authority))
+        lowered.append(_YieldsToEarlier(copy, earlier=earlier) if earlier else copy)
+    return lowered
 
 
 def _rebuilt(

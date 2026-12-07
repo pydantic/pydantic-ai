@@ -134,7 +134,7 @@ from pydantic_ai_pax.runtime.sessions import Sessions
 from pydantic_ai_pax.runtime.speculation import Speculation
 from pydantic_ai_pax.runtime.strict_schemas import NON_STRICT_SCHEMAS
 from pydantic_ai_pax.runtime.tasks import Tasks, question_row, resume_prompt
-from pydantic_ai_pax.runtime.workspace_trust import WorkspaceTrust, folder_pax_picked, needs_folder_trust
+from pydantic_ai_pax.runtime.workspace_trust import WorkspaceTrust, folder_pax_picked, needs_folder_trust, trust_folder
 from pydantic_ai_pax.ui import telemetry
 from pydantic_ai_pax.ui.menus.dialogs import run_settings_menu
 from pydantic_ai_pax.ui.menus.fork import fork_conversation
@@ -292,7 +292,9 @@ def _attach_trust(
     session.resolve_trust = process.resolve_trust
     if not needs_folder_trust(agent_capabilities(session.agent) or (), folder_pax_picked(Path(session.workspace))):
         return
-    session.trust = process.trust_for(Path(session.workspace), initial=trust)
+    session.trust = process.trust_for(
+        trust_folder(agent_capabilities(session.agent) or (), Path(session.workspace)), initial=trust
+    )
     status.trust = lambda: None if session.trust is None else session.trust.level
     commands.register(
         Command(
@@ -307,7 +309,8 @@ def _attach_trust(
 async def _trust_command(session: Session[DepsT, OutputT], process: ClaiProcess[DepsT], args: list[str]) -> str:
     """`/trust` for `session`, which `_attach_trust` registers it on only when it gave the session a trust decision."""
     assert session.trust is not None, '`/trust` exists only on sessions that have a trust decision'
-    return await process.run_trust_command(session.trust, Path(session.workspace), args)
+    folder = trust_folder(agent_capabilities(session.agent) or (), Path(session.workspace))
+    return await process.run_trust_command(session.trust, folder, args)
 
 
 def create_shell(

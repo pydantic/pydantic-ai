@@ -30,10 +30,10 @@ from pydantic_ai_pax.plugins.loader import SessionPlugins
 from pydantic_ai_pax.runtime.imported_sessions import ImportSource
 from pydantic_ai_pax.runtime.launch import launch_session_id
 from pydantic_ai_pax.runtime.reloading import reload_clai
-from pydantic_ai_pax.runtime.session import StockAgent
+from pydantic_ai_pax.runtime.session import StockAgent, agent_capabilities
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
 from pydantic_ai_pax.runtime.stock_agent import open_configured_stock_agent
-from pydantic_ai_pax.runtime.workspace_trust import display_path, prompt_detail
+from pydantic_ai_pax.runtime.workspace_trust import display_path, prompt_detail, trust_folder
 from pydantic_ai_pax.runtime.worktrees import Worktree
 from pydantic_ai_pax.ui.prompt.prompt_transcript import TranscriptBuffer
 from pydantic_ai_pax.ui.prompt.terminal import Terminal
@@ -358,7 +358,12 @@ async def _decide_trust(
     if trust is None or trust.decided or not (console.is_terminal and sys.stdin.isatty()):
         return
     target, detail = await to_thread.run_sync(
-        lambda: (display_path(trust.scope.key), prompt_detail(trust, Path(shell.session.workspace)))
+        lambda: (
+            display_path(trust.scope.key),
+            prompt_detail(
+                trust, trust_folder(agent_capabilities(shell.session.agent) or (), Path(shell.session.workspace))
+            ),
+        )
     )
     if ask is None:
         from pydantic_ai_pax.ui.menus.trust_prompt import ask_trust

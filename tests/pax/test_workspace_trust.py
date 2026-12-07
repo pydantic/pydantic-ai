@@ -17,6 +17,7 @@ from pydantic_ai import Agent, RunContext
 from pydantic_ai.capabilities import AbstractCapability, LocalWorkspace, WrapperCapability
 from pydantic_ai.messages import Authority
 from pydantic_ai.models.test import TestModel
+from pydantic_ai.workspaces import LocalWorkspaceBackend, WorkspaceBackend, WorkspaceRef
 from pydantic_ai_pax.app import _decide_trust  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai_pax.cli import cli, headless, web
 from pydantic_ai_pax.commands import config_command
@@ -235,6 +236,74 @@ async def test_no_lowers_the_agents_own_launch_directory_workspace(
         await shell.close('exit')
 
 
+class Sandboxed(AbstractCapability[None]):
+    """Stands in for a sandbox the agent supplies: its workspace is its own folder, not the launch directory."""
+
+    def __init__(self, directory: Path) -> None:
+        self.directory = directory
+
+    def get_workspace(self, ctx: RunContext[None], *, ref: WorkspaceRef | None) -> WorkspaceBackend | None:
+        return LocalWorkspaceBackend(self.directory) if ref is None else None
+
+
+async def test_an_agents_own_sandbox_before_the_launch_directory_workspace_keeps_the_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Answering "No" lowers the launch folder's authority without moving the run out of the agent's sandbox."""
+    launch, sandbox = tmp_path / 'launch', tmp_path / 'sandbox'
+    launch.mkdir()
+    sandbox.mkdir()
+    monkeypatch.chdir(launch)
+    where: list[str] = []
+
+    class Where(AbstractCapability[None]):
+        async def before_run(self, ctx: RunContext[None]) -> None:
+            where.append(await ctx.workspace.working_dir())
+
+    probe = Where()
+    agent = Agent(
+        TestModel(call_tools=[]),
+        deps_type=type(None),
+        output_type=str,
+        capabilities=[Sandboxed(sandbox), LocalWorkspace('.')],
+    )
+    shell = create_shell(
+        agent,
+        deps=None,
+        plugins=(probe,),
+        usage_limits=None,
+        console=Console(file=io.StringIO()),
+        settings=Settings(model=None),
+        store=SettingsStore(tmp_path / 'config.db'),
+        builtin_plugins=(),
+        project=ProjectSettings(),
+        headless=True,
+        workspace=launch,
+    )
+    try:
+        assert shell.session.trust is not None
+        await shell.session.prompt('undecided')
+        assert where == [str(sandbox.resolve())]
+    finally:
+        await shell.close('exit')
+
+
+async def test_the_launch_directory_workspace_before_the_agents_sandbox_is_lowered_and_keeps_the_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Listed first, `LocalWorkspace('.')` is the run's workspace as before, and "No" lowers it."""
+    launch, sandbox = tmp_path / 'launch', tmp_path / 'sandbox'
+    launch.mkdir()
+    sandbox.mkdir()
+    monkeypatch.chdir(launch)
+    shell, probe = agent_shell(launch, SettingsStore(tmp_path / 'config.db'), LocalWorkspace('.'), Sandboxed(sandbox))
+    try:
+        await shell.session.prompt('undecided')
+        assert probe.seen == ['none']
+    finally:
+        await shell.close('exit')
+
+
 async def test_a_wrapped_launch_directory_workspace_takes_the_answer_too(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -269,6 +338,31 @@ async def test_a_workspace_pinned_at_import_is_compared_with_where_the_agent_was
         shell, probe = agent_shell(moved, SettingsStore(tmp_path / 'config.db'), workspace)
         try:
             assert shell.session.trust is not None
+            await shell.session.prompt('go')
+            assert probe.seen == ['none']
+        finally:
+            await shell.close('exit')
+    finally:
+        record_agent_import_directory(imported=False)
+
+
+async def test_the_answer_for_the_folder_the_agent_pinned_holds_after_pax_moves(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`--resume` moves Pax to another folder, but `LocalWorkspace('.')` stays where it was pinned: "No" there holds."""
+    imported, moved = tmp_path / 'imported', tmp_path / 'moved'
+    imported.mkdir()
+    moved.mkdir()
+    store = SettingsStore(tmp_path / 'config.db')
+    store.set_workspace_trust(imported.resolve(), trusted=False)
+    store.set_workspace_trust(moved.resolve(), trusted=True)
+    monkeypatch.chdir(imported)
+    workspace = LocalWorkspace('.')
+    await anyio.to_thread.run_sync(lambda: record_agent_import_directory(imported=True))
+    monkeypatch.chdir(moved)
+    try:
+        shell, probe = agent_shell(moved, store, workspace)
+        try:
             await shell.session.prompt('go')
             assert probe.seen == ['none']
         finally:
