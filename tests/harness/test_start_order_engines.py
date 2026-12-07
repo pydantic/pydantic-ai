@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 from pathlib import Path
 
+import anyio
 import pytest
 
 from pydantic_ai import Agent
@@ -74,10 +75,7 @@ async def test_a_parallel_input_guard_runs_before_the_model(durability: type[Rec
     log: list[str] = []
 
     async def guard(prompt: str) -> GuardrailResult:
-        for _ in range(1000):  # run alongside the model call, it gets there first
-            if log:
-                break
-            await asyncio.sleep(0)
+        await anyio.wait_all_tasks_blocked()  # run alongside the guard, the model call gets there first
         log.append('guard')
         return GuardrailResult.allow()
 
