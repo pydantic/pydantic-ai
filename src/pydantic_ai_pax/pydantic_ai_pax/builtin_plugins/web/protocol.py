@@ -58,11 +58,11 @@ from pydantic_ai_pax.runtime.eager_timing import NESTED_CALL
 from pydantic_ai_pax.runtime.forks import failure_line
 from pydantic_ai_pax.runtime.imported_history import is_typed_prompt
 from pydantic_ai_pax.runtime.monty_cells import NOTE_PREFIX
-from pydantic_ai_pax.runtime.native_tool_calls import native_call, native_result, native_stream_event
 from pydantic_ai_pax.runtime.rewind import rewind_points
 from pydantic_ai_pax.runtime.sandbox_calls import SandboxCallFinishedEvent, SandboxCallStartedEvent
 from pydantic_ai_pax.runtime.session import STEERING
 from pydantic_ai_pax.ui.prompt.prompt_queue import InputKind, input_kind
+from pydantic_ai_pax.ui.rendering.native_tool_calls import native_call, native_result, native_stream_event
 from pydantic_ai_pax.ui.rendering.usage_report import SessionUsage, format_cost, starts_turn
 
 MONTY_TOOL = 'run_code'

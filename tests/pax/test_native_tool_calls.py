@@ -2,6 +2,7 @@
 
 import io
 
+from inline_snapshot import snapshot
 from rich.console import Console
 
 from pydantic_ai.messages import (
@@ -12,13 +13,14 @@ from pydantic_ai.messages import (
     PartEndEvent,
     PartStartEvent,
     TextPart,
+    ToolCallPart,
     UserPromptPart,
 )
 from pydantic_ai_pax import StreamRenderer
 from pydantic_ai_pax.builtin_plugins.web.protocol import EventTranslator, Item, ItemAdded, ToolDone, history_entries
-from pydantic_ai_pax.runtime.native_tool_calls import native_call, native_result
 from pydantic_ai_pax.ui.menus.task_view import transcript_blocks
 from pydantic_ai_pax.ui.rendering.history import render_history
+from pydantic_ai_pax.ui.rendering.native_tool_calls import native_call, native_result
 from tests.pax.test_task_view import task
 
 SEARCH = NativeToolCallPart('web_search', {'query': 'pydantic ai'}, 'ws1', provider_name='anthropic')
@@ -46,11 +48,8 @@ MCP_RESULT = NativeToolReturnPart(
 
 
 def test_mcp_call_names_server_and_tool_with_its_arguments() -> None:
-    call = native_call(MCP)
-    assert (call.tool_name, call.args, call.tool_call_id) == (
-        'linear/list_issues (claude-agent)',
-        {'team': 'AI'},
-        'mcp1',
+    assert native_call(MCP) == snapshot(
+        ToolCallPart(tool_name='linear/list_issues (claude-agent)', args={'team': 'AI'}, tool_call_id='mcp1')
     )
 
 
@@ -124,10 +123,8 @@ def test_web_shows_native_calls_live_and_from_history() -> None:
     assert translate(PartStartEvent(index=0, part=SEARCH)) == []
     [added] = translate(PartEndEvent(index=0, part=SEARCH))
     assert isinstance(added, ItemAdded)
-    assert (added.item.name, added.item.args, added.item.state) == (
-        'web_search (anthropic)',
-        '{"query":"pydantic ai"}',
-        'running',
+    assert added.item == snapshot(
+        Item(id='ws1', kind='tool', name='web_search (anthropic)', args='{"query":"pydantic ai"}', state='running')
     )
     assert translate(PartStartEvent(index=1, part=MCP_RESULT)) == [
         ToolDone(id='mcp1', text='{"error":"no access\\nretry later"}', state='done')

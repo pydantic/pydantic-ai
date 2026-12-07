@@ -20,9 +20,9 @@ from pydantic_ai.messages import (
     UserPromptPart,
 )
 from pydantic_ai_pax.runtime.imported_history import is_typed_prompt
-from pydantic_ai_pax.runtime.native_tool_calls import native_tool_event
 from pydantic_ai_pax.ui.prompt.prompt_surface import PromptSurface
 from pydantic_ai_pax.ui.rendering import theme
+from pydantic_ai_pax.ui.rendering.native_tool_calls import native_tool_event
 from pydantic_ai_pax.ui.rendering.rendering import StreamRenderer, print_prompt
 
 RESUMED_TURNS = 10

@@ -44,12 +44,12 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai_harness.sub_agents import DelegationTask
 from pydantic_ai_pax.plugins import TaskInfo
-from pydantic_ai_pax.runtime.native_tool_calls import native_call
 from pydantic_ai_pax.runtime.tasks import Tasks, task_tree
 from pydantic_ai_pax.ui.menus.menu_worker import run_worker, worker_stopping
 from pydantic_ai_pax.ui.rendering import theme
 from pydantic_ai_pax.ui.rendering.duration import format_duration
 from pydantic_ai_pax.ui.rendering.history import prompt_text
+from pydantic_ai_pax.ui.rendering.native_tool_calls import native_call
 from pydantic_ai_pax.ui.rendering.rendering import markdown_style
 from pydantic_ai_pax.ui.rendering.tool_output import terminal_text
 
