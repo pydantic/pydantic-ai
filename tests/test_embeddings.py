@@ -37,7 +37,7 @@ from pydantic_ai.embeddings import (
     WrapperEmbeddingModel,
     infer_embedding_model,
 )
-from pydantic_ai.exceptions import ModelAPIError, ModelConnectionError, ModelHTTPError, UserError
+from pydantic_ai.exceptions import ModelAPIError, ModelConnectionError, ModelHTTPError, ModelRateLimitError, UserError
 from pydantic_ai.models import override_allow_model_requests
 from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.providers.cloudflare import CloudflareProvider
@@ -1615,6 +1615,71 @@ class TestBedrock:
                     await model.embed(['a', 'b', 'c'], input_type='document')
                 exceptions: tuple[BaseException, ...] = group_info.value.exceptions
                 assert all(isinstance(e, ValueError) for e in exceptions)
+
+    async def test_failed_request_waits_for_requests_already_sent(self, bedrock_provider: BedrockProvider):
+        """A failed request doesn't give up on the requests already sent, so their errors are raised with its own.
+
+        A recording can't order the requests, so this test fails the first while the second is still in its thread,
+        and lets the event loop act on that failure before the second returns.
+        """
+        model = BedrockEmbeddingModel('amazon.titan-embed-text-v2:0', provider=bedrock_provider)
+        error_response = {
+            'Error': {'Code': 'ThrottlingException', 'Message': 'Too many requests'},
+            'ResponseMetadata': {'HTTPStatusCode': 429},
+        }
+        second_sent = threading.Event()
+        release_second = threading.Event()
+        first_failing = anyio.Event()
+
+        class UndecodableBody:
+            def read(self) -> bytes:
+                first_failing.set()
+                return b'not json'
+
+        def invoke_model(**kwargs: Any) -> Any:
+            if json.loads(kwargs['body'])['inputText'] == 'first':
+                second_sent.wait(READINESS_WAIT_TIMEOUT)
+                return {'body': UndecodableBody(), 'ResponseMetadata': {}}
+            second_sent.set()
+            release_second.wait(READINESS_WAIT_TIMEOUT)
+            raise ClientError(error_response, 'InvokeModel')  # pyright: ignore[reportArgumentType]
+
+        async def release_second_once_first_failed() -> None:
+            await first_failing.wait()
+            # The first request fails in the step that read its body: let the event loop act on that failure.
+            await anyio.wait_all_tasks_blocked()
+            release_second.set()
+
+        with patch.object(model.client, 'invoke_model', side_effect=invoke_model):
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(release_second_once_first_failed)
+                with pytest.raises(ModelAPIError, match='Failed to decode response as JSON') as exc_info:
+                    await model.embed(['first', 'second'], input_type='document')
+                assert pytest.RaisesGroup(ModelAPIError, ModelRateLimitError).matches(exc_info.value.__context__)
+
+    async def test_failed_request_stops_requests_not_yet_sent(self, bedrock_provider: BedrockProvider):
+        """Once a request fails, the requests still waiting for a `bedrock_max_concurrency` slot aren't sent.
+
+        The client is stubbed because the claim is how many requests go out: a cassette replays by method and URL, and
+        every `InvokeModel` request to one model has the same URL, so it can't show which requests were sent. The error
+        is stubbed as `test_client_error_on_every_concurrent_request` stubs it.
+        """
+        model = BedrockEmbeddingModel('amazon.titan-embed-text-v2:0', provider=bedrock_provider)
+        error_response = {
+            'Error': {'Code': 'ValidationException', 'Message': 'Invalid input'},
+            'ResponseMetadata': {'HTTPStatusCode': 400},
+        }
+        settings = BedrockEmbeddingSettings(bedrock_max_concurrency=1)
+
+        with patch.object(
+            model.client,
+            'invoke_model',
+            side_effect=ClientError(error_response, 'InvokeModel'),  # pyright: ignore[reportArgumentType]
+        ) as invoke_model:
+            with pytest.raises(ModelHTTPError) as exc_info:
+                await model.embed(['a', 'b', 'c'], input_type='document', settings=settings)
+        assert exc_info.value.status_code == 400
+        assert invoke_model.call_count == 1
 
     @pytest.mark.parametrize('error_type', ['read-timeout', 'endpoint-connection'])
     async def test_transport_error(self, bedrock_provider: BedrockProvider, error_type: str):
