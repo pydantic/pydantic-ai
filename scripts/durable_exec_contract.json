@@ -6100,6 +6100,17 @@
         "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::_resolved_output_mode"
       ]
     },
+    "Model._honors_compaction_boundaries": {
+      "engines": [
+        "durable_exec"
+      ],
+      "kinds": [
+        "attribute_read"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_utils.py::without_compacted_history"
+      ]
+    },
     "Model._model_for_response": {
       "engines": [
         "temporal"
@@ -6163,6 +6174,17 @@
         "pydantic_ai_slim/pydantic_ai/durable_exec/dbos/_model.py::DBOSModel._start_request_deadline",
         "pydantic_ai_slim/pydantic_ai/durable_exec/prefect/_model.py::PrefectModel._start_request_deadline",
         "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_model.py::TemporalModel._start_request_deadline"
+      ]
+    },
+    "Model._trim_before_compaction": {
+      "engines": [
+        "durable_exec"
+      ],
+      "kinds": [
+        "attribute_read"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_utils.py::without_compacted_history"
       ]
     },
     "Model._with_serving_wrapper": {
@@ -7086,7 +7108,6 @@
         "durable_exec"
       ],
       "kinds": [
-        "annotation_only",
         "import"
       ],
       "sites": [

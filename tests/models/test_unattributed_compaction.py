@@ -599,7 +599,7 @@ async def test_the_prefix_stays_byte_stable_on_later_requests(allow_model_reques
 @pytest.mark.skipif(not openai_available(), reason='openai not installed')
 @pytest.mark.parametrize('summary_first', [True, False])
 async def test_a_summary_next_to_a_tool_call_keeps_the_call_answered(allow_model_requests: None, summary_first: bool):
-    """A summary stored next to a tool result never comes between the tool call and its result."""
+    """A summary stored next to a tool result never leaves the result without its call on the wire."""
     bodies: list[Any] = []
     client = httpx2.AsyncClient(transport=_capturing_transport(httpx2, bodies))
     model = OpenAIChatModel('gpt-5.6', provider=OpenAIProvider(api_key='x', http_client=client))
@@ -614,13 +614,13 @@ async def test_a_summary_next_to_a_tool_call_keeps_the_call_answered(allow_model
     with pytest.raises(ModelHTTPError):
         await Agent(model).run(QUESTION, message_history=history)
 
-    roles = [message['role'] for message in bodies[0]['messages']]
-    # The announcement comes with the summary, after the tool result like any other content.
-    assert roles == ['user', 'assistant', 'tool', 'system', 'user', 'user']
-    assert bodies[0]['messages'][1]['tool_calls'][0]['id'] == 'c1'
-    assert bodies[0]['messages'][2]['tool_call_id'] == 'c1'
-    assert bodies[0]['messages'][3]['content'] == lookalike_note_announcement(system_role=True)
-    assert bodies[0]['messages'][4]['content'] == FRAMED
+    # The request starts at the summary, which stands for the call: a result kept after it has no call left to
+    # answer, so it isn't sent either, rather than going out as a result the provider rejects.
+    assert bodies[0]['messages'] == [
+        {'role': 'user', 'content': FRAMED},
+        {'role': 'user', 'content': QUESTION},
+        {'role': 'system', 'content': ANNOUNCEMENT},
+    ]
 
 
 @pytest.mark.skipif(not openai_available(), reason='openai not installed')
