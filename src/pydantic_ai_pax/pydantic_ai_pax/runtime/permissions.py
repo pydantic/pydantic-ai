@@ -21,10 +21,10 @@ from pydantic_ai.exceptions import ApprovalRequired, SkipToolExecution
 from pydantic_ai.messages import (
     ModelMessage,
     ModelRequest,
-    ModelRequestPart,
     ModelResponse,
     ToolCallPart,
     ToolReturnPart,
+    UserContent,
     UserPromptPart,
 )
 from pydantic_ai.tools import (
@@ -53,9 +53,7 @@ from pydantic_ai_harness.permissions import (
 from pydantic_ai_harness.plan_mode import PlanApprover, ask_plan_approval, plan_approval_requests
 from pydantic_ai_harness.sub_agents import SELF_AGENT_NAME, SubAgents
 from pydantic_ai_pax.cli.command_context import CommandContext
-from pydantic_ai_pax.cli.shell_passthrough import is_shell_line
 from pydantic_ai_pax.config import PERMISSION_MODES, PERMISSIONS_SETTING as SETTING
-from pydantic_ai_pax.runtime.imported_history import is_typed_prompt
 from pydantic_ai_pax.runtime.monty_cells import NOTE_PREFIX
 from pydantic_ai_pax.runtime.task_prompts import is_delegate_tool
 
@@ -102,15 +100,15 @@ def session_permissions(
 ) -> 'tuple[Permissions[AgentDepsT], DenyUnanswered[AgentDepsT], KeepDelegatesChecked[AgentDepsT]]':
     """What a session binds: `Permissions` reading `mode` on each call, reviewing with `review_call`, and two backstops.
 
-    Only the session's own runs, in conversation `conversation_id`, are reviewed: a delegate's prompt is the parent
-    model's task, not the user's, so its undecided commands go to the user. The runtime keeps them for the session,
+    Only the session's own runs, in conversation `conversation_id`, are reviewed. A delegate's prompt is the parent
+    model's task, not the user's, so its commands keep the rule-based `auto`. The runtime keeps them for the session,
     so approvals remembered for its conversations end with it. It binds the `DenyUnanswered` backstop only to runs no
     one can be asked in: see `unattended_only`.
     """
 
     async def review(ctx: RunContext[AgentDepsT], call: ToolCallPart) -> bool:
         own = conversation_id()
-        return own is not None and ctx.conversation_id == own and await review_call(ctx, call)
+        return own is None or ctx.conversation_id != own or await review_call(ctx, call)
 
     permissions = Permissions[AgentDepsT](lambda ctx: mode(), review=review)
     return (
@@ -120,32 +118,43 @@ def session_permissions(
     )
 
 
-async def review_call(ctx: RunContext[Any], call: ToolCallPart) -> bool:
-    """Whether the run's model, asked through harness `ApprovalReviewer`, clears a call `auto` leaves undecided.
+async def review_call(ctx: RunContext[AgentDepsT], call: ToolCallPart) -> bool:
+    """Whether a command `auto` leaves undecided runs: the run's model clears it, through harness `ApprovalReviewer`.
 
-    It sees the call and the user's prompts, never tool results, so text the agent read can't talk it into approving.
+    The reviewer sees the call the model made, which is the `run_code` cell for a command run inside one, and this
+    turn's typed prompt, never tool results, so text the agent read can't talk it into approving. A command the user
+    denied before goes back to them. Without a request-response model, or a model call to review, `auto` stays
+    rule-based and the command runs.
     """
-    if (
-        not is_request_response_model(ctx.model)
-        or not _made_by_model(ctx.messages, call)
-        or _denied_before(ctx.messages, call)
-    ):
+    if _denied_before(ctx.messages, call):
         return False
-    reviewer = ApprovalReviewer[Any](ctx.model, question=REVIEW_QUESTION, include_conversation=True)
-    review = await reviewer.review(replace(ctx, messages=_user_prompts(ctx.messages)), call)
-    return review.decision == 'approve'
+    made = _model_call(ctx.messages, call)
+    if not is_request_response_model(ctx.model) or made is None:
+        return True
+    reviewer = ApprovalReviewer[AgentDepsT](ctx.model, question=REVIEW_QUESTION, include_conversation=True)
+    prompt = _typed(ctx.prompt)
+    messages: list[ModelMessage] = [] if prompt is None else [ModelRequest(parts=[UserPromptPart(prompt)])]
+    return (await reviewer.review(replace(ctx, messages=messages), made)).decision == 'approve'
 
 
-def _made_by_model(messages: Sequence[ModelMessage], call: ToolCallPart) -> bool:
-    """Whether the model's latest response made `call`, rather than code it wrote, such as a `run_code` cell."""
+def _model_call(messages: Sequence[ModelMessage], call: ToolCallPart) -> ToolCallPart | None:
+    """The call in the model's latest response that is `call`, or the `run_code` cell that made it."""
     response = next((message for message in reversed(messages) if isinstance(message, ModelResponse)), None)
-    return response is not None and any(
-        isinstance(part, ToolCallPart) and part.tool_call_id == call.tool_call_id for part in response.parts
+    parts = response.parts if response is not None else ()
+    # Code mode numbers a cell's calls `<cell id>__<n>`.
+    return next(
+        (
+            part
+            for part in parts
+            if isinstance(part, ToolCallPart)
+            and (part.tool_call_id == call.tool_call_id or call.tool_call_id.startswith(f'{part.tool_call_id}__'))
+        ),
+        None,
     )
 
 
 def _denied_before(messages: Sequence[ModelMessage], call: ToolCallPart) -> bool:
-    """Whether a call with the same tool and arguments was denied earlier in `messages`; it goes to the user again."""
+    """Whether a call with the same tool and arguments was denied earlier in `messages`."""
     denied = {
         part.tool_call_id
         for message in messages
@@ -164,29 +173,12 @@ def _denied_before(messages: Sequence[ModelMessage], call: ToolCallPart) -> bool
     )
 
 
-def _user_prompts(messages: Sequence[ModelMessage]) -> list[ModelMessage]:
-    """The prompts the user typed in `messages`.
-
-    Skips imported context, task reports, `!` lines' output, Monty cell notes, and requests with tool results, whose
-    prompts a tool may have returned.
-    """
-    return [
-        ModelRequest(parts=prompts)
-        for message in messages
-        if isinstance(message, ModelRequest)
-        and not any(isinstance(part, ToolReturnPart) for part in message.parts)
-        and (prompts := [typed for part in message.parts if (typed := _typed(part)) is not None])
-    ]
-
-
-def _typed(part: ModelRequestPart) -> UserPromptPart | None:
-    """`part` without Monty cell notes, if it is a prompt the user typed."""
-    if not is_typed_prompt(part) or is_shell_line(part):
-        return None
-    if isinstance(part.content, str):
-        return part
-    content = [item for item in part.content if not (isinstance(item, str) and item.startswith(NOTE_PREFIX))]
-    return replace(part, content=content) if content else None
+def _typed(prompt: str | Sequence[UserContent] | None) -> str | list[UserContent] | None:
+    """The run's prompt without the Monty cell notes Pax puts before it."""
+    if prompt is None or isinstance(prompt, str):
+        return prompt
+    typed = [item for item in prompt if not (isinstance(item, str) and item.startswith(NOTE_PREFIX))]
+    return typed or None
 
 
 @dataclass(kw_only=True)
