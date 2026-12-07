@@ -12,7 +12,7 @@ from pydantic_core import core_schema
 from typing_extensions import TypeAliasType, TypeForm, TypeVar
 
 from . import _utils, exceptions
-from ._json_schema import InlineDefsJsonSchemaTransformer
+from ._json_schema import InlineDefsJsonSchemaTransformer, require_rubric_scale
 from ._json_schema_validation import json_schema_validator
 from ._removed_names import removed_names_getattr
 from ._run_context import RunContext
@@ -728,14 +728,8 @@ def Rubric(
     described = dict(levels.items()) if isinstance(levels, Mapping) else dict(enumerate(levels))
     if not all(isinstance(number, int) and not isinstance(number, bool) for number in described):
         raise exceptions.UserError(f'`Rubric` levels are numbered with whole numbers, but got {list(described)!r}.')
-    if len(described) < 2:
-        raise exceptions.UserError('`Rubric` requires at least two levels, as a scale needs a low end and a high end.')
     numbers = sorted(described)
-    if numbers[-1] - numbers[0] + 1 != len(numbers):
-        raise exceptions.UserError(
-            f'`Rubric` levels are numbered without gaps, but got {numbers!r}. '
-            'For options that are not on one scale, use `Choices`.'
-        )
+    require_rubric_scale(numbers, '`Rubric`', pick_one='`Choices`')
     if undescribed := [number for number in numbers if not described[number].strip()]:
         raise exceptions.UserError(f'`Rubric` levels each need a description, but {undescribed!r} lack one.')
     return _build_choices(

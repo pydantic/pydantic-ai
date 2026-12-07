@@ -39,7 +39,7 @@ from ._deferred import (
     ToolApproved as ToolApproved,
     ToolDenied as ToolDenied,
 )
-from ._json_schema import UseAsRubric, UseEnumMemberDocstrings
+from ._json_schema import UseAsRubric, UseEnumMemberDocstrings, require_rubric_scale
 from ._run_context import AgentDepsT, RunContext
 from ._warnings import PydanticAIDeprecationWarning
 from .exceptions import EnumDocstringsUnavailableWarning, UserError
@@ -325,6 +325,7 @@ def _bound_rubric_levels(enum_cls: type[Enum], json_schema: JsonSchemaValue) -> 
             f'`{enum_cls.__qualname__}` mixes in `UseAsRubric`, so its members have to be whole numbers, '
             f'one per level, but its values are {list(levels)!r}.'
         )
+    require_rubric_scale(sorted(levels), f'`{enum_cls.__qualname__}`', pick_one='a plain `IntEnum`')
     json_schema['minimum'] = min(levels)
     json_schema['maximum'] = max(levels)
 

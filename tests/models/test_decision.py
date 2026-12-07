@@ -1417,16 +1417,17 @@ def _rubric_schema(*levels: tuple[int, str | None], minimum: int | None = None, 
 
 
 @pytest.mark.parametrize(
-    ('annotation', 'message'),
+    'annotation',
     [
-        pytest.param(_rubric_schema((0, 'Low.'), (2, 'High.')), 'its levels [0, 2] have a gap', id='gap'),
-        pytest.param(_rubric_schema((1, 'Only.')), 'it has one level: a rubric needs at least two', id='one-level'),
+        pytest.param(_rubric_schema((0, 'Low.'), (2, 'High.')), id='gap'),
+        pytest.param(_rubric_schema((200, 'OK.'), (404, 'Missing.')), id='status-codes'),
     ],
 )
-async def test_a_marked_rubric_the_model_cannot_score_is_refused(
-    annotation: Any, message: str, allow_model_requests: None
-):
-    """Not a VCR test: `DecisionModel` builds its questions locally and the in-memory backend makes no HTTP request, so
+async def test_a_bounded_described_set_that_is_not_a_scale_is_a_pick_one(annotation: Any, allow_model_requests: None):
+    """Neither `Rubric()` nor `UseAsRubric` writes bounds around a gap, so a set like that was written
+    by hand, such as a tool's parameter from MCP, and is asked as the pick-one it always was.
+
+    Not a VCR test: `DecisionModel` builds its questions locally and the in-memory backend makes no HTTP request, so
     there is no provider exchange to record.
     """
 
@@ -1434,9 +1435,8 @@ async def test_a_marked_rubric_the_model_cannot_score_is_refused(
         level: annotation  # pyright: ignore[reportInvalidTypeForm]
 
     model = InMemoryDecisionModel()
-    with pytest.raises(UserError, match=f"Output field 'level' is a rubric, but {re.escape(message)}"):
-        await Agent(model, output_type=Review).run('Triage this.')
-    assert not model.requests
+    await Agent(model, output_type=Review).run('Triage this.')
+    assert isinstance(model.requests[0].questions['level'], ChoiceQuestion)
 
 
 @pytest.mark.parametrize(
@@ -1550,6 +1550,28 @@ def test_use_as_rubric_needs_whole_numbers():
 
     with pytest.raises(UserError, match='mixes in `UseAsRubric`, so its members have to be whole numbers'):
         TypeAdapter(Words).json_schema(schema_generator=GenerateToolJsonSchema)
+
+
+def test_use_as_rubric_needs_a_scale():
+    """`UseAsRubric` refuses what `Rubric()` refuses, where the rubric is written rather than when a model runs.
+
+    Not a VCR test: the schema is built, or refused, before any request is made.
+    """
+
+    class Gapped(UseAsRubric, IntEnum):
+        low = 1
+        """Low."""
+        high = 5
+        """High."""
+
+    class Single(UseAsRubric, IntEnum):
+        only = 1
+        """Only."""
+
+    with pytest.raises(UserError, match=re.escape('Gapped` levels are numbered without gaps, but got [1, 5].')):
+        TypeAdapter(Gapped).json_schema(schema_generator=GenerateToolJsonSchema)
+    with pytest.raises(UserError, match=re.escape('Single` requires at least two levels')):
+        TypeAdapter(Single).json_schema(schema_generator=GenerateToolJsonSchema)
 
 
 class InstructedDecisionModel(InMemoryDecisionModel):
