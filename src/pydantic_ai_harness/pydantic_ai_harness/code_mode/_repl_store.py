@@ -42,7 +42,8 @@ class CodeModeReplStore(Protocol[AgentDepsT]):
     conversation, usually `ctx.conversation_id`.
 
     The state is opaque: Monty's dump of the REPL, behind a header recording the `resource_limits`
-    it was saved under, since a restored REPL keeps the limits of the session it came from. A state
+    it was saved under, since a restored REPL keeps the limits of the session it came from, and the
+    files tool results handed it, which a snippet in a later run can still return as files. A state
     saved under other limits is dropped and the run starts fresh. Its size grows with the values the
     REPL holds; a store that limits it can drop an oversized state and forget the old one.
 
