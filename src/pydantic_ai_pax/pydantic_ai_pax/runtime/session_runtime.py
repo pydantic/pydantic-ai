@@ -1802,8 +1802,13 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         return [*(agent_capabilities(self.session.agent) or ()), *self.run_plugins()]
 
     def runs_unwrapped(self) -> bool:
-        """Whether the conversation's next run works straight in this machine's folder, with no sandbox around it."""
-        return runs_unwrapped(self._workspace_capabilities(), self.session.messages)
+        """Whether the conversation's next run works straight in this machine's folder, with no sandbox around it.
+
+        Read on every footer paint, so it skips `run_plugins`: what it adds besides the supplied capabilities,
+        such as speculation's code mode, supplies no workspace.
+        """
+        supplied = (*(agent_capabilities(self.session.agent) or ()), *self.plugins, *self.loader.run_capabilities())
+        return runs_unwrapped(supplied, self.session.messages)
 
     async def _shell_line(self, command: str) -> str | None:
         """Run a `!` line where the conversation's runs work, its sandbox or this machine; return what to save."""

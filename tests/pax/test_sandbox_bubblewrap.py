@@ -203,7 +203,7 @@ def sandbox_loader(store: SettingsStore, commands: Commands, folder: Path) -> Pl
         store=store,
         console=Console(file=io.StringIO()),
         commands=commands,
-        session_start=lambda: SessionStart(agent=Agent(TestModel()), settings=store.load()),
+        session_start=lambda: SessionStart(agent=Agent(TestModel())),
         builtin=(declaration,),
         workspace=lambda: folder,
     )
@@ -388,6 +388,8 @@ async def test_the_footer_of_a_session_with_the_shipped_plugins(
     )
     try:
         await shell.loader.load_all()
+        # The footer repaints many times a second, so it never builds a run's capabilities.
+        monkeypatch.setattr(shell, 'run_plugins', lambda: pytest.fail('the footer built the run capabilities'))
         assert shell.status.text() == 'auto mode (no sandbox)'
         await shell.commands.execute_async('/sandbox bubblewrap')
         assert shell.status.text() == 'auto mode'
