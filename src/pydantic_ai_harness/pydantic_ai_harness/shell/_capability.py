@@ -213,7 +213,7 @@ class Shell(RecordsStated, AbstractCapability[AgentDepsT]):
             cwd=None,
             allowed_commands=allowed or [],
             denied_commands=denied,
-            denied_operators=union(shell.denied_operators for shell in shells),
+            denied_operators=union([op for op in shell.denied_operators if op] for shell in shells),
             default_timeout=cls._smallest(shells, 'default_timeout', lambda shell: shell.default_timeout),
             max_output_chars=cls._smallest(shells, 'max_output_chars', lambda shell: shell.max_output_chars),
             max_file_bytes=cls._smallest(shells, 'max_file_bytes', lambda shell: shell.max_file_bytes),

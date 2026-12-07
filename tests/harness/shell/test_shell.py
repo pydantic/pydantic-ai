@@ -3066,6 +3066,16 @@ def test_shells_that_cannot_conjoin_raise(first: Shell[None], second: Shell[None
         _combined_shell(first, second)
 
 
+@pytest.mark.parametrize('empty_first', [True, False])
+def test_an_empty_denied_operator_does_not_mask_another_shells(empty_first: bool) -> None:
+    """`''` is in every command, so it matched first and, being falsy, read as "no operator denied"."""
+    shells = [Shell(denied_operators=['']), Shell(denied_operators=[';'])]
+    merged = _combined_shell(*(shells if empty_first else shells[::-1]))
+    assert list(merged.denied_operators) == [';']
+    with pytest.raises(PermissionError, match="Shell operator ';' is not allowed"):
+        merged.get_toolset()._check_command('echo a; echo b')  # pyright: ignore[reportPrivateUsage]
+
+
 def test_only_unbounded_limits_stated_stay_unbounded() -> None:
     assert _combined_shell(Shell(max_log_bytes=None), Shell(max_log_bytes=None)).max_log_bytes is None
 
