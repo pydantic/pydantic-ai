@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import logging
 import sqlite3
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -36,6 +37,7 @@ from pydantic_ai.models.test import TestModel
 from pydantic_ai.tools import RunContext
 from pydantic_ai.usage import RunUsage
 from pydantic_ai_harness.conversation_search import ConversationSearchToolset, SearchScope, SnapshotHistorySource
+from pydantic_ai_harness.conversation_search._fts import IndexedMessage, SqliteSearchIndex
 from pydantic_ai_harness.media import FileMediaStore
 from pydantic_ai_harness.step_persistence import ContinuableSnapshot, InMemoryStepStore, RunRecord, SqliteStepStore
 
@@ -445,6 +447,30 @@ class TestFullTextIndex:
 
         assert 'No persisted conversation history' in await _search(_toolset(store), 'bison')
         assert _rows(database, 'SELECT COUNT(*) FROM conversation_search_messages') == [(0,)]
+
+    async def test_a_run_id_reused_in_another_conversation_stays_out_of_scope(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A run deleted and re-registered elsewhere after this search scoped its runs is not read back."""
+        database = tmp_path / 'sessions.db'
+        store = SqliteStepStore(database=database)
+        await _seed_run(store, 'r1', [_user('my MARMOT note')], conversation_id='c1', minute=1)
+        original = SqliteSearchIndex.refresh
+
+        async def refresh(
+            index: SqliteSearchIndex, run_ids: Sequence[str], load: Callable[[str], Awaitable[list[IndexedMessage]]]
+        ) -> None:
+            await original(index, run_ids, load)
+            if run_ids == ['r1']:
+                # Another process deletes the run, reuses its id in another conversation, and indexes it.
+                await _write(database, "DELETE FROM runs WHERE run_id = 'r1'")
+                await _seed_run(store, 'r1', [_user('their MARMOT secret')], conversation_id='c2', minute=2)
+                await original(index, ['r1', 'other'], load)
+
+        monkeypatch.setattr(SqliteSearchIndex, 'refresh', refresh)
+
+        rendered = await _search(_toolset(store, scope='conversation'), 'marmot', conversation_id='c1')
+        assert 'secret' not in rendered
 
     async def test_a_subclassed_source_or_store_scans(self, tmp_path: Path) -> None:
         """A subclass can change what a run's history holds, so it never shares the index."""

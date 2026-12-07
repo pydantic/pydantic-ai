@@ -148,13 +148,18 @@ class IndexReader:
     def __init__(self, conn: sqlite3.Connection) -> None:
         self._conn = conn
 
-    def message_keys(self, run_ids: Sequence[str]) -> dict[str, list[tuple[str, str]]]:
-        """Each run's `(hash, deltas)` per message, in message order."""
-        keys: dict[str, list[tuple[str, str]]] = {run_id: [] for run_id in run_ids}
+    def message_keys(self, owners: Mapping[str, str | None]) -> dict[str, list[tuple[str, str]]]:
+        """Each run's `(hash, deltas)` per message, in message order, given run id to `conversation_id`.
+
+        A run no longer registered under that conversation has none: its id may have been deleted and
+        reused elsewhere since the caller scoped its runs.
+        """
+        keys: dict[str, list[tuple[str, str]]] = {run_id: [] for run_id in owners}
         for run_id, message_hash, deltas in self._conn.execute(
-            'SELECT run_id, hash, deltas FROM conversation_search_messages '
-            'WHERE run_id IN (SELECT value FROM json_each(?)) ORDER BY run_id, position',
-            (_ids(run_ids),),
+            'SELECT m.run_id, m.hash, m.deltas FROM conversation_search_messages m '
+            'JOIN json_each(?) s ON s.key = m.run_id JOIN runs r ON r.run_id = m.run_id '
+            'WHERE r.conversation_id IS s.value ORDER BY m.run_id, m.position',
+            (json.dumps(dict(owners)),),
         ):
             keys[run_id].append((message_hash, deltas))
         return keys

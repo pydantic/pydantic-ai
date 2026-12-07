@@ -401,7 +401,7 @@ class _IndexCorpus(_Corpus):
 
     @classmethod
     def load(cls, reader: IndexReader, runs: list[RunRecord], params: Bm25Params, limit: int) -> _IndexCorpus:
-        keys = reader.message_keys([run.run_id for run in runs])
+        keys = reader.message_keys({run.run_id: run.conversation_id for run in runs})
         return cls(reader, *_sections(runs, [keys[run.run_id] for run in runs], limit), params)
 
     def rank(self, terms: list[str]) -> list[tuple[int, int, float]]:
