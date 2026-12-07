@@ -586,7 +586,9 @@ class TestCommand:
         with pytest.raises(ValueError, match=r'^Add your Fake key in /keys\.$'):
             await plugin_of(load(checkout)).command(['fake'])
 
-    @pytest.mark.parametrize('args', [['nope'], ['fake', 'extra']])
+    @pytest.mark.parametrize(
+        'args', [['nope'], ['fake', 'extra'], ['bubblewrap', 'maybe'], ['bubblewrap', 'on', 'now']]
+    )
     async def test_usage(self, checkout: Path, provider: FakeProvider, args: list[str]) -> None:
         with pytest.raises(ValueError, match=r'^Usage: /sandbox \[fake \| bubblewrap \[on \| off\] \| delete\]$'):
             await plugin_of(load(checkout)).command(args)
@@ -595,6 +597,8 @@ class TestCommand:
         plugin = plugin_of(load(checkout))
         assert list(plugin.complete([])) == list(plugin.complete(['f'])) == ['fake', 'bubblewrap', 'delete']
         assert list(plugin.complete(['fake', ''])) == []
+        assert list(plugin.complete(['bubblewrap', ''])) == ['on', 'off']
+        assert list(plugin.complete(['bubblewrap', 'on', ''])) == []
 
     def test_complete_offers_the_shipped_providers(self, checkout: Path) -> None:
         assert list(plugin_of(load(checkout)).complete([])) == [

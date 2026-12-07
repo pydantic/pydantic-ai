@@ -443,11 +443,15 @@ class SandboxPlugin(Plugin[SandboxSettings]):
 
     async def on_turn_start(self, event: TurnStart) -> None:
         del event
+        await self._refresh_bubblewrap()
+        self._mint_in_background(reached_only=False)
+
+    async def _refresh_bubblewrap(self) -> None:
+        """Read the saved `bubblewrap` again, which another session may have changed."""
         if (database := self.host.settings_database) is not None:
             self._bubblewrap_on = await to_thread.run_sync(
                 _saved_bubblewrap, database, self.host.name, self._bubblewrap_on
             )
-        self._mint_in_background(reached_only=False)
 
     def render(self, event: AgentStreamEvent) -> RenderableType | None:
         return render_computer_event(event)
@@ -530,6 +534,7 @@ class SandboxPlugin(Plugin[SandboxSettings]):
 
     async def _bubblewrap(self, *, on: bool) -> str:
         """Save `bubblewrap` without reloading, so open sandboxes and an armed `/computer-use` stay; the next turn follows it."""
+        await self._refresh_bubblewrap()
         if on == self.bubblewrap():
             return f'Bubblewrap is already {"on" if on else "off"}.'
         if on and (missing := await to_thread.run_sync(bubblewrap_missing)) is not None:

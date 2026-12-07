@@ -287,6 +287,24 @@ async def test_another_session_follows_the_setting_from_its_next_turn(
         await others.close('exit')
 
 
+async def test_a_stale_session_still_saves_off(folder: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sandbox, 'bubblewrap_missing', lambda: None)
+    store = SettingsStore(tmp_path / 'settings.db')
+    here, other = Commands(), Commands()
+    plugins, others = sandbox_loader(store, here, folder), sandbox_loader(store, other, folder)
+    try:
+        await plugins.load_all()
+        await others.load_all()
+        await here.execute_async('/sandbox bubblewrap')
+        assert await other.execute_async('/sandbox bubblewrap off') == (
+            "Bubblewrap is off: from the next turn, the agent's commands run on this machine as you."
+        )
+        assert store.plugins()[0].settings == {'bubblewrap': False}
+    finally:
+        await plugins.close('exit')
+        await others.close('exit')
+
+
 async def test_the_turn_start_refresh_validates_the_saved_setting(folder: Path, tmp_path: Path) -> None:
     store = SettingsStore(tmp_path / 'settings.db')
     plugins = sandbox_loader(store, Commands(), folder)
@@ -345,19 +363,6 @@ async def test_the_command_needs_a_session(folder: Path, monkeypatch: pytest.Mon
     monkeypatch.setattr(sandbox, 'bubblewrap_missing', lambda: None)
     with pytest.raises(ValueError, match=r'^/sandbox bubblewrap needs a Pax session\.$'):
         await plugin_of(load(folder)).command(['bubblewrap', 'on'])
-
-
-@pytest.mark.parametrize('args', [['bubblewrap', 'maybe'], ['bubblewrap', 'on', 'now']])
-async def test_usage(folder: Path, args: list[str]) -> None:
-    with pytest.raises(ValueError, match=r'^Usage: /sandbox \[.* \| bubblewrap \[on \| off\] \| delete\]$'):
-        await plugin_of(load(folder)).command(args)
-
-
-def test_complete(folder: Path) -> None:
-    plugin = plugin_of(load(folder))
-    assert 'bubblewrap' in plugin.complete([])
-    assert list(plugin.complete(['bubblewrap', ''])) == ['on', 'off']
-    assert list(plugin.complete(['bubblewrap', 'on', ''])) == []
 
 
 def test_the_footer_says_when_auto_runs_without_a_sandbox(folder: Path, tmp_path: Path) -> None:
