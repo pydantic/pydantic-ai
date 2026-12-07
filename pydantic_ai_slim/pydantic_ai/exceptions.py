@@ -1082,6 +1082,13 @@ class ModelEmptyResponseError(_ModelResponseError):
 
     Some adapters still raise a plain `ModelAPIError` for the same kind of response, so to handle all of them, catch
     `ModelAPIError`.
+
+    Named in the `fallback_on` of [`ModelFallback`][pydantic_ai.capabilities.ModelFallback] or
+    [`FallbackModel`][pydantic_ai.models.fallback.FallbackModel], or the `retry_on` of
+    [`RetryOnModelErrors`][pydantic_ai.capabilities.RetryOnModelErrors], it also stands for a response the provider
+    ended with `finish_reason='error'` and nothing the agent can act on, which isn't raised as an error; see
+    [empty error responses](../capabilities/model-fallback.md#empty-error-responses). `ModelFallback` and
+    `RetryOnModelErrors` name it by default.
     """
 
 
@@ -1639,10 +1646,11 @@ class EnumDocstringsUnavailableWarning(UserWarning):
     """Warning emitted when an enum mixing in [`UseEnumMemberDocstrings`][pydantic_ai.UseEnumMemberDocstrings] has no source to read its member docstrings from.
 
     The docstrings are read from the enum's source, or from the notebook cell it was defined in. An enum with
-    neither, such as one built by calling an opted-in enum class (`Priority('Urgency', {...})`) or defined in a
-    plain `python` REPL, is described to the model by its values alone, and this warning names it. Define it with a
-    `class` statement in a module or notebook cell, or describe the options with
-    [`Choices()`][pydantic_ai.output.Choices].
+    neither, such as one built by calling an opted-in enum class (`Priority('Urgency', {...})`), defined in a
+    plain `python` REPL, or defined in a module installed as bytecode only (`.pyc` files without their `.py`
+    source, as some frozen or compiled deployments do), is described to the model by its values alone, and this
+    warning names it. Define it with a `class` statement in a notebook cell or in a module whose source is
+    installed, or describe the options with [`Choices()`][pydantic_ai.output.Choices].
 
     If the plain values are what you want, silence it with a warnings filter:
 

@@ -24,6 +24,7 @@ from pydantic_ai.messages import (
     AgentStreamEvent,
     Authority,
     InstructionPart,
+    ModelMessage,
     ModelResponse,
     ToolCallPart,
 )
@@ -50,6 +51,8 @@ from .abstract import (
     WrapOutputProcessHandler,
     WrapOutputValidateHandler,
     _combination_roots,  # pyright: ignore[reportPrivateUsage]
+    _history_processed,  # pyright: ignore[reportPrivateUsage]
+    _history_processing,  # pyright: ignore[reportPrivateUsage]
     _LoweredInstructionSource,  # pyright: ignore[reportPrivateUsage]
     _RunIdInputsFactory,  # pyright: ignore[reportPrivateUsage]
 )
@@ -276,6 +279,13 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
     @property
     def _has_prepare_model_request(self) -> bool:
         return any(c._has_prepare_model_request for c in self._dispatch)
+
+    @property
+    def _has_process_history(self) -> bool:
+        # A subclass's own override counts, as `WrapperCapability`'s does, so it runs even when no child processes.
+        return type(self).process_history is not CombinedCapability.process_history or any(
+            c._has_process_history for c in self._dispatch
+        )
 
     @property
     def _has_after_model_request(self) -> bool:
@@ -786,15 +796,40 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
 
     # --- Model request lifecycle hooks ---
 
+    async def process_history(self, ctx: RunContext[AgentDepsT], messages: list[ModelMessage]) -> list[ModelMessage]:
+        for capability in self._dispatch:
+            if capability._has_process_history and (cap_ctx := _ctx_for_active_cap(capability, ctx)) is not None:
+                messages = await capability.process_history(cap_ctx, messages)
+        return messages
+
+    async def _before_model_request_step(
+        self, ctx: RunContext[AgentDepsT], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        if type(self).process_history is not CombinedCapability.process_history:
+            # A combination that processes the history itself runs its own `process_history`, then
+            # `before_model_request`.
+            return await super()._before_model_request_step(ctx, request_context)
+        # The children's steps run where `before_model_request` dispatches to them, so a subclass that overrides only
+        # `before_model_request` keeps their processing where its `super()` call is.
+        with _history_processing(done=False):
+            return await self.before_model_request(ctx, request_context)
+
     async def before_model_request(
         self,
         ctx: RunContext[AgentDepsT],
         request_context: ModelRequestContext,
     ) -> ModelRequestContext:
+        # Unless this combination, or a container around it, already processed the history, each child's
+        # `process_history` runs at its own position in the chain, right before its `before_model_request`.
+        with_processing = (
+            type(self).process_history is CombinedCapability.process_history and not _history_processed.get()
+        )
         for capability in self._dispatch:
             if (cap_ctx := _ctx_for_active_cap(capability, ctx)) is not None:
                 messages = request_context.messages
-                request_context = await _request_hook_held('before_model_request', capability, cap_ctx, request_context)
+                request_context = await _request_hook_held(
+                    'before_model_request', capability, cap_ctx, request_context, with_processing=with_processing
+                )
                 keep_mirroring(messages, request_context)
         return request_context
 
@@ -1488,6 +1523,8 @@ async def _request_hook_held(
     capability: AbstractCapability[AgentDepsT],
     cap_ctx: RunContext[AgentDepsT],
     request_context: ModelRequestContext,
+    *,
+    with_processing: bool = False,
 ) -> ModelRequestContext:
     """`capability`'s `before_model_request` or `prepare_model_request`, held to its authority below `'operator'`.
 
@@ -1495,7 +1532,12 @@ async def _request_hook_held(
     its own text, and what it adds to the request's messages is held as if it had enqueued it.
     """
     held = _held_to_ceiling(cap_ctx)
-    run_hook = capability.before_model_request if hook == 'before_model_request' else capability.prepare_model_request
+    if hook == 'prepare_model_request':
+        run_hook = capability.prepare_model_request
+    elif with_processing:
+        run_hook = capability._before_model_request_step  # pyright: ignore[reportPrivateUsage]
+    else:
+        run_hook = capability.before_model_request
     if held is None or getattr(type(capability), hook) is getattr(AbstractCapability, hook):
         return await run_hook(cap_ctx, request_context)
     snapshot = snapshot_messages(request_context.messages)
