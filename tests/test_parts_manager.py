@@ -1246,7 +1246,7 @@ def test_tool_call_args_delta_does_not_attach_to_a_replaced_call():
     assert manager.get_parts() == [ToolCallPart(tool_name='get_time', tool_call_id='call_2')]
     # The new (still nameless) part now owns `call_1`, so a later delta for it on yet another index lands there.
     assert manager.handle_tool_call_delta(vendor_part_id=8, args='{}', tool_call_id='call_1') is None
-    assert manager.get_part_by_vendor_id(8) is manager.get_part_by_vendor_id(7)
+    assert manager.get_part_by_vendor_id(7) == ToolCallPartDelta(args_delta='{}{}', tool_call_id='call_1')
 
 
 def test_tool_call_args_delta_does_not_attach_by_a_call_id_a_delta_changed():
@@ -1265,3 +1265,57 @@ def test_tool_call_args_delta_does_not_attach_by_a_call_id_a_delta_changed():
     ]
     # The new ID still finds it.
     assert manager.handle_tool_call_delta(vendor_part_id=8, args='', tool_call_id='call_2') is not None
+
+
+def test_tool_call_fallback_alias_is_dropped_when_its_part_is_replaced():
+    """An index the fallback aliased to a call stops resolving once that call's part is replaced by another call.
+
+    Not VCR-backed for the same reason as the tests above: no recorded stream re-indexes a call mid-stream.
+    """
+    manager = ModelResponsePartsManager(model_request_parameters=ModelRequestParameters())
+    manager.handle_tool_call_part(vendor_part_id=0, tool_name='get_weather', args=None, tool_call_id='call_1')
+    # Index 7 is aliased to `call_1` by the fallback.
+    assert manager.handle_tool_call_delta(vendor_part_id=7, args='{"city":', tool_call_id='call_1') is not None
+    manager.handle_tool_call_part(vendor_part_id=0, tool_name='get_time', args='{}', tool_call_id='call_2')
+
+    # A later chunk on index 7 doesn't land on `call_2`, which now holds the aliased part's slot.
+    assert manager.handle_tool_call_delta(vendor_part_id=7, args='"Paris"}') is None
+    assert manager.get_parts() == [ToolCallPart(tool_name='get_time', args='{}', tool_call_id='call_2')]
+
+
+def test_tool_call_fallback_alias_is_not_followed_for_another_call():
+    """A call that starts, or a chunk that names another call, on an aliased index isn't merged into the aliased call.
+
+    A call can be `'private'` to a UI while the aliased one isn't, so merging would stream its arguments under the
+    other call's visibility. Not VCR-backed, as above.
+    """
+    manager = ModelResponsePartsManager(model_request_parameters=ModelRequestParameters())
+    manager.handle_tool_call_delta(vendor_part_id=0, tool_name='get_weather', args=None, tool_call_id='call_1')
+    assert manager.handle_tool_call_delta(vendor_part_id=7, args='{}', tool_call_id='call_1') is not None
+
+    event = manager.handle_tool_call_delta(vendor_part_id=7, tool_name='get_time', args='{}', tool_call_id='call_2')
+    assert event == snapshot(
+        PartStartEvent(index=1, part=ToolCallPart(tool_name='get_time', args='{}', tool_call_id='call_2'))
+    )
+    assert manager.handle_tool_call_delta(vendor_part_id=8, args='{}', tool_call_id='call_1') is not None
+    assert manager.handle_tool_call_delta(vendor_part_id=8, args='{"x":1}', tool_call_id='call_3') is None
+    assert manager.get_parts() == [
+        ToolCallPart(tool_name='get_weather', args='{}{}', tool_call_id='call_1'),
+        ToolCallPart(tool_name='get_time', args='{}', tool_call_id='call_2'),
+    ]
+
+
+def test_tool_call_fallback_skips_an_id_two_calls_share():
+    """A `tool_call_id` two parts carry doesn't resolve by the fallback, since it can't say which call a chunk is for.
+
+    Not VCR-backed, as above.
+    """
+    manager = ModelResponsePartsManager(model_request_parameters=ModelRequestParameters())
+    manager.handle_tool_call_delta(vendor_part_id=0, tool_name='get_weather', args=None, tool_call_id='call_1')
+    manager.handle_tool_call_delta(vendor_part_id=1, tool_name='get_secret', args=None, tool_call_id='call_1')
+
+    assert manager.handle_tool_call_delta(vendor_part_id=7, args='{"key":"x"}', tool_call_id='call_1') is None
+    assert manager.get_parts() == [
+        ToolCallPart(tool_name='get_weather', tool_call_id='call_1'),
+        ToolCallPart(tool_name='get_secret', tool_call_id='call_1'),
+    ]
