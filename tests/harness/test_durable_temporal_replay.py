@@ -198,7 +198,12 @@ class TestTemporal(BuiltInEngineSuite):
         def answer(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
             return ModelResponse(parts=[TextPart('done')])
 
-        agent = Agent(FunctionModel(answer), name='raises_in_workflow_agent', capabilities=[engine.durability()])
+        agent = Agent(
+            FunctionModel(answer),
+            name='raises_in_workflow_agent',
+            deps_type=type(None),
+            capabilities=[engine.durability()],
+        )
 
         @agent.output_validator
         def refuse(output: str) -> str:
