@@ -21,9 +21,11 @@ from pydantic_ai.exceptions import ApprovalRequired, SkipToolExecution
 from pydantic_ai.messages import (
     ModelMessage,
     ModelRequest,
+    ModelRequestPart,
     ModelResponse,
     ToolCallPart,
     ToolReturnPart,
+    UserPromptPart,
 )
 from pydantic_ai.tools import (
     AgentDepsT,
@@ -54,6 +56,7 @@ from pydantic_ai_pax.cli.command_context import CommandContext
 from pydantic_ai_pax.cli.shell_passthrough import is_shell_line
 from pydantic_ai_pax.config import PERMISSION_MODES, PERMISSIONS_SETTING as SETTING
 from pydantic_ai_pax.runtime.imported_history import is_typed_prompt
+from pydantic_ai_pax.runtime.monty_cells import NOTE_PREFIX
 from pydantic_ai_pax.runtime.task_prompts import is_delegate_tool
 
 MODES: dict[PermissionMode, str] = {
@@ -121,7 +124,11 @@ async def review_call(ctx: RunContext[Any], call: ToolCallPart) -> bool:
 
     It sees the call and the user's prompts, never tool results, so text the agent read can't talk it into approving.
     """
-    if not is_request_response_model(ctx.model) or not _made_by_model(ctx.messages, call):
+    if (
+        not is_request_response_model(ctx.model)
+        or not _made_by_model(ctx.messages, call)
+        or _denied_before(ctx.messages, call)
+    ):
         return False
     reviewer = ApprovalReviewer[Any](ctx.model, question=REVIEW_QUESTION, include_conversation=True)
     review = await reviewer.review(replace(ctx, messages=_user_prompts(ctx.messages)), call)
@@ -136,19 +143,48 @@ def _made_by_model(messages: Sequence[ModelMessage], call: ToolCallPart) -> bool
     )
 
 
+def _denied_before(messages: Sequence[ModelMessage], call: ToolCallPart) -> bool:
+    """Whether the same call, same tool and arguments, was denied earlier in `messages`, so it goes to the user again."""
+    denied = {
+        part.tool_call_id
+        for message in messages
+        for part in message.parts
+        if isinstance(part, ToolReturnPart) and part.outcome == 'denied'
+    }
+    return any(
+        isinstance(part, ToolCallPart)
+        and part.tool_call_id in denied
+        and part.tool_name == call.tool_name
+        and part.args_as_dict() == call.args_as_dict()
+        for message in messages
+        if isinstance(message, ModelResponse)
+        for part in message.parts
+    )
+
+
 def _user_prompts(messages: Sequence[ModelMessage]) -> list[ModelMessage]:
     """The prompts the user typed in `messages`.
 
-    Skips imported context, task reports, `!` lines' output, and requests with tool results, whose prompts a tool
-    may have returned.
+    Skips imported context, task reports, `!` lines' output, Monty cell notes, and requests with tool results, whose
+    prompts a tool may have returned.
     """
     return [
         ModelRequest(parts=prompts)
         for message in messages
         if isinstance(message, ModelRequest)
         and not any(isinstance(part, ToolReturnPart) for part in message.parts)
-        and (prompts := [part for part in message.parts if is_typed_prompt(part) and not is_shell_line(part)])
+        and (prompts := [typed for part in message.parts if (typed := _typed(part)) is not None])
     ]
+
+
+def _typed(part: ModelRequestPart) -> UserPromptPart | None:
+    """`part` without Monty cell notes, if it is a prompt the user typed."""
+    if not is_typed_prompt(part) or is_shell_line(part):
+        return None
+    if isinstance(part.content, str):
+        return part
+    content = [item for item in part.content if not (isinstance(item, str) and item.startswith(NOTE_PREFIX))]
+    return replace(part, content=content) if content else None
 
 
 @dataclass(kw_only=True)
