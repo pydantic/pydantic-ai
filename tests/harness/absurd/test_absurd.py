@@ -124,11 +124,7 @@ class TestDurability:
         Not a VCR test: the spec is a static declaration that involves no provider request for a cassette to cover.
         """
         spec = AbsurdDurability.engine_spec
-        assert (spec.replays_orchestrator_code, spec.thread_wakeable_loop, spec.bounds_blocking_orchestrator_code) == (
-            True,
-            True,
-            False,
-        )
+        assert (spec.replays_orchestrator_code, spec.thread_wakeable_loop) == (True, True)
 
     async def test_requires_name(self) -> None:
         with pytest.raises(UserError, match='unique `name`'):

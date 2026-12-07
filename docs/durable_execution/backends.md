@@ -131,13 +131,8 @@ sandbox, how that code must behave there:
   scheduled from other threads with `call_soon_threadsafe()`. Work that completes on a thread of its
   own must then be called through a blocking portal, with the container's thread waiting for each
   call. Temporal and Azure Durable Task set it to `False`.
-- [`bounds_blocking_orchestrator_code`][pydantic_ai.durable_exec.DurabilityEngineSpec.bounds_blocking_orchestrator_code]: set it to `True` when the engine stops container code that
-  blocks without yielding to its event loop, so a runaway synchronous computation can't hold the
-  worker forever. It matters only where `replays_orchestrator_code` is `True`, since only there must
-  such code run without an elapsed-time limit of its own. Temporal sets it: its deadlock detector
-  fails the workflow task after 2 seconds. Azure Durable Task keeps the default.
 
-Leave all three at their defaults when container code runs on an ordinary asyncio loop and the
+Leave both at their defaults when container code runs on an ordinary asyncio loop and the
 engine doesn't need replays to repeat the recorded path.
 
 Define every field whose engine behavior differs from the defaults. The spec validates non-empty

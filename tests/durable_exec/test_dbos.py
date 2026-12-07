@@ -2943,11 +2943,7 @@ def test_dbos_durability_engine_spec_declares_how_workflow_code_runs() -> None:
     Not a VCR test: the spec is a static declaration that involves no provider request for a cassette to cover.
     """
     spec = DBOSDurability.engine_spec
-    assert (spec.replays_orchestrator_code, spec.thread_wakeable_loop, spec.bounds_blocking_orchestrator_code) == (
-        True,
-        True,
-        False,
-    )
+    assert (spec.replays_orchestrator_code, spec.thread_wakeable_loop) == (True, True)
 
 
 def _durability_model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:

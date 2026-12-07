@@ -813,11 +813,7 @@ def test_engine_spec_declares_how_workflow_code_runs() -> None:
     Not a VCR test: the spec is a static declaration that involves no provider request for a cassette to cover.
     """
     spec = RenderWorkflows.engine_spec
-    assert (spec.replays_orchestrator_code, spec.thread_wakeable_loop, spec.bounds_blocking_orchestrator_code) == (
-        False,
-        True,
-        False,
-    )
+    assert (spec.replays_orchestrator_code, spec.thread_wakeable_loop) == (False, True)
 
 
 def test_unbound_backend_has_an_actionable_error() -> None:
