@@ -95,7 +95,8 @@ xAI that is exactly the name of the provider you selected; Google additionally a
 its pre-v2 names, and reads off the client's transport rather than the provider name which file store it resolves — the
 Gemini Files API on the Gemini Developer API, Cloud Storage (`gs://`) on Vertex AI — as covered under
 [Google image generation](models/google.md#image-generation). OpenAI's image-edit endpoint requires file
-content, so use `BinaryImage` or `ImageUrl` with OpenAI. Image URLs downloaded by Pydantic AI are limited to 50 MiB.
+content, so use `BinaryImage` or `ImageUrl` with OpenAI. Image URLs downloaded by Pydantic AI are limited to 50 MiB
+each and 500 MiB in total per `generate` call.
 
 Editing applies to the whole image: masked editing, where a mask restricts the edit to a region, is not supported.
 Of the providers below only OpenAI exposes that primitive, so there is nothing portable to map it onto yet.
