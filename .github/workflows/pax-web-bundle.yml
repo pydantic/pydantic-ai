@@ -1,4 +1,4 @@
-# description: Rebuilds the clai2 web UI bundle after a web UI change lands on main, and queues a pull request that commits it.
+# description: Rebuilds the Pax web UI bundle after a web UI change lands on main, and queues a pull request that commits it.
 name: Pax web bundle
 
 # Pull requests change `src/pydantic_ai_pax/web-ui` without committing its built, minified bundle:
@@ -8,7 +8,7 @@ name: Pax web bundle
 # step: after a web UI change lands on `main`, it builds the bundle and, when that differs from the
 # committed one, force-pushes it to the `clai2-web-bundle` branch and queues one pull request that
 # changes only the bundle. A later web UI change replaces that branch, so one pull request is open
-# at most and nothing else edits the bundle. Packages do not wait for it: CI, `clai2-bleeding.yml`,
+# at most and nothing else edits the bundle. Packages do not wait for it: CI, `pax-bleeding.yml`,
 # and the release build each build the web UI from source.
 #
 # `main` takes changes only through the merge queue, so this opens a pull request rather than
@@ -25,8 +25,8 @@ on:
       - main
     paths:
       - src/pydantic_ai_pax/web-ui/**
-      - .github/actions/build-clai2-web-ui/**
-      - .github/workflows/clai2-web-bundle.yml
+      - .github/actions/build-pax-web-ui/**
+      - .github/workflows/pax-web-bundle.yml
   workflow_dispatch: {}
 
 permissions: {}
@@ -38,7 +38,7 @@ concurrency:
 
 jobs:
   build:
-    name: build the clai2 web UI bundle
+    name: build the Pax web UI bundle
     if: github.repository == 'pydantic/pydantic-ai' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -55,7 +55,7 @@ jobs:
           ref: ${{ github.sha }}
           persist-credentials: false
 
-      - uses: ./.github/actions/build-clai2-web-ui
+      - uses: ./.github/actions/build-pax-web-ui
         with:
           npm-cache: "false"
 
@@ -83,7 +83,7 @@ jobs:
           overwrite: true
 
   pull-request:
-    name: queue the rebuilt clai2 web UI bundle
+    name: queue the rebuilt Pax web UI bundle
     needs: build
     if: needs.build.outputs.stale == 'true'
     runs-on: ubuntu-latest

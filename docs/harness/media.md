@@ -5,7 +5,7 @@ description: "Store large images, audio, and text from Pydantic AI message histo
 
 # Media Externalization
 
-Content-addressed stores and walker helpers for moving large binary and text payloads out of Pydantic AI message history and replacing them with short `media+sha256://` URIs. This package is supporting infrastructure, not an agent capability: nothing on this page mounts on `Agent(capabilities=[...])`. If you want snapshots that externalize large payloads automatically, start with [Step Persistence](step-persistence.md); read this page when you configure a store yourself or call the walker helpers directly.
+Content-addressed media stores and walker helpers that move large binary and text payloads out of Pydantic AI message history, replacing them with short `media+sha256://` URIs. This package is supporting infrastructure, not an agent capability: nothing on this page mounts on `Agent(capabilities=[...])`. If you want snapshots that externalize large payloads automatically, start with [Step Persistence](step-persistence.md); read this page when you configure a store yourself or call the walker helpers directly.
 
 !!! note "Import path"
     Import these helpers from their submodule; there is no top-level `pydantic_ai_harness` re-export:
@@ -47,7 +47,7 @@ flowchart TB
 
 ## Why content-addressing
 
-A conversation that carries images, audio, other `BinaryContent`, or large text parts (such as large tool returns) inlines those payloads into every persisted snapshot. Content-addressed stores key each payload by its SHA-256 hash and store a `media+sha256://` URI in its place, so identical bytes are written once regardless of how many messages or snapshots reference them. Moving to another storage backend is a one-line swap because the URI does not change.
+A conversation with images, audio, other `BinaryContent`, or large text parts (such as large tool returns) inlines those payloads into every persisted snapshot. Content-addressed stores derive each URI from the payload's SHA-256 hash, so identical bytes are written once no matter how many messages or snapshots reference them. Moving to a different store backend is a one-line swap because the URI does not change.
 
 ## Stores
 
@@ -58,24 +58,22 @@ Every store implements the `MediaStore` protocol (`put`, `get`, `exists`, `publi
 | `FileMediaStore(directory=...)` | A directory on disk | Local runs and tests |
 | `SqliteMediaStore(database=...)` | A SQLite database | A single-file store that travels with the data |
 | `S3MediaStore(bucket=, endpoint=, region=, ...)` | S3 or an S3-compatible bucket | Shared or production storage |
-| `MongoMediaStore(client= or db_url=, database=, ...)` | MongoDB (sha256-addressed chunking) | A MongoDB deployment; blobs larger than one BSON document |
+| `MongoMediaStore(client= or db_url=, database=, ...)` | MongoDB (SHA-256-addressed chunking) | A MongoDB deployment; blobs larger than one BSON document |
 | `PostgresMediaStore(pool, table=...)` | PostgreSQL (one `BYTEA` row per blob) | A PostgreSQL deployment; blobs up to 1 GB |
 
 `S3MediaStore` uses path-style URLs plus handrolled SigV4, so it is compatible with AWS S3, Cloudflare R2 (`region='auto'`), MinIO, and other S3-compatible providers. It uses PUT/GET/HEAD only: no multipart, lifecycle, or listing. `SqliteMediaStore` also accepts `connection=` instead of `database=` to share a `sqlite3.Connection`. On that connection, `put` commits its insert when no transaction is open and otherwise leaves the commit to you; a Python 3.12+ `autocommit=False` connection always has one open. The store's first call creates its table without committing, so inside your transaction the table lands when you commit. A connection the store opens from `database=` waits up to 30 seconds for another writer before raising `database is locked`; a `connection=` keeps whatever timeout the caller set.
 
-`MongoMediaStore` requires the `mongodb` extra (`pymongo>=4.17.0`). Pass a shared `AsyncMongoClient` via `client=` or a connection string via `db_url=`; `database=` is always required. When using `db_url=`, the store owns the client and adds `pydantic-ai-harness` and its version to the MongoDB connection handshake metadata; call `await store.aclose()` to release it. A caller-provided `client=` is left as configured.
+`MongoMediaStore` needs the `mongodb` extra (`pymongo>=4.17.0`). Pass a shared `AsyncMongoClient` as `client=`, or a connection string as `db_url=` (the store then owns the client; call `await store.aclose()` to release it). `database=` is always required. A store-owned client adds `pydantic-ai-harness` and its version to MongoDB connection handshake metadata; a caller-supplied `client=` is left unchanged.
 
-Each blob is stored as SHA-256-addressed chunks in a `<collection>_chunks` collection with a manifest document (`_id = <digest>`) in `<collection>`, allowing blobs larger than MongoDB's 16 MiB BSON document limit. Chunks are keyed by chunk size, so writers using different `chunk_size_bytes` (a retry after a crash, or two processes at once) do not overwrite each other's chunks. `get` verifies reassembled bytes against the URI's SHA-256 digest and raises `ValueError` on missing or corrupt chunks.
-
-There is no streaming API: `put` accepts the full payload as `bytes` and `get` reassembles all chunks into a single `bytearray`, so blobs must fit in process memory. `MediaContext.metadata` is stored inline in the manifest document without chunking, so keep per-blob metadata small.
+Each blob is stored as SHA-256-addressed chunks in a chunk collection with one manifest document per blob (`_id = <digest>`), which keeps documents under MongoDB's 16 MiB BSON limit while preserving content-addressed deduplication. `put` takes the full payload as `bytes` and `get` reassembles all chunks in memory (there is no streaming API), verifying the reassembled bytes against the URI's SHA-256 (`ValueError` on missing or corrupt chunks). Writers with different `chunk_size_bytes` do not overwrite each other's chunks. The manifest holds `MediaContext.metadata` inline and is not chunked, so keep per-blob metadata small.
 
 ```bash
 pip/uv-add "pydantic-ai-harness[mongodb]"
 ```
 
-Two constructor parameters configure the collection layout: `collection=` (default `'media'`, validated against `[A-Za-z_][A-Za-z0-9_]*`) names the manifest collection and derives `<collection>_chunks`, and `chunk_size_bytes=` (default 8 MiB) sets the split size (valid from 1 byte up to 16 MiB minus 64 KiB of headroom for chunk document fields).
+`collection=` (default `'media'`) names the manifest collection and derives the chunk collection as `<collection>_chunks`; names outside `[A-Za-z_][A-Za-z0-9_]*` are rejected. `chunk_size_bytes=` (default 8 MiB) sets the split size and is rejected below 1 byte or above 16 MiB minus 64 KiB for chunk document overhead.
 
-On its first `put` or `get`, the store calls `createIndex` for a compound `(files_id, n)` index on the chunk collection, which avoids collection scans during reassembly. The connecting database user needs index-creation privileges (a restricted Atlas role may lack this), and pointing the store at an already-populated collection pays the index build on that first call.
+On its first `put` or `get`, the store creates a compound `(files_id, n)` index on the chunk collection so reassembly avoids collection scans. The connecting user needs index-creation privileges (a restricted Atlas role may not have them), and pointing the store at an already-populated collection pays the index build on that first call.
 
 ```python
 from pymongo import AsyncMongoClient
@@ -128,9 +126,9 @@ messages = ModelMessagesTypeAdapter.validate_python(await restore_media(lean, me
 
 `externalize_media` externalizes both large `BinaryContent` and large text: any message part whose string `content` reaches `threshold_bytes` UTF-8 bytes (`TextPart`, `ThinkingPart`, a string-returning `ToolReturnPart`, a string-valued `UserPromptPart`), plus any `TextContent` element travelling inside a `UserPromptPart.content` sequence or a `ToolReturn`, including a `StructuredContent`, whose rendered text is externalized while its structured `value` stays inline. The same `threshold_bytes` governs binary and text, and payloads below it stay inline. Round-trip is transparent: `restore_media` re-inlines binary bytes and text symmetrically. `BinaryContent` `data` that is not canonical base64 stays inline, since a tool can return a dict of the same shape. If you need to key media yourself, `media_uri_for` and `parse_media_uri` give you the raw URI round-trip.
 
-Compatibility is upgrade-only: the current `restore_media` reads snapshots written by earlier releases. Older releases cannot validate externalized text markers and do not restore escaped caller keys. A current reader raises `ValueError` when encountering a marker format version newer than itself. Keep a current reader for persisted snapshots.
+Compatibility is upgrade-only: the current `restore_media` reads snapshots written by earlier releases. An older release fails on externalized text, and reads escaped markers without restoring the caller's original keys. A current reader raises `ValueError` on a marker format newer than itself. Keep a current reader for persisted snapshots.
 
-Payloads (such as tool returns) that contain keys colliding with the internal marker format are escaped on write and restored transparently on read. Restore an already-externalized tree before passing it to `externalize_media` again; otherwise existing markers are treated as literal data and wrapped.
+Payloads (such as tool returns) that use the same keys as the internal marker format are escaped on write and restored transparently on read. Do not pass an already-externalized tree back into `externalize_media`: restore it first, or existing markers are treated as literal data and wrapped.
 
 ## Public URLs
 
@@ -151,7 +149,7 @@ store = S3MediaStore(
 )
 ```
 
-A presigned or rotating-signature URL: pass any async callable that takes `(uri, MediaContext)`:
+For a presigned or rotating-signature URL, pass any async callable that takes `(uri, MediaContext)`:
 
 ```python
 from pydantic_ai_harness.media import MediaContext, S3MediaStore
@@ -209,7 +207,7 @@ If your strategy depends on `ctx.media_type`, the same context must be supplied 
 | `MediaStore` | Async content-addressed store protocol (`put` / `get` / `exists` / `public_url` / `get_metadata`) |
 | `FileMediaStore`, `SqliteMediaStore`, `S3MediaStore`, `MongoMediaStore`, `PostgresMediaStore` | Concrete stores (`MongoMediaStore` needs the `mongodb` extra) |
 | `PostgresPool`, `PostgresConnection` | The asyncpg-compatible pool and connection protocols `PostgresMediaStore` accepts |
-| `MediaContext` | Per-operation context (media type, filename, tags) threaded through store operations |
+| `MediaContext` | Per-operation context (`media_type`, `filename`, `metadata`) threaded through store operations |
 | `KeyStrategy`, `default_key_strategy` | On-store key layout |
 | `PublicUrlResolver`, `make_static_public_url` | Resolve a stored URI to a public URL |
 | `externalize_media`, `restore_media` | Walk a JSON message tree to externalize / rehydrate large binary and text payloads |
@@ -219,4 +217,4 @@ Source: [`pydantic_ai_harness/media/`](https://github.com/pydantic/pydantic-ai/t
 
 ## Related
 
-- [Step Persistence](step-persistence.md): the first consumer of these stores, externalizing large `BinaryContent` and text parts in run snapshots.
+- [Step Persistence](step-persistence.md): uses these stores to externalize large `BinaryContent` and text parts in run snapshots.
