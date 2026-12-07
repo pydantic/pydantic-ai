@@ -1733,6 +1733,14 @@ class TestProtectedCommandWords:
         commands = ['cp staged/config .git/', 'mv hook repo/.git/hooks', 'cp staged/config git/']
         assert await _held(*map(_command, commands), paths=['.git/config', '.git/hooks/*']) == commands[:2]
 
+    async def test_a_recursive_glob_may_stand_for_no_folders(self) -> None:
+        commands = [
+            'tee /home/**/alice/.config/pax/config.db < x',
+            "bash -O globstar -c 'tee /home/**/alice/.config/pax/config.db < x'",
+            'tee /srv/**/notes.md < x',
+        ]
+        assert await _held(*map(_command, commands), paths=['/home/alice/.config/pax/*']) == commands[:2]
+
     async def test_pwd_is_the_working_directory_not_this_processs(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
