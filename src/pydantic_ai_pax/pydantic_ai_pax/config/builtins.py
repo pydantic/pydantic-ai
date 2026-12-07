@@ -14,7 +14,7 @@ DEFAULT_PLUGINS: tuple[PluginSettings, ...] = (
         },
     ),
     PluginSettings(id='ask_user', factory='pydantic_ai_pax.builtin_plugins.ask_user_menu'),
-    PluginSettings(id='cdp_browser', factory='pydantic_ai_pax.builtin_plugins.cdp_browser'),
+    PluginSettings(id='cdp_browser', factory='pydantic_ai_pax.builtin_plugins.cdp_browser', enabled=False),
     PluginSettings(id='repo_context', factory='pydantic_ai_pax.builtin_plugins.repo_context'),
     PluginSettings(id='compaction', factory='pydantic_ai_pax.builtin_plugins.compaction', settings={}),
     PluginSettings(id='refinement', factory='pydantic_ai_pax.builtin_plugins.refinement'),

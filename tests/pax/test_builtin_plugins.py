@@ -58,6 +58,7 @@ CURATED = {
 }
 OPT_IN = {
     'aoe',
+    'cdp_browser',
     'day_ai',
     'github',
     'google_workspace',
