@@ -37,6 +37,7 @@ _GLOB_LIMIT = 4096
 _COMMAND_LIMIT = 65536
 """Longer commands aren't parsed: no rule allows them, and they ask when an ask or deny command rule applies."""
 _ASSIGNMENT = re.compile(r'[A-Za-z_]\w*=')
+_REDIRECTS = frozenset({'>', '>>', '<', '<>', '>&', '<&', '&>', '&>>', '>|'})
 _DESCRIPTOR = re.compile(r'.*&(\d+|-)')
 """A redirection to a file descriptor, such as `2>&1` or `>&-`, rather than to a file."""
 _HARMLESS_REDIRECTS = frozenset({('>', '/dev/null'), *(('>&', str(fd)) for fd in range(10))})
@@ -202,8 +203,8 @@ def _segments(command: str) -> list[_Segment] | None:
             segments.append(_Segment())
         elif _is_word(token):
             segment.words.append(token)
-        elif _UNSPLITTABLE_OPERATOR.search(token):
-            return None
+        elif _UNSPLITTABLE_OPERATOR.search(token) or token not in _REDIRECTS:
+            return None  # such as `;>`, two operators the lexer joined
         else:
             target = True
             segment.redirected |= (token, following) not in _HARMLESS_REDIRECTS
@@ -382,7 +383,19 @@ _WRITE_IN_PLACE = frozenset({'sed', 'perl'})
 _IN_PLACE_OPTION = re.compile(r'-[A-Za-z]*i(.*)|--in-place=?(.*)')
 """`sed -i` or `perl -i`, with the backup suffix, if any, as its group."""
 _WRITERS = _WRITE_EVERY_OPERAND | _WRITE_DESTINATION | _WRITE_IN_PLACE
-_TARGET_DIRECTORY = re.compile(r'--target-directory(?:=(.*))?|-[A-Za-z]*t(.*)')
+_SHORT_TARGET_DIRECTORY = re.compile(r'-[A-Za-z]*t(.*)')
+
+
+def _target_directory(arg: str) -> str | None:
+    """The directory a `-t` or `--target-directory` option, or a GNU abbreviation of it, names in `arg`.
+
+    `''` when it is in the next argument, `None` for another option.
+    """
+    name, _, value = arg.partition('=')
+    if len(name) > 3 and '--target-directory'.startswith(name):
+        return value
+    match = None if arg.startswith('--') else _SHORT_TARGET_DIRECTORY.fullmatch(arg)
+    return None if match is None else match[1]
 
 
 def _split_options(args: Sequence[str], *, target: bool) -> tuple[list[str], list[str]]:
@@ -395,7 +408,7 @@ def _split_options(args: Sequence[str], *, target: bool) -> tuple[list[str], lis
             operands += words
         elif not arg.startswith('-'):
             operands.append(arg)
-        elif target and (match := _TARGET_DIRECTORY.fullmatch(arg)) and not (match[1] or match[2]):
+        elif target and _target_directory(arg) == '':
             options.append(f'--target-directory={next(words, "")}')
         else:
             options.append(arg)
@@ -405,7 +418,7 @@ def _split_options(args: Sequence[str], *, target: bool) -> tuple[list[str], lis
 def _destinations(options: Sequence[str], operands: Sequence[str]) -> list[str] | None:
     """Each operand in `cp`, `install`, `ln` or `mv`'s `-t` directory, else in its last one; `None` past a size budget."""
     directory = next(
-        (match[1] or match[2] or '' for arg in options if (match := _TARGET_DIRECTORY.fullmatch(arg))),
+        (directory for arg in options if (directory := _target_directory(arg)) is not None),
         operands[-1] if operands else '',
     )
     if len(directory) * len(operands) > _COMMAND_LIMIT:
@@ -464,7 +477,7 @@ def _written(command: str | None, paths: Sequence[str], *, posix: bool) -> list[
     if targets is None:
         # PowerShell also passes a value as `-Name:value`, and a list as `a,b`.
         unquoted = re.sub(r'[\'"\\]' if posix else r'[\'"`]|(?<!\w)-\w+:', '', command)
-        targets = _loose([unquoted if posix else unquoted.replace(',', ' ')])
+        targets = _loose([re.sub(r'=' if posix else r'[=,]', ' ', unquoted)])  # also `--opt=PATH`
         if _expands(command) and ('>' in command or not _WRITERS.isdisjoint(targets)):
             return None  # an expanded word may be the file written
     return None if any(_GLOB.search(target) for target in targets) else targets
