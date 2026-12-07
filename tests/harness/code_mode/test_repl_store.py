@@ -93,6 +93,17 @@ def foreign(state: bytes) -> bytes:
     return b'not a monty dump'
 
 
+def with_record(record: bytes | None) -> Callable[[bytes], bytes]:
+    """Replace a saved state's file record line with `record`, or cut the state off before it when `None`."""
+
+    def damage(state: bytes) -> bytes:
+        header, limits, _record, dump = state.split(b'\n', 3)
+        prefix = header + b'\n' + limits + b'\n'
+        return prefix + b'[]' if record is None else prefix + record + b'\n' + dump
+
+    return damage
+
+
 def agent_with(
     store: CodeModeReplStore[None], scripts: Mapping[str, Mapping[str, object]] = SCRIPTS, *, eager: bool = False
 ) -> Agent[None, str]:
@@ -223,6 +234,10 @@ class TestCodeModeReplStore:
         [
             pytest.param(truncated, 'could not restore the saved REPL state', id='truncated'),
             pytest.param(foreign, 'saved in another format', id='foreign'),
+            pytest.param(with_record(b'['), 'saved in another format', id='record_not_json'),
+            pytest.param(with_record(b'{}'), 'saved in another format', id='record_not_a_list'),
+            pytest.param(with_record(b'[1]'), 'saved in another format', id='record_not_digests'),
+            pytest.param(with_record(None), 'saved in another format', id='record_without_dump'),
         ],
     )
     async def test_unloadable_state_starts_a_fresh_repl(
