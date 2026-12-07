@@ -21,6 +21,7 @@ from anyio import create_task_group, fail_after, open_process, run_process, to_t
 from anyio.abc import ByteReceiveStream
 
 from pydantic_ai_pax.runtime.git_command import GitError as GitError, git_command, git_environment
+from pydantic_ai_pax.runtime.processes import git_executable
 from pydantic_ai_pax.runtime.temporary_directory import temporary_directory
 
 FileStatus = Literal['A', 'M', 'D']
@@ -83,8 +84,10 @@ class DiffResult:
     all_paths: frozenset[str] = frozenset()
 
 
-def _git_command(args: Sequence[str]) -> list[str]:
-    return git_command('--no-optional-locks', '-c', 'core.quotepath=off', *args)
+async def _git_command(args: Sequence[str]) -> list[str]:
+    return git_command(
+        await to_thread.run_sync(git_executable), '--no-optional-locks', '-c', 'core.quotepath=off', *args
+    )
 
 
 def _git_environment(index: Path | None = None, *, isolated: bool = False) -> dict[str, str]:
@@ -110,7 +113,7 @@ async def run_git(
     true, API-key env vars are filtered, prompts are disabled, and stdin is closed.
     """
     cmd_timeout = GIT_TIMEOUT if timeout is None else timeout
-    command = _git_command(args)
+    command = await _git_command(args)
     stdin = DEVNULL if isolated and input is None else None
     try:
         with fail_after(cmd_timeout):
@@ -167,7 +170,7 @@ async def run_git_bounded(
     Returns `(stdout, truncated)`. When `truncated` is true, the subprocess was terminated early.
     """
     cmd_timeout = GIT_TIMEOUT if timeout is None else timeout
-    command = _git_command(args)
+    command = await _git_command(args)
     stdout_result: list[tuple[bytes, bool]] = []
     stderr_result: list[tuple[bytes, bool]] = []
     try:

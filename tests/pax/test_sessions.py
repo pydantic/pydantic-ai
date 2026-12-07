@@ -54,9 +54,12 @@ from pydantic_ai_harness.step_persistence.conversations import (
 )
 from pydantic_ai_pax import DEFAULT_PLUGINS, create_agent
 from pydantic_ai_pax.app import STOCK_PLUGINS, create_stock_agent
+from pydantic_ai_pax.cli.command_context import CommandContext
+from pydantic_ai_pax.config import Settings
+from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import ConversationChanged, ConversationDeleted, PluginHost, load_plugin
 from pydantic_ai_pax.runtime.session import Session, SessionStepStore
-from pydantic_ai_pax.runtime.sessions import PersistencePlugin
+from pydantic_ai_pax.runtime.sessions import PersistencePlugin, Sessions
 from tests.pax.test_session_browser import repository
 
 
@@ -1024,6 +1027,44 @@ async def test_running_stock_sessions_keep_independent_plugin_snapshots(tmp_path
 def test_stock_coder_enables_delegation() -> None:
     assert next(plugin for plugin in STOCK_PLUGINS if plugin.id == 'coder').settings['sub_agents'] is True
     assert next(plugin for plugin in DEFAULT_PLUGINS if plugin.id == 'coder').settings['sub_agents'] is False
+
+
+async def test_sessions_listing_backfill_names_parameter(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """`Sessions.listing()` queues untitled entries for naming by default and skips backfill with `backfill_names=False`."""
+    store = SqliteSessionStore(database=tmp_path / 'sessions.db')
+    await store.save(
+        summary=ConversationSummary(id='conv-untitled', workspace=str(tmp_path), title_source='fallback'),
+        messages=[ModelRequest.user_text_prompt('hi'), ModelResponse(parts=[TextPart('hello')])],
+    )
+    session = Session[None, str](
+        Agent(TestModel(), deps_type=type(None)),
+        deps=None,
+        conversations=store,
+        workspace=tmp_path,
+    )
+    sessions = Sessions(
+        session=session,
+        store=store,
+        context=CommandContext(
+            settings=Settings(session_namer=True),
+            store=SettingsStore(tmp_path / 'config.db'),
+            apply_setting=lambda _key, _settings: None,
+        ),
+    )
+    try:
+        backfill_calls: list[int] = []
+
+        def spy_backfill(entries: Sequence[ConversationSummary], *, client: object) -> None:
+            backfill_calls.append(len(entries))
+
+        monkeypatch.setattr(sessions.namer, 'backfill', spy_backfill)
+
+        assert len(await sessions.listing(archived=None, backfill_names=False)) == 1
+        assert backfill_calls == []
+        assert len(await sessions.listing(archived=None)) == 1
+        assert backfill_calls == [1]
+    finally:
+        sessions.close()
 
 
 async def test_session_fork_at_earlier_point_keeps_original_and_diverges_independently(tmp_path: Path) -> None:

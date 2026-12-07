@@ -12,8 +12,8 @@ from pydantic.dataclasses import dataclass as pydantic_dataclass
 from render.workflows import TaskContext, Workflows
 from typing_extensions import TypedDict
 
-from pydantic_ai import Agent, RunContext, Tool
-from pydantic_ai.capabilities import Hooks
+from pydantic_ai import Agent, RunContext, Tool, capture_run_messages
+from pydantic_ai.capabilities import AbstractCapability, Hooks
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
     ImageUrl,
@@ -23,6 +23,7 @@ from pydantic_ai.messages import (
     ToolCallPart,
     ToolKind,
     ToolReturnPart,
+    UserPromptPart,
 )
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
@@ -626,7 +627,13 @@ async def test_unregistered_model_instance_is_rejected_before_dispatch() -> None
     assert context.task_names == []
 
 
-async def test_worker_context_keeps_availability_validation_and_enqueue_guards() -> None:
+async def test_worker_context_keeps_availability_validation_and_queue_guards() -> None:
+    """What a child task's tool enqueues reaches the parent only through the task's JSON result.
+
+    The child runs on a context rebuilt from JSON, with no live path to the parent's queue, so the parent's history
+    holding the message shows the result carried it. Replaying a recorded result isn't exercised here. Changing a
+    queued message inside the task still raises.
+    """
     runtime = RenderWorkflows[None](Workflows())
     agent = Agent[None, str](
         TestModel(call_tools=['inspect_context']),
@@ -642,8 +649,10 @@ async def test_worker_context_keeps_availability_validation_and_enqueue_guards()
         assert 'visible' in ctx.active_capability_ids
         assert ctx.is_tool_available('inspect_context')
         assert ctx.validation_context == {'worker_run_id': ctx.run_id}
+        enqueue_id = ctx.enqueue('carried to the parent')
+        assert enqueue_id is not None
         with pytest.raises(UserError, match='not supported inside a durable task'):
-            ctx.enqueue('cannot be transferred to the parent')
+            ctx.dequeue(enqueue_id)
         with pytest.raises(UserError, match='not supported inside a durable task'):
             ctx.cancel()
         with pytest.raises(UserError, match="'messages' is not available"):
@@ -651,8 +660,47 @@ async def test_worker_context_keeps_availability_validation_and_enqueue_guards()
         return 'context checked'
 
     context = RecordingTaskContext()
-    assert 'context checked' in await run_agent_in_task(agent, runtime, context)
+    with capture_run_messages() as messages:
+        assert 'context checked' in await run_agent_in_task(agent, runtime, context)
     assert 'worker-context-contract__function_toolset__<agent>.call_tool' in context.task_names
+    assert [part.content for message in messages for part in message.parts if isinstance(part, UserPromptPart)] == [
+        'go',
+        'carried to the parent',
+    ]
+
+
+async def test_in_flight_works_in_workflow_code_and_raises_in_child_tasks() -> None:
+    """`ctx.in_flight` works in workflow code, such as a capability hook, and raises in a child task."""
+    errors: list[str] = []
+    live: list[int] = []
+
+    class InFlightInWorkflowCode(AbstractCapability[None]):
+        async def before_run(self, ctx: RunContext[None]) -> None:
+            live.append(len(ctx.in_flight.live()))
+
+    runtime = RenderWorkflows[None](Workflows())
+    agent = Agent[None, str](
+        TestModel(call_tools=['in_task']),
+        name='in-flight-contract',
+        deps_type=type(None),
+        capabilities=[InFlightInWorkflowCode(), runtime],
+    )
+
+    @agent.tool
+    async def in_task(ctx: RunContext[None]) -> str:
+        with pytest.raises(UserError) as exc_info:
+            _ = ctx.in_flight
+        errors.append(str(exc_info.value))
+        return 'checked'
+
+    context = RecordingTaskContext()
+    assert 'checked' in await run_agent_in_task(agent, runtime, context)
+    assert 'in-flight-contract__function_toolset__<agent>.call_tool' in context.task_names
+    assert live == [0]
+    assert errors == [
+        "`ctx.in_flight` is not supported inside a durable task: the durable runtime replays the task's recorded "
+        'result without re-running your code, so work it started or registered would be lost.'
+    ]
 
 
 async def test_model_compaction_preserves_settings_and_rebuilds_the_worker_model() -> None:

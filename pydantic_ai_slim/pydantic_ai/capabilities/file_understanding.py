@@ -316,7 +316,7 @@ def _substitute(message: ModelMessage, profile: ModelProfile, descriptions: dict
             part = replace(part, content=[_text_for(item, profile, descriptions) for item in part.content])
         elif isinstance(part, ToolReturnPart) and part.files:
             items = [_text_for(item, profile, descriptions) for item in part.content_items()]
-            part = replace(part, content=items if isinstance(part.content, list) else items[0])
+            part = replace(part, content=items if isinstance(part.content, (list, tuple)) else items[0])
         parts.append(part)
     return replace(message, parts=parts) if parts != original_parts else message
 
