@@ -8,15 +8,16 @@ from __future__ import annotations as _annotations
 
 import json
 from collections.abc import AsyncIterable, Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 import httpx2
 import pytest
 
 from pydantic_ai import Agent, DeferredToolRequests, RunContext
-from pydantic_ai.exceptions import UserError
-from pydantic_ai.messages import AgentStreamEvent, FinishReason, ModelResponse, ModelResponseState
+from pydantic_ai._output import is_tool_call_cut_off
+from pydantic_ai.exceptions import IncompleteToolCall, UserError
+from pydantic_ai.messages import AgentStreamEvent, FinishReason, ModelMessage, ModelResponse, ModelResponseState
 from pydantic_ai.models import Model
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.toolsets import ExternalToolset
@@ -399,3 +400,54 @@ async def test_deferred_tool_pause_on_cut_off_stream_resumes_as_a_pause(allow_mo
     assert [call.tool_name for call in paused.output.calls] == ['delete_file']
     assert resumed.output == paused.output
     assert len(requests) == 1
+
+
+def _anthropic_tool_use_events(*, block_stops: bool) -> list[str]:
+    events = _anthropic_tool_use(0, 'call_create', 'create_file', '{"path": "a.py"}')
+    return [_ANTHROPIC_EVENTS[0], *(events if block_stops else events[:-1])]
+
+
+async def _run_tool_use_stream(events: list[str]) -> tuple[list[str], list[ModelMessage]]:
+    """Run an agent whose first Anthropic stream is `events` (no terminal event) and whose second completes."""
+    first = ''.join(events).encode()
+    second = ''.join(
+        (*_ANTHROPIC_EVENTS, _ANTHROPIC_CONTENT_BLOCK_STOP, _ANTHROPIC_MESSAGE_DELTA, _ANTHROPIC_MESSAGE_STOP)
+    ).encode()
+    bodies = iter([first, second])
+    ran: list[str] = []
+
+    def handle(_: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(200, headers={'content-type': 'text/event-stream'}, content=next(bodies))
+
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handle)) as http_client:
+        agent = Agent(_anthropic(http_client))
+
+        @agent.tool_plain
+        def create_file(path: str) -> str:
+            ran.append(path)
+            return f'Created {path}'
+
+        result = await agent.run('Create a.py.')
+    return ran, result.all_messages()
+
+
+@pytest.mark.skipif(not anthropic_available(), reason='anthropic not installed')
+async def test_tool_call_whose_block_finished_runs_on_stream_without_terminal_event(allow_model_requests: None):
+    """Only `message_stop` is missing: the call's own block ended, so its arguments are complete and it runs."""
+    ran, messages = await _run_tool_use_stream(_anthropic_tool_use_events(block_stops=True))
+
+    response = messages[1]
+    assert isinstance(response, ModelResponse)
+    assert response.state == 'incomplete'
+    assert ran == ['a.py']
+    assert not is_tool_call_cut_off(response)
+
+    # Without the record, which a client-supplied history loses, the call counts as cut off.
+    assert is_tool_call_cut_off(replace(response, metadata=None))
+
+
+@pytest.mark.skipif(not anthropic_available(), reason='anthropic not installed')
+async def test_tool_call_whose_block_did_not_finish_raises_on_stream_without_terminal_event(allow_model_requests: None):
+    """The stream stops inside the call's own block, so its arguments may be incomplete and it doesn't run."""
+    with pytest.raises(IncompleteToolCall, match='response stream ended'):
+        await _run_tool_use_stream(_anthropic_tool_use_events(block_stops=False))

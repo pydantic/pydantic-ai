@@ -1183,3 +1183,35 @@ def test_apply_event_preserves_stream_part_indexes():
     assert replay_manager.get_parts() == snapshot(
         [TextPart(content='hello world'), TextPart(content='goodbye everyone')]
     )
+
+
+def test_last_tool_call_finished():
+    """A call is finished when it arrives whole or its block is marked as ended, and a later delta reopens it."""
+    manager = ModelResponsePartsManager(model_request_parameters=ModelRequestParameters())
+    assert not manager.last_tool_call_finished()
+
+    next(manager.handle_text_delta(vendor_part_id='text', content='hi'))
+    assert not manager.last_tool_call_finished()
+
+    next(manager.handle_tool_call_delta_events(vendor_part_id='streamed', tool_name='tool', args='{"a":'))
+    assert not manager.last_tool_call_finished()
+    manager.mark_part_finished('unknown')
+    assert not manager.last_tool_call_finished()
+    manager.mark_part_finished('streamed')
+    assert manager.last_tool_call_finished()
+    next(manager.handle_tool_call_delta_events(vendor_part_id='streamed', args=' 1}'))
+    assert not manager.last_tool_call_finished()
+
+    manager.handle_tool_call_part(vendor_part_id='whole', tool_name='tool', args='{}')
+    assert manager.last_tool_call_finished()
+    manager.handle_tool_call_part(vendor_part_id='growing', tool_name='tool', args='', finished=False)
+    assert not manager.last_tool_call_finished()
+
+    manager.handle_part(vendor_part_id='part', part=ToolCallPart('tool', '{}'))
+    assert manager.last_tool_call_finished()
+    manager.handle_part(vendor_part_id='text-part', part=TextPart('done'))
+    assert not manager.last_tool_call_finished()
+
+    only_delta = ModelResponsePartsManager(model_request_parameters=ModelRequestParameters())
+    only_delta.handle_tool_call_delta(vendor_part_id='nameless', args='{}')
+    assert not only_delta.last_tool_call_finished()

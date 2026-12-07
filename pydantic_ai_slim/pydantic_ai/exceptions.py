@@ -1544,8 +1544,8 @@ class IncompleteToolCall(OutputTokenLimitExceeded):
 
     Either the response hit the token limit with the tool call's arguments empty or JSON that doesn't parse, or the
     response's stream ended before the provider's terminal event (its
-    [`state`][pydantic_ai.messages.ModelResponse.state] is `'incomplete'`), so nothing confirms the response's last
-    tool call finished, even when its arguments parse. Only the response's last tool call can be cut off.
+    [`state`][pydantic_ai.messages.ModelResponse.state] is `'incomplete'`) before the block of its last tool call
+    finished, so nothing confirms that call finished, even when its arguments parse. Only the response's last tool call can be cut off.
 
     The call is never validated, so no validate hook, such as one that repairs malformed JSON arguments, can make it
     look complete. When the response also has a final result, or an output tool call with valid arguments, a cut-off

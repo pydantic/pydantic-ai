@@ -141,6 +141,8 @@ class ModelResponsePartsManager:
         default_factory=dict[int, list[str]], init=False, repr=False, compare=False
     )
     """Unmaterialized string deltas, keyed by part index."""
+    _finished_part_indices: set[int] = field(default_factory=set[int], init=False, repr=False, compare=False)
+    """Indices of the parts whose own block the provider ended, see `mark_part_finished`."""
     _tool_kind_by_name: dict[str, ToolPartKind] = field(default_factory=dict[str, ToolPartKind], init=False, repr=False)
     """Cached `{tool_name: tool_kind}` for the function and output tools, built at construction time."""
     _ui_visibility_by_name: dict[str, ToolUIVisibility] = field(
@@ -206,6 +208,25 @@ class ModelResponsePartsManager:
             for index, p in enumerate(self._parts)
             if not isinstance(p, ToolCallPartDelta)
         ]
+
+    def mark_part_finished(self, vendor_part_id: VendorId) -> None:
+        """Record that the provider ended the block of the part tracked under `vendor_part_id`, if there is one.
+
+        A streamed model calls this from the event that ends a tool call's block (such as Anthropic's
+        `content_block_stop`), so a stream that stops later can tell a call whose arguments were complete from one
+        cut off mid-block: see `last_tool_call_finished`. A tool call that arrives whole in one event counts as
+        finished already; one streamed as deltas with no end signal stays unfinished.
+        """
+        if (part_index := self._vendor_id_to_part_index.get(vendor_part_id)) is not None:
+            self._finished_part_indices.add(part_index)
+
+    def last_tool_call_finished(self) -> bool:
+        """Whether the last part `get_parts()` returns is a tool call whose block the provider ended."""
+        for index in range(len(self._parts) - 1, -1, -1):
+            part = self._parts[index]
+            if not isinstance(part, ToolCallPartDelta):
+                return index in self._finished_part_indices and isinstance(self._materialized_part(index), ToolCallPart)
+        return False
 
     def get_part(self, index: int) -> ManagedPart:
         """Return the part its `PartStartEvent` gave `index`, restored as `get_parts()` restores it.
@@ -545,6 +566,7 @@ class ModelResponsePartsManager:
                     self._string_buffers[part_index] = buffer
                 raise
             self._parts[part_index] = updated_part
+            self._finished_part_indices.discard(part_index)
             if isinstance(updated_part, ToolCallPart | NativeToolCallPart):
                 if isinstance(existing_part, ToolCallPartDelta):
                     # We just upgraded a delta to a full part, so emit a PartStartEvent
@@ -609,6 +631,7 @@ class ModelResponsePartsManager:
         id: str | None = None,
         provider_name: str | None = None,
         provider_details: dict[str, Any] | None = None,
+        finished: bool = True,
     ) -> ModelResponseStreamEvent:
         """Immediately create or fully-overwrite a ToolCallPart with the given information.
 
@@ -623,6 +646,8 @@ class ModelResponsePartsManager:
             id: An optional identifier for this tool call part.
             provider_name: An optional provider name for the tool call part.
             provider_details: An optional dictionary of provider-specific details for the tool call part.
+            finished: Whether the call arrived whole, so its block counts as finished (see `mark_part_finished`).
+                Pass `False` when the arguments may still grow, and mark the part finished when its block ends.
 
         Returns:
             ModelResponseStreamEvent: A `PartStartEvent` indicating that a new tool call part
@@ -650,6 +675,7 @@ class ModelResponsePartsManager:
             else:
                 new_part_index = self._append_part(new_part)
             self._vendor_id_to_part_index[vendor_part_id] = new_part_index
+        self._set_finished(new_part_index, finished)
         return PartStartEvent(index=new_part_index, part=new_part)
 
     def handle_part(
@@ -682,7 +708,15 @@ class ModelResponsePartsManager:
             else:
                 new_part_index = self._append_part(part)
             self._vendor_id_to_part_index[vendor_part_id] = new_part_index
+        # A part handed over whole is as finished as it will get.
+        self._set_finished(new_part_index, True)
         return PartStartEvent(index=new_part_index, part=part)
+
+    def _set_finished(self, part_index: int, finished: bool) -> None:
+        if finished:
+            self._finished_part_indices.add(part_index)
+        else:
+            self._finished_part_indices.discard(part_index)
 
     def _stop_tracking_vendor_id(self, vendor_part_id: VendorId | None) -> None:
         """Stop tracking a vendor_part_id (no-op if None or not tracked)."""

@@ -456,6 +456,8 @@ class OpenAIResponsesStreamedResponse(StreamedResponse):
             id=item_id,
             provider_name=self.provider_name,
             provider_details=provider_details,
+            # The call's block ends at its `output_item.done` event, which marks it finished.
+            finished=False,
         )
 
     def _finalize_function_call(self, item_id: str, final_args: str) -> Iterator[ModelResponseStreamEvent]:
@@ -665,6 +667,7 @@ class OpenAIResponsesStreamedResponse(StreamedResponse):
             self._finalized_function_calls.add(item_id)
         else:
             yield from self._finalize_function_call(item_id, item.arguments)
+        self._parts_manager.mark_part_finished(item_id)
 
     def _map_code_interpreter_call_done(
         self, item: responses.ResponseCodeInterpreterToolCall

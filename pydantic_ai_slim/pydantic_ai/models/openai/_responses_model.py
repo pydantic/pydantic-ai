@@ -59,6 +59,7 @@ from ... import ModelHTTPError, UnexpectedModelBehavior, _utils, usage
 from ..._file_input import NamedToolFiles
 from ..._http import to_httpx2_timeout
 from ..._instrumentation import current_model_request_span, get_instructions
+from ..._output import mark_last_tool_call_finished
 from ..._run_context import RunContext
 from ..._special_tokens import break_special_tokens
 from ..._thinking_part import render_replayed_thinking
@@ -1276,6 +1277,17 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             provider_details.pop('finish_reason', None)
             provider_details['refusal'] = refusal_text
 
+        metadata: dict[str, Any] | None = None
+        if (
+            state == 'incomplete'
+            and response.output
+            and isinstance(last_item := response.output[-1], responses.ResponseFunctionToolCall)
+            and last_item.status in (None, 'completed')
+        ):
+            # A non-streamed response holds each output item whole, and this call's own item finished: only the
+            # response itself is still pending, so the call's arguments are complete.
+            metadata = mark_last_tool_call_finished(None)
+
         return ModelResponse(
             # OpenAI says not to run the actions of a response that didn't complete. Some compatible APIs send no status.
             parts=items
@@ -1292,6 +1304,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             finish_reason=finish_reason,
             state=state,
             provider_details=provider_details or None,
+            metadata=metadata,
         )
 
     def _map_usage(self, response: responses.Response) -> usage.RequestUsage:

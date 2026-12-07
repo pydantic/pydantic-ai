@@ -450,6 +450,7 @@ class AnthropicStreamedResponse(StreamedResponse):
                     vendor_part_id=event.index,
                     part=finalize_streamed_tool_search_call_part(existing),
                 )
+        self._parts_manager.mark_part_finished(event.index)
         self._current_block = None
 
     def _map_computer_block_stop(
