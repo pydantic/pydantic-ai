@@ -339,6 +339,7 @@ runs it graded fully correct. Cost comes from each run's token counts priced wit
   commands can read pages in another run's tab, for example through DOM node ids. Give runs that must not see
   each other's pages separate `user_data_dir`s, or none.
 - On Windows, runs never attach to another run's Chrome: `CDPBrowser` cannot tell there whether the launching process is
-  still running, so a second run on a profile in use fails instead.
+  still running, so a second run on a profile in use fails instead. A `user_data_dir` there must be under the home
+  folder, since Windows has no owner and mode bits to check that it is private.
 - Runs in one process find or launch the Chrome on a profile one at a time. Runs in separate processes that start
   on the same idle profile at once can both launch one, and the second Chrome hands over to the first.

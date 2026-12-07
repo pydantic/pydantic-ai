@@ -274,8 +274,13 @@ def check_private(profile: Path) -> None:
     and writable by no one else unless sticky, as `/tmp` is, so no other user can swap the profile for their own.
     """
     getuid = getattr(os, 'getuid', None)
-    # Windows has no POSIX owner or mode bits to check.
-    if getuid is None:  # pragma: no cover
+    # Windows has no POSIX owner or mode bits to check, but a home folder is private to its user by default.
+    if getuid is None:
+        if not profile.resolve().is_relative_to(Path.home().resolve()):
+            raise RuntimeError(
+                f'{profile} is outside your home folder, which on Windows is the only place CDPBrowser can rely on '
+                'being private to you: use a user_data_dir under it.'
+            )
         return
     uid = getuid()
     info = profile.stat()

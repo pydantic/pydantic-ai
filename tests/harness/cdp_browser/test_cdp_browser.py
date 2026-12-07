@@ -1264,6 +1264,17 @@ class TestCDPBrowserProfile:
             await Agent(calls_then_reply(), capabilities=[CDPBrowser(user_data_dir=profile)]).run('hi')
         assert chrome.launches == []
 
+    async def test_a_profile_outside_home_is_refused_where_modes_cannot_be_checked(
+        self, chrome: FakeChrome, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        """Windows has no POSIX modes, but a home folder is private to its user by default."""
+        monkeypatch.delattr(os, 'getuid')
+        monkeypatch.setenv('HOME', str(tmp_path / 'home'))
+        with pytest.raises(RuntimeError, match='outside your home folder'):
+            await Agent(calls_then_reply(), capabilities=[CDPBrowser(user_data_dir=tmp_path / 'shared')]).run('hi')
+        await Agent(calls_then_reply(), capabilities=[CDPBrowser(user_data_dir='~/profile')]).run('hi')
+        assert len(chrome.launches) == 1
+
     async def test_a_profile_cdp_browser_did_not_create_is_refused(self, chrome: FakeChrome, tmp_path: Path):
         """Such as a person's own Chrome profile, whose site settings a launch would reset."""
         profile = tmp_path / 'profile'
