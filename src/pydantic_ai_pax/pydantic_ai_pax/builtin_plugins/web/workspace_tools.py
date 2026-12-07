@@ -143,8 +143,8 @@ class WorkspaceTools:
         self.links: dict[str, _Link] = {}
         self._locks: defaultdict[str, anyio.Lock] = defaultdict(anyio.Lock)
         """One per workspace, so tool calls the model makes at once follow its session once, not once each."""
-        self._turns: set[InFlightWork[None]] = set()
-        """The sessions' turns runs track, until they settle."""
+        self._turns: dict[str, InFlightWork[None]] = {}
+        """The work a run tracks for each workspace's session, until it settles."""
 
     def workspaces(self) -> Workspaces:
         """The registry with the kinds the `workspaces` plugin is configured with; `RuntimeError` while it is off."""
@@ -189,7 +189,7 @@ class WorkspaceTools:
 
     async def close(self) -> None:
         """Stop following every workspace's session, and tracking its turn."""
-        for work in list(self._turns):
+        for work in list(self._turns.values()):
             work.cancel()
         for workspace_id in list(self.links):
             await self.disconnect(workspace_id)
@@ -197,13 +197,17 @@ class WorkspaceTools:
     def _track(self, ctx: RunContext[None], workspace_id: str) -> None:
         """Track the workspace session's work in the run's `in_flight` as detached work, settled once the session is idle."""
         registry = ctx.in_flight
-        if any(work.name == workspace_id for work in registry.live(kind=TURN_KIND)):
-            return
+        tracked = self._turns.get(workspace_id)
+        if tracked is not None:
+            if tracked in registry.live(kind=TURN_KIND):
+                return
+            tracked.cancel()  # An earlier run's: it stops listening, and the session goes on.
         live_id = self.links[workspace_id].live_id
 
         def untrack() -> None:
             unsubscribe()
-            self._turns.discard(work)
+            if self._turns.get(workspace_id) is work:
+                del self._turns[workspace_id]
 
         def settle() -> None:
             session = live_session(self.service, live_id)
@@ -212,7 +216,7 @@ class WorkspaceTools:
                 registry.settle(work)
 
         work = registry.register(kind=TURN_KIND, name=workspace_id, id=f'{TURN_KIND}:{workspace_id}', cancel=untrack)
-        self._turns.add(work)
+        self._turns[workspace_id] = work
         unsubscribe = self.service.live.subscribe(settle)
         settle()
 
