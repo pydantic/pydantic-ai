@@ -68,23 +68,31 @@ From this pass and the ones before it, feedback falls into four kinds:
 
 - **Missing feature:** a workaround with no built-in replacement in the latest release, or one the built-in covers only in part (say which part).
 - **Bug:** code that works around a Pydantic AI bug, such as a version pin with a comment explaining it or a patched method. Check that the bug is still in the latest release before listing it.
-- **Private API:** each private attribute, method or module the repository uses, since it means the public API lacks something.
+- **Private API:** a private attribute, method or module the repository uses, since it means the public API lacks something. Write one item per capability the public API lacks, naming the private names that stand in for it, not one item listing every private name.
 - **Docs:** a replacement you found only in the API reference or source, or a docs page that gave a wrong or outdated answer.
 
-For each, search the issues, open and closed, with terms that name only Pydantic AI APIs: try several searches per item (the API name, the symptom, and the private name it uses), for example `gh search issues --repo pydantic/pydantic-ai "<term>"` or `https://api.github.com/search/issues?q=repo:pydantic/pydantic-ai+<term>`. Link a match instead of describing it again. Write "none found" only after those searches.
+Before writing a missing-feature or private-API item, check that the capability isn't public already: search the latest release's public modules (what `pydantic_ai`, `pydantic_ai.messages`, `pydantic_ai.models` and the other public modules export, with their attributes) and its docs for it, by name and by what it does. If you find it, it's an adoption finding instead, or, if it covers the need only in part, name it in the item and say what it lacks. Never write "no public X" without that search.
+
+Keep each item to one ask, with what the application does and what goes wrong as a reproduction in Pydantic AI terms; split an item that asks for several things.
+
+For each, search the issues, open and closed, with terms that name only Pydantic AI APIs. `gh search issues` matches only issues containing every word, so use one or two words per query and run several per item (the API name, the symptom, and the private name it uses), for example `gh search issues --repo pydantic/pydantic-ai "<term>"` or `https://api.github.com/search/issues?q=repo:pydantic/pydantic-ai+<term>`. Link a match instead of describing it again: an issue asking for the same thing goes after "existing issue:", and issues about something nearby after "related:". Write "none found" only after those searches.
 
 Give these as a single fenced text block the user can copy as is, after the report. The team splits it into issues, so the user doesn't have to:
 
 ```text
 Pydantic AI feedback from the advising-pydantic-ai-repos skill
+format: 1
 pydantic-ai-slim <installed> (latest <latest>), pydantic-ai-harness <installed or "not used">
 
 1. [missing feature] <one line, in terms of Pydantic AI APIs>
    Needed for: <what the application is trying to do>
    Today: <the workaround, described as a shape, not code>
-   Checked on: <latest version>; existing issue: <link or "none found">
+   Public API checked: <the closest public API you found and what it lacks, or "none found">
+   Checked on: <latest version>; existing issue: <link or "none found">; related: <links, if any>
 2. [bug] ...
 ```
+
+Every item has all five lines, whatever its kind: for a docs item, "Needed for" is what the reader was looking for and "Today" what they found instead.
 
 Write it about Pydantic AI, not about the repository: no code, file paths, names, prompts, data or anything else that identifies the project or its users. Then tell the user they can paste it into `#pydantic-ai` on [Pydantic Slack](https://logfire.pydantic.dev/docs/join-slack/) or [file it as one issue](https://github.com/pydantic/pydantic-ai/issues/new/choose), and that sending it is up to them. Leave the block out when there is nothing to report.
 
