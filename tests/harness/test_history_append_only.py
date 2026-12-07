@@ -23,6 +23,7 @@ from pydantic_ai import Agent, RunContext, Tool
 from pydantic_ai.capabilities import (
     AbstractCapability,
     Capability,
+    CompactionThreshold,
     LocalWorkspace,
     ToolSearch,
     Toolset,
@@ -34,6 +35,7 @@ from pydantic_ai.models.test import TestModel
 from pydantic_ai.toolsets import FunctionToolset
 from pydantic_ai_harness import (
     CodeMode,
+    CompactOnRequest,
     FallbackCompaction,
     FileSystem,
     Peers,
@@ -145,10 +147,21 @@ def _summarized_load(
     def conversation(
         tmp_path: Path,
     ) -> tuple[list[AbstractCapability[Any]], Scenario, Callable[[ConversationResult], None]]:
-        compaction = SummarizingCompaction(TestModel(), max_messages=8, keep_messages=2)
-        return [compaction, _forecasting(), *extra], scenario, still_loaded
+        compaction = SummarizingCompaction(TestModel(), keep_messages=2)
+        return (
+            [CompactionThreshold(tokens=_SECOND_RUN_TOKENS), compaction, _forecasting(), *extra],
+            scenario,
+            still_loaded,
+        )
 
     return conversation
+
+
+_SECOND_RUN_TOKENS = 30
+"""A threshold the load conversations first cross on the second run's second request."""
+
+_SEARCHED_SECOND_RUN_TOKENS = 25
+"""The same for the Tool Search conversation, whose turns are shorter."""
 
 
 def _tidal() -> AbstractCapability[Any]:
@@ -207,7 +220,7 @@ VARIANTS: dict[str, tuple[Fixture, Scenario]] = {
     # must not move the history before compaction is due.
     'FallbackCompaction(background_start=...)': (
         lambda _: FallbackCompaction(
-            fallback_chain=[SummarizingCompaction(TestModel(), max_messages=1, keep_messages=1)],
+            fallback_chain=[SummarizingCompaction(TestModel(), keep_messages=1)],
             max_tokens=100_000,
             background_start=0.0001,
         ),
@@ -278,7 +291,8 @@ VARIANTS: dict[str, tuple[Fixture, Scenario]] = {
     # callable without another search, and the requests after the compaction only append.
     'SummarizingCompaction+ToolSearch': (
         lambda _: [
-            SummarizingCompaction(TestModel(), max_messages=8, keep_messages=2),
+            CompactionThreshold(tokens=_SEARCHED_SECOND_RUN_TOKENS),
+            SummarizingCompaction(TestModel(), keep_messages=2),
             ToolSearch(strategy='keywords'),
             _deferred_forecast_and_tides(),
         ],
@@ -293,6 +307,11 @@ VARIANTS: dict[str, tuple[Fixture, Scenario]] = {
                 Turn(text='Sunny in Brest.'),
             ),
         ),
+    ),
+    # `CompactOnRequest` only asks: the strategy listed with it compacts when the model calls `compact_context`.
+    'CompactOnRequest+SummarizingCompaction': (
+        lambda _: [CompactOnRequest(), SummarizingCompaction(TestModel(), keep_messages=2)],
+        Scenario(state_calls=(('compact_context', {'focus': 'the forecast'}),)),
     ),
     # The documented contrast: the catalog lives in `run_code`'s description.
     'CodeMode(dynamic_catalog=False)+ToolSearch': (
@@ -309,7 +328,6 @@ VARIANTS: dict[str, tuple[Fixture, Scenario]] = {
 SCENARIOS: dict[str, Scenario] = {
     'CodeMode': Scenario(look_up=_run_look_up),
     'ToolBridge': Scenario(look_up=_bridge_look_up),
-    'CompactOnRequest': Scenario(state_calls=(('compact_context', {'focus': 'the forecast'}),)),
     # A button pressed in one step stays held into the run's next step, which releases it.
     'ComputerUse': Scenario(
         turns=(
@@ -385,24 +403,14 @@ _HISTORY = (('messages', 'user-prompt'), ('messages', 'model-response'), ('messa
 """Every kind of history part, for compaction, which may rewrite any of them (but not the system prompt or tools)."""
 
 ALLOWED: dict[str, Allowed] = {
-    'ClearToolResults': Allowed(_COMPACTION, _HISTORY),
-    'CompactOnRequest': Allowed(
+    'CompactOnRequest+SummarizingCompaction': Allowed(
         'Compaction rewrites history by design, once per accepted `compact_context` request from the model',
         _HISTORY,
-    ),
-    'DeduplicateFileReads': Allowed(
-        'Clears superseded file reads in place, as documented, when the model reads a file again',
-        (('messages', 'tool-return'),),
     ),
     'PruneToolResults': Allowed(
         'Replaces the tool result the model pruned, once per accepted `prune_tool_result` call',
         (('messages', 'tool-return'),),
     ),
-    # With a 20-token trigger every request is over it, so each request with an older step outside the
-    # one-token tail judges and rewrites it: two in this conversation.
-    'RelevanceCompaction': Allowed(_COMPACTION, _HISTORY, max_moves=2),
-    'ResetCompaction': Allowed(_COMPACTION, _HISTORY),
-    'SlidingWindowCompaction': Allowed(_COMPACTION, _HISTORY),
     # The compaction, which removes the load's reveal of `forecast` (sent as a system message) with the rest, and on
     # Chat Completions, which has no deferred-tool channel, the first run's reveal adding `forecast` to `tools`
     # (docs/tools-advanced.md). The load recorded again after the summary, and the statement of the capability's
@@ -419,7 +427,6 @@ ALLOWED: dict[str, Allowed] = {
             'SummarizingCompaction+RunContext.load_capability',
         )
     },
-    'SummarizingCompaction': Allowed(_COMPACTION, _HISTORY),
     # The compaction, and on Chat Completions, which has no deferred-tool channel, the first run's reveal adding
     # `forecast` to `tools` (docs/tools-advanced.md). The reveal recorded after the summary must move nothing more.
     # Only Chat Completions needs the second move: Anthropic and OpenAI Responses move once, for the compaction,
@@ -429,9 +436,6 @@ ALLOWED: dict[str, Allowed] = {
         (*_HISTORY, ('tools', 'tool:search_tools')),
         max_moves=2,
     ),
-    # With a 10-token target every request is over it, so the tier clears each tool result as it ages out of
-    # `keep_pairs`: one on the third request and one on the fifth.
-    'TieredCompaction': Allowed(_COMPACTION, _HISTORY, max_moves=2),
     'WarnNearLimits': Allowed(
         f'Request-scoped system prompt ({_PULLS}10561): sent for one request, then left out. Anthropic clears it '
         'natively with `clear_at`; elsewhere it is a request-only tail',

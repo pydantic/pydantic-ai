@@ -14,6 +14,7 @@ from uuid import uuid4
 import pytest
 
 from pydantic_ai import Agent
+from pydantic_ai.capabilities import CompactionThreshold
 from pydantic_ai.messages import (
     ModelMessage,
     ModelRequest,
@@ -88,7 +89,8 @@ agent = Agent(
     name='memory_replay',
     tools=[lookup],
     capabilities=[
-        SlidingWindowCompaction(max_messages=4, keep_messages=2, preserve_first_user_message=False),
+        CompactionThreshold(tokens=1),
+        SlidingWindowCompaction(keep_messages=2),
         Memory(store=_store),
         TemporalDurability(),
     ],
