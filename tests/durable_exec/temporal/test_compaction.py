@@ -5,6 +5,7 @@ In a module of its own: a Temporal workflow imports its module again in the sand
 
 from __future__ import annotations
 
+import json
 from datetime import timedelta
 from typing import Any
 
@@ -209,6 +210,80 @@ async def test_native_compaction_part_crosses_an_activity_and_replays(client: Cl
     assert holder.parts == [CompactionPart(id='cmp_1', provider_name='function', provider_details=_ENCRYPTED)]
 
     await Replayer(workflows=[NativeCompactionWorkflow], plugins=[PydanticAIPlugin()]).replay_workflow(recorded)
+
+
+class _TrimmingNativeCompactingModel(_NativeCompactingModel):
+    """A native compacting model that drops the history before its own compaction part, as OpenAI Responses does."""
+
+    _honors_compaction_boundaries = True
+
+
+_trimming_agent = Agent(
+    _TrimmingNativeCompactingModel(),
+    name='temporal_native_compaction_trimming',
+    capabilities=[NativeCompaction(), TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG)],
+)
+
+
+@workflow.defn
+class TrimmedCompactionWorkflow:
+    @workflow.run
+    async def run(self, history: str) -> str:
+        first = await _trimming_agent.run(
+            'And now?', message_history=ModelMessagesTypeAdapter.validate_json(history), compact=True
+        )
+        second = await _trimming_agent.run('And then?', message_history=first.all_messages())
+        return second.all_messages_json().decode()
+
+
+async def test_model_activity_input_starts_at_the_native_compaction_part(client: Client):
+    """After a native compaction, each model-request activity's input starts at the compaction part.
+
+    The history keeps every message, but the model drops the ones before its own compaction part, so the workflow
+    leaves them out of the activity input it records: otherwise every request's input in the workflow history would
+    carry the whole, ever-growing conversation.
+    """
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('Hello')]),
+        ModelResponse(parts=[TextPart('Hi')], model_name='native'),
+    ]
+    async with Worker(
+        client, task_queue=TASK_QUEUE, workflows=[TrimmedCompactionWorkflow], plugins=[AgentPlugin(_trimming_agent)]
+    ):
+        handle = await client.start_workflow(
+            TrimmedCompactionWorkflow.run,
+            args=[ModelMessagesTypeAdapter.dump_json(history).decode()],
+            id=TrimmedCompactionWorkflow.__name__,
+            task_queue=TASK_QUEUE,
+            execution_timeout=timedelta(seconds=30),
+        )
+        messages = ModelMessagesTypeAdapter.validate_json(await handle.result())
+        recorded = await handle.fetch_history()
+
+    # The history the workflow returns keeps the conversation the compaction stands for.
+    assert messages[:2] == history
+    holder = messages[2]
+    assert isinstance(holder, ModelResponse)
+    assert holder.parts == [CompactionPart(id='cmp_1', provider_name='function', provider_details=_ENCRYPTED)]
+
+    scheduled = [
+        event.activity_task_scheduled_event_attributes
+        for event in recorded.events
+        if event.HasField('activity_task_scheduled_event_attributes')
+    ]
+    assert [attributes.activity_type.name for attributes in scheduled] == [
+        'agent__temporal_native_compaction_trimming__model_compact_messages',
+        'agent__temporal_native_compaction_trimming__model_request',
+        'agent__temporal_native_compaction_trimming__model_request',
+    ]
+    inputs = [
+        ModelMessagesTypeAdapter.validate_python(json.loads(attributes.input.payloads[0].data)['messages'])
+        for attributes in scheduled[1:]
+    ]
+    # Each request after the compaction is recorded with the history from the compaction part on.
+    assert [len(messages_in) for messages_in in inputs] == [2, 4]
+    for messages_in in inputs:
+        assert messages_in == messages[2 : 2 + len(messages_in)]
 
 
 class _ThresholdModel(FunctionModel):

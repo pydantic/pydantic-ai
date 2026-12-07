@@ -94,9 +94,11 @@ from pydantic_ai.durable_exec._utils import (
     StreamedActivityResult,
     StreamedModelRequestResult,
     TimedStreamResult,
+    without_compacted_history,
 )
 from pydantic_ai.exceptions import ModelRetry, RunCancelled, UsageLimitExceeded, UserError
 from pydantic_ai.messages import (
+    CompactionPart,
     DocumentUrl,
     FileUrl,
     ImageUrl,
@@ -114,10 +116,11 @@ from pydantic_ai.messages import (
     UserPromptPart,
     _file_digest,  # pyright: ignore[reportPrivateUsage]
 )
-from pydantic_ai.models import ModelRequestContext, ModelRequestParameters
+from pydantic_ai.models import Model, ModelRequestContext, ModelRequestParameters
 from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
+from pydantic_ai.models.wrapper import WrapperModel
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tool_manager import ToolManager
 from pydantic_ai.tools import ToolDefinition
@@ -2735,3 +2738,100 @@ def test_journal_written_before_records_loads_completely():
     del journaled['content_file_digests']
 
     assert JSON_CODEC.load(CallToolResult, journaled) == result
+
+
+class _TrimmingFunctionModel(FunctionModel):
+    """A model that drops the history before its own provider's compaction part, as the OpenAI Responses API does."""
+
+    _honors_compaction_boundaries = True
+
+
+def _answer_done(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    return ModelResponse(parts=[TextPart('done')])  # pragma: no cover
+
+
+_COMPACTED_HISTORY: list[ModelMessage] = [
+    ModelRequest(parts=[UserPromptPart('Hello')]),
+    ModelResponse(parts=[TextPart('Hi')], provider_name='function'),
+    ModelResponse(
+        parts=[CompactionPart(id='cmp_1', provider_name='function', provider_details={'encrypted_content': 'opaque'})],
+        provider_name='function',
+    ),
+    ModelRequest(parts=[UserPromptPart('And now?')]),
+]
+"""A history with a native compaction from the `function` provider, after the conversation it summarizes."""
+
+
+@pytest.mark.parametrize('wrapped', [False, True])
+def test_without_compacted_history_starts_at_the_models_own_compaction_part(wrapped: bool):
+    """A model that drops the history before its provider's compaction part is given the history from that part on.
+
+    That's what the model sends anyway, so a durable unit's recorded input doesn't carry the conversation the
+    compaction summarized. A model under a `WrapperModel`, like a durability or instrumentation wrapper, is judged by
+    the model it wraps. A unit test, as what the unit is given is only visible in the engine's recorded input.
+    """
+    model: Model = _TrimmingFunctionModel(_answer_done)
+    if wrapped:
+        model = WrapperModel(model)
+
+    assert without_compacted_history(model, _COMPACTED_HISTORY) == _COMPACTED_HISTORY[2:]
+
+
+@pytest.mark.parametrize(
+    'model',
+    [
+        pytest.param(FunctionModel(_answer_done), id='not-honoring'),
+        pytest.param(
+            FallbackModel(_TrimmingFunctionModel(_answer_done), _TrimmingFunctionModel(_answer_done)), id='fallback'
+        ),
+        pytest.param('function:model', id='model-id'),
+    ],
+)
+def test_without_compacted_history_keeps_the_history_for_other_models(model: Model | str):
+    """A model that doesn't drop the history at a compaction part is given all of it.
+
+    That's one that doesn't send compaction parts, one choosing between others (the answering model, decided inside
+    the unit, trims for itself), and one only known by its ID until the unit resolves it.
+    """
+    assert without_compacted_history(model, _COMPACTED_HISTORY) == _COMPACTED_HISTORY
+
+
+@pytest.mark.parametrize('stream', [False, True])
+async def test_durable_model_segment_starts_at_the_compaction_part(stream: bool):
+    """`DurableModel` hands its request segment the history from the compaction part the model sends on.
+
+    That's the input DBOS, Prefect and the other engines built on `DurableModel` record for the unit.
+    """
+    received: list[list[ModelMessage]] = []
+
+    async def request_segment(request_context: ModelRequestContext) -> ModelResponse:
+        received.append(request_context.messages)
+        return ModelResponse(parts=[TextPart('done')])
+
+    async def stream_segment(request_context: ModelRequestContext) -> StreamedModelRequestResult:
+        return await request_segment(request_context)
+
+    async def unused_compact(  # pragma: no branch
+        request: ModelRequestContext, instructions: str | None
+    ) -> ModelResponse: ...
+
+    async def unused_cancel(response: ModelResponse) -> None: ...  # pragma: no branch
+
+    async def unused_count(request: ModelRequestContext) -> RequestUsage: ...  # pragma: no branch
+
+    model = DurableModel(
+        _TrimmingFunctionModel(_answer_done),
+        request_segment=request_segment,
+        request_stream_segment=stream_segment,
+        compact_messages_segment=unused_compact,
+        cancel_suspended_response_segment=unused_cancel,
+        count_tokens_segment=unused_count,
+    )
+    if stream:
+        async with model.request_stream(list(_COMPACTED_HISTORY), None, ModelRequestParameters()) as streamed:
+            async for _ in streamed:
+                pass
+    else:
+        await model.request(list(_COMPACTED_HISTORY), None, ModelRequestParameters())
+
+    assert received == [_COMPACTED_HISTORY[2:]]
