@@ -365,8 +365,8 @@ async def _written_paths(
 ) -> list[str]:
     """The path a file write names, and when a rule globs written paths, where its symlinks lead.
 
-    That is relative to the working directory when inside it, with the name an existing file has on a case-insensitive
-    volume; a path that can't be resolved is left unnamed, so an allow rule can't vouch for it.
+    That is relative to the working directory when inside it, and also as a case-insensitive volume names it; a path
+    that can't be resolved is left unnamed, so an allow rule can't vouch for it.
     """
     if subject is None or subject[0] != 'write':
         return []
@@ -376,22 +376,29 @@ async def _written_paths(
     workspace = ctx.workspace
     try:
         root = await workspace.realpath(await workspace.working_dir())
-        real = await _cased(workspace, await workspace.realpath(await workspace.resolve(path, base=root)))
+        real = await workspace.realpath(await workspace.resolve(path, base=root))
     except (OSError, WorkspaceError):
         return [path, '']
     inside = real.startswith(workspace.paths.join(root, ''))
-    return [path, workspace.paths.relpath(real, root) if inside else real]
+    if inside:
+        real = workspace.paths.relpath(real, root)
+    return [path, real, *([cased] if inside and (cased := await _cased(workspace, root, real)) != real else [])]
 
 
-async def _cased(workspace: Workspace, path: str) -> str:
-    """`path` with the name its folder lists for it, when the volume found it under another case."""
-    folder, name = workspace.paths.dirname(path), workspace.paths.basename(path)
-    if not await workspace.exists(path):
-        return path
-    names = [entry.name for entry in await workspace.list_dir(folder)]
-    if name in names:
-        return path
-    return workspace.paths.join(folder, next((listed for listed in names if listed.lower() == name.lower()), name))
+async def _cased(workspace: Workspace, root: str, path: str) -> str:
+    """`path` under `root` with each existing part named as its folder lists it, as a case-insensitive volume finds it."""
+    paths = workspace.paths
+    folder, cased = root, []
+    for part in paths.normpath(path).split(paths.sep):
+        try:
+            names = [entry.name for entry in await workspace.list_dir(folder)]
+            if part not in names and await workspace.exists(paths.join(folder, part)):
+                part = next(listed for listed in names if listed.lower() == part.lower())
+        except (OSError, WorkspaceError, StopIteration):
+            pass
+        cased.append(part)
+        folder = paths.join(folder, part)
+    return paths.join(*cased)
 
 
 def _rule_asks(rule: PermissionRule[Any], subject: tuple[PermissionAction, str] | None) -> _Asked | None:

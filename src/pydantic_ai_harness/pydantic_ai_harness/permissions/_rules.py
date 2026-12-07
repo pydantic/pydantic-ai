@@ -36,6 +36,7 @@ _GLOB_LIMIT = 4096
 """Longer argument values aren't globbed, which could take quadratic time: ask and deny rules match them."""
 _COMMAND_LIMIT = 65536
 """Longer commands aren't parsed: no rule allows them, and they ask when an ask or deny command rule applies."""
+_ASSIGNMENT = re.compile(r'[A-Za-z_]\w*=')
 _DESCRIPTOR = re.compile(r'.*&(\d+|-)')
 """A redirection to a file descriptor, such as `2>&1` or `>&-`, rather than to a file."""
 _HARMLESS_REDIRECTS = frozenset({('>', '/dev/null'), *(('>&', str(fd)) for fd in range(10))})
@@ -404,7 +405,7 @@ def _destinations(options: Sequence[str], operands: Sequence[str]) -> list[str]:
     """What `cp`, `install`, `ln` or `mv` writes: each operand in a `-t` directory, else the last one, also as a directory."""
     for arg in options:
         if match := _TARGET_DIRECTORY.fullmatch(arg):
-            directory = match[1] or match[2]
+            directory = match[1] or match[2] or ''
             return [posixpath.join(directory, posixpath.basename(operand)) for operand in operands]
     if not operands:
         return []
@@ -431,7 +432,7 @@ def shell_write_targets(command: str) -> list[str] | None:
             (
                 (index, name)
                 for index, word in enumerate(segment.words)
-                if (name := posixpath.basename(word)) in _WRITERS
+                if not _ASSIGNMENT.match(word) and (name := posixpath.basename(word)) in _WRITERS
             ),
             None,
         )

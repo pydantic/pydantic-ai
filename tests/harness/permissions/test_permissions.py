@@ -902,6 +902,8 @@ class TestWriteRules:
             ('cp --target-directory=.pax a b/c', ['.pax/a', '.pax/c']),
             ('cp -rt .pax a', ['.pax/a']),
             ('cp -t', []),
+            ('cp a -t', ['a']),
+            ('printf x | X=/bin/sed tee AGENTS.md', ['AGENTS.md']),
             ('ln -s', []),
             ('cp -- --target-directory=tmp .agents/x', ['.agents/x', '.agents/x/--target-directory=tmp']),
             ('cp -r a b && ln -s c d && install e f', ['b', 'b/a', 'c', 'd', 'd', 'd/c', 'f', 'f/e']),
@@ -996,9 +998,15 @@ class TestWriteRules:
         assert isinstance(result.output, DeferredToolRequests)
         assert [request.remember for request in permission_requests(result.output)] == [False]
 
-    async def test_a_write_is_matched_by_the_name_a_case_insensitive_volume_has(self, tmp_path: Path) -> None:
+    @pytest.mark.parametrize(
+        ('path', 'asks'), [('agents.md', True), ('.PAX/settings.json', True), ('.PAX/new/x', True), ('other.md', False)]
+    )
+    async def test_a_write_is_matched_by_the_names_a_case_insensitive_volume_has(
+        self, tmp_path: Path, path: str, asks: bool
+    ) -> None:
         (tmp_path / 'AGENTS.md').write_text('old')
-        rules = [PermissionRule('ask', writes=['AGENTS.md'])]
+        (tmp_path / '.pax').mkdir()
+        rules = [PermissionRule('ask', writes=['AGENTS.md', '.pax/*'])]
 
         class Insensitive(LocalWorkspaceBackend):
             """A volume that finds `agents.md` as `AGENTS.md`, as macOS's default one does."""
@@ -1008,16 +1016,14 @@ class TestWriteRules:
                 return name.lower() in {entry.name.lower() for entry in await self.list_dir(folder)}
 
         def save(path: str, content: str) -> str:
-            raise NotImplementedError
+            return 'saved'
 
         tool = Tool(save, tool_kind=WRITE_FILE_KIND)
-        calls = _calls(('save', {'path': 'agents.md', 'content': 'x'}), ('save', {'path': 'other.md', 'content': 'x'}))
-        agent = _rules_agent(calls, rules, 'full', tool)
+        agent = _rules_agent(_calls(('save', {'path': path, 'content': 'x'})), rules, 'full', tool)
 
         result = await agent.run('go', workspace=Workspace(Insensitive(tmp_path)))
 
-        assert isinstance(result.output, DeferredToolRequests)
-        assert [request.subject for request in permission_requests(result.output)] == ['agents.md']
+        assert isinstance(result.output, DeferredToolRequests) is asks
 
     async def test_an_ask_is_not_remembered_when_any_matching_ask_rule_says_so(self) -> None:
         rules = [
