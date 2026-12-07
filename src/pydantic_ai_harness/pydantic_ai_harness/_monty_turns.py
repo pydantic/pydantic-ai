@@ -229,14 +229,14 @@ def model_safe_result(value: object) -> object:
     """
     if isinstance(value, float) and not math.isfinite(value):
         return repr(value)
-    if isinstance(value, _MODEL_NATIVE_SCALARS):
+    if isinstance(value, _MODEL_NATIVE_SCALARS) or is_multi_modal_content(value):
         return value
     if is_mapping(value):
         return _model_safe_mapping(value)
     if is_object_list_or_tuple(value):
         items = [item if type(item) in _PLAIN_SCALAR_TYPES else model_safe_result(item) for item in value]
         return tuple(items) if isinstance(value, tuple) else items
-    return value if is_multi_modal_content(value) or _serializes(value) else repr(value)
+    return value if _serializes(value) else repr(value)
 
 
 def _model_safe_mapping(value: Mapping[object, object]) -> object:
