@@ -80,6 +80,7 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
     user_data_dir: str | Path | None = None
     """A Chrome profile directory to use and keep, so cookies, logins and storage carry over between runs.
 
+    It must be new or empty on first use, never a person's own Chrome profile: each launch resets its site settings.
     `None` (default) gives each run a throwaway profile, removed when the run ends. Chrome runs one process per profile,
     so a run whose `user_data_dir` a running Chrome already uses, such as a concurrent run of the same agent, opens a
     tab of its own in that Chrome instead of launching one. That Chrome keeps the launch options it was started with,

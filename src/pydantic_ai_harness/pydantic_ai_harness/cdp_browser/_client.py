@@ -230,6 +230,7 @@ async def _attach_or_launch(
     launch: Callable[[], AbstractAsyncContextManager[CDPClient]],
 ) -> tuple[CDPClient, bool]:
     await anyio.to_thread.run_sync(check_private, profile)
+    await anyio.to_thread.run_sync(claim_profile, profile)
     if (ws_url := await existing_devtools_url(profile)) is not None:
         attach = AsyncExitStack()
         try:
@@ -290,6 +291,22 @@ def check_private(profile: Path) -> None:
                 f'{parent}, above {profile}, can be changed by another user, so CDPBrowser does not use a Chrome found '
                 'there: use a user_data_dir under a directory only you can change.'
             )
+
+
+def claim_profile(profile: Path) -> None:
+    """Mark an empty profile directory as `CDPBrowser`'s, and refuse one that holds a profile it did not create.
+
+    Each launch resets a kept profile's site settings and removes its service workers, so it must never be a person's
+    own Chrome profile.
+    """
+    if (profile / OWNER_FILE).exists():
+        return
+    if any(profile.iterdir()):
+        raise RuntimeError(
+            f'{profile} is not empty and CDPBrowser did not create it: CDPBrowser resets the site settings of the '
+            'profile it keeps, so give it a new or empty user_data_dir.'
+        )
+    write_replacing(profile / OWNER_FILE, '{}')
 
 
 async def check_own_browser(client: CDPClient, process: Process) -> None:
