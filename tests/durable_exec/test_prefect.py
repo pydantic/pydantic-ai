@@ -2906,10 +2906,10 @@ def test_cache_policy_keys_for_unset_ui_visibility_are_pinned():
 
 
 def test_cache_policy_keys_for_unset_may_add_deferred_tools_are_pinned():
-    """An unset `may_add_deferred_tools` stays out of the key, so a flow retried across the upgrade that added it hits.
+    """`may_add_deferred_tools` stays out of the key, so a flow retried across the upgrade that added it hits.
 
     The digest is the one `test_cache_policy_keys_for_unset_ui_visibility_are_pinned` pins, computed before the field
-    existed. A request that sets it keeps it in the key: the cached response depends on the placeholder it declares.
+    existed. The flag is derived from `deferred_capability_ids`, which stays in the key, so a set one doesn't fork it.
     """
     cache_policy = PrefectAgentInputs()
     mock_task_ctx = MagicMock()
@@ -2920,7 +2920,8 @@ def test_cache_policy_keys_for_unset_may_add_deferred_tools_are_pinned():
 
     parameters = ModelRequestParameters(function_tools=[tool_def])
     assert key_for(parameters) == snapshot('feac05e3f14461938e4e34e24d9c1493')
-    assert key_for(replace(parameters, may_add_deferred_tools=True)) != key_for(parameters)
+    assert key_for(replace(parameters, may_add_deferred_tools=True)) == key_for(parameters)
+    assert key_for(replace(parameters, deferred_capability_ids={'files'})) != key_for(parameters)
 
 
 def test_cache_policy_keeps_a_set_pricing_provider_in_the_key():

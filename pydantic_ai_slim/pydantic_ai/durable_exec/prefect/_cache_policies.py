@@ -255,9 +255,9 @@ def _excluded_fields(obj: object, *, is_framework: bool) -> frozenset[str]:
         # Left out while unset, so keys stay what they were before the field was added; a set stamp stays in the key,
         # since the model task's cached response carries it.
         excluded_fields |= {'ui_visibility'}
-    elif isinstance(obj, ModelRequestParameters) and not obj.may_add_deferred_tools:
-        # Left out while unset, like `ui_visibility`: the keys of runs without a deferred capability stay what they
-        # were before the field was added. A run with one has it set on every request, and it stays in the key.
+    elif isinstance(obj, ModelRequestParameters):
+        # Derived from `deferred_capability_ids`, which stays in the key: a run that gains a deferred capability still
+        # forks it. Left out so the keys of runs that already had one stay what they were before the field was added.
         excluded_fields |= {'may_add_deferred_tools'}
     if isinstance(obj, ModelResponse) and obj.pricing_provider is None:
         # Left out while unset, for the same reason: keys stay what they were before the field was added.
