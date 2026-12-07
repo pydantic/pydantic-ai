@@ -1709,6 +1709,7 @@ CASES: dict[str, CapabilityCase] = {
             prefect=('Capability: workspace.call', 'Call Tool: read_pyai_docs'),
             aws_lambda=('capability__workspace.call', 'function_toolset__pydantic_ai_docs.call_tool:read_pyai_docs'),
             absurd=('capability__workspace.call', 'function_toolset__pydantic_ai_docs.call_tool:read_pyai_docs'),
+            pgtask=('capability__workspace.call', 'function_toolset__pydantic_ai_docs.call_tool:read_pyai_docs'),
         ),
     ),
     'Notion': CapabilityCase(
