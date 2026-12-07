@@ -18,7 +18,7 @@ from opentelemetry.trace import Span
 from pydantic import TypeAdapter, ValidationError
 
 from pydantic_ai.framing import neutralize_tags, register_tag, render_history_as_data, wrap
-from pydantic_ai.messages import CapabilityPart, ModelMessage, ToolCallPart
+from pydantic_ai.messages import CapabilityPart, CompactionPart, ModelMessage, ToolCallPart
 from pydantic_ai.tools import RunContext
 from pydantic_ai.usage import UsageLimits
 from pydantic_ai_harness._message_text import CHARS_PER_TOKEN
@@ -83,8 +83,9 @@ def tool_call_prompt(
         tag=CONVERSATION_ENTRY,
         max_chars=conversation_window * CHARS_PER_TOKEN,
         keep='tail',
-        # What a capability added, such as a memory snapshot, never went to the judge's provider and still doesn't.
-        include=lambda part: not isinstance(part, CapabilityPart),
+        # What a capability added, such as a memory snapshot, and a compaction summary never went to the judge's
+        # provider and still don't.
+        include=lambda part: not isinstance(part, CapabilityPart | CompactionPart),
         describe=describe_harness_data,
     )
     return f'{conversation}\n\n{tool_call}'

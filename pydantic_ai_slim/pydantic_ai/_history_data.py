@@ -45,8 +45,9 @@ HISTORY_AS_DATA_NOTE = (
 PartDescriber = Callable[[ModelRequestPart | ModelResponsePart], tuple[str, Authority, Mapping[str, str | None]] | None]
 """A relabeling of a part: its `(role, authority, attributes)`, or `None` to keep the default."""
 
-_JSON_CLOSER = re.compile(r'<(?=\s*\\+/)')
-"""The `<` of a closing tag with backslashes before its slash, as a JSON string writes one (`<\\/tag>`)."""
+_MARKUP_OPENER = re.compile(r'<(?=\s*\\+/|!--|!\[CDATA\[|\?)')
+"""The `<` of markup a reader could take as hiding or ending what follows: a comment, a CDATA section or a processing
+instruction, and a closing tag with backslashes before its slash, as a JSON string writes one (`<\\/tag>`)."""
 _CAPPED_ROLES = ('tool_return', 'retry', 'data')
 _AUTHORITY_RANK: dict[str, int] = {'none': 0, 'user': 1, 'operator': 2}
 _ELISIONS = {
@@ -147,7 +148,7 @@ def _element(
     if (described := _describe(part, include_system=include_system)) is None:
         return None
     role, text, attributes = _relabeled(part, described, describe)
-    text = _JSON_CLOSER.sub('&lt;', text)
+    text = _MARKUP_OPENER.sub('&lt;', text)
     if part_max_chars is not None and role in _CAPPED_ROLES:
         # Escape before cutting, so the cap bounds what the reader receives. A cut inside `&lt;` leaves no `<`.
         text = _cut(neutralize_tags(text), part_max_chars)

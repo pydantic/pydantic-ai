@@ -18,6 +18,7 @@ from pydantic_ai import Agent, AgentSpec, DeferredToolRequests
 from pydantic_ai.exceptions import ApprovalRequired, SkipToolExecution, UsageLimitExceeded, UserError
 from pydantic_ai.framing import HISTORY_AS_DATA_NOTE
 from pydantic_ai.messages import (
+    CompactionPart,
     DataCapabilityPart,
     ImageUrl,
     ModelMessage,
@@ -791,6 +792,22 @@ class TestConversationContext:
             f'<conversation_entry role="data" step="0" authority="none" origin="{HARNESS_ORIGIN_PREFIX}background">'
             'a note from background work</conversation_entry>',
         ]
+
+    async def test_a_compaction_summary_is_not_sent(self) -> None:
+        prompts: list[str] = []
+        judge = _judge(_judge_model('no', prompts=prompts), include_conversation=True)
+        messages: list[ModelMessage] = [
+            ModelRequest(parts=[UserPromptPart('clean up')]),
+            ModelResponse(parts=[CompactionPart(content='earlier work with sensitive details'), TextPart('on it')]),
+        ]
+        await judge.before_tool_execute(
+            _ctx(messages=messages),
+            call=ToolCallPart('danger', {}, tool_call_id='call-1'),
+            tool_def=_tool_def(),
+            args={},
+        )
+        assert 'sensitive details' not in prompts[0]
+        assert 'on it' in prompts[0]
 
     async def test_the_conversation_renders_observable_behavior_only(self) -> None:
         prompts: list[str] = []

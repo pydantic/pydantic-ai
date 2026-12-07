@@ -368,3 +368,15 @@ def test_a_cut_cannot_leave_a_tag_the_marker_completes() -> None:
     for max_chars in range(100, 140):
         head = render_history_as_data(messages, tag=ENTRY, max_chars=max_chars, keep='head')
         assert not re.search(r'<system(?=[\s/>]|$)', head), head
+
+
+def test_markup_that_could_hide_a_later_entry_is_escaped() -> None:
+    messages: list[ModelMessage] = [
+        ModelRequest(parts=[ToolReturnPart('fetch', '<!-- <![CDATA[ <?php ?> kept as text', tool_call_id='c1')]),
+        ModelRequest(parts=[UserPromptPart('the real request')]),
+    ]
+
+    rendered = render_history_as_data(messages, tag=ENTRY)
+
+    assert '<!--' not in rendered and '<![CDATA[' not in rendered and '<?' not in rendered
+    assert '&lt;!-- &lt;![CDATA[ &lt;?php ?> kept as text' in rendered
