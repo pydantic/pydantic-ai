@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import errno
+import gc
 import hashlib
 import os
 import posixpath
@@ -11,6 +12,7 @@ import socket
 import stat
 import sys
 from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from functools import partial
 from io import BytesIO
@@ -98,6 +100,49 @@ class CountingWorkspace(LocalWorkspaceBackend):
     async def realpath(self, path: str) -> str:
         self.realpath_calls += 1
         return await super().realpath(path)
+
+
+class SlottedWorkspace:
+    """A structural backend that cannot be weakly referenced, delegating to `inner` the members a read uses.
+
+    It doesn't subclass the protocols, since a class without `__slots__` among its bases would give it `__weakref__`.
+    """
+
+    __slots__ = ('_inner',)
+
+    def __init__(self, inner: LocalWorkspaceBackend) -> None:
+        self._inner = inner
+
+    @property
+    def ref(self) -> WorkspaceRef | None:
+        raise NotImplementedError  # pragma: no cover
+
+    async def working_dir(self) -> str:
+        return await self._inner.working_dir()
+
+    async def read_bytes(self, path: str) -> bytes:
+        return await self._inner.read_bytes(path)
+
+    async def write_bytes(self, path: str, data: bytes) -> None:
+        raise NotImplementedError  # pragma: no cover
+
+    async def stat(self, path: str) -> FileEntry:
+        return await self._inner.stat(path)
+
+    async def list_dir(self, path: str) -> Sequence[FileEntry]:
+        raise NotImplementedError  # pragma: no cover
+
+    async def make_dir(self, path: str) -> None:
+        raise NotImplementedError  # pragma: no cover
+
+    async def remove(self, path: str) -> None:
+        raise NotImplementedError  # pragma: no cover
+
+    async def exists(self, path: str) -> bool:
+        raise NotImplementedError  # pragma: no cover
+
+    async def realpath(self, path: str) -> str:
+        return await self._inner.realpath(path)
 
 
 class SymlinkedWorkingDir(LocalWorkspaceBackend):
@@ -548,6 +593,45 @@ class TestRootDir:
         await call_tools([FileSystem[None]()], [read, read], workspace=workspace)
         # One ask for the boundary and one for the instructions naming the directory, however many requests follow.
         assert workspace.working_dir_calls == 2
+
+    async def test_direct_calls_resolve_the_boundary_once_per_backend(self, tmp_path: Path) -> None:
+        for name in ('first', 'second'):
+            (tmp_path / name).mkdir()
+            (tmp_path / name / 'a.txt').write_text(f'{name}\n')
+        toolset = FileSystem[None]().get_toolset()
+        assert isinstance(toolset, FileSystemToolset)
+        # An executor joined on exit, so no worker thread still holds the last call when the backends are collected below.
+        with ThreadPoolExecutor() as executor, Agent.using_thread_executor(executor):
+            first = CountingWorkspace(tmp_path / 'first')
+            assert 'first' in await toolset.read_file('a.txt', workspace=first)
+            assert 'first' in await toolset.read_file('a.txt', workspace=first)
+            # The second call reuses the bounds, resolving only the file it reads.
+            assert (first.working_dir_calls, first.realpath_calls) == (1, 3)
+            # A second backend, while the first is still alive, resolves its own bounds.
+            second = CountingWorkspace(tmp_path / 'second')
+            assert 'second' in await toolset.read_file('a.txt', workspace=second)
+            assert (second.working_dir_calls, first.working_dir_calls) == (1, 1)
+        # The toolset holds no bounds for a backend that is gone.
+        del first, second
+        gc.collect()
+        assert toolset._bounds == {}  # pyright: ignore[reportPrivateUsage]
+
+    async def test_direct_calls_on_a_backend_without_weak_references_resolve_each_time(self, tmp_path: Path) -> None:
+        (tmp_path / 'a.txt').write_text('slotted\n')
+        toolset = FileSystem[None]().get_toolset()
+        assert isinstance(toolset, FileSystemToolset)
+        inner = CountingWorkspace(tmp_path)
+        workspace = SlottedWorkspace(inner)
+        assert (
+            await toolset.read_file('a.txt', workspace=workspace)
+            == '[a.txt | 1 lines | hash:8139b29ab235]\n     1\tslotted\n'
+        )
+        assert (
+            await toolset.read_file('a.txt', workspace=workspace)
+            == '[a.txt | 1 lines | hash:8139b29ab235]\n     1\tslotted\n'
+        )
+        # Without a weak reference to key a cache, each call resolves the bounds again.
+        assert (inner.working_dir_calls, inner.realpath_calls) == (2, 4)
 
     async def test_each_run_resolves_the_boundary_in_its_own_workspace(self, tmp_path: Path) -> None:
         # One toolset serves every run, so durable execution sees the toolset it registered.
