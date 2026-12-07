@@ -85,7 +85,14 @@ class DiffSnapshot:
     """Left-hand commit or tree OID this view was diffed against, used to disambiguate old-side notes."""
     note: str | None = None
     omitted: int = 0
+    paths: frozenset[str] = frozenset()
+    """Changed paths omitted past `MAX_FILES` as well as listed ones; see `changed_paths`."""
     has_checkpoint: bool = False
+
+    @property
+    def changed_paths(self) -> frozenset[str]:
+        """Every changed path, including those omitted past `MAX_FILES`."""
+        return self.paths | {file.path for file in self.files}
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -608,9 +615,9 @@ async def _load_views(
     )
     uncommitted_marked = _merge_skipped(_mark_uncommitted(uncommitted_files, uncommitted_paths), skipped)
     if all_target == uncommitted_target:
-        all_files, all_omitted = uncommitted_marked, uncommitted_omitted
+        all_files, all_omitted, all_paths = uncommitted_marked, uncommitted_omitted, uncommitted_paths
     else:
-        raw_all, all_omitted, _ = await _diff_view(root, all_target, right=snapshot_oid)
+        raw_all, all_omitted, all_paths = await _diff_view(root, all_target, right=snapshot_oid)
         all_files = _merge_skipped(_mark_uncommitted(raw_all, uncommitted_paths), skipped)
     since_snapshot = await _since_review_snapshot(
         root,
@@ -621,13 +628,21 @@ async def _load_views(
     )
     return ReviewBundle(
         repo_root=root,
-        all=DiffSnapshot(scope='all', files=all_files, base=base, baseline=all_target, omitted=all_omitted),
+        all=DiffSnapshot(
+            scope='all',
+            files=all_files,
+            base=base,
+            baseline=all_target,
+            omitted=all_omitted,
+            paths=all_paths,
+        ),
         uncommitted=DiffSnapshot(
             scope='uncommitted',
             files=uncommitted_marked,
             base='HEAD',
             baseline=uncommitted_target,
             omitted=uncommitted_omitted,
+            paths=uncommitted_paths,
         ),
         since_review=since_snapshot,
         checkpoint_oid=checkpoint_oid,
@@ -649,13 +664,14 @@ async def _since_review_snapshot(
             note='No review checkpoint yet. Press Ctrl+A to mark the current state as reviewed.',
             has_checkpoint=False,
         )
-    raw_since, since_omitted, _ = await _diff_view(root, checkpoint_oid, right=snapshot_oid)
+    raw_since, since_omitted, since_paths = await _diff_view(root, checkpoint_oid, right=snapshot_oid)
     since_files = _merge_skipped(_mark_uncommitted(raw_since, uncommitted_paths), skipped)
     return DiffSnapshot(
         scope='since_review',
         files=since_files,
         baseline=checkpoint_oid,
         omitted=since_omitted,
+        paths=since_paths,
         has_checkpoint=True,
     )
 

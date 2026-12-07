@@ -56,7 +56,7 @@ class DiffsPlugin(Plugin[NoSettings, DepsT]):
         if not notes:
             return ''
         draft = format_notes_for_prompt(notes)
-        if not self.host.insert_draft(draft):
+        if not self.host.append_to_draft(draft):
             return terminal_text(draft)
         return f'Added {len(notes)} review note{"s" if len(notes) != 1 else ""} to the prompt draft.'
 

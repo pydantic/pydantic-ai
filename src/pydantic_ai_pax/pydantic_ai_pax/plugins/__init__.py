@@ -1150,7 +1150,7 @@ class PluginHost(Generic[DepsT]):
         resolve_model: Callable[[str], Awaitable[Model | str]] | None = None,
         model_settings: Callable[[str], ModelSettings | None] | None = None,
         composer: ComposerAnswerer | None = None,
-        insert_draft: Callable[[str], bool] | None = None,
+        append_to_draft: Callable[[str], bool] | None = None,
     ) -> None:
         """`settings` is the raw JSON from `plugins add`; validate it with `settings(Model)`.
 
@@ -1164,7 +1164,7 @@ class PluginHost(Generic[DepsT]):
         is what `/plugins` manages; `tasks` returns what `/tasks` shows, and `workspace` the session's
         directory, each read each time, as the properties of the same names are. `live` is given to a
         process-scoped plugin's host only. `default_model` resolves the model a new session starts with,
-        and `default_model_name` names it without building it. `composer` answers `ask_in_composer`, and `insert_draft` backs the method of the same name.
+        and `default_model_name` names it without building it. `composer` answers `ask_in_composer`, and `append_to_draft` backs the method of the same name.
 
         The shell passes its own `conversation` and `status`; a host built elsewhere gets a
         `Transcript` and a detached status row, so a plugin needs no special case for either.
@@ -1204,7 +1204,7 @@ class PluginHost(Generic[DepsT]):
         self._resolve_model = resolve_model
         self._model_settings = model_settings
         self._composer = composer
-        self._insert_draft = insert_draft
+        self._append_to_draft = append_to_draft
         self.live = live
         """Every live session of this Pax, for a plugin with `scope = 'process'`; `None` for any other.
 
@@ -1268,9 +1268,12 @@ class PluginHost(Generic[DepsT]):
             raise RuntimeError(f'Plugin {self.name!r} has no shell to run a prompt in.')
         self._submit_prompt(text)
 
-    def insert_draft(self, text: str, /) -> bool:
-        """Append `text` to the prompt's draft, after any text already there; `False` when no editor holds a draft."""
-        return self._insert_draft is not None and self._insert_draft(text)
+    def append_to_draft(self, text: str, /) -> bool:
+        """Append `text` to the prompt's draft, after any text already there.
+
+        Returns `False`, changing nothing, when no editor holds a draft or the draft is a `!` shell or `/` command line.
+        """
+        return self._append_to_draft is not None and self._append_to_draft(text)
 
     def send_input(self, text: str, /, *, images: Sequence[BinaryContent] = ()) -> None:
         """Enter `text` at the prompt as Enter does, as if it was typed there, at any time from the shell's event loop.

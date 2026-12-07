@@ -3198,8 +3198,8 @@ class Standup(Plugin):
 `submit_prompt` raises `RuntimeError` on a host built without a shell, such as
 in a test, unless you pass `submit_prompt=` to `PluginHost`.
 
-`host.insert_draft(text)` appends text to the prompt's draft instead, for the user to edit and send; it returns
-`False` when no editor holds a draft, as in a headless run.
+`host.append_to_draft(text)` appends text to the prompt's draft instead, for the user to edit and send; it returns
+`False` when no editor holds a draft, as in a headless run, or when the draft is a `!` or `/` line.
 
 ### Type at the prompt from elsewhere: `host.send_input`, `host.wake`, `host.can_wake`, `host.interrupt`, `host.complete`, `host.command_menu`, `host.sessions`, `host.setting`, `host.default_model`, `host.default_model_name`, `host.plugins`, `host.tasks`
 

@@ -37,6 +37,7 @@ from pydantic_ai_pax.runtime.diff_review import (
     load_review_bundle,
     save_checkpoint,
     sort_notes,
+    write_checkpoint_ref,
 )
 from pydantic_ai_pax.ui.menus.menu_worker import menu_key, require_terminal, run_worker
 from pydantic_ai_pax.ui.menus.text_editor import external_editor, launch_editor
@@ -391,7 +392,7 @@ class DiffBrowser:
     def _reconcile_notes(self) -> int:
         if not self.notes:
             return 0
-        present_paths = {file.path for scope in _SCOPES for file in self.bundle.view(scope).files}
+        present_paths = {path for scope in _SCOPES for path in self.bundle.view(scope).changed_paths}
         updated: dict[NoteAnchor, ReviewNote] = {}
         dropped = 0
         for anchor, note in self.notes.items():
@@ -938,11 +939,11 @@ class DiffBrowser:
         self.notice = self._omitted_notice() or f'Viewing {_SCOPE_LABELS[self.scope]}.'
 
     def _mark_reviewed(self, *, confirmed: bool) -> None:
-        shown = self.visible_files
+        # The checkpoint covers the whole tree: warn unless everything it newly covers is shown in full here.
+        covers = self.bundle.since_review if self.bundle.since_review.has_checkpoint else self.bundle.all
         if not confirmed and (
-            self.snapshot.omitted or len(shown) < len(self.snapshot.files) or any(map(_hides_content, shown))
+            covers.changed_paths - {file.path for file in self.visible_files} or any(map(_hides_content, covers.files))
         ):
-            # The checkpoint covers the whole tree, so marking a view that left content out would hide it.
             self._confirming_mark = True
             self.notice = 'Some changes are hidden or cut short here. Press Ctrl+A again to mark everything reviewed.'
             return
@@ -1294,6 +1295,10 @@ async def open_diff_browser(
             persistent=persisting,
             tree_oid=latest[0].snapshot_oid,
         )
+        if not persisting and persistent():
+            # Saved during the await: `load_latest` now reads the ref, not memory.
+            await write_checkpoint_ref(workspace, conversation_id=conversation_id, tree_oid=oid)
+            persisting = True
         if persisting:
             memory_checkpoints.pop(conversation_id, None)
         else:

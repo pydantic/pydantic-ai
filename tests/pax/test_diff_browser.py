@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import os
 from collections.abc import Awaitable, Callable, Sequence
+from dataclasses import replace
 from functools import partial
 from io import StringIO
 from pathlib import Path
@@ -371,6 +372,19 @@ def test_mark_reviewed_asks_again_when_content_is_not_shown(tmp_path: Path) -> N
     empty.handle_key('ctrl-a')
     assert events == ['mark_reviewed']
 
+    # With a checkpoint, Ctrl+A covers `Since review`: changes committed since then are absent from `Uncommitted`.
+    committed = ReviewedFile(path='c.py', status='M', added=1)
+    since = ReviewBundle(
+        repo_root=tmp_path,
+        all=DiffSnapshot(scope='all', files=(committed,), base='main'),
+        uncommitted=DiffSnapshot(scope='uncommitted', base='HEAD'),
+        since_review=DiffSnapshot(scope='since_review', files=(committed,), has_checkpoint=True),
+    )
+    uncommitted, events = make_browser(tmp_path, bundle=since)
+    uncommitted.scope = 'uncommitted'
+    uncommitted.handle_key('ctrl-a')
+    assert events == [] and 'Press Ctrl+A again' in uncommitted.notice
+
 
 def test_reload_reconciles_shifted_and_outdated_notes(tmp_path: Path) -> None:
     """Reloading after edits shifts notes whose context moved and marks unmatched notes outdated instead of mis-anchoring."""
@@ -546,6 +560,14 @@ def test_reload_reconciles_shifted_and_outdated_notes(tmp_path: Path) -> None:
     single_browser.handle_key('ctrl-g')
     assert single_browser.notes == {}
     assert single_browser.notice == 'Refreshed. Dropped 1 note for files no longer in the diff.'
+
+    # A file still changed but omitted past `MAX_FILES` keeps its notes.
+    capped = replace(empty_bundle, all=replace(empty_bundle.all, omitted=1, paths=frozenset({'src/app.py'})))
+    kept = DiffBrowser(bundle=initial, refresh=lambda: capped, mark_reviewed=lambda: capped, output=StringIO())
+    kept.handle_key('ctrl-n')
+    kept.handle_key('k')
+    kept.handle_key(Key.ENTER)
+    assert kept.reload() == 0 and len(kept.notes) == 1
 
 
 def test_note_input_clips_long_prefix_so_cursor_and_text_stay_visible(tmp_path: Path) -> None:
@@ -1081,6 +1103,21 @@ async def test_open_diff_browser_and_session_runtime_integration(
     )
     assert 'mem-conv' in mem_checkpoints
 
+    # Saved while Ctrl+A's checkpoint write awaits: the checkpoint goes to the ref, which later loads read.
+    saved_during = iter([False, False, True])
+    assert (
+        await open_diff_browser(
+            repo,
+            conversation_id='race-conv',
+            persistent=lambda: next(saved_during, True),
+            memory_checkpoints=mem_checkpoints,
+            run=script_unsaved,
+        )
+        == ()
+    )
+    assert 'race-conv' not in mem_checkpoints
+    assert git(repo, 'rev-parse', '--verify', checkpoint_ref('race-conv')).strip()
+
     # Real `open_diff_browser` scripted to mark reviewed and add a line note.
     def script_review(browser: DiffBrowser) -> tuple[ReviewNote, ...]:
         # Row 0: file header, 1: hunk, 2: context, 3: remove, 4: add (`return "hello"`).
@@ -1198,7 +1235,11 @@ async def test_open_diff_browser_and_session_runtime_integration(
             live.restore_draft('Please address these:')
             await diffs([])
             assert live.buffer.text.startswith('Please address these:\n\n`app.py:2`:')
-            live.insert_draft('')  # no-op for empty string
+            live.append_to_draft('')  # no-op for empty string
+            # A `!` shell or `/` command draft never gets notes appended: they print instead.
+            live.restore_draft('!ls')
+            assert '`app.py:2`:' in await diffs([])
+            assert live.buffer.text == '!ls'
             shell.editor = None
 
         # Before the first prompt saves a conversation, Ctrl+A stays in memory and writes no Git ref,
