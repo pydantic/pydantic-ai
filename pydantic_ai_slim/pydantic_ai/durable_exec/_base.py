@@ -51,7 +51,7 @@ from pydantic_ai.capabilities.abstract import (
     select_workspace,
 )
 from pydantic_ai.capabilities.combined import CombinedCapability
-from pydantic_ai.capabilities.egress import restore_run_egress_proxy
+from pydantic_ai.capabilities.egress import restore_run_egress_proxy, root_egress_proxy
 from pydantic_ai.capabilities.wrapper import WrapperCapability
 from pydantic_ai.exceptions import (
     UserError,
@@ -1191,7 +1191,26 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
             'for example `agent.override(capabilities=[*agent.root_capability.capabilities, extra])`.'
         )
 
+    def _check_construction_egress(self, ctx: RunContext[AgentDepsT]) -> None:
+        """Reject a run-level `Egress` proxy an out-of-context worker unit would not rebuild."""
+        if self.in_durable_unit:
+            return
+        assert self._agent is not None
+        transport = self.get_durable_operation_backend().parameter_transports.model_request(ModelResponse)
+        if isinstance(transport, IdentityParameterTransport):
+            return
+        if root_egress_proxy(ctx.root_capability) != root_egress_proxy(self._agent.root_capability):
+            raise UserError(
+                f'Under {self.engine_name}, `Egress` comes from the capabilities the agent is built with, '
+                f'because each durable {self.durable_unit_noun} restores it from them on the worker. '
+                'This run selected a different egress proxy; configure `Egress` directly on the agent instead '
+                'of passing or resolving it per run.'
+            )
+
     async def before_run(self, ctx: RunContext[AgentDepsT]) -> None:
+        if not self.in_durable_context:
+            return
+        self._check_construction_egress(ctx)
         # A `CancellationToken` is a same-process handle that cannot cross the durable execution
         # boundary, and firing it inside a workflow/flow would cancel the durable task out of band
         # — non-deterministic on replay. Reject it here unless the engine opts in, but only inside
@@ -1200,7 +1219,7 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
         # The token is attached to the run's controller during `Agent` setup, before this hook fires.
         # Read via `__dict__` so a restricted run-context subclass (e.g. `TemporalRunContext`) whose
         # `__getattribute__` rejects absent fields doesn't raise a misleading error instead.
-        if self.engine_spec.accepts_cancellation_token or not self.in_durable_context:
+        if self.engine_spec.accepts_cancellation_token:
             return
         cancellation = ctx.__dict__.get('_cancellation')
         if cancellation is not None and cancellation.has_token:

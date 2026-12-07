@@ -205,7 +205,8 @@ class Socks5Proxy(Server):
             writer.write(b'\x05\x00')
             await writer.drain()
             return
-        if 2 not in methods:  # pragma: no cover - the client always offers it
+        # The client always offers username/password authentication when credentials are set.
+        if 2 not in methods:  # pragma: no cover
             writer.write(b'\x05\xff')
             await writer.drain()
             writer.close()
@@ -220,7 +221,8 @@ class Socks5Proxy(Server):
         accepted = (user, password) == self.credentials
         writer.write(bytes((1, 0 if accepted else 1)))
         await writer.drain()
-        if not accepted:  # pragma: no cover - the configured credentials always match
+        # The configured test credentials match in the positive auth test.
+        if not accepted:  # pragma: no cover
             writer.close()
 
     async def _connect(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
@@ -556,6 +558,10 @@ class TestOpenViaEgressProxy:
         async with echo() as origin, connect_proxy(('127.0.0.1', origin.port)) as proxy:
             with pytest.raises(OSError, match=r'invalid HTTP/1\.1 header'):
                 await open_via_egress_proxy(EgressProxy(proxy.url, headers=headers), 'origin.internal', 443)
+
+    async def test_an_unsupported_proxy_scheme_built_without_validate_is_an_error(self) -> None:
+        with pytest.raises(OSError, match='unsupported scheme'):
+            await open_via_egress_proxy(EgressProxy('ftp://127.0.0.1:21'), 'origin.internal', 80)
 
     async def test_a_verify_context_is_the_one_the_hop_uses(self, monkeypatch: pytest.MonkeyPatch) -> None:
         context = ssl.create_default_context()

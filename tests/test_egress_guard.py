@@ -253,16 +253,34 @@ async def test_a_file_url_download_refuses_local_urls_unless_opted_in(
 
 
 def test_relative_imports_and_module_convenience_calls_are_resolved(tmp_path: Path) -> None:
-    """Relative `from .._http import create_async_httpx2_client` and `httpx2.get` calls are detected."""
-    sample = tmp_path / 'sample.py'
-    sample.write_text(
+    """Relative `from .._http` / `from .. import _http` / `from . import _http` and `httpx2.get` calls are detected."""
+    direct_sample = tmp_path / 'direct.py'
+    direct_sample.write_text(
         'import httpx2\n'
         'from .._http import create_async_httpx2_client\n'
-        'from . import _http\n'
         'create_async_httpx2_client()\n'
-        '_http.create_async_httpx2_client()\n'
         "httpx2.get('https://example.com')\n",
         encoding='utf-8',
     )
-    found = _calls(sample, ('pydantic_ai', 'tools')) & GUARDED_HTTP_CLIENTS
-    assert found == {'pydantic_ai._http.create_async_httpx2_client', 'httpx2.get'}
+    assert _calls(direct_sample, ('pydantic_ai', 'tools')) & GUARDED_HTTP_CLIENTS == {
+        'pydantic_ai._http.create_async_httpx2_client',
+        'httpx2.get',
+    }
+
+    parent_mod_sample = tmp_path / 'parent_mod.py'
+    parent_mod_sample.write_text(
+        'from .. import _http\n_http.create_async_httpx2_client()\n',
+        encoding='utf-8',
+    )
+    assert _calls(parent_mod_sample, ('pydantic_ai', 'tools')) & GUARDED_HTTP_CLIENTS == {
+        'pydantic_ai._http.create_async_httpx2_client',
+    }
+
+    sibling_mod_sample = tmp_path / 'sibling_mod.py'
+    sibling_mod_sample.write_text(
+        'from . import _http\n_http.create_async_httpx2_client()\n',
+        encoding='utf-8',
+    )
+    assert _calls(sibling_mod_sample, ('pydantic_ai',)) & GUARDED_HTTP_CLIENTS == {
+        'pydantic_ai._http.create_async_httpx2_client',
+    }

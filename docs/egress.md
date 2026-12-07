@@ -64,8 +64,10 @@ the only place one applies. Passing either elsewhere raises
 | `httpx2`-backed model providers and HTTP [`MCPToolset`][pydantic_ai.mcp.MCPToolset] servers | Only explicitly | Pass `http_client=create_async_httpx2_client(proxy=...)` to the provider or to `MCP(local=MCPToolset(url, http_client=...))`; providers on other SDK transports (Bedrock, Groq, Cohere, GitHub, HuggingFace) configure proxies on their own SDK clients. |
 | [Realtime](realtime/overview.md) WebSockets, local [`Shell`](harness/shell.md), stdio MCP servers, [`IPythonCodeMode`](harness/ipython-code-mode.md), and remote or VM sandboxes | No | They make their own connections; use OS, container or sandbox network policy. |
 
-`Egress` binds the proxy for the run and restores it inside out-of-process durable execution units (such as Temporal
-activities), so covered downloads and local `WebFetch` tool calls keep the run's proxy under durable execution too.
+`Egress` applies for the whole run (so it cannot use `defer_loading=True`) and restores the proxy inside
+out-of-process durable execution units (such as Temporal activities) from the agent's construction-time capabilities.
+On out-of-process durable engines, attach `Egress` to the `Agent` at construction time rather than passing or
+resolving it per run.
 
 !!! note
     Native tools run where the model provider runs them, so no local proxy sees their traffic. For a `WebFetch`

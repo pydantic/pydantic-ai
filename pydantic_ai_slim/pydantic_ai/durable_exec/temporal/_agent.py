@@ -43,8 +43,9 @@ from pydantic_ai.agent.abstract import (
     RunOutputDataT,
     _RealtimeSessionResolution,  # pyright: ignore[reportPrivateUsage]
 )
-from pydantic_ai.capabilities import AgentCapability
+from pydantic_ai.capabilities import AbstractCapability, AgentCapability
 from pydantic_ai.capabilities.abstract import reject_durable_unsupported
+from pydantic_ai.capabilities.egress import EgressProxy, restore_run_egress_proxy, root_egress_proxy
 from pydantic_ai.conversation import Conversation
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.models import Model
@@ -118,6 +119,20 @@ class _EventStreamHandlerParams:
 _reject_workspace_in_workflow: RejectWorkspaceInContainer[Any] = RejectWorkspaceInContainer(
     spec=TEMPORAL_ENGINE_SPEC, capability='TemporalDurability'
 )
+
+
+@dataclass
+class _RejectRuntimeEgressInWorkflow(AbstractCapability[Any]):
+    construction_proxy: EgressProxy | None
+
+    async def before_run(self, ctx: RunContext[Any]) -> None:
+        if root_egress_proxy(ctx.root_capability) != self.construction_proxy:
+            raise UserError(
+                'Under Temporal, `Egress` comes from the capabilities the agent is built with, '
+                'because each durable activity restores it from them on the worker. '
+                'This run selected a different egress proxy; configure `Egress` directly on the agent '
+                'instead of passing or resolving it per run.'
+            )
 
 
 # TODO(v3): remove `TemporalAgent` in favor of the `TemporalDurability` capability.
@@ -243,7 +258,8 @@ class TemporalAgent(WrapperAgent[AgentDepsT, OutputDataT]):
             async def streamed_response():
                 yield params.event
 
-            await self.event_stream_handler(run_context, streamed_response())
+            with restore_run_egress_proxy(run_context):
+                await self.event_stream_handler(run_context, streamed_response())
 
         # Set type hint explicitly so that Temporal can take care of serialization and deserialization
         event_stream_handler_activity.__annotations__['deps'] = self.deps_type
@@ -1388,7 +1404,11 @@ class TemporalAgent(WrapperAgent[AgentDepsT, OutputDataT]):
             )
 
             resolved_model = None
-            capabilities = [*(capabilities or ()), _reject_workspace_in_workflow]
+            capabilities = [
+                *(capabilities or ()),
+                _reject_workspace_in_workflow,
+                _RejectRuntimeEgressInWorkflow(root_egress_proxy(self.wrapped.root_capability)),
+            ]
         else:
             resolved_model = self._temporal_model.resolve_model(model)
 

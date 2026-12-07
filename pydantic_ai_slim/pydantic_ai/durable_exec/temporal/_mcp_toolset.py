@@ -7,6 +7,7 @@ from temporalio import activity, workflow
 from temporalio.workflow import ActivityConfig
 
 from pydantic_ai import ToolsetTool
+from pydantic_ai.capabilities.egress import restore_run_egress_proxy
 from pydantic_ai.durable_exec._toolset import (
     CallToolResult,
     DurableMCPToolset,
@@ -54,25 +55,28 @@ def temporalize_mcp_toolset(
     async def get_tools_activity(params: GetToolsParams, deps: AgentDepsT) -> dict[str, ToolDefinition]:
         async with heartbeating():
             ctx = deserialize_run_context(run_context_type, params.serialized_run_context, deps=deps, agent=agent)
-            return {name: tool.tool_def for name, tool in (await toolset.get_tools(ctx)).items()}
+            with restore_run_egress_proxy(ctx):
+                return {name: tool.tool_def for name, tool in (await toolset.get_tools(ctx)).items()}
 
     async def get_instructions_activity(
         params: GetToolsParams, deps: AgentDepsT
     ) -> str | InstructionPart | Sequence[str | InstructionPart] | None:
         async with heartbeating():
             ctx = deserialize_run_context(run_context_type, params.serialized_run_context, deps=deps, agent=agent)
-            async with toolset:
-                return await toolset.get_instructions(ctx)
+            with restore_run_egress_proxy(ctx):
+                async with toolset:
+                    return await toolset.get_instructions(ctx)
 
     async def call_tool_activity(params: CallToolParams, deps: AgentDepsT) -> CallToolResult:
         async with heartbeating():
             ctx = deserialize_run_context(run_context_type, params.serialized_run_context, deps=deps, agent=agent)
             assert isinstance(params.tool_def, ToolDefinition)
-            return await wrap_tool_call_result(
-                toolset.call_tool(
-                    params.name, params.tool_args, ctx, toolset.tool_for_tool_def(params.tool_def, ctx=ctx)
+            with restore_run_egress_proxy(ctx):
+                return await wrap_tool_call_result(
+                    toolset.call_tool(
+                        params.name, params.tool_args, ctx, toolset.tool_for_tool_def(params.tool_def, ctx=ctx)
+                    )
                 )
-            )
 
     for activity_func in (get_tools_activity, get_instructions_activity, call_tool_activity):
         activity_func.__annotations__['deps'] = deps_type

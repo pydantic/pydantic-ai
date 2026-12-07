@@ -19,8 +19,9 @@ from pydantic_ai.exceptions import UserError
 from .abstract import (
     AbstractCapability,
     WrapRunHandler,
-    leaf_capabilities,
 )
+from .combined import CombinedCapability
+from .wrapper import WrapperCapability
 
 if TYPE_CHECKING:
     from pydantic_ai.run import AgentRunResult
@@ -31,8 +32,10 @@ __all__ = (
     'EgressProxy',
     'EgressProxyParam',
     'current_egress_proxy',
+    'has_deferred_egress',
     'resolve_egress_proxy',
     'restore_run_egress_proxy',
+    'root_egress_proxy',
 )
 
 _PROXY_SCHEMES = ('http', 'https', 'socks5', 'socks5h')
@@ -256,29 +259,39 @@ class Egress(AbstractCapability[AgentDepsT]):
             return await handler()
 
 
-def _active_run_egress_proxy(ctx: RunContext[Any]) -> EgressProxy | None:
-    if current_egress_proxy() is not None or ctx.root_capability is None:
+def has_deferred_egress(root: AbstractCapability[Any], *, deferred: bool = False) -> bool:
+    """Whether `root` places an `Egress` capability under `defer_loading=True`."""
+    is_deferred = deferred or root.defer_loading is True
+    if isinstance(root, Egress):
+        return is_deferred
+    if isinstance(root, WrapperCapability):
+        return has_deferred_egress(root.wrapped, deferred=is_deferred)
+    if isinstance(root, CombinedCapability):
+        return any(has_deferred_egress(child, deferred=is_deferred) for child in root.capabilities)
+    return False
+
+
+def root_egress_proxy(root: AbstractCapability[Any] | None) -> EgressProxy | None:
+    """Return the active `EgressProxy` configured in `root`, unwrapping wrappers and combined groupings."""
+    if root is None or root.defer_loading is True:
         return None
-    egress_leaves = [cap for cap in leaf_capabilities(ctx.root_capability) if isinstance(cap, Egress)]
-    if not egress_leaves:
-        return None
-    try:
-        has_active_index = 'active_capability_ids' in ctx.__dict__ or bool(ctx.capabilities)
-        active_ids: set[str] | None = (
-            ctx._dispatch_active_capability_ids  # pyright: ignore[reportPrivateUsage]
-            if has_active_index
-            else None
-        )
-    except UserError:
-        active_ids = None
-    active = [cap.proxy for cap in egress_leaves if cap.id is None or active_ids is None or cap.id in active_ids]
-    return active[-1] if active else None
+    if isinstance(root, Egress):
+        return root.proxy
+    if isinstance(root, WrapperCapability):
+        return root_egress_proxy(root.wrapped)
+    if isinstance(root, CombinedCapability):
+        proxy: EgressProxy | None = None
+        for child in root.capabilities:
+            if (child_proxy := root_egress_proxy(child)) is not None:
+                proxy = child_proxy
+        return proxy
+    return None
 
 
 @contextmanager
-def restore_run_egress_proxy(ctx: RunContext[Any]) -> Generator[None]:
+def restore_run_egress_proxy(ctx: RunContext[Any] | None) -> Generator[None]:
     """Restore the run's active `Egress` proxy inside an out-of-context durable unit (e.g. a Temporal activity)."""
-    proxy = _active_run_egress_proxy(ctx)
+    proxy = None if ctx is None or current_egress_proxy() is not None else root_egress_proxy(ctx.root_capability)
     if proxy is None:
         yield
         return

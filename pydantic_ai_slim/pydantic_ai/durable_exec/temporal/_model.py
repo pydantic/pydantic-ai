@@ -16,6 +16,7 @@ from pydantic_ai._context_size import mark_context_window
 from pydantic_ai._instrumentation import model_request_telemetry_url_ids
 from pydantic_ai._run_context import get_current_run_context
 from pydantic_ai.agent import EventStreamHandler
+from pydantic_ai.capabilities.egress import restore_run_egress_proxy
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import ModelResponsePart, repair_messages
 from pydantic_ai.models import (
@@ -123,7 +124,7 @@ class TemporalModel(WrapperModel):
                 self.run_context_type, params.serialized_run_context, deps=deps, agent=self._agent
             )
             model_for_request = self._resolve_model_id(params.model_id, run_context)
-            with durable_unit_scope():
+            with durable_unit_scope(), restore_run_egress_proxy(run_context):
                 async with managed_model_scope(
                     model_for_request, owned=not self._is_registered_model(model_for_request)
                 ) as active_model:
@@ -156,7 +157,7 @@ class TemporalModel(WrapperModel):
                 self.run_context_type, params.serialized_run_context, deps=deps, agent=self._agent
             )
             model_for_request = self._resolve_model_id(params.model_id, run_context)
-            with durable_unit_scope():
+            with durable_unit_scope(), restore_run_egress_proxy(run_context):
                 async with managed_model_scope(
                     model_for_request, owned=not self._is_registered_model(model_for_request)
                 ) as active_model:
@@ -206,10 +207,11 @@ class TemporalModel(WrapperModel):
                     agent=self._agent,
                 )
             model_for_request = self._resolve_model_id(params.model_id, run_context)
-            async with managed_model_scope(
-                model_for_request, owned=not self._is_registered_model(model_for_request)
-            ) as active_model:
-                await active_model.cancel_suspended_response(params.response)
+            with restore_run_egress_proxy(run_context):
+                async with managed_model_scope(
+                    model_for_request, owned=not self._is_registered_model(model_for_request)
+                ) as active_model:
+                    await active_model.cancel_suspended_response(params.response)
 
         self.cancel_suspended_response_activity = activity.defn(
             name=f'{activity_name_prefix}__model_cancel_suspended_response'

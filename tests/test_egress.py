@@ -396,7 +396,15 @@ class TestEgressOptOut:
 class TestEgressDurableRestoration:
     def test_restore_run_egress_proxy_rebuilds_the_active_proxy_in_a_fresh_context(self) -> None:
         """Out-of-context durable units (e.g. Temporal activities) restore `Egress` from `ctx.root_capability`."""
-        agent = Agent(TestModel(), capabilities=[Egress('http://127.0.0.1:4750')])
+        from pydantic_ai.capabilities import WrapperCapability
+
+        agent = Agent(
+            TestModel(),
+            capabilities=[
+                WebFetch(native=False, local=True),
+                WrapperCapability(Egress('http://127.0.0.1:4750')),
+            ],
+        )
         ctx = RunContext(
             deps=None,
             model=TestModel(),
@@ -405,6 +413,8 @@ class TestEgressDurableRestoration:
             root_capability=agent.root_capability,
         )
         assert current_egress_proxy() is None
+        with restore_run_egress_proxy(None):
+            assert current_egress_proxy() is None
         with restore_run_egress_proxy(ctx):
             assert current_egress_proxy() == EgressProxy('http://127.0.0.1:4750')
             # Already-bound contexts keep their active proxy untouched.
@@ -413,7 +423,7 @@ class TestEgressDurableRestoration:
                     assert current_egress_proxy() == EgressProxy('http://127.0.0.1:4751')
         assert current_egress_proxy() is None
 
-        # An agent without `Egress`, an unloaded deferred bundle, or a custom `RunContext` without active IDs:
+        # An agent without `Egress`, a single non-egress leaf, or a raw deferred bundle resolves to `None`:
         no_egress_agent = Agent(TestModel())
         no_egress_ctx = RunContext(
             deps=None, model=TestModel(), usage=RunUsage(), root_capability=no_egress_agent.root_capability
@@ -421,37 +431,18 @@ class TestEgressDurableRestoration:
         with restore_run_egress_proxy(no_egress_ctx):
             assert current_egress_proxy() is None
 
-        inner_egress = Egress('http://127.0.0.1:4750')
-        deferred = CombinedCapability([inner_egress], id='deferred_egress', description='deferred', defer_loading=True)
-        deferred_ctx = RunContext(
-            deps=None,
-            model=TestModel(),
-            usage=RunUsage(),
-            root_capability=deferred,
-            capabilities={'deferred_egress': deferred, 'egress': inner_egress},
+        leaf_ctx = RunContext(
+            deps=None, model=TestModel(), usage=RunUsage(), root_capability=WebFetch(native=False, local=True)
         )
-        # Hidden behind an unloaded `CombinedCapability(defer_loading=True)`, `egress` is not active yet.
-        assert 'egress' not in deferred_ctx.active_capability_ids
-        with restore_run_egress_proxy(deferred_ctx):
+        with restore_run_egress_proxy(leaf_ctx):
             assert current_egress_proxy() is None
 
-        loaded_ctx = RunContext(
-            deps=None,
-            model=TestModel(),
-            usage=RunUsage(),
-            root_capability=deferred,
-            capabilities={'deferred_egress': deferred, 'egress': inner_egress},
-            loaded_capability_ids={'deferred_egress'},
+        deferred = CombinedCapability(
+            [Egress('http://127.0.0.1:4750')], id='deferred_egress', description='deferred', defer_loading=True
         )
-        with restore_run_egress_proxy(loaded_ctx):
-            assert current_egress_proxy() == EgressProxy('http://127.0.0.1:4750')
-
-        idless_agent = Agent(TestModel(), capabilities=[Egress('http://127.0.0.1:4752', id=None)])
-        idless_ctx = RunContext(
-            deps=None, model=TestModel(), usage=RunUsage(), root_capability=idless_agent.root_capability
-        )
-        with restore_run_egress_proxy(idless_ctx):
-            assert current_egress_proxy() == EgressProxy('http://127.0.0.1:4752')
+        deferred_ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage(), root_capability=deferred)
+        with restore_run_egress_proxy(deferred_ctx):
+            assert current_egress_proxy() is None
 
         from pydantic_ai.durable_exec._run_context import DurableRunContext
 
@@ -462,6 +453,41 @@ class TestEgressDurableRestoration:
 
 
 class TestEgressConstruction:
+    def test_defer_loading_egress_is_rejected(self) -> None:
+        from pydantic_ai.capabilities import WrapperCapability
+
+        with pytest.raises(UserError, match="can't be deferred"):
+            Agent(
+                TestModel(),
+                capabilities=[
+                    CombinedCapability(
+                        [Egress('http://127.0.0.1:4750')],
+                        id='deferred_egress',
+                        description='deferred',
+                        defer_loading=True,
+                    )
+                ],
+            )
+
+        mutated = Egress('http://127.0.0.1:4750')
+        mutated.defer_loading = True
+        with pytest.raises(UserError, match="can't be deferred"):
+            Agent(TestModel(), capabilities=[WrapperCapability(mutated, id='wrapped_egress')])
+
+        dynamic_agent = Agent(
+            TestModel(),
+            capabilities=[
+                lambda _ctx: CombinedCapability(
+                    [Egress('http://127.0.0.1:4750')],
+                    id='deferred_egress',
+                    description='deferred',
+                    defer_loading=True,
+                )
+            ],
+        )
+        with pytest.raises(UserError, match="can't be deferred"):
+            dynamic_agent.run_sync('hi')
+
     def test_a_bad_proxy_url_fails_where_it_is_written(self) -> None:
         with pytest.raises(UserError, match='scheme'):
             Egress('ftp://proxy.internal:21')

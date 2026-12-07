@@ -10521,13 +10521,89 @@ class EgressTemporalWorkflow:
         return tool_returns
 
 
+@workflow.defn
+class EgressRuntimeRejectedWorkflow:
+    @workflow.run
+    async def run(self, mode: str) -> str:
+        if mode == 'per_run':
+            await _egress_temporal_agent.run('check', capabilities=[Egress('http://other.internal:4750')])
+        elif mode == 'override_add':
+            with _egress_temporal_agent.override(
+                capabilities=[
+                    *_egress_temporal_agent.root_capability.capabilities,
+                    Egress('http://other.internal:4750'),
+                ]
+            ):
+                await _egress_temporal_agent.run('check')
+        elif mode == 'override_drop':
+            with _egress_temporal_agent.override(
+                capabilities=[
+                    cap for cap in _egress_temporal_agent.root_capability.capabilities if not isinstance(cap, Egress)
+                ]
+            ):
+                await _egress_temporal_agent.run('check')
+        else:
+            await _dynamic_egress_temporal_agent.run('check')
+        return 'unreachable'  # pragma: no cover
+
+
+_dynamic_egress_temporal_agent = Agent(
+    TestModel(call_tools='all'),
+    name='dynamic_egress_temporal_agent',
+    capabilities=[
+        DynamicCapability(lambda _ctx: Egress('http://smokescreen.internal:4750'), id='dynamic-egress'),
+        TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG),
+    ],
+)
+
+_wrapped_egress_base_agent = Agent(
+    TestModel(call_tools='all'),
+    name='wrapped_egress_temporal_agent',
+    capabilities=[Egress('http://smokescreen.internal:4750')],
+)
+
+
+@_wrapped_egress_base_agent.tool_plain
+async def check_wrapped_proxy() -> str:
+    from pydantic_ai.capabilities.egress import current_egress_proxy
+
+    # Sub-agent runs inside an activity (`in_durable_unit()`) execute in-process and may pass per-run `Egress`.
+    sub = await _egress_temporal_agent.run('sub', capabilities=[Egress('http://sub.internal:4750')])
+    assert sub.output is not None
+    proxy = current_egress_proxy()
+    return proxy.url if proxy is not None else 'none'
+
+
+with warnings.catch_warnings():
+    warnings.simplefilter('ignore', DeprecationWarning)
+    _wrapped_egress_temporal_agent = TemporalAgent(  # pyright: ignore[reportDeprecated]
+        _wrapped_egress_base_agent,
+        activity_config=BASE_ACTIVITY_CONFIG,
+    )
+
+
+@workflow.defn
+class WrappedEgressTemporalWorkflow:
+    @workflow.run
+    async def run(self, runtime_override: bool = False) -> list[str]:
+        if runtime_override:
+            await _wrapped_egress_temporal_agent.run('check', capabilities=[Egress('http://other.internal:4750')])
+        result = await _wrapped_egress_temporal_agent.run('check')
+        return [
+            str(part.content) for msg in result.all_messages() for part in msg.parts if isinstance(part, ToolReturnPart)
+        ]
+
+
 async def test_durability_egress_proxy_restored_in_activities(client: Client) -> None:
-    """Temporal activities restore the agent's active `Egress` proxy even though `wrap_run` ran on the workflow."""
+    """Temporal activities restore construction-time `Egress` and reject workflow-only runtime `Egress` overrides."""
+    from temporalio.client import WorkflowFailureError
+
     async with Worker(
         client,
         task_queue=TASK_QUEUE,
-        workflows=[EgressTemporalWorkflow],
-        plugins=[AgentPlugin(_egress_temporal_agent)],
+        workflows=[EgressTemporalWorkflow, EgressRuntimeRejectedWorkflow, WrappedEgressTemporalWorkflow],
+        activities=[*_wrapped_egress_temporal_agent.temporal_activities],
+        plugins=[AgentPlugin(_egress_temporal_agent), AgentPlugin(_dynamic_egress_temporal_agent)],
     ):
         returns = await client.execute_workflow(
             EgressTemporalWorkflow.run,
@@ -10535,4 +10611,40 @@ async def test_durability_egress_proxy_restored_in_activities(client: Client) ->
             task_queue=TASK_QUEUE,
             execution_timeout=timedelta(seconds=30),
         )
-    assert returns == ['http://smokescreen.internal:4750']
+        assert returns == ['http://smokescreen.internal:4750']
+
+        expected_messages = {
+            'per_run': 'Capabilities added per-run inside a Temporal workflow are not supported: Egress',
+            'override_add': 'Capabilities added per-run inside a Temporal workflow are not supported: Egress',
+            'override_drop': 'configure `Egress` directly on the agent',
+            'dynamic': 'configure `Egress` directly on the agent',
+        }
+        for mode, expected in expected_messages.items():
+            with pytest.raises(WorkflowFailureError) as exc_info:
+                await client.execute_workflow(
+                    EgressRuntimeRejectedWorkflow.run,
+                    mode,
+                    id=f'{EgressRuntimeRejectedWorkflow.__name__}-{mode}-{uuid.uuid4()}',
+                    task_queue=TASK_QUEUE,
+                    execution_timeout=timedelta(seconds=30),
+                )
+            assert expected in str(exc_info.value.__cause__)
+
+        wrapped_returns = await client.execute_workflow(
+            WrappedEgressTemporalWorkflow.run,
+            False,
+            id=f'{WrappedEgressTemporalWorkflow.__name__}-{uuid.uuid4()}',
+            task_queue=TASK_QUEUE,
+            execution_timeout=timedelta(seconds=30),
+        )
+        assert wrapped_returns == ['http://smokescreen.internal:4750']
+
+        with pytest.raises(WorkflowFailureError) as exc_info:
+            await client.execute_workflow(
+                WrappedEgressTemporalWorkflow.run,
+                True,
+                id=f'{WrappedEgressTemporalWorkflow.__name__}-reject-{uuid.uuid4()}',
+                task_queue=TASK_QUEUE,
+                execution_timeout=timedelta(seconds=30),
+            )
+        assert 'configure `Egress` directly on the agent' in str(exc_info.value.__cause__)

@@ -250,16 +250,13 @@ def _proxy_parts(url: str) -> tuple[str, str, int, tuple[str, str] | None]:
     if not parsed.hostname:
         raise OSError(f'proxy URL {url!r} names no host')
     default_port = {'http': 80, 'https': 443, 'socks5': 1080, 'socks5h': 1080}.get(scheme)
+    if default_port is None:
+        raise OSError(f'proxy URL {url!r} has an unsupported scheme')
     try:
         parsed_port = parsed.port
     except ValueError:
         raise OSError(f'proxy URL {url!r} has an invalid port') from None
-    if parsed_port is not None:
-        port = parsed_port
-    elif default_port is not None:
-        port = default_port
-    else:  # pragma: no cover - `EgressProxy` rejects any other scheme when it is built
-        raise OSError(f'proxy URL {url!r} has an unsupported scheme')
+    port = parsed_port if parsed_port is not None else default_port
     credentials = None
     if parsed.username is not None:
         credentials = (unquote(parsed.username), unquote(parsed.password or ''))
