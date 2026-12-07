@@ -1526,7 +1526,10 @@ class RunContext(Generic[RunContextAgentDepsT]):
         ends with [`RunCancelled`][pydantic_ai.exceptions.RunCancelled], preserving everything that
         completed before the cancellation took effect in message history. Idempotent; a no-op once
         the run has finished. Cancellation is terminal: capability hooks may observe it and clean
-        up, but cannot recover the run to success. Cancellation cannot forcibly stop synchronous
+        up, but cannot recover the run to success. Work started with
+        [`in_flight.start()`][pydantic_ai.in_flight.InFlightRegistry.start] is the exception to delivery
+        at the next `await`: when it calls `cancel()`, it keeps running until the ending run cancels or
+        drains it. Cancellation cannot forcibly stop synchronous
         code running in a worker thread; it may continue and perform side effects, although its
         result is discarded.
 
