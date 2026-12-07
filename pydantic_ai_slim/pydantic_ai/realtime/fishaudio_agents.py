@@ -41,7 +41,6 @@ from dataclasses import KW_ONLY, dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Literal, Protocol, assert_never, cast
 
 import anyio
-import httpx2
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from pydantic_core import to_json, to_jsonable_python
 from typing_extensions import TypeAliasType, TypedDict
@@ -56,10 +55,9 @@ except ImportError as _import_error:
         '`pip install "pydantic-ai-slim[fishaudio-agents-realtime]"`'
     ) from _import_error
 
-from .. import _model_errors, _utils
-from .._http import legacy_httpx
+from .. import _utils
 from .._json_schema import JsonSchema, JsonSchemaTransformer
-from ..exceptions import ModelHTTPError, UserError
+from ..exceptions import UserError
 from ..messages import (
     AudioUrl,
     BinaryAudio,
@@ -88,6 +86,17 @@ from ..tools import ToolDefinition
 from ..usage import RequestUsage
 from ._inferred_lifecycle import InferredLifecycle
 from ._lifecycle import LifecycleEvent, RealtimeFrame, ResponseEnded
+from ._rest import (
+    REST_TRANSPORT_ERRORS as _REST_TRANSPORT_ERRORS,
+    RemoteClientTool,
+    deep_merge as _deep_merge,
+    loads_obj as _loads_obj,
+    map_rest_errors as _shared_map_rest_errors,
+    partition_workspace_tools as _shared_partition_workspace_tools,
+    raise_for_status as _raise_for_status,
+    set_override as _set_override,
+    tool_mismatches as _shared_tool_mismatches,
+)
 from ._utils import (
     inject_trace_context,
     reject_forced_tool_choice,
@@ -114,8 +123,6 @@ from .profiles import RealtimeModelProfile, RealtimeModelProfileSpec, merge_real
 from .settings import RealtimeModelSettings
 
 if TYPE_CHECKING:
-    import httpx
-
     from .._http import AsyncHTTPClient
     from ..providers.fishaudio import FishAudioProvider
 
@@ -864,51 +871,12 @@ async def _connect_livekit(
 
 # --- REST & schema helpers -----------------------------------------------------------------------
 
-_REST_TRANSPORT_ERRORS: tuple[type[Exception], ...] = (
-    (httpx2.HTTPError,) if legacy_httpx is None else (httpx2.HTTPError, legacy_httpx.HTTPError)
-)
-
 
 @contextmanager
 def _map_rest_errors(model_name: str) -> Generator[None]:
     """Map REST transport failures to [`RealtimeError`][pydantic_ai.realtime.RealtimeError]."""
-    try:
+    with _shared_map_rest_errors(model_name, 'Fish Audio'):
         yield
-    except _REST_TRANSPORT_ERRORS as e:
-        raise RealtimeError(
-            model_name=model_name,
-            message=f'Could not reach the Fish Audio API ({type(e).__name__}).',
-        ) from None
-
-
-def _raise_for_status(response: httpx.Response | httpx2.Response, model_name: str) -> None:
-    if not response.is_success:
-        body = response.text.strip() or None
-        raise ModelHTTPError.for_category(
-            _model_errors.http_status_category(response.status_code, body),
-            status_code=response.status_code,
-            model_name=model_name,
-            body=body,
-            headers=response.headers,
-        )
-
-
-def _set_override(overrides: dict[str, Any], path: tuple[str, ...], value: Any) -> None:
-    node = overrides
-    for key in path[:-1]:
-        node = cast('dict[str, Any]', node.setdefault(key, {}))
-    node[path[-1]] = value
-
-
-def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> None:
-    for key, value in override.items():
-        existing = base.get(key)
-        if isinstance(value, dict) and isinstance(existing, dict):
-            merged = dict(cast('dict[str, Any]', existing))
-            _deep_merge(merged, cast('dict[str, Any]', value))
-            base[key] = merged
-        else:
-            base[key] = value
 
 
 class _FishAudioSchemaTransformer(JsonSchemaTransformer):
@@ -986,33 +954,20 @@ def _validate_client_tools_for_sync(tools: Sequence[ToolDefinition]) -> dict[str
 
 def _tool_mismatches(local: Sequence[ToolDefinition], remote: Sequence[_WorkspaceToolDetail]) -> list[str]:
     """Describe every difference between the session's tools and the live version's client tools."""
-    mismatches: list[str] = []
-    remote_by_name = {tool.name: tool for tool in remote}
-    local_by_name = {tool.name: tool for tool in local}
-    for name in sorted(set(local_by_name) - set(remote_by_name)):
-        mismatches.append(f'tool {name!r} is not configured on the agent')
-    for name in sorted(set(remote_by_name) - set(local_by_name)):
-        mismatches.append(f'agent client tool {name!r} is not defined by this agent run')
-    for name in sorted(set(local_by_name) & set(remote_by_name)):
-        local_tool, remote_tool = local_by_name[name], remote_by_name[name]
-        if (local_tool.description or '') != (remote_tool.description or ''):
-            mismatches.append(f'tool {name!r} differs in description')
-        if not _schemas_match(_prepared_parameters(local_tool.parameters_json_schema), remote_tool.parameters or {}):
-            mismatches.append(f'tool {name!r} differs in parameters schema')
-        if remote_tool.expects_response is False:
-            mismatches.append(
-                f'agent client tool {name!r} has `expects_response` disabled, '
-                'but Pydantic AI tools always return a result'
+    return _shared_tool_mismatches(
+        local,
+        [
+            RemoteClientTool(
+                name=tool.name,
+                description=tool.description,
+                parameters=tool.parameters,
+                expects_response=tool.expects_response,
             )
-    return mismatches
-
-
-def _loads_obj(raw: bytes) -> dict[str, Any]:
-    text = raw.decode('utf-8')
-    data = json.loads(text)
-    if not isinstance(data, dict):
-        raise ValueError(f'expected a JSON object frame, got {type(data).__name__}')
-    return cast('dict[str, Any]', data)
+            for tool in remote
+        ],
+        prepare_local=_prepared_parameters,
+        schemas_match=_schemas_match,
+    )
 
 
 def _parse_json_or_str(raw: str | None) -> Any:
@@ -1281,6 +1236,12 @@ class FishAudioAgentsRealtimeModel(RealtimeModel):
                 headers=self._rest_headers(json_body=True),
                 content=to_json(payload).decode(),
             )
+        if response.status_code == 409:
+            raise UserError(
+                f'Cannot publish synced tools for Fish Audio agent {self.agent_id!r}: the agent draft changed '
+                'concurrently (HTTP 409). Retry connecting; any newly created matching tools will be adopted '
+                'automatically.'
+            )
         _raise_for_status(response, self.agent_id)
 
     async def _create_session(self, payload: dict[str, Any]) -> _SessionCreateResponse:
@@ -1544,8 +1505,8 @@ class FishAudioAgentsRealtimeModel(RealtimeModel):
                 return candidate.tool_id
         return await self._create_client_tool(owned_payload)
 
-    async def _end_pending_session(self, session_id: str) -> None:
-        """Best-effort release of a reserved session slot when the LiveKit join fails or is cancelled."""
+    async def _end_session_rest(self, session_id: str) -> None:
+        """Best-effort server-side session teardown via REST when LiveKit join or hangup could not complete."""
         with anyio.CancelScope(shield=True), contextlib.suppress(*_REST_TRANSPORT_ERRORS):
             await self._http_client.post(
                 f'{self._provider.base_url}/v1/agent/sessions/{session_id}/end',
@@ -1609,40 +1570,34 @@ class FishAudioAgentsRealtimeModel(RealtimeModel):
         try:
             transport = await opening.__aenter__()
         except (_LiveKitTransportError, OSError) as e:
-            await self._end_pending_session(session.session_id)
+            await self._end_session_rest(session.session_id)
             raise RealtimeError(model_name=self.agent_id, message=str(e)) from e
         except BaseException:
-            await self._end_pending_session(session.session_id)
+            await self._end_session_rest(session.session_id)
             raise
+        connection = FishAudioAgentsRealtimeConnection(
+            transport,
+            session_id=session.session_id,
+            text_output=text_output,
+        )
         try:
-            yield FishAudioAgentsRealtimeConnection(
-                transport,
-                session_id=session.session_id,
-                text_output=text_output,
-            )
+            yield connection
         finally:
             await opening.__aexit__(None, None, None)
+            if not connection._session_ended and not connection._hangup_sent:  # pyright: ignore[reportPrivateUsage]
+                await self._end_session_rest(session.session_id)
 
 
 def _partition_workspace_tools(
     attached_ids: Sequence[str], workspace_tools: dict[str, _WorkspaceToolSummary]
 ) -> tuple[list[str], dict[str, str], dict[str, list[_WorkspaceToolSummary]]]:
     """Split attached ids into preserved server-side ids + attached client ids, and list adoptable orphans."""
-    preserved_ids: list[str] = []
-    attached_client_ids: dict[str, str] = {}
-    for tool_id in attached_ids:
-        summary = workspace_tools.get(tool_id)
-        if summary is None or summary.tool_type != 'client':
-            preserved_ids.append(tool_id)
-        else:
-            attached_client_ids[summary.name] = tool_id
-
-    attached_set = set(attached_ids)
-    adoptable: dict[str, list[_WorkspaceToolSummary]] = {}
-    for summary in workspace_tools.values():
-        if summary.tool_id not in attached_set and summary.tool_type == 'client':
-            adoptable.setdefault(summary.name, []).append(summary)
-    return preserved_ids, attached_client_ids, adoptable
+    return _shared_partition_workspace_tools(
+        attached_ids,
+        workspace_tools,
+        is_client=lambda t: t.tool_type == 'client',
+        tool_name=lambda t: t.name,
+    )
 
 
 # --- Connection & Codec --------------------------------------------------------------------------
@@ -1684,6 +1639,7 @@ class FishAudioAgentsRealtimeConnection(RealtimeConnection):
         self._suppress_interrupted_audio = False
         self._transcript_tail_deadline: float | None = None
         self._session_ended = False
+        self._hangup_sent = False
         self._end_reason: str | None = None
 
     @property
@@ -1795,6 +1751,7 @@ class FishAudioAgentsRealtimeConnection(RealtimeConnection):
         if not self._session_ended and self._transport.is_connected and not self._transport.is_reconnecting:
             with contextlib.suppress(*self.transport_errors):
                 await self._publish_client_event({'type': 'user.hangup'})
+                self._hangup_sent = True
         return
         yield  # pragma: no cover
 

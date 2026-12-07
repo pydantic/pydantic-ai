@@ -7,7 +7,7 @@ description: "Connect a Pydantic AI agent to Fish Audio Hosted Voice Agents over
 Use a `fishaudio-agents:<agent_id>` model string, or
 [`FishAudioAgentsRealtimeModel`][pydantic_ai.realtime.fishaudio_agents.FishAudioAgentsRealtimeModel] for
 model-level configuration, to connect an agent to [Fish Audio](https://fish.audio)'s
-[Hosted Voice Agents](https://docs.fish.audio/developer-guide/agents/overview) platform. Start with the
+[Hosted Voice Agents](https://docs.fish.audio/agents/overview) platform. Start with the
 [realtime quickstart](overview.md#quickstart).
 
 Fish Audio Hosted Voice Agents runs a cascaded pipeline (ASR, an LLM, Fish Audio TTS, and server-side
@@ -149,10 +149,9 @@ model = FishAudioAgentsRealtimeModel('agent_example', settings=settings)
     `agent-event` data channel; set `fishaudio_agents_tool_events=False` if server-side webhook or MCP
     tools carry sensitive payloads that should not reach the client channel.
 
-OpenTelemetry and [Logfire](../logfire.md) instrumentation excludes `fishaudio_agents_llm_extra_body`,
+OpenTelemetry and [Logfire](../logfire.md) instrumentation omits `fishaudio_agents_llm_extra_body`,
 `fishaudio_agents_dynamic_variables`, `fishaudio_agents_llm_fallback`, and
-`fishaudio_agents_overrides['llm']['fallback']` from recorded span `model_settings` so API keys and
-user-specific secrets do not leak into traces.
+`fishaudio_agents_overrides['llm']['fallback']` from recorded span `model_settings`.
 
 Of the shared settings:
 
@@ -215,10 +214,12 @@ tools at connect time:
   - Adopts matching unattached workspace client tools when available, otherwise creates new ones.
   - Publishes with `POST /v1/agent/agents/{agent_id}/publish` guarded by `expected_config_hash`.
   Treat `'sync'` as a deploy-time or warm-up step rather than something every caller's first connect
-  pays for.
-- `'off'`: trust the live version's configured tools (still verifies that the agent is published). Calls
-  to client tools registered with `expects_response: false` are executed locally without sending a
-  `client_tool.result` back.
+  pays for, and avoid running `'sync'` concurrently across workers for the same agent (a concurrent
+  publish returns HTTP 409 and raises a retryable [`UserError`][pydantic_ai.exceptions.UserError]).
+- `'off'`: trust the live version's configured tools (still verifies that the agent is published). Use
+  `'off'` in latency-sensitive deployments where tools are managed out-of-band to skip version and
+  tool-definition lookups on connect. Calls to client tools registered with `expects_response: false` are
+  executed locally without sending a `client_tool.result` back.
 
 Server-side webhook, MCP, and system tools are owned and executed by Fish Audio. When `tool_events` is
 enabled, their calls and outcomes are recorded in history as
@@ -287,6 +288,7 @@ Look up the session's transcript, duration, and billing details afterwards via
   emit a non-recoverable
   [`RealtimeSessionErrorEvent`][pydantic_ai.realtime.RealtimeSessionErrorEvent] and raise a
   [`RealtimeError`][pydantic_ai.realtime.RealtimeError]. If the LiveKit room join fails or is
-  cancelled mid-setup, Pydantic AI sends a best-effort `POST /v1/agent/sessions/{session_id}/end`
-  request so the reserved concurrency slot is released immediately rather than waiting for the
-  server-side join timeout.
+  cancelled mid-setup, or the session exits without having delivered `user.hangup` or received
+  `session.ended` (for example while LiveKit is reconnecting or after a failed hangup publish),
+  Pydantic AI sends a best-effort `POST /v1/agent/sessions/{session_id}/end` request so the session
+  and its concurrency slot are released immediately.

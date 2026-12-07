@@ -3042,3 +3042,56 @@ def test_model_repr_excludes_settings() -> None:
         ),
     )
     assert 'sk-secret-fallback-key' not in repr(model)
+
+
+async def test_tool_sync_publish_409_raises_retryable_user_error() -> None:
+    """A concurrent publish returning HTTP 409 (`draft_changed`) raises a retryable `UserError`."""
+
+    def _conflict_publish(request: httpx2.Request) -> httpx2.Response | None:
+        if request.method == 'POST' and request.url.path == f'/v1/agent/agents/{AGENT_ID}/publish':
+            return httpx2.Response(409, json={'error': 'draft_changed'})
+        return None
+
+    rest = FakeFishRest(custom_handler=_conflict_publish)
+    transport = FakeLiveKitTransport()
+    agent = Agent()
+
+    @agent.tool_plain
+    def get_weather(city: str) -> str:
+        """Look up weather."""
+        return city  # pragma: no cover
+
+    model = _make_model(rest, transport, settings={'fishaudio_agents_tool_sync': 'sync'})
+    with pytest.raises(UserError, match=r'HTTP 409.*Retry connecting'):
+        async with agent.realtime(model).session():
+            pass  # pragma: no cover
+
+
+async def test_session_exit_while_reconnecting_ends_session_over_rest() -> None:
+    """Closing a session while LiveKit is reconnecting falls back to `POST /v1/agent/sessions/{id}/end`."""
+    rest = FakeFishRest()
+    transport = FakeLiveKitTransport()
+    model = _make_model(rest, transport, settings={'fishaudio_agents_tool_sync': 'off'})
+    agent = Agent()
+
+    async with agent.realtime(model).session():
+        transport.reconnecting = True
+
+    assert ('client-event', {'type': 'user.hangup'}) not in transport.published_data
+    assert ('POST', '/v1/agent/sessions/sess_123/end') in [(m, p) for m, p, _, _ in rest.requests]
+
+
+async def test_session_exit_after_failed_hangup_ends_session_over_rest(monkeypatch: pytest.MonkeyPatch) -> None:
+    """If `user.hangup` fails to publish on exit, `connect()` falls back to `POST /v1/agent/sessions/{id}/end`."""
+    rest = FakeFishRest()
+    transport = FakeLiveKitTransport()
+    model = _make_model(rest, transport, settings={'fishaudio_agents_tool_sync': 'off'})
+    agent = Agent()
+
+    async def _fail_publish(_payload: bytes, *, topic: str) -> None:
+        raise _LiveKitTransportError(f'failed on {topic}')
+
+    async with agent.realtime(model).session():
+        monkeypatch.setattr(transport, 'publish_data', _fail_publish)
+
+    assert ('POST', '/v1/agent/sessions/sess_123/end') in [(m, p) for m, p, _, _ in rest.requests]
