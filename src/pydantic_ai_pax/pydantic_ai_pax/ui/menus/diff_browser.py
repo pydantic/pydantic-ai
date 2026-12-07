@@ -7,6 +7,7 @@ and split-pane layout primitives, rendering diffs with Pax's `theme.diff_rendere
 from __future__ import annotations
 
 import asyncio
+import re
 import stat
 import sys
 import textwrap
@@ -91,9 +92,16 @@ class _DiffRow:
     note_line_index: int = 0
 
 
+_INVISIBLE = re.compile(
+    '[\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180b-\u180f\u200b-\u200f\u202a-\u202e\u2060-\u206f\u3164\ufe00-\ufe0f\ufeff\uffa0\U0001bca0-\U0001bca3\U000e0000-\U000e0fff]'
+)
+"""Unicode's default-ignorable code points: they take no terminal cell, so an edit adding one would look unchanged."""
+
+
 def _safe(text: str) -> str:
-    """Make untrusted repository text safe for terminal painting, showing each tab as a visible `→`."""
-    return terminal_text(text.replace('\t', '→   '), keep='')
+    """Make untrusted repository text safe for terminal painting: tabs as `→`, invisible characters as `u{...}` escapes."""
+    visible = _INVISIBLE.sub(lambda match: f'\\u{{{ord(match.group(0)):x}}}', text.replace('\t', '→   '))
+    return terminal_text(visible, keep='')
 
 
 def _heading(text: str, *, focused: bool) -> str:

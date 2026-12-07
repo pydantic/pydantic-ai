@@ -170,7 +170,7 @@ def test_frame_fits_every_terminal_size_and_neutralizes_control_sequences(
     tmp_path: Path, width: int, height: int
 ) -> None:
     unsafe_diff, _ = parse_unified_diff(
-        '--- a/evil\x1b]52;c;bad\x07.py\n+++ b/evil\x1b]52;c;bad\x07.py\n@@ -1 +1 @@\n-old\tval\n+new\x1b[2Jval\n'
+        '--- a/evil\x1b]52;c;bad\x07.py\n+++ b/evil\x1b]52;c;bad\x07.py\n@@ -1 +1 @@\n-old\tval\n+new\x1b[2Jval\ufe0f\n'
     )
     unsafe_file = ReviewedFile(path='evil\x1b]52;c;bad\x07.py', status='M', added=1, removed=1, lines=unsafe_diff)
     bundle = ReviewBundle(
@@ -200,7 +200,7 @@ def test_frame_fits_every_terminal_size_and_neutralizes_control_sequences(
         joined = '\n'.join(frame)
         assert '\x1b]52;' not in joined and '\x07' not in joined and '\x1b[2J' not in joined
         if width >= 80 and mode == 'browse':
-            assert 'old→   val' in plain_frame(frame)
+            assert 'old→   val' in plain_frame(frame) and 'val\\u{fe0f}' in plain_frame(frame)
 
 
 @pytest.mark.parametrize('palette', ['default', 'tokyo_night'])
