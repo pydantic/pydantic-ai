@@ -199,10 +199,35 @@ class TestPermissions:
 
         assert [(request.action, request.subject) for request in person.asked] == [
             ('write', 'a.txt'),
-            ('write', 'a.txt -> b.txt'),
+            ('write', '"a.txt" -> "b.txt"'),
             ('write', 'c.txt'),
         ]
         assert sorted(path.name for path in tmp_path.iterdir()) == ['a.txt']
+
+    async def test_a_remembered_move_does_not_approve_a_move_whose_joined_paths_match(self, tmp_path: Path) -> None:
+        """Joined without quotes, `a` to `b -> c.txt` and `a -> b` to `c.txt` would both be `a -> b -> c.txt`."""
+        (tmp_path / 'a').write_text('a')
+        (tmp_path / 'a -> b').write_text('other')
+        person = _Person(PermissionDecision(approved=True, remember=True), PermissionDecision(approved=False))
+        agent = Agent[None, 'str | DeferredToolRequests'](
+            _calls(
+                ('move_file', {'source': 'a', 'destination': 'b -> c.txt'}),
+                ('move_file', {'source': 'a -> b', 'destination': 'c.txt'}),
+            ),
+            deps_type=type(None),
+            output_type=[str, DeferredToolRequests],
+            capabilities=[
+                LocalWorkspace(tmp_path),
+                FileSystem(tools=[*DEFAULT_TOOL_NAMES, *FILE_MANAGEMENT_TOOL_NAMES]),
+                Permissions('read-only'),
+                HandleDeferredToolCalls[None](approval_ask(person)),
+            ],
+        )
+
+        await agent.run('go')
+
+        assert [request.subject for request in person.asked] == ['"a" -> "b -> c.txt"', '"a -> b" -> "c.txt"']
+        assert sorted(path.name for path in tmp_path.iterdir()) == ['a -> b', 'b -> c.txt']
 
     async def test_remember_skips_asking_again_in_the_conversation_only(self, tmp_path: Path) -> None:
         person = _Person(PermissionDecision(approved=True, remember=True), PermissionDecision(approved=False))

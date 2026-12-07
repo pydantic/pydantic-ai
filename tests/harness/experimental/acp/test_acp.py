@@ -2431,7 +2431,7 @@ class TestDefaultCodingPresenter:
         ],
     )
     def test_file_management_tools_yield_their_kind_and_paths(
-        self, name: str, args: dict[str, Any], kind: str, paths: list[str]
+        self, name: str, args: dict[str, str], kind: str, paths: list[str]
     ) -> None:
         presentation = default_coding_presenter(_tool_call(name, args))
         assert presentation is not None

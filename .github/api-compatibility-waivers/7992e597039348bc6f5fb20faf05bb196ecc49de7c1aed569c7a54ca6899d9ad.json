@@ -1,0 +1,5 @@
+{
+  "against": "v2.79.0",
+  "reason": "Harness 0.x: `FILE_SYSTEM_TOOL_NAMES`, every tool name `FileSystem(tools=...)` accepts, gains the new opt-in `delete_file`, `move_file` and `copy_file`. The default tools (`DEFAULT_TOOL_NAMES`) are unchanged; code that passes all of `FILE_SYSTEM_TOOL_NAMES` as `tools` now also registers the three new tools.",
+  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/15600"
+}

@@ -556,6 +556,17 @@ class TestCreateParents:
         assert "Path 'out/charts/sales.csv' has a parent that is not a directory." in results[0]
         assert (root / 'out').read_text() == 'in the way'
 
+    async def test_a_source_edited_during_a_parents_announcement_fails_its_expected_hash(self, root: Path) -> None:
+        """The source is read for the move's diff after the parents are announced, so that read can't vouch for it."""
+        results = await call_tools(
+            [_capability(root, create_parents=True), Meddler('out', lambda: (root / 'a.txt').write_text('edited\n'))],
+            [('move_file', {'source': 'a.txt', 'destination': 'out/a.txt', 'expected_hash': _hash('alpha\n')})],
+            workspace=LocalWorkspaceBackend(root),
+        )
+        assert 'Conflict' in results[0]
+        assert (root / 'a.txt').read_text() == 'edited\n'
+        assert not (root / 'out' / 'a.txt').exists()
+
     async def test_off_by_default(self, root: Path) -> None:
         result = await call_tool(
             [FileSystem[None](root_dir=root)],

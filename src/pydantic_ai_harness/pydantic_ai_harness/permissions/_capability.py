@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 from collections.abc import Awaitable, Callable, MutableSet, Sequence
 from dataclasses import KW_ONLY, dataclass, field, replace
@@ -122,7 +123,8 @@ class PermissionRequest:
     """Whether the call runs a command or writes a file."""
 
     subject: str
-    """The command, or the path written: `'source -> destination'` for a move, which removes its source."""
+    """The command, or the path written: `'"source" -> "destination"'`, each quoted as a JSON string, for a move,
+    which removes its source."""
 
     reason: str
     """Why the current mode or a rule asks about this call, for the person deciding."""
@@ -352,9 +354,15 @@ def _subject(
 
 
 def _written(tool_def: ToolDefinition, args: dict[str, Any]) -> str | None:
-    """The path a file write changes, or `'source -> destination'` for a move; `None` for any other call."""
+    """The path a file write changes, or `'"source" -> "destination"'` for a move; `None` for any other call."""
     paths = written_paths(tool_def.tool_kind, args)
-    return None if paths is None else ' -> '.join(paths)
+    if paths is None:
+        return None
+    if len(paths) == 1:
+        return paths[0]
+    # Quoted as JSON strings, so no two moves share a subject, and with it a remembered approval, even when a path
+    # holds ` -> `.
+    return ' -> '.join(json.dumps(path, ensure_ascii=False) for path in paths)
 
 
 def _rule_asks(rule: PermissionRule[Any], subject: tuple[PermissionAction, str] | None) -> _Asked | None:

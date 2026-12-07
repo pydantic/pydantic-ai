@@ -2563,8 +2563,10 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
             raise ModelRetry(f'Path {source!r} was replaced while the change was announced. Retry.')
         await self._require_file(scope, source_resolved, source, tool=tool)
         await self._refuse_symlink(scope, source_resolved, source, tool=tool)
-        if (source_guard := source_guard or expected_hash) is not None:
-            await self._check_guard(scope, source_resolved, source, source_guard)
+        # Both: the source was read for the diff after the parents' announcements, which may have changed it.
+        for guard in (expected_hash, source_guard):
+            if guard is not None:
+                await self._check_guard(scope, source_resolved, source, guard)
         if destination_guard is not None:
             await self._check_guard(scope, resolved, destination, destination_guard)
         return None
