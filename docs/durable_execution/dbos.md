@@ -536,7 +536,7 @@ Some work is known to run alongside other work, so it runs in a workflow of its 
 
 The work runs in this process, with the run's own context, dependencies and DBOS identity, so only its result crosses DBOS's serializer. As in a step, what a tool call enqueues with `ctx.enqueue()` and emits with `ctx.emit()` is recorded with its result and applied again on recovery, an event dispatched immediately is delivered when the tool actually runs and isn't re-emitted on recovery, and `ctx.cancel()` raises. Inside it, `DBOS.workflow_id` is its own workflow's. Its workflow isn't a DBOS child of the run's, so cancelling the run's workflow doesn't cancel it: its ID starts with the run's workflow ID, so cancel the workflows `DBOS.list_workflows(workflow_id_prefix=...)` lists for it too. DBOS recovers it alongside the run's.
 
-A workflow recorded before this was patched in runs that work as it did then: the first time it dispatches some, it probes for the `DBOS.patch-pydantic_ai:concurrent_units` marker.
+A workflow recorded before this was patched in runs that work as it did then. A run probes for the `DBOS.patch-pydantic_ai:concurrent_units` marker once per workflow: when it starts with a workspace, or else the first time it dispatches such work. A unit whose run's workflow has ended, such as a background call the run cancelled as it ended, fails when DBOS recovers it instead of waiting to be handed its work.
 
 ### Toolsets at Runtime
 

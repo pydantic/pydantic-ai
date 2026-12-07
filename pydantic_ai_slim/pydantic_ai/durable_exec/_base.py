@@ -1648,8 +1648,9 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
         if len(concurrent) < 2:
             return node
         for call, tool_def in concurrent:
-            # A tool that opts out of durability, or already has units of its own, runs as it does alone.
-            if tool_def.durable is not False and not self._has_own_units(tool_def):
+            # A tool that opts out of durability, already has units of its own, or was dispatched already (by
+            # `BackgroundTools`), runs as it is.
+            if tool_def.durable is not False and not self._has_own_units(tool_def) and not self._dispatched(ctx, call):
                 runner = await self._dispatch_tool_call_unit(ctx, self._tool_call_key(ctx, call))
                 self._dispatched(ctx, call).append(runner)
         return node

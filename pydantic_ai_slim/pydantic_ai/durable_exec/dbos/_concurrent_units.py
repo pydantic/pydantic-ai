@@ -95,26 +95,42 @@ def _unit_body(unit_id: str) -> asyncio.Future[Callable[[], Awaitable[Any]]]:
     return _unit_bodies.setdefault(unit_id, asyncio.get_running_loop().create_future())
 
 
-async def run_handed_over_unit() -> Any:
-    """Run the body the run handed over for this unit's workflow, waiting for it if DBOS recovered the unit first."""
+async def run_handed_over_unit(run_workflow_id: str) -> Any:
+    """Run the body the run handed over for this unit's workflow, waiting for it if DBOS recovered the unit first.
+
+    A unit whose run's workflow has ended won't be handed over again, such as a background call the run cancelled as
+    it ended, so it fails instead of waiting forever.
+    """
     unit_id = DBOS.workflow_id
     assert unit_id is not None
     _running_units.add(unit_id)
     try:
-        body = await _unit_body(unit_id)
-        return await body()
+        handed_over = _unit_body(unit_id)
+        while not handed_over.done():
+            status = await DBOS.get_workflow_status_async(run_workflow_id)
+            if status is None or status.status not in ('PENDING', 'ENQUEUED'):
+                _unit_bodies.pop(unit_id, None)
+                raise RuntimeError(f'The workflow {run_workflow_id!r} that started this unit has ended.')
+            await asyncio.wait({handed_over}, timeout=_HAND_OVER_POLL_SECONDS)
+        return await handed_over.result()()
     finally:
         _running_units.discard(unit_id)
 
 
+_HAND_OVER_POLL_SECONDS = 1.0
+
+
 async def _run_unit_workflow(
-    workflow: Callable[[], Coroutine[Any, Any, Any]], unit_id: str, auth: tuple[str | None, list[str] | None]
+    workflow: Callable[[str], Coroutine[Any, Any, Any]],
+    unit_id: str,
+    run_workflow_id: str,
+    auth: tuple[str | None, list[str] | None],
 ) -> Any:
     """Start a unit's workflow, or attach to it, and wait for its result, outside any workflow."""
     status = await DBOS.get_workflow_status_async(unit_id)
     if status is None:
         with DBOSContextSetAuth(*auth), SetWorkflowID(unit_id):
-            handle = await DBOS.start_workflow_async(workflow)
+            handle = await DBOS.start_workflow_async(workflow, run_workflow_id)
         return await handle.get_result()
     if status.status == 'PENDING' and unit_id not in _running_units:
         # Left pending by a crash or a cancellation, and not being recovered here: run it again.
@@ -124,13 +140,15 @@ async def _run_unit_workflow(
 
 
 async def run_unit(
-    workflow: Callable[[], Coroutine[Any, Any, Any]],
+    workflow: Callable[[str], Coroutine[Any, Any, Any]],
     unit_id: str,
     reservation: StepReservation,
     name: str,
     body: Callable[[], Awaitable[T]],
 ) -> T:
     """Run `body` in the unit workflow `unit_id`, recording its result at `reservation` as the step `name`."""
+    run_workflow_id = DBOS.workflow_id
+    assert run_workflow_id is not None
     run_context = copy_context()
     unit_tasks: list[asyncio.Task[Any]] = []
 
@@ -151,7 +169,9 @@ async def run_unit(
     auth = (DBOS.authenticated_user, DBOS.authenticated_roles)
 
     async def start_and_wait() -> T:
-        return await asyncio.create_task(_run_unit_workflow(workflow, unit_id, auth), context=Context())
+        return await asyncio.create_task(
+            _run_unit_workflow(workflow, unit_id, run_workflow_id, auth), context=Context()
+        )
 
     try:
         return await reservation.run_async({'name': name}, start_and_wait)

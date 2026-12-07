@@ -183,7 +183,7 @@ class DBOSDurability(BaseDurabilityCapability[AgentDepsT]):
             tuple[str | None, str | None], dict[int, deque[StepReservation | None]]
         ] = {}
         self._child_workflow_toolsets: dict[str, DurableFunctionToolset[AgentDepsT]] = {}
-        self._concurrent_unit_workflow: Callable[[], Coroutine[Any, Any, Any]] | None = None
+        self._concurrent_unit_workflow: Callable[[str], Coroutine[Any, Any, Any]] | None = None
         self._child_workflow_metadata_capability = False
         self._init_legacy_context_vars()
 
@@ -224,9 +224,9 @@ class DBOSDurability(BaseDurabilityCapability[AgentDepsT]):
             self._bound_event_operation = event
 
         @DBOS.workflow(name=f'{self.name}__concurrent_unit')
-        async def concurrent_unit_workflow() -> Any:
+        async def concurrent_unit_workflow(run_workflow_id: str) -> Any:
             # DBOS hashes registered workflow source into the application version, so the body lives elsewhere.
-            return await run_handed_over_unit()
+            return await run_handed_over_unit(run_workflow_id)
 
         self._concurrent_unit_workflow = concurrent_unit_workflow
 

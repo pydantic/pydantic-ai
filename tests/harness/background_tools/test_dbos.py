@@ -351,3 +351,20 @@ async def test_a_background_step_runs_through_an_approval_wait_and_recovery_does
     assert await _result(fork, polling_interval_sec=0.01) == 'done'
     assert _tokens == [token]
     assert _investigate_calls == ['investigate']
+
+
+async def test_a_unit_whose_run_has_ended_fails_instead_of_waiting(dbos: DBOS) -> None:
+    """A recovered unit workflow whose run's workflow already ended won't be handed its work, so it fails."""
+    global _gates
+    _gates = _Gates(crash=False)
+    run_id = str(uuid.uuid4())
+    with SetWorkflowID(run_id):
+        assert await _workflow() == 'done'
+    durability = DBOSDurability.from_agent(_AGENT)
+    assert durability is not None
+    unit_workflow = durability._concurrent_unit_workflow  # pyright: ignore[reportPrivateUsage]
+    assert unit_workflow is not None
+    with SetWorkflowID(f'{run_id}-orphan'):
+        handle = await DBOS.start_workflow_async(unit_workflow, run_id)
+    with pytest.raises(RuntimeError, match='that started this unit has ended'):
+        await handle.get_result(polling_interval_sec=0.01)
