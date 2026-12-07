@@ -74,7 +74,7 @@ class PruneToolResults(AbstractCapability[AgentDepsT]):
 
     def get_toolset(self) -> AgentToolset[AgentDepsT] | None:
         """Register the `prune_tool_result` tool."""
-        tool = Tool(_prune_tool_result, name='prune_tool_result', tool_kind=_PRUNE_TOOL_RESULT_KIND)
+        tool = Tool(_prune_tool_result, name='prune_tool_result', tool_kind=_PRUNE_TOOL_RESULT_KIND, sequential=True)
         return FunctionToolset([tool], id=self.id or 'prune_tool_results')
 
     async def after_tool_execute(
@@ -118,7 +118,7 @@ class PruneToolResults(AbstractCapability[AgentDepsT]):
             return [*messages[:start], *step, *messages[end:]]
 
         cancelled: list[str | None] = []
-        ctx.messages[:] = await compact_with_span(
+        pruned = await compact_with_span(
             ctx,
             strategy=self.strategy_id,
             messages=messages,
@@ -127,8 +127,8 @@ class PruneToolResults(AbstractCapability[AgentDepsT]):
             on_cancel=cancelled.append,
         )
         if cancelled:
-            [reason] = cancelled
-            return f'Not pruned: {reason}.' if reason else 'Not pruned: pruning was held back for now.'
+            return 'Not pruned: pruning was held back for now.'
+        ctx.messages[:] = pruned
         return result
 
 

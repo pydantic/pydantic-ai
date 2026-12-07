@@ -14,9 +14,6 @@ from dataclasses import dataclass, field
 from unittest.mock import AsyncMock, patch
 
 import pytest
-from opentelemetry.sdk.trace import ReadableSpan, TracerProvider
-from opentelemetry.sdk.trace.export import SimpleSpanProcessor
-from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
 from pydantic_ai import Agent
 from pydantic_ai.capabilities import AbstractCapability, Hooks, on_event
@@ -44,6 +41,14 @@ from pydantic_ai_harness.compaction import (
     TieredCompaction,
     compact_now,
 )
+from tests.conftest import try_import
+
+with try_import() as otel_sdk_available:
+    from opentelemetry.sdk.trace import ReadableSpan, TracerProvider
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+
+pytestmark = pytest.mark.skipif(not otel_sdk_available(), reason='opentelemetry-sdk not installed')
 
 Event = CompactionStartEvent | CompactionEndEvent
 

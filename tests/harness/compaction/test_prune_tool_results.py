@@ -258,14 +258,8 @@ class TestPruneToolResults:
         assert returns['g1'] == JUNK
         assert returns['p1'] == 'Not pruned: the summary is not shorter than the result.'
 
-    @pytest.mark.parametrize(
-        ('reason', 'answer'),
-        [
-            ('activity state has not been saved', 'Not pruned: activity state has not been saved.'),
-            (None, 'Not pruned: pruning was held back for now.'),
-        ],
-    )
-    async def test_a_cancelled_prune_answers_that_it_did_not_prune(self, reason: str | None, answer: str) -> None:
+    @pytest.mark.parametrize('reason', ['activity state has not been saved', None])
+    async def test_a_cancelled_prune_answers_that_it_did_not_prune(self, reason: str | None) -> None:
         hooks = Hooks[None]()
 
         @hooks.on.event(CompactionStartEvent)
@@ -278,7 +272,7 @@ class TestPruneToolResults:
 
         returns = _returns(result.all_messages())
         assert returns['g1'] == JUNK
-        assert returns['p1'] == answer
+        assert returns['p1'] == 'Not pruned: pruning was held back for now.'
 
 
 @pytest.mark.skipif(not logfire_import_successful(), reason='logfire not installed')
