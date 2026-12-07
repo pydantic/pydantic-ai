@@ -42,7 +42,6 @@ from pydantic_ai_pax.mcp.settings import (
 from pydantic_ai_pax.mcp.store import MCPStore
 from pydantic_ai_pax.mcp.tokens import OAuthSignIn, TokenStore
 from pydantic_ai_pax.plugins.sign_in import SignInRequiredError, not_signed_in
-from pydantic_ai_pax.runtime.session import folder_authority
 
 if TYPE_CHECKING:
     from pydantic_ai.mcp import MCPToolset
@@ -269,6 +268,9 @@ class MCPServers:
         """
         if entry.source != 'project':
             return 'operator'
+        # Imported here: `runtime.session` reaches this package through `runtime.workspace_trust`.
+        from pydantic_ai_pax.runtime.session import folder_authority
+
         return await folder_authority(self.store.workspace)
 
     async def authority(self, entry: ServerEntry) -> Authority:
