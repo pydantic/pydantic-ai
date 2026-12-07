@@ -25,6 +25,7 @@ from pydantic_ai_pax.config.input_bindings import (
 from pydantic_ai_pax.config.theme_names import names
 
 _WORKTREE_COMMAND_PLACEHOLDER = re.compile(r'{[A-Za-z_]\w*}')
+_PROVIDER = re.compile(r'[a-z0-9][a-z0-9_-]*(?:/[a-z0-9][a-z0-9_-]*)?')
 _STORED_FOOTER_FIELDS: TypeAdapter[list[str]] = TypeAdapter(list[str])
 
 UpdateChannel = Literal['stable', 'main']
@@ -104,13 +105,22 @@ class AccountSettings(BaseModel):
         from pydantic_ai_pax.models.profiles import ALL, DEFAULT, account, split_profile
 
         provider, profile = split_profile(value)
-        if not provider or ':' in provider or profile == ALL:
+        if not _PROVIDER.fullmatch(provider) or profile == ALL:
             raise ValueError(f'{value!r}: name one account, as PROVIDER or PROVIDER@PROFILE.')
         return account(provider, None if profile == DEFAULT else profile)
+
+    @field_validator('label')
+    @classmethod
+    def _printable(cls, value: str | None) -> str | None:
+        if value is not None and not value.isprintable():
+            raise ValueError('An account label must be printable text.')
+        return value
 
     @field_validator('settings')
     @classmethod
     def _model_settings(cls, value: dict[str, JsonValue]) -> dict[str, JsonValue]:
+        if built := {'base_url', 'api_key'} & value.keys():
+            raise ValueError(f'Set {" and ".join(sorted(built))} in /model settings, where the model is built with it.')
         if value:
             from pydantic_ai_pax.models.model_settings import ModelSettingsForm
 
@@ -136,7 +146,7 @@ def _validate_chains(chains: dict[str, list[str]]) -> dict[str, list[str]]:
         if len(models) < 2:
             raise ValueError(f'chain:{name} needs at least two models.')
         for model in models:
-            if model.startswith('chain:') or not parse_model(model).provider:
+            if model.startswith('chain:') or not parse_model(model).provider or not model.isprintable():
                 raise ValueError(f'chain:{name}: {model!r} must be a PROVIDER[@PROFILE]:MODEL, not a chain.')
     return chains
 

@@ -1337,8 +1337,8 @@ machine, set `accounts.list` and `models.chains`, with `/set` or in [project set
 {
   "accounts": [
     {"account": "openai-codex@work", "label": "Work"},
-    {"account": "openai-codex", "settings": {"thinking": "high"}},
-    {"account": "openai@team", "settings": {"api_key": "OPENAI_TEAM_KEY"}}
+    {"account": "openai-codex", "settings": {"max_tokens": 32000}},
+    {"account": "openai@team"}
   ],
   "chains": {"review": ["openai-codex@*:gpt-6-astra", "openai@team:gpt-5"]}
 }
@@ -1347,11 +1347,11 @@ machine, set `accounts.list` and `models.chains`, with `/set` or in [project set
 - Each account is `PROVIDER` (its default account) or `PROVIDER@PROFILE`. Listed accounts come first in
   `/accounts`, in this order, even before you sign in to them; Enter there signs in. `[` and `]` move only
   the accounts the list leaves out.
-- Once a provider has listed accounts, `@*` and `accounts.pool` try those alone, in this order. Its other
-  accounts still run when a model names them.
-- `settings` takes the `/model settings` fields, for every model run on that account. A model's own
-  `/model settings` win over them. A pool or chain builds each model with its account's `base_url` and
-  `api_key`; its other settings come from its own row, as before.
+- Once a provider has listed accounts, `@*` and `accounts.pool` try those alone, in this order, even when
+  only one is signed in. Its other accounts still run when a model names them.
+- `settings` takes the `/model settings` fields, for every model run on that account, including each one
+  a chain or pool runs there. A model's own `/model settings` win over them. `base_url` and `api_key` stay
+  in `/model settings` and `/login`, which keep where credentials go in your hands.
 - A chain here runs as `chain:NAME`, is listed in `/model`, and replaces a saved chain of the same name.
   Change or delete it in the setting, not the picker. Its models name accounts as any model does, so
   `openai-codex@work:gpt-6-astra` and `openai-codex@*:gpt-6-astra` pick one account or the pool.

@@ -8,14 +8,14 @@ from pydantic import ValidationError
 from rich.console import Console
 from termflow.tui.menu import Menu, MenuResult
 
+from pydantic_ai.exceptions import UserError
 from pydantic_ai.models import Model
 from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai_pax.config import Settings
-from pydantic_ai_pax.config.credential_store import save_codex_credentials
+from pydantic_ai_pax.config.credential_store import has_credentials, save_codex_credentials
 from pydantic_ai_pax.config.settings_store import StoredAccount
-from pydantic_ai_pax.models import key_profiles
-from pydantic_ai_pax.models.accounts import account_settings, accounts, login_target, pool, remember
+from pydantic_ai_pax.models.accounts import account_settings, accounts, login_target, pool, remember, sign_out
 from pydantic_ai_pax.models.resolver import ModelResolver
 from pydantic_ai_pax.plugins import ModelProvider
 from pydantic_ai_pax.ui.menus.accounts_menu import AccountsMenu, account_options
@@ -47,6 +47,10 @@ def test_accounts_and_chains_are_validated() -> None:
         ({'account': 'openai@*'}, 'name one account'),
         ({'account': 'openai@Work'}, 'Profile'),
         ({'account': 'openai:gpt-5'}, 'name one account'),
+        ({'account': 'mcp\\tools'}, 'name one account'),
+        ({'account': '../keys'}, 'name one account'),
+        ({'account': 'openai', 'label': 'bad\x1b[2J'}, 'printable'),
+        ({'account': 'openai', 'settings': {'api_key': 'KEY'}}, 'Set api_key in /model settings'),
         ({'account': 'openai', 'settings': {'max_tokens': 'many'}}, 'max_tokens'),
     ]:
         with pytest.raises(ValidationError, match=message):
@@ -58,6 +62,7 @@ def test_accounts_and_chains_are_validated() -> None:
         ({'team': ['a:1']}, 'at least two models'),
         ({'team': ['a:1', 'chain:other']}, 'not a chain'),
         ({'team': ['a:1', 'gpt-5']}, 'not a chain'),
+        ({'team': ['a:1', 'b:\x1b[2J']}, 'not a chain'),
     ]:
         with pytest.raises(ValidationError, match=message):
             Settings.model_validate({'chains': chains})
@@ -123,31 +128,14 @@ def test_account_settings_are_for_one_account() -> None:
         assert account_settings(LISTED.accounts, model) == {}
 
 
-async def test_an_account_builds_its_models_with_its_settings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    built: list[tuple[str, dict[str, str]]] = []
-
-    def keyed(name: str, **settings: str) -> Model:
-        built.append((name, settings))
-        return TestModel(custom_output_text=name)
-
-    monkeypatch.setattr(key_profiles, 'model', keyed)
-    settings = Settings.model_validate(
-        {
-            'accounts': [
-                {'account': 'openai@team', 'settings': {'api_key': 'TEAM_KEY', 'base_url': 'https://team.test/v1'}}
-            ]
-        }
-    )
+def test_a_listed_account_pax_has_no_record_of_is_left_alone(tmp_path: Path) -> None:
     store = store_at(tmp_path)
-    resolver = ModelResolver(console=Console(file=io.StringIO()), store=store, settings=lambda: settings)
-    await resolver.resolve('openai@team:gpt-5')
-    store.save_model_settings('openai@team:gpt-5', {'api_key': 'OWN_KEY'})
-    await resolver.resolve('openai@team:gpt-5')
-    assert built == [
-        ('openai@team:gpt-5', {'api_key': 'TEAM_KEY', 'base_url': 'https://team.test/v1'}),
-        ('openai@team:gpt-5', {'api_key': 'OWN_KEY', 'base_url': 'https://team.test/v1'}),
-    ]
-    assert await resolver.resolve('openai:gpt-5') == 'openai:gpt-5'
+    save_codex_credentials(account='mcp-tools', value='{}')
+    listed = Settings.model_validate({'accounts': [{'account': 'mcp-tools'}]}).accounts
+    (item,) = accounts(store, listed)
+    assert not item.signed_in
+    assert sign_out(store, item) == 'mcp-tools is not signed in.'
+    assert has_credentials(account='mcp-tools')
 
 
 async def test_listed_accounts_set_the_pool_and_its_order(tmp_path: Path) -> None:
@@ -172,6 +160,17 @@ async def test_listed_accounts_set_the_pool_and_its_order(tmp_path: Path) -> Non
         console=Console(file=io.StringIO()), plugins=lambda: providers, store=store, settings=lambda: settings
     )
     assert answers(await resolver.resolve('claude-code@*:opus')) == ['home answered opus', 'work answered opus']
+    # `accounts.pool` keeps to the listed accounts, even with one signed in, and never falls back to another.
+    settings = settings.model_copy(update={'pool_accounts': True})
+    assert answers(await resolver.resolve('claude-code:opus')) == ['home answered opus', 'work answered opus']
+    store.remove_account(provider='claude-code', profile='work')
+    assert answers(await resolver.resolve('claude-code:opus')) == ['home answered opus']
+    store.remove_account(provider='claude-code', profile='home')
+    with pytest.raises(UserError, match='No claude-code account is signed in'):
+        await resolver.resolve('claude-code:opus')
+    settings = settings.model_copy(update={'pool_accounts': False})
+    store.add_account(StoredAccount(provider='claude-code', profile='home', plugin_login='claude'))
+    store.add_account(StoredAccount(provider='claude-code', profile='work', plugin_login='claude'))
     model = await resolver.resolve('chain:team')
     assert isinstance(model, FallbackModel)
     assert answers(model) == ['home answered opus', 'work answered opus', 'side answered haiku']
@@ -201,13 +200,25 @@ async def test_configured_chains_are_listed_but_changed_only_in_settings(tmp_pat
     assert 'other' not in context.store.chains()
 
 
-def test_account_settings_sit_beneath_the_models_own(tmp_path: Path) -> None:
+def test_account_settings_sit_beneath_each_models_own(tmp_path: Path) -> None:
     context, _ = make_context(tmp_path)
     context.settings = Settings.model_validate(
-        {'accounts': [{'account': 'openai@work', 'settings': {'max_tokens': 7, 'temperature': 0.5}}]}
+        {
+            'accounts': [
+                {'account': 'openai@work', 'settings': {'max_tokens': 7, 'temperature': 0.5}},
+                {'account': 'openai@home', 'settings': {'max_tokens': 9}},
+            ]
+        }
     )
     context.store.save_model_settings('openai@work:gpt-5', {'temperature': 0.2})
-    assert context.saved_model_settings('openai@work:gpt-5') == {'max_tokens': 7, 'temperature': 0.2}
-    overrides = context.model_overrides('openai@work:gpt-5')
-    assert overrides is not None and overrides.get('max_tokens') == 7 and overrides.get('temperature') == 0.2
-    assert context.saved_model_settings('openai@*:gpt-5') == {}
+    applied = context.model_settings('openai@work:gpt-5')
+    assert applied is not None and applied.get('max_tokens') == 7 and applied.get('temperature') == 0.2
+    assert context.model_overrides('openai@work:gpt-5') == {'temperature': 0.2}
+    own = context.model_defaults('openai@work:gpt-5')('openai@work:gpt-5')
+    assert own is not None and own.get('max_tokens') == 7 and 'temperature' not in own
+    # A chain's or pool's models each get their own account's settings beneath the selection's.
+    chain = context.model_defaults('chain:team')
+    work, home = chain('openai@work:gpt-5'), chain('openai@home:gpt-5')
+    assert work is not None and work.get('max_tokens') == 7 and work.get('temperature') == 0.5
+    assert home is not None and home.get('max_tokens') == 9
+    assert context.account_settings('openai@*:gpt-5') == {}

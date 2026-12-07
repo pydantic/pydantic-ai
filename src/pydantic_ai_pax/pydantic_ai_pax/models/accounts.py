@@ -60,7 +60,8 @@ class Account:
 def accounts(store: SettingsStore, listed: Sequence[AccountSettings] = ()) -> list[Account]:
     """Every account by provider, `listed` ones first in their order, then the rest in the saved order.
 
-    Logins found in the credential store are saved first, so they keep their place.
+    Logins found in the credential store are saved first, so they keep their place. A listed account
+    Pax has no record of is signed out: nothing is looked up under a name a settings file chose.
     """
     for provider, profile in _found():
         store.add_account(StoredAccount(provider=provider, profile=profile))
@@ -82,7 +83,8 @@ def accounts(store: SettingsStore, listed: Sequence[AccountSettings] = ()) -> li
                 profile=row.profile,
                 label=(place and place[1].label) or row.label,
                 plugin_login=row.plugin_login,
-                signed_in=row.plugin_login is not None or has_credentials(account=account(row.provider, row.profile)),
+                signed_in=(row.provider, row.profile) in saved
+                and (row.plugin_login is not None or has_credentials(account=account(row.provider, row.profile))),
                 listed=place is not None,
             )
         )
@@ -149,6 +151,8 @@ def remember(store: SettingsStore, *, login: str, profile: str | None, plugin: P
 
 def sign_out(store: SettingsStore, item: Account) -> str:
     """Delete Pax's copy of the credentials and forget the account; a plugin keeps its own tokens."""
+    if not item.signed_in:
+        return f'{item.login} is not signed in.'
     store.remove_account(provider=item.provider, profile=item.profile)
     if item.plugin_login is not None:
         return f'Removed {item.login} from the list. Its plugin keeps the sign-in; use its own logout to end it.'

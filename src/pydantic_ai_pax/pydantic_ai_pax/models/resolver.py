@@ -151,12 +151,17 @@ class ModelResolver:
         return models
 
     async def _accounts(self, ref: ModelRef) -> 'list[Account]':
-        """The accounts `@*`, or a pooled name without a profile, runs on; none for a name on one account."""
-        if ref.profile == ALL:
+        """The accounts `@*`, or a pooled name without a profile, runs on; none for a name on one account.
+
+        A pooled name whose provider `accounts.list` lists runs on those accounts alone, as `@*` does.
+        """
+        settings = self.settings()
+        listed = any(item.provider == ref.provider for item in settings.accounts)
+        if ref.profile == ALL or (ref.profile is None and listed and settings.pool_accounts):
             if not (members := await self._pool(ref.provider)):
                 raise UserError(f'No {ref.provider} account is signed in. Add one with /accounts.')
             return members
-        if ref.profile is None and ref.provider and self.settings().pool_accounts:
+        if ref.profile is None and ref.provider and settings.pool_accounts:
             members = await self._pool(ref.provider)
             return members if len(members) > 1 else []
         return []
@@ -198,15 +203,9 @@ class ModelResolver:
         return name
 
     async def _built(self, name: str) -> dict[str, str]:
-        """The `base_url` and `api_key` saved for building `name`, else set for its account, when set."""
-        from pydantic_ai_pax.models.accounts import account_settings
-
-        listed = account_settings(self.settings().accounts, name)
-        built = {
-            'base_url': await self._base_url(name) or listed.get('base_url'),
-            'api_key': await self._api_key(name) or listed.get('api_key'),
-        }
-        return {setting: value for setting, value in built.items() if isinstance(value, str)}
+        """The `base_url` and `api_key` saved for building `name`, when set."""
+        built = {'base_url': await self._base_url(name), 'api_key': await self._api_key(name)}
+        return {setting: value for setting, value in built.items() if value is not None}
 
     async def _base_url(self, name: str) -> str | None:
         """The endpoint saved for `name`, or else for its pooled `PROVIDER@*:NAME` or plain `PROVIDER:NAME`."""

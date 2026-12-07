@@ -217,24 +217,24 @@ class CommandContext:
         names = self.store.models()
         return [*names, *(name for chain in self.settings.chains if (name := f'chain:{chain}') not in names)]
 
-    def saved_model_settings(self, model: str) -> dict[str, JsonValue]:
-        """`/model settings` saved for `model`, over those the `accounts` setting gives its account."""
+    def account_settings(self, model: str) -> dict[str, JsonValue]:
+        """The `accounts` setting's model settings for the one account `model` runs on."""
         from pydantic_ai_pax.models.accounts import account_settings
 
-        return {**account_settings(self.settings.accounts, model), **self.store.model_settings(model)}
+        return account_settings(self.settings.accounts, model)
 
     def model_settings(self, model: str) -> ModelSettings | None:
-        """Family defaults plus saved overrides: what Pax applies to a run with `model`."""
+        """Family defaults, account settings, then saved overrides: what Pax applies to a run with `model`."""
         from pydantic_ai_pax.models.model_settings import model_settings_from_json
 
-        form = model_settings_from_json(self.saved_model_settings(model), model=self.settings_model(model))
-        return form.to_model_settings()
+        saved = {**self.account_settings(model), **self.store.model_settings(model)}
+        return model_settings_from_json(saved, model=self.settings_model(model)).to_model_settings()
 
     def model_overrides(self, model: str) -> ModelSettings | None:
         """The saved overrides alone, for `agent.run(model_settings=...)`, where they beat every other setting."""
         from pydantic_ai_pax.models.model_settings import model_settings_from_json
 
-        return model_settings_from_json(self.saved_model_settings(model)).to_model_settings()
+        return model_settings_from_json(self.store.model_settings(model)).to_model_settings()
 
     def live_model_overrides(self, model: str) -> Callable[[object], ModelSettings]:
         """`model_overrides(model)` for a run, read again before each model request.
@@ -254,16 +254,21 @@ class CommandContext:
         return resolve
 
     def model_defaults(self, model: str) -> 'FamilyDefaults':
-        """Family defaults for a model name; for `model`, only those its saved overrides leave unset.
+        """Family defaults and account settings for a model name; for `model`, only those its saved overrides leave unset.
 
-        Merged beneath `live_model_overrides(model)`, they make `model_settings(model)`. The saved
-        overrides are read again on each call, so a field saved or reset mid-turn moves between the two.
+        Each model a chain or pool runs gets its own account's settings. Merged beneath
+        `live_model_overrides(model)`, they make `model_settings(model)`. The saved overrides are
+        read again on each call, so a field saved or reset mid-turn moves between the two.
         """
-        from pydantic_ai_pax.models.model_settings import default_model_settings
+        from pydantic_ai.settings import merge_model_settings
+        from pydantic_ai_pax.models.model_settings import default_model_settings, model_settings_from_json
 
         def defaults(name: str) -> ModelSettings | None:
-            saved = self.saved_model_settings(model)
-            return default_model_settings(model=name, saved=saved if name == model else {}, selected=saved)
+            saved = self.store.model_settings(model)
+            own = saved if name == model else {}
+            account = {key: value for key, value in self.account_settings(name).items() if key not in own}
+            family = default_model_settings(model=name, saved={**account, **own}, selected=saved)
+            return merge_model_settings(family, model_settings_from_json(account).to_model_settings())
 
         return defaults
 
