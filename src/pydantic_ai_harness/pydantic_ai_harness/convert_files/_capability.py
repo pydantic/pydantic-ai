@@ -197,8 +197,8 @@ class ConvertFiles(AbstractCapability[AgentDepsT]):
             data = await anyio.to_thread.run_sync(
                 _converted, item.data, target, self.max_pixels, limiter=_conversion_limiter()
             )
-        except (UnidentifiedImageError, OSError, ValueError, Image.DecompressionBombError) as e:
-            return f'{type(e).__name__}: {e}'
+        except (UnidentifiedImageError, OSError, ValueError, Image.DecompressionBombError) as exc:
+            return f'{type(exc).__name__}: {exc}'
         return BinaryContent(data=data, media_type=target, identifier=item.identifier)
 
     def _remember(self, key: _Key, data: bytes) -> None:

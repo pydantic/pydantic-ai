@@ -184,10 +184,10 @@ def build_choices(snapshot: Snapshot) -> tuple[dict[str, str], dict[str, Action]
         if len(actions) >= room:
             break
         if el.options:
-            for idx, opt in enumerate(el.options[: room - len(actions)]):
-                key = f'select_{el.id}_{idx}'
-                descriptions[key] = f'Select "{opt.label}" in {describe_element(el)}'
-                actions[key] = SelectAction(element=el, option=opt)
+            for index, option in enumerate(el.options[: room - len(actions)]):
+                key = f'select_{el.id}_{index}'
+                descriptions[key] = f'Select "{option.label}" in {describe_element(el)}'
+                actions[key] = SelectAction(element=el, option=option)
         elif el.editable:
             key = f'type_{el.id}'
             descriptions[key] = f'Type into {describe_element(el)}'

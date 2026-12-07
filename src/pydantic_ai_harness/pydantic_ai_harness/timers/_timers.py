@@ -29,14 +29,14 @@ def format_duration_seconds(seconds: float) -> str:
         return f'{seconds:g}s'
     total = int(round(seconds))
     hours, rem = divmod(total, 3600)
-    minutes, secs = divmod(rem, 60)
+    minutes, seconds = divmod(rem, 60)
     parts: list[str] = []
     if hours:
         parts.append(f'{hours}h')
     if minutes:
         parts.append(f'{minutes}m')
-    if secs:
-        parts.append(f'{secs}s')
+    if seconds:
+        parts.append(f'{seconds}s')
     return ' '.join(parts)
 
 
@@ -232,10 +232,10 @@ class _RunState:
     def append_pending(self, conversation_id: str | None, part: TimerFiredPart) -> None:
         """Append `part` to the pending queue, keeping the highest `fire_count` for the same timer."""
         pending = self.pending.setdefault(conversation_id, [])
-        for idx, existing in enumerate(pending):
+        for index, existing in enumerate(pending):
             if existing.timer_id == part.timer_id:
                 if part.fire_count > existing.fire_count:
-                    pending[idx] = part
+                    pending[index] = part
                 return
         pending.append(part)
 

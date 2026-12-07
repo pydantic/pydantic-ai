@@ -53,7 +53,7 @@ _REWRITTEN_OUTPUT_METADATA_KEY = 'dynamic_output_target'
 """Metadata key placed on rewritten placeholder tool definitions, pinning `(capability_id, module_file, class_name, mtime_ns, size)`."""
 
 _ACTIVE_OUTPUT_MODEL: ContextVar[tuple[type[BaseModel], bool] | None] = ContextVar(
-    '_dynamic_output_active_model', default=None
+    'pydantic_ai_harness.dynamic_output.active_output_model', default=None
 )
 """Task-local `(model_cls, partial)` bound by `wrap_output_validate` for `DynamicOutputPlaceholder` validation."""
 

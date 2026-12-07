@@ -483,11 +483,11 @@ class PageDriver:
         suffix = ' + Enter' if entry.press_enter else ''
         return f'Typed {shown} into "{el.label}"{suffix}'
 
-    async def _select(self, el: Element, opt: Option) -> str:
-        res = await self._call_js('select', OpResult, arg=el.id, value=opt.value)
+    async def _select(self, el: Element, option: Option) -> str:
+        res = await self._call_js('select', OpResult, arg=el.id, value=option.value)
         if res.error:
-            raise _StepFailed(f'Select "{opt.label}" failed', res.detail or res.error)
-        return f'Selected "{opt.label}" in "{el.label}"'
+            raise _StepFailed(f'Select "{option.label}" failed', res.detail or res.error)
+        return f'Selected "{option.label}" in "{el.label}"'
 
     async def _execute(self, step: Step, snapshot: Snapshot) -> str:
         """Carry out one step and describe it, or raise `_StepFailed`."""

@@ -268,9 +268,9 @@ def _normalize_trailing_whitespace(text: str) -> tuple[str, list[int], list[int]
     ends: list[int] = []
     offset = 0
     lines = text.split('\n')
-    last_idx = len(lines) - 1
-    for idx, line in enumerate(lines):
-        has_nl = idx < last_idx
+    last_index = len(lines) - 1
+    for index, line in enumerate(lines):
+        has_nl = index < last_index
         body = line[:-1] if has_nl and line.endswith('\r') else line
         trimmed = body.rstrip(' \t') if has_nl else body
         parts.append(trimmed)
