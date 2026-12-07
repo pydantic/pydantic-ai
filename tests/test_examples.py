@@ -809,7 +809,8 @@ def _run_agent_setting(prefix_settings: dict[str, str], module_dict: dict[str, A
     """Run the agent named by the fence's `run_agent` setting through `TestModel`.
 
     This exercises what constructing the agent skips: capability and toolset assembly, tool-name
-    conflicts and model settings. The output is not compared with anything. `run_agent="skip - <reason>"`
+    conflicts and model settings. `TestModel` calls no tools, since the arguments it would make up are
+    not ones the example's tools expect. The output is not compared with anything. `run_agent="skip - <reason>"`
     opts out, and `run_prompt` overrides the default `'Hello'` prompt.
     """
     name = prefix_settings.get('run_agent', '')
@@ -817,7 +818,7 @@ def _run_agent_setting(prefix_settings: dict[str, str], module_dict: dict[str, A
         return
     agent = module_dict.get(name)
     assert isinstance(agent, Agent), f'`run_agent="{name}"` must name a module-level `Agent`, got {agent!r}'
-    with agent.override(model=TestModel()):
+    with agent.override(model=TestModel(call_tools=[])):
         agent.run_sync(prefix_settings.get('run_prompt', 'Hello'))
 
 

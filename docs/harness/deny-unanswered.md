@@ -37,7 +37,7 @@ flowchart TB
 
 ## Usage
 
-```python {run_agent="skip - `TestModel` calls `ask_user_question` with arguments that fail its validation"}
+```python {run_agent="agent"}
 from pydantic_ai import Agent
 from pydantic_ai_harness import AskUser, DenyUnanswered
 

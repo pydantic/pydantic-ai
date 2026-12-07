@@ -43,7 +43,7 @@ The model gets four tools:
 | `delete_memory` | Delete a file. The main notebook is protected. |
 | `search_memory` | Search across notebook files, subject to configured result, character, and file-scan limits. |
 
-```python {run_agent="skip - `TestModel` calls `read_memory` with a made-up file name the store does not have"}
+```python {run_agent="agent"}
 from pydantic_ai import Agent
 from pydantic_ai.capabilities import LocalWorkspace
 from pydantic_ai_harness import Memory
@@ -142,7 +142,7 @@ Errors in the tools are handled separately:
 
 For example:
 
-```python {run_agent="skip - `TestModel` calls `read_memory` with a made-up file name the store does not have"}
+```python {run_agent="agent"}
 from pydantic_ai import Agent
 from pydantic_ai_harness import Memory
 from pydantic_ai_harness.memory import InMemoryMemoryStore

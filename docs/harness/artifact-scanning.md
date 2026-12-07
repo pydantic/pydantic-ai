@@ -31,7 +31,7 @@ flowchart TB
 
 ## Usage
 
-```python {run_agent="skip - `TestModel` calls `read_memory` with a made-up file name the store does not have"}
+```python {run_agent="agent"}
 from pydantic_ai import Agent
 from pydantic_ai.capabilities import LocalWorkspace
 from pydantic_ai_harness import ArtifactScanner, Memory, Skills
