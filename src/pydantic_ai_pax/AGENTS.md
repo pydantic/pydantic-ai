@@ -572,7 +572,7 @@ run through `menu_worker`. Metadata refreshes must preserve selection by ID.
 streams beside an input needs a frame loop. Its actions are Ctrl chords, since
 letters type the message. Keep `TaskView` free of the terminal and the event loop:
 `snapshot`, `act` and `size` are injected, and tests pass `open_tasks` a scripted `run`.
-`/diffs` (`ui/menus/diff_browser.py`) is a third exception: a split-pane diff browser
+`/diffs` (`ui/menus/diff_browser.py`, from the `diffs` built-in plugin) is a third exception: a split-pane diff browser
 with a file sidebar, dual-gutter syntax-highlighted diff rows rendered through
 `theme.diff_renderer()`, and inline line-anchored note editing cannot be built from
 `MenuBuilder` or `FieldMenu`. It keeps the resume browser's rules: keep `DiffBrowser.frame`

@@ -24,7 +24,8 @@ from typing import Literal
 from anyio import to_thread
 
 from pydantic_ai_pax.runtime import git_diff
-from pydantic_ai_pax.runtime.git_diff import FileStatus, GitDiffFile, GitError
+from pydantic_ai_pax.runtime.git_command import GitError
+from pydantic_ai_pax.runtime.git_diff import FileStatus, GitDiffFile
 from pydantic_ai_pax.runtime.temporary_directory import temporary_directory
 
 DiffScope = Literal['all', 'uncommitted', 'since_review']
@@ -460,9 +461,11 @@ async def _snapshot_working_tree(root: Path) -> tuple[str, tuple[ReviewedFile, .
             key=lambda item: item.path,
         )
     )
-    placeholders = await to_thread.run_sync(_placeholders, root, filtered | oversized)
-    # Skipped paths that vanished are removed: `update-index` runs no filter on a missing file.
-    staged = [path for path in candidates if path not in placeholders]
+    unstaged = filtered | oversized
+    placeholders = await to_thread.run_sync(_placeholders, root, unstaged)
+    # A skipped path is never staged from the working tree, even if it reappears; one that vanished is removed.
+    staged = [path for path in candidates if path not in unstaged]
+    vanished = [path for path in unstaged if path not in placeholders]
     async with git_diff.temp_index(root, intent_to_add=False, isolated=True) as index:
         if staged:
             # `update-index` takes exact paths and skips ones that vanished, so nothing unchecked is staged.
@@ -475,6 +478,17 @@ async def _snapshot_working_tree(root: Path) -> tuple[str, tuple[ReviewedFile, .
                 '-z',
                 '--stdin',
                 input=b''.join(path + b'\0' for path in staged),
+                index=index,
+                isolated=True,
+            )
+        if vanished:
+            await git_diff.run_git(
+                root,
+                'update-index',
+                '--force-remove',
+                '-z',
+                '--stdin',
+                input=b''.join(path + b'\0' for path in vanished),
                 index=index,
                 isolated=True,
             )

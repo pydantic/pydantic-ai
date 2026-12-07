@@ -7,9 +7,7 @@ and split-pane layout primitives, rendering diffs with Pax's `theme.diff_rendere
 from __future__ import annotations
 
 import asyncio
-import os
 import stat
-import subprocess
 import sys
 import textwrap
 from collections.abc import Callable, Sequence
@@ -41,7 +39,7 @@ from pydantic_ai_pax.runtime.diff_review import (
     sort_notes,
 )
 from pydantic_ai_pax.ui.menus.menu_worker import menu_key, require_terminal, run_worker
-from pydantic_ai_pax.ui.menus.text_editor import editor_command
+from pydantic_ai_pax.ui.menus.text_editor import external_editor, launch_editor
 from pydantic_ai_pax.ui.rendering import theme
 from pydantic_ai_pax.ui.rendering.tool_output import terminal_text
 
@@ -139,64 +137,6 @@ def _matches_words(text: str, query: str) -> bool:
     return all(word in lowered for word in words)
 
 
-def _default_editor_command() -> list[str] | None:
-    try:
-        return editor_command() or None
-    except ValueError:
-        return None
-
-
-def _is_within(path: Path, parent: Path) -> bool:
-    try:
-        path.relative_to(parent)
-    except ValueError:
-        return False
-    return True
-
-
-def _trusted_windows_path_dirs(cwd: Path, repo_root: Path) -> list[Path]:
-    """Return absolute `PATH` directories outside `cwd` and `repo_root` so bare commands cannot be shadowed."""
-    dirs: list[Path] = []
-    for entry in os.environ.get('PATH', '').split(os.pathsep):
-        directory = Path(entry) if entry else None
-        if directory is None or not directory.is_absolute():
-            continue
-        resolved = directory.resolve()
-        if resolved != cwd and not _is_within(resolved, repo_root):
-            dirs.append(resolved)
-    return dirs
-
-
-def _find_windows_editor(exe: str, *, cwd: Path, repo_root: Path) -> str | None:
-    """Resolve bare `exe` across trusted `PATH` directories without Windows's `curdir` lookup."""
-    exts = tuple(ext.lower() for ext in (os.environ.get('PATHEXT') or '.com;.exe;.bat;.cmd').split(';') if ext)
-    candidates = (exe,) if Path(exe).suffix.lower() in exts else tuple(f'{exe}{ext}' for ext in exts)
-    for directory in _trusted_windows_path_dirs(cwd, repo_root):
-        for name in candidates:
-            target = directory / name
-            if target.is_file():
-                return str(target)
-    return None
-
-
-def _resolve_editor_command(command: Sequence[str], *, repo_root: Path) -> tuple[str, ...] | str:
-    """Resolve `command` safely, returning the resolved command or an error notice string."""
-    if sys.platform != 'win32':
-        return tuple(command)
-    exe = command[0]
-    if Path(exe).is_absolute():
-        resolved: str | None = exe
-    elif any(sep in exe for sep in ('/', '\\', ':')):
-        return 'Set $VISUAL or $EDITOR to an absolute path or command on PATH on Windows.'
-    else:
-        resolved = _find_windows_editor(exe, cwd=Path.cwd().resolve(), repo_root=repo_root.resolve())
-        if resolved is None:
-            return f'Could not find editor {exe!r} on PATH outside the workspace.'
-    if Path(resolved).suffix.lower() in ('.cmd', '.bat'):
-        return 'Windows batch editors (.cmd/.bat) are not supported; set $VISUAL or $EDITOR to a native executable.'
-    return (resolved, *command[1:])
-
-
 def _match_in_file(
     file: ReviewedFile,
     *,
@@ -215,12 +155,6 @@ def _match_in_file(
             matches.add(entry_anchor)
     # Several matching lines are ambiguous, even when one sits at the old line number.
     return (True, set()) if matches == {anchor} else (False, matches)
-
-
-# Spawns an external terminal editor in real interactive sessions.
-def _run_editor_command(command: Sequence[str]) -> int:  # pragma: no cover
-    print('\x1b[2J\x1b[H', end='', flush=True, file=sys.__stdout__)
-    return subprocess.call(list(command))
 
 
 def _hides_content(file: ReviewedFile) -> bool:
@@ -263,8 +197,8 @@ class DiffBrowser:
         output: TextIO | None = None,
         key_source: Callable[[], str] = menu_key,
         size: Callable[[], tuple[int, int]] = terminal_size,
-        editor_cmd: Callable[[], list[str] | None] = _default_editor_command,
-        run_editor: Callable[[Sequence[str]], int] = _run_editor_command,
+        editor_cmd: Callable[[], list[str] | None] = external_editor,
+        run_editor: Callable[[Sequence[str]], int] = launch_editor,
     ) -> None:
         self.bundle = bundle
         self.refresh_bundle = refresh
@@ -1232,11 +1166,7 @@ class DiffBrowser:
     def _request_editor(self) -> OpenInEditor | None:
         command = self.editor_cmd()
         if command is None:
-            self.notice = 'Set $VISUAL or $EDITOR to open files in an editor.'
-            return None
-        resolved = _resolve_editor_command(command, repo_root=self.bundle.repo_root)
-        if isinstance(resolved, str):
-            self.notice = resolved
+            self.notice = 'Set $VISUAL or $EDITOR to open files in an editor (not on Windows).'
             return None
         path = self._selected_file_path()
         if path is None:
@@ -1249,7 +1179,7 @@ class DiffBrowser:
         if not full.exists():
             self.notice = f'{_safe(path)} does not exist on disk.'
             return None
-        return OpenInEditor(command=resolved, path=full, line=self._editor_line())
+        return OpenInEditor(command=tuple(command), path=full, line=self._editor_line())
 
     def _selected_file_path(self) -> str | None:
         if self.focus == 'diff' and (row := self._current_row()) is not None:

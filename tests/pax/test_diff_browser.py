@@ -4,11 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import os
-import sys
-from collections.abc import Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from functools import partial
 from io import StringIO
 from pathlib import Path
+from typing import cast
 
 import pytest
 from rich.console import Console
@@ -21,7 +21,7 @@ from termflow.tui.keys import Key
 from pydantic_ai import Agent
 from pydantic_ai.messages import ModelResponse, TextPart, WorkspaceRef
 from pydantic_ai.models.test import TestModel
-from pydantic_ai_pax.config import Settings
+from pydantic_ai_pax.config import PluginSettings, Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.runtime.diff_review import (
@@ -830,7 +830,7 @@ def test_editor_refuses_paths_outside_the_checkout(tmp_path: Path) -> None:
     assert 'outside the checkout' in linked.notice
 
 
-def test_open_in_editor_loop_and_error_handling(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_open_in_editor_loop_and_error_handling(tmp_path: Path) -> None:
     target = tmp_path / 'src' / 'weather' / 'forecast.py'
     target.parent.mkdir(parents=True)
     target.write_text('x = 1\n')
@@ -839,47 +839,6 @@ def test_open_in_editor_loop_and_error_handling(tmp_path: Path, monkeypatch: pyt
     no_ed, _ = make_browser(tmp_path, editor_cmd=None)
     assert no_ed.handle_key('ctrl-e') is None
     assert 'Set $VISUAL or $EDITOR' in no_ed.notice
-
-    # On Windows, bare editors resolve only against absolute PATH dirs outside cwd/repo_root (avoiding
-    # checkout shadowing), relative paths are rejected, and `.cmd`/`.bat` wrappers are refused.
-    trusted_bin = tmp_path.parent / f'{tmp_path.name}_trusted_bin'
-    trusted_bin.mkdir()
-    trusted_nvim = trusted_bin / 'nvim.exe'
-    trusted_nvim.write_text('')
-    trusted_code_cmd = trusted_bin / 'code.cmd'
-    trusted_code_cmd.write_text('')
-    # Attacker-supplied binary inside the checkout must never shadow the trusted PATH binary.
-    (tmp_path / 'nvim.exe').write_text('')
-    (tmp_path / 'checkout_only.exe').write_text('')
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.setenv('PATH', f'{os.pathsep}.{os.pathsep}{tmp_path}{os.pathsep}{trusted_bin}')
-    monkeypatch.setenv('PATHEXT', '.COM;.EXE;.BAT;.CMD')
-    monkeypatch.setattr(sys, 'platform', 'win32')
-
-    native_win, _ = make_browser(tmp_path, editor_cmd=['nvim.exe', '--'])
-    win_req = native_win.handle_key('ctrl-e')
-    assert isinstance(win_req, OpenInEditor)
-    assert win_req.command == (str(trusted_nvim.resolve()), '--')
-
-    abs_win, _ = make_browser(tmp_path, editor_cmd=[str(trusted_nvim)])
-    abs_req = abs_win.handle_key('ctrl-e')
-    assert isinstance(abs_req, OpenInEditor) and abs_req.command == (str(trusted_nvim),)
-
-    rel_win, _ = make_browser(tmp_path, editor_cmd=[r'.\nvim.exe'])
-    assert rel_win.handle_key('ctrl-e') is None
-    assert 'absolute path or command on PATH' in rel_win.notice
-
-    shadow_only, _ = make_browser(tmp_path, editor_cmd=['checkout_only.exe'])
-    assert shadow_only.handle_key('ctrl-e') is None
-    assert 'on PATH outside the workspace' in shadow_only.notice
-
-    batch_ed, _ = make_browser(tmp_path, editor_cmd=[str(trusted_code_cmd)])
-    assert batch_ed.handle_key('ctrl-e') is None
-    assert 'Windows batch editors' in batch_ed.notice
-    resolved_batch, _ = make_browser(tmp_path, editor_cmd=['code'])
-    assert resolved_batch.handle_key('ctrl-e') is None
-    assert 'Windows batch editors' in resolved_batch.notice
-    monkeypatch.undo()
 
     # Deleted / missing file shows a notice.
     missing_ed, _ = make_browser(tmp_path, editor_cmd=['nvim'])
@@ -1177,7 +1136,7 @@ async def test_open_diff_browser_and_session_runtime_integration(
     assert git(repo, 'rev-parse', '--verify', checkpoint_ref('concurrent-conv')).strip()
     (repo / 'mid_review.py').unlink()
 
-    # Wire through `SessionRuntime` with a real `LivePrompt` editor and verify draft insertion.
+    # Wire through the built-in `diffs` plugin with a real `LivePrompt` editor and verify draft insertion.
     store = SettingsStore(tmp_path / 'settings.db')
     shell = create_shell(
         Agent(TestModel()),
@@ -1187,13 +1146,16 @@ async def test_open_diff_browser_and_session_runtime_integration(
         console=Console(file=StringIO()),
         settings=Settings(model=None),
         store=store,
-        builtin_plugins=(),
+        builtin_plugins=(PluginSettings(id='diffs', factory='pydantic_ai_pax.builtin_plugins.diffs'),),
         project=ProjectSettings(),
         workspace=repo,
         headless=True,
-        load_plugins=False,
     )
     try:
+        await shell.loader.load_all()
+        command = shell.commands.get('diffs')
+        assert command is not None
+        diffs = cast(Callable[[list[str]], Awaitable[str]], command.handler)
         assert shell.commands.runs_during_turn('/diffs')
         assert shell.commands.runs_during_turn('/diffs uncommitted')
         assert [c.text for c in shell.commands.get_completions(Document('/diffs '), CompleteEvent())] == [
@@ -1203,38 +1165,38 @@ async def test_open_diff_browser_and_session_runtime_integration(
         ]
         assert [c.text for c in shell.commands.get_completions(Document('/diffs all '), CompleteEvent())] == []
         with pytest.raises(ValueError, match='Usage: /diffs'):
-            await shell.diffs_command(['invalid'])
+            await diffs(['invalid'])
         sandboxed = ModelResponse(parts=[TextPart('hi')], workspace_ref=WorkspaceRef(provider='e2b', id='sb-1'))
         with monkeypatch.context() as patch:
             patch.setattr(type(shell.session), 'messages', property(lambda _: [sandboxed]))
             with pytest.raises(ValueError, match='works in a sandbox'):
-                await shell.diffs_command([])
+                await diffs([])
 
         monkeypatch.setattr(
-            'pydantic_ai_pax.runtime.session_runtime.open_diff_browser',
+            'pydantic_ai_pax.builtin_plugins.diffs.open_diff_browser',
             partial(open_diff_browser, run=script_review),
         )
         # Headless (no editor): returns the formatted notes directly.
-        headless_out = await shell.diffs_command(['uncommitted'])
+        headless_out = await diffs(['uncommitted'])
         assert '`app.py:2`:' in headless_out and 'Use a greeting constant.' in headless_out
 
         async def escaping_notes(*args: object, **kwargs: object) -> tuple[ReviewNote, ...]:
             return (ReviewNote(anchor=NoteAnchor(path='e\x1b[2J.py', side='file'), text='x'),)
 
         with monkeypatch.context() as patch:
-            patch.setattr('pydantic_ai_pax.runtime.session_runtime.open_diff_browser', escaping_notes)
-            assert '\x1b' not in await shell.diffs_command([])
+            patch.setattr('pydantic_ai_pax.builtin_plugins.diffs.open_diff_browser', escaping_notes)
+            assert '\x1b' not in await diffs([])
 
         # With LivePrompt: inserts into empty draft and appends to non-empty draft.
         async with editor() as (live, _, _):
             shell.editor = live
-            status_msg = await shell.diffs_command([])
+            status_msg = await diffs([])
             assert status_msg == 'Added 1 review note to the prompt draft.'
             assert '`app.py:2`:' in live.buffer.text
             assert 'Use a greeting constant.' in live.buffer.text
 
             live.restore_draft('Please address these:')
-            await shell.diffs_command([])
+            await diffs([])
             assert live.buffer.text.startswith('Please address these:\n\n`app.py:2`:')
             live.insert_draft('')  # no-op for empty string
             shell.editor = None
@@ -1243,7 +1205,7 @@ async def test_open_diff_browser_and_session_runtime_integration(
         # so `/clear` or exiting before prompting never leaks `refs/pax/reviews/...` entries.
         unsaved_id = shell.session.summary.id
         assert shell.session.summary.revision == 0
-        await shell.diffs_command([])
+        await diffs([])
         assert git(repo, 'for-each-ref', checkpoint_ref(unsaved_id)) == ''
 
         seen_checkpoints: list[str | None] = []
@@ -1253,30 +1215,30 @@ async def test_open_diff_browser_and_session_runtime_integration(
             return ()
 
         monkeypatch.setattr(
-            'pydantic_ai_pax.runtime.session_runtime.open_diff_browser',
+            'pydantic_ai_pax.builtin_plugins.diffs.open_diff_browser',
             partial(open_diff_browser, run=inspect_checkpoint),
         )
-        await shell.diffs_command([])
+        await diffs([])
         assert seen_checkpoints[-1] is not None
         # `/clear` drops the unsaved in-memory checkpoint without ever creating a ref.
         await shell.commands.execute_async('/clear')
-        await shell.diffs_command([])
+        await diffs([])
         assert seen_checkpoints[-1] is None
         assert git(repo, 'for-each-ref', checkpoint_ref(unsaved_id)) == ''
 
         # Marking reviewed before the first prompt promotes the checkpoint to a Git ref once the conversation saves.
         saved_id = shell.session.summary.id
         monkeypatch.setattr(
-            'pydantic_ai_pax.runtime.session_runtime.open_diff_browser',
+            'pydantic_ai_pax.builtin_plugins.diffs.open_diff_browser',
             partial(open_diff_browser, run=script_review),
         )
-        await shell.diffs_command([])
+        await diffs([])
         assert git(repo, 'for-each-ref', checkpoint_ref(saved_id)) == ''
         monkeypatch.setattr(
-            'pydantic_ai_pax.runtime.session_runtime.open_diff_browser',
+            'pydantic_ai_pax.builtin_plugins.diffs.open_diff_browser',
             partial(open_diff_browser, run=inspect_checkpoint),
         )
-        await shell.diffs_command([])
+        await diffs([])
         pending_oid = seen_checkpoints[-1]
         assert pending_oid is not None
         await shell.session.prompt('save me')
@@ -1304,10 +1266,10 @@ async def test_open_diff_browser_and_session_runtime_integration(
             return ()
 
         monkeypatch.setattr(
-            'pydantic_ai_pax.runtime.session_runtime.open_diff_browser',
+            'pydantic_ai_pax.builtin_plugins.diffs.open_diff_browser',
             partial(open_diff_browser, run=save_then_mark_reviewed),
         )
-        await shell.diffs_command([])
+        await diffs([])
         mid_ref = git(repo, 'rev-parse', '--verify', checkpoint_ref(mid_id)).strip()
         assert mid_ref
         reopened = await load_review_bundle(repo, conversation_id=mid_id, persistent=True)
@@ -1324,9 +1286,9 @@ async def test_open_diff_browser_and_session_runtime_integration(
             return ()
 
         monkeypatch.setattr(
-            'pydantic_ai_pax.runtime.session_runtime.open_diff_browser',
+            'pydantic_ai_pax.builtin_plugins.diffs.open_diff_browser',
             partial(open_diff_browser, run=close_empty),
         )
-        assert await shell.diffs_command([]) == ''
+        assert await diffs([]) == ''
     finally:
         await shell.close('exit')

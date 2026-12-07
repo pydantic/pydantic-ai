@@ -99,7 +99,6 @@ from pydantic_ai_pax.plugins.menus import SettingsMenu
 from pydantic_ai_pax.plugins.process_plugins import LiveRuntime, handling
 from pydantic_ai_pax.runtime import image_codec
 from pydantic_ai_pax.runtime.capability_guard import CapabilitySetupError
-from pydantic_ai_pax.runtime.diff_review import DiffScope, format_notes_for_prompt, write_checkpoint_ref
 from pydantic_ai_pax.runtime.footer_activity import FooterActivity
 from pydantic_ai_pax.runtime.forks import Forks
 from pydantic_ai_pax.runtime.git_actions import git_commands
@@ -126,8 +125,6 @@ from pydantic_ai_pax.runtime.session import (
     StockAgent,
     agent_capabilities,
     current_session_id,
-    latest_workspace_ref,
-    local_workspace_provider,
     shell_line_workspace,
 )
 from pydantic_ai_pax.runtime.session_settings import SessionSettings
@@ -139,7 +136,6 @@ from pydantic_ai_pax.runtime.tasks import Tasks, question_row, resume_prompt
 from pydantic_ai_pax.runtime.workspace_trust import WorkspaceTrust
 from pydantic_ai_pax.ui import telemetry
 from pydantic_ai_pax.ui.menus.dialogs import run_settings_menu
-from pydantic_ai_pax.ui.menus.diff_browser import open_diff_browser
 from pydantic_ai_pax.ui.menus.fork import fork_conversation
 from pydantic_ai_pax.ui.menus.input_menu import input_menu
 from pydantic_ai_pax.ui.menus.key_menu import keys_command, keys_menu
@@ -169,24 +165,12 @@ from pydantic_ai_pax.ui.rendering.history import render_history
 from pydantic_ai_pax.ui.rendering.rendering import StreamRenderer, print_prompt
 from pydantic_ai_pax.ui.rendering.spinners import Spinner, Spinners
 from pydantic_ai_pax.ui.rendering.status import Status, StatusLine
-from pydantic_ai_pax.ui.rendering.tool_output import terminal_text
 from pydantic_ai_pax.ui.rendering.usage_report import session_usage
 from pydantic_ai_pax.ui.rendering.welcome import print_welcome
 
 DepsT = TypeVar('DepsT')
 OutputT = TypeVar('OutputT')
 _PLUGIN_ACTIONS = ('list', 'add', 'enable', 'disable', 'remove', 'reload', 'configure')
-_DIFF_SCOPES: dict[str, DiffScope] = {
-    'all': 'all',
-    'uncommitted': 'uncommitted',
-    'since-review': 'since_review',
-}
-
-
-def _diffs_completions(args: list[str]) -> tuple[str, ...]:
-    return tuple(_DIFF_SCOPES) if len(args) <= 1 else ()
-
-
 _PLUGINS_OFF = 'Plugins are off for this session; saved plugin settings are unchanged.'
 _PLUGINS_WAIT = 'Plugin changes wait for delegated tasks. Stop them in /tasks or wait for completion.'
 
@@ -676,6 +660,7 @@ def create_shell(
         resolve_model=models.resolve,
         model_settings=context.model_settings,
         composer=ask_in_composer,
+        insert_draft=lambda text: shell.insert_draft(text),
         inputs=lambda: shell,
         forks=lambda: shell.forks.listing(),
     )
@@ -686,9 +671,7 @@ def create_shell(
         history=lambda: session.messages,
         refresh_cost=lambda: _refresh_status_cost(status, session.messages, session),
     )
-    session.on_change = partial(
-        _on_conversation_changed, footer=footer, sync_checkpoint=lambda event: shell.sync_review_checkpoint(event)
-    )
+    session.on_change = footer.changed
     updates.report = lambda: loader.fire if loader.handles(InstallProgress) else None
     # Only a page has no terminal to watch uv in; elsewhere uv keeps drawing its progress there.
     updates.capture = lambda: web_serving(loader) is not None
@@ -788,16 +771,6 @@ def create_shell(
             description='Inspect and control delegated tasks',
             handler=shell.tasks_command,
             during_turn=True,
-        )
-    )
-    commands.register(
-        Command(
-            name='diffs',
-            description='Review git diffs with checkpoints and line-anchored notes: /diffs [all|uncommitted|since-review]',
-            handler=shell.diffs_command,
-            complete=_diffs_completions,
-            during_turn=True,
-            args_during_turn=True,
         )
     )
     commands.register(Command(name='forks', description='Show background forks', handler=shell.forks.status_command))
@@ -909,16 +882,6 @@ class _ConversationFooter:
         await self.fire(event)
 
 
-async def _on_conversation_changed(
-    event: ConversationChanged,
-    *,
-    footer: _ConversationFooter,
-    sync_checkpoint: Callable[[ConversationChanged], Awaitable[None]],
-) -> None:
-    await sync_checkpoint(event)
-    await footer.changed(event)
-
-
 class Inbox:
     """Input waiting for a session's read loop, readable so the images its markers name are kept.
 
@@ -998,8 +961,6 @@ class SessionRuntime(Generic[DepsT, OutputT]):
     """The model whose completed turn measured the status row's figures; `None` once the model changes."""
     _inbox: PromptInbox = field(default_factory=PromptInbox, init=False, repr=False)
     """Input `send_input` entered while no editor reads keys, as in a shell driven only by a plugin."""
-    _review_checkpoints: dict[str, str] = field(default_factory=dict[str, str], init=False, repr=False)
-    """In-memory `/diffs` review checkpoint tree OIDs for unsaved or `--no-save` conversations."""
     _wake_requested: bool = field(default=False, init=False, repr=False)
     """Whether a plugin requested an automated wake-up turn via `wake()`."""
     turning: bool = field(default=False, init=False)
@@ -1373,49 +1334,6 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         self.editor.submit(resume_prompt(record))
         return f'Resume requested for task {record.id[:8]}.'
 
-    async def sync_review_checkpoint(self, event: ConversationChanged) -> None:
-        """Persist a pending in-memory `/diffs` checkpoint once its conversation is saved, dropping stale IDs."""
-        for stale in [cid for cid in self._review_checkpoints if cid != event.conversation_id]:
-            del self._review_checkpoints[stale]
-        if (
-            self.session.conversations is not None
-            and _saved_id(self.session) == event.conversation_id
-            and (oid := self._review_checkpoints.pop(event.conversation_id, None)) is not None
-        ):
-            await write_checkpoint_ref(
-                Path(self.session.workspace), conversation_id=event.conversation_id, tree_oid=oid
-            )
-
-    async def diffs_command(self, args: list[str]) -> str:
-        """`/diffs [all|uncommitted|since-review]`: browse Git diffs with checkpoints and draft notes."""
-        if len(args) > 1 or (args and args[0] not in _DIFF_SCOPES):
-            raise ValueError('Usage: /diffs [all|uncommitted|since-review]')
-        if (
-            ref := latest_workspace_ref(self.session.messages)
-        ) is not None and ref.provider != local_workspace_provider():
-            raise ValueError("/diffs reviews this machine's checkout, but this conversation works in a sandbox.")
-        requested = _DIFF_SCOPES[args[0]] if args else None
-        conversation_id = self.session.summary.id
-
-        def is_persistent() -> bool:
-            return self.session.conversations is not None and _saved_id(self.session) == conversation_id
-
-        notes = await open_diff_browser(
-            Path(self.session.workspace),
-            conversation_id=conversation_id,
-            persistent=is_persistent,
-            memory_checkpoints=self._review_checkpoints,
-            scope=requested,
-        )
-        if not notes:
-            return ''
-        draft = format_notes_for_prompt(notes)
-        if self.editor is None:
-            return terminal_text(draft)
-        self.editor.insert_draft(draft)
-        count = len(notes)
-        return f'Added {count} review note{"s" if count != 1 else ""} to the prompt draft.'
-
     async def prompt_task(self, record: DelegationTask, text: str) -> None:
         """Resume `record` with `text` as the user's message, outside the conversation, with this session's plugins.
 
@@ -1424,6 +1342,13 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         if not self.turning:
             self.session.plugins = self.run_plugins()
         await self.session.prompt_task(agent_name=record.agent_name, task_id=record.id, text=text)
+
+    def insert_draft(self, text: str) -> bool:
+        """Append `text` to the editor's draft; `False` without an editor."""
+        if self.editor is None:
+            return False
+        self.editor.insert_draft(text)
+        return True
 
     def submit_prompt(self, text: str) -> None:
         """Queue `text` to run as a turn once the running `/command` returns."""

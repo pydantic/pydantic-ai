@@ -20,7 +20,7 @@ from typing import Literal
 from anyio import create_task_group, fail_after, open_process, run_process, to_thread
 from anyio.abc import ByteReceiveStream
 
-from pydantic_ai_pax.runtime.git_command import GitError as GitError, git_command, git_environment
+from pydantic_ai_pax.runtime.git_command import GitError, git_command, git_environment
 from pydantic_ai_pax.runtime.processes import git_executable
 from pydantic_ai_pax.runtime.temporary_directory import temporary_directory
 
@@ -432,7 +432,8 @@ def _mark_truncated_tail(
 ) -> None:
     if batch_bodies:
         last_parsed = next(reversed(batch_bodies))
-        truncated_paths.update(path for path in batch if path >= last_parsed)
+        # Git may not emit patches in path order (`diff.orderFile`): any patch not received is incomplete too.
+        truncated_paths.update(path for path in batch if path not in batch_bodies or path == last_parsed)
     else:
         truncated_paths.update(batch)
     for later in later_batches:

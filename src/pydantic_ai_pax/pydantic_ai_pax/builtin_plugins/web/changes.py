@@ -23,13 +23,13 @@ from anyio import to_thread
 from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, ToolCallPart, ToolReturnPart
 from pydantic_ai_harness.file_system import EditFileCallPart, ReplacementArgs, WriteFileCallPart
 from pydantic_ai_pax.builtin_plugins.web.protocol import Diff
+from pydantic_ai_pax.runtime.git_command import GitError
 from pydantic_ai_pax.runtime.git_diff import (
     GIT_TIMEOUT as GIT_TIMEOUT,
     MAX_DIFF_CHARS as MAX_DIFF_CHARS,
     MAX_FILES as MAX_FILES,
     FileStatus,
     GitDiffFile,
-    GitError,
     base_branch,
     clip_diff_chars,
     diff_against,

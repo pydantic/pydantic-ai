@@ -34,6 +34,7 @@ CURATED = {
     'planning',
     'persistence',
     'timers',
+    'diffs',
     'observability',
     'notifications',
     'terminal_status',

@@ -32,7 +32,8 @@ from pydantic_ai_pax.runtime.diff_review import (
     save_checkpoint,
     write_checkpoint_ref,
 )
-from pydantic_ai_pax.runtime.git_diff import GitError, run_git_bounded, split_patches
+from pydantic_ai_pax.runtime.git_command import GitError
+from pydantic_ai_pax.runtime.git_diff import run_git_bounded, split_patches
 from tests.pax.test_web_changes import git
 
 
@@ -410,6 +411,33 @@ async def test_vanished_untracked_file_between_listing_and_snapshot_does_not_fai
     assert [f.path for f in bundle.uncommitted.files] == ['keep_new.py']
 
 
+async def test_filtered_file_recreated_during_snapshot_is_never_staged(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A filtered file that vanishes before its placeholder and reappears is recorded as deleted, never hashed raw."""
+    (repo / '.gitattributes').write_text('*.enc filter=crypt\n')
+    git(repo, 'config', 'filter.crypt.clean', 'tr a-z A-Z')
+    (repo / 'flip.enc').write_text('old secret\n')
+    git(repo, 'add', '.gitattributes', 'flip.enc')
+    git(repo, 'commit', '-q', '-m', 'filter')
+    (repo / 'flip.enc').write_text('new secret\n')
+    raw_oid = git(repo, 'hash-object', '--no-filters', 'flip.enc').strip()
+    real_placeholders = module._placeholders  # pyright: ignore[reportPrivateUsage]
+
+    def recreated(root: Path, paths: Any) -> dict[bytes, bytes]:
+        content = (repo / 'flip.enc').read_bytes()
+        (repo / 'flip.enc').unlink()
+        result = real_placeholders(root, paths)
+        (repo / 'flip.enc').write_bytes(content)
+        return result
+
+    monkeypatch.setattr(module, '_placeholders', recreated)
+    bundle = await load_review_bundle(repo, conversation_id='flip-1', persistent=True)
+    assert git(repo, 'ls-tree', bundle.snapshot_oid, 'flip.enc') == ''
+    check = subprocess.run(['git', '-C', str(repo), 'cat-file', '-e', raw_oid], capture_output=True, check=False)
+    assert check.returncode != 0
+
+
 @pytest.mark.skipif(sys.platform in ('win32', 'darwin'), reason='needs non-UTF-8 file names')
 async def test_snapshot_stages_only_checked_byte_exact_paths(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Filtered files with non-UTF-8 names, or created after the filter check, are never hashed raw."""
@@ -588,6 +616,15 @@ async def test_bounded_patch_streaming_and_literal_pathspec_omission(
     by_path = {f.path: f for f in capped.uncommitted.files}
     assert by_path['b_mid.py'].truncated and by_path['b_mid.py'].lines
     assert by_path['c_next.py'].truncated and by_path['c_next.py'].note == 'Diff output exceeded size limit.'
+
+    # With `diff.orderFile`, patches arrive out of path order: a patch never received is truncated, not a mode change.
+    (repo / 'order.txt').write_text('c_next.py\nb_mid.py\na_small.py\n')
+    git(repo, 'config', 'diff.orderFile', str(repo / 'order.txt'))
+    monkeypatch.setattr(git_diff, '_PATHSPEC_BATCH_CHARS', 10_000)
+    ordered = await load_review_bundle(repo, conversation_id='order-1', persistent=True)
+    assert {f.path: f for f in ordered.uncommitted.files}['a_small.py'].truncated
+    git(repo, 'config', '--unset', 'diff.orderFile')
+    (repo / 'order.txt').unlink()
 
     # Tiny byte cap (before the first newline) marks all selected text files truncated without crashing.
     monkeypatch.setattr(git_diff, 'MAX_PATCH_BYTES', 8)
