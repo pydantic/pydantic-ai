@@ -5,8 +5,10 @@ from __future__ import annotations
 import os
 import stat
 import subprocess
+import sys
 from collections.abc import Iterator, Sequence
 from pathlib import Path
+from typing import Any
 
 import pytest
 from anyio import to_thread
@@ -374,24 +376,44 @@ async def test_vanished_untracked_file_between_listing_and_snapshot_does_not_fai
     transient = repo / 'ephemeral.tmp'
     transient.write_text('temp\n')
     (repo / 'keep_new.py').write_text('ok = 1\n')
-    real_git = git_diff.git
+    real_run_git = git_diff.run_git
 
-    async def git_with_vanishing_file(
-        workspace: Path,
-        *args: str,
-        input: bytes | None = None,
-        index: Path | None = None,
-        timeout: float | None = None,
-        isolated: bool = False,
-    ) -> str:
-        result = await real_git(workspace, *args, input=input, index=index, timeout=timeout, isolated=isolated)
+    async def git_with_vanishing_file(workspace: Path, *args: str, **kwargs: Any) -> bytes:
+        result = await real_run_git(workspace, *args, **kwargs)
         if args and args[0] == 'ls-files':
             await to_thread.run_sync(transient.unlink)
         return result
 
-    monkeypatch.setattr(git_diff, 'git', git_with_vanishing_file)
+    monkeypatch.setattr(git_diff, 'run_git', git_with_vanishing_file)
     bundle = await load_review_bundle(repo, conversation_id='race-1', persistent=True)
     assert [f.path for f in bundle.uncommitted.files] == ['keep_new.py']
+
+
+@pytest.mark.skipif(sys.platform in ('win32', 'darwin'), reason='needs non-UTF-8 file names')
+async def test_snapshot_stages_only_checked_byte_exact_paths(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Filtered files with non-UTF-8 names, or created after the filter check, are never hashed raw."""
+    (repo / '.gitattributes').write_text('*.enc filter=crypt\n')
+    git(repo, 'config', 'filter.crypt.clean', 'tr a-z A-Z')
+    git(repo, 'add', '.gitattributes')
+    git(repo, 'commit', '-q', '-m', 'filter')
+    odd = repo / os.fsdecode(b'caf\xe9.enc')
+    odd.write_text('odd secret\n')
+    late = repo / 'late.enc'
+    real_run_git = git_diff.run_git
+
+    async def git_creating_late_file(workspace: Path, *args: str, **kwargs: Any) -> bytes:
+        result = await real_run_git(workspace, *args, **kwargs)
+        if args and args[0] == 'check-attr':
+            await to_thread.run_sync(late.write_text, 'late secret\n')
+        return result
+
+    monkeypatch.setattr(git_diff, 'run_git', git_creating_late_file)
+    bundle = await load_review_bundle(repo, conversation_id='bytes-1', persistent=True)
+    assert [(f.path, f.note) for f in bundle.uncommitted.files] == [('caf\ufffd.enc', 'Filtered file, not diffed.')]
+    for path in (odd, late):
+        raw_oid = git(repo, 'hash-object', '--no-filters', os.fsdecode(path)).strip()
+        check = subprocess.run(['git', '-C', str(repo), 'cat-file', '-e', raw_oid], capture_output=True, check=False)
+        assert check.returncode != 0
 
 
 async def test_uncommitted_badge_survives_display_cap_and_snapshot_excludes_concurrent_edits(

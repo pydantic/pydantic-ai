@@ -126,6 +126,8 @@ from pydantic_ai_pax.runtime.session import (
     StockAgent,
     agent_capabilities,
     current_session_id,
+    latest_workspace_ref,
+    local_workspace_provider,
     shell_line_workspace,
 )
 from pydantic_ai_pax.runtime.session_settings import SessionSettings
@@ -1387,6 +1389,10 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         """`/diffs [all|uncommitted|since-review]`: browse Git diffs with checkpoints and draft notes."""
         if len(args) > 1 or (args and args[0] not in _DIFF_SCOPES):
             raise ValueError('Usage: /diffs [all|uncommitted|since-review]')
+        if (
+            ref := latest_workspace_ref(self.session.messages)
+        ) is not None and ref.provider != local_workspace_provider():
+            raise ValueError("/diffs reviews this machine's checkout, but this conversation works in a sandbox.")
         requested = _DIFF_SCOPES[args[0]] if args else None
         conversation_id = self.session.summary.id
 

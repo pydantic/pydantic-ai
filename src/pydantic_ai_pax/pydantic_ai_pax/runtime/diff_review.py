@@ -11,6 +11,7 @@ Shared Git diffing and temporary-index mechanics live in `runtime/git_diff.py`.
 from __future__ import annotations
 
 import hashlib
+import os
 import re
 import stat
 from collections.abc import AsyncGenerator, Iterable, Sequence
@@ -349,17 +350,17 @@ async def save_checkpoint(
         return tree_oid
 
 
-def _oversized_untracked(root: Path, paths: Sequence[str], *, max_bytes: int) -> tuple[str, ...]:
+def _oversized_untracked(root: Path, paths: Sequence[bytes], *, max_bytes: int) -> frozenset[bytes]:
     """Return untracked regular files larger than `max_bytes` without following symlinks; skip vanished paths."""
-    oversized: list[str] = []
+    oversized: set[bytes] = set()
     for rel in paths:
         try:
-            st = (root / rel).lstat()
+            st = (root / os.fsdecode(rel)).lstat()
         except FileNotFoundError:
             continue
         if stat.S_ISREG(st.st_mode) and st.st_size > max_bytes:
-            oversized.append(rel)
-    return tuple(oversized)
+            oversized.add(rel)
+    return frozenset(oversized)
 
 
 async def _configured_filters(root: Path) -> tuple[tuple[str, ...], frozenset[str]]:
@@ -384,69 +385,75 @@ async def _configured_filters(root: Path) -> tuple[tuple[str, ...], frozenset[st
     return tuple(args), frozenset(clean_drivers)
 
 
-async def _dirty_tracked_statuses(root: Path, filter_args: Sequence[str]) -> dict[str, FileStatus]:
+def _nul_split(raw: bytes) -> list[bytes]:
+    return raw.rstrip(b'\0').split(b'\0') if raw else []
+
+
+async def _dirty_tracked_statuses(root: Path, filter_args: Sequence[str]) -> dict[bytes, FileStatus]:
     """Return tracked paths whose working-tree state differs from the index, without running filters."""
-    raw = await git_diff.git(root, *filter_args, 'diff-files', '--name-status', '--no-renames', '-z', isolated=True)
-    parts = raw.rstrip('\0').split('\0')
-    return {parts[idx + 1]: ('D' if parts[idx] == 'D' else 'M') for idx in range(0, len(parts) - 1, 2)}
-
-
-async def _filtered_paths(root: Path, candidates: Sequence[str], clean_drivers: frozenset[str]) -> frozenset[str]:
-    """Return paths in `candidates` whose `filter` attribute names a configured clean/process driver."""
-    raw = await git_diff.git(
-        root,
-        'check-attr',
-        '-z',
-        '--stdin',
-        'filter',
-        input=('\0'.join(candidates) + '\0').encode('utf-8'),
-        isolated=True,
+    parts = _nul_split(
+        await git_diff.run_git(root, *filter_args, 'diff-files', '--name-status', '--no-renames', '-z', isolated=True)
     )
-    parts = raw.rstrip('\0').split('\0')
-    return frozenset(parts[idx] for idx in range(0, len(parts) - 2, 3) if parts[idx + 2] in clean_drivers)
+    return {parts[idx + 1]: ('D' if parts[idx] == b'D' else 'M') for idx in range(0, len(parts) - 1, 2)}
+
+
+async def _filtered_paths(root: Path, candidates: Sequence[bytes], clean_drivers: frozenset[str]) -> frozenset[bytes]:
+    """Return paths in `candidates` whose `filter` attribute names a configured clean/process driver."""
+    parts = _nul_split(
+        await git_diff.run_git(
+            root, 'check-attr', '-z', '--stdin', 'filter', input=b''.join(c + b'\0' for c in candidates), isolated=True
+        )
+    )
+    drivers = {name.encode() for name in clean_drivers}
+    return frozenset(parts[idx] for idx in range(0, len(parts) - 2, 3) if parts[idx + 2] in drivers)
 
 
 async def _snapshot_working_tree(root: Path) -> tuple[str, tuple[ReviewedFile, ...]]:
-    raw_untracked = await git_diff.git(root, 'ls-files', '-z', '--others', '--exclude-standard', isolated=True)
-    untracked = [path for path in raw_untracked.split('\0') if path]
+    """Write the working tree as a tree object, staging only the byte-exact paths that passed the filter and size checks."""
+    untracked = _nul_split(
+        await git_diff.run_git(root, 'ls-files', '-z', '--others', '--exclude-standard', isolated=True)
+    )
     filter_args, clean_drivers = await _configured_filters(root)
-    candidate_status: dict[str, FileStatus] = (
-        {**(await _dirty_tracked_statuses(root, filter_args)), **dict.fromkeys(untracked, 'A')} if clean_drivers else {}
+    candidates: dict[bytes, FileStatus] = {
+        **(await _dirty_tracked_statuses(root, filter_args)),
+        **dict.fromkeys(untracked, 'A'),
+    }
+    filtered: frozenset[bytes] = (
+        await _filtered_paths(root, tuple(candidates), clean_drivers) if clean_drivers and candidates else frozenset()
     )
-    filtered: frozenset[str] = (
-        await _filtered_paths(root, tuple(candidate_status), clean_drivers) if candidate_status else frozenset()
-    )
-    unfiltered_untracked = [path for path in untracked if path not in filtered]
-    oversized = (
-        await to_thread.run_sync(
-            partial(_oversized_untracked, root, unfiltered_untracked, max_bytes=MAX_UNTRACKED_BYTES)
-        )
-        if unfiltered_untracked
-        else ()
+    oversized = await to_thread.run_sync(
+        partial(_oversized_untracked, root, [p for p in untracked if p not in filtered], max_bytes=MAX_UNTRACKED_BYTES)
     )
     skipped = tuple(
         sorted(
-            [
-                *(
-                    ReviewedFile(
-                        path=path,
-                        status=candidate_status[path],
-                        note='Filtered file, not diffed.',
-                        uncommitted=True,
-                    )
-                    for path in filtered
-                ),
-                *(
-                    ReviewedFile(path=path, status='A', note='Too large to diff.', uncommitted=True)
-                    for path in oversized
-                ),
-            ],
+            (
+                ReviewedFile(
+                    path=path.decode(errors='replace'),
+                    status=candidates[path],
+                    note='Filtered file, not diffed.' if path in filtered else 'Too large to diff.',
+                    uncommitted=True,
+                )
+                for path in filtered | oversized
+            ),
             key=lambda item: item.path,
         )
     )
-    pathspecs = ('--', '.', *(f':(exclude,top,literal){item.path}' for item in skipped)) if skipped else ()
+    staged = [path for path in candidates if path not in filtered and path not in oversized]
     async with git_diff.temp_index(root, intent_to_add=False, isolated=True) as index:
-        await git_diff.git(root, *filter_args, 'add', '-A', *pathspecs, index=index, isolated=True)
+        if staged:
+            # `update-index` takes exact paths and skips ones that vanished, so nothing unchecked is staged.
+            await git_diff.run_git(
+                root,
+                *filter_args,
+                'update-index',
+                '--add',
+                '--remove',
+                '-z',
+                '--stdin',
+                input=b''.join(path + b'\0' for path in staged),
+                index=index,
+                isolated=True,
+            )
         tree_oid = (await git_diff.git(root, *filter_args, 'write-tree', index=index, isolated=True)).strip()
     return tree_oid, skipped
 

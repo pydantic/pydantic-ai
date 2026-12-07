@@ -19,6 +19,7 @@ from termflow.tui.completion import CompleteEvent, Document
 from termflow.tui.keys import Key
 
 from pydantic_ai import Agent
+from pydantic_ai.messages import ModelResponse, TextPart, WorkspaceRef
 from pydantic_ai.models.test import TestModel
 from pydantic_ai_pax.config import Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
@@ -42,6 +43,7 @@ from pydantic_ai_pax.ui.menus.diff_browser import (
     CloseReview,
     DiffBrowser,
     OpenInEditor,
+    checkout_file,
     open_diff_browser,
 )
 from pydantic_ai_pax.ui.menus.menu_worker import without_terminal
@@ -750,6 +752,36 @@ def test_search_filter_in_files_and_diff_panes(tmp_path: Path) -> None:
     assert browser.notice.startswith('Match ')
 
 
+@pytest.mark.skipif(os.name == 'nt', reason='POSIX symlink fixture')
+def test_editor_refuses_paths_outside_the_checkout(tmp_path: Path) -> None:
+    root = tmp_path / 'repo'
+    (root / 'src').mkdir(parents=True)
+    outside = tmp_path / 'outside.py'
+    outside.write_text('secret = 1\n')
+    (root / 'src' / 'inside.py').write_text('x = 1\n')
+    (root / 'src' / 'link.py').symlink_to(outside)
+    assert checkout_file(root, 'src/inside.py') == root / 'src' / 'inside.py'
+    assert checkout_file(root, 'src/missing.py') == root / 'src' / 'missing.py'
+    for path in (
+        'src/link.py',
+        '../outside.py',
+        '/etc/passwd',
+        '//server/share/x.py',
+        'C:x.py',
+        '\\\\server\\share\\x.py',
+    ):
+        assert checkout_file(root, path) is None, path
+
+    (tmp_path / 'src' / 'weather').mkdir(parents=True)
+    checkout = tmp_path / 'checkout'
+    (checkout / 'src' / 'weather').mkdir(parents=True)
+    (checkout / 'src' / 'weather' / 'cache.py').symlink_to(outside)
+    linked, _ = make_browser(checkout, editor_cmd=['nvim'])
+    linked.handle_key(']')
+    assert linked.handle_key('ctrl-e') is None
+    assert 'outside the checkout' in linked.notice
+
+
 def test_open_in_editor_loop_and_error_handling(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     target = tmp_path / 'src' / 'weather' / 'forecast.py'
     target.parent.mkdir(parents=True)
@@ -1115,6 +1147,11 @@ async def test_open_diff_browser_and_session_runtime_integration(
         assert [c.text for c in shell.commands.get_completions(Document('/diffs all '), CompleteEvent())] == []
         with pytest.raises(ValueError, match='Usage: /diffs'):
             await shell.diffs_command(['invalid'])
+        sandboxed = ModelResponse(parts=[TextPart('hi')], workspace_ref=WorkspaceRef(provider='e2b', id='sb-1'))
+        with monkeypatch.context() as patch:
+            patch.setattr(type(shell.session), 'messages', property(lambda _: [sandboxed]))
+            with pytest.raises(ValueError, match='works in a sandbox'):
+                await shell.diffs_command([])
 
         monkeypatch.setattr(
             'pydantic_ai_pax.runtime.session_runtime.open_diff_browser',

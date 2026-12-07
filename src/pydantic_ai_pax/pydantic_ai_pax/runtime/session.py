@@ -630,14 +630,19 @@ async def continuing_fork(conversations: SqliteSessionStore, source: Conversatio
     return None if fork is None else Continuation(conversation_id=fork.id, busy=busy)
 
 
+def latest_workspace_ref(messages: Sequence[ModelMessage]) -> WorkspaceRef | None:
+    """The workspace the history's latest response worked in, if it names one."""
+    response = next((message for message in reversed(messages) if isinstance(message, ModelResponse)), None)
+    return response.workspace_ref if response is not None else None
+
+
 def _stale_local_workspace(messages: Sequence[ModelMessage], workspace: str) -> bool:
     """Whether the history's latest response names a local directory other than `workspace`.
 
     `LocalWorkspace` declines such a reference, so continuing from it would leave the run without a
     workspace. A sandbox plugin's reference is not stale here: it continues in that sandbox.
     """
-    response = next((message for message in reversed(messages) if isinstance(message, ModelResponse)), None)
-    ref = response.workspace_ref if response is not None else None
+    ref = latest_workspace_ref(messages)
     local = local_workspace_provider()
     return ref is not None and ref.provider == local and ref != WorkspaceRef(provider=local, id=workspace)
 

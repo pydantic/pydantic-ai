@@ -13,7 +13,7 @@ import sys
 import textwrap
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePath, PureWindowsPath
 from typing import Literal, TextIO
 
 from termflow.ansi.utils import visible_length
@@ -221,6 +221,17 @@ def _match_in_file(
 def _run_editor_command(command: Sequence[str]) -> int:  # pragma: no cover
     print('\x1b[2J\x1b[H', end='', flush=True, file=sys.__stdout__)
     return subprocess.call(list(command))
+
+
+def checkout_file(root: Path, path: str) -> Path | None:
+    """`path` under `root`, or `None` when it is rooted, drive-qualified, or resolves outside `root`.
+
+    The anchor check runs before any filesystem lookup, so a UNC path never reaches the network.
+    """
+    if PurePath(path).anchor or PureWindowsPath(path).anchor:
+        return None
+    full = root / path
+    return full if full.resolve().is_relative_to(root.resolve()) else None
 
 
 class DiffBrowser:
@@ -1198,9 +1209,12 @@ class DiffBrowser:
         if path is None:
             self.notice = 'No file selected.'
             return None
-        full = self.bundle.repo_root / path
+        full = checkout_file(self.bundle.repo_root, path)
+        if full is None:
+            self.notice = f'{_safe(path)} is outside the checkout.'
+            return None
         if not full.exists():
-            self.notice = f'{path} does not exist on disk.'
+            self.notice = f'{_safe(path)} does not exist on disk.'
             return None
         return OpenInEditor(command=resolved, path=full, line=self._editor_line())
 
