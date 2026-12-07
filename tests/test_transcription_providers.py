@@ -1808,12 +1808,33 @@ async def test_google_cloud_validation_errors_and_edge_cases(monkeypatch: pytest
 
     # Custom `GoogleCloudProvider(base_url=...)` fails closed unless an explicit Speech `base_url` is supplied
     gw_provider = GoogleCloudProvider(
-        project='my-proj', location='us', credentials=creds, base_url='https://gw.internal/vertex'
+        project='my-proj',
+        location='us',
+        credentials=creds,
+        base_url='https://user:secret@gw.internal/vertex?token=secret',
     )
-    with pytest.raises(UserError, match='custom `base_url`'):
+    with pytest.raises(UserError, match='custom `base_url`') as custom_err:
         GoogleTranscriptionModel('chirp_3', provider=gw_provider)
-    with pytest.raises(UserError, match='Invalid Google Speech `base_url`'):
-        GoogleTranscriptionModel('chirp_3', provider=gw_provider, base_url='http://gw.internal/speech/v2')
+    assert 'secret' not in str(custom_err.value)
+    with pytest.raises(UserError, match='Invalid Google Speech `base_url`') as invalid_err:
+        GoogleTranscriptionModel('chirp_3', provider=gw_provider, base_url='http://user:secret@gw.internal/speech/v2')
+    assert 'secret' not in str(invalid_err.value)
+
+    # Authenticated provider `http_client` is rejected across origins, allowed on the same origin
+    auth_client = httpx2.AsyncClient(headers={'x-api-key': 'vertex-gw-secret'})
+    auth_gw_provider = GoogleCloudProvider(
+        project='my-proj',
+        location='us',
+        credentials=creds,
+        base_url='https://gw.internal/vertex',
+        http_client=auth_client,
+    )
+    with pytest.raises(UserError, match='different origin'):
+        GoogleTranscriptionModel('chirp_3', provider=auth_gw_provider, base_url='https://other-gw.internal/speech/v2')
+    same_origin_model = GoogleTranscriptionModel(
+        'chirp_3', provider=auth_gw_provider, base_url='https://gw.internal/speech/v2'
+    )
+    assert same_origin_model.base_url == 'https://gw.internal/speech/v2'
 
     with pytest.raises(UserError, match='recognitionOutputConfig'):
         await GoogleTranscriptionModel('chirp_3', provider=provider).transcribe(

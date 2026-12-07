@@ -56,6 +56,49 @@ _OPERATION_NAME_RE = re.compile(r'^projects/[a-z0-9][a-z0-9.:-]*/locations/[a-z0
 _MAX_SYNC_AUDIO_BYTES = 10 * 1024 * 1024
 """Google Cloud Speech-to-Text v2 synchronous `Recognize` inline payload limit (10 MiB)."""
 _RESERVED_BATCH_EXTRA_BODY_KEYS = frozenset({'recognitionOutputConfig', 'recognition_output_config'})
+_CLIENT_AUTH_HEADERS = frozenset({'authorization', 'x-goog-api-key', 'x-api-key', 'api-key', 'proxy-authorization'})
+
+
+def _url_origin(url: str) -> tuple[str, str, int | None]:
+    parsed = httpx2.URL(url)
+    return parsed.scheme, parsed.host, parsed.port
+
+
+def _client_has_auth(client: AsyncHTTPClient) -> bool:
+    return client.auth is not None or any(name.lower() in _CLIENT_AUTH_HEADERS for name in client.headers)
+
+
+def _resolve_speech_base_url(provider: GoogleCloudProvider, base_url: str | None) -> str | None:
+    if base_url is not None:
+        parsed = httpx2.URL(base_url)
+        if parsed.scheme != 'https' or not parsed.host:
+            raise UserError('Invalid Google Speech `base_url`: must be an `https://` URL with a host.')
+        return base_url.rstrip('/')
+    provider_host = httpx2.URL(provider.base_url).host
+    if provider_host and not (provider_host == 'googleapis.com' or provider_host.endswith('.googleapis.com')):
+        raise UserError(
+            '`GoogleCloudProvider` is configured with a custom `base_url`, '
+            'so `GoogleTranscriptionModel` will not bypass it to call `speech.googleapis.com` directly. '
+            'Pass an explicit Speech v2 endpoint via `GoogleTranscriptionModel(..., base_url=...)`.'
+        )
+    return None
+
+
+def _resolve_speech_http_client(
+    provider: GoogleCloudProvider, http_client: AsyncHTTPClient | None, speech_base_url: str | None
+) -> AsyncHTTPClient:
+    if http_client is not None:
+        return http_client
+    provider_client = provider.http_client
+    if provider_client is not None and _client_has_auth(provider_client):
+        speech_url = speech_base_url or f'https://{provider.location or "us"}-speech.googleapis.com/v2'
+        if _url_origin(speech_url) != _url_origin(provider.base_url):
+            raise UserError(
+                '`GoogleCloudProvider.http_client` carries default authentication targeting a different origin; '
+                'pass an explicitly scoped `http_client` to `GoogleTranscriptionModel(...)`.'
+            )
+    return provider_client or create_async_httpx2_client()
+
 
 _GOOGLE_NON_CONTENT_SETTINGS = frozenset(
     {
@@ -141,22 +184,9 @@ class GoogleTranscriptionModel(TranscriptionModel):
         resolved = infer_provider(provider) if isinstance(provider, str) else provider
         if not isinstance(resolved, GoogleCloudProvider):
             raise UserError('`GoogleTranscriptionModel` requires a `GoogleCloudProvider` or `provider="google-cloud"`.')
-        if base_url is not None:
-            parsed = httpx2.URL(base_url)
-            if parsed.scheme != 'https' or not parsed.host:
-                raise UserError(f'Invalid Google Speech `base_url` (must use `https://`): {base_url!r}')
-            self._base_url = base_url.rstrip('/')
-        else:
-            provider_host = httpx2.URL(resolved.base_url).host
-            if provider_host and not (provider_host == 'googleapis.com' or provider_host.endswith('.googleapis.com')):
-                raise UserError(
-                    f'`GoogleCloudProvider` is configured with a custom `base_url` ({resolved.base_url!r}), '
-                    'so `GoogleTranscriptionModel` will not bypass it to call `speech.googleapis.com` directly. '
-                    'Pass an explicit Speech v2 endpoint via `GoogleTranscriptionModel(..., base_url=...)`.'
-                )
-            self._base_url = None
         self._provider = resolved
-        self._http_client = http_client or resolved.http_client or create_async_httpx2_client()
+        self._base_url = _resolve_speech_base_url(resolved, base_url)
+        self._http_client = _resolve_speech_http_client(resolved, http_client, self._base_url)
         super().__init__(settings=settings, profile=profile)
 
     def _default_profile(self) -> TranscriptionModelProfile:
