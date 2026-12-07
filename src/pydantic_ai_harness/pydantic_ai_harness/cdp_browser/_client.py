@@ -100,7 +100,8 @@ async def launch_chrome(
 
     Without `user_data_dir`, Chrome gets a throwaway profile that is removed on exit. With one, Chrome uses and keeps
     that directory, so cookies, logins and storage carry over to the next launch; a `DevToolsActivePort` left there by
-    a Chrome that did not exit cleanly is removed first, so the port read is this launch's.
+    a Chrome that did not exit cleanly is removed first, so the port read is this launch's, and so are the host-file
+    grants sites hold in it.
 
     Downloads are denied, since they would write to the host filesystem. On exit Chrome is asked to close, then its
     whole process group is killed, and only then is a throwaway profile removed: removing it while a child process is
@@ -116,6 +117,7 @@ async def launch_chrome(
         await anyio.Path(profile).mkdir(mode=0o700, parents=True, exist_ok=True)
         with suppress(FileNotFoundError):
             await anyio.Path(profile / 'DevToolsActivePort').unlink()
+        await anyio.to_thread.run_sync(drop_file_grants, profile)
     try:
         args = [
             executable,
@@ -288,6 +290,22 @@ async def check_own_browser(client: CDPClient, process: Process) -> None:
     ]
     if browser != [process.pid]:
         raise RuntimeError('Another Chrome took over the profile while this one started: try again.')
+
+
+def drop_file_grants(profile: Path) -> None:
+    """Remove the File System Access grants a kept profile holds, so a page cannot reopen a host file it stored."""
+    for path in profile.glob('*/Preferences'):
+        with suppress(OSError, ValueError):
+            prefs: object = json.loads(path.read_text(encoding='utf-8'))
+            exceptions = prefs
+            for key in ('profile', 'content_settings', 'exceptions'):
+                exceptions = exceptions.get(key) if is_str_keyed_dict(exceptions) else None
+            if not is_str_keyed_dict(exceptions):
+                continue
+            if grants := [key for key in exceptions if key.startswith('file_system_')]:
+                for key in grants:
+                    del exceptions[key]
+                write_replacing(path, json.dumps(prefs))
 
 
 def write_replacing(path: Path, text: str) -> None:

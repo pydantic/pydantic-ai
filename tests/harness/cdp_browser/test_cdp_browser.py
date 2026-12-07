@@ -128,11 +128,13 @@ class TestCDPBrowser:
                 'Browser.close',
             ]
         )
-        assert commands(chrome, PAGE_SESSION)[:5] == snapshot(
+        assert commands(chrome, PAGE_SESSION)[:7] == snapshot(
             [
                 'Fetch.enable',
                 'Page.enable',
                 'Page.addScriptToEvaluateOnNewDocument',
+                'Network.enable',
+                'Network.setBypassServiceWorker',
                 'Target.setAutoAttach',
                 'Runtime.runIfWaitingForDebugger',
             ]
@@ -152,7 +154,7 @@ class TestCDPBrowser:
 
     async def test_chrome_launches_with_the_guard_flags(self, chrome: FakeChrome):
         await Agent(calls_then_reply(), capabilities=[CDPBrowser()]).run('hi')
-        assert '--disable-features=FedCm' in chrome.launches[0]
+        assert {'--disable-features=FedCm', '--disable-extensions'} <= set(chrome.launches[0])
 
     async def test_disallowed_commands_and_urls_are_refused(self, chrome: FakeChrome):
         agent = Agent(
@@ -278,6 +280,8 @@ class TestCDPBrowser:
                 'Fetch.enable',
                 'Page.enable',
                 'Page.addScriptToEvaluateOnNewDocument',
+                'Network.enable',
+                'Network.setBypassServiceWorker',
                 'Target.setAutoAttach',
                 'Runtime.runIfWaitingForDebugger',
                 'Fetch.failRequest',
@@ -1176,6 +1180,27 @@ class TestCDPBrowserProfile:
         assert (profile / 'Cookies').read_text() == 'kept'
         assert 'Browser.close' in commands(chrome, None)
 
+    async def test_a_launch_drops_the_host_file_grants_the_profile_holds(self, chrome: FakeChrome, tmp_path: Path):
+        profile = tmp_path / 'profile'
+        kept: dict[str, object] = {'geolocation': {}}
+        preferences = {
+            'Default': json.dumps(
+                {'profile': {'content_settings': {'exceptions': {**kept, 'file_system_write_guard': {}}}}}
+            ),
+            'Profile 1': json.dumps({'profile': {'content_settings': {'exceptions': kept}}}),
+            'Profile 2': '[]',
+            'Profile 3': '{',
+        }
+        for name, text in preferences.items():
+            (profile / name).mkdir(parents=True)
+            (profile / name / 'Preferences').write_text(text)
+        await Agent(calls_then_reply(), capabilities=[CDPBrowser(user_data_dir=profile)]).run('hi')
+        assert json.loads((profile / 'Default' / 'Preferences').read_text()) == {
+            'profile': {'content_settings': {'exceptions': kept}}
+        }
+        for name in ('Profile 1', 'Profile 2', 'Profile 3'):
+            assert (profile / name / 'Preferences').read_text() == preferences[name]
+
     async def test_a_missing_profile_directory_is_created_for_its_owner_only(self, chrome: FakeChrome, tmp_path: Path):
         profile = tmp_path / 'new' / 'profile'
         await Agent(calls_then_reply(), capabilities=[CDPBrowser(user_data_dir=str(profile))]).run('hi')
@@ -1497,6 +1522,8 @@ class TestCDPBrowserProfile:
         assert 'secret' not in str(error.value)
         with pytest.raises(UserError, match=r'extra_args cannot set --disable-seccomp-filter-sandbox'):
             CDPBrowser(extra_args=['--disable-seccomp-filter-sandbox'])
+        with pytest.raises(UserError, match=r'extra_args cannot set --disable-extensions-except, --load-extension'):
+            CDPBrowser(extra_args=['--load-extension=/x', '--disable-extensions-except=/x'])
 
     async def test_a_headless_run_does_not_attach_to_a_headed_chrome(
         self, chrome: FakeChrome, tmp_path: Path, monkeypatch: pytest.MonkeyPatch

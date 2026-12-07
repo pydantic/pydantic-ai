@@ -195,6 +195,10 @@ the profile restored.
 A kept profile holds whatever the agent signed in to. Anyone who can read the directory can reuse those sessions,
 so keep it private to the user the agent runs as.
 
+Chrome runs with extensions turned off, since an extension's proxy setting would take precedence over the egress
+guard's, and each launch removes the host-file grants sites hold in the profile. Tabs skip the service workers a
+site stored there, so their navigations go through the egress guard.
+
 ## Two of them
 
 `CDPBrowser` declares the default `id` `'cdp_browser'`. Two `CDPBrowser`s on one agent that share it are one
