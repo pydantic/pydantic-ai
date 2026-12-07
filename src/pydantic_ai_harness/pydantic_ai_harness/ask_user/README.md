@@ -204,6 +204,7 @@ makes the wait durable on an engine that supports it:
 - On [DBOS](https://pydantic.dev/docs/ai/capabilities/durable_execution/dbos/#waiting-for-approvals-and-answers), the answerer runs in a step that records its response, so a
   recovered workflow doesn't ask again, and the workflow waits for an answer sent through a resume
   token. The same rule applies: return quickly.
+- On [Absurd](https://pydantic.dev/docs/ai/harness/absurd/#waiting-for-approvals-and-answers), the answerer runs in a step that records its response, so a replay doesn't ask again, and the task is suspended on an Absurd event while it waits for an answer sent through a resume token. The same rule applies: return quickly.
 - On Prefect and other durable engines without support for waiting, the engine refuses
   the wait with a `UserError`. A wait in process would not be recorded: a replay would ask the user
   again, could get a different answer than the one the run already acted on and diverge from the

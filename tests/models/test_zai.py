@@ -534,7 +534,7 @@ async def test_zai_non_standard_finish_reason(
     """Z.AI's non-standard `finish_reason` values are normalized instead of failing validation.
 
     Z.AI documents three termination causes the OpenAI schema has no room for, so
-    `OpenAIChatModel._validate_completion` rejected the whole response and ended the run with
+    `OpenAIChatModel.validate_completion` rejected the whole response and ended the run with
     `UnexpectedModelBehavior` (#7678). The raw string stays in `provider_details`.
 
     Unit tests, because none of the three can be provoked on demand: the requests that should

@@ -26,6 +26,18 @@ Delegating tools and output functions must be `async def` and use `await delegat
 
 Under durable execution, `usage=ctx.usage` doesn't reliably charge the delegate's usage to the parent run; see [Use Durable Execution](#use-durable-execution).
 
+Text the parent's model writes for the delegate (the `topic` above) is model-authored, not the user's or the
+application's. When the delegate needs the user's own words, add them to the delegate's prompt yourself from
+`ctx.prompt`, labelled as the user's, rather than relying on the parent's paraphrase. `ctx.prompt` is the parent run's
+user prompt: a `str`, a list of content parts, or `None` when the run continues from `message_history`. Word the
+parent's guidance as coming from the parent ("The parent agent asks you to research ..."). Label each with a tag
+registered once at module level (`pydantic_ai.framing.register_tag('user_request')` and
+`register_tag('parent_request')`) and render it with `wrap(tag, body)`, not an f-string, so neither can close the
+other's frame or forge `<system>`; when `ctx.prompt` is a list, `wrap` its `str` parts and pass the other parts
+through unchanged. Keep both, like any other run-time text, out of the delegate's `instructions=` and system prompt,
+which are the application's voice: a delegate that treats whatever the parent model wrote as the application's rules
+also inherits anything the parent was talked into.
+
 Good split:
 
 - delegation via tools when the parent keeps control
@@ -109,6 +121,14 @@ Configure bridge paths through steps, decisions and joins before discovery. Exis
 Connect `g.start_node` explicitly. Node instances and constructor arguments still come from application code.
 For independent task functions, import the function and call `g.step(imported_function)` at the composition root.
 See [the graph guide](https://pydantic.dev/docs/ai/graph/graph/#registering-reachable-nodes) for recursive registration and module-qualified postponed annotations.
+
+A graph does not snapshot its own state (`pydantic_graph.persistence` was removed), so a graph that must survive a crash runs inside a [durable execution](#use-durable-execution) workflow. Graph steps then execute as workflow code, which the engine replays after a crash:
+
+- Call `await graph.run(...)` in the workflow, not `graph.run_sync()`: Temporal's workflow event loop can't run the synchronous entry point.
+- Keep step functions deterministic and free of I/O. Run an agent that has a durability capability (`TemporalDurability`, `DBOSDurability`, ...) from a step, so its model requests and tool calls are the durable units; put any other I/O in the engine's own unit (a Temporal activity, a `@DBOS.step`).
+- Don't let a join or reducer depend on arrival order, such as `ReduceFirstValue` or a list that later steps treat as ordered, when the steps run in parallel: key the outputs by index. See [Parallel execution in durable workflows](https://pydantic.dev/docs/ai/graph/builder/parallel/#in-durable-workflows).
+
+Use a graph for a fixed multi-step process and a single durable agent when the model decides the steps; for what a crash costs and which engine to pick, see [Production](./PRODUCTION.md#decide-what-a-crash-costs).
 
 
 ## Call the Model Without Using an Agent
@@ -284,6 +304,50 @@ a mapping of measure name to rubric, or a Pydantic model, dataclass or `TypedDic
 questions, and answers all of them in one request. A confidence the judge reports, as a decision model does,
 becomes each answer's reason. The trade is that one failed request loses every measure at once and the
 answers can shift, since each question is answered in the presence of the others.
+
+### Compare two versions of a flow
+
+When the question is "is the new version better?", run both versions as two experiments over the same dataset, not as two sets of hand-picked examples. The cases and evaluators stay fixed and only the task changes, so any difference in outcome scores, cost and latency comes from the change. Each report carries per-case scores, `duration` and the automatic `cost` and token metrics (see the [metrics docs](https://pydantic.dev/docs/ai/evals/how-to/metrics-attributes/)):
+
+```python
+from pydantic_ai import Agent
+from pydantic_evals import Case, Dataset
+from pydantic_evals.evaluators import LLMJudge
+
+dataset = Dataset(
+    name='support_replies',
+    cases=[Case(name='refund', inputs='I want my money back')],
+    evaluators=[LLMJudge(rubric='Polite, and states the refund policy', include_input=True)],
+)
+
+old_agent = Agent('openai:gpt-5.2', instructions='Answer support questions.')
+new_agent = Agent('openai:gpt-5.2', instructions='Answer support questions. Cite the policy.')
+
+
+async def run_old(inputs: str) -> str:
+    return (await old_agent.run(inputs)).output
+
+
+async def run_new(inputs: str) -> str:
+    return (await new_agent.run(inputs)).output
+
+
+baseline = dataset.evaluate_sync(run_old, name='old', metadata={'version': 'old'})
+candidate = dataset.evaluate_sync(run_new, name='new', metadata={'version': 'new'})
+candidate.print(baseline=baseline, include_input=True, include_averages=True)  # per-case and average diffs
+```
+
+- Run each case with `repeat=N` when outputs vary, so a single lucky run doesn't decide the comparison. See [multi-run](https://pydantic.dev/docs/ai/evals/how-to/multi-run/).
+- With Logfire configured, both experiments show up side by side for [comparison over time](https://pydantic.dev/docs/ai/evals/how-to/logfire-integration/).
+- Compare a change to the model, instructions, tools or capabilities the same way: only one thing differs between the two tasks.
+
+### Evaluate a multi-agent flow as one unit
+
+Evaluating each agent on its own misses failures that only appear end to end, such as one event fanning out to several agents whose results conflict or get dropped. Make a case the flow's input (the incoming email, webhook or ticket), make the task run the entire flow, and have evaluators score the final state (the replies sent, tickets created, records changed), not any one agent's output. Return that final state from the task so evaluators and reports can see it. Keep per-agent evals for pinpointing which agent to fix once the end-to-end eval fails; [span-based evaluators](https://pydantic.dev/docs/ai/evals/evaluators/span-based/) can check which agents and tools ran.
+
+### Turn human corrections into cases
+
+Cases that a person corrected, rejected or dismissed are the best labeled data: they are real inputs where the agent was wrong, and the correction is the expected output. Capture them from production as they happen (store the input, the agent's output and the correction), and add them with `dataset.add_case(name=..., inputs=..., expected_output=...)` or by writing `Case`s, then save with `dataset.to_file(...)`. Production inputs often contain personal or confidential data: redact or anonymise them before saving, and only commit the file to version control once it's scrubbed (otherwise keep it in access-controlled storage). A dismissal with no correction can still be a case: set the expectation in a case-specific evaluator. Re-run the dataset on every change so a fixed mistake stays fixed.
 
 ## Build Custom Toolsets, Models, or Agents
 

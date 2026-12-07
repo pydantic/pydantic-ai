@@ -70,10 +70,10 @@ class HandleDeferredToolCalls(AbstractCapability[AgentDepsT]):
       The wait is [`wait_for_external_event`][pydantic_ai.external_events.wait_for_external_event]:
       in a plain run it happens in this process, and in a durable run on an engine that supports it,
       currently Temporal with [`TemporalDurability`][pydantic_ai.durable_exec.temporal.TemporalDurability],
-      DBOS with [`DBOSDurability`][pydantic_ai.durable_exec.dbos.DBOSDurability] and AWS Lambda durable
-      functions with Pydantic AI Harness's `AWSLambdaDurability`, the engine records the handler's answer
-      and suspends the run while it waits. Other durable engines refuse the wait with a
-      [`UserError`][pydantic_ai.exceptions.UserError].
+      DBOS with [`DBOSDurability`][pydantic_ai.durable_exec.dbos.DBOSDurability], and AWS Lambda durable
+      functions and Absurd with Pydantic AI Harness's `AWSLambdaDurability` and `AbsurdDurability`, the
+      engine records the handler's answer and suspends the run while it waits. Other durable engines
+      refuse the wait with a [`UserError`][pydantic_ai.exceptions.UserError].
 
     See [Handle Deferred Tool Calls](../capabilities/handle-deferred-tool-calls.md).
 
