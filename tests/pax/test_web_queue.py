@@ -26,7 +26,7 @@ from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import PluginHost, QueuedInput
 from pydantic_ai_pax.plugins.process_plugins import LiveRuntime
 from pydantic_ai_pax.runtime.image_codec import decode_images
-from pydantic_ai_pax.runtime.session_runtime import Inbox, create_shell
+from pydantic_ai_pax.runtime.session_runtime import Inbox, SessionRuntime, create_shell
 from tests.pax.test_compaction import make_plugin
 from tests.pax.test_live_prompt import editor
 from tests.pax.test_web import HEADER, TOKEN, WIRE, MakeWeb, encoded, make_web, png, receive_until
@@ -320,8 +320,7 @@ async def test_the_terminal_hands_a_prompt_it_edits_back_to_the_inbox(tmp_path: 
     assert [entry.text for entry in shell.live_session.queue] == ['queued']
 
 
-async def test_compaction_runs_ahead_of_queued_prompts(tmp_path: Path) -> None:
-    """A queued `/compact` runs before prompts queued after the last command, never before a command, in the inbox and editor."""
+def compaction_shell(tmp_path: Path) -> SessionRuntime[None, str]:
     shell = create_shell(
         Agent(TestModel()),
         deps=None,
@@ -335,6 +334,12 @@ async def test_compaction_runs_ahead_of_queued_prompts(tmp_path: Path) -> None:
         headless=True,
     )
     shell.commands.register_many(make_plugin().commands)
+    return shell
+
+
+async def test_compaction_runs_ahead_of_queued_prompts(tmp_path: Path) -> None:
+    """A queued `/compact` runs before prompts queued after the last command, never before a command, in the inbox and editor."""
+    shell = compaction_shell(tmp_path)
     for text in ('first', '/help', 'second', '/compact', '/auto-compact 70%'):
         shell.send_input(text)
     expected = ['first', '/help', '/compact', '/auto-compact 70%', 'second']
@@ -374,6 +379,29 @@ async def test_compaction_runs_ahead_of_queued_prompts(tmp_path: Path) -> None:
     compact = next(entry for entry in shell.live_session.queue if entry.text == '/compact keep the tests')
     shell.edit_queued(compact.id, 'private')
     assert [entry.text for entry in shell.live_session.queue][-4:] == ['second', 'private', '/model', '/help']
+
+
+async def test_rewriting_around_a_held_edit_keeps_the_ahead_order(tmp_path: Path) -> None:
+    """A held entry the browser rewrites, or the entry a held one returns after, keeps the `/compact` order."""
+    shell = compaction_shell(tmp_path)
+    async with editor() as (live, _, _):
+        live.commands = shell.commands
+        shell.bind(live)
+        for text in ('private', 'second', '/model'):
+            shell.send_input(text)
+        held = live.queued_prompts()[1]
+        live.edit_queue_entry(held)
+        shell.edit_queued(held.id, '/compact')
+        live.stop_editing()
+        assert live.queued_messages == ('/compact', 'private', '/model')
+        for text in ('fourth', 'fifth', '/help'):
+            shell.send_input(text)
+        fifth = next(entry for entry in live.queued_prompts() if entry.text == 'fifth')
+        live.edit_queue_entry(next(entry for entry in live.queued_prompts() if entry.text == '/help'))
+        shell.edit_queued(fifth.id, '/compact again')
+        live.stop_editing()
+        assert live.queued_messages[2:] == ('/model', '/compact again', 'fourth', '/help')
+        shell.bind(None)
 
 
 def test_a_live_session_without_a_prompt_queues_nothing() -> None:

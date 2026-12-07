@@ -162,9 +162,10 @@ class LivePrompt:
             unknown=self.unrecognized_key,
         )
         self._submissions: deque[_Submission] = deque()
-        # The queued prompt taken out of the queue while the draft edits it, the submission it returns after
-        # (`None` for the front), and the draft from before the recall that took it, which Esc restores.
+        # The queued prompt taken out of the queue while the draft edits it, its text then, the submission it
+        # returns after (`None` for the front), and the draft from before the recall that took it, which Esc restores.
         self._editing: QueuedPrompt | None = None
+        self._editing_text = ''
         self._editing_after: _Submission | None = None
         self._shelved_draft = ''
         self._queue_open = False
@@ -251,12 +252,12 @@ class LivePrompt:
         self._submissions.remove(entry)
         if not self._submissions and not self._wake_pending:
             self._submitted.clear()
-        self._editing = entry
+        self._editing, self._editing_text = entry, entry.text
 
-    def _put_back(self, entry: QueuedPrompt, *, was: str | None = None) -> None:
-        """Return the prompt taken out to edit, and maybe rewritten from `was`, to its place in the queue."""
+    def _put_back(self, entry: QueuedPrompt) -> None:
+        """Return the prompt taken out to edit, maybe rewritten since, to its place in the queue."""
         index, queue, ahead = self._return_index(), self._submissions, self.commands.runs_ahead
-        if was is not None and ahead(was) != ahead(entry.text):
+        if ahead(self._editing_text) != ahead(entry.text):
             index = requeue_index(queue, index, entry, runs_ahead=ahead)
         elif input_kind(entry.text) == 'prompt':
             # After any `/compact` queued while it was out.
@@ -313,10 +314,11 @@ class LivePrompt:
         was, entry.text = entry.text, text
         if entry is not self._editing and self.commands.runs_ahead(was) != self.commands.runs_ahead(text):
             index = self._submissions.index(entry)
-            del self._submissions[index]
+            self._discard(entry)  # which moves a held edit's anchor off it
             self._submissions.insert(
                 requeue_index(self._submissions, index, entry, runs_ahead=self.commands.runs_ahead), entry
             )
+            self._submitted.set()
         self.queue_changed()
         self.paint()
 
@@ -935,8 +937,8 @@ class LivePrompt:
                 self.queue_changed()
             return 'run now'
         if target is not None:
-            was, target.text, target.recorded = target.text, command, recorded
-            self._put_back(target, was=was)
+            target.text, target.recorded = command, recorded
+            self._put_back(target)
             self.queue_changed()
             return 'edited queued'
         route = 'queued' if self.interrupts.active else 'submitted'
