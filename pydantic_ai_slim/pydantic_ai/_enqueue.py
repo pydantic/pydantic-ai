@@ -19,7 +19,7 @@ from pydantic import Discriminator, Field
 from ._appended_messages import append_to_history
 from ._capability_parts import operator_voice_lookalike
 from ._framing import resembles_frame
-from ._utils import fill_run_metadata
+from ._utils import fill_run_metadata, is_str_dict
 from ._uuid import uuid7
 from .exceptions import ModelRetry, UserError
 from .messages import (
@@ -982,7 +982,7 @@ class MessagesSnapshot:
     # The `instructions` of the requests received.
     instructions: set[str | None]
     # By the `id` of each request received, what its request-scoped system prompts said: one belongs to its own request.
-    request_scoped: dict[int, list[object]] = field(default_factory=dict)
+    request_scoped: dict[int, list[object]] = field(default_factory=dict[int, list[object]])
 
 
 def snapshot_messages(messages: Sequence[ModelMessage]) -> MessagesSnapshot:
@@ -1094,6 +1094,13 @@ def says_the_same(a: object, b: object) -> bool:
         return first_map.keys() == second_map.keys() and all(
             says_the_same(value, second_map[key]) for key, value in first_map.items()
         )
+    return _same_scalar(a, b)
+
+
+def _same_scalar(a: object, b: object) -> bool:
+    """Whether `a` equals `b`, a boolean being only itself: `1 == True` in Python, but a tool that tells `true` from `1`."""
+    if isinstance(a, bool) or isinstance(b, bool):
+        return type(a) is type(b) and a == b
     return a == b
 
 
@@ -1144,7 +1151,7 @@ def _is_legacy_discovery(part: object) -> TypeGuard[ToolReturnPart[Any, Any]]:
     return (
         type(part) is ToolReturnPart
         and part.tool_name == _SEARCH_TOOLS_NAME
-        and isinstance(part.metadata, dict)
+        and is_str_dict(part.metadata)
         and 'discovered_tools' in part.metadata
     )
 
