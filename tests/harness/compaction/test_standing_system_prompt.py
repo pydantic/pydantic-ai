@@ -180,6 +180,8 @@ def test_an_appended_prompt_is_restored_as_its_latest_statement():
 
     assert _restored([opening], [ModelRequest(parts=[changed, UserPromptPart('go')])]) == [changed]
     assert _restored([opening], [ModelRequest(parts=[withdrawn, UserPromptPart('go')])]) == [withdrawn]
+    one_off = SystemPromptPart('Use a scratch database.', context_id='system_prompt:db', scope='request')
+    assert _restored([opening], [ModelRequest(parts=[one_off, UserPromptPart('go')])]) == [opening]
 
 
 async def test_an_appended_prompt_that_opened_empty_still_reaches_the_model_after_a_compaction():

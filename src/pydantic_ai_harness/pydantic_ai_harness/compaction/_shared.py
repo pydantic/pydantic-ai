@@ -828,18 +828,26 @@ def keep_standing_system_prompt(
         return compacted
     first = compacted[0] if compacted else None
     if isinstance(first, ModelRequest) and not any(first is message for message in kept_tail):
-        latest = {part.context_id: part for part in missing if part.context_id is not None}
-        parts: list[ModelRequestPart] = []
-        for part in first.parts:
-            context_id = part.context_id if isinstance(part, SystemPromptPart) else None
-            if context_id not in latest:
-                parts.append(part)
-            elif id(statement := latest[context_id]) not in present:
-                present.add(id(statement))
-                parts.append(statement)
+        parts = _with_latest_statements(first.parts, missing, present)
         missing = [part for part in missing if id(part) not in present]
         return [replace(first, parts=[*missing, *parts]), *compacted[1:]]
     return [ModelRequest(parts=missing), *compacted]
+
+
+def _with_latest_statements(
+    parts: Sequence[ModelRequestPart], restored: Sequence[SystemPromptPart], present: set[int]
+) -> list[ModelRequestPart]:
+    """*parts* with each appended prompt's first statement swapped for its *restored* latest, and later ones dropped."""
+    latest = {part.context_id: part for part in restored if part.context_id is not None}
+    out: list[ModelRequestPart] = []
+    for part in parts:
+        context_id = part.context_id if isinstance(part, SystemPromptPart) else None
+        if context_id not in latest:
+            out.append(part)
+        elif id(statement := latest[context_id]) not in present:
+            present.add(id(statement))
+            out.append(statement)
+    return out
 
 
 def _standing_system_prompts(messages: Sequence[ModelMessage]) -> list[SystemPromptPart]:
@@ -859,7 +867,7 @@ def _standing_system_prompts(messages: Sequence[ModelMessage]) -> list[SystemPro
         for message in messages
         if isinstance(message, ModelRequest)
         for part in message.parts
-        if isinstance(part, SystemPromptPart) and part.context_id is not None
+        if isinstance(part, SystemPromptPart) and part.context_id is not None and part.scope != 'request'
     }
     standing = (standing for part in opening if (standing := _as_standing(part, latest)) is not None)
     return list({id(part): part for part in standing}.values())
