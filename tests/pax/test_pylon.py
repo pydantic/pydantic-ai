@@ -14,6 +14,7 @@ from mcp.shared.auth import OAuthToken
 from pydantic import JsonValue, ValidationError
 from rich.console import Console
 from termflow.tui import MenuItem
+from termflow.tui.completion import CompleteEvent, Document
 from termflow.tui.menu import MenuResult
 from termflow.tui.textinput import TextInputResult
 
@@ -137,7 +138,7 @@ def loader(
         store=store,
         console=Console(file=output or io.StringIO(), width=200, force_terminal=terminal),
         commands=Commands(),
-        session_start=lambda: SessionStart(agent=Agent(TestModel()), settings=store.load()),
+        session_start=lambda: SessionStart(agent=Agent(TestModel())),
         builtin=(declaration,),
     )
 
@@ -276,7 +277,7 @@ class TestKeyAction:
         async def deleted(**_: object) -> api_keys.KeyReference:
             return api_keys.KeyReference(name='GONE')
 
-        monkeypatch.setattr(pylon, 'choose_key', deleted)
+        monkeypatch.setattr('pydantic_ai_pax.plugins.keys.choose_key', deleted)
         [message] = await pylon.pick_key(ScriptedDialogs([]))
         assert message.startswith('The selected API key no longer exists.')
         assert pylon.saved_key() is None
@@ -459,8 +460,12 @@ class TestShellIntegration:
             await command(loaded, 'nope')
         [registered] = loaded.commands
         assert list(registered.complete([])) == ['key', 'login', 'logout', 'status']
-        assert list(registered.complete(['s'])) == ['status'] and list(registered.complete(['key', ''])) == []
-        assert list(registered.complete(['lo'])) == ['login', 'logout']
+        assert list(registered.complete(['s'])) == ['key', 'login', 'logout', 'status']
+        assert list(registered.complete(['key', ''])) == []
+        registry = Commands()
+        registry.register(registered)
+        assert [c.text for c in registry.get_completions(Document('/pylon s'), CompleteEvent())] == ['status']
+        assert [c.text for c in registry.get_completions(Document('/pylon lo'), CompleteEvent())] == ['login', 'logout']
 
     async def test_login_and_logout_apply_to_the_next_run_without_a_reload(
         self, monkeypatch: pytest.MonkeyPatch

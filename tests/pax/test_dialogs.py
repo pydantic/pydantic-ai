@@ -357,7 +357,7 @@ def plugin(cls: type[Plugin[Settings]], *, terminal: bool) -> Plugin[BaseModel]:
 
 async def test_a_declared_menu_is_what_configure_shows(monkeypatch: pytest.MonkeyPatch) -> None:
     declared = plugin(Declared, terminal=True)
-    assert declared.has_configure
+    assert declared.settings_menu() is not None
     monkeypatch.setattr(dialogs, 'RUNNERS', Script([pick('name'), CLOSED], [], [typed('grace')]).runners)
     assert await declared.configure() == 'Saved Name.'
     monkeypatch.setattr(dialogs, 'RUNNERS', Script([CLOSED], [], []).runners)
@@ -372,9 +372,9 @@ async def test_a_declared_menu_needs_a_terminal_to_configure_there() -> None:
 
 async def test_without_a_menu_there_is_nothing_to_configure() -> None:
     custom, bare = plugin(Custom, terminal=True), plugin(Bare, terminal=True)
-    assert custom.has_configure and custom.settings_menu() is None
+    assert custom.settings_menu() is None
     assert await custom.configure() == 'custom'
-    assert not bare.has_configure
+    assert bare.settings_menu() is None
     with pytest.raises(NotImplementedError, match='has no settings menu'):
         await bare.configure()
 

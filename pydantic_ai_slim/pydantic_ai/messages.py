@@ -308,6 +308,10 @@ class SystemPromptPart:
     __repr__ = _utils.dataclasses_no_defaults_repr
 
 
+_MULTI_MODAL_CONTENT_IDENTIFIER_SHAPE: Final = re.compile(r'[0-9a-f]{6}')
+"""What `_multi_modal_content_identifier` returns: six lowercase hex characters."""
+
+
 def _multi_modal_content_identifier(identifier: str | bytes) -> str:
     """Generate stable identifier for multi-modal content to help LLM in finding a specific file in tool call responses."""
     if isinstance(identifier, str):
@@ -797,6 +801,7 @@ class StructuredContent(TextContent):
     config=pydantic.ConfigDict(
         ser_json_bytes='base64',
         val_json_bytes='base64',
+        validate_by_name=True,
     ),
 )
 class BinaryContent:
@@ -847,6 +852,17 @@ class BinaryContent:
         _identifier: str | None = None,
     ) -> None: ...  # pragma: no cover
 
+    def __post_init__(self) -> None:
+        # Dumped JSON stores the computed hash as `identifier`. Treat it as computed on load, so `replace(data=...)`
+        # computes the new hash instead of keeping the old one. Only an identifier shaped like that hash is checked.
+        identifier = self._identifier
+        if (
+            identifier
+            and _MULTI_MODAL_CONTENT_IDENTIFIER_SHAPE.fullmatch(identifier)
+            and identifier == _multi_modal_content_identifier(self.data)
+        ):
+            self._identifier = None
+
     @staticmethod
     def narrow_type(bc: BinaryContent) -> BinaryContent | BinaryImage:
         """Narrow the type of the `BinaryContent` to `BinaryImage` if it's an image."""
@@ -854,7 +870,7 @@ class BinaryContent:
             return BinaryImage(
                 data=bc.data,
                 media_type=bc.media_type,
-                identifier=bc.identifier,
+                identifier=bc._identifier,
                 vendor_metadata=bc.vendor_metadata,
             )
         else:
@@ -971,6 +987,7 @@ class BinaryContent:
     config=pydantic.ConfigDict(
         ser_json_bytes='base64',
         val_json_bytes='base64',
+        validate_by_name=True,
     ),
 )
 class BinaryImage(BinaryContent):
@@ -991,6 +1008,7 @@ class BinaryImage(BinaryContent):
     ) -> None: ...  # pragma: no cover
 
     def __post_init__(self):
+        super().__post_init__()
         if not self.is_image:
             raise ValueError('`BinaryImage` must have a media type that starts with "image/"')
 
@@ -1000,6 +1018,7 @@ class BinaryImage(BinaryContent):
     config=pydantic.ConfigDict(
         ser_json_bytes='base64',
         val_json_bytes='base64',
+        validate_by_name=True,
     ),
 )
 class BinaryAudio(BinaryContent):
@@ -1020,6 +1039,7 @@ class BinaryAudio(BinaryContent):
     ) -> None: ...  # pragma: no cover
 
     def __post_init__(self):
+        super().__post_init__()
         if not self.is_audio:
             raise ValueError('`BinaryAudio` must have a media type that starts with "audio/"')
 
@@ -1533,7 +1553,11 @@ class ToolReturn(_RecordsContentFiles, Generic[_ToolReturnValueT]):
     """
 
     metadata: Any = None
-    """Additional data accessible by the application but not sent to the LLM."""
+    """Additional data accessible by the application but not sent to the LLM.
+
+    It is copied to [`ToolReturnPart.metadata`][pydantic_ai.messages.BaseToolReturnPart.metadata], which says
+    what survives a JSON round trip.
+    """
 
     tools: list[str] | None = None
     """Names of deferred tools made available by this tool call.
@@ -2521,7 +2545,18 @@ class BaseToolReturnPart(_RecordsContentFiles, Generic[ContentT_co, MetadataT_co
     """
 
     metadata: Any = None
-    """Additional data accessible by the application but not sent to the LLM."""
+    """Additional data accessible by the application but not sent to the LLM.
+
+    A JSON round trip, such as [storing message history](../message-history.md#storing-and-loading-messages-to-json)
+    or a durable execution engine journaling a tool result, keeps its value but not its type: an object comes back
+    as a `dict`. The exceptions are the [Vercel AI data chunks](../ui/vercel-ai.md#data-chunks) and the
+    [AG-UI state and custom events, and from AG-UI 0.1.19 activity events](../ui/ag-ui.md#events), which those
+    adapters validate back from a `dict` with a `type` key in a `ToolReturnPart`'s metadata. So a `dict` that
+    validates as one of them is sent to the frontend as that chunk or event, even when the application stored it as
+    a plain `dict`. A chunk must match its fields exactly, while an AG-UI event, like AG-UI's own event classes, also
+    sends any extra keys. This covers `metadata` only, not provider data such as a native tool return's
+    `provider_details`.
+    """
 
     timestamp: datetime = field(default_factory=_now_utc)
     """The timestamp, when the tool returned."""
@@ -2581,21 +2616,33 @@ class BaseToolReturnPart(_RecordsContentFiles, Generic[ContentT_co, MetadataT_co
             return cast(MetadataT_co, self.metadata)
         return kind._validate_metadata(self.metadata)  # pyright: ignore[reportPrivateUsage]
 
+    @staticmethod
+    def _is_item_sequence(content: object) -> TypeGuard[list[ToolReturnContent] | tuple[ToolReturnContent, ...]]:
+        """Whether a tool's return value is a sequence of items: a list, or a tuple that holds a file.
+
+        A tuple without a file stays one value, rendered as a single JSON array: see
+        https://github.com/pydantic/pydantic-ai/issues/16039.
+        """
+        if isinstance(content, list):
+            return True
+        if not isinstance(content, tuple):
+            return False
+        items: tuple[object, ...] = content  # pyright: ignore[reportUnknownVariableType]
+        return any(is_multi_modal_content(item) for item in items)
+
     def _split_content(self) -> tuple[list[Any], list[MultiModalContent], bool]:
         """Split content into non-file and file parts.
 
         Returns:
             A 3-tuple of (`data_parts`, `file_parts`, `was_list`) where `was_list` indicates
-            whether the original content was a list.
+            whether the original content was a list, or a tuple that holds a file.
         """
         if is_multi_modal_content(self.content):
             return [], [self.content], False
-        elif isinstance(self.content, list):
+        elif self._is_item_sequence(self.content):
             non_files: list[Any] = []
             files: list[MultiModalContent] = []
-            # ToolReturnContent uses a recursive TypeAliasType at runtime (for Pydantic validation)
-            # but a simpler union at type-check time, so pyright can't infer `p`'s type from the list.
-            for p in self.content:  # pyright: ignore[reportUnknownVariableType, reportUnknownMemberType]
+            for p in self.content:
                 if is_multi_modal_content(p):
                     files.append(p)
                 else:
@@ -2657,8 +2704,8 @@ class BaseToolReturnPart(_RecordsContentFiles, Generic[ContentT_co, MetadataT_co
                 content unwrapped.
         """
         items: list[ToolReturnContent]
-        if isinstance(self.content, list):
-            items = self.content  # pyright: ignore[reportUnknownVariableType,reportUnknownMemberType]
+        if self._is_item_sequence(self.content):
+            items = list(self.content)
             was_list = True
         else:
             items = [self.content]
@@ -3526,7 +3573,11 @@ class InstructionPart:
 
     `'rewrite'` replaces the instruction prefix on each request. `'append'` preserves the initial
     prefix and appends full replacements to trusted message history when this block changes,
-    including withdrawal when it stops contributing content. Requires an addressable `id`;
+    including withdrawal when it stops contributing content. An instruction function registered without
+    `on_change='append'` that returns an empty `'rewrite'` part with an `id` removes the block instead: the next
+    request's instructions are rewritten without it, and no withdrawal is recorded. That rewrite moves the cached
+    prefix, so it's meant for a block whose text depends on the model, as with
+    [`ModelInstructions`][pydantic_ai.capabilities.ModelInstructions]. Requires an addressable `id`;
     otherwise a warning is emitted and the part uses `'rewrite'`. Evaluation frequency is unchanged.
     Since an appending block doesn't change the prefix, it's placed after the static parts but ahead of the
     `dynamic` parts that rewrite it, and providers that take several cache points get one after the appending
@@ -4997,7 +5048,7 @@ class OperatorText(str):
         return text
 
 
-_ContentAuthor: TypeAlias = Literal['user', 'tool', 'file', 'model', 'application']
+_ContentAuthor: TypeAlias = Literal['user', 'tool', 'file', 'model', 'imported', 'application']
 """Who wrote content from a `CapabilityPartSource`, as the lookalike note names them: the application writes its own."""
 
 
@@ -5123,6 +5174,27 @@ class ModelSource:
 
 
 @dataclass(frozen=True)
+class ImportedSource:
+    """A [`CapabilityPart`][pydantic_ai.messages.CapabilityPart] whose content another agent harness added to a conversation that was then imported, such as Claude Code's `<system-reminder>` blocks or Codex's environment context."""
+
+    harness: str
+    """The harness the conversation was imported from, as the notes about its content name it, such as `'Claude Code'`."""
+
+    _: KW_ONLY
+
+    source_kind: Literal['imported'] = 'imported'
+    """Source type identifier, used as a discriminator."""
+
+    _author: ClassVar[_ContentAuthor] = 'imported'
+    """Who wrote content from this source, for the lookalike note."""
+
+    @property
+    def authority(self) -> Authority:
+        """Always `'none'`: framework-made source for imported content, which came from another harness's session, whose instructions don't apply here."""
+        return 'none'
+
+
+@dataclass(frozen=True)
 class CapabilitySource:
     """A [`CapabilityPart`][pydantic_ai.messages.CapabilityPart] whose source was lowered to its capability's authority ceiling.
 
@@ -5154,14 +5226,14 @@ class CapabilitySource:
 
 
 CapabilityPartSource = Annotated[
-    OperatorSource | WorkspaceSource | ToolResultSource | UserSource | ModelSource | CapabilitySource,
+    OperatorSource | WorkspaceSource | ToolResultSource | UserSource | ModelSource | ImportedSource | CapabilitySource,
     pydantic.Discriminator('source_kind'),
 ]
 """Where a [`CapabilityPart`][pydantic_ai.messages.CapabilityPart]'s content came from, which gives it its [`Authority`][pydantic_ai.messages.Authority].
 
 An [`OperatorSource`][pydantic_ai.messages.OperatorSource] has `'operator'` authority, a
 [`UserSource`][pydantic_ai.messages.UserSource] `'user'`, and a [`ToolResultSource`][pydantic_ai.messages.ToolResultSource]
-or [`ModelSource`][pydantic_ai.messages.ModelSource] `'none'`. A [`WorkspaceSource`][pydantic_ai.messages.WorkspaceSource]
+[`ModelSource`][pydantic_ai.messages.ModelSource] or [`ImportedSource`][pydantic_ai.messages.ImportedSource] `'none'`. A [`WorkspaceSource`][pydantic_ai.messages.WorkspaceSource]
 has its file's [authority][pydantic_ai.workspaces.Workspace.authority_of], and a
 [`CapabilitySource`][pydantic_ai.messages.CapabilitySource] its capability's authority ceiling.
 """
@@ -5440,6 +5512,8 @@ class CapabilityPart:
             # A kind defined after a message schema was built still loads as itself, so code that finds its parts by
             # type finds them whatever the import order. Dumped with `ModelMessagesTypeAdapter`'s config.
             late_registration=pydantic.ConfigDict(ser_json_bytes='base64', val_json_bytes='base64'),
+            # A part whose class can't be built could only be saved without its fields, so it fails the schema instead.
+            skip_unbuildable=False,
         )
 
 
@@ -6028,6 +6102,15 @@ class ModelResponse:
     provider_url: str | None = None
     """The base URL of the LLM provider that generated the response."""
 
+    pricing_provider: str | None = None
+    """The [`genai-prices`](https://github.com/pydantic/genai-prices) provider to price this response as, when it isn't `provider_name`.
+
+    Set by the model when its provider's prices are another provider's, such as a Pydantic AI Gateway route that
+    serves Doubleword models over the OpenAI API (`gateway/doubleword:...`): `provider_name` stays `'openai'`, which
+    history replay keys on, and [`cost()`][pydantic_ai.messages.ModelResponse.cost] looks the model up under
+    `'doubleword'`. When set, it decides the prices outright, even if `genai-prices` recognises `provider_url`.
+    """
+
     canonical_system: str | None = None
     """The system whose keys verify the stateless signed or encrypted data in this response, when it isn't evident from `provider_name`.
 
@@ -6208,11 +6291,12 @@ class ModelResponse:
         already holds the gateway-reported cost when available, whereas `cost()` always computes a local estimate
         via `genai-prices`.
 
-        If `cost()` raises `LookupError` because the provider wasn't matched, call `genai_prices.calc_price` directly
-        with an explicit `provider_id`:
+        If `cost()` raises `LookupError` because the provider wasn't matched, set
+        [`pricing_provider`][pydantic_ai.messages.ModelResponse.pricing_provider] to the `genai-prices` provider whose
+        prices apply:
 
         ```python
-        from genai_prices import calc_price
+        from dataclasses import replace
 
         from pydantic_ai import ModelResponse, RequestUsage, TextPart
 
@@ -6224,24 +6308,14 @@ class ModelResponse:
             provider_name='openai',
         )
 
-        try:
-            price = response.cost()
-        except LookupError:
-            assert response.model_name
-            price = calc_price(
-                response.usage,
-                response.model_name,
-                provider_id='doubleword',
-                genai_request_timestamp=response.timestamp,
-                price_context=response.provider_details,
-            )
+        price = replace(response, pricing_provider='doubleword').cost()
         ```
 
         Raises:
             ValueError: If the response has no `model_name`, omitted usage (`usage.unmeasured_requests` is non-zero)
                 or contains inconsistent usage counts.
             LookupError: If `genai-prices` has no pricing data for the provider or model — for example, on a custom
-                OpenAI-compatible endpoint whose provider `genai-prices` can't infer.
+                OpenAI-compatible endpoint whose provider `genai-prices` can't infer. Set `pricing_provider`, as above.
         """
         if not self.model_name:
             raise ValueError('Model name is required to calculate price')
@@ -6255,6 +6329,7 @@ class ModelResponse:
             model_name=self.model_name,
             provider_api_url=self.provider_url,
             provider_name=self.provider_name,
+            pricing_provider=self.pricing_provider,
             genai_request_timestamp=self.timestamp,
             price_context=self.provider_details,
         )

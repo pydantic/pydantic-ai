@@ -80,7 +80,7 @@ async def test_httpx2_client_concurrent_first_requests_configure_tls_one_at_a_ti
     `truststore.SSLContext.wrap_bio` is run by anyio in a worker thread. Before truststore 0.10.5 it
     reloaded the CA certificates into the shared context without a lock, so concurrent handshakes could
     corrupt the heap and abort the process (#12530). The client's default context is a `truststore`
-    one on macOS and Windows, but since httpcore2 2.16 on Linux it is a plain `ssl.SSLContext` that
+    one on macOS and Windows, but since httpcore2 2.15.1 on Linux it is a plain `ssl.SSLContext` that
     loads the system CA files, so the test hands the client a `truststore` context explicitly to
     exercise the dependency's locking on every platform and version. This can't be a VCR test: the race
     is in the TLS setup below HTTPX. The first configuration waits briefly for another to start

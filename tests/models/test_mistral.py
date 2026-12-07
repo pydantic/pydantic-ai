@@ -208,6 +208,9 @@ async def test_tool_call_args_sent_as_canonical_json_string(allow_model_requests
     Mistral returns arguments with whitespace (`{"city": "Paris"}`), while a history loaded back from a UI
     protocol or storage may hold the same call's args as a dict. Sending both as one string keeps the request
     bytes, and the prompt cache, stable across that round trip.
+
+    Malformed args are sent wrapped in `INVALID_JSON`, not verbatim.
+    Regression test for https://github.com/pydantic/pydantic-ai/issues/7101.
     """
 
     def history(args: str | dict[str, Any]) -> list[ModelMessage]:
@@ -218,14 +221,20 @@ async def test_tool_call_args_sent_as_canonical_json_string(allow_model_requests
         ]
 
     sent: list[Any] = []
-    for args in ('{"city": "Paris", "days": 2}', {'city': 'Paris', 'days': 2}):
+    for args in ('{"city": "Paris", "days": 2}', {'city': 'Paris', 'days': 2}, '{"city": "Paris"'):
         mock_client = MockMistralAI.create_mock(completion_message(MistralAssistantMessage(content='OK')))
         model = MistralModel('mistral-large-latest', provider=MistralProvider(mistral_client=mock_client))
         await Agent(model).run(message_history=history(args))
         assistant = cast(MockMistralAI, mock_client).chat_completion_kwargs[0]['messages'][1]
         sent.append(assistant.tool_calls[0].function.arguments)
 
-    assert sent == snapshot(['{"city":"Paris","days":2}', '{"city":"Paris","days":2}'])
+    assert sent == snapshot(
+        [
+            '{"city":"Paris","days":2}',
+            '{"city":"Paris","days":2}',
+            '{"INVALID_JSON":"{\\"city\\": \\"Paris\\""}',
+        ]
+    )
 
 
 def completion_message(
@@ -3082,7 +3091,7 @@ async def test_txt_url_input(allow_model_requests: None):
         media_type='text/plain',
     )
 
-    with patch('pydantic_ai.models.mistral.download_item', new_callable=AsyncMock) as mock_download:
+    with patch('pydantic_ai.models.mistral._download_item', new_callable=AsyncMock) as mock_download:
         mock_download.return_value = {'data': 'Dummy TXT file', 'data_type': 'text/plain'}
         result = await agent.run(['hello', document_url])
 
@@ -3693,10 +3702,10 @@ By following these steps, you can ensure a safe crossing.\
 
 
 async def test_image_url_force_download() -> None:
-    """Test that force_download=True calls download_item for ImageUrl in MistralModel."""
+    """Test that force_download=True calls _download_item for ImageUrl in MistralModel."""
     m = MistralModel('mistral-large-2512', provider=MistralProvider(api_key='test-key'))
 
-    with patch('pydantic_ai.models.mistral.download_item', new_callable=AsyncMock) as mock_download:
+    with patch('pydantic_ai.models.mistral._download_item', new_callable=AsyncMock) as mock_download:
         mock_download.return_value = {
             'data': 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==',
             'data_type': 'image/png',
@@ -3727,10 +3736,10 @@ async def test_image_url_force_download() -> None:
 
 
 async def test_image_url_no_force_download() -> None:
-    """Test that force_download=False does not call download_item for ImageUrl in MistralModel."""
+    """Test that force_download=False does not call _download_item for ImageUrl in MistralModel."""
     m = MistralModel('mistral-large-2512', provider=MistralProvider(api_key='test-key'))
 
-    with patch('pydantic_ai.models.mistral.download_item', new_callable=AsyncMock) as mock_download:
+    with patch('pydantic_ai.models.mistral._download_item', new_callable=AsyncMock) as mock_download:
         messages = [
             ModelRequest(
                 parts=[
@@ -3830,10 +3839,10 @@ async def test_parameterized_media_type_text_file_inlined() -> None:
 
 
 async def test_document_url_force_download() -> None:
-    """Test that force_download=True calls download_item for DocumentUrl PDF in MistralModel."""
+    """Test that force_download=True calls _download_item for DocumentUrl PDF in MistralModel."""
     m = MistralModel('mistral-large-2512', provider=MistralProvider(api_key='test-key'))
 
-    with patch('pydantic_ai.models.mistral.download_item', new_callable=AsyncMock) as mock_download:
+    with patch('pydantic_ai.models.mistral._download_item', new_callable=AsyncMock) as mock_download:
         mock_download.return_value = {
             'data': 'data:application/pdf;base64,JVBERi0xLjQKJdPr6eEKMSAwIG9iago8PC9UeXBlL',
             'data_type': 'application/pdf',
@@ -3864,10 +3873,10 @@ async def test_document_url_force_download() -> None:
 
 
 async def test_document_url_no_force_download() -> None:
-    """Test that force_download=False does not call download_item for DocumentUrl PDF in MistralModel."""
+    """Test that force_download=False does not call _download_item for DocumentUrl PDF in MistralModel."""
     m = MistralModel('mistral-large-2512', provider=MistralProvider(api_key='test-key'))
 
-    with patch('pydantic_ai.models.mistral.download_item', new_callable=AsyncMock) as mock_download:
+    with patch('pydantic_ai.models.mistral._download_item', new_callable=AsyncMock) as mock_download:
         messages = [
             ModelRequest(
                 parts=[
@@ -4716,7 +4725,6 @@ async def test_mistral_text_only_model_gets_a_note_for_a_tool_image(
                 'role': 'tool',
                 'tool_call_id': 'aB3dE5gH9',
             },
-            {'role': 'assistant', 'content': [{'text': 'OK', 'type': 'text'}], 'prefix': False},
             {'content': 'Could you see the image? Answer in one sentence.', 'role': 'user'},
         ]
     )
