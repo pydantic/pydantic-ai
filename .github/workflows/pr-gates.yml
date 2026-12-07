@@ -20,6 +20,13 @@ on:
 
 permissions: {}
 
+concurrency:
+  # PRs: one group per ref, so a newer event cancels the superseded gate run; every event re-evaluates
+  # the PR's live diff and labels, so the newest run alone gives the verdict. Merge groups get a group
+  # per run, as in `ci.yml`, and never cancel one the queue is waiting on.
+  group: pr-gates-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   compatibility-waiver:
     name: 'Gate: compatibility waiver labeled'
