@@ -150,6 +150,7 @@ jobs:
           sparse-checkout: |
             .github/scripts/pr_gates.py
             .github/scripts/review_gates.py
+            .github/scripts/pr_review_checks.py
             .github/scripts/publish_douwebot_review.py
             .github/scripts/publish_pr_review_checks.py
             .github/scripts/check_api_compatibility.py
@@ -224,7 +225,7 @@ jobs:
               head = pull.head.sha;
             }
             for (const gate of ['Gate: clean douwebot approval', 'Gate: .github changes by a maintainer',
-                                'Gate: review findings dispositioned']) {
+                                'Gate: review findings dispositioned', 'area: durable-exec']) {
               await github.rest.repos.createCommitStatus({
                 ...context.repo, sha: head, context: gate,
                 state: 'pending', description: 'Reading current files, size and reviews.',
@@ -241,11 +242,14 @@ jobs:
           sparse-checkout: |
             .github/scripts/pr_gates.py
             .github/scripts/review_gates.py
+            .github/scripts/pr_review_checks.py
             .github/scripts/publish_douwebot_review.py
             .github/scripts/publish_pr_review_checks.py
             .github/scripts/pr_size.sh
             .github/scripts/check_api_compatibility.py
             .github/scripts/requirements.txt
+            scripts/durable_exec_contract.py
+            scripts/durable_exec_contract.json
           sparse-checkout-cone-mode: false
       - name: Install pinned script dependencies
         if: steps.pending.outputs.active == 'true'

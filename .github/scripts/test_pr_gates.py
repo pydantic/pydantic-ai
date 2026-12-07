@@ -12,6 +12,7 @@ import sys
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any
 
 import pr_gates
 import publish_douwebot_review
@@ -19,6 +20,7 @@ import pytest
 import review_gates
 import yaml
 from pr_gates import ChangedFile, GateError, GhCli, compatibility_waiver, run
+from pr_review_checks import AreaLane
 from publish_douwebot_review import Finding, ReviewResult, publication
 from publish_pr_review_checks import CheckResult, review_payload as pr_review_checks_payload
 from pydantic import BaseModel, Field
@@ -683,6 +685,12 @@ class ReviewGitHub:
     merge_failure: bool = False
     # The commits that `main` holds; `None`: the comparison cannot be read.
     ancestors: set[str] | None = field(default_factory=set[str])
+    # What the durable-exec classifier says; `durable_error` is raised instead when set.
+    durable: review_gates.DurableExecSignoff = review_gates.DurableExecSignoff(0, False, '')
+    durable_error: Exception | None = None
+    durable_calls: list[bool] = field(default_factory=list[bool])
+    issue_comment_list: list[review_gates.IssueComment] = field(default_factory=list[review_gates.IssueComment])
+    descriptions: list[str] = field(default_factory=list[str])
 
     def pull_request(self) -> review_gates.ReviewPullRequest:
         return review_gates.ReviewPullRequest.model_validate(
@@ -770,10 +778,22 @@ class ReviewGitHub:
             return self.author_permission
         return 'write' if login in self.writers else 'read'
 
+    def issue_comments(self) -> list[review_gates.IssueComment]:
+        return self.issue_comment_list.copy()
+
+    def durable_exec_signoff(
+        self, pull: review_gates.ReviewPullRequest, *, labelled: bool
+    ) -> review_gates.DurableExecSignoff:
+        self.durable_calls.append(labelled)
+        if self.durable_error is not None:
+            raise self.durable_error
+        return self.durable
+
     def status(
         self, head: str, gate: review_gates.ReviewGate, state: review_gates.CommitStatus, description: str, url: str
     ) -> None:
         self.statuses.append((head, gate, state))
+        self.descriptions.append(description)
 
 
 def push(before: str, after: str, actor: review_gates.ReviewUser | None) -> review_gates.Push:
@@ -791,6 +811,7 @@ def verdicts(github: ReviewGitHub) -> dict[review_gates.ReviewGate, pr_gates.Ver
     return {
         **review_gates.review_verdicts(*snapshot),
         'dispositions': review_gates.finding_dispositions(*snapshot),
+        'durable-exec': review_gates.area_verdict(github, snapshot[1], review_gates.AREA_LANES[0]),
     }
 
 
@@ -799,7 +820,7 @@ def test_review_bar_by_size(size: review_gates.Size):
     github = ReviewGitHub(size_label=size, current_reviews=[])
     result = verdicts(github)
     assert bool(result['douwebot'].failures) is (size != 'size: S')
-    assert set(result) == {'douwebot', 'github-dir', 'dispositions'}
+    assert set(result) == {'douwebot', 'github-dir', 'dispositions', 'durable-exec'}
     github.current_reviews = [review()]
     assert all(not item.failures for item in verdicts(github).values())
 
@@ -1040,6 +1061,7 @@ def test_reevaluation_replaces_a_failure_with_success_on_the_live_head():
         (HEAD, 'douwebot', 'failure'),
         (HEAD, 'github-dir', 'success'),
         (HEAD, 'dispositions', 'success'),
+        (HEAD, 'durable-exec', 'success'),
     ]
     github.current_reviews = [review()]
     assert review_gates.reconcile_reviews(github, ENV) == 0
@@ -1047,9 +1069,11 @@ def test_reevaluation_replaces_a_failure_with_success_on_the_live_head():
         (HEAD, 'douwebot', 'failure'),
         (HEAD, 'github-dir', 'success'),
         (HEAD, 'dispositions', 'success'),
+        (HEAD, 'durable-exec', 'success'),
         (HEAD, 'douwebot', 'success'),
         (HEAD, 'github-dir', 'success'),
         (HEAD, 'dispositions', 'success'),
+        (HEAD, 'durable-exec', 'success'),
     ]
 
 
@@ -1064,6 +1088,7 @@ def test_a_failed_disposition_lookup_leaves_the_douwebot_status_its_own():
         (HEAD, 'douwebot', 'success'),
         (HEAD, 'github-dir', 'success'),
         (HEAD, 'dispositions', 'failure'),
+        (HEAD, 'durable-exec', 'success'),
     ]
 
 
@@ -1082,6 +1107,7 @@ def test_errors_and_changing_snapshots_fail_closed(error: Exception):
         (HEAD, 'douwebot', 'failure'),
         (HEAD, 'github-dir', 'failure'),
         (HEAD, 'dispositions', 'failure'),
+        (HEAD, 'durable-exec', 'failure'),
     ]
 
     class Moving(ReviewGitHub):
@@ -1095,6 +1121,7 @@ def test_errors_and_changing_snapshots_fail_closed(error: Exception):
         (HEAD, 'douwebot', 'failure'),
         (HEAD, 'github-dir', 'failure'),
         (HEAD, 'dispositions', 'failure'),
+        (HEAD, 'durable-exec', 'failure'),
     ]
 
 
@@ -1186,7 +1213,12 @@ def test_merge_group_judges_the_github_dir_gate_for_the_pull_request_it_carries(
         queued={7: queued_pull()},
     )
     assert review_gates.reconcile_reviews(github, {**ENV, 'MERGE_GROUP_SHA': GROUP}) == 0
-    assert merge_group_statuses(github) == {'douwebot': 'success', 'dispositions': 'success', 'github-dir': 'success'}
+    assert merge_group_statuses(github) == {
+        'douwebot': 'success',
+        'dispositions': 'success',
+        'github-dir': 'success',
+        'durable-exec': 'success',
+    }
 
 
 @pytest.mark.parametrize(
@@ -1207,7 +1239,12 @@ def test_merge_group_fails_the_github_dir_gate_for_a_carried_pull_request_that_f
         queued={7: carried},
     )
     assert review_gates.reconcile_reviews(github, {**ENV, 'MERGE_GROUP_SHA': GROUP}) == 0
-    assert merge_group_statuses(github) == {'douwebot': 'success', 'dispositions': 'success', 'github-dir': 'failure'}
+    assert merge_group_statuses(github) == {
+        'douwebot': 'success',
+        'dispositions': 'success',
+        'github-dir': 'failure',
+        'durable-exec': 'success',
+    }
 
 
 @pytest.mark.parametrize('failing', [7, 8])
@@ -1260,8 +1297,9 @@ def test_merge_group_that_main_already_holds_reports_success_without_evaluation(
         (GROUP, 'douwebot', 'success'),
         (GROUP, 'github-dir', 'success'),
         (GROUP, 'dispositions', 'success'),
+        (GROUP, 'durable-exec', 'success'),
     ]
-    assert descriptions == ['Already in `main`; merge-group evaluation skipped.'] * 3
+    assert descriptions == ['Already in `main`; merge-group evaluation skipped.'] * 4
 
 
 def test_merge_group_fails_closed_when_the_comparison_cannot_be_read():
@@ -1900,6 +1938,7 @@ def test_every_gate_fails_on_a_head_that_several_open_prs_share(opened: str):
         (HEAD, 'douwebot', 'failure'),
         (HEAD, 'github-dir', 'failure'),
         (HEAD, 'dispositions', 'failure'),
+        (HEAD, 'durable-exec', 'failure'),
     ]
 
 
@@ -2785,3 +2824,266 @@ def test_gate_uses_shared_calculator_with_base_attributes(
             review_gates.ReviewGhCli('o/r', 7, 'status-token').size(pull)
     else:
         assert review_gates.ReviewGhCli('o/r', 7, 'status-token').size(pull) == 'size: M'
+
+
+# The area lanes.
+
+DURABLE = review_gates.AREA_LANES[0]
+PATCH_LANE = AreaLane(
+    id='memory-lane',
+    label='area:memory-lane',
+    paths=('src/lane/*', 'docs/lane.md'),
+    fingerprint='patch',
+    marker='area-signoff',
+)
+LANE_FILES = [
+    ChangedFile(filename='src/lane/b.py', status='modified', patch='@@ -1 +1 @@\n-b\n+B'),
+    ChangedFile(filename='src/other.py', status='modified', patch='@@ -1 +1 @@\n-o\n+O'),
+    ChangedFile(filename='src/lane/a.py', status='added', patch='@@ -0,0 +1 @@\n+a'),
+]
+ROUTE_STATUSES = [
+    (HEAD, 'douwebot', 'success'),
+    (HEAD, 'github-dir', 'success'),
+    (HEAD, 'dispositions', 'success'),
+]
+SHA40 = 'a' * 40
+
+
+@pytest.fixture
+def patch_lane(monkeypatch: pytest.MonkeyPatch) -> AreaLane:
+    """The tests' only `patch` lane: the shipped table has none."""
+    monkeypatch.setattr(review_gates, 'AREA_LANES', (DURABLE, PATCH_LANE))
+    monkeypatch.setitem(review_gates.REVIEW_CONTEXTS, PATCH_LANE.id, review_gates.area_context(PATCH_LANE))
+    return PATCH_LANE
+
+
+def lane_digest(files: list[ChangedFile]) -> str:
+    return review_gates.patch_fingerprint(files)
+
+
+def signoff_comment(
+    digest: str,
+    number: int = 1,
+    user: review_gates.ReviewUser = MAINTAINER,
+    prefix: str = '',
+    lane_id: str = 'memory-lane',
+) -> review_gates.IssueComment:
+    line = f'{prefix}<!-- area-signoff area={lane_id} fingerprint={digest} head={SHA40} by=claude -->'
+    return review_gates.IssueComment(id=number, user=user, body=f'Looks right.\n{line}\n')
+
+
+def lane_verdict(github: ReviewGitHub, lane: AreaLane = PATCH_LANE) -> pr_gates.Verdict:
+    return review_gates.area_verdict(github, github.pull_request(), lane)
+
+
+def test_the_area_status_is_named_for_its_lane_and_listed_in_the_workflow():
+    assert review_gates.REVIEW_CONTEXTS['durable-exec'] == 'area: durable-exec'
+    assert review_gates.admission_only_gates() == ['douwebot', 'dispositions', 'durable-exec']
+    workflow = (Path(__file__).parents[1] / 'workflows' / 'pr-review-gates.yml').read_text()
+    assert all(f"'{context}'" in workflow for context in review_gates.REVIEW_CONTEXTS.values())
+
+
+def test_a_lane_pairs_its_fingerprint_with_its_marker():
+    with pytest.raises(ValueError, match='fingerprints go with another marker'):
+        AreaLane(id='x', label=None, paths=(), fingerprint='patch', marker='durable-exec-signoff')
+
+
+def test_durable_exec_not_touched_is_a_success():
+    github = ReviewGitHub()
+    assert review_gates.reconcile_reviews(github, ENV) == 0
+    assert github.statuses[-1] == (HEAD, 'durable-exec', 'success')
+    assert github.descriptions[-1] == 'Not touched.'
+    assert github.durable_calls == [False]
+
+
+def test_durable_exec_signed_off_is_a_success_with_the_scripts_words():
+    detail = 'The durable-exec sign-off by maintainer at ' + SHA40 + ' still covers fingerprint ' + 'f' * 64 + '.'
+    github = ReviewGitHub(durable=review_gates.DurableExecSignoff(2, True, detail))
+    assert review_gates.reconcile_reviews(github, ENV) == 0
+    assert github.statuses[-1] == (HEAD, 'durable-exec', 'success')
+    assert github.descriptions[-1] == detail[:140]
+
+
+def test_durable_exec_without_a_sign_off_fails_and_says_the_next_step():
+    github = ReviewGitHub(durable=review_gates.DurableExecSignoff(2, False, ''))
+    assert review_gates.reconcile_reviews(github, ENV) == 0
+    assert github.statuses[-1] == (HEAD, 'durable-exec', 'failure')
+    description = github.descriptions[-1]
+    assert len(description) <= 140
+    assert '`--signoff-marker`' in description
+    assert 'removes `needs-durable-exec-review`' in description
+
+
+def test_the_durable_label_alone_puts_a_pull_request_in_the_lane():
+    labelled = ReviewGitHub(
+        labels=['size: M', 'area:durable-exec'], durable=review_gates.DurableExecSignoff(0, True, 'ok')
+    )
+    assert lane_verdict(labelled, DURABLE) == pr_gates.Verdict(summary=['ok'], description='ok')
+    assert labelled.durable_calls == [True]
+
+
+@pytest.mark.parametrize(
+    'error', [GateError('cannot classify'), OSError('no gh'), subprocess.TimeoutExpired('python', 300)]
+)
+def test_a_classifier_that_cannot_tell_fails_the_status_and_the_job(error: Exception):
+    github = ReviewGitHub(durable_error=error)
+    assert review_gates.reconcile_reviews(github, ENV) == 1
+    assert github.statuses[-1] == (HEAD, 'durable-exec', 'failure')
+
+
+def test_size_s_still_evaluates_the_area_gate():
+    github = ReviewGitHub(size_label='size: S', durable=review_gates.DurableExecSignoff(1, False, ''))
+    assert review_gates.reconcile_reviews(github, ENV) == 0
+    assert github.statuses[0] == (HEAD, 'douwebot', 'success')
+    assert github.statuses[-1] == (HEAD, 'durable-exec', 'failure')
+
+
+def test_merge_group_reports_the_area_gate_admission_only():
+    github = ReviewGitHub(
+        queue=review_gates.MergeQueue(base_head=OLD_HEAD, entries=[queue_entry(GROUP, OLD_HEAD, 7)]),
+        queued={7: queued_pull()},
+        durable_error=GateError('never evaluated'),
+    )
+    assert review_gates.reconcile_reviews(github, {**ENV, 'MERGE_GROUP_SHA': GROUP}) == 0
+    assert merge_group_statuses(github)['durable-exec'] == 'success'
+    assert 'Admission-only review gate; merge-group evaluation skipped.' in github.descriptions
+
+
+def test_the_patch_lane_ignores_files_outside_its_paths(patch_lane: AreaLane):
+    github = ReviewGitHub(files=[ChangedFile(filename='src/other.py', patch='')])
+    assert lane_verdict(github) == pr_gates.Verdict(description='Not touched.')
+    # A rename away from a matching path counts.
+    renamed = ReviewGitHub(
+        files=[ChangedFile(filename='x.py', previous_filename='docs/lane.md', status='renamed', patch='')]
+    )
+    assert lane_verdict(renamed).failures
+
+
+def test_the_patch_lane_path_floor_fingerprints_only_matching_files(patch_lane: AreaLane):
+    github = ReviewGitHub(files=LANE_FILES)
+    verdict = lane_verdict(github)
+    matching = [LANE_FILES[0], LANE_FILES[2]]
+    digest = lane_digest(matching)
+    assert digest != lane_digest(LANE_FILES)
+    assert digest == lane_digest(matching[::-1])
+    assert verdict.summary == [
+        f'Comment this line, with `by=` naming you, on its own line: <!-- area-signoff area=memory-lane fingerprint={digest} head={HEAD} by=agent -->'
+    ]
+    assert len(verdict.failures[0]) <= 140
+    github.issue_comment_list = [signoff_comment(digest)]
+    assert lane_verdict(github) == pr_gates.Verdict(
+        summary=['Signed off by maintainer.'], description='Signed off by maintainer.'
+    )
+
+
+def test_the_label_alone_fingerprints_the_whole_patch(patch_lane: AreaLane):
+    other = [ChangedFile(filename='src/other.py', status='modified', patch='@@ -1 +1 @@\n-o\n+O')]
+    github = ReviewGitHub(labels=['size: M', 'area:memory-lane'], files=other)
+    assert lane_verdict(github).failures
+    github.issue_comment_list = [signoff_comment(lane_digest(other))]
+    assert not lane_verdict(github).failures
+
+
+def test_removing_the_label_does_not_remove_a_path_match(patch_lane: AreaLane):
+    github = ReviewGitHub(labels=['size: M'], files=LANE_FILES)
+    assert lane_verdict(github).failures
+
+
+def test_a_stale_fingerprint_does_not_cover_the_changes(patch_lane: AreaLane):
+    github = ReviewGitHub(files=LANE_FILES, issue_comment_list=[signoff_comment('0' * 64)])
+    assert lane_verdict(github).failures
+
+
+@pytest.mark.parametrize(
+    'comment',
+    [
+        signoff_comment('{digest}', user=APP),
+        signoff_comment('{digest}', user=CONTRIBUTOR),
+        signoff_comment('{digest}', prefix='> '),
+        signoff_comment('{digest}', prefix='    '),
+        signoff_comment('{digest}', lane_id='another-lane'),
+        review_gates.IssueComment(id=1, user=None, body='x'),
+        review_gates.IssueComment(id=1, user=MAINTAINER, body=None),
+        review_gates.IssueComment(
+            id=1, user=review_gates.ReviewUser(id=4, login='bad login', type='User'), body='{marker}'
+        ),
+    ],
+    ids=['bot', 'no-write-access', 'quoted', 'indented', 'other-area', 'no-user', 'no-body', 'bad-login'],
+)
+def test_only_a_marker_on_its_own_line_by_a_writer_counts(patch_lane: AreaLane, comment: review_gates.IssueComment):
+    digest = lane_digest([LANE_FILES[0], LANE_FILES[2]])
+    marker = f'<!-- area-signoff area=memory-lane fingerprint={digest} head={SHA40} by=claude -->'
+    body = (comment.body or '').replace('{digest}', digest).replace('{marker}', marker)
+    comment = comment.model_copy(update={'body': body or None})
+    github = ReviewGitHub(files=LANE_FILES, issue_comment_list=[comment])
+    assert lane_verdict(github).failures
+
+
+def test_the_newest_marker_from_a_writer_wins(patch_lane: AreaLane):
+    digest = lane_digest([LANE_FILES[0], LANE_FILES[2]])
+    github = ReviewGitHub(
+        files=LANE_FILES,
+        issue_comment_list=[
+            signoff_comment(digest, 1),
+            signoff_comment('0' * 64, 2),
+            # Newer, but not from a writer: skipped.
+            signoff_comment('1' * 64, 3, user=CONTRIBUTOR),
+        ],
+    )
+    assert lane_verdict(github).failures
+    github.issue_comment_list.append(signoff_comment(digest, 4))
+    assert not lane_verdict(github).failures
+
+
+def test_a_patch_lane_fails_closed_on_a_file_without_a_patch(patch_lane: AreaLane):
+    github = ReviewGitHub(files=[ChangedFile(filename='src/lane/x.py')])
+    assert review_gates.reconcile_reviews(github, ENV) == 1
+    assert github.statuses[-1] == (HEAD, 'memory-lane', 'failure')
+    assert 'cannot be signed off' in github.descriptions[-1]
+
+
+def test_every_lane_is_published_and_the_admission_gates_include_it(patch_lane: AreaLane):
+    github = ReviewGitHub(files=[ChangedFile(filename='x.py')])
+    assert review_gates.reconcile_reviews(github, ENV) == 0
+    assert [gate for _, gate, _ in github.statuses][-2:] == ['durable-exec', 'memory-lane']
+    assert review_gates.admission_only_gates()[-1] == 'memory-lane'
+
+
+def test_gh_cli_reads_issue_comments_and_runs_the_classifier_with_a_minimal_env(monkeypatch: pytest.MonkeyPatch):
+    calls: list[tuple[list[str], dict[str, str] | None]] = []
+    monkeypatch.setenv('PATH', '/bin')
+    monkeypatch.setenv('GH_TOKEN', 'reader')
+    monkeypatch.setenv('GATE_STATUS_TOKEN', 'writer')
+    monkeypatch.delenv('HOME', raising=False)
+    answers = {'--touched': (0, '{"a.py": {"f": {}, "g": {}}}'), '--signed-off': (0, 'signed\n')}
+
+    def run(command: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        calls.append((command, kwargs.get('env')))
+        if command[0] == 'gh':
+            return subprocess.CompletedProcess(
+                command, 0, '[[{"id": 1, "user": {"id": 3, "login": "m", "type": "User"}, "body": "hi"}]]', ''
+            )
+        code, out = answers[command[3]]
+        return subprocess.CompletedProcess(command, code, out, 'boom')
+
+    monkeypatch.setattr(subprocess, 'run', run)
+    github = review_gates.ReviewGhCli('o/r', 7, 'writer')
+    pull = ReviewGitHub().pull_request()
+    assert github.issue_comments()[0].body == 'hi'
+    assert github.durable_exec_signoff(pull, labelled=False) == review_gates.DurableExecSignoff(2, True, 'signed')
+    command, env = calls[-1]
+    assert command[-4:] == ['o/r', '7', OLD_HEAD, HEAD]
+    assert env == {'PATH': '/bin', 'GH_TOKEN': 'reader'}
+
+    answers['--touched'] = (0, '{}')
+    assert github.durable_exec_signoff(pull, labelled=False) == review_gates.DurableExecSignoff(0, False, '')
+    assert github.durable_exec_signoff(pull, labelled=True) == review_gates.DurableExecSignoff(0, True, 'signed')
+    answers['--signed-off'] = (1, '')
+    assert github.durable_exec_signoff(pull, labelled=True) == review_gates.DurableExecSignoff(0, False, '')
+
+    answers['--touched'] = (1, '')
+    with pytest.raises(GateError, match='--touched` failed: boom'):
+        github.durable_exec_signoff(pull, labelled=False)
+    answers['--touched'] = (0, 'not json')
+    with pytest.raises(GateError, match='printed no manifest'):
+        github.durable_exec_signoff(pull, labelled=False)

@@ -314,6 +314,16 @@ fails while the head's copy of that file differs from its content before that pu
 change, move it to a branch a maintainer pushes, and restoring the file also clears the failure.
 The log must trace the branch back to its creation or to a commit on its base, or the
 gate fails. It applies at every size.
+`area: <id>` statuses from `PR Review Gates` are the area lanes, one per `AreaLane` in `AREA_LANES`
+(`.github/scripts/pr_review_checks.py`). A pull request is in a lane when its diff matches the lane's floor, or when
+it carries the lane's label; the floor is recomputed on every run, so removing the label never leaves a lane the diff
+matches. A lane that does not apply reports "Not touched." Otherwise the status fails until a sign-off covers the
+fingerprint of the pull request's own changes, at every size. `area: durable-exec` is the first lane: its floor is the
+`scripts/durable_exec_contract.json` entries `--touched` finds, and the reviewer comments the `--signoff-marker` line
+and removes `needs-durable-exec-review`, which re-runs the gate. A `patch` lane fingerprints the patch of the files
+matching its `paths`, and takes a marker comment `<!-- area-signoff area=<id> fingerprint=<sha256> head=<sha> by=<agent> -->`
+on a line of its own, newest from a `User` with write access. Area statuses are judged at admission only, like the
+douwebot and disposition statuses, and block a merge once they are required checks.
 `Gate: clean douwebot approval` requires a clean douwebot approval for M/L/XL.
 The status fails until exactly one size label matches the shared PR Bots calculation; changing a label cannot
 lower the computed bar. PR Bots recalculates on open, push and PR edits, including base-branch changes.
@@ -354,10 +364,10 @@ when a path the pull request's own diff changes is not the pull request's head m
 or failed, or when any carried pull request fails the rule. A carried pull request that merged while the run read the
 queue counts as judged only when its group commit is in `main`, read fresh: it reached `main` through a merge group
 whose gate judged it. Otherwise the gate fails. A run for a group commit that `main` already holds and the queue no
-longer lists reports success on all three `Gate:` statuses with the description "Already in `main`; merge-group
+longer lists reports success on every review status with the description "Already in `main`; merge-group
 evaluation skipped.", because nothing waits on it and the pending statuses would otherwise stay; any other answer from
 the comparison fails the gate. No verdict trusts the name of a merge group's branch or of a pull request's branch. The
-other two `Gate:` statuses report success on the group commit, because their requirements are enforced before
+other review statuses report success on the group commit, because their requirements are enforced before
 admission.
 
 A clean douwebot approval is the latest non-dismissed completed verdict on the current head, with no inline or

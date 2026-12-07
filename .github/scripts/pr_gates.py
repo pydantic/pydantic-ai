@@ -34,6 +34,9 @@ class ChangedFile(BaseModel):
     filename: str
     # Set on a rename, which changes the old path as surely as an edit in place.
     previous_filename: str | None = None
+    # What an area gate fingerprints; `patch` is absent for a binary or very large diff.
+    status: str = ''
+    patch: str | None = None
 
 
 class Label(BaseModel):
@@ -76,6 +79,8 @@ class Verdict:
 
     summary: list[str] = field(default_factory=list[str])
     failures: list[str] = field(default_factory=list[str])
+    # The status description of a passing gate, when `Review requirement satisfied.` would say too little.
+    description: str = ''
 
 
 def _paths(files: Iterable[ChangedFile]) -> set[str]:
