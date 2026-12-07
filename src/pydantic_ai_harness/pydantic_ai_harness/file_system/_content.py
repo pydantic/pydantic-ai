@@ -271,11 +271,21 @@ def normalize_replacements(
 
 def apply_replacements(text: str, replacements: Sequence[Replacement], path: str) -> str:
     """Apply `replacements` in order, each matching exactly once; nothing is written on failure."""
+    has_crlf = '\r\n' in text
     for index, replacement in enumerate(replacements, start=1):
         label = f'replacement {index}' if len(replacements) > 1 else 'old_text'
         if not replacement.old_text:
             raise ValueError(f'{label} is empty; old_text must be the exact text to replace.')
-        count = text.count(replacement.old_text)
+        old_text = replacement.old_text
+        new_text = replacement.new_text
+        count = text.count(old_text)
+        if count == 0 and has_crlf and '\n' in old_text and '\r\n' not in old_text:
+            # `read_file` normalizes line endings to `\n`, so models send LF multi-line matches for CRLF files.
+            old_crlf = old_text.replace('\n', '\r\n')
+            count = text.count(old_crlf)
+            if count > 0:
+                old_text = old_crlf
+                new_text = new_text.replace('\r\n', '\n').replace('\n', '\r\n')
         if count == 0:
             raise ValueError(f'{label} not found in {path}. No changes were written.')
         if count > 1:
@@ -283,5 +293,5 @@ def apply_replacements(text: str, replacements: Sequence[Replacement], path: str
                 f'{label} found {count} times in {path}. Include more surrounding context to make the match '
                 'unique. No changes were written.'
             )
-        text = text.replace(replacement.old_text, replacement.new_text, 1)
+        text = text.replace(old_text, new_text, 1)
     return text

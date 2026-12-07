@@ -81,6 +81,48 @@ class TestReplacements:
         assert result.startswith('Edited f.txt. [hash:')
         assert path.read_bytes() == b'four\r\ntwo\r\n'
 
+    def test_multiline_lf_replacement_matches_crlf_and_preserves_crlf(self) -> None:
+        from pydantic_ai_harness.file_system._content import apply_replacements
+
+        updated = apply_replacements(
+            'one\r\ntwo\r\nthree\r\n',
+            [
+                Replacement(old_text='one\ntwo', new_text='uno\ndos'),
+                Replacement(old_text='dos\nthree', new_text='dos\ntres\ncuatro'),
+            ],
+            'f.txt',
+        )
+        assert updated == 'uno\r\ndos\r\ntres\r\ncuatro\r\n'
+
+        with pytest.raises(ValueError, match='old_text found 2 times'):
+            apply_replacements(
+                'a\r\nb\r\na\r\nb\r\n',
+                [Replacement(old_text='a\nb', new_text='x\ny')],
+                'f.txt',
+            )
+
+        with pytest.raises(ValueError, match=r'old_text not found in f\.txt'):
+            apply_replacements(
+                'one\r\ntwo\r\n',
+                [Replacement(old_text='missing\nlines', new_text='x\ny')],
+                'f.txt',
+            )
+
+        assert apply_replacements('one\ntwo\n', [Replacement(old_text='one\ntwo', new_text='uno\ndos')], 'f.txt') == (
+            'uno\ndos\n'
+        )
+
+    async def test_edit_file_multiline_lf_on_crlf_file(self, tmp_path: Path) -> None:
+        path = tmp_path / 'f.txt'
+        path.write_bytes(b'one\r\ntwo\r\nthree\r\n')
+        result = await call(
+            tmp_path,
+            'edit_file',
+            {'path': 'f.txt', 'old_text': 'one\ntwo', 'new_text': 'uno\ndos'},
+        )
+        assert result.startswith('Edited f.txt. [hash:')
+        assert path.read_bytes() == b'uno\r\ndos\r\nthree\r\n'
+
     @pytest.mark.parametrize(
         'arguments,message',
         [
