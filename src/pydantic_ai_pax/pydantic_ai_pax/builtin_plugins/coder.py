@@ -494,6 +494,7 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
         self._skills: Skills[DepsT] | None = None
         self._skills_repository: tuple[Path, ...] = ()
         self._skills_off = False
+        self._repositories: dict[Path, tuple[Path, ...]] = {}
         self._skill_workspace: LocalWorkspaceBackend | None = None
         self._skill_definitions: tuple[SkillDefinition, ...] = ()
         self._skill_notices: tuple[str, ...] = ()
@@ -553,8 +554,12 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
         )
 
     async def _skills_in(self, directory: Path) -> Skills[DepsT] | None:
-        """The model's `Skills` for a run in `directory`: the project's, or another repository's, such as an ACP session's."""
-        directories = await _repository(directory)
+        """The model's `Skills` for a run in `directory`: the project's, or another repository's, such as an ACP session's.
+
+        Its git root is found once, so later runs keep the boundary the folder's trust was decided for.
+        """
+        if (directories := self._repositories.get(directory)) is None:
+            directories = self._repositories[directory] = await _repository(directory)
         if directories == self._skills_repository:
             return None if self._skills_off else self._skills
         return self._model_skills(await self._skill_libraries(directories))

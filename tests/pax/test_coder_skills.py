@@ -353,24 +353,24 @@ class TestSkillFoldersAboveTheLaunchDirectory:
 
         assert [command.name for command in collect(plugin).commands] == ['release']
 
-    async def test_a_run_elsewhere_reads_that_repositorys_skills_as_it_is_now(
-        self, tmp_path: Path, project: Path
-    ) -> None:
+    async def test_a_run_elsewhere_reads_its_own_repositorys_skills(self, tmp_path: Path, project: Path) -> None:
         """A run in another directory, such as an ACP session's, walks up to its own git root, not the launch one's."""
         (project / '.git').mkdir()
         write_skill(project / '.agents' / 'skills', 'launch', description='Launch repo.')
         other = tmp_path / 'other'
         (other / '.git').mkdir(parents=True)
         write_skill(other / '.agents' / 'skills', 'session', description='Session repo.')
+        (other / 'sub').mkdir()
         nested = other / 'nested'
-        nested.mkdir()
+        (nested / '.git').mkdir(parents=True)
         loaded, _ = await load_coder({'skill_folders': ['.agents/skills']})
 
-        seen = await run_once(loaded, nested)
+        seen = await run_once(loaded, other / 'sub')
         assert '- session: Session repo.' in seen.instructions
         assert 'Launch repo.' not in seen.instructions
-        # Once `nested` is a repository of its own, the outer one's skills are out of reach.
-        (nested / '.git').mkdir()
+        assert 'Session repo.' not in (await run_once(loaded, nested)).instructions
+        # The boundary found first holds, as the folder's trust does: losing `.git` doesn't reach the outer repository.
+        (nested / '.git').rmdir()
         assert 'Session repo.' not in (await run_once(loaded, nested)).instructions
 
     async def test_the_walk_stops_at_the_git_root(self, tmp_path: Path, project: Path) -> None:
