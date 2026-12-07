@@ -84,10 +84,9 @@ SITE_STATE = (
 """Preferences reset at each launch on a kept profile: site permissions and their defaults, remembered approvals to open
 desktop apps, and the pages to open at startup."""
 
-STARTUP_STATE = ('Service Worker', 'Download Service', 'Reporting and NEL', 'Sessions')
-"""Sub-profile files removed at each launch on a kept profile: Chrome would send their requests outside the egress
-guard, or before it is attached (stored service workers and their Background Fetch jobs, pending downloads and
-reports, and the tabs a session restore reopens)."""
+STARTUP_STATE = ('Service Worker', 'Download Service', 'Reporting and NEL')
+"""Sub-profile files removed at each launch on a kept profile, since Chrome would send their requests outside the egress
+guard: stored service workers and their Background Fetch jobs, and pending downloads and reports."""
 
 PROFILE_LOCKS: dict[Path, anyio.Lock] = {}
 """One lock per kept profile, held while a run finds or launches its Chrome."""

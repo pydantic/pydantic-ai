@@ -1226,13 +1226,14 @@ class TestCDPBrowserProfile:
         (profile / 'Default' / 'Reporting and NEL').write_text('reports')
         (profile / 'Default' / 'Reporting and NEL-journal').symlink_to(tmp_path / 'elsewhere')
         (profile / 'Default' / 'Cookies').write_text('kept')
+        (profile / 'Default' / 'Sessions').mkdir()
         await Agent(calls_then_reply(), capabilities=[CDPBrowser(user_data_dir=profile)]).run('hi')
         assert json.loads((profile / 'Default' / 'Preferences').read_text()) == {
             **kept,
             'profile': {'content_settings': {}},
             'protocol_handler': {},
         }
-        assert sorted(path.name for path in (profile / 'Default').iterdir()) == ['Cookies', 'Preferences']
+        assert sorted(path.name for path in (profile / 'Default').iterdir()) == ['Cookies', 'Preferences', 'Sessions']
         for name in ('Profile 1', 'Profile 2', 'Profile 3'):
             assert (profile / name / 'Preferences').read_text() == preferences[name]
 
