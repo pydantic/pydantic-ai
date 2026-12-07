@@ -4917,15 +4917,11 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
                     if runner.context_id is not None
                 },
             )
-            try:
-                # Inside the `try`, so a session cancelled mid-activation still deactivates what had activated.
-                await activate_capabilities(run_context)
+            async with _activated(run_context, enabled=run_lifecycle):
                 try:
                     yield resolution
                 finally:
                     yielded = True
-            finally:
-                await deactivate_capabilities(run_context)
 
         if yielded:
             # Reached on the normal path, and when the run-lifecycle hooks suppressed a caller-side
@@ -5623,10 +5619,30 @@ class _PreparedAgentRun(Generic[_PreparedDepsT, _PreparedOutputT]):
                 try:
                     yield agent_run
                 finally:
-                    if agent_run.result is not None:
-                        self.resolve_metadata(agent_run.ctx)
-                    # Whether the run ended, failed or was cancelled, and before `after_run` and the toolset's exit.
-                    await deactivate_capabilities(_agent_graph.build_run_context(agent_run.ctx))
+                    try:
+                        if agent_run.result is not None:
+                            self.resolve_metadata(agent_run.ctx)
+                    finally:
+                        # Whether the run ended, failed or was cancelled, and before `after_run` and the toolset's exit.
+                        await deactivate_capabilities(_agent_graph.build_run_context(agent_run.ctx))
+
+
+@asynccontextmanager
+async def _activated(run_context: RunContext[Any], *, enabled: bool) -> AsyncGenerator[None]:
+    """Activate the run's capabilities for the block and deactivate them after, if `enabled`.
+
+    Only a session is a run, so only it is `enabled`: signaling just reads back what a session would advertise, and the
+    session it answers for activates when it opens. Activation is inside the `try`, so a session cancelled
+    mid-activation still deactivates what had activated.
+    """
+    if not enabled:
+        yield
+        return
+    try:
+        await activate_capabilities(run_context)
+        yield
+    finally:
+        await deactivate_capabilities(run_context)
 
 
 @contextmanager

@@ -2039,13 +2039,13 @@ class _ActivationLog(AbstractCapability[None]):
 
     log: list[str] = field(default_factory=list[str])
 
-    def get_toolset(self) -> FunctionToolset[None]:
+    def get_toolset(self) -> FunctionToolset[None] | None:
         toolset = FunctionToolset[None](id=f'{self.id}-tools')
 
         @toolset.tool_plain
         async def get_forecast(city: str) -> str:
             """Look up the weather forecast for a city."""
-            return f'Sunny in {city}.'
+            return f'Sunny in {city}.'  # pragma: no cover — these tests activate it; the model never calls the tool
 
         return toolset
 

@@ -39,7 +39,7 @@ class _Toolset(FunctionToolset[Any]):
 
         @self.tool_plain
         def lookup() -> str:
-            return f'{name} looked up'
+            return f'{name} looked up'  # pragma: no cover — these tests activate the toolset; the model never calls it
 
     async def __aenter__(self):
         self.log.append(f'{self.name}: toolset enter')
@@ -303,6 +303,23 @@ async def test_a_run_that_fails_still_deactivates() -> None:
     agent = Agent(FunctionModel(fails), capabilities=[_recorder('audit', log)])
 
     with pytest.raises(RuntimeError, match='model down'):
+        await agent.run('hi')
+
+    assert log[-2:] == ['audit: deactivate', 'audit: toolset exit']
+
+
+async def test_a_run_whose_metadata_fails_to_resolve_still_deactivates() -> None:
+    log: list[str] = []
+
+    def metadata(ctx: RunContext[Any]) -> dict[str, Any]:
+        # Resolves as the run starts, and fails once the model has answered.
+        if any(isinstance(message, ModelResponse) for message in ctx.messages):
+            raise RuntimeError('metadata unavailable')
+        return {}
+
+    agent = Agent(FunctionModel(_answers(log)), capabilities=[_recorder('audit', log)], metadata=metadata)
+
+    with pytest.raises(RuntimeError, match='metadata unavailable'):
         await agent.run('hi')
 
     assert log[-2:] == ['audit: deactivate', 'audit: toolset exit']
