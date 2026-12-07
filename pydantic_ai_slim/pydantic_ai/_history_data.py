@@ -21,12 +21,12 @@ from .messages import (
     RetryFeedbackPart,
     RetryPromptPart,
     SpeechPart,
-    StructuredContent,
     SystemPromptPart,
     TextContent,
     TextPart,
     ToolCallPart,
     ToolReturnPart,
+    UserContent,
     UserPromptPart,
 )
 
@@ -172,7 +172,7 @@ def _joined_len(elements: Sequence[str]) -> int:
 def _prefix(elements: Sequence[str], budget: int) -> list[str]:
     kept: list[str] = []
     used = 0
-    for element in elements:
+    for element in elements:  # pragma: no branch
         used += len(element) + 1
         if used > budget:
             break
@@ -183,7 +183,7 @@ def _prefix(elements: Sequence[str], budget: int) -> list[str]:
 def _suffix(elements: Sequence[str], budget: int) -> list[str]:
     kept: list[str] = []
     used = 0
-    for element in reversed(elements):
+    for element in reversed(elements):  # pragma: no branch
         used += len(element) + 1
         if used > budget:
             break
@@ -213,16 +213,13 @@ def _cut_entity_safe(text: str) -> str:
     return text
 
 
-def _text(items: object) -> str:
-    if isinstance(items, str):
-        return items
-    if isinstance(items, StructuredContent):
-        return str(items)
-    if isinstance(items, Sequence):
-        return ' '.join(
-            item if isinstance(item, str) else item.content for item in items if isinstance(item, str | TextContent)
-        )  # pyright: ignore[reportUnknownVariableType]
-    return str(items)
+def _text(content: str | TextContent | Sequence[UserContent]) -> str:
+    """The text of a prompt's content: its strings and text items, which a structured item renders as text too."""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, TextContent):
+        return content.content
+    return ' '.join(_text(item) for item in content if isinstance(item, str | TextContent))
 
 
 def _describe(

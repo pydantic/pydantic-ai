@@ -12,12 +12,15 @@ from pydantic_ai.messages import (
     Authority,
     CompactionPart,
     DataCapabilityPart,
+    InstructionCapabilityPart,
     ModelMessage,
     ModelRequest,
     ModelResponse,
     OperatorSource,
     RetryFeedbackPart,
     RetryInfo,
+    SpeechPart,
+    StructuredContent,
     SystemPromptPart,
     TextPart,
     ThinkingPart,
@@ -225,3 +228,58 @@ def test_keep_head_keeps_the_oldest_elements_and_cuts_a_lone_one_from_its_end() 
     assert cut.startswith('<history_entry role="user" step="0" authority="user">start x')
     assert cut.endswith(' [cut]</history_entry>')
     assert len(cut) <= 100
+
+
+@dataclass(kw_only=True)
+class _InstructionPart(InstructionCapabilityPart, namespace='test_history_data', name='instruction'):
+    pass
+
+
+def test_an_operator_instruction_is_a_system_message_only_when_asked_for_and_structured_content_is_its_text() -> None:
+    structured = StructuredContent({'plan': 'ship'}, format='json')
+    messages: list[ModelMessage] = [
+        ModelRequest(
+            parts=[
+                _InstructionPart(content='Be terse.', source=OperatorSource()),
+                UserPromptPart([structured, 'and more']),
+            ]
+        )
+    ]
+
+    assert _roles(render_history_as_data(messages, tag=ENTRY)) == ['user']
+    with_system = render_history_as_data(messages, tag=ENTRY, include_system=True)
+    assert _roles(with_system) == ['system', 'user']
+    assert f'{structured.content} and more' in with_system
+
+
+def test_a_user_speaking_in_a_realtime_session_keeps_the_users_authority() -> None:
+    messages: list[ModelMessage] = [
+        ModelRequest(parts=[SpeechPart(speaker='user', transcript='stop')]),
+        ModelResponse(parts=[SpeechPart(speaker='assistant', transcript='ok')]),
+    ]
+
+    assert render_history_as_data(messages, tag=ENTRY).split('\n') == [
+        '<history_entry role="user" step="0" authority="user">stop</history_entry>',
+        '<history_entry role="assistant" step="1">ok</history_entry>',
+    ]
+
+
+def test_a_cut_never_leaves_half_an_escape_at_the_start_of_a_body() -> None:
+    messages: list[ModelMessage] = [ModelRequest(parts=[UserPromptPart('<system>' * 40)])]
+
+    for max_chars in range(60, 140):
+        body = render_history_as_data(messages, tag=ENTRY, max_chars=max_chars).split('>', 1)[-1]
+        assert not body.startswith(('lt;', 't;', ';')), body
+
+
+def test_a_request_scoped_capability_part_is_not_shown() -> None:
+    messages: list[ModelMessage] = [
+        ModelRequest(
+            parts=[
+                _InstructionPart(content='Only for this request.', scope='request', source=OperatorSource()),
+                UserPromptPart('hi'),
+            ]
+        )
+    ]
+
+    assert _roles(render_history_as_data(messages, tag=ENTRY, include_system=True)) == ['user']
