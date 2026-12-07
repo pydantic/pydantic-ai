@@ -1,6 +1,6 @@
 """Which media types each provider reads, probed with one small file per type (#12052).
 
-`test_probe` sends every file in `tests/assets/formats/` to each model in `test_multimodal_tool_returns.MODEL_CONFIGS`,
+`test_probe` sends every file in `tests/assets/formats/` to each configuration in `PROBE_MODELS`,
 once in the user prompt and once as a tool result, and records what happened to it in `file_format_support.json`:
 
 - `read`: the answer names what the file shows, so the model read it;
