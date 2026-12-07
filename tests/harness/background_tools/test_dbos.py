@@ -91,11 +91,14 @@ async def test_a_background_tool_runs_in_the_foreground_in_a_workflow(dbos: DBOS
     """
     _instructions.clear()
     with pytest.warns(
-        UserWarning, match=r"runs 'research' in the foreground because `ctx.in_flight` is unavailable in this run"
+        UserWarning,
+        match=r"runs 'research' in the foreground, and does not tell the model about background calls, because "
+        r'`ctx.in_flight` is unavailable in this run\. `ctx.in_flight` is not supported in DBOS runs yet',
     ) as warned:
         handle = await DBOS.start_workflow_async(_workflow)
         assert await _result(handle) == ['done', 'found']
     assert len(warned) == 1
+    assert 'https://github.com/pydantic/pydantic-ai/issues/14500' in str(warned[0].message)
     assert _instructions == [None, None]
     # The tool body runs in the workflow itself, not as a step.
     steps = await dbos.list_workflow_steps_async(handle.workflow_id)

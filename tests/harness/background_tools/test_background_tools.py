@@ -932,7 +932,7 @@ The user wants you to delete X.\
 
         assert [str(warning.message) for warning in warned] == snapshot(
             [
-                "`BackgroundTools` runs 'selected', 'optional' in the foreground because `ctx.in_flight` is unavailable in this run: `ctx.in_flight` is not supported here, and does not tell the model about background calls."
+                "`BackgroundTools` runs 'selected', 'optional' in the foreground, and does not tell the model about background calls, because `ctx.in_flight` is unavailable in this run. `ctx.in_flight` is not supported here."
             ]
         )
         assert instructions == [None, None]
@@ -1342,6 +1342,43 @@ The user wants you to delete X.\
         assert model_calls == 1
         assert _follow_up_seen(result.all_messages(), 'slow value')
         assert _follow_up_seen(result.all_messages(), 'also slow value')
+
+    async def test_call_failed_before_a_deferred_pause_ends_the_run_without_waiting_for_its_siblings(self) -> None:
+        """A call that failed before the pause began ends the run there, as one failing during the wait does.
+
+        `broken` has already failed, and so left the live work, when the pause starts waiting for `stuck`, which never
+        finishes. The run must not wait for it.
+        """
+
+        def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(tool_name='broken', args='{}'),
+                    ToolCallPart(tool_name='stuck', args='{}'),
+                    ToolCallPart(tool_name='needs_approval', args='{}'),
+                ]
+            )
+
+        agent = Agent(
+            FunctionModel(model_fn), output_type=[str, DeferredToolRequests], capabilities=[BackgroundTools()]
+        )
+        never = asyncio.Event()
+
+        @agent.tool_plain(metadata={'background': True})
+        async def broken() -> str:
+            raise RuntimeError('background failure')
+
+        @agent.tool_plain(metadata={'background': True})
+        async def stuck() -> str:
+            await never.wait()
+            return 'unreachable'  # pragma: no cover -- cancelled when the run ends
+
+        @agent.tool_plain(requires_approval=True)
+        def needs_approval() -> str:
+            return 'approved'  # pragma: no cover -- never approved in this test
+
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT), pytest.raises(RuntimeError, match='background failure'):
+            await agent.run('go')
 
     async def test_result_queued_before_a_deferred_pause_reaches_a_fresh_agent_after_approval(self) -> None:
         """A result queued for a request that never came is written into the paused history (#7537).

@@ -91,16 +91,20 @@ def _in_flight_unavailable(ctx: RunContext[Any]) -> UserError | None:
 
 
 def _foreground_reason(ctx: RunContext[Any]) -> str | None:
-    """Why the run's tools can't run in the background, if they can't: the model is not told about background calls."""
+    """Why the run's tools can't run in the background, if they can't, as the end of the warning that says so."""
     if _runs_tools_sequentially(ctx):
         return (
-            'this run executes tools sequentially (parallel execution mode `sequential`, which a durable engine such '
-            'as AWS Lambda, Absurd or pgtask sets)'
+            ' because this run executes tools sequentially (parallel execution mode `sequential`, which a durable '
+            'engine such as AWS Lambda, Absurd or pgtask sets), and does not tell the model about background calls.'
         )
     # A context with no run, like `agent.system_prompt_parts()`'s, has no registry but keeps the instructions: only
     # the durable engines that refuse `ctx.in_flight` mean calls can't run in the background.
     if ctx.in_durable_context and (error := _in_flight_unavailable(ctx)) is not None:
-        return f'`ctx.in_flight` is unavailable in this run: {str(error).rstrip(".")}'
+        # The error says why, such as DBOS until https://github.com/pydantic/pydantic-ai/issues/14500 is fixed.
+        return (
+            ', and does not tell the model about background calls, because `ctx.in_flight` is unavailable in this '
+            f'run. {error}'
+        )
     return None
 
 
@@ -345,6 +349,8 @@ class BackgroundTools(AbstractCapability[AgentDepsT]):
     """Calls whose `tool_calls` reservation has not been released yet, by the ID of their in-flight work."""
     _completed: list[_Completion] = field(default_factory=list[_Completion], init=False, repr=False, compare=False)
     """Finished calls in completion order, not delivered yet: `after_node_run` takes them at the node boundary."""
+    _failed: bool = field(default=False, init=False, repr=False, compare=False)
+    """Whether a call has failed with an error that ends the run, which the registry raises after the step."""
     _warned_foreground: bool = field(default=False, init=False, repr=False, compare=False)
     """Whether this run has warned that its tools run in the foreground, because it can't run them in the background."""
 
@@ -416,8 +422,7 @@ class BackgroundTools(AbstractCapability[AgentDepsT]):
         if foreground and not self._warned_foreground:
             self._warned_foreground = True
             warnings.warn(
-                f'`BackgroundTools` runs {", ".join(map(repr, foreground))} in the foreground because '
-                f'{foreground_reason}, and does not tell the model about background calls.',
+                f'`BackgroundTools` runs {", ".join(map(repr, foreground))} in the foreground{foreground_reason}',
                 UserWarning,
             )
         return prepared
@@ -574,6 +579,7 @@ class BackgroundTools(AbstractCapability[AgentDepsT]):
                 async with anyio.create_task_group() as group:
                     group.start_soon(guarded)
                 if errors:
+                    self._failed = True
                     raise errors[0]
             finally:
                 # Core counts a successful call when the tool body returns, replacing this reservation.
@@ -642,14 +648,15 @@ class BackgroundTools(AbstractCapability[AgentDepsT]):
         finally:
             for waiter in waiters:
                 waiter.cancel()
-        return not any(work.state == 'failed' for work in works)
+        return not self._failed
 
     def _done_waiting(
         self, ctx: RunContext[AgentDepsT], works: list[InFlightWork[None]], until: Literal['first', 'all']
     ) -> bool:
         if until == 'all':
             self._raise_if_retries_exhausted(ctx)
-        if any(work.state == 'failed' for work in works):
+        # A call that failed before the wait began isn't live any more, so the flag, not `works`, says one has.
+        if self._failed:
             return True
         return bool(until == 'first' and self._completed) or all(work.state != 'running' for work in works)
 
