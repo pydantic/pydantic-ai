@@ -15,10 +15,10 @@ from pydantic import BaseModel, JsonValue
 from rich.console import Console
 
 from pydantic_ai import Agent
-from pydantic_ai.messages import ModelRequest, ToolReturnPart
+from pydantic_ai.messages import Authority, ModelRequest, ToolReturnPart
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.settings import ModelSettings
-from pydantic_ai.workspaces import LocalWorkspaceBackend
+from pydantic_ai.workspaces import AuthorityWorkspace, LocalWorkspaceBackend, Workspace
 from pydantic_ai_harness.repo_context import AgentContextInventory
 from pydantic_ai_pax import DEFAULT_PLUGINS
 from pydantic_ai_pax.builtin_plugins.repo_context import RepoContextPlugin
@@ -998,6 +998,25 @@ async def test_repo_context_builtin_walks_up_by_default(
     )
     text = await instructions()
     assert 'project\n' in text and 'repo root' not in text
+
+
+@pytest.mark.parametrize('authority', ['operator', 'none'])
+async def test_repo_context_says_instruction_files_are_loaded_only_when_it_loads_them(
+    tmp_path: Path, authority: Authority
+) -> None:
+    """Below `'operator'` authority `RepoContext` withholds the working directory's file, so the sentences go too."""
+    (tmp_path / 'AGENTS.md').write_text('Project rules.')
+    repo_context = next(plugin for plugin in DEFAULT_PLUGINS if plugin.id == 'repo_context')
+    harness = Harness(tmp_path, builtin=(repo_context,))
+    await harness.loader.load_all()
+    model = TestModel(call_tools=[])
+    await Agent(model, deps_type=type(None), capabilities=harness.loader.capabilities()).run(
+        'hi', workspace=AuthorityWorkspace(Workspace(LocalWorkspaceBackend(working_dir=tmp_path)), authority=authority)
+    )
+    assert model.last_model_request_parameters is not None
+    text = '\n'.join(part.content for part in model.last_model_request_parameters.instruction_parts or [])
+    assert ('already in your context' in text) is (authority == 'operator')
+    assert ('the first time you read' in text) is (authority == 'operator')
 
 
 @pytest.mark.parametrize('error', ['RuntimeError', 'CancelledError'])

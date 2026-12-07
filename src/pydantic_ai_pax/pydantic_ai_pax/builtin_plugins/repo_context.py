@@ -5,9 +5,9 @@ The built-in `repo_context` plugin: the workspace's instruction files, through h
 
 from collections.abc import Sequence
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any, Literal
+from typing import Literal
 
 import anyio
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
@@ -73,8 +73,12 @@ class _InstructionFileSentences(AbstractCapability[DepsT]):
     text: str
     """Static, so it stays in the cached prompt prefix."""
 
-    def get_instructions(self) -> str:
-        return self.text
+    async def for_run(self, ctx: RunContext[DepsT]) -> AbstractCapability[DepsT]:
+        # Below `'operator'` authority, `RepoContext` withholds the working directory's file or sends files as data.
+        return self if ctx.workspace.authority == 'operator' else _InstructionFileSentences[DepsT]('')
+
+    def get_instructions(self) -> str | None:
+        return self.text or None
 
 
 class RepoContextPlugin(Plugin[RepoContextSettings, DepsT]):
@@ -156,7 +160,8 @@ class RepoContextPlugin(Plugin[RepoContextSettings, DepsT]):
         home_dir = await self._nearest_root(walk_up_roots) if settings.walk_up else None
         home = Path.home()
         extra_sources = tuple(_global_source(path, home) for path in self.global_file_paths())
-        return self._repo_context(
+        return replace(
+            self._repo_context(),
             home_dir=home_dir,
             # Outside every listed root, still load the repository's own instruction files, without reading above it.
             walk_up='repo_root' if settings.walk_up and home_dir is None else None,
@@ -165,10 +170,10 @@ class RepoContextPlugin(Plugin[RepoContextSettings, DepsT]):
             expose_inventory_tool=settings.inventory_tool,
         )
 
-    def _repo_context(self, **kwargs: Any) -> RepoContext[DepsT]:
-        """The `RepoContext` for these settings: one constructor, so the instruction-file sentences match it."""
+    def _repo_context(self) -> RepoContext[DepsT]:
+        """The `RepoContext` base for these settings, shared with the instruction-file sentences so they match it."""
         return RepoContext[DepsT](
-            nested_traversal=self.settings.nested_traversal, nested_inject=self.settings.nested_inject, **kwargs
+            nested_traversal=self.settings.nested_traversal, nested_inject=self.settings.nested_inject
         )
 
     async def _nearest_root(self, walk_up_roots: Sequence[str]) -> Path | None:

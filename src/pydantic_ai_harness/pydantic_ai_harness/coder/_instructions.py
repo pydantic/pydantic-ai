@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Literal
 
 from pydantic_ai.messages import InstructionPart
 from pydantic_ai.models import AbstractModel, Model
@@ -195,7 +195,7 @@ def model_specific_instructions(
     ]
 
 
-def repo_context_sentences(repo_context: RepoContext[Any] | None) -> list[str]:
+def repo_context_sentences(repo_context: RepoContext[AgentDepsT] | None) -> list[str]:
     """What the model is told about the instruction files `repo_context` loads.
 
     The sentence for the files already in context, when it autoloads them, and the one for a subdirectory's files,
@@ -215,7 +215,7 @@ def coder_instructions(
     *,
     autonomy: Autonomy,
     extra: str | None = None,
-    repo_context: RepoContext[Any] | None = None,
+    repo_context: RepoContext[AgentDepsT] | None = None,
 ) -> tuple[str, str]:
     """The top-level guidance and the delegate guidance.
 
