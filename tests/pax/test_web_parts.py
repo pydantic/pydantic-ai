@@ -532,6 +532,20 @@ def test_the_browser_status_shows_the_known_window_before_a_request_measures_one
     assert channel.status().context_window == 100_000
 
 
+def test_the_browser_activity_names_the_subagent_it_belongs_to() -> None:
+    child = Status(agent='Explore [abcd1234]', activity='running: run_code')
+    shown: list[Status] = [child]
+    status = Status(activity='running: delegate_task', subagent=lambda: shown[0] if shown else None)
+    host = PluginHost[None](
+        name='web', console=Console(file=io.StringIO()), settings={}, conversation=Transcript(), status=status
+    )
+    channel = WebPlugin.from_host(host).service.default()
+    channel.running = True
+    assert channel.status().activity == 'running: run_code (Explore [abcd1234])'
+    shown.clear()
+    assert channel.status().activity == 'running: delegate_task'
+
+
 async def test_runs_of_the_held_conversation_are_turns() -> None:
     """A run woken by a finished task has no prompt; a failure without a message is named by its type."""
     host = PluginHost[None](name='web', console=Console(file=io.StringIO()), settings={}, conversation=Transcript())
