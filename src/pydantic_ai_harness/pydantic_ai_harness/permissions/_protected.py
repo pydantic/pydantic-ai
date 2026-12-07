@@ -140,20 +140,22 @@ def matches(location: str, globs: Sequence[str], *, posix: bool, pattern: bool =
     folded = [(glob if posix else glob.replace('\\', '/')).lower().rstrip('/') or '/' for glob in globs]
     # `*` crosses `/` in a glob, so `{glob}/*` covers everything in a matching folder, as `.gitignore` does.
     # Only a relative glob also matches the end of a path.
-    forms = [_forms(glob, glob, f'{glob.rstrip("/")}/*') for glob in folded]
+    forms = [_forms(glob, glob, f'{glob.rstrip("/")}/*', posix=posix) for glob in folded]
     if pattern:
         # A command naming the folder that holds a protected path, as `cp x .git/` does, may put a file there.
-        forms += [_forms(parent, parent) for glob in folded if (parent := glob.rpartition('/')[0].rstrip('/'))]
+        forms += [
+            _forms(parent, parent, posix=posix) for glob in folded if (parent := glob.rpartition('/')[0].rstrip('/'))
+        ]
     return any(_matches_glob(location, wildcards, form) for group in forms for form in group)
 
 
-def _forms(glob: str, *forms: str) -> tuple[str, ...]:
+def _forms(glob: str, *forms: str, posix: bool) -> tuple[str, ...]:
     """`forms`, and for a relative `glob` each also after any folders."""
-    return forms if _absolute(glob) else (*forms, *(f'*/{form}' for form in forms))
+    return forms if _absolute(glob, posix=posix) else (*forms, *(f'*/{form}' for form in forms))
 
 
-def _absolute(glob: str) -> bool:
-    return glob.startswith('/') or glob[1:2] == ':'
+def _absolute(glob: str, *, posix: bool) -> bool:
+    return glob.startswith('/') or (not posix and glob[1:2] == ':')
 
 
 def _windows_path(location: str) -> str:

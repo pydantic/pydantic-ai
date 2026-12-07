@@ -1733,6 +1733,10 @@ class TestProtectedCommandWords:
         await _held(_command(command))
         assert time.perf_counter() - start < 2
 
+    async def test_a_relative_posix_path_with_a_colon_matches_in_any_folder(self) -> None:
+        commands = ['echo x > /repo/v:1/settings.json', 'echo x > /repo/v:2/settings.json']
+        assert await _held(*map(_command, commands), paths=['v:1']) == commands[:1]
+
     async def test_a_command_whose_words_expand_too_far_counts_as_protected_quickly(self) -> None:
         braces = ''.join('{' + ','.join(f'{letter * 60}{i}' for i in range(8)) + '}' for letter in 'xy')
         word = f'-abcdefghijklmnop{braces}' + 'z' * 3000
