@@ -1082,6 +1082,23 @@ class TestPermissionsReview:
         assert isinstance((await agent.run('go')).output, DeferredToolRequests)
         assert reviewed == []
 
+    async def test_a_mode_changed_during_the_review_overrides_its_clearance(self) -> None:
+        mode: list[PermissionMode] = ['auto']
+
+        async def review(ctx: RunContext[None], part: ToolCallPart) -> bool:
+            mode[0] = 'read-only'
+            return True
+
+        agent = Agent[None, 'str | DeferredToolRequests'](
+            _calls(('run_command', {'command': 'ls'})),
+            deps_type=type(None),
+            output_type=[str, DeferredToolRequests],
+            tools=[_SHELL_TOOL],
+            capabilities=[Permissions(lambda ctx: mode[0], review=review)],
+        )
+
+        assert isinstance((await agent.run('go')).output, DeferredToolRequests)
+
     async def test_a_cleared_call_still_needs_the_approval_its_tool_requires(self) -> None:
         async def review(ctx: RunContext[None], part: ToolCallPart) -> bool:
             return True

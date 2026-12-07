@@ -262,6 +262,8 @@ class Permissions(AbstractCapability[AgentDepsT]):
             and self.review is not None
             and _as_sent(call, tool_def, args)
             and await self.review(ctx, call)
+            # The mode may have changed while the review ran.
+            and self.mode_for(ctx) == mode
         ):
             decision = decision._replace(verdict='allow', source='reviewed', reason=None)
         _trace(ctx, mode, decision)
