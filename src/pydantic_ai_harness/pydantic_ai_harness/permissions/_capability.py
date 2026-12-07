@@ -388,9 +388,10 @@ class Permissions(AbstractCapability[AgentDepsT]):
             return decision
         person_only = decision.person_only
         if ctx.tool_call_approved:
-            if person_only and approved_by(ctx.tool_call_metadata) != 'person':
-                # Only a person may approve it, and this approval doesn't record that one did: ask a person.
-                return decision
+            if person_only and (by := approved_by(ctx.tool_call_metadata)) != 'person':
+                # An agent's approval leaves the call for a person; one recording no one is refused, so it ends
+                # visibly instead of being asked about again and again.
+                return decision if by == 'agent' else decision._replace(verdict='deny', source='approved')
             if (
                 asked is not None
                 and not person_only
@@ -604,9 +605,17 @@ def _rule_asks(
     return _Asked(action=subject[0], subject=subject[1], reason=reason, person_only=managed)
 
 
+_UNRECORDED = (
+    "Only a person may approve this call, and its approval doesn't record that a person gave it, so it did not run."
+)
+"""Why a `person_only` call approved without `approval_metadata('person')` is refused."""
+
+
 def _refusal(decision: _Decision) -> SkipToolExecution | ApprovalRequired:
     """The exception that refuses a call `decision` denies, or holds one it asks about."""
     asked, reason = decision.asked, decision.reason
+    if decision.verdict == 'deny' and decision.source == 'approved':
+        return SkipToolExecution(ToolDenied(_UNRECORDED))
     if decision.verdict == 'deny':
         what = 'tool call' if decision.action is None else _WHAT[decision.action]
         source = 'A managed permission rule' if decision.managed else 'A permission rule'

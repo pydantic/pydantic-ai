@@ -65,6 +65,10 @@ from pydantic_ai_harness.permissions import (
 from pydantic_ai_harness.shell import Shell
 from pydantic_ai_harness.sub_agents import SubAgents
 
+UNRECORDED = (
+    "Only a person may approve this call, and its approval doesn't record that a person gave it, so it did not run."
+)
+
 
 def _calls(*calls: tuple[str, Mapping[str, object]]) -> FunctionModel:
     """A model that makes `calls` one per step, then answers with the last tool result it got."""
@@ -1292,7 +1296,7 @@ class TestProtectedCallsDeferredBeforePermissions:
     async def test_only_a_persons_approval_on_resume_runs_it(
         self, tmp_path: Path, metadata: dict[str, object], runs: bool
     ) -> None:
-        """An approval that doesn't record a person leaves the call held for one: it fails closed."""
+        """An agent's approval leaves the call held for a person; one that records no one refuses it."""
         ran: list[str] = []
         command = 'echo x > .pax/settings.json'
         agent = Agent[None, 'str | DeferredToolRequests'](
@@ -1307,8 +1311,11 @@ class TestProtectedCallsDeferredBeforePermissions:
         assert [r.person_only for r in permission_requests(held.output)] == [True]
         results = DeferredToolResults(approvals={'call0': True}, metadata={'call0': metadata} if metadata else {})
         resumed = await agent.run(message_history=held.all_messages(), deferred_tool_results=results)
-        assert (resumed.output == 'ran', isinstance(resumed.output, DeferredToolRequests)) == (runs, not runs)
         assert ran == [command] * runs
+        if metadata.get('approval') == {'approved_by': 'agent', 'remember': False}:
+            assert isinstance(resumed.output, DeferredToolRequests)
+        else:
+            assert resumed.output == ('ran' if runs else UNRECORDED)
 
 
 class _Remembering:
@@ -2416,16 +2423,15 @@ class TestReviewerApprovals:
         assert (await agent.run('go')).output == 'ran'
         assert [(request.subject, request.person_only) for request in person.asked] == [('echo hi', True)]
 
-    async def test_an_approval_that_records_no_person_leaves_a_person_only_call_held(self, tmp_path: Path) -> None:
-        """A handler that approves in code without recording who did fails closed: the call stays held for a person."""
+    async def test_an_approval_that_records_no_person_refuses_a_person_only_call(self, tmp_path: Path) -> None:
+        """A handler that approves without recording who did fails closed, and visibly: the call is refused."""
 
         async def approve(ctx: RunContext[None], requests: DeferredToolRequests) -> DeferredToolResults:
             return DeferredToolResults(approvals={call.tool_call_id: True for call in requests.approvals})
 
-        agent = Agent[None, 'str | DeferredToolRequests'](
+        agent = Agent[None, str](
             _calls(ECHO),
             deps_type=type(None),
-            output_type=[str, DeferredToolRequests],
             capabilities=[
                 LocalWorkspace(tmp_path),
                 Shell(denied_commands=[]),
@@ -2433,10 +2439,7 @@ class TestReviewerApprovals:
                 HandleDeferredToolCalls[None](handler=approve),
             ],
         )
-        held = await agent.run('go')
-        assert isinstance(held.output, DeferredToolRequests)
-        assert [(r.subject, r.person_only) for r in permission_requests(held.output)] == [('echo hi', True)]
-        assert _returns(held.all_messages()) == []
+        assert (await agent.run('go')).output == UNRECORDED
 
     async def test_a_quoted_managed_deny_refuses_a_protected_command_instead_of_holding_it(
         self, tmp_path: Path

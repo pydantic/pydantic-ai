@@ -212,7 +212,7 @@ class ApprovalReviewer(AbstractCapability[AgentDepsT]):
 
         Calls are reviewed one at a time, in the order the model made them. Externally executed
         calls (`requests.calls`) are not approval requests and are left alone, and so are calls
-        `Permissions` holds for one of its `protected_paths` or `protected_commands`.
+        `Permissions` holds for a person only: protected changes, and holds of `managed_rules` or `max_mode`.
         """
         approved: dict[str, bool | DeferredToolApprovalResult] = {}
         for call in requests.approvals:
