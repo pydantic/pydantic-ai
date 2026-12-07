@@ -32,7 +32,7 @@ import signal
 import subprocess
 import sys
 import tempfile
-from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 from functools import partial
@@ -78,7 +78,7 @@ class CDPError(RuntimeError):
 async def launch_chrome(
     *,
     extra_args: Sequence[str] = (),
-    preferences: dict[str, object] | None = None,
+    preferences: Mapping[str, object],
     headless: bool = True,
     chrome_path: str | None = None,
     sandbox: bool = True,
@@ -93,10 +93,9 @@ async def launch_chrome(
     executable = chrome_path or await anyio.to_thread.run_sync(find_chrome)
     profile = await anyio.to_thread.run_sync(partial(tempfile.mkdtemp, prefix='pydantic-ai-chrome-'))
     try:
-        if preferences is not None:
-            default_profile = anyio.Path(profile, 'Default')
-            await default_profile.mkdir()
-            await (default_profile / 'Preferences').write_text(json.dumps(preferences))
+        default_profile = anyio.Path(profile, 'Default')
+        await default_profile.mkdir()
+        await (default_profile / 'Preferences').write_text(json.dumps(preferences))
         args = [
             executable,
             f'--user-data-dir={profile}',

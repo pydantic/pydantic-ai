@@ -149,13 +149,11 @@ class TestCDPBrowser:
         assert args[0] == '/opt/chrome/chrome'
         assert '--no-sandbox' in args and '--headless=new' not in args
 
-    @pytest.mark.parametrize(
-        'feature', ['FedCm', 'Reporting', 'NetworkErrorLogging', 'WebPayments'], ids=['a', 'b', 'c', 'd']
-    )
-    async def test_chrome_launches_with_the_guard_flags(self, chrome: FakeChrome, feature: str):
+    async def test_chrome_launches_with_the_guard_flags(self, chrome: FakeChrome):
         await Agent(calls_then_reply(), capabilities=[CDPBrowser()]).run('hi')
-        [flag] = [arg for arg in chrome.launches[0] if arg.startswith('--disable-features=')]
-        assert feature in flag.partition('=')[2].split(',')
+        assert [arg for arg in chrome.launches[0] if arg.startswith('--disable-features=')] == [
+            '--disable-features=FedCm,Reporting,NetworkErrorLogging,WebPayments'
+        ]
 
     async def test_chrome_launches_with_the_guard_preferences(self, chrome: FakeChrome):
         await Agent(calls_then_reply(), capabilities=[CDPBrowser()]).run('hi')
