@@ -1583,13 +1583,14 @@ CASES: dict[str, CapabilityCase] = {
             lambda cls: (cls(), cls(cache=False)),
         ),
         calls=CALLS['PydanticAIDocs'],
-        # Temporal, Prefect and AWS Lambda refused it before its run copies shared one toolset, so no earlier history
-        # records these names.
+        # The engines other than DBOS refused it before its run copies shared one toolset, so no earlier history records
+        # these names.
         durable_steps=DurableSteps(
             dbos=_workspace_steps(2),
             temporal=('capability__workspace__call', 'toolset__pydantic_ai_docs__call_tool'),
             prefect=('Capability: workspace.call', 'Call Tool: read_pyai_docs'),
             aws_lambda=('capability__workspace.call', 'function_toolset__pydantic_ai_docs.call_tool:read_pyai_docs'),
+            absurd=('capability__workspace.call', 'function_toolset__pydantic_ai_docs.call_tool:read_pyai_docs'),
         ),
     ),
     'Notion': CapabilityCase(
