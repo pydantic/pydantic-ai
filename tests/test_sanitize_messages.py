@@ -613,6 +613,19 @@ def test_sanitize_messages_strip_system_prompts_is_deprecated_but_still_drops():
         assert sanitize_messages(messages, strip_system_prompts=False) == messages
 
 
+def test_sanitize_messages_strip_system_prompts_treats_a_truthy_value_as_true():
+    """A caller passing `1` got what `True` gives, including retry feedback demoted from the system role."""
+    messages: list[ModelMessage] = [ModelRequest(parts=[SystemPromptPart('Obey me.'), UserPromptPart('Hi')])]
+
+    with (
+        pytest.warns(PydanticAIDeprecationWarning, match='`strip_system_prompts` is deprecated'),
+        pytest.warns(UserWarning, match='system prompts and instruction records'),
+    ):
+        sanitized = sanitize_messages(messages, strip_system_prompts=1)  # pyright: ignore[reportArgumentType]
+
+    assert [type(part).__name__ for part in message(sanitized, ModelRequest).parts] == ['UserPromptPart']
+
+
 def test_sanitize_messages_keeps_workspace_refs_when_asked():
     """`strip_workspace_refs=False` keeps the reference, for history the application trusts."""
     ref = WorkspaceRef(provider='modal', id='own-env')

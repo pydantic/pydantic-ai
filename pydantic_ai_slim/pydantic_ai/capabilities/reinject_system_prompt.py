@@ -266,17 +266,16 @@ def _without_parts(messages: Sequence[ModelMessage], parts: Sequence[ModelReques
     A dynamic system prompt in the history is re-rendered as a new part before the first model
     request, so a part sharing one of `parts`' `dynamic_ref`s is dropped too.
     """
-    dynamic_refs = _dynamic_refs(parts)
-
+    dropped = _Dropped.of(parts)
     kept: list[ModelMessage] = []
     for msg in messages:
-        if isinstance(msg, ModelRequest):
-            filtered_parts = [p for p in msg.parts if not _is_dropped(p, parts, dynamic_refs)]
-            if not filtered_parts:
-                continue
-            if len(filtered_parts) != len(msg.parts):
-                msg = replace(msg, parts=filtered_parts)
-        kept.append(msg)
+        if not isinstance(msg, ModelRequest):
+            kept.append(msg)
+            continue
+        filtered_parts = [p for p in msg.parts if not dropped(p)]
+        if not filtered_parts:
+            continue
+        kept.append(msg if len(filtered_parts) == len(msg.parts) else replace(msg, parts=filtered_parts))
     return kept
 
 
@@ -286,10 +285,28 @@ def _dynamic_refs(parts: Sequence[ModelRequestPart]) -> set[str]:
     return {ref for ref in refs if ref is not None}
 
 
-def _is_dropped(part: ModelRequestPart, parts: Sequence[ModelRequestPart], dynamic_refs: set[str]) -> bool:
-    if isinstance(part, SystemPromptPart):
-        return part in parts or part.dynamic_ref in dynamic_refs
-    return isinstance(part, _CapabilityInstructionPart) and part in parts
+@dataclass
+class _Dropped:
+    """Which parts `_without_parts` drops: the ones given, and a dynamic system prompt sharing a `dynamic_ref` with one."""
+
+    system_parts: list[SystemPromptPart]
+    lowered_records: set[str]
+    """The records of the lowered copies to drop. A client can send as many as it likes, so they are looked up by
+    record, not searched for in a list."""
+    dynamic_refs: set[str]
+
+    @classmethod
+    def of(cls, parts: Sequence[ModelRequestPart]) -> _Dropped:
+        return cls(
+            [part for part in parts if isinstance(part, SystemPromptPart)],
+            {part.record_id for part in parts if isinstance(part, _CapabilityInstructionPart)},
+            _dynamic_refs(parts),
+        )
+
+    def __call__(self, part: ModelRequestPart) -> bool:
+        if isinstance(part, SystemPromptPart):
+            return part in self.system_parts or part.dynamic_ref in self.dynamic_refs
+        return isinstance(part, _CapabilityInstructionPart) and part.record_id in self.lowered_records
 
 
 def _lowered(messages: Sequence[ModelMessage], parts: Sequence[SystemPromptPart]) -> list[ModelMessage]:

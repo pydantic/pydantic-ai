@@ -7308,6 +7308,8 @@ def sanitize_messages(
             PydanticAIDeprecationWarning,
             stacklevel=2,
         )
+        # A truthy value such as `1` has always meant `True`, and the checks below compare by identity.
+        strip_system_prompts = bool(strip_system_prompts)
     if strip_compaction_parts:
         messages = _drop_compaction_parts(messages)
     sanitized, _ = _sanitize_messages(
