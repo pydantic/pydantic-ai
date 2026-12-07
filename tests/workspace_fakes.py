@@ -468,4 +468,4 @@ def operator_authority_workspace(
         return AuthorityWorkspace(wrapped, lower_all=authority)
     with warnings.catch_warnings():
         warnings.simplefilter('ignore', PydanticAIDeprecationWarning)
-        return AuthorityWorkspace(wrapped, authority=authority, path_authority=path_authority)  # pyright: ignore[reportDeprecated]
+        return AuthorityWorkspace(wrapped, authority=authority, path_authority=path_authority)

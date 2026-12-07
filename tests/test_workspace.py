@@ -1175,6 +1175,23 @@ async def test_wrappers_only_lower_the_level(authority_root: Path) -> None:
 
 
 @posix_only
+async def test_a_lower_path_that_is_a_link_out_of_the_workspace_does_not_stop_other_lookups(
+    authority_root: Path,
+) -> None:
+    """A link among the `lower` paths that leads outside is a name inside the workspace, so only its target is covered."""
+    root = authority_root
+    (root / 'AGENTS.md').write_text('root')
+    outside = root.parent / 'elsewhere'
+    outside.mkdir(exist_ok=True)
+    (root / 'linked').symlink_to(outside, target_is_directory=True)
+
+    ws = AuthorityWorkspace(Workspace(LocalWorkspaceBackend(root)), lower={'linked': 'none'})
+
+    assert await ws.authority_of('AGENTS.md') == 'operator'
+    assert await ws.authority_of('linked/AGENTS.md') == 'none'
+
+
+@posix_only
 async def test_lower_and_lower_all_only_lower_the_level(authority_root: Path) -> None:
     root = authority_root
     plain = Workspace(LocalWorkspaceBackend(root))

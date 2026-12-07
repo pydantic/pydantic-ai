@@ -87,14 +87,15 @@ class AuthorityWorkspace(WrapperWorkspace):
                 'Pass an absolute path, or use `LocalWorkspace(path_authority=...)`, which expands `~` on this machine.'
             )
 
-    def _check_authority_layers(self, root: str, layers: list[AuthorityLayer]) -> None:
+    def _check_authority_layers(self, root: str, layers: list[AuthorityLayer], written: list[AuthorityLayer]) -> None:
         if not self._strict:
             return
         # `lower` only lowers: a path it names outside what the wrapped workspace covers would join the workspace.
         paths = self.paths
         own = len(self._layers)
         zones = [root, *(key for _, entries in layers[:-own] for key in entries)]
-        for path in (key for _, entries in layers[-own:] for key in entries):
+        # The paths as written: a link among them that leads outside only has its target covered, which isn't a name.
+        for path in (key for _, entries in written[-own:] for key in entries):
             if not any(is_within(path, zone, sep=paths.sep) for zone in zones):
                 raise UserError(
                     f'`lower` names {path!r}, which is outside the workspace: it can only lower the level of a '

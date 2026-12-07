@@ -486,17 +486,30 @@ class Workspace(WorkspaceBackend):
 
     async def _resolved_authority_layers(self, root: str) -> list[AuthorityLayer]:
         layers: list[AuthorityLayer] = []
+        written: list[AuthorityLayer] = []
         for level, path_authority in self._authority_layers():
             layers.append((level, await self._resolve_path_authority(path_authority, level, root)))
+            written.append(
+                (
+                    level,
+                    merge_path_authority(
+                        [(await self.resolve(key, base=root), key_level) for key, key_level in path_authority.items()]
+                    ),
+                )
+            )
         # Every wrapper vets its own layers, not only the outermost: wrapping again mustn't skip the check.
         wrapper: WorkspaceBackend = self
         while isinstance(wrapper, Workspace):
-            wrapper._check_authority_layers(root, layers[: len(wrapper._authority_layers())])  # pyright: ignore[reportPrivateUsage]
-            wrapper = wrapper._backend  # pyright: ignore[reportPrivateUsage]
+            count = len(wrapper._authority_layers())
+            wrapper._check_authority_layers(root, layers[:count], written[:count])
+            wrapper = wrapper._backend
         return layers
 
-    def _check_authority_layers(self, root: str, layers: list[AuthorityLayer]) -> None:
-        """Raise if the layers this wrapper set, the last of `layers`, name a path it mustn't; none do by default."""
+    def _check_authority_layers(self, root: str, layers: list[AuthorityLayer], written: list[AuthorityLayer]) -> None:
+        """Raise if the layers this wrapper set, the last of `layers`, name a path it mustn't; none do by default.
+
+        `written` holds the same layers with each key as written, without the targets of the links among them.
+        """
 
     async def _authority_at(self, written: str, target: str, root: str, layers: list[AuthorityLayer]) -> Authority:
         """The level of a path resolved to `written`, which leads to `target`; see `authority_of`."""
