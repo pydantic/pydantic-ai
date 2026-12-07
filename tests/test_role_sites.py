@@ -237,8 +237,9 @@ ROLE_SITES: dict[Site, str] = {
         'messages, the same text that would go in the top-level `instructions`'
     ),
     (CORE + 'models/openai/_responses_model.py', 'OpenAIResponsesModel._map_additional_tools', ROLE_LITERAL): (
-        '`developer` role for an `additional_tools` item: tool definitions, which are operator configuration and carry '
-        'no free text'
+        '`developer` role for an `additional_tools` item: tool definitions. Known authority gap: an `MCPToolset` can '
+        "fill a definition's description and schema from a remote server, and tool visibility does not check who "
+        'wrote them'
     ),
     (CORE + 'models/openai_decisions.py', '_Conversation._request_part', ROLE_LITERAL): (
         "a decision question's conversation: `SystemPromptPart`s that `prepare_messages` rendered, and "
