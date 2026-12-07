@@ -12,7 +12,7 @@ import pytest
 from rich.console import Console
 
 from pydantic_ai import Agent
-from pydantic_ai.capabilities import LocalWorkspace
+from pydantic_ai.capabilities import CompactionThreshold, LocalWorkspace
 from pydantic_ai.messages import (
     CompactionPart,
     ModelMessage,
@@ -55,6 +55,9 @@ from pydantic_ai_pax.plugins import JsonValue, PluginHost, SessionCatalog, Trans
 from pydantic_ai_pax.runtime.session import Session, SessionStepStore, step_store
 from pydantic_ai_pax.runtime.sessions import Sessions
 from tests.function_model_prefix import COMPACTION_REWRITES_HISTORY
+
+# Coder compacts past a share of the context window, which the test models don't know, so it warns.
+pytestmark = pytest.mark.filterwarnings('ignore:`CompactionThreshold` measures a `fraction`:UserWarning')
 
 
 def _init_repo(path: Path) -> Path:
@@ -835,9 +838,11 @@ async def test_recovers_compaction_dropped_messages_in_current_conversation(tmp_
         message_history=second.all_messages(),
         conversation_id=conv_id,
         capabilities=[
-            SlidingWindowCompaction[None](max_messages=2, keep_messages=1),
+            SlidingWindowCompaction[None](keep_messages=1),
             StepPersistence[None](store=steps, capture_frontier=True),
             *loaded.capabilities,
+            # After coder's own threshold, which it replaces.
+            CompactionThreshold(tokens=1),
             LocalWorkspace(repo),
         ],
     )

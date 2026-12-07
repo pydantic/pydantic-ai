@@ -38,6 +38,9 @@ from pydantic_ai_pax.ui.menus import dialogs
 from pydantic_ai_pax.ui.menus.field_menu import FieldMenu, run_flow
 from tests.pax.menu_script import Script, pick, typed
 
+# Coder compacts past a share of the context window, which the test models don't know, so it warns.
+pytestmark = pytest.mark.filterwarnings('ignore:`CompactionThreshold` measures a `fraction`:UserWarning')
+
 
 def test_named_folders_and_explicit_paths_preserve_precedence() -> None:
     settings = CoderSettings(agent_folders=['agents', 'global', './custom', '~/other', '/shared', 'agents'])

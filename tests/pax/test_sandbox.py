@@ -2841,6 +2841,7 @@ class TestCompaction:
     async def test_a_turn_ending_unanswered_after_compacting_keeps_the_sandbox(
         self, checkout: Path, provider: FakeProvider, ending: str
     ) -> None:
+        from pydantic_ai.capabilities import CompactionThreshold
         from pydantic_ai_harness.compaction import SlidingWindowCompaction
         from pydantic_ai_harness.step_persistence.conversations import SqliteSessionStore
 
@@ -2868,11 +2869,11 @@ class TestCompaction:
         agent = Agent(FunctionModel(stream_function=respond), deps_type=type(None))
         # Compacts the third turn's history before the model is called, down to the first prompt, the second
         # answer (the latest naming the sandbox) and the third prompt.
-        compaction = SlidingWindowCompaction[None](max_messages=4, keep_messages=1)
+        compaction = SlidingWindowCompaction[None](keep_messages=1)
         session = Session(
             agent,
             deps=None,
-            plugins=[*loaded.capabilities, compaction, Probe()],
+            plugins=[*loaded.capabilities, CompactionThreshold(tokens=1), compaction, Probe()],
             workspace=checkout,
             conversations=SqliteSessionStore(database=checkout.parent / 'sessions.db'),
         )

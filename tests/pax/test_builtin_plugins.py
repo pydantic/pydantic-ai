@@ -190,7 +190,7 @@ async def test_coder_binding_history_compaction_keeps_compaction_off(
     get_capabilities = CoderPlugin.get_capabilities
 
     def compacting(self: CoderPlugin[None]) -> Sequence[AgentCapability[None]]:
-        return (*get_capabilities(self), SlidingWindowCompaction[None](max_messages=40))
+        return (*get_capabilities(self), SlidingWindowCompaction[None]())
 
     monkeypatch.setattr(CoderPlugin, 'get_capabilities', compacting)
     commands = Commands()

@@ -11,8 +11,10 @@ from pydantic import JsonValue, TypeAdapter, ValidationError
 from rich.console import Console
 
 from pydantic_ai import Agent, FunctionToolCallEvent, FunctionToolResultEvent
+from pydantic_ai.capabilities import CompactionThreshold
 from pydantic_ai.messages import ToolCallPart, ToolReturnPart
 from pydantic_ai.models.test import TestModel
+from pydantic_ai_harness.compaction import FallbackCompaction
 from pydantic_ai_harness.file_system import FileChangeRequestedEvent, FileWrittenEvent
 from pydantic_ai_harness.shell import CommandFinishedEvent, CommandOutputEvent, CommandStartedEvent
 from pydantic_ai_pax import DEFAULT_PLUGINS, StreamRenderer
@@ -1338,8 +1340,9 @@ async def test_saved_background_compaction_loads_in_builds_with_and_without_the_
 
     [entry] = [entry for entry in loader.entries() if entry.name == 'compaction']
     assert entry.loaded is not None and isinstance(entry.loaded.plugin, CompactionPlugin)
-    chain = entry.loaded.plugin.chain
-    assert (chain.max_fraction, chain.background_start) == (0.7, background_start)
+    threshold, chain, *_ = entry.loaded.capabilities
+    assert threshold == CompactionThreshold(fraction=0.7)
+    assert isinstance(chain, FallbackCompaction) and chain.background_start == background_start
     assert entry.ignored == (
         None
         if supported
@@ -1395,8 +1398,8 @@ async def test_saved_threshold_tokens_loads_in_builds_with_and_without_the_featu
 
     [entry] = [entry for entry in loader.entries() if entry.name == 'compaction']
     assert entry.loaded is not None and isinstance(entry.loaded.plugin, CompactionPlugin)
-    chain = entry.loaded.plugin.chain
-    assert (chain.max_tokens, chain.max_fraction) == trigger
+    threshold = entry.loaded.capabilities[0]
+    assert isinstance(threshold, CompactionThreshold) and (threshold.tokens, threshold.fraction) == trigger
     assert entry.ignored == (
         None
         if supported
