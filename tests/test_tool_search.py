@@ -576,7 +576,6 @@ def _build_run_context(
     messages: list[ModelMessage] | None = None,
     capabilities: dict[str, AbstractCapability[T]] | None = None,
     discovered_tool_names: set[str] | None = None,
-    max_retries: int = 0,
 ) -> RunContext[T]:
     """Build a `RunContext` for unit tests using `TestModel`."""
     return RunContext(
@@ -588,7 +587,6 @@ def _build_run_context(
         run_step=run_step,
         capabilities=capabilities or {},
         discovered_tool_names=discovered_tool_names or set(),
-        max_retries=max_retries,
     )
 
 
@@ -700,23 +698,6 @@ async def test_search_tools_inherits_agent_tool_retries(tool_retries: int):
         await agent.run('find me a weather tool')
 
     assert calls == tool_retries + 1
-
-
-async def test_tool_search_toolset_max_retries_overrides_agent_budget():
-    """An explicit `max_retries` on the toolset wins over the agent's tool retry budget.
-
-    Asserted at `get_tools` rather than through an agent run: the capability that owns tool
-    search is auto-injected, so a hand-constructed `ToolSearchToolset` can't be handed to an
-    `Agent` without the outer wrapper tripping the reserved-`search_tools` guard.
-    """
-    toolset = _create_function_toolset()
-    ctx = _build_run_context(None, max_retries=5)
-
-    inheriting = await ToolSearchToolset(wrapped=toolset).get_tools(ctx)
-    overriding = await ToolSearchToolset(wrapped=toolset, max_retries=2).get_tools(ctx)
-
-    assert inheriting[_SEARCH_TOOLS_NAME].max_retries == 5
-    assert overriding[_SEARCH_TOOLS_NAME].max_retries == 2
 
 
 async def test_tool_search_toolset_search_returns_matching_tools():
@@ -8020,7 +8001,7 @@ def test_keywords_search_returns_empty_for_no_tokens() -> None:
     ctx = _build_run_context(None)
     assert keywords_search(ctx, ['   '], []) == []
     # Punctuation-only queries also produce no tokens — `_SEARCH_TOKEN_RE` matches
-    # `[a-z0-9]+` only.
+    # Unicode word characters but not punctuation.
     assert keywords_search(ctx, ['!!!'], []) == []
 
 
@@ -9089,6 +9070,185 @@ async def test_keyword_search_max_results_slicing(max_results: int, expected: li
     corpus = [('z', 'alpha beta'), ('a', 'alpha'), ('b', 'alpha beta'), ('k', 'unmatched')]
     results = await _keyword_search_results([corpus], [['alpha', 'beta']], max_results=max_results)
     assert results == [{'discovered_tools': [{'name': name} for name in expected]}]
+
+
+_KeywordSearchPath = Literal['toolset', 'keywords_search']
+_KEYWORD_SEARCH_PATHS: list[_KeywordSearchPath] = ['toolset', 'keywords_search']
+
+
+async def _keyword_matches(
+    path: _KeywordSearchPath, corpus: Sequence[tuple[str, str | None]], queries: Sequence[str]
+) -> list[str]:
+    """Names one local keyword search finds, through the agent's `search_tools` or through `keywords_search`."""
+    if path == 'keywords_search':
+        tool_defs = [ToolDefinition(name=name, description=description) for name, description in corpus]
+        return keywords_search(_build_run_context(None), queries, tool_defs)
+    [result] = await _keyword_search_results([corpus], [queries])
+    return [match['name'] for match in result['discovered_tools']]
+
+
+_FORECAST_RU = ('forecast', 'Получить прогноз погоды для города.')
+_METEO_CORPUS: list[tuple[str, str | None]] = [('meteo', 'La météo du jour.'), ('pogoda', 'Получить прогноз погоды.')]
+
+
+@pytest.mark.parametrize('path', _KEYWORD_SEARCH_PATHS)
+@pytest.mark.parametrize(
+    'corpus,query,expected',
+    [
+        pytest.param([_FORECAST_RU], 'прогноз погоды', ['forecast'], id='cyrillic'),
+        pytest.param([_FORECAST_RU], 'ПРОГНОЗ', ['forecast'], id='cyrillic-uppercase'),
+        pytest.param(
+            [('forecast', 'Λήψη πρόγνωσης καιρού για μια πόλη.')], 'πρόγνωση καιρού', ['forecast'], id='greek'
+        ),
+        pytest.param([('forecast', 'احصل على حالة الطقس في المدينة.')], 'الطقس', ['forecast'], id='arabic'),
+        pytest.param([('forecast', 'मौसम का पूर्वानुमान')], 'मौसम', ['forecast'], id='hindi'),
+        pytest.param(_METEO_CORPUS, 'météo', ['meteo'], id='accented-latin'),
+        pytest.param(_METEO_CORPUS, 'été', [], id='accented-latin-no-letter-match'),
+        pytest.param([('address', 'Straße und Hausnummer')], 'strasse', ['address'], id='casefold'),
+        pytest.param(
+            [('english_forecast', 'Get weather information'), ('chinese_forecast', '天气预报')],
+            'weather 天气预报',
+            ['english_forecast', 'chinese_forecast'],
+            id='mixed-english-chinese',
+        ),
+        pytest.param(
+            [('forecast', '天气预报1'), ('unrelated', 'Return schema version 1')],
+            '天气预报1',
+            ['forecast', 'unrelated'],
+            id='chinese-with-digit',
+        ),
+    ],
+)
+async def test_keyword_search_matches_non_ascii_words(
+    path: _KeywordSearchPath, corpus: list[tuple[str, str | None]], query: str, expected: list[str]
+) -> None:
+    """A non-ASCII query finds the tools whose text holds its words, and never spends a retry.
+
+    `hindi` matches only because the query and the description split at the same combining marks (#16005).
+    `chinese-with-digit` also finds `unrelated`: digits go with Latin words, so `1` stays an ASCII token of its
+    own. Unit test, not VCR: keyword search runs locally and sends no model request.
+    """
+    assert await _keyword_matches(path, corpus, [query]) == expected
+
+
+@pytest.mark.parametrize('path', _KEYWORD_SEARCH_PATHS)
+@pytest.mark.parametrize(
+    'query,description',
+    [
+        pytest.param('github', '调用GitHub接口创建issue', id='chinese'),
+        pytest.param('slack', 'Slackにメッセージを送信する', id='japanese'),
+        pytest.param('slack', 'Slack으로 메시지 보내기', id='korean'),
+        pytest.param('api', '获取天气API', id='chinese-before'),
+        pytest.param('2024', '2024年的销售报告', id='digits'),
+        pytest.param('api', 'APIключ для сервиса', id='cyrillic'),
+        pytest.param('km', 'Area in km² of a region', id='superscript'),
+        pytest.param('2024', '销售报告2024', id='digits-after-chinese'),
+        pytest.param('1', '天气预报1', id='digit-after-chinese'),
+        pytest.param('3', 'Slack第3步', id='digit-between-chinese'),
+        pytest.param('2', 'версия2 API', id='digit-after-cyrillic'),
+        pytest.param('10', 'Windowsの10', id='digits-after-japanese'),
+    ],
+)
+async def test_keyword_search_latin_word_next_to_another_script(
+    path: _KeywordSearchPath, query: str, description: str
+) -> None:
+    """A Latin word or number written against another script with no space between still matches on its own.
+
+    Unit test, not VCR: keyword search runs locally and sends no model request.
+    """
+    assert await _keyword_matches(path, [('tool', description)], [query]) == ['tool']
+
+
+@pytest.mark.parametrize('path', _KEYWORD_SEARCH_PATHS)
+async def test_keyword_search_does_not_match_a_piece_of_a_word(path: _KeywordSearchPath) -> None:
+    """A query that is only the start of the word `café` finds nothing: matching is by whole word, as with `cafe`.
+
+    Unit test, not VCR: keyword search runs locally and sends no model request.
+    """
+    corpus: list[tuple[str, str | None]] = [('accented', 'Order a café latte.'), ('plain', 'Order a cafe latte.')]
+    assert await _keyword_matches(path, corpus, ['caf']) == []
+
+
+_ASCII_CORPUS: list[tuple[str, str | None]] = [
+    ('github_get_me', 'Get the authenticated GitHub user profile.'),
+    ('github_create_comment', 'Create a comment on an issue or pull request.'),
+    ('get_weather', 'Get the current weather for a city.'),
+    ('getWeatherV2', 'Weather API v2: hourly forecast, 7-day outlook.'),
+    ('send_email', 'Send an e-mail via SMTP.'),
+    ('two_factor', "Generate a 2FA code; don't share it."),
+    ('http_fetch', 'Fetch a URL over HTTP/HTTPS.'),
+    ('calc_v2_total', 'Compute totals (v2) for invoice #42.'),
+    ('no_description', None),
+]
+_ASCII_QUERIES: list[list[str]] = [
+    ['github profile'],
+    ['get me'],
+    ['me'],
+    ['WEATHER'],
+    ['weather forecast'],
+    ['e-mail'],
+    ['email'],
+    ['2fa'],
+    ["don't"],
+    ['http'],
+    ['v2'],
+    ['42'],
+    ['getweatherv2'],
+    ['description'],
+    ['github', 'comment', 'get'],
+    ['nothing matches'],
+]
+
+
+async def test_keyword_search_ascii_ranking_control() -> None:
+    """ASCII-only searches keep their exact matches and order, on both keyword search paths.
+
+    Unit test, not VCR: keyword search runs locally and sends no model request.
+    """
+    results = {
+        path: [await _keyword_matches(path, _ASCII_CORPUS, queries) for queries in _ASCII_QUERIES]
+        for path in _KEYWORD_SEARCH_PATHS
+    }
+    assert results == snapshot(
+        {
+            'toolset': [
+                ['github_get_me', 'github_create_comment'],
+                ['github_get_me', 'get_weather'],
+                ['github_get_me'],
+                ['get_weather', 'getWeatherV2'],
+                ['getWeatherV2', 'get_weather'],
+                ['send_email'],
+                ['send_email'],
+                ['two_factor'],
+                ['two_factor'],
+                ['http_fetch'],
+                ['getWeatherV2', 'calc_v2_total'],
+                ['calc_v2_total'],
+                ['getWeatherV2'],
+                ['no_description'],
+                ['github_get_me', 'github_create_comment', 'get_weather'],
+                [],
+            ],
+            'keywords_search': [
+                ['github_get_me', 'github_create_comment'],
+                ['github_get_me', 'get_weather'],
+                ['github_get_me'],
+                ['get_weather', 'getWeatherV2'],
+                ['getWeatherV2', 'get_weather'],
+                ['send_email'],
+                ['send_email'],
+                ['two_factor'],
+                ['two_factor'],
+                ['http_fetch'],
+                ['getWeatherV2', 'calc_v2_total'],
+                ['calc_v2_total'],
+                ['getWeatherV2'],
+                ['no_description'],
+                ['github_get_me', 'github_create_comment', 'get_weather'],
+                [],
+            ],
+        }
+    )
 
 
 async def test_anthropic_replays_search_whose_matches_are_no_longer_declared(allow_model_requests: None):
