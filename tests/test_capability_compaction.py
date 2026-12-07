@@ -967,8 +967,8 @@ async def test_resumed_request_stays_out_of_new_messages():
     assert summary == ModelRequest(parts=[CompactionPart(content='summary')])
     assert isinstance(resumed, ModelRequest) and resumed.parts == history[2].parts
     assert isinstance(response, ModelResponse)
-    # The summary went in ahead of the resumed request, which isn't new, so only the history has it.
-    assert result.new_messages() == [result.all_messages()[-1]]
+    # The summary went in ahead of the resumed request, so the new messages start at it, with the request it kept.
+    assert result.new_messages() == result.all_messages()[2:]
 
 
 # Keyed by the compacted step alone: the new messages don't depend on reinjection, which only changes the usage,
@@ -1408,8 +1408,36 @@ async def test_run_result_reports_the_kept_compactions():
             part_index=0,
         )
     )
-    # The summary went in ahead of messages from before the run, so `new_messages()` are only this run's own.
-    assert result.new_messages() == result.all_messages()[3:]
+    # The summary went in ahead of messages from before the run, so `new_messages()` start at it, with them after it.
+    assert result.new_messages() == result.all_messages()[1:]
+
+
+async def test_an_appended_log_starts_at_the_summary_when_loaded_again():
+    """A store that appends each run's `new_messages()` gets the marker, and the messages from before the run it kept.
+
+    They're in the log twice, ahead of the marker and after it, so a run from the loaded log is sent the history from
+    the summary on, as the run that compacted was, without the summarized message.
+    """
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('first')]),
+        ModelResponse(parts=[TextPart('earlier')]),
+    ]
+    agent = Agent(TestModel(custom_output_text='done'), capabilities=[RequestOnce(), Summarize()])
+    result = await agent.run('second', message_history=history)
+    log = [*history, *result.new_messages()]
+
+    seen: list[list[ModelMessage]] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        seen.append(messages)
+        return ModelResponse(parts=[TextPart('ok')])
+
+    await Agent(FunctionModel(respond)).run('third', message_history=log)
+
+    [sent] = seen
+    assert isinstance(sent[0].parts[0], CompactionPart)
+    texts = [part.content for message in sent for part in message.parts if isinstance(part, UserPromptPart | TextPart)]
+    assert texts == ['earlier', 'second', 'done', 'third']
 
 
 def describe(entry: ModelMessage) -> str:

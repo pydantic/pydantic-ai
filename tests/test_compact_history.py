@@ -267,7 +267,8 @@ async def test_result_has_the_compacted_messages_records_and_usage():
         ModelRequest(parts=[CompactionPart(content='summary, about the database')]),
         given[-1],
     ]
-    assert result.new_messages() == [ModelRequest(parts=[CompactionPart(content='summary, about the database')])]
+    # From the marker on, with the message it kept after it, so an appended log starts at the marker too.
+    assert result.new_messages() == result.all_messages()[3:]
     [record] = result.compactions
     assert (record.handler, record.reason, record.messages_before, record.messages_after, record.kept_from) == (
         'summarize',
@@ -370,7 +371,7 @@ async def test_a_history_ending_in_a_request_keeps_it():
         ]
     )
     assert result.compactions[0].messages_before == 5
-    assert result.new_messages() == [result.all_messages()[result.compactions[0].part_message_index]]
+    assert result.new_messages() == result.all_messages()[result.compactions[0].part_message_index :]
 
 
 @pytest.mark.parametrize(
@@ -528,7 +529,7 @@ async def test_a_changed_appending_system_prompt_isnt_added_to_the_history(compa
     else:
         assert result.all_messages() == given
         assert result.compactions == []
-    assert result.new_messages() == result.all_messages()[1 : 2 if compacts else 1]
+    assert result.new_messages() == (result.all_messages()[1:] if compacts else [])
 
     await agent.run('And now?', message_history=result.all_messages())
     # The model is sent the appended statement, framed, at the start of the new request.
@@ -635,7 +636,7 @@ async def test_a_handler_that_doesnt_return_the_added_request_itself(result_shap
         assert result.all_messages() == [*given, summary]
         assert (record.messages_after, record.kept_from) == (5, 5)
         assert (record.part_message_index, record.part_index) == (4, 0)
-    assert result.new_messages() == [summary]
+    assert result.new_messages() == result.all_messages()[record.part_message_index :]
 
 
 @pytest.mark.parametrize('position', ['ahead-of-the-kept-tail', 'ahead-of-the-summary'])

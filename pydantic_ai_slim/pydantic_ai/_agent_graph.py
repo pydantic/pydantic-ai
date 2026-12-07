@@ -1056,16 +1056,11 @@ class _AttemptCompaction:
             resumed_request=ctx.deps.resumed_request,
             resumed_request_index=ctx.deps.resumed_request_index,
         )
-        # A marker right ahead of the run's first message is new too, so a store that appends `new_messages()` gets
-        # it. One inserted among earlier messages, ahead of messages it kept from before the run, is only in the history.
+        # The run's new messages start at a marker inserted ahead of them, with the messages from before the run it
+        # kept after it, so a store that appends `new_messages()` has every model start at the marker when it loads the
+        # history again. A `compact_history` run reports its marker from its record, see `CompactionRunResult`.
         marker = position.message_index
-        originals = {id(message) for message in self.record.replaced}
-        # A `compact_history` run reports its marker from its record instead, see `CompactionRunResult.new_messages`.
-        if (
-            not ctx.deps.compaction_only
-            and marker < new_message_index
-            and not any(id(message) in originals for message in history[marker:new_message_index])
-        ):
+        if not ctx.deps.compaction_only and marker < new_message_index:
             new_message_index = marker
         ctx.deps.new_message_index = new_message_index
         # Tools are dispatched against what the history now shows as loaded and discovered, as the request saw it.

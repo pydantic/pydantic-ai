@@ -1463,21 +1463,17 @@ class CompactionRunResult:
     def new_messages(self) -> list[_messages.ModelMessage]:
         """The messages of [`all_messages()`][pydantic_ai.agent.CompactionRunResult.all_messages] that weren't in the history it was given.
 
-        They're the compaction's marker, the messages it inserted, from its record's
-        [`part_message_index`][pydantic_ai.messages.CompactionRecord.part_message_index] up to its
-        [`kept_from`][pydantic_ai.messages.CompactionRecord.kept_from], and a message a hook queued during the run with
+        They're the compaction's marker, from its record's
+        [`part_message_index`][pydantic_ai.messages.CompactionRecord.part_message_index] on, with the messages of the
+        given history it kept after it, so a store that appends them has every model start at the marker when it loads
+        the history again, and a message a hook queued during the run with
         [`RunContext.enqueue`][pydantic_ai.tools.RunContext.enqueue], which ends the history. Empty when nothing was
         compacted or queued.
         """
         messages = self.all_messages()
         if not (compactions := self._state.compactions):
             return messages[self._new_message_index :]
-        record = compactions[-1]
-        # The messages the run added come after the ones the compaction kept from the history it was given.
-        return [
-            *messages[record.part_message_index : record.kept_from],
-            *messages[max(record.kept_from, self._new_message_index) :],
-        ]
+        return messages[compactions[-1].part_message_index :]
 
     def new_messages_json(self) -> bytes:
         """Return new messages from [`new_messages`][pydantic_ai.agent.CompactionRunResult.new_messages] as JSON bytes."""
