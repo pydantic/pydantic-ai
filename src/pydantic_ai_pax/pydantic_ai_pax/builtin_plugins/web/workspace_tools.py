@@ -36,6 +36,7 @@ CONNECT_TIMEOUT = 15.0
 MAX_WAIT = 3600.0
 ITEM_CHARS = 600
 ANSWER_CHARS = 4000
+SETTLE_GRACE = 0.5
 TURN_KIND = 'pax_session_turn'
 """The `ctx.in_flight` kind of a workspace session's work an orchestrator run started, settled once the session is idle."""
 
@@ -318,9 +319,12 @@ class WorkspaceTools:
         turn = next((work for work in turns if work.name == workspace), None)
         outcome: WaitOutcome = 'timeout'
         with anyio.move_on_after(min(max(timeout, 0), MAX_WAIT)):
-            waited = await view.wait(timeout=math.inf)
-            if waited == 'idle' and turn is not None:
-                await turn.wait()  # The session goes idle just after its page hears the turn end.
+            while (waited := await view.wait(timeout=math.inf)) == 'idle' and turn is not None:
+                # The session goes idle just after its page hears the turn end; until then, the view may change again.
+                with anyio.move_on_after(SETTLE_GRACE):
+                    await turn.wait()
+                if turn.state != 'running':
+                    break
             outcome = waited
         running = [work.name for work in ctx.in_flight.live(kind=TURN_KIND) if work.name != workspace]
         return await self._waited(workspace, view, outcome) + (

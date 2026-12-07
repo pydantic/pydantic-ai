@@ -359,6 +359,38 @@ async def test_a_runs_session_turns_are_its_in_flight_work(tmp_path: Path, repos
         assert taken.state == 'cancelled' and tools.links == {}, 'no longer tracked'
 
 
+async def test_a_sessions_turn_outlives_the_run_that_started_it(tmp_path: Path, repository: Path) -> None:
+    """A run that ends while its session is busy leaves the work live, and it settles once that session is idle."""
+    async with parent(tmp_path) as made:
+        workspace = await created(made.tools, repository)
+        registries: list[InFlightRegistry] = []
+
+        def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if len(messages) == 1:
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart('session_start', {'workspace': workspace, 'prompt': 'block'}),
+                        ToolCallPart('grab', {}),
+                    ]
+                )
+            return ModelResponse(parts=[TextPart('Started.')])
+
+        agent = Agent(FunctionModel(model), deps_type=type(None), tools=made.tools.tools())
+
+        @agent.tool
+        def grab(ctx: RunContext[None]) -> None:
+            registries.append(ctx.in_flight)
+
+        await agent.run('go')
+        await made.blocked.wait()
+        [turn] = registries[0].live()
+        assert turn.state == 'running', 'detached: the run neither waited for it nor cancelled it'
+        await made.tools.session_interrupt(workspace)
+        with anyio.fail_after(10):
+            await turn.wait()
+        assert turn.state == 'succeeded'
+
+
 def destroy_question(workspace: str) -> dict[str, object]:
     return {
         'questions': [
