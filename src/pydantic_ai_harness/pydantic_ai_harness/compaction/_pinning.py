@@ -165,9 +165,9 @@ def collect_pinned_pairs(messages: Sequence[ModelMessage]) -> list[ToolPair]:
 
 
 def _bucket_key(value: object) -> bytes | None:
-    """Hashable serialization key for *value*, or `None` when it holds non-JSON data."""
+    """Hashable serialization key for *value*, naming non-JSON data only by type; `None` if it still can't serialize."""
     try:
-        return to_json(value)
+        return to_json(value, fallback=lambda item: type(item).__qualname__)
     except PydanticSerializationError:
         return None
 
@@ -337,5 +337,19 @@ def reinject_pinned(
         result.insert(text_index, ModelRequest(parts=missing_parts))
         pair_index += 1
     if missing_pairs:
+        pair_index = _split_off_system_prompts(result, pair_index)
         result[pair_index:pair_index] = _pair_messages(original, missing_pairs)
     return result
+
+
+def _split_off_system_prompts(messages: list[ModelMessage], index: int) -> int:
+    """Split the standing system prompt off the request at *index*, so pairs inserted there follow it; the new index."""
+    message = messages[index] if index < len(messages) else None
+    if not isinstance(message, ModelRequest):
+        return index
+    count = next((i for i, part in enumerate(message.parts) if not isinstance(part, SystemPromptPart)), 0)
+    if count == 0:
+        return index
+    system = ModelRequest(parts=message.parts[:count], timestamp=message.timestamp, run_id=message.run_id)
+    messages[index : index + 1] = [system, replace(message, parts=message.parts[count:])]
+    return index + 1

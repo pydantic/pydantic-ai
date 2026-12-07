@@ -294,6 +294,25 @@ class TestPinToolCall:
             _user('latest'),
         ]
 
+    def test_reinjected_pair_follows_the_standing_system_prompt(self) -> None:
+        call, ret = pin_tool_call(
+            ToolCallPart('read', {}, tool_call_id='c1'), ToolReturnPart('read', 'body', tool_call_id='c1')
+        )
+        response = ModelResponse(parts=[call], timestamp=_T1)
+        request = ModelRequest(parts=[ret], timestamp=_T1)
+        system = SystemPromptPart('Be terse.', timestamp=_T1)
+        latest = UserPromptPart('latest', timestamp=_T1)
+        restored = reinject_pinned(
+            [_user('start'), response, request, ModelRequest(parts=[system, latest])],
+            [ModelRequest(parts=[system, latest])],
+        )
+        assert restored == [
+            ModelRequest(parts=[system]),
+            replace(response, usage=RequestUsage()),
+            request,
+            ModelRequest(parts=[latest]),
+        ]
+
     async def test_concurrent_calls_both_pinned_stay_grouped_in_call_order(self) -> None:
         call_a, ret_a = pin_tool_call(
             ToolCallPart('read_a', {'p': 'a'}, tool_call_id='ca'),
