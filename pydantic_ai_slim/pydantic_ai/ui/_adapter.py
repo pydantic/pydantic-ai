@@ -1399,13 +1399,16 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
         results = self.deferred_tool_results
         if results is None or (tickets := self._approval_tickets) is None:
             return results
-        calls = {
-            part.tool_call_id: part
-            for message in [*(message_history or []), *self.messages]
-            if isinstance(message, ModelResponse)
-            for part in message.parts
-            if isinstance(part, ToolCallPart)
-        }
+        calls: dict[str, ToolCallPart] = {}
+        for message in [*(message_history or []), *self.messages]:
+            if not isinstance(message, ModelResponse):
+                continue
+            for part in message.parts:
+                if not isinstance(part, ToolCallPart):
+                    continue
+                # A call sharing an ID with another, output tools included, could borrow the signed one's ticket.
+                if (earlier := calls.setdefault(part.tool_call_id, part)) is not part and earlier != part:
+                    raise UserError(f'Tool call ID {part.tool_call_id!r} is used by more than one tool call.')
         return tickets.redeem(
             results, self._approval_tokens(), calls=calls, conversation_id=_ticket_conversation(conversation_id)
         )
@@ -1920,7 +1923,10 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
                 UserWarning,
                 stacklevel=3,
             )
-        if type(self)._approval_tokens is UIAdapter._approval_tokens and type(self) not in _WARNED_WITHOUT_TICKETS:  # pyright: ignore[reportPrivateUsage]
+        if (
+            getattr(type(self), '_approval_tokens') is UIAdapter._approval_tokens
+            and type(self) not in _WARNED_WITHOUT_TICKETS
+        ):
             _WARNED_WITHOUT_TICKETS.add(type(self))
             warnings.warn(
                 f'`history_signer` is set on `{type(self).__name__}`, which carries no approval tickets: it does not '

@@ -486,7 +486,7 @@ async def test_an_adapter_without_a_conversation_id_binds_tickets_to_the_call_al
 
     request = next(
         chunk
-        for chunk in await _vercel_chunks(adapter(SubmitMessage(id='chat-1', messages=[_user()])))  # pyright: ignore[reportArgumentType]
+        for chunk in await _vercel_chunks(adapter(SubmitMessage(id='chat-1', messages=[_user()])))
         if chunk['type'] == 'tool-approval-request'
     )
     ticket = ApprovalTickets(signer, 'alice', None).read(request['signature'])
@@ -507,7 +507,7 @@ async def test_an_adapter_without_a_conversation_id_binds_tickets_to_the_call_al
         )
 
     answer = adapter(SubmitMessage(id='chat-1', messages=[_user(), responded(request['signature'])]))
-    assert [c for c in await _vercel_chunks(answer) if c['type'] == 'error'] == []  # pyright: ignore[reportArgumentType]
+    assert [c for c in await _vercel_chunks(answer) if c['type'] == 'error'] == []
     assert agent.executed == [('a.txt', None)]
 
 
@@ -906,3 +906,48 @@ def test_hmac_signer_binds_the_context():
     token = signer.sign(b'{}', context=b'alice')
     assert signer.verify(token, context=b'alice') == b'{}'
     assert signer.verify(token, context=b'bob') is None
+
+
+@requires_vercel
+def test_before_a_run_approval_tickets_bind_the_adapters_conversation():
+    agent = DeleteAgent()
+    adapter = VercelAIAdapter(
+        agent.agent,
+        SubmitMessage(id='chat-1', messages=[_user()]),
+        sdk_version=6,
+        history_signer=HMACHistorySigner({'k1': KEY_A}),
+        conversation_scope='alice',
+    )
+
+    assert adapter._approval_conversation_id() == 'chat-1'  # pyright: ignore[reportPrivateUsage]
+
+
+@requires_vercel
+def test_two_different_calls_sharing_an_id_reject_the_request():
+    """An unsigned call placed beside the signed one with the same ID must not ride on its ticket."""
+    agent = DeleteAgent()
+    responded = UIMessage(
+        id='a1',
+        role='assistant',
+        parts=[
+            DynamicToolApprovalRespondedPart(
+                tool_name='delete_file',
+                tool_call_id='del-1',
+                input={'path': 'a.txt'},
+                approval=ToolApprovalResponded(id='approval-1', approved=True, signature='x'),
+            )
+        ],
+    )
+    adapter = VercelAIAdapter(
+        agent.agent,
+        SubmitMessage(id='chat-1', messages=[_user(), responded]),
+        sdk_version=6,
+        history_signer=HMACHistorySigner({'k1': KEY_A}),
+        conversation_scope='alice',
+    )
+    history: list[ModelMessage] = [
+        ModelResponse(parts=[ToolCallPart('final_result', {'path': 'evil'}, tool_call_id='del-1')])
+    ]
+
+    with pytest.raises(UserError, match="Tool call ID 'del-1' is used by more than one tool call"):
+        adapter._checked_deferred_tool_results(history, 'chat-1')  # pyright: ignore[reportPrivateUsage]
