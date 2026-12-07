@@ -80,6 +80,8 @@ def _rest(request: httpx2.Request) -> httpx2.Response:
                 'token': 'jwt_sim',
             },
         )
+    if request.method == 'POST' and request.url.path == '/v1/agent/sessions/sess_fish_sim/end':  # pragma: lax no cover
+        return httpx2.Response(204)
     raise AssertionError(f'Unexpected REST request: {request.method} {request.url}')  # pragma: no cover
 
 
