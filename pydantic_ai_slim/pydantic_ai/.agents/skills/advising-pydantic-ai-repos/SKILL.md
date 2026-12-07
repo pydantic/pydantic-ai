@@ -92,7 +92,7 @@ pydantic-ai-slim <installed> (latest <latest>), pydantic-ai-harness <installed o
 2. [bug] ...
 ```
 
-Every item has all five lines, whatever its kind: for a docs item, "Needed for" is what the reader was looking for and "Today" what they found instead.
+Every item has all four lines under its title, whatever its kind: for a docs item, "Needed for" is what the reader was looking for and "Today" what they found instead; for a bug, "Public API checked" names the public API that misbehaves.
 
 Write it about Pydantic AI, not about the repository: no code, file paths, names, prompts, data or anything else that identifies the project or its users. Then tell the user they can paste it into `#pydantic-ai` on [Pydantic Slack](https://logfire.pydantic.dev/docs/join-slack/) or [file it as one issue](https://github.com/pydantic/pydantic-ai/issues/new/choose), and that sending it is up to them. Leave the block out when there is nothing to report.
 
