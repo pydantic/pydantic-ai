@@ -229,7 +229,7 @@ inside tool results aren't the user's, so include your own), `instructions`, `br
 `keep_messages=0` still keeps the newest message, the request being answered, alongside the summary.
 Failure depends on the reason. A `'manual'` compaction (`compact=`, `compact_history()`, `compact_now()`)
 raises a failed summary (`UnexpectedModelBehavior`, `ModelAPIError`, `FallbackExceptionGroup`) and
-applies a summary that isn't smaller. Any other reason returns `None`, leaving the request to the next
+applies a summary that isn't smaller. Any other reason, `'model_requested'` included, returns `None`, leaving the request to the next
 handler (or uncompacted), with `compaction.skipped='summary_failed'` (plus `error.type`) or
 `'not_smaller'` on a `compact_messages` span. Usage limits and programming errors always propagate.
 On a `'threshold'` compaction it also declines (`compaction.skipped='request_limit'`) when its summary
@@ -271,7 +271,8 @@ leaves it to the next, and one raising a `fallback_on` exception falls back; the
 if all fail. It reports the winning strategy's handler id. Experimental `background_start` (such as
 `0.85`) runs the first strategy early in a background task once the context passes that fraction of
 `max_tokens`/`max_fraction`, and uses its held result when compaction is requested, falling back to
-the chain when it is stale or failed. `max_tokens`/`max_fraction`/`context_window`/`fallback_context_window`
+the chain when it is stale or failed. The background run uses reason `'threshold'` (the request-limit decline
+applies); a stale result's tokens still count in the run that took it. `max_tokens`/`max_fraction`/`context_window`/`fallback_context_window`
 only size `background_start` and never trigger; set without `background_start` they raise `TypeError`.
 Not supported under durable execution. The task can outlive a run, so call `discard_background_compaction()`
 when a conversation ends and `await compaction.aclose()` when done with the instance;
@@ -308,7 +309,8 @@ Adds a `compact_context(focus=None)` tool whose accepted call runs
 `ctx.request_compaction(reason='model_requested', focus=focus)`, so the agent's own compaction
 handlers compact before the run's next model request (the span's `compaction.reason`). It compacts
 nothing itself: register a strategy next to it. `strategy=` and its durable `compact` operation were
-removed (passing a strategy raises `TypeError`); under durable execution the compaction is the run's
+removed (passing a strategy raises `TypeError`). The tool answers that compaction is scheduled even when no
+capability can compact; core then drops the request with a `UserWarning`. Under durable execution the compaction is the run's
 own durable compaction step. Below `min_tokens`, after `max_per_run` accepted requests, or with one
 already scheduled, the tool return says why nothing happens. A request made while another is pending
 merges into it, keeping the model's reason and focus.
@@ -347,7 +349,7 @@ zero-LLM. Clears the history in one step down to the first user request, a notic
 `WorkLog`'s handle and its search and read tools, pins, loaded-capability records, what the user
 wrote in each later turn (all in one request), and the newest `keep_messages` messages. The model reads earlier tool results
 back from the work log. Its `max_messages` trigger was removed: pair it with `CompactionThreshold`. Except on a
-`'manual'` compaction, it declines (returns `None`) until the model has added a response since the last
+`'manual'` compaction (`'model_requested'` included), it declines (returns `None`) until the model has added a response since the last
 reset, so it never resets twice in a row. Pass the `WorkLog` instance that is on the agent: registered on the agent, a run raises
 `UserError` at its start when the agent registers a different one (or none) under that `WorkLog`'s id.
 `notice=` takes a
@@ -456,9 +458,12 @@ compacted history, through a `CompactionEndEvent` listener that makes the run st
   prompt, so it never starts a user turn; find receipts by that type.
 - To compact between runs (a `/compact` command), prefer `await agent.compact_history(messages, focus=...)`
   on your own agent (or `compact=True` on the next run), which uses its capabilities and returns the
-  record. `await compact_now(strategy, messages, *, model, focus=None, deps=None, usage=None, conversation_id=None)`
+  record. `await compact_now(strategy, messages, *, model, focus=None, deps=None, usage=None, conversation_id=None, tracer=None)`
   is a thin wrapper over `Agent(model, capabilities=[strategy]).compact_history(messages, reason='manual')`;
-  it returns `messages` itself when nothing compacted.
+  it returns `messages` itself when nothing compacted. `tracer=` records the strategy's `compact_messages`
+  span on that tracer; `tokenizer=` is deprecated and ignored (set it on the strategy).
+- `CompactionStrategy` and `SupportsFocus` were removed: implement `compact_history(ctx, request)` and read
+  `request.focus`. Importing either raises `ImportError` saying so.
 
 Every rewrite (clear, prune, dedupe, clamp, summarize) busts the provider prompt cache from the edit
 point onward.
