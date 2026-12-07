@@ -576,7 +576,10 @@ async def test_counts_a_summary_compaction_listed_after_it_spent():
 
     agent = Agent(
         FunctionModel(respond),
-        capabilities=[WrapUpAtLimits(), SummarizingCompaction(model=FunctionModel(summarize), max_messages=2, keep_tokens=0)],
+        capabilities=[
+            WrapUpAtLimits(),
+            SummarizingCompaction(model=FunctionModel(summarize), max_messages=2, keep_tokens=0),
+        ],
     )
 
     @agent.tool_plain

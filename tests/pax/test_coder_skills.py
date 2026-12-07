@@ -485,9 +485,7 @@ class TestSkillCatalog:
         seen = await run_once(loaded, project)
 
         # A `Skills` that found nothing stays bound, so a skill added mid-session reaches the next turn's catalog.
-        assert bound_types(loaded) == (
-            [Coder, WarnOnCacheBusts] if settings else [Coder, WarnOnCacheBusts, Skills]
-        )
+        assert bound_types(loaded) == ([Coder, WarnOnCacheBusts] if settings else [Coder, WarnOnCacheBusts, Skills])
         assert list(loaded.commands) == []
         assert 'load_capability' not in seen.tools
         assert 'deferred' not in seen.instructions
