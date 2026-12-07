@@ -160,6 +160,8 @@ When the stored response is in the `message_history`, only the messages after it
 
 With history a client holds, also pass a `history_digest_key`: without one, the client can compute a matching digest itself (see [loading untrusted history](../message-history.md#loading-untrusted-history)).
 
+The digest is only checked when the matching response is in the `message_history`. A client can leave it out, and the ID is then sent as given, so with history a client holds, omit `xai_previous_response_id` when the response it names isn't in the sanitized history, or when your application has invalidated the provider's stored context.
+
 Every model continuing the same conversations needs the same `history_digest_key`, including workers under [durable execution](../durable_execution/overview.md); a response recorded with a different key, or none, is resent rather than continued from.
 
 ## SDK retries {#sdk-retries}
