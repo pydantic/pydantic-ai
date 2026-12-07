@@ -2649,7 +2649,7 @@ class TestInjection:
         assert '[memory is empty]' in sent
         assert sent.index('- likes tea') < sent.index('[memory is empty]')
 
-    async def test_emptied_memory_is_recorded_after_a_summary_kept_its_snapshot(self) -> None:
+    async def test_emptied_memory_is_recorded_after_a_summary_replaced_its_snapshot(self) -> None:
         store = InMemoryMemoryStore()
         mutation = await _seed(store, 'main/MEMORY.md', '- likes tea')
         summarizer = SummarizingCompaction(model=TestModel(custom_output_text='The user likes tea.'), keep_messages=1)
@@ -2662,9 +2662,10 @@ class TestInjection:
 
         second = await agent.run('second', message_history=first.all_messages())
 
-        # The summary keeps the snapshot that says the user likes tea, as a pin, so the empty one follows it.
+        # The summary still says the user likes tea, so the empty snapshot is needed; it supersedes the one before it,
+        # so only it is kept.
         contexts = _memory_contexts(second.all_messages())
-        assert any('- likes tea' in context for context in contexts)
+        assert not any('- likes tea' in context for context in contexts)
         assert contexts[-1] == '<memory>[memory is empty]</memory>'
 
     async def test_deferred_approval_resume_restores_a_snapshot_compaction_drops(self) -> None:

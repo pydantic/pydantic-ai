@@ -19,6 +19,7 @@ from pydantic_ai.messages import (
     ModelMessage,
     ModelRequest,
     ModelResponse,
+    ModelSource,
     SystemPromptPart,
     TextPart,
     ToolCallPart,
@@ -46,6 +47,7 @@ from pydantic_ai_harness.compaction import (
 )
 from pydantic_ai_harness.compaction._fallback_window import FallbackWindowThreshold
 from pydantic_ai_harness.compaction._summarizing_compaction import DEFAULT_INCREMENTAL_INSTRUCTION
+from pydantic_ai_harness.memory import MemorySnapshotPart
 from pydantic_ai_harness.work_log import InMemoryWorkLogStore, WorkLog
 
 
@@ -292,6 +294,51 @@ class TestProviderCompactionInTheTail:
         latest = next(m for m in reversed(result.all_messages()) if isinstance(m, ModelResponse))
         assert latest.workspace_ref == ref
 
+
+def _snapshot(content: str, scope: str = 's') -> ModelRequest:
+    return ModelRequest(
+        parts=[
+            MemorySnapshotPart(content=content, source=ModelSource('agent'), scope_hash=scope, memory_id=''),
+            UserPromptPart('go on'),
+        ]
+    )
+
+
+class TestMemorySnapshots:
+    @pytest.mark.parametrize('handler', ['sliding_window', 'summarizing'])
+    async def test_only_the_latest_snapshot_of_each_scope_is_kept(self, handler: str) -> None:
+        """An earlier snapshot of a scope is superseded by a later one, an empty one included.
+
+        One before a provider's compaction is no longer seen by the model, nor read by `Memory`, so it isn't carried.
+        """
+        history = [
+            _snapshot('from before', scope='before'),
+            ModelResponse(parts=[CompactionPart(content=None, provider_name='anthropic'), TextPart('ok')]),
+            _snapshot('likes tea'),
+            _reply('ok'),
+            _snapshot('works on X', scope='other'),
+            _reply('ok'),
+            _snapshot(''),
+            *_tool_turns(3)[1:],
+        ]
+        strategy: AbstractCapability[None] = (
+            SlidingWindowCompaction(keep_messages=1)
+            if handler == 'sliding_window'
+            else SummarizingCompaction(_summarizer(), keep_messages=1)
+        )
+        result = await Agent(TestModel(), capabilities=[strategy]).compact_history(history)
+        [record] = result.compactions
+        assert record.handler == handler
+        kept = [
+            (part.scope_hash, part.content)
+            for message in result.all_messages()
+            for part in message.parts
+            if isinstance(part, MemorySnapshotPart)
+        ]
+        assert kept == [('other', 'works on X'), ('s', '')]
+
+
+class TestSummaryUsage:
     async def test_summary_requests_count_as_run_requests_and_their_tokens_as_compaction_usage(self) -> None:
         summaries: list[str] = []
         agent = Agent(

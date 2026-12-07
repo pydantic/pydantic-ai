@@ -22,6 +22,7 @@ from pydantic_ai.messages import (
     SystemPromptPart,
     TextContent,
     UserPromptPart,
+    post_compaction_window,
 )
 from pydantic_ai_harness._provenance import harness_origin
 from pydantic_ai_harness.memory._capability import MemorySnapshotPart
@@ -70,12 +71,26 @@ def is_pinned(part: object) -> bool:
 
 
 def collect_pinned(messages: Sequence[ModelMessage]) -> list[ModelRequestPart]:
-    """Return every pinned part found across *messages*, in order."""
-    out: list[ModelRequestPart] = []
-    for message in messages:
-        if isinstance(message, ModelRequest):
-            out.extend(part for part in message.parts if is_pinned(part))
-    return out
+    """Return every pinned part found across *messages*, in order.
+
+    Of the `Memory` snapshots, only the latest of each scope and capability since the latest compaction, the one
+    `Memory` reads its memory from: it supersedes the earlier ones, an empty one included, and one before a
+    compaction is no longer seen by the model.
+    """
+    parts = [
+        part for message in messages if isinstance(message, ModelRequest) for part in message.parts if is_pinned(part)
+    ]
+    window = {id(part) for message in post_compaction_window(messages) for part in message.parts}
+    latest = {
+        (part.scope_hash, part.memory_id): part
+        for part in parts
+        if isinstance(part, MemorySnapshotPart) and id(part) in window
+    }
+    return [
+        part
+        for part in parts
+        if not isinstance(part, MemorySnapshotPart) or latest.get((part.scope_hash, part.memory_id)) is part
+    ]
 
 
 def _leading_context_len(messages: Sequence[ModelMessage]) -> int:
