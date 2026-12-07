@@ -122,20 +122,14 @@ def unbounded_replay_engine(ctx: RunContext[object]) -> DurabilityEngineSpec | N
         # The optional extra isn't in use, so this can't be Azure Durable Task.
         return None
     azure_spec: DurabilityEngineSpec = azure.AzureDurableTaskDurability.engine_spec
-    in_azure_capability = any(
+    # The active orchestration loop is authoritative; the capability check covers code it hasn't entered yet.
+    in_azure = in_durable_task_orchestration() or any(
         isinstance(capability, BaseDurabilityCapability)
         and capability.in_durable_context
         and capability.engine_spec is azure_spec
         for capability in ctx.capabilities.values()
     )
-    if in_azure_capability:
-        return azure_spec
-    # An agent with no durability capability of its own, such as one an inline tool runs.
-    has_other_engine = any(
-        isinstance(capability, BaseDurabilityCapability) and capability.in_durable_context
-        for capability in ctx.capabilities.values()
-    )
-    return azure_spec if not has_other_engine and in_durable_task_orchestration() else None
+    return azure_spec if in_azure else None
 
 
 def replay_safe_limits(configured: ResourceLimits, *, replayed: bool) -> ResourceLimits:
