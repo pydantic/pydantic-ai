@@ -479,9 +479,10 @@ pointing the store at an existing database:
   operation, not at construction.
 - Processes starting together serialize schema creation rather than colliding in
   the catalog.
-- `table` must match `[a-z_][a-z0-9_]*` and be at most 40 characters (lowercase
-  only, to avoid PostgreSQL identifier folding and stay within the 63-byte
-  identifier limit). Anything else raises `ValueError` at construction.
+- `table` must match `[a-z_][a-z0-9_]*` and be at most 40 characters, so derived
+  names fit PostgreSQL's 63-byte identifier limit; lowercase only, since
+  PostgreSQL folds unquoted identifiers. Anything else raises `ValueError` at
+  construction.
 - There is no migration: an existing same-named table with a different layout is
   left as is, and fails on the first statement that references a missing column.
 

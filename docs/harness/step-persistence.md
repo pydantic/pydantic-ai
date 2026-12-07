@@ -358,7 +358,7 @@ Each store instance creates its tables and indexes with `CREATE ... IF NOT EXIST
 
 - Schema creation is skipped when all of the store's tables already exist, so only the initial creator needs `CREATE` on the schema. After that, a role with `SELECT`, `INSERT`, `UPDATE`, and `DELETE` on the tables is enough, plus `SELECT` and `INSERT` on `{table}_media` unless you pass `media_store=None`. A role without `CREATE` on a database missing a table fails on the first operation, not at construction.
 - Processes starting together serialize schema creation rather than colliding in the catalog.
-- `table` must match `[a-z_][a-z0-9_]*` and be at most 40 characters (lowercase only, to avoid PostgreSQL identifier folding and stay within the 63-byte identifier limit). Anything else raises `ValueError` at construction.
+- `table` must match `[a-z_][a-z0-9_]*` and be at most 40 characters, so derived names fit PostgreSQL's 63-byte identifier limit; lowercase only, since PostgreSQL folds unquoted identifiers. Anything else raises `ValueError` at construction.
 - There is no migration: an existing same-named table with a different layout is left as is, and fails on the first statement that references a missing column.
 
 `PostgresStepStore` takes the driver-neutral `PostgresPool` protocol (exported from `pydantic_ai_harness.media`), so you install and manage a driver yourself, for example:
