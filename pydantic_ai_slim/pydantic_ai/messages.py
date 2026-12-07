@@ -7291,7 +7291,7 @@ def sanitize_messages(
             Use this for human-in-the-loop resumption when matching tool results are being submitted
             with the same request.
     """
-    if max_authority not in (None, 'operator', 'user'):  # pyright: ignore[reportUnnecessaryContains]
+    if max_authority not in (None, 'operator', 'user'):
         raise UserError(
             f"`max_authority` is 'operator' or 'user', not {max_authority!r}: a `'none'` ceiling isn't offered yet."
         )

@@ -95,7 +95,10 @@ from pydantic_ai.models import (
     _request_scoped_tail_texts,  # pyright: ignore[reportPrivateUsage]
 )
 from pydantic_ai.models.function import AgentInfo, FunctionModel
-from pydantic_ai.models.instrumented import InstrumentationSettings, _otel_message_role  # pyright: ignore[reportPrivateUsage]
+from pydantic_ai.models.instrumented import (  # pyright: ignore[reportPrivateUsage]
+    InstrumentationSettings,
+    _otel_message_role,
+)
 from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import ToolDefinition
@@ -2605,8 +2608,8 @@ _CAPABILITY_PARTS_DROPPED = (
 )
 
 
-@pytest.mark.parametrize('max_authority', ['operator', 'user', 'none'])
-def test_sanitize_drops_capability_parts(max_authority: Authority) -> None:
+@pytest.mark.parametrize('max_authority', ['operator', 'user'])
+def test_sanitize_drops_capability_parts(max_authority: Literal['operator', 'user']) -> None:
     """Whatever the ceiling: a capability part never comes from a client, even when it's the highest authority."""
     messages: list[ModelMessage] = [ModelRequest(parts=[UserPromptPart('Hi'), nudge()])]
     with pytest.warns(UserWarning) as caught:

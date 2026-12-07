@@ -553,7 +553,7 @@ def test_sanitize_messages_fact_strips_do_not_depend_on_the_ceiling(max_authorit
         for sentinel in sentinels:
             with warnings.catch_warnings():
                 warnings.simplefilter('ignore')
-                options = {**sentinel.options}
+                options: SanitizeOptions = {**sentinel.options}
                 options.pop('max_authority', None)
                 sanitized = (
                     sanitize_messages(sentinel.before, **options, max_authority='user')
@@ -1802,7 +1802,7 @@ def test_sanitize_messages_rejects_a_ceiling_that_the_deprecated_option_contradi
     messages: list[ModelMessage] = [ModelRequest(parts=[SystemPromptPart('Be terse'), UserPromptPart('hi')])]
 
     with pytest.raises(UserError, match='not both'):
-        sanitize_messages(messages, max_authority='user', strip_system_prompts=False)  # pyright: ignore[reportDeprecated]
+        sanitize_messages(messages, max_authority='user', strip_system_prompts=False)
 
 
 def test_sanitize_messages_operator_ceiling_is_what_the_deprecated_false_kept():
@@ -1820,7 +1820,7 @@ def test_sanitize_messages_operator_ceiling_is_what_the_deprecated_false_kept():
     ]
 
     with pytest.warns(PydanticAIDeprecationWarning, match='`strip_system_prompts` is deprecated'):
-        legacy = sanitize_messages(messages, strip_system_prompts=False)  # pyright: ignore[reportDeprecated]
+        legacy = sanitize_messages(messages, strip_system_prompts=False)
 
     assert sanitize_messages(messages, max_authority='operator') == legacy == messages
 
