@@ -97,16 +97,17 @@ print(result.output)
 ```
 
 Each `browse_web` call runs the sub-agent's loop to completion in a browser
-session and returns its final text. When the sub-agent stops without finishing
-(for example, after repeated failures) or reports failure, the tool labels the
-result as incomplete.
+session and returns its final text. If the sub-agent stops without a final
+result (for example, after repeated failures), the tool reports that and
+includes the step errors. If the sub-agent reports failure, the tool labels its
+final result as incomplete.
 
 ## The sub-agent's model
 
 Pass the sub-agent's model as a Pydantic AI model or model name string, using
 the same configuration as your host agent. The capability wraps it in
 `PydanticAIChatModel`, an implementation of browser-use's chat-model protocol
-on top of a Pydantic AI model. Using a Pydantic AI model provides:
+on top of a Pydantic AI model. Wrapping a Pydantic AI model provides:
 
 - **One provider setup** for host and sub-agent (keys, gateways, base URLs).
 - **Structured output via Pydantic AI's tool calling**, with validation
@@ -134,12 +135,11 @@ content leaves your own provider stack.
 Two options affect cost:
 
 - `use_vision` (default `True`) sends a screenshot with every step, which
-  improves performance on visual layouts but adds image tokens to each model
+  helps the sub-agent on visual layouts but adds image tokens to each model
   call. Use `'auto'` to follow the model's declared vision support, or `False`
   for text-heavy tasks on a budget.
 - browser-use runs a **judge** model call at the end of each task by default to
-  evaluate the result. Disable it with
-  `BrowserAgentSettings(use_judge=False)`.
+  evaluate the result. Disable it with `BrowserAgentSettings(use_judge=False)`.
 
 Every browser model call backed by a Pydantic AI model (the host run's model,
 a Pydantic AI model or model name passed as `llm`, and any `*_llm` in
@@ -183,8 +183,8 @@ the same inputs as `llm`. See `BrowserAgentSettings` for the full list.
 
 Set `output_schema` to a Pydantic model class and the sub-agent is asked to
 produce its final result in that shape (browser-use's `output_model_schema`).
-The tool returns the validated result as JSON; a final result that does
-not parse is returned to the host model as a retry prompt instead of malformed
+The tool returns the validated result as JSON; a final result that fails
+validation is returned to the host model as a retry prompt instead of malformed
 output:
 
 ```python
@@ -201,8 +201,8 @@ class Product(BaseModel):
 BrowserUse(output_schema=Product)
 ```
 
-When the sub-agent reports failure, browser-use still parses the final result
-and the tool returns the JSON labelled as incomplete.
+If the sub-agent reports failure, the tool still returns the parsed JSON,
+labelled as incomplete.
 
 ## Secrets
 
@@ -258,12 +258,13 @@ domain, so add `allowed_domains` to bound where such a request can go.
   [Session reuse](#session-reuse) for the shared alternative, which serializes
   calls on one browser.
 - **Domain allowlist.** `allowed_domains` is enforced by browser-use's
-  `BrowserProfile`: navigation outside the list is blocked inside the
-  sub-agent, not just discouraged in the prompt. Glob patterns like
+  `BrowserProfile`, blocking navigation outside the list inside the sub-agent
+  rather than relying on prompt instructions. Glob patterns like
   `'*.example.com'` work for navigation, but not with flat `sensitive_data`.
-  Entries are normalized so bare scheme-qualified hosts (such as
-  `'https://example.com'`) cannot prefix-match other domains, and `file://`
-  remains blocked (see **File actions**).
+  Host-only entries match `http` and `https` only (so an allowlist cannot
+  re-admit `file://`; see **File actions**), and scheme-qualified hosts such as
+  `'https://example.com'` do not match longer hostnames that start with them,
+  such as `https://example.com.attacker.test`.
 - **Private networks.** `block_ip_addresses=True` by default blocks direct IP
   addresses and common localhost hostnames, including when a profile has an
   allowlist. Names that resolve to loopback without being spelled `localhost`
@@ -277,19 +278,17 @@ domain, so add `allowed_domains` to bound where such a request can go.
   inside it. Non-empty custom `guidance` retains this rule automatically;
   `guidance=''` is the explicit opt-out.
 - **File actions.** The default factory disables browser-use's `read_file` and
-  `upload_file` actions, and every session blocks `file://` navigation in any
-  letter case or spelling Chromium accepts. Host-only `allowed_domains` entries
-  are qualified to `http`/`https` so an allowlist cannot re-admit `file://`,
-  and allowlists permitting only `file://` URLs are rejected. Downloaded PDFs
-  stay out of browser-use's PDF parser, and uploads need an
-  application-specific approval or destination policy. A custom factory that
-  re-enables either action needs to provide those controls.
+  `upload_file` actions, and every session prohibits `file://` navigation
+  regardless of allowlist configuration (an allowlist permitting only `file://`
+  URLs is rejected). Downloaded PDFs stay out of browser-use's PDF parser, and
+  uploads need an application-specific approval or destination policy. A custom
+  factory that re-enables either action must provide those controls.
 - **Full browser control.** `browser_profile` accepts a complete browser-use
   `BrowserProfile` for everything the convenience fields do not cover: proxy,
   a persistent `user_data_dir` (staying logged in across calls),
   `storage_state` cookies, viewport size, `prohibited_domains`, a specific
   Chromium binary, and so on. The capability's `headless` (default `None`,
-  running headless unless the profile sets it), `allowed_domains`,
+  running headless unless `browser_profile` sets otherwise), `allowed_domains`,
   `block_ip_addresses`, and `cdp_url` override the profile when set, like
   directly passed fields on a hand-built `BrowserSession`.
 - **Step budget.** `max_steps` (default 50) caps the sub-agent's loop; each
@@ -317,12 +316,15 @@ domain, so add `allowed_domains` to bound where such a request can go.
 `session_scope` controls how long a browser lives:
 
 - `'call'` (the default): every `browse_web` call gets a fresh session, killed
-  when the call ends when cleanup succeeds. No browser state carries over.
+  when the call ends when cleanup succeeds. No browser state carries over, and
+  batched calls run concurrently.
 - `'agent'`: one session is kept alive and reused across calls; tabs,
-  logins, and page state carry over, and calls are serialized on the shared
-  browser. Close it with `aclose()`, or use the capability as an async context
-  manager. Closing is final: a `browse_web` after `aclose()` raises rather than
-  starting a browser that nothing is left to close.
+  logins, and page state carry over, and `browse_web` is registered as a
+  [sequential tool](../tools-advanced.md#parallel-tool-calls-concurrency) so
+  calls run on the shared browser in the order the model emitted them. Close it
+  with `aclose()`, or use the capability as an async context manager. Closing is
+  final: a `browse_web` after `aclose()` raises rather than starting a browser
+  that nothing is left to close.
 
 ```python
 from pydantic_ai import Agent
@@ -348,6 +350,9 @@ activity, process, or replay boundary. If composing this capability with
 durable execution, use the default `'call'` scope so each tool invocation owns
 its browser, and validate that composition for the durability integration you
 use; the capability does not currently include durability integration tests.
+
+The `browse_web` toolset's `id` is the capability's `id`, or `'browser_use'` when that is unset. A durable
+engine such as Temporal names the toolset's activities after it.
 
 ## Instructions
 
@@ -399,8 +404,9 @@ existing factories: unpack what you forward, ignore the rest (the default
 factory, `default_browser_agent`, forwards all of `settings`). The factory
 must not start or stop the session itself; the tool owns the session
 lifecycle. `request.sensitive_data` arrives with flat values keyed by the
-allowlist entries; forward `request.settings.tools` as shown above, or exclude
-`evaluate` yourself when building custom `Tools` with `sensitive_data`.
+allowlist entries; when it is set, `request.settings.tools` arrives without
+browser-use's `evaluate` action, so forward it as shown above. A factory that
+builds its own `Tools` must exclude `evaluate` itself.
 
 ## BrowserUse vs PlaywrightBrowser
 
@@ -415,7 +421,7 @@ An agent gets one of the two, so the choice is made up front:
 | Best for | known, repeatable flows | fuzzy goals on unknown or changing pages |
 
 If your flow is fully known, `PlaywrightBrowser` is cheaper and more
-predictable. Reach for `BrowserUse` when the task needs judgement about pages
+predictable. Use `BrowserUse` when the task needs judgement about pages
 you have not seen.
 
 ## Agent spec (YAML/JSON)
@@ -445,7 +451,6 @@ The `llm`, `browser_profile`, `output_schema`, `agent_settings`, and
 `browser_agent` fields are not spec-serializable; spec-loaded instances run the
 sub-agent on the host run's model, with default browser and agent configuration,
 prose output, and the default agent factory.
-
 
 ## Further reading
 

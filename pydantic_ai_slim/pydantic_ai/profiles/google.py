@@ -47,6 +47,8 @@ _INTERACTIONS_TOOL_RETURN_MIME_TYPES: tuple[tuple[str, tuple[str, ...]], ...] = 
     # Verified live 2026-11-18 on the Gemini API: PDF, MP3 and MP4 `function_result` items are read natively.
     ('gemini-4-carbon', _INTERACTIONS_NATIVE_TOOL_RETURN_MIME_TYPES),
     ('gemini-4-hydrogen', _INTERACTIONS_NATIVE_TOOL_RETURN_MIME_TYPES),
+    # Verified live 2026-11-27 on the Gemini API: MP3 and MP4 `function_result` items are read natively.
+    ('gemini-4-neon', _INTERACTIONS_NATIVE_TOOL_RETURN_MIME_TYPES),
 )
 
 _SCHEMA_VALUED_KEYWORDS = frozenset({'items', 'additionalProperties'})
@@ -282,6 +284,14 @@ _MODEL_THINKING_LEVELS: tuple[tuple[str, frozenset[GoogleThinkingLevel]], ...] =
     # https://ai.google.dev/gemini-api/docs/thinking#thinking-levels
     # https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/thinking
     ('gemini-4-hydrogen', frozenset(('LOW', 'MEDIUM', 'HIGH', 'XHIGH'))),
+    # Both APIs reject `MINIMAL` and accept `LOW` through `XHIGH`: the Gemini API 400s `Thinking level MINIMAL is not
+    # supported for this model` (verified live 2026-11-18 on GenerateContent and 2026-11-19 on `/interactions`), and
+    # Vertex 400s `Thinking level is unsupported: THINKING_LEVEL_MINIMAL` (verified live 2026-11-27 through the
+    # Gateway's Google Cloud route, which accepted `LOW` and `XHIGH`). Both thinking tables list `low`, `medium`,
+    # `high` and `xhigh` for Gemini 4 Neon:
+    # https://ai.google.dev/gemini-api/docs/thinking#thinking-levels
+    # https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/thinking
+    ('gemini-4-neon', frozenset(('LOW', 'MEDIUM', 'HIGH', 'XHIGH'))),
     # Verified live 2026-11-15 against the Gemini API on `gemma-4-31b-it` and `gemma-4-26b-a4b-it`: `MINIMAL` and
     # `HIGH` are accepted, `LOW`, `MEDIUM` and `XHIGH` return 400 `Thinking level is not supported for this model`.
     ('gemma-4', frozenset(('MINIMAL', 'HIGH'))),

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import base64
-from collections.abc import AsyncGenerator, Generator, Mapping
+from collections.abc import AsyncGenerator, Generator, Mapping, Sequence
 from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass, field, replace
 from functools import cached_property
@@ -16,6 +16,8 @@ from pydantic import ConfigDict, JsonValue, TypeAdapter
 from typing_extensions import TypedDict
 
 from ... import _model_errors, _utils
+from ..._file_input import files_outside_media_types
+from ..._http import DEFAULT_HTTP_TIMEOUT
 from ..._run_context import RunContext
 from ..._thinking_part import render_replayed_thinking
 from ...exceptions import ModelHTTPError, UnexpectedModelBehavior, UserError
@@ -66,6 +68,7 @@ from .. import (
     Model,
     ModelRequestParameters,
     StreamedResponse,
+    _download_item,  # pyright: ignore[reportPrivateUsage]
     _google_common,
     _sendable_request_parts,  # pyright: ignore[reportPrivateUsage]
     _unconverted_speech_part_error,  # pyright: ignore[reportPrivateUsage]
@@ -73,13 +76,12 @@ from .. import (
     _UnpreparedPart,  # pyright: ignore[reportPrivateUsage]
     _unprojected_instruction_delta_error,  # pyright: ignore[reportPrivateUsage]
     check_allow_model_requests,
-    download_item,
     get_user_agent,
 )
 from .._tool_choice import resolve_tool_choice
 
 try:
-    from google.genai import Client, interactions as gi
+    from google.genai import Client, __version__ as _genai_version, interactions as gi
 
     # Interactions uses separate compatibility errors that the public google.genai.errors does not export.
     from google.genai._gaos.lib.compat_errors import APIConnectionError, APIError, APIStatusError, APITimeoutError
@@ -246,8 +248,8 @@ class GoogleInteractionsModel(Model[Client]):
     def profile(self) -> GoogleModelProfile:
         """The model profile.
 
-        On the Gemini API, `gemini-3.1-flash-image` and `gemini-4-neon` get the thinking levels that API enforces for
-        them, as on `GoogleModel`, unless the provider or the `profile=` argument sets `google_thinking_levels`.
+        On the Gemini API, `gemini-3.1-flash-image` gets the thinking levels that API enforces for it, as on
+        `GoogleModel`, unless the provider or the `profile=` argument sets `google_thinking_levels`.
         `ImageGenerationTool` is only supported when `supports_image_output` is true.
         """
         profile = GoogleModelProfile(**super().profile)
@@ -458,10 +460,24 @@ class GoogleInteractionsModel(Model[Client]):
             if caller_user_agents
             else f'{sdk_user_agent} {get_user_agent()}'
         )
+        http_options_timeout_ms = self.client._api_client._http_options.timeout  # pyright: ignore[reportPrivateUsage]
         # The Interactions SDK never sends `X-Server-Timeout`, so without this a long decode is cut off mid-stream.
-        _google_common.set_server_timeout(headers, self.client._api_client._http_options.timeout)  # pyright: ignore[reportPrivateUsage]
+        _google_common.set_server_timeout(headers, http_options_timeout_ms)
         options: _HttpOptions = {'extra_headers': headers}
-        if (timeout := settings.get('timeout')) is not None:
+        timeout = settings.get('timeout')
+        http_client = self.client.aio.interactions.sdk_configuration.async_client
+        # google-genai 2.x builds a request that sets no timeout with legacy HTTPX's `USE_CLIENT_DEFAULT`, which an
+        # HTTPX2 client rejects. Send the HTTPX2 client's read timeout, or the default, to every phase instead, as
+        # `BaseGoogleProvider._build_http_options` pins it for an `http_client`.
+        # TODO: remove once the `google` extra requires `google-genai>=3` (https://github.com/pydantic/pydantic-ai/issues/12732).
+        if (
+            timeout is None
+            and http_options_timeout_ms is None
+            and isinstance(http_client, httpx2.AsyncClient)
+            and int(_genai_version.split('.', 1)[0]) < 3
+        ):
+            timeout = http_client.timeout.read or DEFAULT_HTTP_TIMEOUT
+        if timeout is not None:
             # google-genai applies an `httpx.Timeout` to each request it continues a long decode in. A number would bound
             # the whole call instead, and a stream would check it before each event.
             options['timeout'] = (
@@ -731,7 +747,7 @@ class GoogleInteractionsModel(Model[Client]):
             value = {'data': base64.b64encode(item.data).decode(), 'mime_type': item.media_type}
         else:
             if item.force_download:
-                downloaded = await download_item(item, data_format='bytes')
+                downloaded = await _download_item(item, data_format='bytes')
                 value = {'data': base64.b64encode(downloaded['data']).decode(), 'mime_type': downloaded['data_type']}
             else:
                 value = {'uri': item.url, 'mime_type': item.media_type}
@@ -766,6 +782,11 @@ class GoogleInteractionsModel(Model[Client]):
             value['resolution'] = _CONTENT_RESOLUTION.validate_python(
                 video_resolution.value.removeprefix('MEDIA_RESOLUTION_').lower()
             )
+
+    def _tool_files_named_by_identifier(self, part: ToolReturnPart) -> Sequence[MultiModalContent]:
+        return files_outside_media_types(
+            part.files, self.profile.get('google_supported_mime_types_in_tool_returns', ())
+        )
 
     async def _map_tool_return(
         self, part: ToolReturnPart, context: _MapMessagesContext
