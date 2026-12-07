@@ -318,8 +318,47 @@ gate fails. It applies at every size.
 The status fails until exactly one size label matches the shared PR Bots calculation; changing a label cannot
 lower the computed bar. PR Bots recalculates on open, push and PR edits, including base-branch changes.
 PR Bots labels only a trusted pull request; see
-[`trusted:ci-run`](#trustedci-run-activates-an-apps-pull-request). On size S the douwebot approval remains a manual policy judgment. Merge groups receive success without reevaluating queue
-members because the review requirements are enforced before admission.
+[`trusted:ci-run`](#trustedci-run-activates-an-apps-pull-request). On size S the douwebot approval remains a manual policy judgment.
+
+In a merge group, `Gate: .github changes by a maintainer` judges every pull request that the group commit carries,
+with the same rule as at admission, against `main`. The run reads the merge queue's entries over GraphQL and matches
+the group's `workflow_run.head_sha` to an entry's `headCommit`. The queue builds each group commit on the group commit
+of the entry ahead of it, and can merge the whole chain on the last commit's checks. So the run follows each entry's
+`baseCommit` to the head of `main`, and judges the pull request of every entry on the way. It also compares the
+protected files of each entry's `baseCommit` and `headCommit`: every protected path that differs must be one the pull
+request's own diff changes. When one is not, update the branch from `main`, so the pull request's own diff shows the
+path and the rule judges it.
+
+For a pull request whose own diff changes a protected path, the run also merges the pull request's current head onto
+the entry's `baseCommit`, with `git merge-tree` and the merge base the compare API reports. Every protected path the
+pull request's own diff changes must have the same mode and blob in the group commit as in that merge. A path that the
+merge base does not have among its protected files, whether the pull request renames, copies or adds it, must instead
+match the pull request's head in mode and blob; when it does not, update the pull request from `main` once the earlier
+change has merged. A pull request with no protected change in its own diff, or one that has already failed, needs no
+merge.
+
+Git runs on contributor-controlled objects only in the `merge-group-verify` job, which has no environment, no
+secret and only read permissions. It fetches objects into a bare repository with no checkout, takes no hooks, config,
+merge driver or attributes from fetched content, and passes git no token. It outputs, for each carried pull request
+that changes a protected path, the revisions it merged and the merged protected files. `review-statuses` runs no git
+on those objects. It decides which carried pull requests need a merge from its own read of their files, recomputes the
+base, head and merge base through the API, and uses the job's output only when all three match. A missing entry, a
+mismatch, a merge that conflicts or fails, or a verification job that failed or was skipped fails the gate for a pull
+request that needs a merge, and only for it.
+
+The gate fails when the queue cannot be read, when no entry matches the group, when the chain does not reach the head
+of `main` or runs through an entry that lacks its pull request or base commit, when a carried pull request cannot be
+read or is closed without merging, when a protected path differs that the pull request's own diff does not change,
+when a path the pull request's own diff changes is not the pull request's head merged onto the entry's base commit
+(or, for a path the merge base lacks, not the head itself), when the merge a pull request needs is missing, mismatched
+or failed, or when any carried pull request fails the rule. A carried pull request that merged while the run read the
+queue counts as judged only when its group commit is in `main`, read fresh: it reached `main` through a merge group
+whose gate judged it. Otherwise the gate fails. A run for a group commit that `main` already holds and the queue no
+longer lists reports success on all three `Gate:` statuses with the description "Already in `main`; merge-group
+evaluation skipped.", because nothing waits on it and the pending statuses would otherwise stay; any other answer from
+the comparison fails the gate. No verdict trusts the name of a merge group's branch or of a pull request's branch. The
+other two `Gate:` statuses report success on the group commit, because their requirements are enforced before
+admission.
 
 A clean douwebot approval is the latest non-dismissed completed verdict on the current head, with no inline or
 review-body findings on that head. The one exception is an inline finding that an approval marks optional with the
@@ -477,7 +516,7 @@ The status blocks merge only while the `main` ruleset lists `PR Review Checks` a
 - A `User` with write access applies `pr-review-checks:accepted` to pass the current head despite its
   findings. Every event that reviews the head again, a push included, removes the label; apply it
   again after that review.
-- Drafts are reviewed like any other pull request. A merge group gets success without a review.
+- Drafts are reviewed like any other pull request. A merge group gets success without a `PR Review Checks` review.
 
 To add a check, add a `SpecialistCheck` entry in `pr_review_checks.py` and its prompt
 fragment in `.github/pr-review-checks/prompts/`. The workflow needs no change. A PR runs its own

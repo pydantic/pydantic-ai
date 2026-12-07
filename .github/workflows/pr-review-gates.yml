@@ -5,8 +5,9 @@ name: PR Review Gates
 # `.github/workflows/AGENTS.md` documents the rules and trust boundaries.
 
 on:
-  # Review requirements are admission-only: a completed PR Review Checks run on a merge group reports
-  # success on the merge-group SHA.
+  # A completed PR Review Checks run on a merge group reports its `.github` gate by judging each pull request the
+  # group commit carries; `merge-group-verify` merges them with git in a job that holds no secret. The other review
+  # requirements are admission-only and report success on the merge-group SHA.
   workflow_run: # zizmor: ignore[dangerous-triggers] -- no artifacts or upstream code are consumed; reevaluates live metadata
     workflows: [PR Bots, PR Review Gates Events, PR Review Checks]
     types: [completed]
@@ -127,9 +128,47 @@ jobs:
             core.setOutput('head', head);
             core.setOutput('repository', repository);
 
+  merge-group-verify:
+    name: Merge queued pull requests
+    needs: review-target
+    if: needs.review-target.outputs.group != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # Git parses contributor-controlled objects here, so this job has no environment, no secret and only read
+    # permissions. Its output is a map that `review-statuses` uses only for the revisions it recomputes.
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      merges: ${{ steps.verify.outputs.merges }}
+    steps:
+      - name: Checkout trusted default-branch gate
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+          sparse-checkout: |
+            .github/scripts/pr_gates.py
+            .github/scripts/review_gates.py
+            .github/scripts/publish_douwebot_review.py
+            .github/scripts/publish_pr_review_checks.py
+            .github/scripts/check_api_compatibility.py
+            .github/scripts/requirements.txt
+          sparse-checkout-cone-mode: false
+      - name: Install pinned script dependencies
+        run: python3 -m pip install --quiet --require-hashes --no-deps -r .github/scripts/requirements.txt
+      - name: Merge the queued pull requests
+        id: verify
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MERGE_GROUP_SHA: ${{ needs.review-target.outputs.group }}
+        run: python3 .github/scripts/review_gates.py verify
+
   review-statuses:
     name: Publish review gates
-    needs: review-target
+    needs: [review-target, merge-group-verify]
+    # A skipped verification job is fine outside merge groups; inside one, a missing result fails the gate closed.
+    if: ${{ !cancelled() && needs.review-target.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     concurrency:
@@ -220,25 +259,6 @@ jobs:
           EXPECTED_HEAD_SHA: ${{ needs.review-target.outputs.head }}
           EXPECTED_HEAD_REPOSITORY_ID: ${{ needs.review-target.outputs.repository }}
           MERGE_GROUP_SHA: ${{ needs.review-target.outputs.group }}
+          MERGE_VERIFICATION: ${{ needs.merge-group-verify.outputs.merges }}
+          VERIFY_RESULT: ${{ needs.merge-group-verify.result }}
         run: python3 .github/scripts/review_gates.py
-      # `Log the merge queue's entries` records what the merge queue reports for each group; the change that reads those
-      # entries here removes the step.
-      - name: Log the merge queue's entries
-        if: needs.review-target.outputs.group != ''
-        continue-on-error: true
-        timeout-minutes: 1
-        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
-        with:
-          script: |
-            const {repository: {mergeQueue: queue}} = await github.graphql(`
-              query($owner: String!, $name: String!) {
-                repository(owner: $owner, name: $name) {
-                  mergeQueue(branch: "main") {
-                    entries(first: 100) {
-                      nodes { position headCommit { oid } baseCommit { oid } pullRequest { number } }
-                    }
-                  }
-                }
-              }`, {owner: context.repo.owner, name: context.repo.repo});
-            if (!queue) throw new Error('No merge queue returned for main');
-            for (const entry of queue.entries.nodes) core.info(JSON.stringify(entry));
