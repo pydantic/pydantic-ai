@@ -32,7 +32,7 @@ from pydantic_ai.settings import ModelSettings
 from pydantic_ai.usage import UsageLimits
 from pydantic_ai_harness.experimental.acp import ACPSession, ACPSessionConfig, PydanticAIACPAgent
 from pydantic_ai_harness.permissions import Permissions
-from pydantic_ai_pax.app import open_stock_agent
+from pydantic_ai_pax.builtin_plugins.repo_context import active_global_file_paths
 from pydantic_ai_pax.cli.install import agent_name, command_name
 from pydantic_ai_pax.cli.self_update import installed
 from pydantic_ai_pax.commands import Commands
@@ -52,9 +52,11 @@ from pydantic_ai_pax.runtime.session import (
     SelectionFallback,
     SessionModels,
     StockAgent,
+    global_files_authority,
     local_workspace,
     resolve_model_name,
 )
+from pydantic_ai_pax.runtime.stock_agent import open_configured_stock_agent
 from pydantic_ai_pax.runtime.strict_schemas import NON_STRICT_SCHEMAS
 from pydantic_ai_pax.runtime.workspace_trust import WorkspaceTrust, undecided_notice
 
@@ -191,7 +193,11 @@ def _as_capability(capability: AgentCapability[None]) -> AbstractCapability[None
 
 
 async def _session_config(
-    session: ACPSession, *, store: SettingsStore, configured: Sequence[AgentCapability[None]] = ()
+    session: ACPSession,
+    *,
+    store: SettingsStore,
+    configured: Sequence[AgentCapability[None]] = (),
+    global_file_paths: Sequence[str] = (),
 ) -> ACPSessionConfig[None]:
     """Root a session's tools at the folder the client opened, with the trust you gave that folder before.
 
@@ -206,7 +212,10 @@ async def _session_config(
     if session.mcp_servers:
         names = ', '.join(server.name for server in session.mcp_servers)
         print(f'The MCP servers the client offered are not connected: {names}.', file=sys.stderr)
-    workspace: AgentCapability[None] | None = local_workspace(configured, folder, authority=trust.authority)
+    path_authority = global_files_authority(global_file_paths, working_dir=folder)
+    workspace: AgentCapability[None] | None = local_workspace(
+        configured, folder, authority=trust.authority, path_authority=path_authority
+    )
     capabilities: list[AbstractCapability[None]] = [_as_capability(workspace)] if workspace is not None else []
     return ACPSessionConfig(deps=None, capabilities=capabilities)
 
@@ -277,7 +286,7 @@ async def _open_session_agent(
         process=process,
         console=console,
         commands=Commands(workspace=lambda: folder),
-        session_start=lambda: SessionStart(agent=template, settings=session_settings),
+        session_start=lambda: SessionStart(agent=template),
         setting=lambda key: session_settings.model_dump(mode='json', include={SETTING_FIELDS[key]})[
             SETTING_FIELDS[key]
         ],
@@ -310,7 +319,12 @@ async def _open_session_agent(
         ]
         session_agent = template.with_plugins(bound, model=selected_model)
         await stack.enter_async_context(session_agent)
-        config = await _session_config(session, store=store, configured=plugin_capabilities)
+        config = await _session_config(
+            session,
+            store=store,
+            configured=plugin_capabilities,
+            global_file_paths=active_global_file_paths(loader.loaded_plugins()),
+        )
     except BaseException:
         with CancelScope(shield=True):
             await _close_session_parts(loader, stack, 'error')
@@ -351,7 +365,7 @@ async def open_acp_agent(
     `workspace` is where `pax acp` started; each session loads its own `SessionPlugins` rooted at the folder
     the client opens (`session.cwd`) and closes it on `session/close` or when this context exits. By default,
     loads the user's enabled, drop-in, and `-x` plugins (excluding `ask_user`, and without reading
-    `.clai/settings.json`), applying their capabilities and model providers, with `coder`'s `sub_agents`
+    `.pax/settings.json`), applying their capabilities and model providers, with `coder`'s `sub_agents`
     governed by the user-only `acp.sub_agents` setting (off by default while delegated approvals cannot reach
     an ACP client). Pass `stock=True` to opt out and serve `open_stock_agent` alone.
 
@@ -366,7 +380,7 @@ async def open_acp_agent(
     if stock:
         if launch_plugins:
             raise ValueError('--stock cannot be combined with launch_plugins')
-        async with open_stock_agent(
+        async with open_configured_stock_agent(
             workspace=workspace,
             model=model,
             capabilities=[Permissions[None]('read-only')],

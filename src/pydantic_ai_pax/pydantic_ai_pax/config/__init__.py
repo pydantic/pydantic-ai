@@ -55,6 +55,12 @@ PermissionMode = Literal['full', 'auto', 'read-only']
 PERMISSION_MODES: tuple[PermissionMode, ...] = get_args(PermissionMode)
 PERMISSIONS_SETTING = 'run.permissions'
 """The setting `/permissions` changes, defined once for every reader."""
+DEFAULT_GLOBAL_INSTRUCTION_FILES: tuple[str, ...] = (
+    '~/.claude/CLAUDE.md',
+    '~/.agents/AGENTS.md',
+    '~/.codex/AGENTS.md',
+)
+"""User-global instruction files loaded before repository instructions by default."""
 
 
 def _validate_user_path(value: str) -> str:
@@ -122,10 +128,10 @@ class Settings(BaseModel):
         default=3, ge=0, description='Default retries per tool call. Explicit tool retry limits take precedence.'
     )
     pool_accounts: bool = Field(
-        default=True,
+        default=False,
         description=(
             'A model without @PROFILE runs on every signed-in account of its provider, in /accounts order, '
-            'as @* does. PROVIDER@default:MODEL runs the default account alone.'
+            'as @* does, instead of on the default account. PROVIDER@default:MODEL runs the default account alone.'
         ),
     )
     code_mode: bool = Field(
@@ -143,7 +149,7 @@ class Settings(BaseModel):
         ),
     )
     permissions: PermissionMode = Field(
-        default='full',
+        default='auto',
         description=(
             'What runs without asking: full runs everything; auto asks before commands that delete, push, '
             'install, or reach the network; read-only asks before every file write and command. /permissions sets it.'
@@ -167,6 +173,13 @@ class Settings(BaseModel):
         default=[],
         description='User-only JSON list of trusted target directories for external instruction symlinks. Autoload only.',
     )
+    repo_context_global_file_paths: list[_UserPath] = Field(
+        default=list(DEFAULT_GLOBAL_INSTRUCTION_FILES),
+        description=(
+            'User-only JSON list of user-global instruction files or directories loaded before repository '
+            'instructions when repo_context global_files is on. Use [] to turn them off.'
+        ),
+    )
     session_namer: bool = Field(
         default=True,
         description=(
@@ -177,13 +190,20 @@ class Settings(BaseModel):
     session_namer_model: str | None = Field(
         default=None, description='Naming model override; null uses the current model.'
     )
+    session_import_external: bool = Field(
+        default=True,
+        description=(
+            'List Claude Code and Codex sessions in the /resume browser next to saved ones. '
+            'Off, /resume claude and /resume codex still import them.'
+        ),
+    )
     decision_model: str | None = Field(
         default=None,
-        pattern=r'^system-one(@[^:]+)?:.+',
+        pattern=r'^(system-one|typesafe)(@[^:]+)?:.+',
         description=(
-            'System One decision model, such as system-one:nimble, that judges smart_search and relevance '
-            'compaction and answers the system_one tool; null turns them off. Its /model settings set its '
-            'base_url and api_key. Applies at next start or /reload.'
+            'Decision model, such as system-one:nimble or typesafe:jev-latest, that judges smart_search and '
+            'relevance compaction and answers the system_one tool; null turns them off. '
+            'Its /model settings set its base_url and api_key. Applies at next start or /reload.'
         ),
     )
     theme: str = Field(
@@ -332,10 +352,12 @@ SETTING_FIELDS = {
     'accounts.pool': 'pool_accounts',
     'sessions.naming': 'session_namer',
     'sessions.naming_model': 'session_namer_model',
+    'sessions.import_external': 'session_import_external',
     'run.decision_model': 'decision_model',
     'updates.channel': 'update_channel',
     'repo_context.walk_up_roots': 'repo_context_walk_up_roots',
     'repo_context.autoload_symlink_roots': 'repo_context_autoload_symlink_roots',
+    'repo_context.global_file_paths': 'repo_context_global_file_paths',
     'worktrees.remove_commands': 'worktree_remove_commands',
     'input.bindings': 'input_bindings',
     'input.keyboard_labels': 'keyboard_labels',
@@ -357,6 +379,7 @@ USER_ONLY_SETTINGS = frozenset(
         'busy_delivery',
         'repo_context_walk_up_roots',
         'repo_context_autoload_symlink_roots',
+        'repo_context_global_file_paths',
         'worktree_remove_commands',
         'update_channel',
         'acp_sub_agents',
@@ -400,6 +423,7 @@ def resolve_settings(overrides: dict[str, JsonValue], *, stored: bool = False) -
 
 _CODER_FACTORY = 'pydantic_ai_harness.coder:Coder'
 _FORMER_PACKAGE = re.compile(r'^pydantic_clai2(?=[.:]|$)')
+_FORMER_FOLDER_PACKAGE = re.compile(r'^pydantic_clai2_plugins_')
 
 
 class PluginSettings(BaseModel):
@@ -418,8 +442,9 @@ class PluginSettings(BaseModel):
         """Name a module of `pydantic_clai2`, this package's name before `pydantic_ai_pax`, by its current path.
 
         `pydantic_clai2` still imports, so without this one module would pass checks that compare factories.
+        Saved drop-in plugin namespaces (`pydantic_clai2_plugins_*`) are also mapped to `pax_plugins_*`.
         """
-        return _FORMER_PACKAGE.sub('pydantic_ai_pax', factory)
+        return _FORMER_FOLDER_PACKAGE.sub('pax_plugins_', _FORMER_PACKAGE.sub('pydantic_ai_pax', factory))
 
     @model_validator(mode='after')
     def _coder_without_delegation(self) -> 'PluginSettings':

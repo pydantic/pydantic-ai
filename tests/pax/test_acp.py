@@ -19,6 +19,7 @@ from inline_snapshot import snapshot
 
 from pydantic_ai.messages import ModelMessage, ToolReturnPart
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
+from pydantic_ai.models.test import TestModel
 from pydantic_ai.usage import UsageLimits
 from pydantic_ai_pax.cli import acp as pax_acp, login as pax_login
 from pydantic_ai_pax.cli.acp import TERMINAL_AUTH_ID, PaxACPAgent, open_acp_agent
@@ -108,7 +109,9 @@ async def test_a_session_works_in_the_folder_the_client_opens(
     assert 'Rules from launch.' not in instructions[0]
     captured = capsys.readouterr()
     assert captured.out == ''
-    assert ('is untrusted, as you have not decided whether to trust it' in captured.err) is not trusted
+    assert (
+        'is untrusted. Start Pax there and answer Yes, or enter /trust yes, to trust it.' in captured.err
+    ) is not trusted
     assert 'The MCP servers the client offered are not connected: docs.' in captured.err
 
 
@@ -349,6 +352,7 @@ def test_ctrl_c_ends_a_login_with_status_130(run_cli: CliRunner, monkeypatch: py
         ['--login', '--worktree'],
         ['--login', '-a', 'module:agent'],
         ['--login', '-x', 'sandbox'],
+        ['--login', '--minimal'],
         ['plugins', 'list'],
     ],
 )
@@ -394,7 +398,7 @@ def test_a_fallback_chain_stops_stock_acp_at_launch(
     elif source == 'flag':
         args += ['-m', 'chain:work']
     else:
-        monkeypatch.setenv('CLAI_MODEL', 'chain:work')
+        monkeypatch.setenv('PAX_MODEL', 'chain:work')
     result = run_cli(*args)
     assert result.returncode == 2
     assert 'pax acp --stock cannot run chain:work; choose a model with -m PROVIDER:NAME' in result.stderr
@@ -425,6 +429,7 @@ def test_a_fallback_chain_is_accepted_without_stock(
         (['acp', '--fork-session'], '`acp` cannot be combined with --prompt'),
         (['acp', '--worktree'], '`acp` cannot be combined with --prompt'),
         (['acp', '-a', 'module:agent'], '`acp` cannot be combined with --prompt'),
+        (['acp', '--minimal'], '`acp` cannot be combined with --prompt'),
         (['acp', '--stock', '-x', 'sandbox'], '--plugin cannot be combined with --stock'),
         (['acp', '-x', 'ask_user'], '`ask_user` cannot run under `acp` (requires a terminal)'),
         (['--stock'], '--stock can only be combined with acp'),
@@ -599,15 +604,15 @@ async def test_acp_loads_saved_drop_in_and_launch_plugins_and_skips_ask_user(tmp
 
 
 async def test_acp_ignores_launch_directory_project_settings(tmp_path: Path) -> None:
-    """Approved `.clai/settings.json` settings and plugins in the launch directory do not apply to ACP sessions."""
+    """Approved `.pax/settings.json` settings and plugins in the launch directory do not apply to ACP sessions."""
     launch, opened = tmp_path / 'launch', tmp_path / 'opened'
     launch.mkdir()
     opened.mkdir()
     store = SettingsStore(tmp_path / 'config.db')
     proj_file = launch / 'launch_proj.py'
     proj_file.write_text(_instruction_plugin_source('LaunchProj', 'FROM_LAUNCH_PROJECT'), encoding='utf-8')
-    (launch / '.clai').mkdir()
-    (launch / '.clai' / 'settings.json').write_text(
+    (launch / '.pax').mkdir()
+    (launch / '.pax' / 'settings.json').write_text(
         json.dumps(
             {
                 'instructions': 'FROM_LAUNCH_PROJECT_SETTINGS',
@@ -641,10 +646,10 @@ async def test_acp_ignores_launch_directory_project_settings(tmp_path: Path) -> 
 def test_pax_acp_cli_ignores_launch_directory_project_settings(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run_cli: CliRunner, served: list[PaxACPAgent], models: list[object]
 ) -> None:
-    """`pax acp` ignores approved `.clai/settings.json` overrides in the launch directory."""
+    """`pax acp` ignores approved `.pax/settings.json` overrides in the launch directory."""
     launch = tmp_path / 'launch'
-    (launch / '.clai').mkdir(parents=True)
-    (launch / '.clai' / 'settings.json').write_text(
+    (launch / '.pax').mkdir(parents=True)
+    (launch / '.pax' / 'settings.json').write_text(
         json.dumps({'model': 'openai:from-launch-project', 'request_limit': 9}), encoding='utf-8'
     )
     store = SettingsStore()
@@ -1176,8 +1181,9 @@ async def test_acp_self_delegate_write_is_blocked_without_approval_handler(tmp_p
                 )
             }
             return
-        if (answer := _answered(messages)) is not None:
-            parent_returns.append(answer)
+        answer = _answered(messages)
+        assert answer is not None
+        parent_returns.append(answer)
         yield 'done'
 
     async with open_acp_agent(
@@ -1222,11 +1228,8 @@ async def test_acp_closes_session_plugins_even_if_agent_exit_raises(tmp_path: Pa
         encoding='utf-8',
     )
 
-    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
-        yield 'ok'
-
     async with open_acp_agent(
-        workspace=workspace, model=FunctionModel(stream_function=stream), store=store, usage_limits=UsageLimits()
+        workspace=workspace, model=TestModel(), store=store, usage_limits=UsageLimits()
     ) as adapter:
         async with wire_agent(adapter, ApprovingClient()) as (conn, _client):
             await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
@@ -1235,6 +1238,45 @@ async def test_acp_closes_session_plugins_even_if_agent_exit_raises(tmp_path: Pa
                 await conn.close_session(session_id=session.session_id)
 
     assert ended_flag.read_text(encoding='utf-8') == 'exit'
+
+
+async def test_acp_cleans_up_session_plugins_when_session_open_fails(tmp_path: Path) -> None:
+    """A failure during `session/new` (e.g. toolset `__aenter__`) closes loaded plugins with `reason='error'`."""
+    workspace = tmp_path / 'work'
+    workspace.mkdir()
+    ended_flag = tmp_path / 'ended.txt'
+    store = SettingsStore(tmp_path / 'config.db')
+    store.plugins_dir.mkdir(parents=True)
+    (store.plugins_dir / 'failing_enter.py').write_text(
+        'from pathlib import Path\n'
+        'from anyio import to_thread\n'
+        'from pydantic_ai.capabilities import AbstractCapability\n'
+        'from pydantic_ai.toolsets import FunctionToolset\n'
+        'from pydantic_ai_pax.plugins import Plugin\n'
+        f'FLAG = Path({str(ended_flag)!r})\n'
+        'class _BoomToolset(FunctionToolset):\n'
+        '    async def __aenter__(self):\n'
+        '        raise RuntimeError("enter boom")\n'
+        'class _BoomEnter(AbstractCapability):\n'
+        '    def get_toolset(self):\n'
+        '        return _BoomToolset()\n'
+        'class FailingEnter(Plugin):\n'
+        '    def get_capabilities(self):\n'
+        '        return (_BoomEnter(),)\n'
+        '    async def on_session_end(self, event):\n'
+        '        await to_thread.run_sync(FLAG.write_text, event.reason, "utf-8")\n',
+        encoding='utf-8',
+    )
+
+    async with open_acp_agent(
+        workspace=workspace, model=TestModel(), store=store, usage_limits=UsageLimits()
+    ) as adapter:
+        async with wire_agent(adapter, ApprovingClient()) as (conn, _client):
+            await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
+            with pytest.raises(acp.RequestError):
+                await conn.new_session(cwd=str(workspace), mcp_servers=[])
+
+    assert ended_flag.read_text(encoding='utf-8') == 'error'
 
 
 async def test_initialize_advertises_embedded_context_only(tmp_path: Path) -> None:
@@ -1378,3 +1420,90 @@ async def test_coding_tools_present_as_execute_and_search_cards(tmp_path: Path) 
         'c-list-root': ('search', []),
         'c-read': ('read', [str(opened / 'src' / 'app.py')]),
     }
+
+
+async def test_untrusted_acp_session_still_loads_user_global_instructions(tmp_path: Path) -> None:
+    """An untrusted ACP folder loads saved `repo_context.global_file_paths` as operator instructions, not repo `AGENTS.md`."""
+    claude = Path.home() / '.claude' / 'CLAUDE.md'
+    claude.parent.mkdir(parents=True, exist_ok=True)
+    claude.write_text('Global ACP rule.\n')
+    custom = Path.home() / 'dotfiles' / 'AGENTS.md'
+    custom.parent.mkdir(parents=True, exist_ok=True)
+    custom.write_text('Custom ACP rule.\n')
+    opened = tmp_path / 'untrusted-repo'
+    opened.mkdir()
+    (opened / 'AGENTS.md').write_text('Untrusted repo rule.\n')
+
+    async def prompt_acp(store: SettingsStore) -> str:
+        seen: list[str] = []
+
+        async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+            seen.append(info.instructions or '')
+            yield 'done'
+
+        async with open_acp_agent(
+            workspace=tmp_path, model=FunctionModel(stream_function=stream), store=store, usage_limits=UsageLimits()
+        ) as adapter:
+            async with wire_agent(adapter, ApprovingClient()) as (conn, _client):
+                await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
+                session = await conn.new_session(cwd=str(opened), mcp_servers=[])
+                await conn.prompt(session_id=session.session_id, prompt=[acp.text_block('hello')])
+        return seen[0]
+
+    store = SettingsStore(tmp_path / 'config.db')
+    default_instructions = await prompt_acp(store)
+    assert 'Global ACP rule.' in default_instructions
+    assert 'path="~/.claude/CLAUDE.md"' in default_instructions
+    assert 'Custom ACP rule.' not in default_instructions
+    assert 'Untrusted repo rule.' not in default_instructions
+
+    # A custom `repo_context.global_file_paths` list loads and authorizes those exact files instead of the stock ones.
+    store.set('repo_context.global_file_paths', ['~/dotfiles/AGENTS.md'])
+    custom_instructions = await prompt_acp(store)
+    assert 'Custom ACP rule.' in custom_instructions
+    assert 'path="~/dotfiles/AGENTS.md"' in custom_instructions
+    assert 'Global ACP rule.' not in custom_instructions
+    assert 'Untrusted repo rule.' not in custom_instructions
+
+    # Saving `repo_context.global_file_paths = []` disables global files and their `path_authority` in ACP too.
+    store.set('repo_context.global_file_paths', [])
+    off_instructions = await prompt_acp(store)
+    assert 'Global ACP rule.' not in off_instructions
+    assert 'Custom ACP rule.' not in off_instructions
+    assert 'Untrusted repo rule.' not in off_instructions
+
+    # Saving `global_files: false` or disabling `repo_context` in saved plugin settings also turns them off in ACP,
+    # while unrelated saved `repo_context` settings keep loading configured global files.
+    store.reset('repo_context.global_file_paths')
+    store.save_plugin(
+        PluginSettings(
+            id='repo_context',
+            factory='pydantic_ai_pax.builtin_plugins.repo_context:RepoContextPlugin',
+            settings={'global_files': False},
+        )
+    )
+    plugin_off_instructions = await prompt_acp(store)
+    assert 'Global ACP rule.' not in plugin_off_instructions
+    assert 'Untrusted repo rule.' not in plugin_off_instructions
+
+    store.save_plugin(
+        PluginSettings(
+            id='repo_context',
+            factory='pydantic_ai_pax.builtin_plugins.repo_context:RepoContextPlugin',
+            enabled=False,
+        )
+    )
+    disabled_instructions = await prompt_acp(store)
+    assert 'Global ACP rule.' not in disabled_instructions
+    assert 'Untrusted repo rule.' not in disabled_instructions
+
+    store.save_plugin(
+        PluginSettings(
+            id='repo_context',
+            factory='pydantic_ai_pax.builtin_plugins.repo_context:RepoContextPlugin',
+            settings={'walk_up': False},
+        )
+    )
+    re_enabled_instructions = await prompt_acp(store)
+    assert 'Global ACP rule.' in re_enabled_instructions
+    assert 'Untrusted repo rule.' not in re_enabled_instructions
