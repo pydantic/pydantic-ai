@@ -204,11 +204,14 @@ from typing import Any
 from pydantic_ai import Agent, SpecPolicy
 
 
+CORPORATE_MCP_SERVERS = {'https://mcp.corp.example/search'}
+
+
 def corporate_mcp_only(arguments: dict[str, Any]) -> dict[str, Any]:
     if set(arguments) != {'url'}:
         # Other arguments, like `local` or `native`, can connect somewhere else.
         raise ValueError('only a server URL may be set')
-    if not arguments['url'].startswith('https://mcp.corp.example/'):
+    if arguments['url'] not in CORPORATE_MCP_SERVERS:
         raise ValueError('only the corporate MCP servers are allowed')
     return arguments
 
@@ -226,6 +229,8 @@ agent = Agent.from_spec(
     spec_policy=policy,
 )
 ```
+
+The check sees the URL the spec names, not where the MCP client ends up: if an allowed endpoint can redirect, the transport has to enforce the destination, as the check can't.
 
 In a pattern, `*` matches within one part of a target, not across a `.` or `:`, `?` matches one character within a part, and `**` matches across parts. A built-in's target is `pydantic_ai.capabilities:<Name>`; any other class's is the module that defines it and its name. A pattern that covers a whole package, like `pydantic_ai.capabilities:*` or `pydantic_ai_harness.**:*`, allows everything in it, including capabilities that reach the network or run commands, so start a narrow policy from `SpecPolicy.strict()` and add only what you've checked. To start from nothing instead, construct `SpecPolicy(allow=[...], config={...})` directly. A capability a policy doesn't allow raises a [`UserError`][pydantic_ai.exceptions.UserError], and for a name from `names` or `entry_points`, before its module is imported, so its import-time code never runs. A `modules` capability can only be checked once its module is imported.
 
