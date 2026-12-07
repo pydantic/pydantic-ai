@@ -39,8 +39,6 @@ approval step when you compose an agent yourself. And Pax works in the directory
 you run [`/sandbox`](#sandboxes), which starts a conversation somewhere isolated instead: a micro-VM
 on your own machine with [smol](smol-sandbox.md), or a cloud sandbox with [Modal](modal-sandbox.md).
 
-The same pieces are available one at a time if you are building your own agent instead, which is what the
-[Harness](index.md) is for.
 
 Everything in Pax is a plugin, the coding agent included, so you can add tools,
 commands and menus without forking anything, or swap any piece out. Sandboxes and

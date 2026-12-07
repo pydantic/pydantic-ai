@@ -40,8 +40,6 @@ approval step when you compose an agent yourself. And Pax works in the directory
 you run [`/sandbox`](https://pydantic.dev/docs/ai/pax/#sandboxes), which starts a conversation somewhere isolated instead: a micro-VM
 on your own machine with [smol](https://pydantic.dev/docs/ai/harness/smol-sandbox/), or a cloud sandbox with [Modal](https://pydantic.dev/docs/ai/harness/modal-sandbox/).
 
-The same pieces are available one at a time if you are building your own agent instead, which is what the
-[Harness](https://pydantic.dev/docs/ai/harness/) is for.
 
 Everything in Pax is a plugin, the coding agent included, so you can add tools,
 commands and menus without forking anything, or swap any piece out. Sandboxes and
