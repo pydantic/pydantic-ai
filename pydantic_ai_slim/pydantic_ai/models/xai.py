@@ -375,16 +375,19 @@ class XaiModelSettings(ModelSettings, total=False):
 
     When unset, `XaiModel` derives a key from the model name, the static (not
     [`dynamic`][pydantic_ai.messages.InstructionPart.dynamic]) instructions and system prompts, and the tool
-    definitions, so every conversation of an agent shares one key and unrelated agents don't. It derives none for a
+    definitions (not those the caller supplies, such as AG-UI frontend tools), so every conversation of an agent shares one key and unrelated agents don't. It derives none for a
     request without any of those, or when the [`XaiProvider`][pydantic_ai.providers.xai.XaiProvider] was given an
     `x-grok-conv-id` in its `metadata` or was built from a pre-configured `xai_client`, whose metadata it can't see.
+
+    `False` stops the derived key, but can't remove an `x-grok-conv-id` your application set in
+    `XaiProvider(metadata=...)` or on its own `xai_client`: that header is configuration you own, and is still sent.
 
     Every conversation of an agent shares the derived key, so cache hits across them are predictable. If your app serves
     users who don't trust each other, set a string key per tenant to keep their cached prefixes apart, or `False` to
     send none.
 
     The xAI SDK only sets gRPC metadata per client, so the provider keeps a client, with its own gRPC channel, for each
-    of the 32 most recently used keys. A provider built from a pre-configured `xai_client` can't make one, so the key
+    of the 32 most recently used keys. A provider built from a pre-configured `xai_client`, or a subclass overriding `client`, can't make one, so the key
     isn't sent, with a warning when it was set here.
     """
 
@@ -1074,14 +1077,15 @@ class XaiModel(Model[AsyncClient]):
         if key is None:
             key = _prefix_cache_key(self._model_name, messages, model_request_parameters)
         if key:
-            if isinstance(provider, XaiProvider):
+            # A subclass that overrides `client` (e.g. to route through a gateway) is used as is, not bypassed.
+            if isinstance(provider, XaiProvider) and type(provider).client is XaiProvider.client:
                 client = provider._client_for_cache_key(key, derived=not explicit)  # pyright: ignore[reportPrivateUsage]
                 if client is not None:
                     return client
             if explicit:
                 warnings.warn(
                     '`xai_prompt_cache_key` was not sent: the xAI SDK only sets metadata per client, and Pydantic AI'
-                    " can't make a client for the key from this provider's pre-configured client. Set `x-grok-conv-id` in that"
+                    " can't make a client for the key from this provider's pre-configured or overridden client. Set `x-grok-conv-id` in that"
                     " client's `metadata` instead.",
                     UserWarning,
                     stacklevel=2,
@@ -1584,7 +1588,8 @@ def _prefix_cache_key(
 
     Only the static system prompts of the conversation's first request count, and only the static instructions, so
     dynamic ones don't change the key. Every tool the agent has counts, revealed or not, so the key doesn't change as
-    tools are revealed. `None` when there's none of these, so requests with nothing in common don't share a key.
+    tools are revealed. Tools the caller supplies, `kind='external'` as in AG-UI's frontend tools, are left out, so a
+    caller can't vary the key to make the provider build new clients. `None` when there's none of these, so requests with nothing in common don't share a key.
     """
     first_request = next((message for message in messages if isinstance(message, ModelRequest)), None)
     system_prompts = [
@@ -1598,6 +1603,7 @@ def _prefix_cache_key(
     tools = [
         [tool_def.name, tool_def.description, tool_def.parameters_json_schema]
         for tool_def in model_request_parameters.tool_defs.values()
+        if tool_def.kind != 'external'
     ]
     native_tools = [native_tool.kind for native_tool in model_request_parameters.native_tools]
     if not system_prompts and not instructions and not tools and not native_tools:

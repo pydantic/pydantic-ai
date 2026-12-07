@@ -26,6 +26,7 @@ from pydantic_ai.models import ModelRequestParameters
 from pydantic_ai.native_tools import WebSearchTool
 from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.providers import Provider
+from pydantic_ai.tools import ToolDefinition
 
 from ...conftest import try_import
 from ..mock_xai import create_response, create_stream_chunk
@@ -361,3 +362,42 @@ async def test_keyed_clients_are_reused_and_evicted(
     assert isinstance(stub, RecordingStub)
     assert stub.client_metadata == ((CONV_ID, 'a'),)
     assert c is not None
+
+
+async def test_provider_subclass_overriding_client_sends_no_key(allow_model_requests: None):
+    """A subclass that overrides `client` (e.g. to route through a gateway) is used as is, not bypassed."""
+    sent: list[Metadata] = []
+    gateway = recording_client(sent, [], api_key='gateway-key')
+
+    class GatewayProvider(XaiProvider):
+        @property
+        def client(self) -> AsyncClient:
+            return gateway
+
+    agent = Agent(model(GatewayProvider(api_key='test-key')), instructions='You are a travel agent.')
+
+    await agent.run('Paris?')
+    with pytest.warns(UserWarning, match='`xai_prompt_cache_key` was not sent'):
+        await agent.run('Paris?', model_settings=XaiModelSettings(xai_prompt_cache_key='tenant-a'))
+
+    assert sent == [(), ()]
+
+
+async def test_external_tools_dont_change_the_key(allow_model_requests: None, clients: Clients):
+    """Caller-supplied (`kind='external'`) tools, e.g. AG-UI frontend tools, can't vary the key."""
+    xai_model = model()
+
+    for description in ('First.', 'Second.'):
+        parameters = ModelRequestParameters(
+            function_tools=[
+                ToolDefinition(name='frontend', description=description, kind='external'),
+                ToolDefinition(name='lookup', description='Look up a city.'),
+            ]
+        )
+        request = ModelRequest(parts=[UserPromptPart('Paris?')], instructions='You are a travel agent.')
+        await xai_model.request([request], None, parameters)
+
+    keys = clients.keys()
+    assert keys[0] is not None
+    assert keys[0] == keys[1]
+    assert len(clients.created) == 1

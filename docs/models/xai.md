@@ -110,7 +110,7 @@ A client you pass as `xai_client` is yours to close, for example with `async wit
 
 xAI caches prompts automatically, but a cached prefix lives on one server. Requests that carry the same routing key, sent as `x-grok-conv-id` gRPC metadata, go to the same server, so a conversation can read the instructions and tools that another conversation already cached there. See xAI's docs on [maximizing cache hits](https://docs.x.ai/developers/advanced-api-usage/prompt-caching/maximizing-cache-hits).
 
-[`XaiModel`][pydantic_ai.models.xai.XaiModel] sends a key by default. It's derived from the model name, the static instructions and system prompts, and the tool definitions, so every conversation of an agent shares a key and agents with different instructions, system prompts or tools don't. [Dynamic instructions](../agent.md#instructions) and dynamic system prompts are left out, so they don't change it. A request without any of these gets no key.
+[`XaiModel`][pydantic_ai.models.xai.XaiModel] sends a key by default. It's derived from the model name, the static instructions and system prompts, and the tool definitions (not tools the caller supplies, such as AG-UI frontend tools, so a caller can't change it), so every conversation of an agent shares a key and agents with different instructions, system prompts or tools don't. [Dynamic instructions](../agent.md#instructions) and dynamic system prompts are left out, so they don't change it. A request without any of these gets no key.
 
 To use your own key, for example one per tenant so tenants don't share a cache server, or to send none, set [`xai_prompt_cache_key`][pydantic_ai.models.xai.XaiModelSettings.xai_prompt_cache_key]:
 
@@ -130,7 +130,7 @@ keyless_agent = Agent(model, model_settings=XaiModelSettings(xai_prompt_cache_ke
 
 The xAI SDK only sets gRPC metadata for a whole client, so the provider sends each key through a client of its own, built from its `api_key`, `api_host`, `timeout` and `metadata`. Each of those clients has its own gRPC channel; the provider keeps them for the 32 most recently used keys, and gRPC closes an evicted one's channel once no request is using it.
 
-A key you set wins, also over an `x-grok-conv-id` in `XaiProvider(metadata=...)`. `XaiModel` derives none when that metadata has one. A provider built from your own `xai_client` sends no key at all: `XaiModel` can't see that client's metadata, or build a client like it for the key. Setting `xai_prompt_cache_key` then warns that the key wasn't sent; put `x-grok-conv-id` in your client's `metadata` instead.
+A key you set wins, also over an `x-grok-conv-id` in `XaiProvider(metadata=...)`. `XaiModel` derives none when that metadata has one. Setting `False` stops the derived key, but can't remove an `x-grok-conv-id` you set in `XaiProvider(metadata=...)` or on your own `xai_client`: that header is your configuration, so it is still sent. A provider built from your own `xai_client`, or a subclass that overrides `client`, sends no key at all: `XaiModel` can't see that client's metadata, or build a client like it for the key. Setting `xai_prompt_cache_key` then warns that the key wasn't sent; put `x-grok-conv-id` in your client's `metadata` instead.
 
 `XaiProvider(metadata=...)` attaches gRPC metadata to every request the provider's client makes. It's a sequence of `(key, value)` string tuples forwarded verbatim to the underlying `xai_sdk.AsyncClient`. Like `api_host` and `timeout`, it is omitted when left unset and ignored when a custom `xai_sdk.AsyncClient` is passed.
 
