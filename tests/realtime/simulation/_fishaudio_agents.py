@@ -119,10 +119,8 @@ class _SimLiveKitTransport:
         return bool(self._in_flight)
 
     def deliver(self, count: int | None = None) -> None:
-        if count is None:
-            batch, self._in_flight = self._in_flight, []
-        else:
-            batch, self._in_flight = self._in_flight[:count], self._in_flight[count:]
+        end = len(self._in_flight) if count is None else count
+        batch, self._in_flight = self._in_flight[:end], self._in_flight[end:]
         for item in batch:
             self._ready.put_nowait(item)
 
