@@ -328,15 +328,15 @@ async def main():
         #> function_tool_result
 ```
 
-1. Hands the token on without answering, and keeps it on the server, keyed by tool call ID. A real handler would also record where the question went, as [A round trip in one process](#a-round-trip-in-one-process) does.
-2. The run is waiting now. A frontend would show the pending calls here, and your server would look up the token by tool call ID and resolve it once an approver it has authorized answers.
+1. Hands the token on without answering, and keeps it on the server, keyed by tool call ID, which is enough for this one run. Tool call IDs can repeat across runs, so a server handling many runs stores each pending request under an ID of its own, such as a database row's, and authorizes and resolves the decision against that record. A real handler would also record where the question went, as [A round trip in one process](#a-round-trip-in-one-process) does.
+2. The run is waiting now. A frontend would show the pending calls here, and your server would look up the token in its record of the pending request and resolve it once an approver it has authorized answers.
 
 _(To run this example, ensure `asyncio` is imported and add `asyncio.run(main())`; no other changes are needed.)_
 
 Currently the events are emitted by the default in-process wait and by Temporal with [`TemporalDurability`](../durable_execution/temporal.md#waiting-for-approvals-and-answers), where they're also published to the run's [Workflow Stream topic](../durable_execution/temporal.md#streaming-events-to-a-frontend-with-workflow-streams). On other engines that support waiting, the run waits without them.
 
 !!! warning "Keep the token on the server"
-    Whoever holds the token decides the calls, so it is never on a stream event. Don't forward it to a client, log it, or send it anywhere the handler wouldn't. Let the client answer by tool call ID, and look the token up on your server after checking that this user may decide that call.
+    Whoever holds the token decides the calls, so it is never on a stream event. Don't forward it to a client, log it, or send it anywhere the handler wouldn't. Let the client answer by the ID your server gave the pending request, and look the token up on your server after checking that this user may decide those calls.
 
 ## The same agent on DBOS
 

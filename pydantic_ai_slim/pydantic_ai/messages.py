@@ -8887,8 +8887,9 @@ class DeferredToolCallsWaitStartEvent:
     The event deliberately carries no resume token. Events reach every `event_stream_handler`, `iter()` and
     `run_stream_events()` consumer, and, on Temporal, the Workflow Stream topic, and an app that forwards raw
     events to a client would hand over the token, which lets whoever holds it decide the calls. The handler
-    receives the token, so your server maps each tool call ID in `requests` to it, and the client answers by
-    tool call ID once your server has authorized it.
+    receives the token, so your server keeps it with a record of the pending request under an ID of its own,
+    since tool call IDs can repeat across runs, and the client answers by that ID once your server has
+    authorized it.
 
     In a durable run, the engine must support it: currently the default in-process wait and Temporal
     with [`TemporalDurability`][pydantic_ai.durable_exec.temporal.TemporalDurability]. On other engines that
