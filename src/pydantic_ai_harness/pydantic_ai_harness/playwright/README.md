@@ -104,13 +104,13 @@ result = await agent.run('Open https://example.com and tell me the page title.')
 | `handle_next_dialog` | `(accept, prompt_text=None)` | a confirmation of how the next `alert`/`confirm`/`prompt` will be answered |
 | `network_requests` | `(url_contains=None, errors_only=False)` | requests the page made with their status, including ones the egress policy refused |
 
-Tools that change page or session state (`navigate`, `click`, `type_text`,
-`press_key`, `select_option`, `hover`, `scroll`, `go_back`, `go_forward`,
-`execute_js`, `tabs`, `handle_next_dialog`) are registered as
-[sequential tools](https://pydantic.dev/docs/ai/tools-toolsets/tools-advanced/#parallel-tool-calls-concurrency),
-so batched calls in one response run in the order the model emitted them, while
-read-only tools (`snapshot`, `get_text`, `screenshot`, `wait_for`,
-`console_messages`, `network_requests`) stay concurrent.
+State-changing tools (`navigate`, `click`, `type_text`, `press_key`,
+`select_option`, `hover`, `scroll`, `go_back`, `go_forward`, `execute_js`,
+`tabs`, `handle_next_dialog`) are
+[sequential](https://pydantic.dev/docs/ai/tools-toolsets/tools-advanced/#parallel-tool-calls-concurrency),
+so batched calls run in emitted order. Read-only tools (`snapshot`, `get_text`,
+`screenshot`, `wait_for`, `console_messages`, `network_requests`) stay
+concurrent.
 
 Every page action accepts an optional `timeout_ms` to override both defaults for
 that one call. An override has to be greater than 0: `0` disables the deadline
@@ -248,8 +248,8 @@ agent = Agent(
 The option takes an object rather than a path because agents commonly run in
 shared environments where the local filesystem is not somewhere to put anything
 durable: where the state lives is your decision, not the capability's. For the
-same reason `PlaywrightBrowser.from_spec` does not accept `storage_state`,
-because a spec would carry the cookies into whatever stores it. Set it on the
+same reason `PlaywrightBrowser.from_spec` does not accept `storage_state`:
+a spec would carry the cookies into whatever stores it. Set it on the
 constructed capability instead.
 
 The capability runs headless by default and does not drive the login flow
@@ -303,29 +303,28 @@ Existing tab and frame URLs must pass the egress policy before the session uses
 them. On refusal, Pydantic AI leaves the tab untouched; close or navigate the
 blocked tab in the provider browser and retry. Only `http(s)` pages,
 `about:blank`, and Chromium error pages are adopted. Non-web tabs (such as
-`chrome://`, extension pages, `file:`, `data:`, or `blob:`) and tabs containing
+`chrome://`, extension pages, `file:`, `data:`, or `blob:`) and tabs with
 non-web frames other than inline `srcdoc`, `data:`, or `blob:` subframes are
 ignored and do not count toward the eight-tab limit; if an adopted tab moves to
-one while attached, the session stops using it and returns a tool error. Extensions such as password managers inject
-their UI as a non-web frame, so use a profile whose extensions do not. A frame
-injected during a call (such as an extension's autofill menu) can still be
-captured by that call's `snapshot` or `screenshot_on_navigate`, but in the
-default CDP context is left out of what tools report and act on: page text,
-`wait_for` and `network_requests` leave it out, and while a tab holds it, that
-tab's console messages, page errors and dialogs are left out of
-`console_messages` and its `alert`, `confirm` and `prompt` dialogs are
-dismissed. Selectors that switch frames (`internal:control`) are refused in this
-mode, and a selector that uses an `aria-ref` has to be the handle alone, as
-`snapshot` issues it. The next call drops the tab.
+one while attached, the session stops using it and returns a tool error.
+
+Extensions such as password managers inject UI as a non-web frame, so use a
+profile whose extensions do not. A frame injected mid-call (such as an autofill
+menu) can still appear in that call's `snapshot` or `screenshot_on_navigate`,
+but in the default CDP context tools skip it: page text, `wait_for`, and
+`network_requests` leave it out, and while a tab holds it, that tab's console
+messages, page errors, and dialogs are omitted from `console_messages` and its
+`alert`, `confirm`, and `prompt` dialogs are dismissed. Frame-switching
+selectors (`internal:control`) are refused in this mode, and an `aria-ref`
+selector must be the bare handle `snapshot` issues. The next call drops the tab.
 
 While attached, the session refuses new service-worker registrations and leaves
-the browser's download and emulation settings unchanged. Playwright routes
-service-worker requests through the request guards, including workers registered
-before attachment, unless `PLAYWRIGHT_DISABLE_SERVICE_WORKER_NETWORK` is set.
-Connections opened before attachment bypass the request guards, as does a new
-WebSocket opened through a constructor reference saved by a script before
-attachment. Pages loaded before attachment can also register service workers and
-keep page APIs removed under an enforced policy (see
+download and emulation settings unchanged. Playwright routes service-worker
+requests through the request guards, including pre-attachment workers, unless
+`PLAYWRIGHT_DISABLE_SERVICE_WORKER_NETWORK` is set. Pre-attachment connections
+bypass the request guards, as does a WebSocket opened through a constructor
+reference saved before attachment. Pre-attachment pages can also register
+service workers and keep page APIs removed under an enforced policy (see
 [Egress and SSRF](#egress-and-ssrf)) until they navigate.
 
 ### Provisioning a browser per run
@@ -426,15 +425,14 @@ three places:
   wins.
 - `snapshot` includes frame content, and its refs carry the frame they came
   from (`f1e4` rather than `e4`). Passing such a ref to `click`, `type_text`,
-  `hover` or `get_text` resolves inside that frame, which is the one handle that
+  `hover`, or `get_text` resolves inside that frame, the one handle that
   reaches embedded content.
 
-With `cdp_context='default'`, page text, the child-frame waits of `wait_for` and
-the browser event logs leave out a frame outside the web, and a selector that
-switches frames itself (`internal:control`, which Playwright's frame locators
-produce) is refused, so a `snapshot` ref, passed on its own, is the way into a
-frame there, as [Reusing the default context](#reusing-the-default-context)
-describes.
+Under `cdp_context='default'`, page text, `wait_for` child-frame waits, and
+browser event logs skip non-web frames, and frame-switching selectors
+(`internal:control`, produced by Playwright frame locators) are refused. Use a
+bare `snapshot` ref to reach a frame there (see
+[Reusing the default context](#reusing-the-default-context)).
 
 The sweep over child frames is bounded, so one unresponsive embed cannot consume
 the action's deadline; whatever the other frames returned is kept.
@@ -521,12 +519,12 @@ redacted whichever tool returned them.
 
 ## Egress and SSRF
 
-By default the browser refuses addresses that are not globally routable:
-`169.254.169.254` (the cloud metadata endpoint), `127.0.0.1`, `::1`, `localhost`
-and `*.localhost` names, and the RFC 1918 private ranges. This applies even when
-no allowlist is set. A hostname is resolved first, so pointing a name at one of
-those addresses does not get past it. Set `block_private_addresses=False` when
-the agent should reach a local app or an internal dashboard.
+By default the browser refuses non-globally-routable addresses, even without an
+allowlist: `169.254.169.254` (cloud metadata), `127.0.0.1`, `::1`, `localhost`
+and `*.localhost`, and the RFC 1918 private ranges. A hostname is resolved
+first, so pointing a name at one of those addresses does not get past it. Set
+`block_private_addresses=False` when the agent should reach a local app or an
+internal dashboard.
 
 With `allowed_domains=None` (the default) the agent can reach any public URL.
 When the agent may act on untrusted input, set `allowed_domains` to an explicit

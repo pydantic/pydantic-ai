@@ -22,18 +22,19 @@ import uuid
 from collections.abc import Generator
 from typing import Any
 
+import anyio
 import pytest
 from pydantic import BaseModel
 
 try:
-    from dbos import DBOS, DBOSConfig, SetWorkflowID
+    from dbos import DBOS, DBOSConfig, SetWorkflowID, WorkflowHandleAsync
     from dbos._error import DBOSUnexpectedStepError
 
-    from pydantic_ai.durable_exec.dbos import DBOSDurability
+    from pydantic_ai.durable_exec.dbos import DBOSDurability, resolve_external_event
 except ImportError:  # pragma: lax no cover
     pytest.skip('dbos not installed', allow_module_level=True)
 
-from pydantic_ai import Agent, Tool, ToolDefinition
+from pydantic_ai import Agent, RunContext, Tool, ToolDefinition
 from pydantic_ai.capabilities import HandleDeferredToolCalls
 from pydantic_ai.exceptions import UsageLimitExceeded, UserError
 from pydantic_ai.messages import (
@@ -45,9 +46,11 @@ from pydantic_ai.messages import (
     UserPromptPart,
 )
 from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai.tools import DeferredToolRequests
 from pydantic_ai.toolsets.function import FunctionToolset
 from pydantic_ai.usage import UsageLimits
 from pydantic_ai_harness import CodeMode
+from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.harness.code_mode.stored_sessions import stored_session_pool
 
 
@@ -60,6 +63,12 @@ pytestmark = pytest.mark.xdist_group(name='harness-dbos')
 # ---------------------------------------------------------------------------
 # Fixtures
 # ---------------------------------------------------------------------------
+
+
+async def _result(handle: WorkflowHandleAsync[str], *, polling_interval_sec: float = 1.0) -> str:
+    """The workflow's result, failing instead of hanging if it never finishes."""
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        return await handle.get_result(polling_interval_sec=polling_interval_sec)
 
 
 @pytest.fixture(scope='module')
@@ -215,6 +224,52 @@ def run_gather_agent(prompt: str) -> str:
     return gather_agent.run_sync(prompt).output
 
 
+_deleted: list[str] = []
+_approval_tokens: list[str] = []
+_approval_call_ids: list[list[str]] = []
+_approval_asked: list[anyio.Event] = []
+
+
+def delete(path: str) -> str:
+    """Delete a file."""
+    _deleted.append(path)
+    return f'deleted {path}'
+
+
+def _delete_in_code_model(messages: list[ModelRequest | ModelResponse], info: AgentInfo) -> ModelResponse:
+    last = messages[-1]
+    assert isinstance(last, ModelRequest)
+    for part in last.parts:
+        if isinstance(part, ToolReturnPart):
+            return ModelResponse(parts=[TextPart(content=f'done: {part.content}')])
+    code = "await delete(path='a.txt')"
+    return ModelResponse(parts=[ToolCallPart(tool_name='run_code', args={'code': code}, tool_call_id='code')])
+
+
+async def _hand_on_approval(ctx: RunContext[None], requests: DeferredToolRequests, token: str) -> None:
+    _approval_tokens.append(token)
+    _approval_call_ids.append([call.tool_call_id for call in requests.approvals])
+    _approval_asked[-1].set()
+
+
+approval_agent = Agent(
+    FunctionModel(_delete_in_code_model),
+    name='code_mode_dbos_approval_agent',
+    deps_type=type(None),
+    toolsets=[FunctionToolset[None](tools=[Tool(delete, requires_approval=True)], id='files')],
+    capabilities=[
+        CodeMode[None](tools=['delete']),
+        DBOSDurability[None](),
+        HandleDeferredToolCalls[None](_hand_on_approval),
+    ],
+)
+
+
+@DBOS.workflow()
+async def run_approval_agent(prompt: str) -> str:
+    return (await approval_agent.run(prompt)).output
+
+
 class _ReplayCrash(BaseException):
     """Leave the workflow pending after its first step is recorded, so recovery replays it."""
 
@@ -282,27 +337,17 @@ outside_workflow_agent = Agent(
 )
 
 
-async def delete_scratch() -> str:
-    """Delete the scratch directory, once approved."""
-    # DBOS refuses the wait for the approval, so the tool never runs.
-    return 'deleted'  # pragma: no cover
-
-
-waiting_approval_agent = Agent(
+misconfigured_agent = Agent(
     FunctionModel(_replay_model),
-    name='code_mode_dbos_waiting_approval_agent',
-    toolsets=[FunctionToolset(tools=[Tool(delete_scratch, requires_approval=True)], id='scratch')],
-    capabilities=[
-        CodeMode(tools=['delete_scratch']),
-        HandleDeferredToolCalls(handler=lambda ctx, requests, token: None),
-        DBOSDurability(),
-    ],
+    name='code_mode_dbos_misconfigured_agent',
+    toolsets=[FunctionToolset(tools=[misconfigured], id='misconfigured')],
+    capabilities=[CodeMode(), DBOSDurability()],
 )
 
 
 @DBOS.workflow()
-def run_waiting_approval_agent(prompt: str) -> str:
-    return waiting_approval_agent.run_sync(prompt).output
+def run_misconfigured_agent(prompt: str) -> str:
+    return misconfigured_agent.run_sync(prompt).output
 
 
 def _submit_model(messages: list[ModelRequest | ModelResponse], info: AgentInfo) -> ModelResponse:
@@ -519,6 +564,43 @@ def test_gathered_calls_overlap_in_dbos_workflow(dbos_instance: DBOS) -> None:
     assert output == "done: ['a', 'b', 'c']"
 
 
+async def test_a_nested_call_waits_for_approval_in_dbos_workflow(dbos_instance: DBOS) -> None:
+    """A tool the code calls waits durably for its approval, and a fork replaying the wait doesn't ask again."""
+    _approval_asked.append(anyio.Event())
+    workflow_id = str(uuid.uuid4())
+    with SetWorkflowID(workflow_id):
+        handle = await DBOS.start_workflow_async(run_approval_agent, 'Delete a.txt')
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        await _approval_asked[-1].wait()
+    [token] = _approval_tokens
+    [[call_id]] = _approval_call_ids
+    assert _deleted == []
+
+    await resolve_external_event(token, {'approvals': {call_id: True}})
+    assert await _result(handle) == 'done: deleted a.txt'
+    assert _deleted == ['a.txt']
+
+    steps = await dbos_instance.list_workflow_steps_async(workflow_id)
+    # The wait is recorded in the workflow: its key, the handler's answer, and the receive with its timeout.
+    wait_steps = [
+        step['function_name']
+        for step in steps
+        if 'external_event' in step['function_name'] or step['function_name'] in ('DBOS.recv', 'DBOS.sleep')
+    ]
+    assert wait_steps == [
+        'code_mode_dbos_approval_agent__external_event.deferred_tool_calls',
+        'code_mode_dbos_approval_agent__external_event.deferred_tool_calls.ask',
+        'DBOS.recv',
+        'DBOS.sleep',
+    ]
+    fork = await DBOS.fork_workflow_async(workflow_id, steps[-1]['function_id'])
+    assert await _result(fork, polling_interval_sec=0.01) == 'done: deleted a.txt'
+    assert _approval_tokens == [token], 'the replay does not ask again'
+    # The approval is replayed from the recorded steps, but `delete` is a plain function tool, not a DBOS step, so the
+    # fork runs it again.
+    assert _deleted == ['a.txt', 'a.txt']
+
+
 @pytest.mark.parametrize('tool_name', ['lookup', 'lookup_in_order'])
 def test_replay_divergence_in_nested_call_fails_the_workflow(dbos_instance: DBOS, tool_name: str) -> None:
     """DBOS's error for a diverged replay fails the workflow, as it does for a native tool call.
@@ -553,17 +635,14 @@ def test_snippet_still_catches_the_error_outside_a_workflow(dbos_instance: DBOS,
     assert _replay_model_calls[-1] == ['caught']
 
 
-def test_refused_wait_in_nested_call_fails_the_workflow(dbos_instance: DBOS) -> None:
-    """DBOS's refusal to wait for an approval fails the workflow, as it does for a native tool call.
+def test_user_error_in_nested_call_fails_the_workflow(dbos_instance: DBOS) -> None:
+    """A `UserError` from a sandboxed call fails the workflow, as it does for a native tool call.
 
     It must not reach the sandbox, where a `try/except` would hide it and the run would succeed.
     """
     _replay_model_calls.clear()
-    with (
-        SetWorkflowID(str(uuid.uuid4())),
-        pytest.raises(UserError, match='DBOS does not support waiting for external events yet'),
-    ):
-        run_waiting_approval_agent('delete_scratch')
+    with SetWorkflowID(str(uuid.uuid4())), pytest.raises(UserError, match='misconfigured'):
+        run_misconfigured_agent('misconfigured')
     assert _replay_model_calls == [[]]
 
 
