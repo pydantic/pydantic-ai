@@ -11,7 +11,7 @@ from pydantic_ai import Agent, RunContext, ToolReturn
 from pydantic_ai.capabilities import AbstractCapability, Capability, Hooks, Toolset
 from pydantic_ai.durable_exec import DurabilityEngineSpec
 from pydantic_ai.durable_exec._toolset import Lifecycle
-from pydantic_ai.exceptions import UserError
+from pydantic_ai.exceptions import UsageLimitExceeded, UserError
 from pydantic_ai.messages import (
     ModelMessage,
     ModelRequest,
@@ -131,42 +131,83 @@ async def test_loading_enters_the_toolset_once_and_names_its_tools_in_the_return
     assert reveals == [['lookup']]
 
 
-async def test_a_failed_load_is_a_readable_failure_and_the_capability_stays_unloaded() -> None:
-    probe = _Probe(fail_enters=1)
-    attempts: list[str] = []
-
-    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        returns = [
-            part
-            for m in messages
-            if isinstance(m, ModelRequest)
-            for part in m.parts
-            if isinstance(part, ToolReturnPart)
-        ]
-        attempts.append(str(returns[-1].content) if returns else '')
-        if len(returns) < 2:
-            # The first load fails; the model tries again.
-            return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'billing'})])
-        if returns[-1].tool_name == 'load_capability':
-            return ModelResponse(parts=[ToolCallPart('lookup', {'order_id': 'A1'})])
-        return ModelResponse(parts=[TextPart(str(returns[-1].content))])
-
-    agent = Agent(FunctionModel(model_fn), capabilities=[_billing(probe)])
-    result = await agent.run('hi')
-
-    assert attempts[1] == snapshot(
-        "Couldn't load capability 'billing': setting up its tools failed (RuntimeError). It stays unloaded: continue without it, or call `load_capability` for it again to retry."
-    )
-    failed = [
+def _load_returns(messages: list[ModelMessage]) -> list[ToolReturnPart]:
+    return [
         part
-        for m in result.all_messages()
+        for m in messages
         if isinstance(m, ModelRequest)
         for part in m.parts
-        if isinstance(part, ToolReturnPart) and part.outcome == 'failed'
+        if isinstance(part, ToolReturnPart) and part.tool_name == 'load_capability'
     ]
-    assert len(failed) == 1
+
+
+async def test_a_failed_load_is_a_retry_and_the_capability_stays_unloaded() -> None:
+    probe = _Probe(fail_enters=1)
+    result = await Agent(FunctionModel(_load_until_it_works), capabilities=[_billing(probe)]).run('hi')
+
+    retries = [part for part in _load_returns(result.all_messages()) if part.outcome == 'retried']
+    assert [part.content for part in retries] == snapshot(
+        [
+            "Couldn't load capability 'billing': setting up its tools failed (RuntimeError). It stays unloaded: continue without it, or call `load_capability` for it again to retry."
+        ]
+    )
     # The second load connects, and the run goes on.
     assert (result.output, probe.enters, probe.exits) == ('A1: refunded', 1, 1)
+
+
+def _load_until_it_works(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    """Calls `load_capability` for `billing` until its tools are listed, then `lookup`, then answers with what it saw."""
+    returns = [
+        part for m in messages if isinstance(m, ModelRequest) for part in m.parts if isinstance(part, ToolReturnPart)
+    ]
+    if returns and returns[-1].tool_name == 'lookup':
+        return ModelResponse(parts=[TextPart(str(returns[-1].content))])
+    if any(tool.name == 'lookup' for tool in info.function_tools):
+        return ModelResponse(parts=[ToolCallPart('lookup', {'order_id': 'A1'})])
+    return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'billing'})])
+
+
+async def test_a_load_that_keeps_failing_ends_in_a_final_result_once_the_retries_are_spent() -> None:
+    probe = _Probe(fail_enters=10)
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        returns = _load_returns(messages)
+        if len(returns) < 3:
+            # A model that keeps trying, which the retries bound.
+            return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'billing'})])
+        return ModelResponse(parts=[TextPart('carrying on without it')])
+
+    result = await Agent(FunctionModel(model_fn), capabilities=[_billing(probe)]).run('hi')
+
+    returns = _load_returns(result.all_messages())
+    assert [part.outcome for part in returns] == ['retried', 'failed', 'failed']
+    final = returns[1]
+    assert final.content == snapshot(
+        "Couldn't load capability 'billing': setting up its tools failed (RuntimeError). It stays unloaded and `load_capability` retries are exhausted: continue without it."
+    )
+    # Neither the run nor the retries it has left end here: the failed result is no retry, and later loads aren't refused.
+    assert result.output == 'carrying on without it'
+    assert probe.fail_enters == 10 - 3
+
+
+async def test_a_failed_load_is_charged_to_the_same_retries_as_any_other_load_tool_retry() -> None:
+    probe = _Probe(fail_enters=1)
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        returns = _load_returns(messages)
+        if not returns:
+            # Spends the tool's one retry on an id that isn't loadable.
+            return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'nope'})])
+        if len(returns) == 1:
+            return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'billing'})])
+        return ModelResponse(parts=[TextPart('carrying on without it')])
+
+    result = await Agent(FunctionModel(model_fn), capabilities=[_billing(probe)]).run('hi')
+
+    returns = _load_returns(result.all_messages())
+    assert [part.outcome for part in returns] == ['retried', 'failed']
+    assert 'retries are exhausted' in str(returns[1].content)
+    assert (result.output, probe.enters, probe.fail_enters) == ('carrying on without it', 0, 0)
 
 
 class _InContainer(AbstractCapability[Any]):
@@ -199,7 +240,7 @@ async def test_a_failed_load_propagates_only_where_a_replay_could_connect_in_unr
         replays_orchestrator_code=replays,
         toolset_lifecycles={'function': 'enter-always', 'mcp': lifecycle, 'dynamic': 'enter-never'},
     )
-    probe = _Probe(fail_enters=1, error=RuntimeError('401 Unauthorized for url https://mcp.example/?token=sekret'))
+    probe = _Probe(fail_enters=2, error=RuntimeError('401 Unauthorized for url https://mcp.example/?token=sekret'))
     agent = Agent(FunctionModel(_loads_then_calls), capabilities=[_billing(probe), _InContainer(spec)])
 
     if propagates:
@@ -214,8 +255,34 @@ async def test_a_failed_load_propagates_only_where_a_replay_could_connect_in_unr
         assert "Couldn't load capability 'billing'" in result.output
 
 
+@pytest.mark.parametrize(
+    'error',
+    [
+        pytest.param(UserError('Tool names clash'), id='user-error'),
+        pytest.param(UsageLimitExceeded('Too many requests'), id='agent-run-error'),
+    ],
+)
+async def test_a_replayed_failed_load_raises_our_own_errors_unchanged(error: Exception) -> None:
+    spec = DurabilityEngineSpec(
+        engine_name='Replaying',
+        durable_unit_noun='step',
+        durable_container_noun='handler',
+        replays_orchestrator_code=True,
+        toolset_lifecycles={'function': 'enter-always', 'mcp': 'enter-always', 'dynamic': 'enter-never'},
+    )
+    probe = _Probe(fail_enters=1, error=error)
+    agent = Agent(FunctionModel(_loads_then_calls), capabilities=[_billing(probe), _InContainer(spec)])
+
+    with pytest.raises(type(error)) as exc_info:
+        await agent.run('hi')
+
+    # Not rewrapped in the sanitized `RuntimeError`: the engine can tell it's no failure worth retrying.
+    assert exc_info.value is error
+    assert (probe.enters, probe.exits) == (0, 0)
+
+
 async def test_a_failure_in_an_exception_group_is_described_by_its_first_leaf() -> None:
-    probe = _Probe(fail_enters=1, error=ExceptionGroup('unhandled errors in a TaskGroup', [ConnectionError('refused')]))
+    probe = _Probe(fail_enters=2, error=ExceptionGroup('unhandled errors in a TaskGroup', [ConnectionError('refused')]))
     result = await Agent(FunctionModel(_loads_then_calls), capabilities=[_billing(probe)]).run('hi')
 
     assert '(ConnectionError)' in str(result.output)
@@ -224,7 +291,7 @@ async def test_a_failure_in_an_exception_group_is_described_by_its_first_leaf() 
 
 
 async def test_a_toolset_that_fails_to_be_prepared_after_entering_is_exited() -> None:
-    probe = _Probe(fail_steps=1)
+    probe = _Probe(fail_steps=2)
     result = await Agent(FunctionModel(_loads_then_calls), capabilities=[_billing(probe)]).run('hi')
 
     assert '(RuntimeError)' in str(result.output)
