@@ -24,8 +24,10 @@ from pydantic_ai.messages import (
     ModelRequest,
     ModelRequestPart,
     ModelResponse,
+    ModelResponsePart,
     SystemPromptPart,
     TextContent,
+    ThinkingPart,
     ToolCallPart,
     ToolReturnPart,
     UserPromptPart,
@@ -230,7 +232,7 @@ def _pair_messages(original: Sequence[ModelMessage], missing_pairs: Sequence[Too
         messages.append(
             replace(
                 response,
-                parts=[pair.call_part for pair in ordered],
+                parts=_restored_response_parts(response, ordered),
                 usage=RequestUsage(),
                 provider_details=None,
                 metadata=None,
@@ -248,6 +250,17 @@ def _pair_messages(original: Sequence[ModelMessage], missing_pairs: Sequence[Too
             )
         )
     return messages
+
+
+def _restored_response_parts(response: ModelResponse, pairs: Sequence[ToolPair]) -> list[ModelResponsePart]:
+    """The pinned calls, with the thinking that came before them: a provider may refuse a call without its reasoning."""
+    calls = {pair.call_position[1] for pair in pairs}
+    last = max(calls)
+    return [
+        part
+        for index, part in enumerate(response.parts)
+        if index in calls or (index < last and isinstance(part, ThinkingPart))
+    ]
 
 
 def _leading_context_len(messages: Sequence[ModelMessage]) -> int:
@@ -367,6 +380,11 @@ def _split_off_system_prompts(messages: list[ModelMessage], index: int) -> int:
     )
     if count == 0:
         return index
-    system = ModelRequest(parts=message.parts[:count], timestamp=message.timestamp, run_id=message.run_id)
+    system = ModelRequest(
+        parts=message.parts[:count],
+        timestamp=message.timestamp,
+        run_id=message.run_id,
+        conversation_id=message.conversation_id,
+    )
     messages[index : index + 1] = [system, replace(message, parts=message.parts[count:])]
     return index + 1

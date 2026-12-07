@@ -22,6 +22,7 @@ from pydantic_ai.messages import (
     NativeToolReturnPart,
     SystemPromptPart,
     TextPart,
+    ThinkingPart,
     ToolCallPart,
     ToolReturnPart,
     ToolSearchCallPart,
@@ -298,6 +299,20 @@ class TestPinToolCall:
             ModelRequest(parts=[ret], timestamp=_T2, run_id='run-1'),
             _user('latest'),
         ]
+
+    def test_reinjected_pair_keeps_the_thinking_before_its_calls(self) -> None:
+        call, ret = pin_tool_call(
+            ToolCallPart('read', {}, tool_call_id='c1', id='fc_1'), ToolReturnPart('read', 'body', tool_call_id='c1')
+        )
+        thinking = ThinkingPart('need the file', id='rs_1', signature='sig')
+        other = ToolCallPart('list', {}, tool_call_id='c2')
+        response = ModelResponse(
+            parts=[thinking, TextPart('reading'), call, ThinkingPart('after'), other], timestamp=_T1
+        )
+        request = ModelRequest(parts=[ret, ToolReturnPart('list', 'x', tool_call_id='c2')], timestamp=_T1)
+        restored = reinject_pinned([_user('start'), response, request, _user('latest')], [_user('latest')])
+        assert isinstance(restored[0], ModelResponse)
+        assert restored[0].parts == [thinking, call]
 
     def test_reinjected_pair_follows_the_standing_system_prompt(self) -> None:
         call, ret = pin_tool_call(

@@ -1266,7 +1266,7 @@ A pinned part or tool pair is never summarized away or dropped; a strategy that 
 re-injects it verbatim near the top of the surviving history. A pinned tool pair only counts once
 its call sits in a `ModelResponse` followed by its return in a `ModelRequest` and both parts carry
 the marker; pinning only one side, or pinning copies that never replace the originals in history,
-has no effect. A dropped pinned pair is re-inserted as a `ModelResponse` carrying the call
+has no effect. A dropped pinned pair is re-inserted as a `ModelResponse` carrying the call (with the thinking that preceded it)
 immediately followed by a `ModelRequest` carrying its return, so the pair is never split, and
 in-place strategies (`ClearToolResults`, `DeduplicateFileReads`, `ClampOversizedMessages`,
 `PruneToolResults`, and `RelevanceCompaction` truncation) leave both its arguments and its result
