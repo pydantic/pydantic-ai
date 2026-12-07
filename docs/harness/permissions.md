@@ -105,7 +105,7 @@ In a [durable](../durable_execution/overview.md) run, `approval_ask` takes a res
 
 ## Reviewing what `'auto'` lets through
 
-`review` is an async function that decides, in `'auto'`, the calls nothing else decides: commands no rule allows and no `ask_commands` pattern matches, and calls to tools annotated `ToolAnnotations(read_only=False)`. It gets the run context and the call, and returns `True` to run it, for example once an [`ApprovalReviewer`](approval-reviewer.md) on a second model clears it, or `False` to hold it for the person like any other ask. Without `review` these calls run. Calls approved or remembered before aren't reviewed again, and a cleared call still needs any approval its tool requires. Pax's `auto` mode works this way.
+`review` is an async function that decides, in `'auto'`, the calls nothing else decides: commands no rule allows and no `ask_commands` pattern matches, and calls to tools annotated `ToolAnnotations(read_only=False)`. It gets the run context and the call, and returns `True` to run it, for example once an [`ApprovalReviewer`](approval-reviewer.md) on a second model clears it, or `False` to hold it for the person like any other ask. Without `review` these calls run. Calls approved or remembered before aren't reviewed again. A call whose arguments validation or a hook changed goes to the person unreviewed, so the review judges exactly what runs. A cleared call still needs any approval its tool requires. Pax's `auto` mode works this way.
 
 ## Rules
 

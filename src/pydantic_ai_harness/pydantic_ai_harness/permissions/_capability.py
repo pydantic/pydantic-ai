@@ -192,7 +192,8 @@ class Permissions(AbstractCapability[AgentDepsT]):
     `False` holds it for the person like any other ask.
 
     These are commands no rule allows and no `ask_commands` pattern matches, and calls to tools annotated
-    `read_only=False`. Calls approved or remembered before are not reviewed again.
+    `read_only=False`. Calls approved or remembered before are not reviewed again, and a call whose arguments
+    validation or a hook changed is held for the person unreviewed.
     """
 
     remembered: MutableSet[RememberedApproval] = field(
@@ -259,7 +260,10 @@ class Permissions(AbstractCapability[AgentDepsT]):
             decision.verdict == 'ask'
             and decision.review
             and self.review is not None
-            and await self.review(ctx, replace(call, args=args))
+            # A call whose arguments validation or a hook changed goes to the person: the review would otherwise
+            # judge arguments other than those that run, or send ones the model never saw.
+            and call.args_as_dict() == args
+            and await self.review(ctx, call)
         ):
             decision = decision._replace(verdict='allow', source='reviewed')
         _trace(ctx, mode, decision)
