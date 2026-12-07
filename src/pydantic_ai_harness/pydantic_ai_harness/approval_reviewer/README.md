@@ -292,6 +292,8 @@ Calls in one batch are reviewed one at a time, in the order the model made them,
 
 Each review's model usage is added to the outer run's usage and respects its usage limits. A review claims its request on the shared usage before it calls the model, so the run's `request_limit` bounds the reviews too. A review the budget cannot fit is not made, and the call is left for the person.
 
+`await reviewer.review(ctx, call)` reviews one call outside the approval flow and returns its `ApprovalReview`, whatever `tools` selects, for example from a [`Permissions(review=...)`](https://pydantic.dev/docs/ai/harness/permissions/#reviewing-what-auto-lets-through) function.
+
 ## Durable execution
 
 Inside a durable workflow or flow (Temporal, DBOS, Prefect) each review is a durable operation. It is checkpointed under the name `<agent>__capability__<id>.review`, so a replay reuses the recorded answer instead of asking the model again: a call approved on the first execution is approved on every replay, and the reviewer is billed once.
