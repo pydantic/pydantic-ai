@@ -18,6 +18,7 @@ from collections.abc import (
     Mapping,
     Sequence,
 )
+from contextlib import AbstractContextManager
 from copy import copy
 from dataclasses import dataclass, field, replace
 from functools import partial
@@ -3246,10 +3247,14 @@ class RealtimeSession:
         event: RealtimeCodecEvent,
     ) -> bool:
         """Process one upstream event onto the queue; return `True` to stop the pump (a limit tripped)."""
-        ctx = self._tool_manager.ctx
         # Bound for this event alone, so a run a hook or tool it triggers starts inherits the session's user.
-        with _run_user.bind_user_id(ctx.user_id if ctx is not None else None):
+        with self._bind_session_user():
             return await self._handle_pump_event_bound(event)
+
+    def _bind_session_user(self) -> AbstractContextManager[None]:
+        """Make the session's user what a run started in the block inherits."""
+        ctx = self._tool_manager.ctx
+        return _run_user.bind_user_id(ctx.user_id if ctx is not None else None)
 
     async def _handle_pump_event_bound(
         self,
@@ -3654,20 +3659,29 @@ class RealtimeSession:
         self._start_pump()
         source = self._queue_events()
         stream: AsyncIterable[RealtimeEvent] = source
-        if self._wrap_event_stream is not None:
-            # The wrapper vocabulary is the `AgentStreamEvent` superset, but a wrapper applied to a
-            # realtime stream must yield the `RealtimeEvent` subset exposed by the session.
-            stream = cast('AsyncIterable[RealtimeEvent]', self._wrap_event_stream(source))
-        stream_iterator = aiter(stream)
+        # The consumer drives this iterator, so the event listeners and stream wrappers it runs are bound to the
+        # session's user while they advance or close, and never across a `yield` to the consumer.
+        with self._bind_session_user():
+            if self._wrap_event_stream is not None:
+                # The wrapper vocabulary is the `AgentStreamEvent` superset, but a wrapper applied to a
+                # realtime stream must yield the `RealtimeEvent` subset exposed by the session.
+                stream = cast('AsyncIterable[RealtimeEvent]', self._wrap_event_stream(source))
+            stream_iterator = aiter(stream)
         try:
-            async for event in stream_iterator:  # pragma: no branch
+            while True:
+                with self._bind_session_user():
+                    try:
+                        event = await anext(stream_iterator)
+                    except StopAsyncIteration:
+                        break
                 yield event
         finally:
             # Nobody reads the queue past this point, so the bound applies again before the wrapper's
             # cleanup runs, however long that takes.
             self._iterator_active = False
             self._trim_queue()
-            await aclose_all((stream_iterator, stream, source))
+            with self._bind_session_user():
+                await aclose_all((stream_iterator, stream, source))
 
     async def _queue_events(self) -> AsyncIterator[RealtimeEvent]:
         """The events on the session queue, raising each error on it not delivered already, until the stream ends."""
