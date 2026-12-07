@@ -1255,6 +1255,47 @@ async def test_tool_calls_limit_counts_calls_approved_inline():
     assert executed == []
 
 
+async def test_tool_calls_limit_counts_plain_and_inline_approved_calls_together():
+    """In a batch mixing plain calls and calls approved inline, the approved calls count on top of the plain ones.
+
+    The plain calls run first and are counted as they run, so the check before the approved calls sees them: two of
+    each under a limit of 3 runs the plain calls and none of the approved ones.
+    """
+    executed: list[str] = []
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) > 1:
+            return ModelResponse(parts=[TextPart('Done.')])  # pragma: no cover
+        return ModelResponse(
+            parts=[
+                *(ToolCallPart('read', {}, tool_call_id=f'read_{i}') for i in range(2)),
+                *(ToolCallPart('delete', {}, tool_call_id=f'delete_{i}') for i in range(2)),
+            ]
+        )
+
+    def approve_all(ctx: RunContext[None], requests: DeferredToolRequests) -> DeferredToolResults:
+        return requests.build_results(approvals={call.tool_call_id: True for call in requests.approvals})
+
+    agent = Agent(FunctionModel(model), deps_type=type(None), capabilities=[HandleDeferredToolCalls(approve_all)])
+
+    @agent.tool_plain
+    def read() -> str:
+        executed.append('read')
+        return 'read'
+
+    @agent.tool_plain(requires_approval=True)
+    def delete() -> str:
+        executed.append('delete')  # pragma: no cover
+        return 'deleted'  # pragma: no cover
+
+    with pytest.raises(
+        UsageLimitExceeded,
+        match=re.escape('The next tool call(s) would exceed the tool_calls_limit of 3 (tool_calls=4).'),
+    ):
+        await agent.run('Read, then delete', usage_limits=UsageLimits(tool_calls_limit=3))
+    assert executed == ['read', 'read']
+
+
 @pytest.mark.parametrize(('approve', 'tool_calls_limit', 'expected_executed'), [(True, 3, 3), (False, 1, 0)])
 async def test_tool_calls_limit_inline_approvals_within_limit(
     approve: bool, tool_calls_limit: int, expected_executed: int
