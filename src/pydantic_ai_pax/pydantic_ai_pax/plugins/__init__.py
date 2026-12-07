@@ -351,7 +351,8 @@ class SidePanel:
 class ACPSurface:
     """What a plugin contributes to `pax acp`; return it from `Plugin.get_acp_surface`.
 
-    `open_acp_agent` composes loaded plugins' surfaces in load order with `acp.*` settings:
+    `open_acp_agent` reads surfaces from a launch-scoped load (no session events) and composes them in load order
+    with `acp.*` settings; `commands` and `usage` run on the invoking session's own plugin:
 
     - `tool_presenter`s chain ahead of `default_coding_presenter`.
     - `prompt_capabilities`: explicit `acp.prompt.*` user overrides win; unset keys are OR-merged field-by-field across defaults and every plugin surface.

@@ -4092,8 +4092,10 @@ class Docs(Plugin):
 ### Contribute to the ACP surface: `get_acp_surface()`
 
 Return an `ACPSurface` to describe how a plugin's tools, models, prompt capabilities, commands, or
-usage updates appear in `pax acp`. `open_acp_agent` composes loaded plugins' surfaces in load order
-with Pax's `acp.*` settings and validates the result before `initialize`:
+usage updates appear in `pax acp`. ACP fixes these at `initialize`, before any session opens, so
+`open_acp_agent` reads them from a launch-scoped load of your plugins (rooted at the folder `pax acp`
+started in, firing no `on_session_start` or `on_session_end`, and closed before serving). It composes
+those surfaces in load order with Pax's `acp.*` settings and validates the result:
 
 - `tool_presenter`s chain in load order ahead of `default_coding_presenter`.
 - `prompt_capabilities`: explicit `acp.prompt.*` user overrides win; unset keys are OR-merged
@@ -4102,8 +4104,12 @@ with Pax's `acp.*` settings and validates the result before `initialize`:
   `models` list wins.
 - `commands`: concatenated in load order across every loaded plugin's surface (duplicate command
   names fail loudly at launch). Only commands listed in `ACPSurface.commands` (not terminal
-  `get_commands()`) are advertised via `availableCommandsUpdate` and dispatched over ACP.
-- `usage`: the first non-`None` value wins and receives the turn's full `RunUsage`.
+  `get_commands()`) are advertised via `availableCommandsUpdate`; each runs on the invoking session's
+  own plugin.
+- `usage`: the first non-`None` value of the session's own plugins wins and receives the turn's full
+  `RunUsage`.
+
+Keep `tool_presenter` free of per-session state: it comes from the launch-scoped load.
 
 ```python
 from acp import schema

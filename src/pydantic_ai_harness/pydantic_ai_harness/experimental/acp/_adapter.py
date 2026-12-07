@@ -600,8 +600,6 @@ class PydanticAIACPAgent(acp.Agent, Generic[AgentDepsT, OutputDataT]):
         async def _send() -> None:
             # Yield once so the `session/new` or `session/load` response flushes before the update.
             await anyio.sleep(0)
-            if session_id not in self._sessions:
-                return
             try:
                 await conn.session_update(session_id=session_id, update=update)
             except (acp.RequestError, ConnectionError, BrokenPipeError):
@@ -637,21 +635,21 @@ class PydanticAIACPAgent(acp.Agent, Generic[AgentDepsT, OutputDataT]):
 
     async def _run_command(
         self,
+        conn: Client,
         state: SessionState[AgentDepsT],
         cmd: ACPCommand,
         prompt: list[PromptContentBlock],
         text: str,
     ) -> schema.PromptResponse:
         output = await cmd.handler(state.session_id, text)
-        if self._sessions.get(state.session_id) is state:
-            chunk = acp.update_agent_message_text(output) if output else None
-            if chunk is not None and self._conn is not None:
-                await self._conn.session_update(session_id=state.session_id, update=chunk)
-            if self._session_store is not None:
-                state.transcript.extend(acp.update_user_message(block) for block in prompt)
-                if chunk is not None:
-                    state.transcript.append(chunk)
-                await self._persist(state)
+        chunk = acp.update_agent_message_text(output) if output else None
+        if chunk is not None:
+            await conn.session_update(session_id=state.session_id, update=chunk)
+        if self._session_store is not None:
+            state.transcript.extend(acp.update_user_message(block) for block in prompt)
+            if chunk is not None:
+                state.transcript.append(chunk)
+            await self._persist(state)
         return schema.PromptResponse(stop_reason='end_turn')
 
     async def prompt(
@@ -667,7 +665,7 @@ class PydanticAIACPAgent(acp.Agent, Generic[AgentDepsT, OutputDataT]):
         stop reason; a cancelled turn's prompt and partial output are not committed to the
         session history.
         """
-        if self._conn is None:  # pragma: no cover - on_connect always runs first in practice
+        if (conn := self._conn) is None:  # pragma: no cover - on_connect always runs first in practice
             raise RuntimeError('prompt() called before on_connect()')
         state = self._sessions.get(session_id)
         if state is None:
@@ -684,7 +682,7 @@ class PydanticAIACPAgent(acp.Agent, Generic[AgentDepsT, OutputDataT]):
                 raise _session_not_found(session_id, reason='session was closed while the prompt was queued')
             state.cancel_requested = False
             coro = (
-                self._run_command(state, matched_command[0], prompt, matched_command[1])
+                self._run_command(conn, state, matched_command[0], prompt, matched_command[1])
                 if matched_command is not None
                 else self._run_turn(state, prompt, user_content)
             )

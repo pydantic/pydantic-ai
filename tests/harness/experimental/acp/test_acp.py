@@ -2829,6 +2829,31 @@ class TestCommandsAndUsageUpdate:
             for u in reloaded_client.updates
         )
 
+    async def test_command_without_output_persists_only_the_prompt(self, tmp_path: Path) -> None:
+        from pydantic_ai_harness.experimental.acp import ACPCommand
+
+        async def quiet(_session_id: str, _text: str) -> str:
+            return ''
+
+        store = InMemorySessionStore()
+        adapter: PydanticAIACPAgent[None, str] = PydanticAIACPAgent(
+            Agent(TestModel(custom_output_text='hello')),
+            session_store=store,
+            commands=(ACPCommand(name='quiet', description='No output', handler=quiet),),
+        )
+        client = FakeClient()
+        adapter.on_connect(client)
+        await adapter.initialize(protocol_version=1)
+        session = await adapter.new_session(cwd=str(tmp_path))
+        response = await adapter.prompt(prompt=[acp.text_block('/quiet')], session_id=session.session_id)
+        await adapter.close()
+
+        assert response.stop_reason == 'end_turn'
+        assert not any(isinstance(u, schema.AgentMessageChunk) for u in client.updates)
+        stored = await store.load(session.session_id)
+        assert stored is not None
+        assert [type(u) for u in stored.updates] == [schema.UserMessageChunk]
+
     async def test_close_drains_available_commands_task_without_close_session(self, tmp_path: Path) -> None:
         from pydantic_ai_harness.experimental.acp import ACPCommand
 
