@@ -8,6 +8,7 @@ from typing import get_args
 
 import anyio
 import pytest
+from pydantic_core import to_jsonable_python
 from rich.console import Console
 
 from pydantic_ai import Agent, DeferredToolRequests, RunContext, Tool, ToolDenied
@@ -407,14 +408,20 @@ async def test_approval_handler_answers_held_calls_and_backstop_denies_the_rest(
 
 
 @pytest.mark.parametrize(
-    ('command', 'answer', 'asks'),
-    [('rm -rf doomed', 'no', True), ('ls doomed', 'yes', True), ('ls doomed', 'no', False)],
+    ('code', 'answer', 'asks', 'reviews'),
+    [
+        pytest.param("await shell(command='rm -rf doomed')", 'no', True, 0, id='ask-pattern'),
+        pytest.param("await shell(command='ls doomed')", 'yes', True, 1, id='flagged'),
+        pytest.param("await shell(command='ls doomed')", 'no', False, 1, id='cleared'),
+        pytest.param("await shell(command='ls ' + 'doomed')", 'no', True, 0, id='computed'),
+        pytest.param("await shell(command='ls doomed')  # again", 'no', True, 0, id='denied-in-an-earlier-cell'),
+    ],
 )
 async def test_code_mode_holds_a_shell_call_from_run_code(
-    tmp_path: Path, command: str, answer: str, asks: bool
+    tmp_path: Path, code: str, answer: str, asks: bool, reviews: int
 ) -> None:
     """Code mode folds `shell` into `run_code`, keeping `code_arg_name`, so its commands are held; the reviewer judges
-    the `run_code` cell the model wrote, not the command it computed."""
+    the `run_code` cell the model wrote, and only a command written in it."""
     (tmp_path / 'doomed').mkdir()
     asked: list[PermissionRequest] = []
 
@@ -422,7 +429,16 @@ async def test_code_mode_holds_a_shell_call_from_run_code(
         asked.append(held)
         return PermissionDecision(approved=False)
 
-    calls = iter([ToolCallPart('run_code', {'code': f'await shell(command={command!r})'})])
+    calls = iter([ToolCallPart('run_code', {'code': code})])
+    nested = ToolCallPart('shell', {'command': 'ls doomed'}, tool_call_id='old__1')
+    denied = ToolReturnPart('shell', 'Denied.', tool_call_id='old__1', outcome='denied')
+    cell = {'tool_calls': {'old__1': nested}, 'tool_returns': {'old__1': denied}}
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('look')]),
+        ModelResponse(parts=[ToolCallPart('run_code', {'code': 'x'}, tool_call_id='old')]),
+        ModelRequest(parts=[ToolReturnPart('run_code', 'ran', tool_call_id='old', metadata=to_jsonable_python(cell))]),
+        ModelResponse(parts=[TextPart('noted')]),
+    ]
 
     reviewed: list[str] = []
 
@@ -436,10 +452,11 @@ async def test_code_mode_holds_a_shell_call_from_run_code(
     granted = (Shell[object](tools=['shell'], denied_commands=[]), *permissions)
     sandbox = speculative_capabilities(SpeculationCounters(), granted)
     capabilities = [LocalWorkspace(tmp_path), *granted, approval_handler(deny), *sandbox]
-    await Agent(streamed(respond), capabilities=capabilities).run('go', conversation_id='c')
-    assert [held.subject for held in asked] == ([command] if asks else [])
+    earlier = history if 'again' in code else None
+    await Agent(streamed(respond), capabilities=capabilities).run('go', conversation_id='c', message_history=earlier)
+    assert bool(asked) is asks
     assert (tmp_path / 'doomed').is_dir()
-    assert all('run_code' in prompt for prompt in reviewed) and len(reviewed) == (0 if command.startswith('rm') else 1)
+    assert all('run_code' in prompt for prompt in reviewed) and len(reviewed) == reviews
 
 
 async def test_the_terminal_can_answer_the_browsers_approval_first() -> None:
@@ -591,13 +608,11 @@ class _RealtimeLikeModel(AbstractModel):
         raise NotImplementedError
 
 
-async def test_without_a_request_response_model_or_a_model_call_auto_stays_rule_based() -> None:
+async def test_without_a_request_response_model_auto_stays_rule_based_and_without_a_model_call_it_asks() -> None:
     call = ToolCallPart('run_command', {'command': 'ls'}, tool_call_id='x')
-    made: list[ModelMessage] = [ModelResponse(parts=[call])]
-    assert await review_call(
-        RunContext[None](deps=None, model=_RealtimeLikeModel(), usage=RunUsage(), messages=made), call
-    )
-    assert await review_call(RunContext[None](deps=None, model=TestModel(), usage=RunUsage()), call)
+    assert await review_call(RunContext[None](deps=None, model=_RealtimeLikeModel(), usage=RunUsage()), call)
+    # A call dispatched before the model's response is recorded, as code mode's eager calls are, has nothing to review.
+    assert not await review_call(RunContext[None](deps=None, model=TestModel(), usage=RunUsage()), call)
 
 
 def test_settings_copy_the_harness_permission_mode() -> None:

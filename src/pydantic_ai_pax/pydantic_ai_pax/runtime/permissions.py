@@ -121,56 +121,76 @@ def session_permissions(
 async def review_call(ctx: RunContext[AgentDepsT], call: ToolCallPart) -> bool:
     """Whether a command `auto` leaves undecided runs: the run's model clears it, through harness `ApprovalReviewer`.
 
-    The reviewer sees the call the model made, which is the `run_code` cell for a command run inside one, and this
-    turn's typed prompt, never tool results, so text the agent read can't talk it into approving. A command the user
-    denied before goes back to them. Without a request-response model, or a model call to review, `auto` stays
-    rule-based and the command runs.
+    The reviewer sees the call the model made, or for a command inside a `run_code` cell, that cell, when the command
+    is written in it. It also sees this turn's typed prompt, never tool results, so text the agent read can't talk it
+    into approving. A command the user denied before, one computed in a cell, or one with no model call to review
+    goes to the user. Without a request-response model, `auto` stays rule-based and the command runs.
     """
-    if _denied_before(ctx.messages, call):
-        return False
-    made = _model_call(ctx.messages, call)
-    if not is_request_response_model(ctx.model) or made is None:
+    if not is_request_response_model(ctx.model):
         return True
+    made = _model_call(ctx, call)
+    if made is None or _denied_before(ctx.messages, call):
+        return False
     reviewer = ApprovalReviewer[AgentDepsT](ctx.model, question=REVIEW_QUESTION, include_conversation=True)
     prompt = _typed(ctx.prompt)
     messages: list[ModelMessage] = [] if prompt is None else [ModelRequest(parts=[UserPromptPart(prompt)])]
     return (await reviewer.review(replace(ctx, messages=messages), made)).decision == 'approve'
 
 
-def _model_call(messages: Sequence[ModelMessage], call: ToolCallPart) -> ToolCallPart | None:
-    """The call in the model's latest response that is `call`, or the `run_code` cell that made it."""
-    response = next((message for message in reversed(messages) if isinstance(message, ModelResponse)), None)
-    parts = response.parts if response is not None else ()
-    # Code mode numbers a cell's calls `<cell id>__<n>`.
-    return next(
-        (
-            part
-            for part in parts
-            if isinstance(part, ToolCallPart)
-            and (part.tool_call_id == call.tool_call_id or call.tool_call_id.startswith(f'{part.tool_call_id}__'))
-        ),
-        None,
-    )
+def _model_call(ctx: RunContext[AgentDepsT], call: ToolCallPart) -> ToolCallPart | None:
+    """The call in the model's latest response that is `call`, or the `run_code` cell whose code holds its command."""
+    response = next((message for message in reversed(ctx.messages) if isinstance(message, ModelResponse)), None)
+    for part in response.parts if response is not None else ():
+        if not isinstance(part, ToolCallPart):
+            continue
+        if part.tool_call_id == call.tool_call_id:
+            return part
+        # Code mode numbers a cell's calls `<cell id>__<n>`.
+        if call.tool_call_id.startswith(f'{part.tool_call_id}__'):
+            return part if _written_in(ctx, call, str(part.args_as_dict().get('code', ''))) else None
+    return None
+
+
+def _written_in(ctx: RunContext[AgentDepsT], call: ToolCallPart, code: str) -> bool:
+    """Whether `call`'s command appears as written in `code`, rather than computed from what the cell read."""
+    tool_def = ctx.tool_manager.get_tool_def(call.tool_name) if ctx.tool_manager is not None else None
+    name = (tool_def.metadata or {}).get('code_arg_name') if tool_def is not None else None
+    command = call.args_as_dict().get(name) if isinstance(name, str) else None
+    return isinstance(command, str) and command in code
 
 
 def _denied_before(messages: Sequence[ModelMessage], call: ToolCallPart) -> bool:
-    """Whether a call with the same tool and arguments was denied earlier in `messages`."""
-    denied = {
-        part.tool_call_id
-        for message in messages
-        for part in message.parts
-        if isinstance(part, ToolReturnPart) and part.outcome == 'denied'
-    }
-    return any(
-        isinstance(part, ToolCallPart)
-        and part.tool_call_id in denied
-        and part.tool_name == call.tool_name
-        # The call under review has its defaults filled in; the earlier one as the model sent it.
-        and part.args_as_dict().items() <= call.args_as_dict().items()
-        for message in messages
-        if isinstance(message, ModelResponse)
-        for part in message.parts
-    )
+    """Whether a call with the same tool and arguments was denied earlier in `messages`, also inside a `run_code` cell."""
+    args = call.args_as_dict().items()
+    # The call under review has its defaults filled in; an earlier one is as the model or the cell sent it.
+    return any(name == call.tool_name and earlier.items() <= args for name, earlier in _denied_calls(messages))
+
+
+def _denied_calls(messages: Sequence[ModelMessage]) -> list[tuple[str, dict[str, Any]]]:
+    """The tool and arguments of each denied call in `messages`, and of each denied call code mode records."""
+    calls: dict[str, ToolCallPart] = {}
+    denied: set[str] = set()
+    for message in messages:
+        for part in message.parts:
+            if isinstance(part, ToolCallPart):
+                calls[part.tool_call_id] = part
+            elif isinstance(part, ToolReturnPart):
+                if part.outcome == 'denied':
+                    denied.add(part.tool_call_id)
+                try:
+                    cell = _CellRecord.model_validate(part.metadata)
+                except ValidationError:
+                    continue
+                calls.update(cell.tool_calls)
+                denied.update(call_id for call_id, nested in cell.tool_returns.items() if nested.outcome == 'denied')
+    return [(calls[call_id].tool_name, calls[call_id].args_as_dict()) for call_id in denied if call_id in calls]
+
+
+class _CellRecord(BaseModel):
+    """What code mode records on a `run_code` return: the calls its cell made and what they returned."""
+
+    tool_calls: dict[str, ToolCallPart]
+    tool_returns: dict[str, ToolReturnPart]
 
 
 def _typed(prompt: str | Sequence[UserContent] | None) -> str | list[UserContent] | None:
