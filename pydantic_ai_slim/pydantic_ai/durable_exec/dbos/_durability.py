@@ -25,10 +25,7 @@ from pydantic_ai._utils import now_utc
 from pydantic_ai.agent import EventStreamHandler, ParallelExecutionMode
 from pydantic_ai.agent.abstract import AbstractAgent
 from pydantic_ai.capabilities import SetToolMetadata
-from pydantic_ai.capabilities.abstract import (
-    AbstractCapability,
-    WrapRunHandler,
-)
+from pydantic_ai.capabilities.abstract import AbstractCapability, WrapRunHandler
 from pydantic_ai.durable_exec._base import (
     REJECTED_EVENT_DISPATCH_PATCH,
     BaseDurabilityCapability,

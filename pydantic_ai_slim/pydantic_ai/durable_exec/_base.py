@@ -62,7 +62,7 @@ from pydantic_ai.exceptions import (
 )
 from pydantic_ai.external_events import _refuse_unsupported_external_events  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai.messages import (
-    _PYDANTIC_AI_METADATA_KEY,  # pyright: ignore[reportPrivateUsage],
+    _PYDANTIC_AI_METADATA_KEY,  # pyright: ignore[reportPrivateUsage]
     AgentStreamEvent,
     ModelRequest,
     ModelResponse,
@@ -1602,10 +1602,6 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
         work is dispatched, before it starts, and run the work with the runner it returns. Here, the runner just runs it.
         """
         return _run_body
-
-    async def run_concurrent_unit(self, ctx: RunContext[AgentDepsT], key: str, body: Callable[[], Awaitable[_T]]) -> _T:
-        """Dispatch `body` with `dispatch_concurrent_unit` and run it."""
-        return await (await self.dispatch_concurrent_unit(ctx, key))(body)
 
     async def can_scope_concurrent_units(self) -> bool:
         """Whether work run through `dispatch_concurrent_unit` keeps its own recorded results on recovery.
