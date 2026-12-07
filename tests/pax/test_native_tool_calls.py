@@ -6,6 +6,7 @@ from inline_snapshot import snapshot
 from rich.console import Console
 
 from pydantic_ai.messages import (
+    AgentStreamEvent,
     ModelRequest,
     ModelResponse,
     NativeToolCallPart,
@@ -116,6 +117,23 @@ async def test_resumed_history_shows_native_calls() -> None:
         '● web_search (anthropic) query="pydantic ai"\n  ⎿ 2 results: ai.pydantic.dev, github.com\n'
         in output.getvalue()
     )
+
+
+async def test_plugin_renderers_see_the_same_native_events_live_and_resumed() -> None:
+    seen: list[AgentStreamEvent] = []
+
+    def record(event: AgentStreamEvent) -> None:
+        seen.append(event)
+
+    live = StreamRenderer(Console(file=io.StringIO()), stop_loading=lambda: None, renderers=[record], smooth=False)
+    for index, part in enumerate((SEARCH, SEARCH_RESULT)):
+        await live.on_stream_event(PartStartEvent(index=index, part=part))
+        await live.on_stream_event(PartEndEvent(index=index, part=part))
+    live_events, seen[:] = list(seen), []
+    console = Console(file=io.StringIO())
+    resumed = StreamRenderer(console, stop_loading=lambda: None, renderers=[record], smooth=False)
+    await render_history([ModelResponse(parts=[SEARCH, SEARCH_RESULT])], console=console, renderer=resumed)
+    assert seen == live_events
 
 
 def test_web_shows_native_calls_live_and_from_history() -> None:

@@ -22,7 +22,6 @@ from pydantic_ai.messages import (
 from pydantic_ai_pax.runtime.imported_history import is_typed_prompt
 from pydantic_ai_pax.ui.prompt.prompt_surface import PromptSurface
 from pydantic_ai_pax.ui.rendering import theme
-from pydantic_ai_pax.ui.rendering.native_tool_calls import native_tool_event
 from pydantic_ai_pax.ui.rendering.rendering import StreamRenderer, print_prompt
 
 RESUMED_TURNS = 10
@@ -103,12 +102,10 @@ async def _render_response(response: ModelResponse, *, renderer: StreamRenderer)
     """Show `response`'s text, thinking, and tool calls, native ones included, as their parts streamed."""
     for index, part in enumerate(response.parts):
         match part:
-            case TextPart() | ThinkingPart():
+            case TextPart() | ThinkingPart() | NativeToolCallPart() | NativeToolReturnPart():
                 await renderer.on_stream_event(PartStartEvent(index=index, part=part))
                 await renderer.on_stream_event(PartEndEvent(index=index, part=part))
             case ToolCallPart():
                 await renderer.on_stream_event(FunctionToolCallEvent(part))
-            case NativeToolCallPart() | NativeToolReturnPart():
-                await renderer.on_stream_event(native_tool_event(part))
             case _:
                 pass

@@ -37,19 +37,12 @@ def native_result(part: NativeToolReturnPart) -> ToolReturnPart:
     return ToolReturnPart(name, _summary(part), part.tool_call_id, outcome='failed' if failed else part.outcome)
 
 
-def native_tool_event(part: NativeToolCallPart | NativeToolReturnPart) -> NativeToolCallEvent | NativeToolResultEvent:
-    """`part` as a function tool event."""
-    if isinstance(part, NativeToolCallPart):
-        return NativeToolCallEvent(native_call(part))
-    return NativeToolResultEvent(native_result(part))
-
-
 def native_stream_event(event: AgentStreamEvent) -> NativeToolCallEvent | NativeToolResultEvent | None:
     """A native call once its arguments finished streaming, or its result as it arrives."""
     if isinstance(event, PartEndEvent) and isinstance(event.part, NativeToolCallPart):
-        return native_tool_event(event.part)
+        return NativeToolCallEvent(native_call(event.part))
     if isinstance(event, PartStartEvent) and isinstance(event.part, NativeToolReturnPart):
-        return native_tool_event(event.part)
+        return NativeToolResultEvent(native_result(event.part))
     return None
 
 
