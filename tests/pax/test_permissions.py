@@ -405,8 +405,10 @@ async def test_approval_handler_answers_held_calls_and_backstop_denies_the_rest(
     assert await unanswered.handle_deferred_tool_calls(None, requests=DeferredToolRequests()) is None  # pyright: ignore[reportArgumentType]
 
 
-async def test_code_mode_holds_a_shell_call_from_run_code(tmp_path: Path) -> None:
-    """Code mode folds `shell` into `run_code` with `FOLD_INTO_CODE_MODE`, keeping `code_arg_name`, so its commands are held."""
+@pytest.mark.parametrize('command', ['rm -rf doomed', 'ls doomed'])
+async def test_code_mode_holds_a_shell_call_from_run_code(tmp_path: Path, command: str) -> None:
+    """Code mode folds `shell` into `run_code`, keeping `code_arg_name`, so its commands are held; the code's calls,
+    which the model never made itself, go to the user unreviewed."""
     (tmp_path / 'doomed').mkdir()
     asked: list[PermissionRequest] = []
 
@@ -414,16 +416,22 @@ async def test_code_mode_holds_a_shell_call_from_run_code(tmp_path: Path) -> Non
         asked.append(held)
         return PermissionDecision(approved=False)
 
-    calls = iter([ToolCallPart('run_code', {'code': "await shell(command='rm -rf doomed')"})])
+    calls = iter([ToolCallPart('run_code', {'code': f'await shell(command={command!r})'})])
+
+    reviews: list[AgentInfo] = []
 
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if info.output_tools:
+            reviews.append(info)
+            return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, {'response': 'no'})])
         return ModelResponse(parts=[next(calls, TextPart('done'))])
 
-    granted = (Shell[object](tools=['shell'], denied_commands=[]), *session_permissions(lambda: 'auto'))
+    permissions = session_permissions(lambda: 'auto', conversation_id=lambda: 'c')
+    granted = (Shell[object](tools=['shell'], denied_commands=[]), *permissions)
     sandbox = speculative_capabilities(SpeculationCounters(), granted)
     capabilities = [LocalWorkspace(tmp_path), *granted, approval_handler(deny), *sandbox]
-    await Agent(streamed(respond), capabilities=capabilities).run('go')
-    assert [held.subject for held in asked] == ['rm -rf doomed']
+    await Agent(streamed(respond), capabilities=capabilities).run('go', conversation_id='c')
+    assert [held.subject for held in asked] == [command] and reviews == []
     assert (tmp_path / 'doomed').is_dir()
 
 

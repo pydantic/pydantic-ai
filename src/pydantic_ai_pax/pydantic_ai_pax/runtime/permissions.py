@@ -21,6 +21,7 @@ from pydantic_ai.exceptions import ApprovalRequired, SkipToolExecution
 from pydantic_ai.messages import (
     ModelMessage,
     ModelRequest,
+    ModelResponse,
     ToolCallPart,
     ToolReturnPart,
 )
@@ -120,11 +121,19 @@ async def review_call(ctx: RunContext[Any], call: ToolCallPart) -> bool:
 
     It sees the call and the user's prompts, never tool results, so text the agent read can't talk it into approving.
     """
-    if not is_request_response_model(ctx.model):
+    if not is_request_response_model(ctx.model) or not _made_by_model(ctx.messages, call):
         return False
     reviewer = ApprovalReviewer[Any](ctx.model, question=REVIEW_QUESTION, include_conversation=True)
     review = await reviewer.review(replace(ctx, messages=_user_prompts(ctx.messages)), call)
     return review.decision == 'approve'
+
+
+def _made_by_model(messages: Sequence[ModelMessage], call: ToolCallPart) -> bool:
+    """Whether the model's latest response made `call`, rather than code it wrote, such as a `run_code` cell."""
+    response = next((message for message in reversed(messages) if isinstance(message, ModelResponse)), None)
+    return response is not None and any(
+        isinstance(part, ToolCallPart) and part.tool_call_id == call.tool_call_id for part in response.parts
+    )
 
 
 def _user_prompts(messages: Sequence[ModelMessage]) -> list[ModelMessage]:
