@@ -18,8 +18,6 @@ _FOREGROUND = (
     'the engine runs tool calls sequentially, so the tool runs in the foreground and returns its result inline'
 )
 _SEQUENTIAL_DEFAULT = f"{_FOREGROUND}; `parallel_execution_mode='sequential'` is the default"
-_NO_DURABLE_WAIT = 'the engine has no durable wait for an outside answer, so a mid-run approval wait raises `UserError`'
-_WAIT_REFUSED = 'does not support waiting for external events yet'
 
 _SIDE_EFFECTS_DROPPED = (
     "a tool call's checkpoint keeps only its return value, so a recovery doesn't emit or enqueue what the call did"
@@ -40,7 +38,12 @@ SUPPORT: Mapping[str, Support] = {
         issue=15912,
     ),
     'BackgroundTools.runs_in_background': Support('limited', _SEQUENTIAL_DEFAULT, check=ran_in_foreground, issue=13206),
-    'BackgroundTools.survives_approval_wait': Support('refused', _NO_DURABLE_WAIT, match=_WAIT_REFUSED),
+    'BackgroundTools.survives_approval_wait': Support(
+        'limited',
+        f'{_SEQUENTIAL_DEFAULT}, so no call is in flight across the wait',
+        check=ran_in_foreground,
+        issue=13206,
+    ),
     'ExaAgent': Support(
         'broken',
         "its `exa_agent` call isn't checkpointed, so recovery creates the Exa run again",
