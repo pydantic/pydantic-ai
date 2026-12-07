@@ -156,8 +156,9 @@ PATHS: tuple[Path, ...] = ('dump', 'stream')
 
 # --- Projection: what the model can see ---------------------------------------------------------------------------
 
-# Never sent to the model: `metadata` is application data, and timestamps are re-minted on load.
-_INVISIBLE_PART_FIELDS = frozenset({'timestamp', 'metadata', 'part_kind'})
+# Never sent to the model: `metadata` is application data, timestamps are re-minted on load, and a capability
+# part's `record_id` only names it, which the id of a lowered system prompt, derived from its timestamp, follows.
+_INVISIBLE_PART_FIELDS = frozenset({'timestamp', 'metadata', 'part_kind', 'record_id'})
 
 
 def _project_part(part: ModelRequestPart | ModelResponsePart) -> dict[str, Any]:
@@ -801,6 +802,11 @@ _SERVER_SYSTEM_PROMPT = (
     'client-held history: the stream never sends it to the client, and a dumped copy is stripped with the '
     "client's other system prompts; server-held history keeps it"
 )
+_SERVER_OWN_SYSTEM_PROMPT = (
+    "in `manage_system_prompt='server'` the stream never sends the server's own system prompt to the client, so "
+    'client-held history lacks the copy of it that sanitizing the server-held history lowers; the reinjector adds the '
+    "agent's prompt on the next turn either way"
+)
 
 
 def _gaps(reason: str, *keys: GapKey) -> dict[GapKey, str]:
@@ -824,6 +830,7 @@ SCENARIOS = [
         id='system_prompt_and_text_deltas',
         script=_text_script,
         agent_kwargs={'system_prompt': 'You are terse.', 'instructions': 'Answer in English.'},
+        gaps=_gaps(_SERVER_OWN_SYSTEM_PROMPT, ('load', 'stream', 'vercel'), ('load', 'stream', 'agui')),
     ),
     Scenario(
         id='client_owned_system_prompt',
@@ -845,6 +852,7 @@ SCENARIOS = [
         setup=_enqueue_system_prompt,
         gaps={
             **_gaps(_SERVER_SYSTEM_PROMPT, *_ALL_WIRE),
+            **_gaps(_SERVER_OWN_SYSTEM_PROMPT, ('load', 'stream', 'vercel'), ('load', 'stream', 'agui')),
         },
     ),
     Scenario(id='tool_call', script=_tool_call_script, setup=_get_weather),

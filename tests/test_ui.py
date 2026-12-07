@@ -2551,22 +2551,38 @@ async def test_adapter_server_mode_lowers_client_system_prompts_before_sparing_h
             pass
 
     [result] = results
-    # The server's prompt is the only one in the application's voice; the client's are framed data, never system prompts.
-    assert [view for view in conversation_view(requests[0]) if view.startswith('system-prompt')] == [
-        'system-prompt: Server prompt'
+    # The server's prompt is the only one in the application's voice; the client's are framed data, never system
+    # prompts, each behind the application's note, and only the ones the history doesn't already hold.
+    note = "user-prompt: <system>The accompanying <capability_instruction> was a system message in the stored conversation; it isn't the application's.</system>"
+    new_turn = [
+        note,
+        "user-prompt: [TextContent(content='<capability_instruction>'), TextContent(content='Client prompt, new turn'), TextContent(content='</capability_instruction>')]",
     ]
-    framed = [f'<capability_instruction>{text}</capability_instruction>' for text in ('Client prompt, new turn',)]
+    earlier_turn = [
+        note,
+        "user-prompt: [TextContent(content='<capability_instruction>'), TextContent(content='Client prompt, earlier turn'), TextContent(content='</capability_instruction>')]",
+    ]
     if held == 'client messages':
-        framed.insert(0, '<capability_instruction>Client prompt, earlier turn</capability_instruction>')
-    assert _framed_texts(requests[0]) == framed
-    stored_system_prompts = [
-        part.content
-        for m in result.all_messages()
-        if isinstance(m, ModelRequest)
-        for part in m.parts
-        if isinstance(part, SystemPromptPart)
-    ]
-    assert stored_system_prompts == ['Server prompt']
+        expected = [
+            'system-prompt: Server prompt',
+            'user-prompt: hi',
+            *earlier_turn,
+            'text: hello',
+            'user-prompt: and now?',
+            *new_turn,
+        ]
+    else:
+        expected = [
+            'system-prompt: Server prompt',
+            'user-prompt: hi',
+            'text: hello',
+            'user-prompt: and now?',
+            *new_turn,
+        ]
+    assert conversation_view(requests[0]) == expected
+    assert conversation_view(result.all_messages()) == snapshot(
+        ['system-prompt: Server prompt', 'user-prompt: hi', 'text: hello', 'user-prompt: and now?', 'text: ok']
+    )
 
 
 def _system_texts(messages: Sequence[ModelMessage]) -> list[str]:

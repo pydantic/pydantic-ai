@@ -1,0 +1,32 @@
+--- expected
++++ actual
+@@ -8,14 +7,0 @@
+-    {
+-     "kind": "pydantic_ai.capability_instruction",
+-     "source": {
+-      "source_kind": "user"
+-     },
+-     "scope": "conversation",
+-     "rendering": {
+-      "voice": "instruction",
+-      "tag": null,
+-      "note": null,
+-      "attributes": []
+-     },
+-     "content": "You are terse."
+-    },
+@@ -44,14 +29,0 @@
+-    {
+-     "kind": "pydantic_ai.capability_instruction",
+-     "source": {
+-      "source_kind": "user"
+-     },
+-     "scope": "conversation",
+-     "rendering": {
+-      "voice": "instruction",
+-      "tag": null,
+-      "note": null,
+-      "attributes": []
+-     },
+-     "content": "You are terse."
+-    },

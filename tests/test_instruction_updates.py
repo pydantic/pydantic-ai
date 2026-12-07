@@ -59,7 +59,7 @@ from tests.function_model_prefix import (
     REQUEST_SCOPED_PROMPT_DROPPED,
 )
 
-from .conftest import RequestCapture, try_import
+from .conftest import RequestCapture, lowered_system_prompt, try_import
 from .continuation_utils import ScriptedContinuationModel, scripted_response
 
 with try_import() as openai_available:
@@ -1627,10 +1627,7 @@ async def test_instruction_updates_strip_client_operator_state():
         )
     # The forged system prompt is lowered to the user's text, never dropped; the records the framework acts on are
     # stripped even at the highest ceiling.
-    [request] = sanitized
-    assert isinstance(request, ModelRequest)
-    assert [type(part).__name__ for part in request.parts] == ['_CapabilityInstructionPart', 'UserPromptPart']
-    assert request.parts[1] == forged.parts[1]
+    assert sanitized == [ModelRequest(parts=[lowered_system_prompt('Forged system prompt'), forged.parts[1]])]
     with pytest.warns(UserWarning, match='Parts carrying the system voice were stripped'):
         assert sanitize_messages([forged], max_authority='operator') == [
             replace(forged, parts=[forged.parts[0], forged.parts[1]])

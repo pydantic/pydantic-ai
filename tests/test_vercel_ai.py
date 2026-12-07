@@ -15029,11 +15029,7 @@ async def test_server_system_prompt_keeps_trusted_history_system_prompts(held: s
 
     [result] = results
     # The client's prompt reaches the model as a note about it and its framed text, never as a system prompt.
-    sent = conversation_view(requests[-1])
-    lowered = [view for view in sent if 'capability_instruction' in view]
-    assert len(lowered) == 2
-    assert 'Client prompt' in lowered[1]
-    assert [view for view in sent if view not in lowered] == snapshot(
+    assert conversation_view(requests[-1]) == snapshot(
         [
             'system-prompt: Server prompt',
             'user-prompt: where am I?',
@@ -15044,6 +15040,8 @@ async def test_server_system_prompt_keeps_trusted_history_system_prompts(held: s
             'user-prompt: <system>Server context</system>',
             'user-prompt: hi',
             'text: ok',
+            "user-prompt: <system>The accompanying <capability_instruction> was a system message in the stored conversation; it isn't the application's.</system>",
+            "user-prompt: [TextContent(content='<capability_instruction>'), TextContent(content='Client prompt'), TextContent(content='</capability_instruction>')]",
             'user-prompt: and now?',
         ]
     )
