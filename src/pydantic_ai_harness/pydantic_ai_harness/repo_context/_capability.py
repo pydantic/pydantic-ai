@@ -1003,13 +1003,17 @@ async def _git_state(
 
 
 async def _in_nested_clone(workspace: Workspace, file: Path, directory: Path) -> bool:
-    """Whether a directory between `directory` and `file`, `directory` itself excluded, holds a `.git`."""
-    try:
-        parents = file.relative_to(directory).parents
-    except ValueError:
-        return False
-    for parent in parents:
-        if parent != Path('.') and await stat_or_none(workspace, str(directory / parent / '.git')) is not None:
+    """Whether a directory between `directory` and `file`, `directory` itself excluded, holds a `.git`.
+
+    Both are resolved first, so a symlink in the configured name (`.github` linking into a clone) is followed to the
+    directories the file really sits in. A file that resolves outside `directory` isn't below it.
+    """
+    real_file = Path(await workspace.realpath(str(file)))
+    real_directory = Path(await workspace.realpath(str(directory)))
+    for parent in real_file.parents:
+        if parent == real_directory or not parent.is_relative_to(real_directory):
+            break
+        if await stat_or_none(workspace, str(parent / '.git')) is not None:
             return True
     return False
 

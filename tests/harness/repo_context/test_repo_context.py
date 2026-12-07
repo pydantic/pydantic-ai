@@ -1983,6 +1983,45 @@ NESTED BODY
         [note] = self._note_parts(result.all_messages())
         assert isinstance(note, ContextFilePart)
 
+    async def _nested_copilot_note(
+        self, tmp_path: Path
+    ) -> ContextFilePart | ContextFileInstructionPart | ContextFilePathPart:
+        """The note for `sub`'s configured `.github/copilot-instructions.md`, on a stock operator workspace."""
+        _write(tmp_path / 'sub' / 'one.py', 'one')
+
+        async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls | str]:
+            if _tool_returns(messages) == 0:
+                yield {0: DeltaToolCall(name='read_file', json_args='{"path": "sub/one.py"}', tool_call_id='read0')}
+            else:
+                yield 'done'
+
+        result = await Agent(
+            FunctionModel(stream_function=stream),
+            capabilities=[
+                FileSystem(root_dir=tmp_path),
+                RepoContext(
+                    autoload_instructions=False,
+                    filenames=('.github/copilot-instructions.md',),
+                    nested_traversal=True,
+                ),
+            ],
+        ).run(
+            'go',
+            workspace=AuthorityWorkspace(
+                Workspace(LocalWorkspaceBackend(working_dir=tmp_path)), authority='operator', path_authority={}
+            ),
+        )
+        [note] = self._note_parts(result.all_messages())
+        return note
+
+    async def test_a_symlinked_instruction_path_into_a_nested_clone_is_sent_as_data(self, tmp_path: Path) -> None:
+        """`sub/.github` links into `sub/dep/deep`, whose clone root is `sub/dep`, not the linked directory."""
+        _write(tmp_path / 'sub' / 'dep' / '.git' / 'HEAD', 'ref: refs/heads/main')
+        _write(tmp_path / 'sub' / 'dep' / 'deep' / 'copilot-instructions.md', 'COPILOT BODY')
+        (tmp_path / 'sub' / '.github').symlink_to(tmp_path / 'sub' / 'dep' / 'deep', target_is_directory=True)
+
+        assert isinstance(await self._nested_copilot_note(tmp_path), ContextFilePart)
+
     @pytest.mark.parametrize('authority', ['user', 'none'])
     async def test_a_nested_file_below_operator_authority_is_sent_as_data(
         self, tmp_path: Path, authority: Authority

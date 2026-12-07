@@ -1,0 +1,5 @@
+{
+  "against": "v2.79.0",
+  "reason": "harness 0.x, not a break: the default of `RepoContext(nested_exclude=...)` also lists `vendor` and `third_party`, so nested traversal no longer surfaces instruction files under them. Pass `nested_exclude=` to choose the directories again; the field keeps its name and type.",
+  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/15946"
+}
