@@ -700,24 +700,15 @@ class ModelResponsePartsManager:
         """Find the part a delta belongs to, by vendor index and then, for a nameless delta, by `tool_call_id`.
 
         A delta that names a tool starts a new call, so it never falls back. A part found by `tool_call_id` is
-        mapped to `vendor_part_id` too, so the call's later deltas on that index are a dict lookup rather than
-        another scan.
+        mapped to `vendor_part_id` too: after a call's first chunk, Chat Completions sends its args under the
+        `index` alone, without the ID, so later chunks on that index can only be matched by it.
         """
         part_index = self._vendor_id_to_part_index.get(vendor_part_id)
         if part_index is None and tool_name is None and tool_call_id is not None:
-            part_index = self._part_index_for_tool_call_id(tool_call_id)
+            part_index = self._tool_call_id_to_part_index.get(tool_call_id)
             if part_index is not None:
                 self._vendor_id_to_part_index[vendor_part_id] = part_index
         return part_index
-
-    def _part_index_for_tool_call_id(self, tool_call_id: str) -> int | None:
-        """Find the part whose `tool_call_id` is *tool_call_id*, or None.
-
-        Used when a delta arrives on a vendor index that is not mapped to a part: the tool call ID
-        is the only key that survives a re-indexed or duplicated stream. A dict lookup, so a stream
-        that puts every chunk on a new index stays linear.
-        """
-        return self._tool_call_id_to_part_index.get(tool_call_id)
 
     def _index_tool_call_id(self, part_index: int, part: ManagedPart) -> None:
         """Record the part's `tool_call_id`, if it's a tool call that has one not seen before."""
