@@ -39,7 +39,6 @@ from _pytest.mark import ParameterSet
 from pydantic_ai._capability_parts import effective_authority
 from pydantic_ai.messages import (
     Authority,
-    CapabilityLoadDeltaPart,
     CapabilityPart,
     CapabilityPartSource,
     InstructionBaselinePart,
@@ -48,11 +47,8 @@ from pydantic_ai.messages import (
     ModelMessagesTypeAdapter,
     ModelRequest,
     ModelRequestPart,
-    ModelSettingsDeltaPart,
     RetryFeedbackPart,
-    SpeechPart,
     SystemPromptPart,
-    ToolAvailabilityDeltaPart,
     ToolReturnPart,
     UserPromptPart,
     repair_messages,
@@ -64,7 +60,7 @@ from ..append_only import ui_imports_successful
 from ..capability_cases import Calls
 from ..conftest import try_import
 from ..manifests import Exempt, assert_classified
-from .test_capability_routes import CASES, PROBES, PUBLIC, RouteRun, case_calls, native_run
+from .capability_runs import CASES, PROBES, PUBLIC, RouteRun, case_calls, run_native
 
 with try_import():
     from pydantic_ai.ui.ag_ui import AGUIAdapter
@@ -136,7 +132,7 @@ class Transform:
     """The qualified names of the functions that make the transformation, which the registry guard finds."""
 
 
-@dataclass
+@dataclass(kw_only=True)
 class NativeRun(RouteRun):
     """The `RouteRun` every `apply` is given: C1's native run, with the case it ran, for a transform that reruns it."""
 
@@ -147,30 +143,10 @@ class NativeRun(RouteRun):
 
 # --- Authority and signature ---------------------------------------------------------------------------------------
 
-_PART_AUTHORITY: dict[type[object], Authority] = {
-    SystemPromptPart: 'operator',
-    # The framework's own records of the run's state, which the model reads in the application's voice.
-    InstructionBaselinePart: 'operator',
-    InstructionDeltaPart: 'operator',
-    ToolAvailabilityDeltaPart: 'operator',
-    CapabilityLoadDeltaPart: 'operator',
-    ModelSettingsDeltaPart: 'operator',
-    UserPromptPart: 'user',
-    SpeechPart: 'user',
-}
-"""Until #12434 widens `effective_authority` to every request part: the authority of each kind that isn't data.
-
-Tool output, retry feedback, a compaction summary and any other kind are `'none'`, as #12434 has them."""
-
 
 def _authority(part: ModelRequestPart) -> Authority:
-    """`effective_authority` for every request part, until #12434 lands it: then this stub goes."""
-    if isinstance(part, CapabilityPart):
-        return effective_authority(part)
-    for kind, authority in _PART_AUTHORITY.items():
-        if isinstance(part, kind):
-            return authority
-    return 'none'
+    """`effective_authority`, which covers every request part, so nothing here drifts from what the model is sent."""
+    return effective_authority(part)
 
 
 _RANK: list[Authority] = ['none', 'user', 'operator']
@@ -431,9 +407,9 @@ _CHECK_OF_TEST: dict[str, Check] = {
 
 async def _compare(name: str, transformation: Transformation, directory: Path) -> _Compared:
     calls = case_calls(name)
-    run = await native_run(calls, directory / 'native')
+    run = await run_native(calls, directory / 'native')
     assert run.ran, 'the calls ran no tool'
-    native = NativeRun(run.messages, run.ran, name, calls)
+    native = NativeRun(messages=run.messages, ran=run.ran, params=run.params, name=name, calls=calls)
     transform = transforms()[transformation]
     # A snapshot, so a transformation that changes the history in place can't change the side it's compared with.
     before = copy.deepcopy(native.messages)
