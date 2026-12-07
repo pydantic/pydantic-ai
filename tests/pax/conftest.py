@@ -16,10 +16,19 @@ from rich.style import Style
 from pydantic_ai import models
 from pydantic_ai_pax import warm_imports
 from pydantic_ai_pax.config import Settings, credential_store
+from pydantic_ai_pax.runtime.workspace_trust import record_agent_import_directory
 from tests.pax.cli_runner import CliRunner
 
 # Keep browser-only fixtures out of ordinary test collection.
 collect_ignore: list[str] = ['browser'] if os.environ.get('CLAI2_BROWSER_TESTS') != '1' else []
+
+
+@pytest.fixture(autouse=True)
+def no_agent_import_directory() -> Iterator[None]:
+    """A launch through the CLI records where it imported an agent; every test starts, and leaves, without one."""
+    record_agent_import_directory(imported=False)
+    yield
+    record_agent_import_directory(imported=False)
 
 
 @pytest.fixture
