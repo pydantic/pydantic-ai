@@ -61,7 +61,7 @@ from ..messages import (
     UserPromptPart,
     VideoUrl,
 )
-from ..profiles import ModelProfileSpec
+from ..profiles import ModelProfile, ModelProfileSpec, merge_profile
 from ..profiles.mistral import MistralModelProfile, MistralReasoningEffort
 from ..providers import Provider, infer_provider
 from ..settings import ModelSettings, ThinkingLevel
@@ -70,6 +70,7 @@ from . import (
     Model,
     ModelRequestParameters,
     StreamedResponse,
+    _download_item,  # pyright: ignore[reportPrivateUsage]
     _sendable_request_parts,  # pyright: ignore[reportPrivateUsage]
     _suggest_known_model_id_from_provider_error,  # pyright: ignore[reportPrivateUsage]
     _unconverted_speech_part_error,  # pyright: ignore[reportPrivateUsage]
@@ -77,7 +78,6 @@ from . import (
     _UnpreparedPart,  # pyright: ignore[reportPrivateUsage]
     _unprojected_instruction_delta_error,  # pyright: ignore[reportPrivateUsage]
     check_allow_model_requests,
-    download_item,
     get_user_agent,
 )
 from ._tool_choice import resolve_tool_choice
@@ -321,6 +321,7 @@ class MistralModel(Model[Mistral]):
     _unsupported_file_inputs = frozenset({'audio', 'video'})
     # Tool results are text-only here, so a tool's files go on the user channel, framed.
     _relocates_tool_files = True
+    _names_every_tool_file = True
     _supported_media_types = {'document': frozenset({'application/pdf', *TEXT_DOCUMENT_MEDIA_TYPES})}
 
     _model_name: MistralModelName = field(repr=False)
@@ -411,6 +412,21 @@ class MistralModel(Model[Mistral]):
     def profile(self) -> MistralModelProfile:
         """The model profile."""
         return cast(MistralModelProfile, super().profile)
+
+    def _instance_profile_defaults(self, profile: ModelProfile) -> ModelProfile:
+        """Default `mistral_supports_user_message_after_tool_message` by host, unless the provider's profile sets it.
+
+        This is a host-based default `models/AGENTS.md` allows: Mistral's own API accepts a `user` message right after
+        a `tool` message (verified live 2026-11-26 on its current models), while a self-hosted or Mistral-compatible
+        endpoint may still reject it, so any other host keeps the separator. Leaving it in only costs an extra
+        assistant message, and the user's `profile=` can set it either way.
+        """
+        if 'mistral_supports_user_message_after_tool_message' in profile:
+            return profile
+        is_mistral_api = httpx2.URL(self.base_url).host == 'api.mistral.ai'
+        return merge_profile(
+            profile, MistralModelProfile(mistral_supports_user_message_after_tool_message=is_mistral_api)
+        )
 
     async def request(
         self,
@@ -803,6 +819,14 @@ class MistralModel(Model[Mistral]):
                 MistralSystemMessage(content=part.content) for part in instruction_parts
             ]
 
+        return self._separate_tool_and_user_messages_if_needed(mistral_messages)
+
+    def _separate_tool_and_user_messages_if_needed(
+        self, mistral_messages: list[MistralMessages]
+    ) -> list[MistralMessages]:
+        """Separate a `tool` message from a following `user` message, unless the profile says the API takes them."""
+        if self.profile.get('mistral_supports_user_message_after_tool_message', False):
+            return mistral_messages
         return _separate_tool_and_user_messages(mistral_messages)
 
     def _map_model_response(self, message: ModelResponse) -> MistralAssistantMessage | None:
@@ -874,7 +898,7 @@ class MistralModel(Model[Mistral]):
     @staticmethod
     async def _map_image_url(item: ImageUrl) -> MistralImageURLChunk:
         if item.force_download:
-            downloaded = await download_item(item, data_format='base64_uri')
+            downloaded = await _download_item(item, data_format='base64_uri')
             image_url = MistralImageURL(url=downloaded['data'])
         else:
             image_url = MistralImageURL(url=item.url)
@@ -917,7 +941,7 @@ class MistralModel(Model[Mistral]):
 
     async def _map_document_url(self, item: DocumentUrl) -> MistralContentChunk:
         if _is_text_like_media_type(item.media_type):
-            downloaded_text = await download_item(item, data_format='text')
+            downloaded_text = await _download_item(item, data_format='text')
             return MistralTextChunk(
                 text=self._format_inlined_text_file(
                     downloaded_text['data'],
@@ -927,7 +951,7 @@ class MistralModel(Model[Mistral]):
             )
         elif item.media_type == 'application/pdf':
             if item.force_download:
-                downloaded = await download_item(item, data_format='base64_uri')
+                downloaded = await _download_item(item, data_format='base64_uri')
                 return MistralDocumentURLChunk(document_url=downloaded['data'], type='document_url')
             else:
                 return MistralDocumentURLChunk(document_url=item.url, type='document_url')
@@ -938,8 +962,8 @@ class MistralModel(Model[Mistral]):
 
 
 def _separate_tool_and_user_messages(mistral_messages: list[MistralMessages]) -> list[MistralMessages]:
-    # Post-process messages to insert fake assistant message after tool message if followed by user message
-    # to work around `Unexpected role 'user' after role 'tool'` error.
+    # Insert an assistant message between a tool message and a following user message, for endpoints that
+    # reject the sequence with `Unexpected role 'user' after role 'tool'`.
     processed_messages: list[MistralMessages] = []
     for i, current_message in enumerate(mistral_messages):
         processed_messages.append(current_message)

@@ -199,11 +199,11 @@ class Settings(BaseModel):
     )
     decision_model: str | None = Field(
         default=None,
-        pattern=r'^system-one(@[^:]+)?:.+',
+        pattern=r'^(system-one|typesafe)(@[^:]+)?:.+',
         description=(
-            'System One decision model, such as system-one:nimble, that judges smart_search and relevance '
-            'compaction and answers the system_one tool; null turns them off. Its /model settings set its '
-            'base_url and api_key. Applies at next start or /reload.'
+            'Decision model, such as system-one:nimble or typesafe:jev-latest, that judges smart_search and '
+            'relevance compaction and answers the system_one tool; null turns them off. '
+            'Its /model settings set its base_url and api_key. Applies at next start or /reload.'
         ),
     )
     theme: str = Field(
@@ -413,6 +413,7 @@ def resolve_settings(overrides: dict[str, JsonValue], *, stored: bool = False) -
 
 _CODER_FACTORY = 'pydantic_ai_harness.coder:Coder'
 _FORMER_PACKAGE = re.compile(r'^pydantic_clai2(?=[.:]|$)')
+_FORMER_FOLDER_PACKAGE = re.compile(r'^pydantic_clai2_plugins_')
 
 
 class PluginSettings(BaseModel):
@@ -431,8 +432,9 @@ class PluginSettings(BaseModel):
         """Name a module of `pydantic_clai2`, this package's name before `pydantic_ai_pax`, by its current path.
 
         `pydantic_clai2` still imports, so without this one module would pass checks that compare factories.
+        Saved drop-in plugin namespaces (`pydantic_clai2_plugins_*`) are also mapped to `pax_plugins_*`.
         """
-        return _FORMER_PACKAGE.sub('pydantic_ai_pax', factory)
+        return _FORMER_FOLDER_PACKAGE.sub('pax_plugins_', _FORMER_PACKAGE.sub('pydantic_ai_pax', factory))
 
     @model_validator(mode='after')
     def _coder_without_delegation(self) -> 'PluginSettings':

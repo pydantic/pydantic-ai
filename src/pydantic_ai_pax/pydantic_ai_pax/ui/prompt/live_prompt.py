@@ -85,6 +85,7 @@ class LivePrompt:
         clock: Callable[[], float] = time.monotonic,
         transcript: TranscriptBuffer | None = None,
         chords: Mapping[str, Callable[[], str]] | None = None,
+        toggle_plan_mode: Callable[[], str] | None = None,
         pinned: Callable[[], str] = lambda: '',
         spinner: Callable[[], Spinner] = lambda: BUILTIN_SPINNERS[DEFAULT_SPINNER],
         panel: Callable[[str], Sequence[str]] = lambda _: (),
@@ -120,6 +121,7 @@ class LivePrompt:
         self.run_now = run_now
         self.clock = clock
         self.chords = {'ctrl-o': self.toggle_details, **(chords or {})}
+        self.toggle_plan_mode = toggle_plan_mode
         self.pinned = pinned
         self.spinner = spinner
         self.panel = panel
@@ -593,6 +595,16 @@ class LivePrompt:
         if key == 'paste' or (len(key) == 1 and key.isprintable()):
             self.buffer.insert(data if key == 'paste' else key, paste=True)
 
+    def _backtab_toggles_plan_mode(self) -> bool:
+        return self.toggle_plan_mode is not None and not self._completions
+
+    def _handle_tab(self, *, backwards: bool) -> None:
+        if backwards and self._backtab_toggles_plan_mode():
+            assert self.toggle_plan_mode is not None
+            self.notice = self.toggle_plan_mode()
+        else:
+            self.complete(backwards=backwards)
+
     def input_action(self, key: str) -> str:
         """Describe the action calibration suppresses in this composer context."""
         action = self.bindings().action(self.effective_key(key))
@@ -617,6 +629,8 @@ class LivePrompt:
                 return 'paste image'
             case 'ctrl-r':
                 return 'search history'
+            case 'backtab' if self._backtab_toggles_plan_mode():
+                return 'toggle plan mode'
             case 'tab' | 'backtab':
                 return 'complete'
             case 'f2':
@@ -705,7 +719,7 @@ class LivePrompt:
             case _ if key == 'ctrl-r' or self.buffer.search is not None:
                 self.search(key)
             case 'tab' | 'backtab':
-                self.complete(backwards=key == 'backtab')
+                self._handle_tab(backwards=key == 'backtab')
             case _ if action == 'send':
                 self.accept()
             case 'ctrl-n':
@@ -1230,7 +1244,8 @@ class LivePrompt:
         inner = max(1, height - len(rows) - 4 - bool(pinned))
         popup_want = min(6, len(self._completions))
         draft = self.buffer.rows(width=width - 2, limit=max(1, min(height // 3, inner - popup_want)))
-        rows.append(f'{theme.sgr(theme.ACCENT)}❯{reset} {draft[0]}')
+        accent = theme.sgr(theme.ACCENT)
+        rows.append(f'{accent}❯{reset} {draft[0]}')
         rows.extend(map('  {}'.format, draft[1:]))
         popup_limit = max(0, min(6, len(self._completions), inner - len(draft)))
         start = max(0, self._selection - popup_limit + 1)
@@ -1238,7 +1253,7 @@ class LivePrompt:
             line = truncate(
                 ' '.join(terminal_text(f'{item.display or item.text}  {item.display_meta or ""}').split()), width
             )
-            rows.append(('\x1b[7m' if index == self._selection else muted) + line + reset)
+            rows.append((accent if index == self._selection else muted) + line + reset)
         rows.append(muted + '─' * width + reset)
         if pinned:
             rows.append(truncate(pinned, width) + reset)

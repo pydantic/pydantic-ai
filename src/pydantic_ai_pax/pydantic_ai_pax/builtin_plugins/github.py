@@ -28,7 +28,6 @@ from pydantic_ai_pax.plugins import DepsT, Plugin, PluginHost, SessionStart
 from pydantic_ai_pax.plugins.keys import choose_key
 from pydantic_ai_pax.plugins.menus import Dialogs, FieldRow, ModelFieldSource, Option, SettingsMenu
 from pydantic_ai_pax.ui.browser import open_browser
-from pydantic_ai_pax.ui.rendering import theme
 
 KEY_NAME = 'GITHUB_TOKEN'
 """The conventional `/keys` label, shared by every plugin that uses a GitHub token. Not read from the environment."""
@@ -109,9 +108,7 @@ class GitHubPlugin(Plugin[GitHubSettings, DepsT]):
         # A worker thread, because `gh` and the `/keys` lock can take a while.
         problem = await anyio.to_thread.run_sync(_token_problem, self.settings, abandon_on_cancel=True)
         if problem is not None:
-            self.host.console.print(
-                f'GitHub has no token: {problem} {SETUP}', style=theme.color(theme.WARNING), markup=False
-            )
+            self.host.warn(f'GitHub has no token: {problem} {SETUP}')
 
 
 def _token_problem(settings: GitHubSettings) -> str | None:

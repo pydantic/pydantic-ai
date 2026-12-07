@@ -74,6 +74,7 @@ from pydantic_ai_harness._sub_agent_output import (
     resumable_output_reason,
     unresumable_output_message,
 )
+from pydantic_ai_harness._tool_names import tool_name_exposes
 from pydantic_ai_harness._usage import run_with_count_tokens_fallback
 from pydantic_ai_harness._warn import positional_args_deprecated
 from pydantic_ai_harness.deny_unanswered._capability import find_deny_unanswered
@@ -175,7 +176,11 @@ _MODEL_ARG = 'model'
 """Name of the delegate tool's model-selection argument, shared by the function
 signature and the schema rewrite that shapes it to the configured menu."""
 _MAX_LISTED_TASKS = 50
-CONTROL_TOOL_NAMES = frozenset({'list_tasks', 'check_task', 'message_task', 'answer_task', 'cancel_task'})
+MESSAGE_TASK_TOOL_NAME = 'message_task'
+ANSWER_TASK_TOOL_NAME = 'answer_task'
+CONTROL_TOOL_NAMES = frozenset(
+    {'list_tasks', 'check_task', MESSAGE_TASK_TOOL_NAME, ANSWER_TASK_TOOL_NAME, 'cancel_task'}
+)
 """The tools `SubAgents(task_control=...)` adds next to the delegate tool."""
 CREATE_AGENT_TOOL_NAME = 'create_agent'
 
@@ -494,11 +499,6 @@ def _tree_has(toolset: AbstractToolset[AgentDepsT], predicate: Callable[[Abstrac
 def _is_capability_contributed(toolset: AbstractToolset[AgentDepsT]) -> bool:
     """Whether `toolset`'s tree contains a `CapabilityOwnedToolset`."""
     return _tree_has(toolset, lambda node: isinstance(node, CapabilityOwnedToolset))
-
-
-def _exposes(name: str, original: str) -> bool:
-    """Whether `name` is `original`, or `original` with a prefix a wrapper added."""
-    return name == original or name.endswith(f'_{original}')
 
 
 def _resumable_here(owner: DelegationTasks, resume: str, *, conversation_id: str, agent_name: str) -> DelegationTask:
@@ -1402,7 +1402,8 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
         names = [
             name
             for name, tool in (tool_manager.tools or {}).items()
-            if max((own for own in self.tools if _exposes(name, own)), key=len, default=None) == self._tool_name
+            if max((own for own in self.tools if tool_name_exposes(name, own)), key=len, default=None)
+            == self._tool_name
             and _tree_has(tool.toolset, lambda node: node is self)
         ]
         resume = f'with `agent_name={record.agent_name!r}` and `resume={record.id!r}`.'
