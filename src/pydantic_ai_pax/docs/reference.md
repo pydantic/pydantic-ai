@@ -3240,9 +3240,11 @@ non-printable character; off Windows, an apostrophe, a backslash, `!`, or a curl
 `--agent MODULE:ATTR` names a module only the launch folder provides. `--resume SESSION-ID` works
 only from the session's folder, so Pax names that folder when it is not the one you launched from.
 When the folder was removed, for example with its worktree, Pax says so and prints `pax --resume`,
-whose browser can continue the session where you are. Nothing prints for a session no prompt was
-saved in, or when `/update` restarts Pax. `-p`, `--web`, and `acp` print no command, and a process
-that is killed, such as by closing the terminal, cannot print one.
+whose browser can continue the session where you are. The line above the command quotes the folder
+and session ID it names as it would an argument, since pasting both lines runs that line too, and
+nothing prints when one of them cannot be quoted. Nothing prints for a session no prompt was saved
+in, or when `/update` restarts Pax. `-p`, `--web`, and `acp` print no command, and a process that is
+killed, such as by closing the terminal, cannot print one.
 
 From Python, `chat(on_resumable_exit=...)` receives that session's ID and folder.
 

@@ -408,7 +408,6 @@ def _print_resume_commands(
     """Print the command that resumes each of `sessions`, an ID and the directory it worked in, for this platform."""
     from pydantic_ai_pax.cli.agent_import import imported_from
     from pydantic_ai_pax.cli.install import resume_argv
-    from pydantic_ai_pax.ui.rendering.tool_output import terminal_text
 
     local_agent = agent is not None and launch_folder is not None and imported_from(agent, Path(launch_folder))
     for session_id, folder in sessions:
@@ -420,17 +419,27 @@ def _print_resume_commands(
         argv = resume_argv(None if removed else session_id, database=database)
         if agent is not None:
             argv += ['--agent', agent]
-        if (command := _shell_command(argv)) is None:
+        heading = _resume_heading(session_id, folder, removed=removed, launch_folder=launch_folder)
+        if (command := _shell_command(argv)) is None or heading is None:
             continue
-        shown = terminal_text(str(folder), keep='')
-        if removed:
-            named = terminal_text(session_id, keep='')
-            heading = f'The folder of session {named}, {shown}, was removed. Select the session in the browser:'
-        elif str(folder) != launch_folder:
-            heading = f'Resume this session from {shown} with:'
-        else:
-            heading = 'Resume this session with:'
         print(f'{heading}\n{command}')
+
+
+def _resume_heading(session_id: str, folder: Path, *, removed: bool, launch_folder: str | None) -> str | None:
+    """The line printed above the resume command; `None` when the ID or folder it names cannot be quoted.
+
+    Pasted together with the command, the line runs too, so bash, zsh, POSIX sh, fish, tcsh, PowerShell and cmd
+    must read the ID and folder in it as literal text: `_shell_command` quotes each as it does an argument.
+    """
+    if not removed and str(folder) == launch_folder:
+        return 'Resume this session with:'
+    if (shown := _shell_command([str(folder)])) is None:
+        return None
+    if not removed:
+        return f'Resume this session from {shown} with:'
+    if (named := _shell_command([session_id])) is None:
+        return None
+    return f'The folder of session {named}, {shown}, was removed. Select the session in the browser:'
 
 
 def _shell_command(argv: 'Sequence[str]') -> str | None:

@@ -404,16 +404,48 @@ def test_a_command_a_shell_would_misread_is_quoted_or_left_out(
         assert output.endswith(f'pax --resume abc --database {quoted.format(database)}\n')
 
 
-def test_control_characters_in_the_named_folder_are_escaped(
+@pytest.mark.parametrize(
+    ('platform', 'name', 'shown'),
+    [
+        ('linux', '$(echo PWNED >&2)', "'{}'"),
+        ('linux', "o'brien", None),
+        ('linux', 'esc\x1b', None),
+        ('win32', 'R&D', '"{}"'),
+        ('win32', 'a$b', None),
+    ],
+)
+def test_the_named_folder_is_quoted_as_an_argument_or_nothing_prints(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    platform: str,
+    name: str,
+    shown: str | None,
+) -> None:
+    """Pasted with the command, the line naming the folder runs too."""
+    monkeypatch.chdir(tmp_path)
+    folder = tmp_path / name
+    folder.mkdir()
+    monkeypatch.setattr('sys.argv', ['pax'])
+    ending_in(monkeypatch, folder, platform=platform)
+    cli.run()
+    output = capsys.readouterr().out
+    if shown is None:
+        assert 'Resume this session' not in output
+    else:
+        assert output.endswith(f'Resume this session from {shown.format(folder)} with:\npax --resume abc\n')
+
+
+def test_the_launch_folder_is_not_named_so_it_needs_no_quoting(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    monkeypatch.chdir(tmp_path)
-    folder = tmp_path / 'esc\x1b'
+    folder = tmp_path / "o'brien"
     folder.mkdir()
+    monkeypatch.chdir(folder)
     monkeypatch.setattr('sys.argv', ['pax'])
     ending_in(monkeypatch, folder)
     cli.run()
-    assert capsys.readouterr().out.endswith(f'Resume this session from {tmp_path}/esc\\x1b with:\npax --resume abc\n')
+    assert capsys.readouterr().out.endswith('Resume this session with:\npax --resume abc\n')
 
 
 def test_the_default_database_is_left_out_and_another_folder_is_named(
@@ -440,16 +472,35 @@ def test_a_removed_folder_points_to_the_session_browser(
     )
 
 
-def test_control_characters_in_a_removed_session_id_are_escaped(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+@pytest.mark.parametrize(
+    ('session_id', 'name', 'named'),
+    [
+        ('$(echo PWNED >&2)', 'removed', "'$(echo PWNED >&2)', {}"),
+        ('abc', '$(echo PWNED >&2)', "abc, '{}'"),
+        ('abc\x1b', 'removed', None),
+        ("it's", 'removed', None),
+        ('abc', "o'brien", None),
+    ],
+)
+def test_a_removed_folder_and_its_session_id_are_quoted_as_arguments_or_nothing_prints(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    session_id: str,
+    name: str,
+    named: str | None,
 ) -> None:
-    folder = tmp_path / 'removed'
+    folder = tmp_path / name
     monkeypatch.setattr('sys.argv', ['pax'])
-    ending_in(monkeypatch, folder, session_id='abc\x1b')
+    ending_in(monkeypatch, folder, session_id=session_id)
     cli.run()
-    assert capsys.readouterr().out.endswith(
-        f'The folder of session abc\\x1b, {folder}, was removed. Select the session in the browser:\npax --resume\n'
-    )
+    output = capsys.readouterr().out
+    if named is None:
+        assert 'was removed' not in output
+    else:
+        assert output.endswith(
+            f'The folder of session {named.format(folder)}, was removed. Select the session in the browser:\npax --resume\n'
+        )
 
 
 def test_an_update_restart_keeps_the_launch_folder(
