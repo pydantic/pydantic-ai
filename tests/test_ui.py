@@ -1579,9 +1579,9 @@ def _file_urls(value: object) -> list[str]:
     if isinstance(value, FileUrl):
         return [value.url]
     if isinstance(value, dict):
-        return [url for item in value.values() for url in _file_urls(item)]  # pyright: ignore[reportUnknownVariableType]
+        return [url for item in value.values() for url in _file_urls(item)]  # pyright: ignore[reportUnknownVariableType,reportUnknownArgumentType]
     if isinstance(value, list | tuple):
-        return [url for item in value for url in _file_urls(item)]  # pyright: ignore[reportUnknownVariableType]
+        return [url for item in value for url in _file_urls(item)]  # pyright: ignore[reportUnknownVariableType,reportUnknownArgumentType]
     if isinstance(value, ModelRequest | ModelResponse):
         return _file_urls(value.parts)
     if isinstance(value, UserPromptPart | ToolReturnPart | NativeToolReturnPart):
