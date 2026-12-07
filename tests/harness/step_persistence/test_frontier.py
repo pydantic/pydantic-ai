@@ -134,3 +134,22 @@ async def test_recovery_inspection_reports_facts_not_replay_permission() -> None
     assert inspected.unresolved[0].tool_name == 'write'
     assert inspected.completed_tools == ('read',)
     assert inspected.failed_tools == ('push',)
+
+
+async def test_frontier_saves_each_history_once() -> None:
+    store = InMemoryStepStore()
+    agent = Agent(TestModel(call_tools=['ping']), capabilities=[StepPersistence(store=store, capture_frontier=True)])
+
+    @agent.tool_plain
+    def ping() -> str:
+        return 'pong'
+
+    await agent.run('go', run_id='once')
+    snapshots = await store.list_snapshots(run_id='once', include_interrupted=True)
+    # Prompt, tool-call frontier, tool returns with the next request, final response: one save each.
+    assert [(s.state, len(s.messages)) for s in snapshots] == [
+        ('complete', 1),
+        ('interrupted', 2),
+        ('complete', 3),
+        ('complete', 4),
+    ]

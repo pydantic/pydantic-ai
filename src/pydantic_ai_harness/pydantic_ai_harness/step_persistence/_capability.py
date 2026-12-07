@@ -159,6 +159,9 @@ class StepPersistence(AbstractCapability[AgentDepsT]):
     _snapshot_sequence: int = field(default=0, init=False, repr=False)
     _last_snapshot_messages: list[ModelMessage] | None = field(default=None, init=False, repr=False)
     _last_snapshot_step: int | None = field(default=None, init=False, repr=False)
+    _last_snapshot_state: SnapshotState | None = field(default=None, init=False, repr=False)
+    _next_request_saved: bool = field(default=False, init=False, repr=False)
+    """The last `CallToolsNode` snapshot already holds the next request, so its frontier save is redundant."""
     _open_tool_calls: set[int] = field(default_factory=set[int], init=False, repr=False)
     """`id()` of each call whose `started` effect this run wrote and no terminal hook has finished yet."""
 
@@ -397,6 +400,7 @@ class StepPersistence(AbstractCapability[AgentDepsT]):
         # the external store here would make replay take different save branches.
         self._last_snapshot_messages = deepcopy(messages)
         self._last_snapshot_step = step_index
+        self._last_snapshot_state = state
 
     @durable_operation('record_tool_effect')
     async def _record_tool_effect(self, run_id: str, tool_call_id: str, tool_name: str) -> None:
@@ -488,7 +492,7 @@ class StepPersistence(AbstractCapability[AgentDepsT]):
         boundary -- leaving `after_run` the only hook that sees the full run.
         """
         messages = result.all_messages()
-        if self._last_snapshot_messages != messages and is_provider_valid(messages):
+        if is_provider_valid(messages):
             step = self._last_snapshot_step if self._last_snapshot_step is not None else ctx.run_step
             await self._save_continuable_snapshot(ctx, list(messages), step)
         await self._record_event(ctx, kind='run_completed')
@@ -523,6 +527,9 @@ class StepPersistence(AbstractCapability[AgentDepsT]):
         step_index: int,
         state: SnapshotState = 'complete',
     ) -> None:
+        """Save and announce a snapshot, unless it repeats the last one saved."""
+        if state == self._last_snapshot_state and messages == self._last_snapshot_messages:
+            return
         await self._save_snapshot(
             run_id=self._effective_run_id(ctx),
             step_index=step_index,
@@ -583,8 +590,10 @@ class StepPersistence(AbstractCapability[AgentDepsT]):
     ) -> ModelRequestContext:
         if self.capture_frontier:
             self._stash_live_history(ctx)
-            messages = list(ctx.messages)
-            await self._save_continuable_snapshot(ctx, messages, ctx.run_step, _snapshot_state(messages))
+            if not self._next_request_saved:
+                messages = list(ctx.messages)
+                await self._save_continuable_snapshot(ctx, messages, ctx.run_step, _snapshot_state(messages))
+        self._next_request_saved = False
         await self._record_event(ctx, kind='model_request_started')
         return request_context
 
@@ -729,7 +738,8 @@ class StepPersistence(AbstractCapability[AgentDepsT]):
         leave no resume point at all (#373). `is_provider_valid` doubles as a
         defense in case a custom node reshapes history. `after_run` compares the
         saved content with the final history, including same-length rewrites
-        by other capabilities.
+        by other capabilities. With `capture_frontier`, the next request's frontier
+        save is skipped: this snapshot already holds that request.
 
         This save is the durable one: it lands in the store while the run is
         still healthy, so it survives a hard kill that fires no hook. The
@@ -753,4 +763,5 @@ class StepPersistence(AbstractCapability[AgentDepsT]):
                 messages = [*messages, result.request]
             if is_provider_valid(messages):
                 await self._save_continuable_snapshot(ctx, messages, ctx.run_step)
+                self._next_request_saved = isinstance(result, ModelRequestNode)
         return result
