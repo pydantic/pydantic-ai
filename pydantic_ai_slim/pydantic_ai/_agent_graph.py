@@ -1980,14 +1980,7 @@ class UserPromptNode(AgentNode[DepsT, NodeRunEndT]):
                 'Tool call results were provided, but the message history does not contain any unprocessed tool calls.'
             )
 
-        if _after_model_request_skipped(last_model_response):
-            answered = {call.tool_call_id for call in last_model_response.tool_calls}
-            if answered & deferred_tool_results.to_tool_call_results().keys():
-                raise exceptions.UserError(
-                    'Tool call results were provided for a response that was cut off before its checks ran, so its '
-                    'tool calls cannot be approved or answered. Resume without `deferred_tool_results`, or with a '
-                    'new prompt, instead.'
-                )
+        _check_results_can_answer(last_model_response, deferred_tool_results)
 
         last_model_response = replace(last_model_response)
         messages[response_index] = last_model_response
@@ -2028,6 +2021,22 @@ class UserPromptNode(AgentNode[DepsT, NodeRunEndT]):
         )
 
     __repr__ = dataclasses_no_defaults_repr
+
+
+def _check_results_can_answer(response: _messages.ModelResponse, deferred_tool_results: DeferredToolResults) -> None:
+    """Raise if `deferred_tool_results` answer calls of a response `after_model_request` never saw.
+
+    The run stopped before it returned `DeferredToolRequests` for that response, so there is nothing to answer.
+    """
+    if not _after_model_request_skipped(response):
+        return
+    answered = {call.tool_call_id for call in response.tool_calls}
+    if answered & deferred_tool_results.to_tool_call_results().keys():
+        raise exceptions.UserError(
+            'Tool call results were provided for a response that was cut off before its checks ran, so its '
+            'tool calls cannot be approved or answered. Resume without `deferred_tool_results`, or with a '
+            'new prompt, instead.'
+        )
 
 
 def _with_system_prompt_statements(
