@@ -112,7 +112,7 @@ if results is not None:
 await adapter.run_stream(deferred_tool_results=results)
 ```
 
-`approval_metadata('person', remember=True)` also remembers the approval, as `PermissionDecision(remember=True)` does. The record is a claim by the code that answered, not proof that a person did: authorize whoever answers before recording them as the person.
+`approval_metadata('person', remember=True)` also remembers the approval, as `PermissionDecision(remember=True)` does. The record is a claim by the code that answered, not proof that a person did: authorize whoever answers before recording them as the person, and build the record yourself rather than passing on metadata a client sent.
 
 ## Which calls are checked
 
@@ -237,7 +237,7 @@ permissions = Permissions(
 )
 ```
 
-- **`max_mode`** is the widest mode `mode` may take, or a function returning it for a run. `mode_for()` returns the stricter of the two, so with the example above the agent runs in `'read-only'`, and the managed `'allow'` lets `git status` through without asking. A wider `mode` acts as `max_mode`.
+- **`max_mode`** is the widest mode `mode` may take, or a function returning it for a run. `mode_for()` returns the stricter of the two, so with the example above the agent runs in `'read-only'`, and the managed `'allow'` lets `git status` through without asking. A wider `mode` acts as `max_mode`. Like `mode`, it holds only file writes and commands, so add a managed `'ask'` or `'deny'` for other tools that can change things, such as a code execution tool.
 - **`managed_rules`** are checked before `rules`. A managed `'deny'` refuses a call even when it was approved, and a managed `'ask'` holds a call even when a rule in `rules` allows it. A managed `'deny'` matched only inside quoted text, as in `sh -c "curl ..."`, still refuses the call instead of asking, so a commit message that names a denied command is refused too. A command too long to check, over 64 KiB, is refused while any managed `'deny'` about commands applies, with a reason saying so, since it can't be checked against one.
 - Every `'deny'`, managed or not, is checked before any `'ask'`, so approving a call never runs one that a rule in `rules` denies: the person running the agent can still make it stricter.
 - `max_mode` is checked on its own, before the `'ask'` rules in `rules` and before the person's `mode`, so what it holds stays for a person only. Only an `'allow'` in `managed_rules` skips the blanket ask of a `'read-only'` `max_mode`, and it doesn't skip a `'deny'` or `'ask'` in `rules`, a stricter `mode`, or `protected_paths`.
