@@ -100,7 +100,7 @@ The Harness `Memory` capability is for the other case: a notebook the model itse
 When several independent consumers (webhooks, queue workers, users) act on one account, key the `ConversationStore` conversation by the account or entity so they share one history. Share it only between consumers allowed to see all of it: a privileged worker's tool results, replayed in a customer's run, reach the customer. Otherwise key it by audience as well. Make the conversation ID unique across tenants, in an encoding two different pairs can't share even when an ID contains the separator (`f'{len(tenant)}:{tenant}:{account_id}'`), because `scope=` doesn't make overlapping IDs safe: it turns silent sharing into a permanent `ConversationConflict` for the tenant that saved second. Take `tenant` and `account_id` from the authenticated request and check that the caller may act on that account before loading: `scope=` only compares the scope you pass with the stored one, it doesn't authorize the caller. The conversation ID is recorded in traces as `gen_ai.conversation.id`, so if tenant or account IDs are customer data, map them to an opaque ID instead. Pass `scope=tenant` to both `load` and `save`, so it also checks that the caller owns the conversation; a `save` without it stores the conversation with no scope, and every later `load(..., scope=tenant)` then returns `None`. Create the conversation the first time, because `save` rejects a new `Conversation` whose ID already exists:
 
 ```python {test="skip" lint="skip"}
-from pydantic_ai import Agent, Conversation
+from pydantic_ai import Agent, Conversation, UsageLimits
 from pydantic_ai.conversation_store import ConversationConflict, ConversationStore
 
 agent = Agent('openai:gpt-5.2')
@@ -112,7 +112,11 @@ async def chat(
     conversation_id = f'{len(tenant)}:{tenant}:{account_id}'
     for _ in range(3):
         conversation = await store.load(conversation_id, scope=tenant) or Conversation(conversation_id=conversation_id)
-        result = await agent.run(prompt, conversation=conversation)
+        result = await agent.run(
+            prompt,
+            conversation=conversation,
+            usage_limits=UsageLimits(request_limit=conversation.usage.requests + 10),  # per turn, not per account
+        )
         try:
             await store.save(result, scope=tenant)
         except ConversationConflict:
@@ -124,6 +128,8 @@ async def chat(
         return result.output
     raise ConversationConflict(conversation_id)
 ```
+
+A run given `conversation=` counts its usage limits from the conversation's usage, and one account-wide conversation grows fastest: with the default `request_limit` of 50, every consumer's turns would fail once the account has made 50 requests. So the example limits each turn instead (see [Limiting each turn of a conversation](https://pydantic.dev/docs/ai/core-concepts/agent/#limiting-each-turn-of-a-conversation)). Every consumer's turns are also replayed to the model on later runs, so trim the history or compact it before it reaches the context window (see [Manage Context Size](./INPUT-AND-HISTORY.md#manage-context-size)). The saved history also keeps whatever the runs read from your database, so data you delete or redact there has to be removed from the stored conversations too, or kept out of them.
 
 Pydantic AI doesn't order runs per account, so if concurrent runs must not both act, serialize them per account yourself (a queue partitioned by account, or a lock) before the run.
 
