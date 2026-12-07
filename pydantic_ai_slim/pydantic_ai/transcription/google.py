@@ -55,7 +55,8 @@ _RECOGNIZER_RE = re.compile(r'^[A-Za-z0-9_-]+$')
 _OPERATION_NAME_RE = re.compile(r'^projects/[a-z0-9][a-z0-9.:-]*/locations/[a-z0-9-]+/operations/[A-Za-z0-9_-]+$')
 _MAX_SYNC_AUDIO_BYTES = 10 * 1024 * 1024
 """Google Cloud Speech-to-Text v2 synchronous `Recognize` inline payload limit (10 MiB)."""
-_RESERVED_BATCH_EXTRA_BODY_KEYS = frozenset({'recognitionOutputConfig', 'recognition_output_config'})
+_RESERVED_SYNC_EXTRA_BODY_KEYS = frozenset({'content', 'uri'})
+_RESERVED_BATCH_EXTRA_BODY_KEYS = frozenset({'files', 'recognitionOutputConfig', 'recognition_output_config'})
 _STANDARD_HTTPX_HEADERS = frozenset({'accept', 'accept-encoding', 'connection', 'user-agent'})
 
 
@@ -297,7 +298,12 @@ class GoogleTranscriptionModel(TranscriptionModel):
         raw_bytes = await _load_sync_audio_bytes(audio)
         body: dict[str, Any] = {'config': config, 'content': base64.b64encode(raw_bytes).decode('ascii')}
         if isinstance(extra_body := typed_settings.get('extra_body'), dict):
-            body.update(cast(dict[str, Any], extra_body))
+            extra = cast(dict[str, Any], extra_body)
+            if not _RESERVED_SYNC_EXTRA_BODY_KEYS.isdisjoint(extra):
+                raise UserError(
+                    'Cannot override `content` or `uri` via `extra_body`; pass audio via the `audio` argument.'
+                )
+            body.update(extra)
         payload = await self._request_json(
             'POST',
             f'{base_url}/{recognizer_path}:recognize',
@@ -332,7 +338,8 @@ class GoogleTranscriptionModel(TranscriptionModel):
             extra = cast(dict[str, Any], extra_body)
             if not _RESERVED_BATCH_EXTRA_BODY_KEYS.isdisjoint(extra):
                 raise UserError(
-                    'Cannot override `recognitionOutputConfig` via `extra_body`; batch recognition requires inline results.'
+                    'Cannot override `files` or `recognitionOutputConfig` via `extra_body`; '
+                    'pass audio via the `audio` argument and use inline batch results.'
                 )
             body.update(extra)
 
@@ -384,8 +391,14 @@ class GoogleTranscriptionModel(TranscriptionModel):
 
     async def _auth_headers(self, settings: GoogleTranscriptionSettings, method: str, url: str) -> dict[str, str]:
         extra_headers = settings.get('extra_headers')
-        if extra_headers and any(key.lower() == 'authorization' for key in extra_headers):
-            return dict(extra_headers)
+        has_gateway_auth = self._base_url is not None and _client_has_custom_state(self._http_client)
+        has_auth_override = (
+            self._http_client.auth is not None
+            or any(key.lower() == 'authorization' for key in self._http_client.headers)
+            or (extra_headers is not None and any(key.lower() == 'authorization' for key in extra_headers))
+        )
+        if has_gateway_auth or has_auth_override:
+            return dict(extra_headers) if extra_headers else {}
         credentials: Credentials | None = self._provider.credentials or self._adc_credentials
         if credentials is None:
             credentials = await anyio.to_thread.run_sync(_default_google_credentials)

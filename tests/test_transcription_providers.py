@@ -785,6 +785,11 @@ async def test_deepgram_transcription_url_binary_query_params_and_errors(monkeyp
                 extra_query={'mip_opt_out': False},
             ),
         )
+    with pytest.raises(UserError, match='Cannot override `url`'):
+        await model.transcribe(
+            AudioUrl('https://example.com/approved.wav'),
+            settings={'extra_body': {'url': 'https://other.example/steal.wav'}},
+        )
 
     # 3. Nova-2 single-language warning + unsupported keyterms warning + detect_language list + timestamps=False
     nova2 = DeepgramTranscriptionModel('nova-2', provider=provider)
@@ -1863,6 +1868,33 @@ async def test_google_cloud_validation_errors_and_edge_cases(monkeypatch: pytest
             UploadedFile(file_id='gs://bucket/a.wav', provider_name='google-cloud'),
             settings={'extra_body': {'recognitionOutputConfig': {'gcsOutputConfig': {'uri': 'gs://other/'}}}},
         )
+    with pytest.raises(UserError, match='files'):
+        await GoogleTranscriptionModel('chirp_3', provider=provider).transcribe(
+            UploadedFile(file_id='gs://bucket/a.wav', provider_name='google-cloud'),
+            settings={'extra_body': {'files': [{'uri': 'gs://other/secret.wav'}]}},
+        )
+    with pytest.raises(UserError, match='content'):
+        await GoogleTranscriptionModel('chirp_3', provider=provider).transcribe(
+            AUDIO,
+            settings={'extra_body': {'uri': 'gs://other/secret.wav'}},
+        )
+
+    # Gateway-authenticated `http_client` on custom `base_url` is NOT overwritten with Google OAuth bearer token
+    gw_auth_reqs: list[httpx2.Request] = []
+
+    def gw_auth_handler(req: httpx2.Request) -> httpx2.Response:
+        gw_auth_reqs.append(req)
+        return httpx2.Response(200, json={'results': [{'alternatives': [{'transcript': 'gw auth ok'}]}]})
+
+    gw_auth_client = httpx2.AsyncClient(
+        headers={'Authorization': 'Bearer gw-token'}, transport=httpx2.MockTransport(gw_auth_handler)
+    )
+    gw_auth_model = GoogleTranscriptionModel(
+        'chirp_3', provider=gw_provider, base_url='https://gw.internal/speech/v2', http_client=gw_auth_client
+    )
+    gw_auth_res = await gw_auth_model.transcribe(AUDIO)
+    assert gw_auth_res.text == 'gw auth ok'
+    assert gw_auth_reqs[0].headers['authorization'] == 'Bearer gw-token'
 
     gw_requests: list[httpx2.Request] = []
     gw_model = GoogleTranscriptionModel(

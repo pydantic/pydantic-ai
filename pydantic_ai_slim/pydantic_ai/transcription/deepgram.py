@@ -237,7 +237,10 @@ class DeepgramTranscriptionModel(TranscriptionModel):
         ):
             body: dict[str, Any] = {'url': audio.url}
             if isinstance(extra_body := settings.get('extra_body'), dict):
-                body.update(cast(dict[str, Any], extra_body))
+                extra = cast(dict[str, Any], extra_body)
+                if 'url' in extra:
+                    raise UserError('Cannot override `url` via `extra_body`; pass audio via the `audio` argument.')
+                body.update(extra)
             return body, None, None
         if settings.get('extra_body') is not None:
             warn_unsupported_setting(self.model_name, 'extra_body', stacklevel=5)
