@@ -62,6 +62,16 @@ def test_mirrored_examples_are_code_identical():
         )
 
 
+WORKSPACE_SPELLINGS = ('Workspace(', 'Sandbox(', 'Container(')
+"""What a workspace is called, loosely enough to accept every one we document.
+
+Each entry in `docs/workspace.md#supported-workspaces` ends in one of these three: `LocalWorkspace`,
+`WindowsWorkspace`, `SSHWorkspace` and `BubblewrappedWorkspace`; `SmolSandbox`, `ModalSandbox`,
+`E2BSandbox` and the other sandboxes; `DockerContainer`. Matching only `Workspace(` would fail an
+example that took the front page's own advice and swapped in `DockerContainer()`.
+"""
+
+
 def test_front_page_coder_examples_name_a_workspace():
     """A `Coder` example without a workspace is broken: the run fails at its start.
 
@@ -74,10 +84,14 @@ def test_front_page_coder_examples_name_a_workspace():
         for block in _python_blocks(path.read_text(encoding='utf-8')):
             if 'Coder(' not in block and 'FileSystem(' not in block:
                 continue
-            assert 'Workspace(' in block, (
+            # Comments stripped first: the front page's own comment names `DockerContainer()` as an
+            # alternative, so matching the raw block would pass on that comment with no workspace left.
+            code = re.sub(r'#.*$', '', block, flags=re.MULTILINE)
+            assert any(spelling in code for spelling in WORKSPACE_SPELLINGS), (
                 f'{path.relative_to(ROOT)} has a capabilities example with `Coder()` or its blocks but no '
-                "workspace. A run without one fails at its start, so add `LocalWorkspace('.')` (from "
-                '`pydantic_ai.capabilities`) to the list.'
+                "workspace. A run without one fails at its start, so add one: `LocalWorkspace('.')` from "
+                '`pydantic_ai.capabilities`, or any of the sandboxes in '
+                'docs/workspace.md#supported-workspaces.'
             )
 
 
