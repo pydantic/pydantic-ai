@@ -46,7 +46,7 @@ Give it a real task, such as "Find out why `tests/test_parser.py` fails, fix the
 - `shell` for commands. A command still running after 270 seconds keeps running in the background, so the agent can start a server or a long test run and check on it.
 - `delegate_task` to hand a self-contained sub-task to a fresh run of the same agent.
 
-It also loads the repository's `AGENTS.md` and `CLAUDE.md` into the instructions, clears old tool results as the context fills up, caps oversized tool output, repairs malformed tool arguments, and turns on prompt caching. The [Coder page](harness/coder.md) documents every tool and default.
+It also loads the repository's `AGENTS.md` and `CLAUDE.md` into the instructions, clears old tool results as the context fills up, caps oversized tool output, repairs malformed tool arguments, steers the model out of loops, has it answer on the last request a usage limit allows, and turns on prompt caching. The [Coder page](harness/coder.md) documents every tool and default.
 
 ## Take it apart
 
@@ -55,7 +55,16 @@ It also loads the repository's `AGENTS.md` and `CLAUDE.md` into the instructions
 ```python {title="coding_agent.py" dunder_name="not_main" lint="skip"}
 from pydantic_ai import Agent
 from pydantic_ai.capabilities import Caching, LocalWorkspace
-from pydantic_ai_harness import ClearToolResults, FileSystem, RepoContext, Shell, SubAgents, ToolOutputLimits
+from pydantic_ai_harness import (
+    ClearToolResults,
+    DetectLoops,
+    FileSystem,
+    RepoContext,
+    Shell,
+    SubAgents,
+    ToolOutputLimits,
+    WrapUpAtLimits,
+)
 from pydantic_ai_harness.repair_tool_arguments import RepairToolArguments
 from pydantic_ai_harness.tool_output_limits import Band, Truncate
 
@@ -78,6 +87,8 @@ agent = Agent(
         ClearToolResults(max_fraction=0.7),  # clear old tool results as the context fills
         ToolOutputLimits(bands=[Band(over=64_000, action=Truncate(max_chars=64_000))]),  # cap tool output
         RepairToolArguments(),  # fix malformed JSON tool arguments
+        DetectLoops(repeated_call_threshold=None),  # steer the model out of repeated calls and text
+        WrapUpAtLimits(),  # answer on the last request a usage limit allows
         Caching(),  # prompt caching
     ],
 )
@@ -125,7 +136,7 @@ agent = Agent(
 - [Skills](harness/skills.md) reads [Agent Skills](https://agentskills.io/specification) (`SKILL.md` files) from a directory in the workspace, here `.agents/skills`, and loads each one only when the model asks for it. A missing directory is skipped by default, so the agent starts before you have written any skills. Install the `skills` extra.
 - [Guardrails](harness/guardrails.md) check tool calls before they run. This one asks you in the terminal before each call to the `shell` tool, including calls from the agent's delegates, which run with the same capabilities. File edits and other tools, like the `run_tests` tool below, need guardrails of their own if you want to approve them too. To decide on a server or in a queue instead, return `GuardrailResult.approve()` and the run ends with [deferred tool requests](deferred-tools.md#human-in-the-loop-tool-approval) you answer later. To let a second model approve the harmless calls first, add [Approval Reviewer](harness/approval-reviewer.md).
 
-Other capabilities slot in the same way: [Memory](harness/memory.md) across sessions, [Web Search](capabilities/web-search.md) and [Web Fetch](capabilities/web-fetch.md) for documentation, [summarizing compaction](harness/compaction.md) for very long conversations, [Detect Loops](harness/detect-loops.md), and [Spend Limits](harness/spend.md). The [capability index](harness/index.md#capabilities) lists all of them.
+Other capabilities slot in the same way: [Memory](harness/memory.md) across sessions, [Web Search](capabilities/web-search.md) and [Web Fetch](capabilities/web-fetch.md) for documentation, [summarizing compaction](harness/compaction.md) for very long conversations (Pax adds it; `Coder` alone only clears old tool results), and [Spend Limits](harness/spend.md). The [capability index](harness/index.md#capabilities) lists all of them.
 
 ### Run it in a sandbox
 
