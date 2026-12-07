@@ -1221,6 +1221,24 @@ class TestFailureHandling:
         with pytest.raises(RuntimeError, match='run exploded'):
             await run_cap.wrap_run(ctx, handler=handler)
 
+    async def test_failure_settled_after_the_last_step_is_raised_at_run_end(self) -> None:
+        async def judge_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            raise RuntimeError('judge exploded')
+
+        ctx = _ctx()
+        run_cap = await TrajectoryJudge(model=FunctionModel(judge_fn), every=1).for_run(ctx)
+
+        async def handler() -> Any:
+            await run_cap.after_model_request(
+                ctx, request_context=_request_context(ctx, _hi_request()), response=_text_response()
+            )
+            await asyncio.wait_for(ctx.in_flight.wait_idle(), timeout=_WAIT)
+            return 'run-result'
+
+        with pytest.raises(RuntimeError, match='judge exploded'):
+            await run_cap.wrap_run(ctx, handler=handler)
+        assert ctx.usage.requests == 0
+
     async def test_run_failure_without_an_evaluation(self) -> None:
         cap = TrajectoryJudge(model=_steer_model(), every=1)
         ctx = _ctx()
@@ -1883,11 +1901,11 @@ class TestUsageCoordination:
         assert judge_calls == 1
         assert ctx.usage.requests == 2  # parent + the single winning evaluation, within the limit of 3
 
-    async def test_run_end_before_the_evaluation_starts_releases_the_claim(self) -> None:
-        """An evaluation cancelled before its coroutine first runs still releases the launch claim.
+    async def test_run_end_right_after_launch_releases_the_claim(self) -> None:
+        """An evaluation the run cancels as soon as the launching hook returns still releases its claim.
 
-        The run ends without yielding the event loop, so `_evaluate`'s `finally` never runs; without the
-        release in `wrap_run`, the claim would survive the run as a phantom request in a reused `RunUsage`.
+        The hook lets the evaluation enter `_evaluate` before returning, so its `finally` runs however
+        it's cancelled, and the claim doesn't survive the run as a phantom request in a reused `RunUsage`.
         """
         cap = TrajectoryJudge(model=_steer_model(), every=1)
         ctx = _ctx()

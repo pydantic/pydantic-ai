@@ -7,6 +7,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Annotated, Any, ClassVar, Literal, TypeAlias
 
+import anyio
 import pydantic_core
 from pydantic import Field, TypeAdapter
 
@@ -175,8 +176,8 @@ class TrajectoryJudge(AbstractCapability[AgentDepsT]):
     `usage_limits`: each launch claims one request on the shared usage before the
     evaluation starts, so the parent's next preflight and sibling launches account for the
     in-flight call, and a launch the request budget cannot fit is skipped. Outside durable
-    execution, an evaluation failure is raised on the run once the step it fails during has finished;
-    inside a workflow or flow it is raised from the request that launched it. Give the
+    execution, an evaluation failure is raised on the run once the step it fails during has finished, or
+    at run end; inside a workflow or flow it is raised from the request that launched it. Give the
     judge a fallback model (via `agent`) if you need it to degrade instead.
 
     ```python
@@ -240,7 +241,6 @@ class TrajectoryJudge(AbstractCapability[AgentDepsT]):
     _judge: Agent[None, object] = field(init=False, repr=False, compare=False)
     _steps: int = field(default=0, init=False, repr=False, compare=False)
     _work: InFlightWork[None] | None = field(default=None, init=False, repr=False, compare=False)
-    _claim_held: bool = field(default=False, init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         _positive_int_adapter.validate_python(self.every)
@@ -323,6 +323,8 @@ class TrajectoryJudge(AbstractCapability[AgentDepsT]):
                     id=_work_id(ctx, f'{name}@{ctx.run_step}'),
                     on_end='cancel',
                 )
+                # Let the evaluation enter `_evaluate`, so its `finally` releases the claim however it ends.
+                await anyio.sleep(0)
         return response
 
     def _claim_request(self, ctx: RunContext[AgentDepsT]) -> bool:
@@ -330,8 +332,8 @@ class TrajectoryJudge(AbstractCapability[AgentDepsT]):
 
         Core's `check_before_request` reads `usage.requests`, so a claim recorded here is
         visible to the parent's next preflight and to sibling launches: the shared request
-        limit accounts for the in-flight evaluation before its spend is recorded. The hook
-        chain runs without yielding the event loop, so the check and the claim are atomic.
+        limit accounts for the in-flight evaluation before its spend is recorded. The check
+        and the claim run without yielding the event loop, so they are atomic.
         The launch is refused when the budget cannot fit both the parent's just-finished
         request (core records it only after this hook returns) and the claim; a judge that
         cannot afford its call skips the tick, like one that finds an evaluation still in
@@ -341,29 +343,14 @@ class TrajectoryJudge(AbstractCapability[AgentDepsT]):
         if limits is not None and limits.request_limit is not None and ctx.usage.requests + 2 > limits.request_limit:
             return False
         ctx.usage.requests += 1
-        self._claim_held = True
         return True
 
-    def _release_claim(self, ctx: RunContext[AgentDepsT]) -> None:
-        """Release the launch's claim exactly once.
-
-        Both `_evaluate`'s `finally` and `wrap_run` call this: whichever settles the evaluation
-        first wins, and the other is a no-op. The guard is what covers work cancelled before its
-        coroutine ever starts, where the `finally` never runs.
-        """
-        if self._claim_held:
-            self._claim_held = False
-            ctx.usage.requests -= 1
-
     async def wrap_run(self, ctx: RunContext[AgentDepsT], *, handler: WrapRunHandler) -> AgentRunResult[Any]:
-        """Run the agent, then release the claim of an evaluation the run cancelled before it started.
-
-        The run has settled its in-flight work by the time `handler` returns or raises.
-        """
-        try:
-            return await handler()
-        finally:
-            self._release_claim(ctx)
+        """Run the agent, then raise the failure of an evaluation that failed too late for the run to raise it."""
+        result = await handler()
+        if self._work is not None and self._work.state == 'failed':
+            await self._work.result()
+        return result
 
     async def _evaluate(self, ctx: RunContext[AgentDepsT], prompt: str, usage_limits: UsageLimits | None) -> None:
         """Run the judge once and enqueue attributed steering when it says to steer.
@@ -375,8 +362,7 @@ class TrajectoryJudge(AbstractCapability[AgentDepsT]):
         request limit is raised by exactly one: the launch's claim occupies a slot in
         `usage.requests` for the whole evaluation, so the unadjusted limit would count this
         evaluation against itself twice. The claim is released once the run has recorded the judge's real spend (or
-        recorded nothing, on failure or cancellation); work cancelled before this
-        coroutine starts never reaches the `finally`, so `wrap_run` releases the claim instead.
+        recorded nothing, on failure or cancellation).
 
         Provider failures propagate as-is (`ModelAPIError` subclasses from the model layer):
         raised on the run by `ctx.in_flight`, or directly when awaited inline under
@@ -385,7 +371,7 @@ class TrajectoryJudge(AbstractCapability[AgentDepsT]):
         try:
             verdict, ref = await self._judge_verdict(ctx, prompt, usage_limits)
         finally:
-            self._release_claim(ctx)
+            ctx.usage.requests -= 1
         if isinstance(verdict, Steer):
             ctx.enqueue(*_steering_parts(self._judge_name(), verdict.message, ref))
         if self.on_verdict is not None:
