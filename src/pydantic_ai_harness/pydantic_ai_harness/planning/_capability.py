@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Collection, Sequence
 from copy import copy
 from dataclasses import KW_ONLY, dataclass, field
 from typing import TYPE_CHECKING, Literal
@@ -278,7 +278,7 @@ class Planning(AbstractCapability[AgentDepsT]):
             return request_context
         items = await self._read_plan(ctx)
         # Compaction replaces what came before its boundary, so a plan there is no longer seen by the model.
-        latest = _latest_plan(post_compaction_window(messages))
+        latest = _latest_plan(post_compaction_window(messages), self._planning_toolset.tools)
         if not items and latest is None:
             return request_context
         # A plan emptied outside the plan tools after the model was shown one is recorded too, so it doesn't read as current.
@@ -369,14 +369,11 @@ _PLAN_NOTE = (
 """The fixed note in the instructions while `inject` is set, saying what the plan's tag holds."""
 
 
-_PLAN_TOOL_NAMES = available_tool_names(subtasks=True)
-
-
-def _latest_plan(messages: Sequence[ModelMessage]) -> str | None:
+def _latest_plan(messages: Sequence[ModelMessage], plan_tools: Collection[str]) -> str | None:
     """The latest plan visible in `messages`, in its frame: one a plan tool returned or `Planning` recorded.
 
     Found by metadata or by type. A plan tool's return counts only while its content still holds the plan its metadata
-    names; a plan tool's background result, by the plan it ends with.
+    names; a background result of one of `plan_tools`, by the plan it ends with.
     """
     for message in reversed(messages):
         if not isinstance(message, ModelRequest):
@@ -387,9 +384,7 @@ def _latest_plan(messages: Sequence[ModelMessage]) -> str | None:
                     plan = _plan_from_metadata(part.metadata, part.content) or _nested_plan(part)
                 case PlanReminderPart():
                     plan = frame_plan_text(part.content)
-                case BackgroundToolResultPart(tool_name=tool_name, content=str() as content) if (
-                    tool_name in _PLAN_TOOL_NAMES
-                ):
+                case BackgroundToolResultPart(tool_name=tool_name, content=str() as content) if tool_name in plan_tools:
                     plan = plan_in_reply(content)
                 case UserPromptPart() if not isinstance(part.content, str):
                     plan = _recorded_plan(part.content)
