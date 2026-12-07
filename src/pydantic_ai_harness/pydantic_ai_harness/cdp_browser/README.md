@@ -74,7 +74,9 @@ instructions on extracting data with `Runtime.evaluate`, and owns the Chrome pro
 
 `browser_cdp(method, params, wait_for_event, timeout)` sends one CDP command to the tab and returns its result.
 With `wait_for_event`, such as `'Page.loadEventFired'`, it waits for that event after the command and returns
-`{'result': ..., 'event': ...}`. `timeout` (30 seconds by default) bounds the command and the event together.
+`{'result': ..., 'event': ...}`. The event must be of a domain `allowed_methods` has commands for, so by default no
+`Network` or `Fetch` event, which can carry cookies. `timeout` (30 seconds by default) bounds the command and the
+event together.
 
 - Only the commands in `allowed_methods` can be sent; anything else is a retry naming the allowed ones. The
   defaults, `DEFAULT_ALLOWED_CDP_METHODS`, read and interact with the page through `Page`, `Runtime`, `DOM` and
@@ -198,6 +200,11 @@ the profile restored.
 
 A kept profile holds whatever the agent signed in to. Anyone who can read the directory can reuse those sessions,
 so keep it private to the user the agent runs as.
+
+Chrome runs with extensions turned off, since an extension's proxy setting would take precedence over the egress
+guard's, and each launch removes the access to the host's files, camera, microphone and other devices that sites
+hold in the profile. Tabs skip the service workers a
+site stored there, so their navigations go through the egress guard.
 
 ## Showing the window and keeping it open
 

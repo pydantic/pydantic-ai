@@ -31,6 +31,7 @@ import os
 import re
 import shutil
 import signal
+import socket
 import stat
 import subprocess
 import sys
@@ -40,6 +41,7 @@ from contextlib import AbstractAsyncContextManager, AsyncExitStack, asynccontext
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import anyio
 from anyio.abc import Process
@@ -76,6 +78,9 @@ PROCESS_NOTIFIED = 21
 OWNER_FILE = 'pydantic-ai-cdp-browser.json'
 """Written to a kept profile at launch: the Chrome's DevTools address, and who launched it with which settings."""
 
+HOST_GRANTS = ('file_system_', 'media_stream_', 'camera_pan_tilt_zoom', 'bluetooth_', 'hid_', 'serial_', 'usb_')
+"""Prefixes of the site permissions to the host's files and devices a kept profile can hold, dropped at each launch."""
+
 PROFILE_LOCKS: dict[Path, anyio.Lock] = {}
 """One lock per kept profile, held while a run finds or launches its Chrome."""
 
@@ -104,7 +109,8 @@ async def launch_chrome(
 
     Without `user_data_dir`, Chrome gets a throwaway profile that is removed on exit. With one, Chrome uses and keeps
     that directory, so cookies, logins and storage carry over to the next launch; a `DevToolsActivePort` left there by
-    a Chrome that did not exit cleanly is removed first, so the port read is this launch's.
+    a Chrome that did not exit cleanly is removed first, so the port read is this launch's, and so are the `HOST_GRANTS`
+    sites hold in it.
 
     Downloads are denied, since they would write to the host filesystem. On exit Chrome is asked to close, then its
     whole process group is killed, and only then is a throwaway profile removed: removing it while a child process is
@@ -121,6 +127,7 @@ async def launch_chrome(
         await anyio.Path(profile).mkdir(mode=0o700, parents=True, exist_ok=True)
         with suppress(FileNotFoundError):
             await anyio.Path(profile / 'DevToolsActivePort').unlink()
+        await anyio.to_thread.run_sync(drop_host_grants, profile)
     sandbox_args = [] if sandbox else ['--no-sandbox']
     profile_args = [f'--user-data-dir={profile}', '--no-first-run', '--no-default-browser-check']
     try:
@@ -138,7 +145,7 @@ async def launch_chrome(
         )
         try:
             ws_url = await read_devtools_url(profile, process)
-            async with connect(ws_url, max_size=MAX_MESSAGE_SIZE) as ws:
+            async with connect_devtools(ws_url) as ws:
                 client = CDPClient(ws)
                 async with client.run():
                     if user_data_dir is not None:
@@ -186,7 +193,11 @@ async def connect_or_launch_chrome(
         ) as client:
             yield client, False
         return
-    profile = Path(user_data_dir).expanduser()
+    # Created first, so a profile this run creates is checked too, and resolved once, so every check and read is on
+    # the directory that was checked, even if a link to it is changed.
+    profile = anyio.Path(Path(user_data_dir).expanduser())
+    await profile.mkdir(mode=0o700, parents=True, exist_ok=True)
+    profile = Path(await profile.resolve())
     stack = AsyncExitStack()
     async with PROFILE_LOCKS.setdefault(profile, anyio.Lock()):
         try:
@@ -217,8 +228,6 @@ async def _attach_or_launch(
     owner: str,
     launch: Callable[[], AbstractAsyncContextManager[CDPClient]],
 ) -> tuple[CDPClient, bool]:
-    # Created first, so a profile this run creates is checked too.
-    await anyio.Path(profile).mkdir(mode=0o700, parents=True, exist_ok=True)
     await anyio.to_thread.run_sync(check_private, profile)
     if (ws_url := await existing_devtools_url(profile)) is not None:
         attach = AsyncExitStack()
@@ -299,6 +308,27 @@ async def check_own_browser(client: CDPClient, process: Process) -> None:
         raise RuntimeError('Another Chrome took over the profile while this one started: try again.')
 
 
+def drop_host_grants(profile: Path) -> None:
+    """Remove the `HOST_GRANTS` a kept profile holds, so a site reaches the host's files or devices only by asking again.
+
+    A linked sub-profile is skipped: it is another profile's, outside `profile`.
+    """
+    for path in profile.glob('*/Preferences'):
+        if path.parent.is_symlink():
+            continue
+        with suppress(OSError, ValueError):
+            prefs: object = json.loads(path.read_text(encoding='utf-8'))
+            exceptions = prefs
+            for key in ('profile', 'content_settings', 'exceptions'):
+                exceptions = exceptions.get(key) if is_str_keyed_dict(exceptions) else None
+            if not is_str_keyed_dict(exceptions):
+                continue
+            if grants := [key for key in exceptions if key.startswith(HOST_GRANTS)]:
+                for key in grants:
+                    del exceptions[key]
+                write_replacing(path, json.dumps(prefs))
+
+
 def write_replacing(path: Path, text: str) -> None:
     """Write `text` to a new file next to `path` and move it into place, so a link planted at `path` is replaced."""
     with tempfile.NamedTemporaryFile(
@@ -340,7 +370,23 @@ def devtools_url(lines: Sequence[str]) -> str | None:
     """
     if len(lines) < 2 or not DEVTOOLS_PORT.fullmatch(lines[0]) or not DEVTOOLS_PATH.fullmatch(lines[1]):
         return None
+    if not 0 < int(lines[0]) < 65536:
+        return None
     return f'ws://127.0.0.1:{lines[0]}{lines[1]}'
+
+
+@asynccontextmanager
+async def connect_devtools(ws_url: str) -> AsyncGenerator[ClientConnection]:
+    """Open the DevTools websocket on a socket connected to it directly, so a proxy from the environment never sees it."""
+    sock = socket.socket()
+    try:
+        sock.setblocking(False)
+        await asyncio.get_running_loop().sock_connect(sock, ('127.0.0.1', urlsplit(ws_url).port))
+    except BaseException:
+        sock.close()
+        raise
+    async with connect(ws_url, sock=sock, max_size=MAX_MESSAGE_SIZE) as ws:
+        yield ws
 
 
 @asynccontextmanager
@@ -350,7 +396,7 @@ async def attach_chrome(ws_url: str) -> AsyncGenerator[CDPClient]:
     The download denial is left to the launching connection: Chrome resets it to its default when the connection that
     set it closes, so an attaching run that set it again would lift it for every other run on leaving.
     """
-    async with connect(ws_url, max_size=MAX_MESSAGE_SIZE) as ws:
+    async with connect_devtools(ws_url) as ws:
         client = CDPClient(ws)
         async with client.run():
             yield client

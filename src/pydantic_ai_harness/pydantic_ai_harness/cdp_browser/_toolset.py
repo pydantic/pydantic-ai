@@ -82,8 +82,8 @@ DEFAULT_TIMEOUT_SECONDS = 30.0
 SETUP_TIMEOUT_SECONDS = 10.0
 """How long Chrome gets to attach its first tab once it is running."""
 
-GUARD_ARGS = ('--disable-features=FedCm',)
-"""Chrome flags `CDPBrowser` always launches with."""
+GUARD_ARGS = ('--disable-features=FedCm', '--disable-extensions')
+"""Chrome flags `CDPBrowser` always launches with: an extension's proxy setting would win over `--proxy-server`."""
 
 RESERVED_FLAGS = frozenset(
     {
@@ -102,6 +102,9 @@ RESERVED_FLAGS = frozenset(
         '--headless',
         '--no-sandbox',
         '--disable-seccomp-filter-sandbox',
+        '--disable-extensions',
+        '--disable-extensions-except',
+        '--load-extension',
         # These open pages before the egress guard is attached, or move the run off the profile it was given.
         '--app',
         '--incognito',
@@ -276,6 +279,8 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
         self.user_data_dir = user_data_dir
         self.extra_args = check_extra_args(extra_args)
         self.allowed_methods = frozenset(allowed_methods)
+        # Events of other domains, such as `Network`'s, can carry request headers, cookies included.
+        self._event_domains = frozenset(method.split('.', 1)[0] for method in self.allowed_methods)
         self._lazy = False
         self.overlay = overlay
         self.driver = driver
@@ -528,6 +533,10 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
         if target.type in PAGE_TARGET_TYPES:
             await session.send('Page.enable')
             await session.send('Page.addScriptToEvaluateOnNewDocument', {'source': BLOCK_SERVICE_WORKER_REGISTRATION})
+            # A service worker a kept profile stored can preload navigations, which `Fetch` never pauses. The bypass
+            # only takes effect with the `Network` domain enabled.
+            await session.send('Network.enable')
+            await session.send('Network.setBypassServiceWorker', {'bypass': True})
         await session.send('Target.setAutoAttach', AUTO_ATTACH)
         await session.send('Runtime.runIfWaitingForDebugger')
         opener = info.get('openerId')
@@ -599,7 +608,8 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
         Args:
             method: A CDP command, e.g. `'Runtime.evaluate'`.
             params: The command's parameters.
-            wait_for_event: A CDP event, e.g. `'Page.loadEventFired'`, to wait for after sending the command.
+            wait_for_event: A CDP event, e.g. `'Page.loadEventFired'`, to wait for after sending the command,
+                from the domain of an allowed command.
                 The return value is then `{'result': <command result>, 'event': <event params>}`.
             timeout: Seconds to wait for the command and, when given, `wait_for_event`.
             headless: `False` to show the browser in a window, `True` to hide it; switching restarts the browser.
@@ -608,6 +618,10 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
         params = params or {}
         if method not in self.allowed_methods:
             raise ModelRetry(f'{method} is not allowed, allowed commands: {", ".join(sorted(self.allowed_methods))}')
+        if wait_for_event is not None and wait_for_event.split('.', 1)[0] not in self._event_domains:
+            raise ModelRetry(
+                f'{wait_for_event} is not allowed: wait only for events of {", ".join(sorted(self._event_domains))}'
+            )
         if method == 'Page.navigate':
             await self._check_navigation(str(params.get('url')))
         self._check_window(headless, keep_open)

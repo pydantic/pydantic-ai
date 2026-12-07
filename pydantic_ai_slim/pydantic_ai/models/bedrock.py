@@ -60,6 +60,7 @@ from pydantic_ai import (
     ModelResponse,
     ModelResponsePart,
     ModelResponseStreamEvent,
+    MultiModalContent,
     NativeToolCallPart,
     NativeToolReturnPart,
     SpeechPart,
@@ -1908,6 +1909,24 @@ class BedrockConverseModel(Model[BaseClient]):
                 raise _unconverted_speech_part_error()
             else:
                 assert_never(part)
+
+    def _tool_files_named_by_identifier(self, part: ToolReturnPart) -> Sequence[MultiModalContent]:
+        """The files `_map_tool_return_file` can't put in a `toolResult`, judged by the kind of block each maps to."""
+        supported = self.profile.get('bedrock_supported_media_kinds_in_tool_returns', frozenset({'image'}))
+        named: list[MultiModalContent] = []
+        for file in part.files:
+            match file:
+                case ImageUrl() | BinaryContent(is_image=True):
+                    kind = 'image'
+                case DocumentUrl() | BinaryContent(is_document=True):
+                    kind = 'document'
+                case VideoUrl() | BinaryContent(is_video=True):
+                    kind = 'video'
+                case _:
+                    continue
+            if kind not in supported:
+                named.append(file)
+        return named
 
     async def _map_tool_return(self, part: ToolReturnPart, ctx: _MapMessagesContext) -> None:
         assert part.tool_call_id is not None

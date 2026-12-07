@@ -128,11 +128,13 @@ class TestCDPBrowser:
                 'Browser.close',
             ]
         )
-        assert commands(chrome, PAGE_SESSION)[:5] == snapshot(
+        assert commands(chrome, PAGE_SESSION)[:7] == snapshot(
             [
                 'Fetch.enable',
                 'Page.enable',
                 'Page.addScriptToEvaluateOnNewDocument',
+                'Network.enable',
+                'Network.setBypassServiceWorker',
                 'Target.setAutoAttach',
                 'Runtime.runIfWaitingForDebugger',
             ]
@@ -152,7 +154,16 @@ class TestCDPBrowser:
 
     async def test_chrome_launches_with_the_guard_flags(self, chrome: FakeChrome):
         await Agent(calls_then_reply(), capabilities=[CDPBrowser()]).run('hi')
-        assert '--disable-features=FedCm' in chrome.launches[0]
+        assert {'--disable-features=FedCm', '--disable-extensions'} <= set(chrome.launches[0])
+
+    async def test_devtools_skips_a_proxy_from_the_environment(
+        self, chrome: FakeChrome, monkeypatch: pytest.MonkeyPatch
+    ):
+        monkeypatch.setenv('http_proxy', f'http://127.0.0.1:{reserve_loopback_port()}')
+        for name in ('no_proxy', 'NO_PROXY'):
+            monkeypatch.delenv(name, raising=False)
+        result = await Agent(calls_then_reply(evaluate('document.title')), capabilities=[CDPBrowser()]).run('hi')
+        assert tool_returns(result.all_messages()) == [{'result': {'type': 'string', 'value': 'Example Domain'}}]
 
     async def test_disallowed_commands_and_urls_are_refused(self, chrome: FakeChrome):
         agent = Agent(
@@ -181,6 +192,18 @@ class TestCDPBrowser:
                 "'https://[example.com/' is not a valid URL",
             ]
         )
+        assert 'Page.navigate' not in commands(chrome, PAGE_SESSION)
+
+    async def test_only_events_of_allowed_domains_are_awaited(self, chrome: FakeChrome):
+        navigate = {'method': 'Page.navigate', 'params': {'url': 'https://example.com'}}
+        agent = Agent(
+            calls_then_reply({**navigate, 'wait_for_event': 'Network.requestWillBeSentExtraInfo'}),
+            capabilities=[CDPBrowser()],
+        )
+        result = await agent.run('go')
+        assert tool_returns(result.all_messages()) == [
+            'Network.requestWillBeSentExtraInfo is not allowed: wait only for events of DOM, Input, Page, Runtime'
+        ]
         assert 'Page.navigate' not in commands(chrome, PAGE_SESSION)
 
     async def test_allowed_methods_can_be_narrowed(self, chrome: FakeChrome):
@@ -278,6 +301,8 @@ class TestCDPBrowser:
                 'Fetch.enable',
                 'Page.enable',
                 'Page.addScriptToEvaluateOnNewDocument',
+                'Network.enable',
+                'Network.setBypassServiceWorker',
                 'Target.setAutoAttach',
                 'Runtime.runIfWaitingForDebugger',
                 'Fetch.failRequest',
@@ -1176,11 +1201,54 @@ class TestCDPBrowserProfile:
         assert (profile / 'Cookies').read_text() == 'kept'
         assert 'Browser.close' in commands(chrome, None)
 
+    async def test_a_launch_drops_the_host_grants_the_profile_holds(self, chrome: FakeChrome, tmp_path: Path):
+        profile = tmp_path / 'profile'
+        kept: dict[str, object] = {'geolocation': {}}
+        granted = json.dumps(
+            {
+                'profile': {
+                    'content_settings': {'exceptions': {**kept, 'file_system_write_guard': {}, 'media_stream_mic': {}}}
+                }
+            }
+        )
+        preferences = {
+            'Default': granted,
+            'Profile 1': json.dumps({'profile': {'content_settings': {'exceptions': kept}}}),
+            'Profile 2': '[]',
+            'Profile 3': '{',
+        }
+        for name, text in {**preferences, '../elsewhere': granted}.items():
+            (profile / name).mkdir(parents=True)
+            (profile / name / 'Preferences').write_text(text)
+        # A linked sub-profile is another profile's, so it is left as it is.
+        (profile / 'Linked').symlink_to(tmp_path / 'elsewhere')
+        await Agent(calls_then_reply(), capabilities=[CDPBrowser(user_data_dir=profile)]).run('hi')
+        assert json.loads((profile / 'Default' / 'Preferences').read_text()) == {
+            'profile': {'content_settings': {'exceptions': kept}}
+        }
+        for name in ('Profile 1', 'Profile 2', 'Profile 3'):
+            assert (profile / name / 'Preferences').read_text() == preferences[name]
+        assert (tmp_path / 'elsewhere' / 'Preferences').read_text() == granted
+
     async def test_a_missing_profile_directory_is_created_for_its_owner_only(self, chrome: FakeChrome, tmp_path: Path):
         profile = tmp_path / 'new' / 'profile'
         await Agent(calls_then_reply(), capabilities=[CDPBrowser(user_data_dir=str(profile))]).run('hi')
         assert profile.is_dir() and profile.stat().st_mode & 0o077 == 0
         assert chrome.launches[0][1:3] == ['--headless=new', f'--user-data-dir={profile}']
+
+    async def test_a_port_file_naming_no_valid_port_is_ignored(self, chrome: FakeChrome, tmp_path: Path):
+        profile = tmp_path / 'profile'
+        profile.mkdir(mode=0o700)
+        (profile / 'DevToolsActivePort').write_text('99999\n/devtools/browser/gone\n')
+        await Agent(calls_then_reply(), capabilities=[CDPBrowser(user_data_dir=profile)]).run('hi')
+        assert len(chrome.launches) == 1
+
+    async def test_a_linked_profile_is_used_by_its_target(self, chrome: FakeChrome, tmp_path: Path):
+        """The link is read once, so changing it during the run cannot move the run off the directory it checked."""
+        (tmp_path / 'real').mkdir(mode=0o700)
+        (tmp_path / 'link').symlink_to(tmp_path / 'real')
+        await Agent(calls_then_reply(), capabilities=[CDPBrowser(user_data_dir=tmp_path / 'link')]).run('hi')
+        assert f'--user-data-dir={tmp_path / "real"}' in chrome.launches[0]
 
     async def test_a_profile_under_home_is_expanded(
         self, chrome: FakeChrome, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -1497,6 +1565,8 @@ class TestCDPBrowserProfile:
         assert 'secret' not in str(error.value)
         with pytest.raises(UserError, match=r'extra_args cannot set --disable-seccomp-filter-sandbox'):
             CDPBrowser(extra_args=['--disable-seccomp-filter-sandbox'])
+        with pytest.raises(UserError, match=r'extra_args cannot set --disable-extensions-except, --load-extension'):
+            CDPBrowser(extra_args=['--load-extension=/x', '--disable-extensions-except=/x'])
 
     async def test_a_headless_run_does_not_attach_to_a_headed_chrome(
         self, chrome: FakeChrome, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
