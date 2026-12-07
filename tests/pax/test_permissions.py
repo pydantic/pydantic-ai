@@ -10,7 +10,7 @@ import pytest
 from rich.console import Console
 
 from pydantic_ai import Agent, DeferredToolRequests, RunContext, Tool, ToolDenied
-from pydantic_ai.capabilities import AgentCapability, LocalWorkspace
+from pydantic_ai.capabilities import AbstractCapability, AgentCapability, LocalWorkspace
 from pydantic_ai.exceptions import SkipToolExecution
 from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart, ToolReturnPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
@@ -100,6 +100,11 @@ def recording_approver(asked: list[PermissionRequest]) -> Approver:
         return PermissionDecision(approved=True)
 
     return approve
+
+
+def mounts_read_only_for(shell: SessionRuntime[None, str], ctx: RunContext[None]) -> bool:
+    """Whether the capabilities `shell` runs with ask `CodeMode` to mount read-only."""
+    return requires_read_only_mounts([c for c in shell.run_plugins() if isinstance(c, AbstractCapability)], ctx)
 
 
 def runtime(
@@ -562,7 +567,7 @@ async def test_a_supplied_agents_writable_code_mode_mounts_follow_the_mode_permi
     ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
 
     def mounts_read_only() -> bool:
-        return requires_read_only_mounts(shell.run_plugins(), ctx)
+        return mounts_read_only_for(shell, ctx)
 
     try:
         assert mounts_read_only() and effective_permissions(shell.context, shell.session.trust) == 'read-only'
@@ -582,9 +587,9 @@ async def test_trusting_the_folder_makes_the_code_mode_mounts_writable_when_perm
     shell, _ = runtime(tmp_path, Agent(TestModel(call_tools=[])), trusted=False)
     ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
     try:
-        assert requires_read_only_mounts(shell.run_plugins(), ctx)
+        assert mounts_read_only_for(shell, ctx)
         shell.session.trust = WorkspaceTrust(scope=trust_scope(tmp_path), trusted=True)
-        assert not requires_read_only_mounts(shell.run_plugins(), ctx)
+        assert not mounts_read_only_for(shell, ctx)
         assert effective_permissions(shell.context, shell.session.trust) == shell.context.settings.permissions
     finally:
         await shell.close('exit')
