@@ -158,11 +158,9 @@ def _unexplained_skips(path: Path) -> list[int]:
     text = path.read_text(encoding='utf-8', errors='replace')
     lines: list[int] = []
     for match in FENCE.finditer(text):
-        if 'test="skip"' not in match.group('attrs'):
-            continue
-        if (match.group('reason') or '').strip():
-            continue  # an empty `test="skip":` comment is not a reason
-        lines.append(text.count('\n', 0, match.start('attrs')) + 1)
+        # An empty `test="skip":` comment is not a reason.
+        if 'test="skip"' in match.group('attrs') and not (match.group('reason') or '').strip():
+            lines.append(text.count('\n', 0, match.start('attrs')) + 1)
     return lines
 
 
