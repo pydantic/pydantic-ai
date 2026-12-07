@@ -350,8 +350,11 @@ def echo(text: str) -> str:
     return text
 
 
-ECHO: tuple[ToolCall, ...] = (('echo', {'text': 'hi'}),)
-"""A call to the `echo` tool `with_echo` adds."""
+ECHO: tuple[ToolCall, ...] = (('echo', {'text': 'echoed back unchanged'}),)
+"""A call to the `echo` tool `with_echo` adds.
+
+Its text is long enough that the voice wire suite finds it on the wire only where it was sent: a short one such as
+`'hi'` also matches inside words of the system prompt."""
 
 
 ECHO_STEPS = DurableSteps(temporal=('toolset__echo__call_tool',))
