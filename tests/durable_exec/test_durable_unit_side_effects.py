@@ -10,8 +10,8 @@ from __future__ import annotations
 import asyncio
 import copy
 from collections.abc import AsyncIterator, Awaitable, Callable
-from dataclasses import dataclass
-from typing import Any
+from dataclasses import dataclass, replace
+from typing import Any, cast
 
 import anyio
 import pytest
@@ -22,14 +22,19 @@ from pydantic_ai.capabilities import AbstractCapability, durable_operation
 from pydantic_ai.capabilities.abstract import ValidatedToolArgs
 from pydantic_ai.durable_exec import DurabilityEngineSpec, DurableRunContext
 from pydantic_ai.durable_exec._base import BaseDurabilityCapability
-from pydantic_ai.durable_exec._codec import JSON_CODEC
+from pydantic_ai.durable_exec._codec import (
+    JSON_CODEC,
+    _JsonCodec,  # pyright: ignore[reportPrivateUsage]
+)
 from pydantic_ai.durable_exec._operation import DurableOperationId, OperationConfigRole
 from pydantic_ai.durable_exec._operation_backend import CallableOperationBackend
 from pydantic_ai.durable_exec._operation_names import JournalOperationNamer
 from pydantic_ai.durable_exec._toolset import (
     CallToolResult,
     ToolConfig,
-    _ToolReturn,  # pyright: ignore[reportPrivateUsage]
+    record_tool_call_result,
+    tool_call_side_effects,
+    unwrap_tool_call_result,
 )
 from pydantic_ai.exceptions import ModelRetry, UserError
 from pydantic_ai.messages import (
@@ -44,6 +49,7 @@ from pydantic_ai.messages import (
     SystemPromptPart,
     TextPart,
     ToolCallPart,
+    ToolReturn,
     ToolReturnPart,
     UserPromptPart,
 )
@@ -53,7 +59,9 @@ from pydantic_ai.models.test import TestModel
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.usage import RunUsage
 
+from .._inline_snapshot import snapshot
 from .._timeouts import READINESS_WAIT_TIMEOUT
+from ..unbuildable_event import UNBUILDABLE_EVENT_WARNING, unbuildable_event_registered
 
 
 @dataclass(kw_only=True)
@@ -384,29 +392,42 @@ def test_payload_without_side_effects_keeps_its_shape():
     assert JSON_CODEC.dump(CallToolResult, recorded) == payload
 
 
-async def test_temporal_payload_converter_round_trips_side_effects():
+@pytest.mark.parametrize(
+    'returned',
+    # The second item is deliberately not `UserContent`, which records the result as its raw-content variant.
+    ['synced', ToolReturn('synced', content=[cast(Any, {'not': 'user content'})])],
+    ids=['plain', 'raw_content'],
+)
+async def test_temporal_payload_converter_round_trips_side_effects(returned: str | ToolReturn):
     """Temporal serializes an activity's result without its type, and decodes it with the activity's result type."""
     temporal_converter = pytest.importorskip('temporalio.converter')
     from pydantic_ai.durable_exec.temporal import PydanticAIPayloadConverter
 
     converter = temporal_converter.DataConverter(payload_converter_class=PydanticAIPayloadConverter)
-    with recording_unit_side_effects() as effects:
-        ctx = RunContext[None](
-            deps=None,
-            model=TestModel(),
-            usage=RunUsage(),
-            tool_call_id='call-1',
-            tool_name='sync_files',
-            pending_messages=EnqueueGuard('activity', 'workflow'),
-            _event_stream_buffer=[],
-        )
+    ctx = RunContext[None](
+        deps=None,
+        model=TestModel(),
+        usage=RunUsage(),
+        tool_call_id='call-1',
+        tool_name='sync_files',
+        pending_messages=EnqueueGuard('activity', 'workflow'),
+        _event_stream_buffer=[],
+    )
+
+    async def sync_files() -> str | ToolReturn:
         ctx.enqueue('Sync finished.')
         await ctx.emit(SyncProgress(done=1, total=1))
-    payloads = await converter.encode([_ToolReturn(result='synced', side_effects=effects)])
+        return returned
+
+    result = await record_tool_call_result(sync_files())
+    effects = tool_call_side_effects(result)
+    assert effects is not None
+    payloads = await converter.encode([result])
 
     [decoded] = await converter.decode(payloads, [CallToolResult])
 
     assert decoded.side_effects is not None
+    assert unwrap_tool_call_result(decoded) == returned
     [pending] = decoded.side_effects.enqueued
     assert pending.enqueue_id == effects.enqueued[0].enqueue_id
     assert pending._tool_call == ('call-1', 0)
@@ -906,3 +927,40 @@ async def test_durable_model_request_hook_enqueue_keeps_the_hook_authority(capab
     assert isinstance(source, CapabilitySource) and source.authority == 'user'
     assert delivered(first.all_messages()) == delivered(plain.all_messages())
     assert delivered(replayed.all_messages()) == delivered(plain.all_messages())
+
+
+async def test_unit_results_decode_with_an_unbuildable_event_class_registered():
+    """A registered event class whose schema can't be built doesn't fail decoding unit results (#16264).
+
+    Every unit result carries the event family union, so before the class was left out of it, decoding any tool
+    result failed, even one that emitted nothing.
+    """
+
+    class FreshCodecDurability(JournalDurability):
+        # `JSON_CODEC` keeps the adapters it built first, possibly before the class registered; a codec of its own
+        # builds them with the class in the registry.
+        engine_spec = replace(JournalDurability.engine_spec, codec=_JsonCodec())
+
+    journal: dict[tuple[str, int], object] = {}
+    tool_runs: list[str] = []
+
+    def build() -> Agent[None, str]:
+        agent = Agent(
+            TestModel(), name='unbuildable', deps_type=type(None), capabilities=[FreshCodecDurability(journal)]
+        )
+
+        @agent.tool_plain
+        def charge() -> str:
+            tool_runs.append('charge')
+            return 'charged'
+
+        return agent
+
+    with unbuildable_event_registered(), pytest.warns(UserWarning, match=UNBUILDABLE_EVENT_WARNING):
+        first = await build().run('Charge it')
+        replayed = await build().run('Charge it')
+
+    assert first.output == snapshot('{"charge":"charged"}')
+    assert replayed.output == first.output
+    # The replay decoded the recorded tool result rather than running the tool again.
+    assert tool_runs == ['charge']
