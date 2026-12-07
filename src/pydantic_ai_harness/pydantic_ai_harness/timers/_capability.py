@@ -15,6 +15,7 @@ import anyio
 from pydantic_ai._enqueue import PendingMessagePriority
 from pydantic_ai.capabilities import AbstractCapability, AgentNode, NodeResult, WrapRunHandler, on_event
 from pydantic_ai.exceptions import ModelRetry, UserError
+from pydantic_ai.in_flight import InFlightWork
 from pydantic_ai.messages import EnqueuedMessagesEvent
 from pydantic_ai.output import PendingModelResponse
 from pydantic_ai.tools import AgentDepsT, DeferredToolRequests, RunContext
@@ -93,9 +94,10 @@ class Timers(AbstractCapability[AgentDepsT]):
     id: str | None = 'timers'
 
     _binding: TimerRunBinding | None = field(default=None, init=False, repr=False, compare=False)
-    _unsubscribes: list[Callable[[], None]] = field(
-        default_factory=list[Callable[[], None]], init=False, repr=False, compare=False
+    _draining: dict[InFlightWork[Any], Callable[[], None]] = field(
+        default_factory=dict[InFlightWork[Any], Callable[[], None]], init=False, repr=False, compare=False
     )
+    """This run's live `'drain'` timer work, with the callback that stops settling it."""
 
     def __post_init__(self) -> None:
         if self.max_timers < 1:
@@ -145,7 +147,9 @@ class Timers(AbstractCapability[AgentDepsT]):
             on_end = 'cancel' if self.keep_run_alive is False else 'drain'
 
             def start_local(record: ScheduledTimer, run: Callable[[], Coroutine[Any, Any, None]]) -> None:
-                ctx.in_flight.start(run, kind=_KIND, name=_work_name(record), id=record.id, on_end=on_end)
+                work = ctx.in_flight.start(run, kind=_KIND, name=_work_name(record), id=record.id, on_end=on_end)
+                if on_end == 'drain':
+                    self._hold(work, lambda: None)
 
             start = start_local
 
@@ -164,9 +168,9 @@ class Timers(AbstractCapability[AgentDepsT]):
                 return await handler()
             finally:
                 self._binding = None
-                for unsubscribe in self._unsubscribes:
+                for unsubscribe in self._draining.values():
                     unsubscribe()
-                self._unsubscribes.clear()
+                self._draining.clear()
 
     async def after_node_run(
         self,
@@ -179,9 +183,8 @@ class Timers(AbstractCapability[AgentDepsT]):
         from pydantic_graph import End
 
         if isinstance(result, End) and isinstance(result.data.output, (DeferredToolRequests, PendingModelResponse)):
-            for work in ctx.in_flight.live(kind=_KIND):
-                if work.on_end == 'drain':
-                    work.cancel()
+            for work in list(self._draining):
+                work.cancel()
         return result
 
     @on_event(EnqueuedMessagesEvent)
@@ -209,9 +212,13 @@ class Timers(AbstractCapability[AgentDepsT]):
 
         unsubscribe = self._binding.on_settled(record.id, settle)
         if on_end == 'drain':
-            self._unsubscribes.append(unsubscribe)
+            self._hold(work, unsubscribe)
         else:
             weakref.finalize(work, unsubscribe)
+
+    def _hold(self, work: InFlightWork[Any], unsubscribe: Callable[[], None]) -> None:
+        self._draining = {w: u for w, u in self._draining.items() if w.state == 'running'}
+        self._draining[work] = unsubscribe
 
     def _require_registry(self) -> TimerRegistry:
         if self._binding is None:

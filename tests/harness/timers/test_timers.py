@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import gc
 import weakref
 from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Awaitable, Callable
@@ -953,3 +954,42 @@ async def test_run_waits_for_timer_host_schedules_mid_run() -> None:
             tg.start_soon(drive_clock)
             outputs.append((await agent.run('Go')).output)
     assert outputs == ['Woken by host timer.']
+
+
+async def test_pause_leaves_other_timer_kind_work_alone() -> None:
+    clock = FakeClock()
+    step = 0
+    other: list[InFlightWork[None]] = []
+
+    async def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        nonlocal step
+        step += 1
+        if step == 1:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart('schedule_timer', {'prompt': 'Later', 'delay_seconds': 60}),
+                    ToolCallPart('start_other', {}),
+                ]
+            )
+        return ModelResponse(parts=[ToolCallPart('needs_approval', {})])
+
+    agent = Agent(
+        _streaming_model(respond),
+        output_type=[str, DeferredToolRequests],
+        capabilities=[Timers(clock=clock, sleep=clock.sleep)],
+    )
+
+    @agent.tool
+    async def start_other(ctx: RunContext[object]) -> str:
+        work = ctx.in_flight.register(kind='timer', name='other', id='other', on_end='drain')
+        other.append(work)
+        asyncio.get_running_loop().call_later(0.01, ctx.in_flight.settle, work)
+        return 'started'
+
+    @agent.tool_plain(requires_approval=True)
+    def needs_approval() -> str:
+        return 'ok'  # pragma: no cover
+
+    result = await agent.run('Pause me')
+    assert isinstance(result.output, DeferredToolRequests)
+    assert [work.state for work in other] == ['succeeded']
