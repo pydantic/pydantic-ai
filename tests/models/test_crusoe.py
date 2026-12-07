@@ -31,7 +31,7 @@ from pydantic_ai.usage import RequestUsage
 
 from .. import cassette_hooks
 from .._inline_snapshot import snapshot
-from ..conftest import IsDatetime, IsStr, try_import
+from ..conftest import IsDatetime, IsStr, RequestCapture, try_import
 
 with try_import() as imports_successful:
     from pydantic_ai.models.crusoe import CrusoeModel
@@ -239,3 +239,38 @@ async def test_crusoe_native_output(allow_model_requests: None, crusoe_api_key: 
     agent = Agent(model, output_type=NativeOutput(City))
     result = await agent.run('Where is the Eiffel Tower?')
     assert result.output == snapshot(City(city='Paris', country='France'))
+
+
+async def test_qwen_gets_one_leading_system_message(
+    allow_model_requests: None, crusoe_api_key: str, request_capture: RequestCapture
+):
+    """Qwen on Crusoe rejects a second leading system message, so the instructions go out as one.
+
+    https://github.com/pydantic/pydantic-ai/issues/15376
+    """
+    provider = CrusoeProvider(api_key=crusoe_api_key, http_client=request_capture.client)
+    agent = Agent(
+        CrusoeModel('Qwen/Qwen3.8-27B', provider=provider),
+        instructions='You are a travel assistant. Answer briefly.',
+    )
+
+    @agent.instructions
+    def language() -> str:
+        return 'Reply in English.'
+
+    result = await agent.run('Hi')
+
+    assert result.output
+    assert request_capture.body('/chat/completions')['messages'] == snapshot(
+        [
+            {
+                'role': 'system',
+                'content': """\
+You are a travel assistant. Answer briefly.
+
+Reply in English.\
+""",
+            },
+            {'role': 'user', 'content': 'Hi'},
+        ]
+    )
