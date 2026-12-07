@@ -27,9 +27,11 @@ from agentic_workflow_guard import (
     HOST_RESULT_JOB,
     Violation,
     changed_files,
+    check_agent_setup_checkout,
     check_ai_credits_accounting,
     check_assigned_alert_metadata_gate,
     check_at_claude_maintainer_threads,
+    check_at_claude_setup_checkout,
     check_awf_binary_version,
     check_compiled_runner_contract,
     check_compiler_version_compatibility,
@@ -137,11 +139,98 @@ def test_ci_review_stale_preflight_writes_noop_before_safe_outputs_setup(tmp_pat
         'type': 'noop',
         'message': 'Not reviewing old-head: the PR is now closed at new-head.',
     }
-    # Gates `Check out the PR head`, which would refuse a head the branch has moved past.
+    # Gates `Check out the PR head`.
     assert (tmp_path / 'github-output').read_text(encoding='utf-8') == 'skipped=true\n'
 
     subprocess.run(['bash', '-c', prepare['run']], env=env, check=True)
     assert safe_outputs.read_bytes() == original
+
+
+_AGENT_SETUP_STEPS = [
+    'Setup Python',
+    'Setup uv',
+    'Setup Node.js',
+    'Install AWF binary',
+    'Preinstall Pydantic AI coder agent',
+    'Install repository workflow policy',
+    'Install tools for AWF sandbox (ripgrep)',
+]
+
+
+def test_ci_review_checks_out_the_pr_after_every_setup_step():
+    """The agent job starts on the default branch, then checks out the PR head and restores agent config from base."""
+    lock = yaml.safe_load((WORKFLOWS_DIR / 'pydantic-ai-pr-review.lock.yml').read_text(encoding='utf-8'))
+    steps = lock['jobs']['agent']['steps']
+    checkouts = [step['with']['ref'] for step in steps if step.get('uses', '').startswith('actions/checkout@')]
+    names = [step.get('name') for step in steps]
+    head = names.index('Check out the PR head')
+
+    assert all(names.index(name) < head for name in _AGENT_SETUP_STEPS)
+    assert checkouts == ['${{ github.event.repository.default_branch }}']
+    assert names[head : head + 3] == [
+        'Check out the PR head',
+        'Restore agent config folders from base branch',
+        'Gather PR review context',
+    ]
+    assert steps[head + 1]['if'] == "steps.stale-pr.outputs.skipped != 'true'"
+    assert steps[head + 1]['env'] == {
+        'BASE': "${{ github.event.pull_request.base.sha || format('origin/{0}', github.event.repository.default_branch) }}"
+    }
+
+
+def test_ci_review_restores_agent_config_from_base(tmp_path: Path):
+    """The base's agent config replaces the PR head's. Other files keep the head's content."""
+    lock = yaml.safe_load((WORKFLOWS_DIR / 'pydantic-ai-pr-review.lock.yml').read_text(encoding='utf-8'))
+    restore = next(
+        step
+        for step in lock['jobs']['agent']['steps']
+        if step.get('name') == 'Restore agent config folders from base branch'
+    )
+    repo = tmp_path / 'repo'
+    repo.mkdir()
+
+    def git(*args: str) -> str:
+        identity = ['-c', 'user.name=t', '-c', 'user.email=t@example.com', '-c', 'commit.gpgsign=false']
+        return subprocess.run(['git', *identity, *args], cwd=repo, text=True, capture_output=True, check=True).stdout
+
+    git('init', '--quiet')
+    _write(repo / 'AGENTS.md', 'base')
+    _write(repo / '.agents' / 'skills' / 'a.md', 'base')
+    _write(repo / '.github' / 'scripts' / 'a.py', 'base')
+    _write(repo / 'agent_docs' / 'index.md', 'base')
+    git('add', '--all')
+    git('commit', '--quiet', '-m', 'base')
+    base = git('rev-parse', 'HEAD').strip()
+
+    git('rm', '--quiet', '-r', 'AGENTS.md', '.github')
+    _write(repo / 'AGENTS.md' / 'a.md', 'head')
+    _write(repo / '.agents' / 'skills' / 'a.md', 'head')
+    _write(repo / '.agents' / 'skills' / 'b.md', 'head')
+    _write(repo / '.pydantic-ai' / 'skills' / 'head.md', 'head')
+    _write(repo / '.mcp.json', '{}')
+    _write(repo / 'agent_docs' / 'index.md', 'head')
+    (repo / '.github').symlink_to('agent_docs')
+    git('add', '--all')
+    git('commit', '--quiet', '-m', 'head')
+    head = git('rev-parse', 'HEAD').strip()
+    _write(repo / '.pydantic-ai' / 'skills' / 'inline.md', 'inline')
+
+    subprocess.run(['bash', '-c', restore['run']], cwd=repo, env={**os.environ, 'BASE': base}, check=True)
+
+    files = {
+        path.relative_to(repo).as_posix(): path.read_text(encoding='utf-8')
+        for path in repo.rglob('*')
+        if path.is_file() and '.git' not in path.relative_to(repo).parts
+    }
+    assert files == {
+        'AGENTS.md': 'base',
+        '.agents/skills/a.md': 'base',
+        '.github/scripts/a.py': 'base',
+        '.pydantic-ai/skills/inline.md': 'inline',
+        'agent_docs/index.md': 'head',
+    }
+    assert not (repo / '.github').is_symlink()
+    assert git('rev-parse', 'HEAD').strip() == head
 
 
 def _write(path: Path, text: str) -> Path:
@@ -793,25 +882,25 @@ jobs:
           GH_AW_PROTECTED_SESSION_CAPTURE: 1
           GH_AW_PROTECTED_CAPTURE_ID: run-attempt-job
 """
-_LOCKED_RUNTIME_STEP = """
-      - name: Install the engine runtime from its hash-locked requirements
-        run: |
-          set -euo pipefail
-          # Without `ref`, the contents API serves the default branch.
-          gh api -H 'Accept: application/vnd.github.raw+json' \\
-            "repos/${GITHUB_REPOSITORY}/contents/.github/workflows/shared/engine-zai-requirements.txt" \\
-            > "$RUNNER_TEMP/engine-zai-requirements.txt"
-          python3 -P -m pip install --quiet --user --disable-pip-version-check \\
-            --require-hashes --no-deps --only-binary :all: -r "$RUNNER_TEMP/engine-zai-requirements.txt"
-"""
-# The engine definition's own install, which the locked install satisfies.
+# The engine definition's preinstall step, reduced to its lock branch and its install by name.
 _ENGINE_INSTALL_STEP = """
       - name: Preinstall Pydantic AI coder agent
         run: |
-          python3 -P -m pip install --quiet --user "pydantic-ai-harness[coder]==${GH_AW_ENGINE_VERSION}"
+          lock_version=0.76.0
+          lock_blob=0123456789abcdef0123456789abcdef01234567
+          lock_sha256=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+          if [ "${GH_AW_ENGINE_VERSION}" = "$lock_version" ]; then
+            lock="${RUNNER_TEMP}/pydantic-ai-engine-requirements.txt"
+            python3 -P - "$lock" "$lock_blob" "$lock_sha256" <<'PYTHON'
+          import sys
+          PYTHON
+            python3 -P -m pip install --quiet --user --disable-pip-version-check --require-hashes --no-deps --only-binary :all: -r "$lock"
+          else
+            python3 -P -m pip install --quiet --user "pydantic-ai-harness[coder]==${GH_AW_ENGINE_VERSION}"
+          fi
           "$HOME/.local/bin/pax" --help
 """
-_PUBLIC_ENGINE_LOCK = _PUBLIC_ENGINE_EXECUTION + _LOCKED_RUNTIME_STEP + _ENGINE_INSTALL_STEP
+_PUBLIC_ENGINE_LOCK = _PUBLIC_ENGINE_EXECUTION + _ENGINE_INSTALL_STEP
 
 
 def test_compiled_runner_contract_accepts_the_public_engine(tmp_path: Path):
@@ -824,30 +913,283 @@ def test_compiled_runner_contract_accepts_the_public_engine(tmp_path: Path):
 @pytest.mark.parametrize(
     ('old', 'new'),
     [
-        pytest.param(_LOCKED_RUNTIME_STEP, '', id='no-locked-install'),
-        pytest.param(
-            _LOCKED_RUNTIME_STEP + _ENGINE_INSTALL_STEP,
-            _ENGINE_INSTALL_STEP + _LOCKED_RUNTIME_STEP,
-            id='engine-install-first',
-        ),
+        pytest.param(_ENGINE_INSTALL_STEP, '', id='no-locked-install'),
+        pytest.param('lock_version=0.76.0', 'lock_version=0.77.0', id='by-name-branch'),
         pytest.param('--require-hashes ', '', id='no-hashes'),
         pytest.param(' --only-binary :all:', '', id='sdists'),
+        pytest.param('-r "$lock"', '-r requirements.txt', id='other-lock'),
+        pytest.param('          lock_sha256=', '          unchecked_sha256=', id='no-sha256'),
+        pytest.param('lock_blob=0123', 'lock_blob=main', id='no-blob-id'),
+        pytest.param('python3 -P - "$lock"', 'true "$lock"', id='no-fetch'),
         pytest.param(
-            '-r "$RUNNER_TEMP/engine-zai-requirements.txt"',
-            '-r .github/workflows/shared/engine-zai-requirements.txt',
-            id='workspace-lock',
-        ),
-        pytest.param(
-            'engine-zai-requirements.txt" \\\n', 'engine-zai-requirements.txt?ref=${GITHUB_SHA}" \\\n', id='ref-lock'
+            '"$HOME/.local/bin/pax" --help', 'lock_blob=0123456789abcdef0123456789abcdef01234567', id='two-blobs'
         ),
     ],
 )
 def test_engine_runtime_lock_requires_the_locked_install_first(tmp_path: Path, old: str, new: str):
-    """The engine's own install by name must find every package the locked install put there."""
+    """The definition's preinstall must install its hash-locked runtime before any other package install."""
     lock = _write(tmp_path / 'w.lock.yml', _PUBLIC_ENGINE_LOCK.replace(old, new))
     violations = check_engine_runtime_lock(lock)
     assert [violation.check for violation in violations] == ['engine-runtime-lock']
-    assert 'fetched from the default branch, with `--require-hashes --no-deps`, wheels only' in violations[0].message
+    assert 'must first install the hash-locked runtime of the engine definition' in violations[0].message
+
+
+@pytest.mark.parametrize(
+    ('old', 'new'),
+    [
+        pytest.param(
+            _ENGINE_INSTALL_STEP, "\n      - run: echo 'unterminated\n" + _ENGINE_INSTALL_STEP, id='earlier-step'
+        ),
+        pytest.param('"$HOME/.local/bin/pax" --help', "echo 'unterminated", id='install-step'),
+    ],
+)
+def test_engine_runtime_lock_fails_a_step_it_cannot_tokenize(tmp_path: Path, old: str, new: str):
+    """`shell_commands` reads an untokenizable script as no commands."""
+    lock = _write(tmp_path / 'w.lock.yml', _PUBLIC_ENGINE_LOCK.replace(old, new))
+    assert [violation.check for violation in check_engine_runtime_lock(lock)] == ['engine-runtime-lock']
+
+
+@pytest.mark.parametrize(
+    ('command', 'installs'),
+    [
+        pytest.param('pip install requests', True, id='pip'),
+        pytest.param('pip3 install requests', True, id='pip3'),
+        pytest.param('pip3.12 install requests', True, id='pip3.12'),
+        pytest.param('"$HOME/venv/bin/pip" install requests', True, id='pip-path'),
+        pytest.param('pip -q --cache-dir /tmp/cache install requests', True, id='pip-flags'),
+        pytest.param('python -m pip install requests', True, id='python-m-pip'),
+        pytest.param('python3.12 -P -m pip --quiet install requests', True, id='python-m-pip-flags'),
+        pytest.param('python3 -mpip install requests', True, id='python-mpip'),
+        pytest.param('uv pip install requests', True, id='uv-pip'),
+        pytest.param('uv --quiet pip --no-progress install requests', True, id='uv-pip-flags'),
+        pytest.param('uv tool install ruff', True, id='uv-tool'),
+        pytest.param('uv --quiet tool --no-progress install ruff', True, id='uv-tool-flags'),
+        pytest.param('pipx install ruff', True, id='pipx'),
+        pytest.param('pipx --quiet install ruff', True, id='pipx-flags'),
+        pytest.param('python3 -m pip --version', False, id='pip-version'),
+        pytest.param('uv tool list', False, id='uv-tool-list'),
+        pytest.param('bash tools.sh install', False, id='other-install'),
+    ],
+)
+def test_engine_runtime_lock_counts_each_installer(tmp_path: Path, command: str, installs: bool):
+    """A pip, `uv pip`, `uv tool` or pipx install before the locked install fails the check."""
+    lock = _write(
+        tmp_path / 'w.lock.yml',
+        _PUBLIC_ENGINE_LOCK.replace(
+            _ENGINE_INSTALL_STEP, f'\n      - run: |\n          {command}\n{_ENGINE_INSTALL_STEP}'
+        ),
+    )
+    assert bool(check_engine_runtime_lock(lock)) == installs
+
+
+@pytest.mark.parametrize(
+    ('job', 'step', 'accepted'),
+    [
+        pytest.param('0.76.0', '0.77.0', False, id='step-differs'),
+        pytest.param('0.76.0', "''", False, id='step-empty'),
+        pytest.param('0.77.0', '0.76.0', True, id='step-matches'),
+    ],
+)
+def test_engine_runtime_lock_reads_the_step_environment(tmp_path: Path, job: str, step: str, accepted: bool):
+    """The preinstall step's own `GH_AW_ENGINE_VERSION` takes precedence over the job's."""
+    lock = _write(
+        tmp_path / 'w.lock.yml',
+        _PUBLIC_ENGINE_LOCK.replace("GH_AW_ENGINE_VERSION: '0.76.0'", f"GH_AW_ENGINE_VERSION: '{job}'").replace(
+            '      - name: Preinstall Pydantic AI coder agent\n',
+            f'      - name: Preinstall Pydantic AI coder agent\n        env:\n          GH_AW_ENGINE_VERSION: {step}\n',
+        ),
+    )
+    assert (check_engine_runtime_lock(lock) == []) == accepted
+
+
+# The step gh-aw compiles when `checkout.pull-request` is not `false`.
+_CHECKOUT_PR_BRANCH_STEP: dict[str, object] = {
+    'name': 'Checkout PR branch',
+    'id': 'checkout-pr',
+    'uses': 'actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3',
+    'with': {'script': "const { main } = require(path.join(actionsDir, 'checkout_pr_branch.cjs'));\nawait main();\n"},
+}
+_STEPS = TypeAdapter(list[dict[str, object]])
+
+
+def _agent_steps(lock_name: str) -> tuple[dict[str, object], list[dict[str, object]]]:
+    """Return a compiled lock's events and its agent job's steps."""
+    lock = yaml.safe_load((WORKFLOWS_DIR / lock_name).read_text(encoding='utf-8'))
+    # YAML 1.1 parses a bare `on:` key as `True`.
+    return lock['on'] if 'on' in lock else lock[True], _STEPS.validate_python(lock['jobs']['agent']['steps'])
+
+
+def _step_index(steps: list[dict[str, object]], name: str) -> int:
+    return [step.get('name') for step in steps].index(name)
+
+
+def _setup_checkout_message(tmp_path: Path, events: object, steps: list[dict[str, object]]) -> str | None:
+    """Return the check's message for an agent job with these steps, or `None` when it accepts them."""
+    workflow: dict[str, object] = {'on': events, 'jobs': {'agent': {'steps': steps}}}
+    violations = check_agent_setup_checkout(_write(tmp_path / 'w.lock.yml', yaml.safe_dump(workflow, sort_keys=False)))
+    if not violations:
+        return None
+    (violation,) = violations
+    assert violation.check == 'agent-setup-checkout'
+    return violation.message
+
+
+def test_agent_setup_checkout_rejects_node_setup_after_the_pr_branch(tmp_path: Path):
+    """`Setup Node.js` runs before any pull request checkout."""
+    events, steps = _agent_steps('pydantic-ai-pr-review.lock.yml')
+    assert _setup_checkout_message(tmp_path, events, steps) is None
+
+    steps.insert(_step_index(steps, 'Setup Node.js'), _CHECKOUT_PR_BRANCH_STEP)
+    message = _setup_checkout_message(tmp_path, events, steps)
+    assert message is not None
+    assert message.startswith('The agent job runs setup steps after `Checkout PR branch` puts pull request content')
+    assert '`Setup Node.js`, `Install AWF binary`, ' in message
+    assert '`Setup uv`' not in message
+
+
+def test_agent_setup_checkout_rejects_uv_setup_on_the_event_commit(tmp_path: Path):
+    """`Setup uv` and `Setup Python` run on the default branch, not on the commit a pull request event runs on."""
+    events, steps = _agent_steps('pydantic-ai-pr-review.lock.yml')
+    checkout = steps[_step_index(steps, 'Checkout repository (gh-aw default)')]
+    checkout['with'] = {'persist-credentials': False, 'fetch-depth': 0}
+    message = _setup_checkout_message(tmp_path, events, steps)
+    assert message is not None
+    assert 'after `Checkout repository (gh-aw default)` puts pull request content' in message
+    assert '`Setup Python`, `Setup uv`, ' in message
+    assert '`Setup Node.js`' in message
+
+
+@pytest.mark.parametrize(
+    'lock_name', sorted(path.name for path in WORKFLOWS_DIR.glob('*.lock.yml') if 'pr-review' not in path.name)
+)
+def test_agent_setup_checkout_rejects_the_pr_branch_in_every_workflow(tmp_path: Path, lock_name: str):
+    events, steps = _agent_steps(lock_name)
+    assert _setup_checkout_message(tmp_path, events, steps) is None
+
+    steps.insert(_step_index(steps, 'Setup Node.js'), _CHECKOUT_PR_BRANCH_STEP)
+    message = _setup_checkout_message(tmp_path, events, steps)
+    assert message is not None
+    assert '`Setup Node.js`' in message
+
+
+@pytest.mark.parametrize('name', _AGENT_SETUP_STEPS)
+def test_agent_setup_checkout_rejects_each_setup_step_after_the_pr_head(tmp_path: Path, name: str):
+    events, steps = _agent_steps('pydantic-ai-pr-review.lock.yml')
+    moved = steps.pop(_step_index(steps, name))
+    steps.insert(_step_index(steps, 'Check out the PR head') + 1, moved)
+    message = _setup_checkout_message(tmp_path, events, steps)
+    assert message is not None
+    assert f'in the workspace: `{name}`. Check out' in message
+
+
+@pytest.mark.parametrize(
+    'step',
+    [
+        {'uses': 'actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1'},
+        {'uses': 'astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2'},
+        {'uses': './.github/actions/setup-douwebot-tools'},
+        {'run': 'npm ci'},
+        {'run': 'cd docs && pnpm install'},
+        {'run': '"$HOME/.local/bin/uv" sync'},
+        {'run': 'PY="$(uv python list)"'},
+        {'run': 'python3 -m venv .venv'},
+        {'run': 'python -c "import sys"'},
+        {'run': 'python3 -P -m pip install x'},
+        {'run': 'python3 -I scripts/a.py'},
+        {'run': 'pyenv which python3.12'},
+        {'run': 'import sys', 'shell': 'python'},
+        {'run': 'bash -c "corepack enable"'},
+        {'run': "bash <<'EOF'\nyarn install\nEOF\n"},
+        {'run': 'bash .github/scripts/stage-gh-aw-agent.sh'},
+        {'run': 'bash "${GITHUB_WORKSPACE}/scripts/a.sh"'},
+        {'run': 'source scripts/a.sh'},
+        {'run': './scripts/a.sh'},
+        {'run': 'cd tools && ./setup.sh'},
+        {'uses': 'actions/github-script@v9', 'with': {'script': "await exec.exec('npm', ['ci']);"}},
+    ],
+    ids=json.dumps,
+)
+def test_agent_setup_checkout_rejects_setup_after_the_pr_head(tmp_path: Path, step: dict[str, object]):
+    checkout: dict[str, object] = {'name': 'Head', 'run': 'git checkout --detach "$HEAD_SHA"'}
+    assert _setup_checkout_message(tmp_path, ['workflow_run'], [step, checkout]) is None
+    assert _setup_checkout_message(tmp_path, ['workflow_run'], [checkout, {'name': 'Late', **step}]) is not None
+
+
+def test_agent_setup_checkout_reads_the_rest_of_the_checkout_step(tmp_path: Path):
+    """A step may set up a tool before the checkout it makes, and not after it."""
+    checkout = 'git fetch origin "$HEAD_SHA"\ngit checkout --detach "$HEAD_SHA"\n'
+    before: list[dict[str, object]] = [{'name': 'Head', 'run': 'npm ci\n' + checkout}]
+    after: list[dict[str, object]] = [{'name': 'Head', 'run': checkout + 'npm ci\n'}]
+    chained: list[dict[str, object]] = [{'run': 'git checkout --detach "$HEAD_SHA" && ./scripts/setup.sh'}]
+    assert _setup_checkout_message(tmp_path, ['workflow_run'], before) is None
+    assert _setup_checkout_message(tmp_path, ['workflow_run'], after) is not None
+    assert _setup_checkout_message(tmp_path, ['workflow_run'], chained) is not None
+
+
+@pytest.mark.parametrize(
+    'step',
+    [
+        {'run': 'python3 -I "$RUNNER_TEMP/a.py"'},
+        {'run': 'python3 -I -c "import sys"'},
+        {'run': 'python3 -P -m json.tool /tmp/a.json'},
+        {'run': 'python3 -P /tmp/a.py'},
+        {'run': 'bash "${RUNNER_TEMP}/gh-aw/actions/start_cli_proxy.sh"'},
+        {'run': 'gh api "repos/${REPO}/contents/.github/workflows/a.md"'},
+        {'run': '# npm ci\necho done'},
+        {'run': 'cat <<\'EOF\' > "$RUNNER_TEMP/a.sh"\nnpm ci\nEOF\n'},
+        {'uses': 'actions/github-script@v9', 'with': {'script': 'core.info("done");'}},
+        {'uses': 'actions/upload-artifact@v7', 'with': {'path': 'a'}},
+        {'id': 'agentic_execution', 'run': 'uv run pax'},
+    ],
+    ids=json.dumps,
+)
+def test_agent_setup_checkout_accepts_other_steps_after_the_pr_head(tmp_path: Path, step: dict[str, object]):
+    checkout: dict[str, object] = {'run': 'git checkout --detach "$HEAD_SHA"'}
+    assert _setup_checkout_message(tmp_path, ['workflow_run'], [checkout, step]) is None
+
+
+_SETUP_NODE_STEP: dict[str, object] = {'uses': 'actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1'}
+
+
+@pytest.mark.parametrize(
+    ('events', 'checkout', 'accepted'),
+    [
+        ('workflow_dispatch', {}, True),
+        ({'schedule': [{'cron': '0 9 * * 1'}], 'workflow_dispatch': None}, {'ref': '${{ job.workflow_sha }}'}, True),
+        (['pull_request'], {'ref': '${{ github.event.repository.default_branch }}'}, True),
+        ('pull_request', {}, False),
+        (['push', 'merge_group'], {}, False),
+        ({'pull_request_review': {'types': ['submitted']}}, {'ref': '${{ github.sha }}'}, False),
+        ('workflow_dispatch', {'ref': '${{ github.event.pull_request.head.sha }}'}, False),
+        ('workflow_run', {'ref': '${{ needs.eligibility.outputs.head_sha }}', 'path': 'pr-head'}, False),
+    ],
+)
+def test_agent_setup_checkout_reads_the_checkout_ref(
+    tmp_path: Path, events: object, checkout: dict[str, object], accepted: bool
+):
+    steps: list[dict[str, object]] = [{'uses': 'actions/checkout@v7', 'with': checkout}, _SETUP_NODE_STEP]
+    message = _setup_checkout_message(tmp_path, events, steps)
+    assert (message is None) is accepted
+
+
+@pytest.mark.parametrize(
+    ('run', 'accepted'),
+    [
+        ('git fetch --no-tags origin "$HEAD_SHA"', True),
+        ('git merge-base origin/main HEAD', True),
+        ('git config checkout.workers 4', True),
+        ('git -C "$GITHUB_WORKSPACE" checkout "$HEAD_SHA"', False),
+        ('git -c advice.detachedHead=false switch --detach "$HEAD_SHA"', False),
+        ('git fetch origin "$HEAD_SHA" && git \\\n  reset --hard FETCH_HEAD', False),
+        ('gh pr checkout "$PR"', False),
+        ('git' + ' -C --=!' * 2_000 + ' status', True),
+        ('git' + ' -C --=!' * 2_000 + ' checkout "$HEAD_SHA"', False),
+    ],
+    ids=lambda value: value[:40] if isinstance(value, str) else None,
+)
+def test_agent_setup_checkout_reads_git_commands(tmp_path: Path, run: str, accepted: bool):
+    message = _setup_checkout_message(tmp_path, 'workflow_dispatch', [{'run': run}, _SETUP_NODE_STEP])
+    assert (message is None) is accepted
 
 
 def test_compiled_runner_contract_rejects_the_clai2_command(tmp_path: Path):
@@ -2996,3 +3338,118 @@ jobs:
     violations = check_at_claude_maintainer_threads(workflows)
 
     assert [violation.message for violation in violations] == expected
+
+
+@pytest.mark.parametrize(
+    ('ref', 'count', 'jobs'),
+    [
+        pytest.param(None, 1, '`at-claude`', id='no-ref'),
+        pytest.param('${{ github.sha }}', 1, '`at-claude`', id='event-sha'),
+        pytest.param('${{ github.event.pull_request.head.sha }}', 1, '`at-claude`', id='pr-head'),
+        pytest.param(None, -1, '`at-claude`, `at-claude-fork`', id='both-jobs'),
+        pytest.param(
+            '${{ github.event.repository.default_branch }}\n          repository: other/repo',
+            1,
+            '`at-claude`',
+            id='other-repository',
+        ),
+        pytest.param(
+            '${{ github.event.repository.default_branch }}\n          Repository: other/repo',
+            1,
+            '`at-claude`',
+            id='other-repository-case',
+        ),
+        pytest.param(
+            '${{ github.event.repository.default_branch }}\n          github-server-url: https://example.com',
+            1,
+            '`at-claude`',
+            id='other-server',
+        ),
+        pytest.param(
+            '${{ github.event.repository.default_branch }}\n          GITHUB-SERVER-URL: https://example.com',
+            1,
+            '`at-claude`',
+            id='other-server-case',
+        ),
+    ],
+)
+def test_at_claude_setup_checkout_requires_the_default_branch(tmp_path: Path, ref: str | None, count: int, jobs: str):
+    """Every checkout in `at-claude.yml` sets the default branch as its `ref:`."""
+    source = (WORKFLOWS_DIR / 'at-claude.yml').read_text(encoding='utf-8')
+    workflows = tmp_path / '.github' / 'workflows'
+    _write(workflows / 'at-claude.yml', source)
+    assert check_at_claude_setup_checkout(workflows) == []
+
+    line = '\n          ref: {}'
+    replacement = '' if ref is None else line.format(ref)
+    _write(
+        workflows / 'at-claude.yml',
+        source.replace(line.format('${{ github.event.repository.default_branch }}'), replacement, count),
+    )
+    (violation,) = check_at_claude_setup_checkout(workflows)
+    assert violation.check == 'at-claude-setup-checkout'
+    assert violation.message.endswith(f'Jobs: {jobs}.')
+
+
+@pytest.mark.parametrize(
+    'action',
+    [
+        pytest.param('Actions/Checkout', id='case'),
+        pytest.param('actions/checkout/', id='trailing-slash'),
+        pytest.param('actions//checkout', id='double-slash'),
+        pytest.param('/actions/checkout', id='leading-slash'),
+        pytest.param('actions\\checkout', id='backslash'),
+    ],
+)
+def test_at_claude_setup_checkout_matches_every_spelling_of_the_action(tmp_path: Path, action: str):
+    """A checkout is checked however its action path is spelled."""
+    source = (WORKFLOWS_DIR / 'at-claude.yml').read_text(encoding='utf-8')
+    workflows = tmp_path / '.github' / 'workflows'
+    _write(
+        workflows / 'at-claude.yml',
+        source.replace('actions/checkout@', f'{action}@', 1).replace(
+            'ref: ${{ github.event.repository.default_branch }}', 'ref: ${{ github.sha }}', 1
+        ),
+    )
+    (violation,) = check_at_claude_setup_checkout(workflows)
+    assert violation.message.endswith('Jobs: `at-claude`.')
+
+
+@pytest.mark.parametrize('depth', [pytest.param(1, id='one-level'), pytest.param(2, id='two-levels')])
+def test_at_claude_setup_checkout_reads_parallel_groups(tmp_path: Path, depth: int):
+    """A checkout inside `parallel:` groups is checked at any depth."""
+    step: dict[str, object] = {'uses': 'actions/checkout@v7', 'with': {'ref': '${{ github.sha }}'}}
+    for _ in range(depth):
+        step = {'parallel': [step]}
+    workflows = tmp_path / '.github' / 'workflows'
+    _write(workflows / 'at-claude.yml', yaml.safe_dump({'jobs': {'at-claude': {'steps': [step]}}}))
+    (violation,) = check_at_claude_setup_checkout(workflows)
+    assert violation.message.endswith('Jobs: `at-claude`.')
+
+
+@pytest.mark.parametrize(
+    ('ref', 'flagged'),
+    [
+        pytest.param('${{ github.event.repository.default_branch }}', False, id='pinned'),
+        pytest.param('${{ github.sha }}', True, id='unpinned'),
+    ],
+)
+def test_at_claude_setup_checkout_stops_on_a_self_referencing_group(tmp_path: Path, ref: str, flagged: bool):
+    """A `parallel:` group that contains itself is read once, and its checkouts are still checked."""
+    workflows = tmp_path / '.github' / 'workflows'
+    _write(
+        workflows / 'at-claude.yml',
+        f"""
+jobs:
+  at-claude:
+    steps:
+      - &group
+        parallel:
+          - *group
+          - uses: actions/checkout@v7
+            with:
+              ref: {ref}
+""",
+    )
+    violations = check_at_claude_setup_checkout(workflows)
+    assert [violation.check for violation in violations] == ['at-claude-setup-checkout'] * flagged

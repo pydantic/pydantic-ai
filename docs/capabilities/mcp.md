@@ -39,6 +39,8 @@ MCP(
 )
 ```
 
+`allowed_tools` filters the server's tools on both sides. When you set it and also pass a native tool, [set the same value on both](overview.md#restrictions-and-native).
+
 ## Tool names
 
 By default, the model sees the server's tools under the names the server gives them. Generic names like `search` can collide with the tools of another server or with your own, so pass `tool_prefix` to prepend a prefix to each name, joined with `_`:

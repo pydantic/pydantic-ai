@@ -9,6 +9,7 @@ from datetime import UTC, timedelta
 from decimal import Decimal
 from typing import Any, Literal, cast
 
+import anyio
 import httpx2
 import pytest
 from dirty_equals import IsJson, IsOneOf
@@ -81,6 +82,7 @@ from tests.function_model_prefix import FALLBACK_REWINDS
 
 from .._inline_snapshot import snapshot
 from ..conftest import IsDatetime, IsFloat, IsInstance, IsInt, IsNow, IsStr, strip_logfire_metrics, try_import
+from ..model_lifecycle_utils import CheckpointingLifecycleModel
 
 with try_import() as openai_imports_successful:
     from anthropic.types.beta import BetaTextBlock, BetaUsage
@@ -299,6 +301,26 @@ async def test_fallback_reprojects_openai_delta_to_anthropic_tool_addition(allow
     }
     [revealed] = [wire_tool for wire_tool in request['tools'] if wire_tool.get('name') == tool.name]
     assert revealed['defer_loading'] is True
+
+
+@pytest.mark.skipif(not logfire_imports_successful(), reason='logfire not installed')
+def test_failed_attempt_span_records_provider_request_id(capfire: CaptureLogfire) -> None:
+    """The attempt span of a model `FallbackModel` moved past keeps the provider's request ID, since `chat` succeeded."""
+
+    def failure_with_request_id(_model_messages: list[ModelMessage], _agent_info: AgentInfo) -> ModelResponse:
+        raise ModelHTTPError(
+            status_code=500, model_name='test-function-model', body=None, headers={'x-request-id': 'req_123'}
+        )
+
+    fallback_model = FallbackModel(FunctionModel(failure_with_request_id), success_model)
+    agent = Agent(model=fallback_model, capabilities=[Instrumentation(settings=InstrumentationSettings())])
+    agent.run_sync('hello')
+
+    spans = capfire.exporter.exported_spans_as_dict()
+    [attempt] = [s for s in spans if s['name'].startswith('model request attempt ')]
+    assert attempt['attributes']['pydantic_ai.provider.request_id'] == 'req_123'
+    [chat] = [s for s in spans if s['name'].startswith('chat ')]
+    assert 'pydantic_ai.provider.request_id' not in chat['attributes']
 
 
 @pytest.mark.skipif(not logfire_imports_successful(), reason='logfire not installed')
@@ -688,6 +710,7 @@ async def test_first_failed_instrumented_stream(capfire: CaptureLogfire) -> None
                     'gen_ai.usage.output_tokens': 2,
                     'gen_ai.response.model': 'function::success_response_stream',
                     'gen_ai.client.operation.time_to_first_chunk': IsFloat(),
+                    'gen_ai.response.time_to_first_chunk': IsFloat(),
                     'logfire.json_schema': {
                         'type': 'object',
                         'properties': {
@@ -3198,6 +3221,64 @@ async def test_fallback_model_instrumented_lifecycle():
         assert not provider2._own_http_client.is_closed  # pyright: ignore[reportPrivateUsage]
     assert provider1._own_http_client.is_closed  # pyright: ignore[reportPrivateUsage]
     assert provider2._own_http_client.is_closed  # pyright: ignore[reportPrivateUsage]
+
+
+@requires_openai
+@pytest.mark.parametrize('cancelled', [False, True])
+async def test_fallback_model_aexit_without_aenter_then_async_with(cancelled: bool):
+    """A bare `__aexit__` with no matching `__aenter__` is a no-op, in a cancelled scope too, so later pairs set up.
+
+    No request is made, so this isn't a VCR test.
+    """
+    provider = OpenAIProvider(api_key='test-key')
+    fallback = FallbackModel(OpenAIChatModel('gpt-4o', provider=provider))
+
+    with anyio.CancelScope() as scope:
+        if cancelled:
+            scope.cancel()
+        await fallback.__aexit__(None, None, None)
+
+    async with fallback:
+        assert not provider.client.is_closed()
+    assert provider.client.is_closed()
+
+
+@requires_openai
+async def test_fallback_model_exit_in_cancelled_scope_closes_providers():
+    """A `FallbackModel` whose exit runs inside a cancelled scope still closes its providers, and can be entered again.
+
+    No request is made, so this isn't a VCR test.
+    """
+    providers = [OpenAIProvider(api_key='test-key-1'), OpenAIProvider(api_key='test-key-2')]
+    fallback = FallbackModel(*[OpenAIChatModel('gpt-4o', provider=provider) for provider in providers])
+
+    with anyio.CancelScope() as scope:
+        async with fallback:
+            assert [provider.client.is_closed() for provider in providers] == [False, False]
+            scope.cancel()
+    assert [provider.client.is_closed() for provider in providers] == [True, True]
+
+    async with fallback:
+        assert [provider.client.is_closed() for provider in providers] == [False, False]
+    assert [provider.client.is_closed() for provider in providers] == [True, True]
+
+
+async def test_fallback_model_exit_in_cancelled_scope_cuts_unshielded_exit():
+    """A cancelled scope still cuts the exit of a sub-model that doesn't shield it, and a later entry starts over.
+
+    No request is made, so this isn't a VCR test.
+    """
+    events: list[str] = []
+    fallback = FallbackModel(CheckpointingLifecycleModel(events, include_exit_exception=False))
+
+    with anyio.CancelScope() as scope:
+        async with fallback:
+            scope.cancel()
+    assert events == ['enter']
+
+    async with fallback:
+        assert events == ['enter', 'enter']
+    assert events == ['enter', 'enter', 'exit']
 
 
 @requires_openai
