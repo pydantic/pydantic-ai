@@ -1,5 +1,5 @@
 ---
-description: "Find community capability packages for Pydantic AI, covering Agent Skills, SQL analytics and RAG."
+description: "Find community capability packages for Pydantic AI, covering Agent Skills, SQL analytics, RAG and social media data."
 ---
 
 # Third-Party Capabilities
@@ -25,6 +25,12 @@ Capabilities for querying and analyzing structured data help agents answer quest
 Pydantic AI demonstrates the retrieval pattern in the [RAG example](../examples/rag.md), where a search tool is registered against a vector database. The following community-developed packages provide reusable implementations of this pattern as capabilities, bundling retrieval tools with citation handling and instructions:
 
 * [`haiku.rag`](https://github.com/ggozad/haiku.rag) - Local-first document RAG for Pydantic AI agents, backed by embedded [LanceDB](https://lancedb.com/) with no database server required. `RAGCapability` provides hybrid vector and full-text search, optional reranking, structure-aware context expansion, citations to page numbers and section headings, and model-written Python executed in a [Monty](https://github.com/pydantic/monty) sandbox over a virtual document filesystem, so a question that needs counting, aggregation or traversal across the corpus is answered by code the model writes, with search available from inside it. Each document's [`DoclingDocument`](https://docling-project.github.io/docling/concepts/docling_document/) structure is preserved, which is what the context expansion, the page and section citations and the sandbox's document filesystem resolve against. Retrieved figures are passed to vision-capable models as images, and with a multimodal embedder they share the text vector space, so a text query can retrieve a figure and an image can be the query. `EvidenceCompactionCapability` keeps multi-turn requests smaller by retaining previously cited evidence while replacing uncited earlier search results, and `CitationPolicyCapability` requires answers to explicitly declare whether, and by what, they are grounded. `RAGCapability` supports deferred loading and [agent specs](../agent-spec.md), so it can be loaded via [`from_spec`][pydantic_ai.capabilities.AbstractCapability.from_spec] / [`Agent.from_spec`][pydantic_ai.agent.Agent.from_spec]. The package also exposes lower-level [toolsets](../toolsets.md) through `create_search_toolset()` and `create_document_toolset()`.
+
+## Social Media Data {#social-media-data}
+
+MCP servers for public social media data help agents answer questions about creators, brands and online conversations:
+
+* [SocialTap](https://socialtap.dev/docs/mcp/?ref=oss-pydantic-ai) - Hosted MCP server for public posts, profiles, comments and transcripts on TikTok, Instagram, YouTube, X, Reddit, LinkedIn and other platforms, from a link, a handle or a search query, returned in one schema across platforms. Use it through the [`MCP`][pydantic_ai.capabilities.MCP] capability with an API key: `MCP('https://socialtap.dev/mcp', authorization_token=f'Bearer {api_key}')`.
 
 To add your package to this page, open a pull request.
 
