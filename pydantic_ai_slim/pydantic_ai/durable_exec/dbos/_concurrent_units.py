@@ -107,7 +107,8 @@ async def run_handed_over_unit(run_workflow_id: str) -> Any:
     try:
         handed_over = _unit_body(unit_id)
         while not handed_over.done():
-            status = await DBOS.get_workflow_status_async(run_workflow_id)
+            # Outside this workflow's context, so the check isn't recorded as one of its steps.
+            status = await asyncio.create_task(DBOS.get_workflow_status_async(run_workflow_id), context=Context())
             if status is None or status.status not in ('PENDING', 'ENQUEUED'):
                 _unit_bodies.pop(unit_id, None)
                 raise RuntimeError(f'The workflow {run_workflow_id!r} that started this unit has ended.')
