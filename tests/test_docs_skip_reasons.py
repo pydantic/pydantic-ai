@@ -150,9 +150,10 @@ def _unexplained_skips(path: Path) -> list[int]:
 DOC_PAGES = sorted(DOCS.rglob('*.md'))
 
 
-@pytest.mark.parametrize('page', DOC_PAGES, ids=lambda p: str(p.relative_to(DOCS)))
+@pytest.mark.parametrize('page', DOC_PAGES, ids=lambda p: p.relative_to(DOCS).as_posix())
 def test_skips_say_why(page: Path) -> None:
-    rel = str(page.relative_to(DOCS))
+    # as_posix, not str: UNEXPLAINED's keys use `/`, and str() would give `\` on Windows and match nothing.
+    rel = page.relative_to(DOCS).as_posix()
     allowed = UNEXPLAINED.get(rel, 0)
     found = _unexplained_skips(page)
     assert len(found) <= allowed, (
