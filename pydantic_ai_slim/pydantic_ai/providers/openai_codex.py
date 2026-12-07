@@ -5,11 +5,11 @@ because the pinned redirect URI makes every login a localhost callback, the one-
 catcher (`exchange_code_from_callback()`); browser opening and persistent credential storage
 belong to applications and harnesses.
 
-The authorization-code + PKCE redirect flow is the only login flow the public Codex client
-supports: its registration pins the redirect URI to `http://localhost:1455/auth/callback`
-(exact-match, probed live 2026-08-25), and the auth service serves no device-authorization
-endpoint. `exchange_code_from_callback()` serves this exact redirect URI and exchanges the
-authorization code.
+This module implements the authorization-code + PKCE redirect flow. The public Codex client's
+registration pins its redirect URI to `http://localhost:1455/auth/callback` (exact-match, probed live
+2026-08-25), and `exchange_code_from_callback()` serves this exact redirect URI and exchanges the
+authorization code. The auth service also serves a device-code login for the same client
+(`/api/accounts/deviceauth/usercode`, probed live 2026-11-30), which isn't implemented here yet.
 """
 
 from __future__ import annotations as _annotations
@@ -247,11 +247,11 @@ def _read_codex_cli_credentials() -> OpenAICodexCredentials:
 class OpenAICodexOAuthFlow(OAuthFlow[OpenAICodexCredentials]):
     """Pure authorization-code + PKCE context for the OpenAI Codex public client.
 
-    This is the only login flow the public client supports (no device flow; redirect URI pinned to
-    `localhost:1455`, probed exact-match). Construction does no I/O: build the context anywhere,
-    send the user to `authorization_url()`, then let `exchange_code_from_callback()` receive the
-    redirect on localhost and exchange its code. The browser and credential storage stay
-    caller-owned.
+    The public client's redirect URI is pinned to `localhost:1455` (probed exact-match). The client
+    also supports a device-code login, which this class doesn't implement. Construction does no
+    I/O: build the context anywhere, send the user to `authorization_url()`, then let
+    `exchange_code_from_callback()` receive the redirect on localhost and exchange its code. The
+    browser and credential storage stay caller-owned.
     """
 
     def __init__(self, *, redirect_uri: str = _REDIRECT_URI, state: str | None = None) -> None:
@@ -327,21 +327,33 @@ class OpenAICodexProvider(OAuthCredentialsProvider[OpenAICodexCredentials]):
         return _PROVIDER_NAME
 
     @property
+    def canonical_system(self) -> str:
+        # The Codex backend and the OpenAI API accept each other's encrypted reasoning and compaction items.
+        return 'openai'
+
+    @property
     def base_url(self) -> str:
-        return _CODEX_BASE_URL
+        return self._base_url
 
     @staticmethod
     def model_profile(model_name: str) -> ModelProfile | None:
-        # Codex is OpenAI's own backend, so it inherits first-party flags kept out of the shared
-        # profile because compatible endpoints may not implement them. Its profile then layers
-        # only the narrower Codex wire dialect on top.
-        return merge_profile(OpenAIProvider.model_profile(model_name), openai_codex_model_profile(model_name))
+        # Codex inherits selected first-party flags that compatible endpoints may not implement. Its schema
+        # transformer is an exception: OpenAIProvider's tuple and string-length handling has not been verified
+        # against the Codex backend, so Codex keeps the shared transformer while layering its wire dialect on top.
+        # The OpenAI API's deprecation dates are left out too: the Codex backend serves its own set of models.
+        openai_profile = OpenAIProvider.model_profile(model_name)
+        return merge_profile(
+            openai_profile,
+            openai_codex_model_profile(model_name),
+            ModelProfile(deprecation=None) if openai_profile and 'deprecation' in openai_profile else None,
+        )
 
     def __init__(
         self,
         credentials: OpenAICodexCredentials | None = None,
         *,
         credential_source: OpenAICodexCredentialSource | None = None,
+        base_url: str | None = None,
         openai_client: AsyncOpenAI | None = None,
         http_client: _OpenAIHTTPClient | None = None,
     ) -> None:
@@ -356,20 +368,32 @@ class OpenAICodexProvider(OAuthCredentialsProvider[OpenAICodexCredentials]):
                 are persisted between runs; see
                 [`OpenAICodexCredentialSource`][pydantic_ai.providers.openai_codex.OpenAICodexCredentialSource].
                 Mutually exclusive with `credentials`.
+            base_url: The base URL to use for requests, if not provided, the Codex backend will be used.
+                Credentials are injected on requests to its origin (host and port), which must be served over HTTPS.
             openai_client: An existing `AsyncOpenAI` client to use as-is. Opts out of credential
-                injection entirely; `credentials`, `credential_source`, and `http_client` must
-                be `None`.
+                injection entirely; `credentials`, `credential_source`, `base_url`, and `http_client`
+                must be `None`.
             http_client: An existing `httpx2.AsyncClient` to use. Must be dedicated to this
                 provider (no auth of its own): the provider attaches its credential-injecting auth to it, and
                 sharing a client between providers would mix their credentials. The auth only
-                injects credentials on HTTPS requests to the Codex host, so the client can safely
+                injects credentials on HTTPS requests to the `base_url` origin, so the client can safely
                 be reused for other destinations.
         """
         if openai_client is None and credentials is None and credential_source is None:
             credentials = _read_codex_cli_credentials()
+        assert openai_client is None or base_url is None, 'Cannot provide both `openai_client` and `base_url`'
+        self._base_url = base_url or _CODEX_BASE_URL
         super().__init__(
             credentials, credential_source=credential_source, openai_client=openai_client, http_client=http_client
         )
+
+    @classmethod
+    def from_spec(cls) -> Self:
+        """Create the provider from an agent spec, with the credentials from the Codex CLI's `auth.json`.
+
+        A spec can't hold the credentials themselves.
+        """
+        return cls()
 
     def _auth_headers(self, credentials: OpenAICodexCredentials) -> dict[str, str]:
         return {

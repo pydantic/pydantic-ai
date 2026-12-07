@@ -15,8 +15,9 @@ from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCall
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.tools import Tool, ToolDefinition
 from pydantic_ai_harness import RenderWorkflows
-from pydantic_ai_harness.subagents import SubAgent, SubAgents
+from pydantic_ai_harness.sub_agents import SubAgent, SubAgents
 
+from ..sub_agents import _delegation
 from .conftest import RecordingTaskContext, RecordingWorkflows, run_agent_in_task
 
 P = ParamSpec('P')
@@ -179,6 +180,68 @@ async def test_explicit_subagent_uses_shared_app_for_direct_child_task_runs() ->
     assert ('nested-child__model.request', 1) in context.calls
     assert ('nested-child__function_toolset__<agent>.call_tool', 1) in context.calls
     assert not [name for name, _depth in context.calls if '__function_toolset__sub_agents' in name]
+
+
+async def test_delegate_task_in_a_render_task_keeps_max_calls() -> None:
+    """A `delegate_task` Render task is not a child workflow, so `max_calls` still applies there."""
+    app = RecordingWorkflows()
+    runtime = RenderWorkflows[None](app, deps_type=type(None))
+    worker = Agent[None, str](FunctionModel(tool_then_finish), name='render-budget-worker', deps_type=type(None))
+
+    @worker.tool_plain
+    async def child_tool() -> str:
+        return 'tool done'
+
+    parent = Agent[None, str](
+        delegate_once('render-budget-worker'),
+        name='render-budget-parent',
+        deps_type=type(None),
+        capabilities=[SubAgents(agents=[SubAgent(worker, max_calls=1)], agent_folders=None), runtime],
+    )
+    context = NestedTaskContext()
+    assert await run_agent_in_task(parent, runtime, context) == 'parent done'
+    assert any('__function_toolset__sub_agents' in name for name, _depth in context.calls)
+
+
+async def test_delegation_to_self_runs_the_child_requests_in_the_workflow() -> None:
+    """The delegate tool runs in the calling task run, so the child's requests are its tasks, not nested in one."""
+    runtime = RenderWorkflows[None](RecordingWorkflows(), deps_type=type(None))
+    calls: list[str] = []
+    lead = Agent[None, str](
+        _delegation.delegate_once('self', calls),
+        name='render-self-lead',
+        deps_type=type(None),
+        capabilities=[SubAgents(include_self=True, agent_folders=None), runtime],
+    )
+    context = NestedTaskContext()
+    assert await run_agent_in_task(lead, runtime, context) == 'lead got: from the child'
+    assert context.calls == [('render-self-lead__model.request', 1)] * 3
+    assert calls == ['lead', 'child', 'lead']
+
+
+async def test_delegation_to_self_alongside_other_agents() -> None:
+    """With `include_self=True` next to other delegates, `worker` runs in the `delegate` task and `self` in the workflow."""
+    runtime = RenderWorkflows[None](RecordingWorkflows(), deps_type=type(None))
+    calls: list[str] = []
+    lead = Agent[None, str](
+        _delegation.delegate_each(('worker', 'self'), calls),
+        name='render-mixed-lead',
+        deps_type=type(None),
+        capabilities=[
+            SubAgents(agents=[SubAgent(_delegation.worker(calls))], include_self=True, agent_folders=None),
+            runtime,
+        ],
+    )
+    context = NestedTaskContext()
+    assert await run_agent_in_task(lead, runtime, context) == 'lead got: from the worker, from the child'
+    assert context.calls == [
+        ('render-mixed-lead__model.request', 1),
+        ('render-mixed-lead__capability__sub_agents.delegate', 1),
+        ('render-mixed-lead__model.request', 1),
+        ('render-mixed-lead__model.request', 1),
+        ('render-mixed-lead__model.request', 1),
+    ]
+    assert calls == ['lead', 'worker', 'lead', 'child', 'lead']
 
 
 def returned_tool_names(messages: list[ModelMessage]) -> set[str]:

@@ -12,19 +12,22 @@ from temporalio import activity, workflow
 from temporalio.workflow import ActivityConfig
 
 from pydantic_ai import ModelMessage, ModelResponse, models
+from pydantic_ai._context_size import mark_context_window
 from pydantic_ai._instrumentation import model_request_telemetry_url_ids
 from pydantic_ai._run_context import get_current_run_context
 from pydantic_ai.agent import EventStreamHandler
 from pydantic_ai.exceptions import UserError
-from pydantic_ai.messages import repair_messages
+from pydantic_ai.messages import ModelResponsePart, repair_messages
 from pydantic_ai.models import (
     CompletedStreamedResponse,
     Model,
     ModelRequestParameters,
     StreamedResponse,
+    _with_framing_announcement,  # pyright: ignore[reportPrivateUsage]
     infer_model_profile,
     parse_model_id,
 )
+from pydantic_ai.models._request_timeout import RequestDeadline, open_durable_unit_stream
 from pydantic_ai.models.wrapper import WrapperModel
 from pydantic_ai.native_tools import AbstractNativeTool
 from pydantic_ai.profiles import ModelProfile
@@ -32,7 +35,8 @@ from pydantic_ai.providers import Provider
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import AgentDepsT, RunContext
 
-from .._utils import managed_model_scope
+from .._operation_backend import durable_unit_scope
+from .._utils import managed_model_scope, reject_serving_wrapper
 from ._activity_execution import execute_activity
 from ._durability import (
     IMAGE_OUTPUT_UNSUPPORTED_MESSAGE,
@@ -63,6 +67,24 @@ class _CancelParams:
 TemporalProviderFactory = Callable[[RunContext[AgentDepsT], str], Provider[Any]]
 
 
+def _model_registry(model: Model | None, models: Mapping[str, Model] | None) -> dict[str, Model]:
+    """The model registry: the wrapped model as `'default'`, then `models` by their IDs."""
+    models_by_id: dict[str, Model] = {}
+    if model is not None:
+        models_by_id['default'] = model
+    if models:
+        for model_id, model_instance in models.items():
+            if model_id == 'default':
+                raise UserError("Model ID 'default' is reserved for the agent's primary model.")
+            models_by_id[model_id] = model_instance
+
+    if not models_by_id:
+        raise UserError(
+            "The wrapped agent's `model` or the TemporalAgent's `models` parameter must provide at least one Model instance to be used with Temporal. Models cannot be set at agent run time."
+        )
+    return models_by_id
+
+
 class TemporalModel(WrapperModel):
     def __init__(
         self,
@@ -77,20 +99,7 @@ class TemporalModel(WrapperModel):
         provider_factory: TemporalProviderFactory[AgentDepsT] | None = None,
         agent: AbstractAgent[Any, Any] | None = None,
     ):
-        # Build models_by_id registry from wrapped model and models parameter
-        self._models_by_id: dict[str, Model] = {}
-        if model is not None:
-            self._models_by_id['default'] = model
-        if models:
-            for model_id, model_instance in models.items():
-                if model_id == 'default':
-                    raise UserError("Model ID 'default' is reserved for the agent's primary model.")
-                self._models_by_id[model_id] = model_instance
-
-        if not self._models_by_id:
-            raise UserError(
-                "The wrapped agent's `model` or the TemporalAgent's `models` parameter must provide at least one Model instance to be used with Temporal. Models cannot be set at agent run time."
-            )
+        self._models_by_id = _model_registry(model, models)
 
         # Use provided model if available, otherwise first registered model
         primary_model = model or next(iter(self._models_by_id.values()))
@@ -114,15 +123,18 @@ class TemporalModel(WrapperModel):
                 self.run_context_type, params.serialized_run_context, deps=deps, agent=self._agent
             )
             model_for_request = self._resolve_model_id(params.model_id, run_context)
-            async with managed_model_scope(
-                model_for_request, owned=not self._is_registered_model(model_for_request)
-            ) as active_model:
-                messages = self._reprepare_messages(params, active_model)
-                return await active_model.request(
-                    messages,
-                    cast(ModelSettings | None, params.model_settings),
-                    params.model_request_parameters,
-                )
+            with durable_unit_scope():
+                async with managed_model_scope(
+                    model_for_request, owned=not self._is_registered_model(model_for_request)
+                ) as active_model:
+                    messages = self._reprepare_messages(params, active_model)
+                    response = await active_model.request(
+                        messages,
+                        cast(ModelSettings | None, params.model_settings),
+                        params.model_request_parameters,
+                    )
+                    mark_context_window(response, active_model.model_name, active_model.context_window)
+                    return response
 
         # Set type hint explicitly so that Temporal can take care of serialization and deserialization
         # Union with None for backward compatibility with activity payloads created before deps was added
@@ -144,21 +156,25 @@ class TemporalModel(WrapperModel):
                 self.run_context_type, params.serialized_run_context, deps=deps, agent=self._agent
             )
             model_for_request = self._resolve_model_id(params.model_id, run_context)
-            async with managed_model_scope(
-                model_for_request, owned=not self._is_registered_model(model_for_request)
-            ) as active_model:
-                messages = self._reprepare_messages(params, active_model)
-                async with active_model.request_stream(
-                    messages,
-                    cast(ModelSettings | None, params.model_settings),
-                    params.model_request_parameters,
-                    run_context,
-                ) as streamed_response:
-                    await self.event_stream_handler(run_context, streamed_response)
+            with durable_unit_scope():
+                async with managed_model_scope(
+                    model_for_request, owned=not self._is_registered_model(model_for_request)
+                ) as active_model:
+                    messages = self._reprepare_messages(params, active_model)
+                    async with open_durable_unit_stream(
+                        active_model,
+                        messages,
+                        cast(ModelSettings | None, params.model_settings),
+                        params.model_request_parameters,
+                        run_context,
+                    ) as streamed_response:
+                        await self.event_stream_handler(run_context, streamed_response)
 
-                    async for _ in streamed_response:
-                        pass
-            return streamed_response.get()
+                        async for _ in streamed_response:
+                            pass
+                    response = streamed_response.get()
+                    mark_context_window(response, active_model.model_name, active_model.context_window)
+            return response
 
         # Set type hint explicitly so that Temporal can take care of serialization and deserialization
         # Union with None for backward compatibility with activity payloads created before deps was added
@@ -208,6 +224,14 @@ class TemporalModel(WrapperModel):
 
         Activities send the requests from the worker's event loop, not the workflow's.
         """
+
+    def _start_request_deadline(self, model_settings: ModelSettings | None, *, stream: bool) -> RequestDeadline | None:
+        # In a workflow, the activity consumes the stream before this side gets it, so the activity enforces the
+        # `first_event_timeout` deadline, and this side just `request_timeout`'s.
+        return super()._start_request_deadline(model_settings, stream=stream and not workflow.in_workflow())
+
+    def _with_serving_wrapper(self, wrap: Callable[[Model], Model]) -> Model:
+        return reject_serving_wrapper(self, wrap, 'TemporalAgent', 'TemporalDurability')
 
     async def request(
         self,
@@ -417,6 +441,39 @@ class TemporalModel(WrapperModel):
         return current.system
 
     @property
+    def canonical_system(self) -> str:
+        """The currently active model's, like `system`; an unregistered model ID's provider name."""
+        current = self._current_model()
+        return self.system if isinstance(current, str) else current.canonical_system
+
+    @property
+    def compatible_systems(self) -> frozenset[str]:
+        """The currently active model's, like `system`; none for an unregistered model ID."""
+        current = self._current_model()
+        return frozenset() if isinstance(current, str) else current.compatible_systems
+
+    def accepts_stateless_artifacts(self, response: ModelResponse, part: ModelResponsePart | None = None) -> bool:
+        """The currently active model's answer, like `system`."""
+        current = self._current_model()
+        if isinstance(current, str):
+            # No model to ask, so judge by the provider name in the ID, as `Model` does.
+            return models.Model.accepts_stateless_artifacts(self, response, part)
+        return current.accepts_stateless_artifacts(response, part)
+
+    def accepts_server_state(self, response: ModelResponse) -> bool:
+        """The currently active model's answer, like `system`."""
+        current = self._current_model()
+        if isinstance(current, str):
+            # No model to ask, and the wrapped model's provider isn't the one the ID selects: judge by name alone,
+            # as `Model` does for a model without a provider.
+            return response.provider_name == self.system
+        return current.accepts_server_state(response)
+
+    def _model_for_response(self, response: ModelResponse) -> models.Model:
+        current = self._current_model()
+        return self if isinstance(current, str) else current._model_for_response(response)
+
+    @property
     def model_id(self) -> str:
         """Get the ID of the currently active model, rather than the default one's."""
         current = self._current_model()
@@ -441,6 +498,15 @@ class TemporalModel(WrapperModel):
             # and this profile is only used for capability checks, not request preparation.
             return infer_model_profile(current)
         return current.profile
+
+    @property
+    def _rewrite_instructions_outside_prefix(self) -> bool:
+        """The currently active model's, like `profile`.
+
+        A raw model ID's model is only built in the activity, so it keeps the shared window rule, as `Model` does.
+        """
+        current = self._current_model()
+        return not isinstance(current, str) and current._rewrite_instructions_outside_prefix
 
     @property
     def context_window(self) -> int | None:
@@ -521,7 +587,7 @@ class TemporalModel(WrapperModel):
         `prepare_messages` decides from `self.profile`, and a registered model is the same instance on
         both sides of the boundary, so its workflow-side pass already saw the right profile. A runtime
         model *string* isn't: the workflow infers it without constructing a provider, and a client can
-        narrow the inferred profile — `AsyncAnthropicFoundry` turns off `supports_inline_system_prompts`,
+        narrow the inferred profile — `AsyncAnthropicFoundry` turns off `supports_mid_conversation_effort`,
         which the string-inferred profile advertises. Whatever the workflow prepared was decided against
         a profile the request is not being sent under.
 
@@ -533,7 +599,13 @@ class TemporalModel(WrapperModel):
         if params.model_id is None or params.model_id in self._models_by_id:
             return params.messages
 
-        prepared = model_for_request.prepare_messages(params.messages, params.model_request_parameters)
+        # `framing_announcement` isn't serialized with the parameters, so it's restored from the request's settings.
+        prepared = model_for_request.prepare_messages(
+            params.messages,
+            _with_framing_announcement(
+                params.model_request_parameters, cast(ModelSettings | None, params.model_settings)
+            ),
+        )
         if prepared is params.messages:
             return prepared
         return repair_messages(prepared, repair_last_response=True)

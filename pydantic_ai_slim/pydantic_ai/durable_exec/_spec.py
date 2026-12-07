@@ -93,6 +93,45 @@ class DurabilityEngineSpec:
     [`RunCancelled.from_cancellation()`][pydantic_ai.exceptions.RunCancelled.from_cancellation] can recover it.
     """
 
+    control_flow_error_types: tuple[type[BaseException], ...] = ()
+    """Exceptions an engine raises for control flow, such as suspending, that core must let through rather than treat as a failure.
+
+    For example, the error the capability's `durable_sleep` raises to suspend the durable container until its timer
+    fires, for an engine that waits by ending the container's current attempt and running it again once the wait is over,
+    replaying its journal up to the wait. When one of them ends a wait between polls of a model's server-side job, the
+    job is left running for the replayed run to continue, rather than cancelled as on another error.
+    """
+
+    nondeterminism_error_types: tuple[type[BaseException], ...] = ()
+    """Exceptions the engine raises in the durable container to fail a replay that diverged from its history.
+
+    Code that turns a tool's error into something the model sees, such as Code Mode's sandbox,
+    re-raises these instead, so they fail the run as they do for a direct tool call.
+    """
+
+    accepts_cancellation_token: bool = False
+    """Whether a run inside the durable container may take a [`CancellationToken`][pydantic_ai.CancellationToken].
+
+    A token is a same-process handle, and firing it out of band would cancel the run at a point the
+    engine didn't record, breaking replay. Opt in only when the container's code runs on a
+    deterministic event loop that the engine's own message handlers (e.g. a Temporal signal) also run
+    on, so a token created in the container and fired from such a handler cancels the run at the same
+    point on replay. That loop must also reject delivery from any other thread or loop: its
+    `call_soon_threadsafe()` must raise `NotImplementedError`, as Temporal's workflow loop does, so a
+    token fired out of band raises a [`UserError`][pydantic_ai.exceptions.UserError] instead of
+    cancelling the run at an unrecorded point. An ordinary asyncio loop doesn't qualify.
+    """
+
+    _steps_identified_by_start_order: bool = False
+    """Private: whether the engine identifies each recorded unit by the order units start in, and a replay returns
+    recorded units without reproducing when they completed.
+
+    Work running alongside such a run, through [`ctx.in_flight`][pydantic_ai.tools.RunContext.in_flight], could then
+    start its units in a different order on recovery than the run's own, and read their recorded results, so
+    `ctx.in_flight` refuses it (#14500). Set on DBOS, AWS Lambda, Absurd and pgtask. The last three also suspend a
+    run by ending it, which would stop such work too (#14493).
+    """
+
     def __post_init__(self) -> None:
         errors: list[str] = []
         if not self.durable_unit_noun:

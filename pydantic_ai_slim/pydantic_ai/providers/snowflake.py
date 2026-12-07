@@ -5,7 +5,10 @@ import re
 from collections.abc import Callable
 from typing import overload
 
+from pydantic import SecretStr
+
 from pydantic_ai import ModelProfile
+from pydantic_ai._utils import secret_value
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.profiles import merge_profile
 from pydantic_ai.profiles.anthropic import anthropic_model_profile
@@ -24,7 +27,7 @@ except ImportError as _import_error:
 else:
     from ._openai_compatible import (
         AsyncHTTPClient as _OpenAIHTTPClient,
-        OpenAICompatibleProvider as _OpenAICompatibleProvider,
+        _OpenAISDKProvider,  # pyright: ignore[reportPrivateUsage]
     )
 
 
@@ -45,7 +48,7 @@ class SnowflakeModelProfile(OpenAIModelProfile, total=False):
     """
 
 
-class SnowflakeProvider(_OpenAICompatibleProvider):
+class SnowflakeProvider(_OpenAISDKProvider):
     """Provider for [Snowflake Cortex](https://docs.snowflake.com/en/user-guide/snowflake-cortex/cortex-rest-api).
 
     Routes requests through Snowflake's OpenAI-compatible Chat Completions API at
@@ -56,6 +59,11 @@ class SnowflakeProvider(_OpenAICompatibleProvider):
 
     @property
     def name(self) -> str:
+        return 'snowflake'
+
+    @property
+    def canonical_system(self) -> str:
+        # Fixed, so a subclass that only renames itself keeps sharing reasoning details.
         return 'snowflake'
 
     @property
@@ -132,7 +140,7 @@ class SnowflakeProvider(_OpenAICompatibleProvider):
         self,
         *,
         account: str | None = None,
-        token: str | None = None,
+        token: str | SecretStr | None = None,
         base_url: str | None = None,
         openai_client: None = None,
         http_client: _OpenAIHTTPClient | None = None,
@@ -142,7 +150,7 @@ class SnowflakeProvider(_OpenAICompatibleProvider):
         self,
         *,
         account: str | None = None,
-        token: str | None = None,
+        token: str | SecretStr | None = None,
         base_url: str | None = None,
         openai_client: AsyncOpenAI | None = None,
         http_client: _OpenAIHTTPClient | None = None,
@@ -163,6 +171,7 @@ class SnowflakeProvider(_OpenAICompatibleProvider):
                 `http_client` must be `None`.
             http_client: An existing `httpx2.AsyncClient` or legacy `httpx.AsyncClient` to use for making HTTP requests.
         """
+        token = secret_value(token)
         if openai_client is not None:
             assert account is None, 'Cannot provide both `openai_client` and `account`'
             assert token is None, 'Cannot provide both `openai_client` and `token`'

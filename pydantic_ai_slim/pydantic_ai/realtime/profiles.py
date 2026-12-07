@@ -7,6 +7,7 @@ from typing import Literal
 
 from typing_extensions import TypeAliasType, TypedDict
 
+from ..messages import SpeechTimestampGranularity
 from ..native_tools import AbstractNativeTool
 
 AsyncToolCallMode = TypeAliasType('AsyncToolCallMode', Literal['never', 'optional', 'always'])
@@ -75,8 +76,27 @@ class RealtimeModelProfile(TypedDict, total=False):
     [`UserError`][pydantic_ai.exceptions.UserError] before connecting, rather than letting the provider
     fail the handshake (Gemini Live answers `1007 The requested combination of response modalities
     (TEXT) is not supported by the model`) or, worse, silently produce speech anyway (xAI)."""
+    supports_audio_output: bool
+    """Whether the model can generate speech, via
+    [`output_modality='audio'`][pydantic_ai.realtime.RealtimeModelSettings.output_modality].
+
+    Defaults to `True`. A realtime model that only writes text is a perception model rather than a voice
+    assistant: it takes in a live audio and video stream and answers in text, like Gemini's
+    `gemini-robotics-er-2-streaming-preview`, which a robot's controller reads rather than a person hears.
+    When `False`, [`Agent.realtime`][pydantic_ai.agent.Agent.realtime] defaults `output_modality` to `'text'`
+    rather than `'audio'`, and rejects an explicit `output_modality='audio'` with a
+    [`UserError`][pydantic_ai.exceptions.UserError] before connecting (Gemini Live answers `1007 The
+    requested combination of response modalities (AUDIO) is not supported by the model`)."""
     supports_session_seeding: bool
     """Whether the model can seed a session with prior conversation (`message_history`)."""
+    supports_system_messages: bool
+    """Whether a [system prompt sent mid-session](../realtime/turns.md#system-prompts) goes to the model on its
+    protocol's channel for the operator's own text, which it takes as instructions rather than the user's words.
+
+    OpenAI `gpt-realtime` and Azure send a `system` message, and OpenAI GPT-Live, with a reply asked for, gives the
+    delegated backend a developer message. When `False` (the default), the prompt goes out `<system>`-tagged, the
+    way any text would: xAI Grok Voice and Eleven Realtime accept a `system` message, but their models don't act
+    on it. Set it with `profile=` for a model whose support differs from its provider's."""
     supports_webrtc: bool
     """Whether the model supports browser WebRTC signaling, ephemeral client secrets, and a server-side
     control-plane sideband via [`answer_webrtc_offer`][pydantic_ai.realtime.RealtimeModel.answer_webrtc_offer],
@@ -89,6 +109,15 @@ class RealtimeModelProfile(TypedDict, total=False):
     """Whether prior images can be included when seeding a session with `message_history`."""
     supports_seeding_audio: bool
     """Whether retained user audio can be included when seeding a session with `message_history`."""
+    supports_appending_voice_instructions: bool
+    """Whether the voice model the caller hears takes instructions of its own, apart from the agent's, that
+    [`append_voice_instructions`][pydantic_ai.realtime.RealtimeSession.append_voice_instructions] can add to
+    mid-session.
+
+    OpenAI GPT-Live sets it: the agent's instructions go to its delegated backend, and the voice model's own prompt,
+    `openai_live_instructions`, can only be added to once the session has started. When `False` (the default), the
+    agent's instructions are the voice model's, and a [changed instruction](../realtime/capabilities.md#instructions-that-change)
+    already reaches it."""
     supports_thinking: bool
     """Whether the model supports reasoning/thinking configuration via the
     [`thinking`][pydantic_ai.realtime.RealtimeModelSettings.thinking] setting — OpenAI's `gpt-realtime-2*`
@@ -123,6 +152,18 @@ class RealtimeModelProfile(TypedDict, total=False):
     (Gemini Live's function-declaration `response` schema). Where it can't, a tool that opted in via
     `include_return_schema` gets the schema injected into its description instead, exactly as on a
     standard [`Model`][pydantic_ai.models.Model]."""
+    supports_tool_updates: bool
+    """Whether the model accepts a new list of tools mid-session, so a tool can be revealed after the session opens.
+
+    With it, loading an [on-demand capability](../capabilities/on-demand.md) that contributes tools, a
+    [tool search](../tools-advanced.md#tool-search) that finds a `defer_loading=True` tool, and a tool returning
+    [`ToolReturn.tools`][pydantic_ai.messages.ToolReturn.tools] each send the model the tools they reveal, ahead of
+    the result that reveals them. OpenAI `gpt-realtime` and GPT-Live, Azure OpenAI and xAI Grok Voice support it.
+
+    When `False` (the default), a session keeps the tools it opened with, so
+    [`Agent.realtime`][pydantic_ai.agent.Agent.realtime] refuses to open one whose agent has tools only a
+    reveal would show. Tools that `message_history` already revealed are sent when the session opens, on every
+    model."""
     supported_native_tools: frozenset[type[AbstractNativeTool]]
     """The [native tools][pydantic_ai.native_tools.AbstractNativeTool] the model runs server-side, e.g.
     [`WebSearchTool`][pydantic_ai.native_tools.WebSearchTool].
@@ -140,6 +181,11 @@ class RealtimeModelProfile(TypedDict, total=False):
     operation the session can invoke. The OpenAI-protocol providers (OpenAI, Azure OpenAI, xAI) emit
     them; Gemini Live does not — a UI that shows a "listening" indicator should read this flag rather
     than wait for events that will never arrive."""
+    output_speech_timestamp_granularity: SpeechTimestampGranularity | None
+    """How finely the model reports when its speech is heard, with the
+    [`output_speech_timestamps`][pydantic_ai.realtime.RealtimeModelSettings.output_speech_timestamps] setting on:
+    per `'word'`, per `'segment'` of one or more words, or `None` (the default) when it doesn't report it.
+    Azure AI Voice Live and ElevenLabs Agents report words, and xAI Grok Voice segments."""
     synthesizes_turn_boundary: bool
     """Whether [`RealtimeTurnCompleteEvent`][pydantic_ai.realtime.RealtimeTurnCompleteEvent] is inferred
     by Pydantic AI rather than reported by the provider.
@@ -205,13 +251,17 @@ DEFAULT_REALTIME_PROFILE: RealtimeModelProfile = {
     'supports_output_truncation': False,
     'supports_text_output': True,
     'supports_session_seeding': False,
+    'supports_system_messages': False,
     'supports_webrtc': False,
     'supports_seeding_images': False,
     'supports_seeding_audio': False,
+    'supports_appending_voice_instructions': False,
     'async_tool_call_mode': 'never',
     'supports_tool_return_schema': False,
+    'supports_tool_updates': False,
     'supported_native_tools': frozenset(),
     'emits_input_speech_events': False,
+    'output_speech_timestamp_granularity': None,
     'synthesizes_turn_boundary': False,
     'responses_are_requests': True,
     'response_usage_covers_context': True,

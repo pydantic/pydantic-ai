@@ -6,13 +6,16 @@ Split out of `test_capabilities.py` per #7304.
 from __future__ import annotations
 
 import re
+import sys
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime
 from importlib.util import find_spec
 from types import ModuleType, NoneType
 from typing import Any, cast
+from unittest.mock import AsyncMock, patch
 
+import httpx2
 import pytest
 from pydantic import BaseModel
 
@@ -38,6 +41,7 @@ from pydantic_ai.capabilities import (
 from pydantic_ai.capabilities._native_resolution import resolve_native_tool
 from pydantic_ai.capabilities.abstract import AbstractCapability
 from pydantic_ai.capabilities.combined import CombinedCapability
+from pydantic_ai.common_tools.web_fetch import web_fetch_tool
 from pydantic_ai.exceptions import (
     ModelRetry,
     UnexpectedModelBehavior,
@@ -76,8 +80,8 @@ from pydantic_ai.native_tools import (
 )
 from pydantic_ai.output import ToolOutput
 from pydantic_ai.profiles import ModelProfile
-from pydantic_ai.tools import DeferredToolResults, ToolDefinition
-from pydantic_ai.toolsets import AbstractToolset
+from pydantic_ai.tools import DeferredToolResults, Tool, ToolDefinition
+from pydantic_ai.toolsets import AbstractToolset, PrefixedToolset
 from pydantic_ai.usage import RequestUsage, UsageLimits
 
 from ._inline_snapshot import snapshot
@@ -383,6 +387,7 @@ class TestXSearchCapability:
                     ],
                     usage=RequestUsage(input_tokens=55, output_tokens=6),
                     model_name='function:outer_model_fn:',
+                    model_id='function:function:outer_model_fn:',
                     timestamp=IsDatetime(),
                     run_id=IsStr(),
                     conversation_id=IsStr(),
@@ -404,6 +409,7 @@ class TestXSearchCapability:
                     parts=[TextPart(content='done')],
                     usage=RequestUsage(input_tokens=59, output_tokens=7),
                     model_name='function:outer_model_fn:',
+                    model_id='function:function:outer_model_fn:',
                     timestamp=IsDatetime(),
                     run_id=IsStr(),
                     conversation_id=IsStr(),
@@ -642,6 +648,463 @@ class TestWebFetchCapability:
         assert isinstance(cap.local, Tool)
 
 
+def _fetch(url: str) -> str:
+    return url  # pragma: no cover
+
+
+_BUNDLED_FETCH_WITH_OTHER_DOMAINS = web_fetch_tool(allowed_domains=['other.com'], blocked_domains=['other.org'])
+
+
+class TestWebFetchDomainFiltersBesideLocal:
+    """Domain filters need a local tool that applies them, or the native tool."""
+
+    @pytest.mark.parametrize(
+        'capability',
+        [
+            pytest.param(lambda: WebFetch(local=_fetch, allowed_domains=['a.com']), id='callable-allowed'),
+            pytest.param(lambda: WebFetch(local=_fetch, blocked_domains=['a.com']), id='callable-blocked'),
+            pytest.param(lambda: WebFetch(local=Tool(_fetch), allowed_domains=['a.com']), id='tool'),
+            pytest.param(
+                lambda: WebFetch(local=_BUNDLED_FETCH_WITH_OTHER_DOMAINS, allowed_domains=['a.com']),
+                id='bundled-tool-other-domains',
+            ),
+        ],
+    )
+    async def test_raises_on_model_without_native_fetch(
+        self, allow_model_requests: None, capability: Callable[[], WebFetch[object]]
+    ):
+        agent = Agent(TestModel(profile=ModelProfile(supported_native_tools=frozenset())), capabilities=[capability()])
+        with pytest.raises(UserError, match=re.escape("Native tool(s) ['WebFetchTool'] not supported")):
+            await agent.run('fetch')
+
+    @pytest.mark.parametrize(
+        'capability',
+        [
+            pytest.param(
+                lambda: WebFetch(native=False, local=_fetch, allowed_domains=['a.com']), id='callable-allowed'
+            ),
+            pytest.param(
+                lambda: WebFetch(native=False, local=_fetch, blocked_domains=['a.com']), id='callable-blocked'
+            ),
+            pytest.param(lambda: WebFetch(native=False, local=Tool(_fetch), allowed_domains=['a.com']), id='tool'),
+            pytest.param(
+                lambda: WebFetch(native=False, local=_BUNDLED_FETCH_WITH_OTHER_DOMAINS, blocked_domains=['a.com']),
+                id='bundled-tool-other-domains',
+            ),
+        ],
+    )
+    def test_raises_with_native_disabled(self, capability: Callable[[], WebFetch[object]]):
+        with pytest.raises(UserError, match='requires `local=True`'):
+            capability()
+
+    @pytest.mark.parametrize(
+        ('capability', 'allowed_domains', 'blocked_domains'),
+        [
+            pytest.param(
+                WebFetch(native=WebFetchTool(allowed_domains=['a.com']), local=True), ['a.com'], None, id='allowed'
+            ),
+            pytest.param(
+                WebFetch(native=WebFetchTool(blocked_domains=['a.com']), local=True), None, ['a.com'], id='blocked'
+            ),
+            pytest.param(
+                WebFetch(
+                    native=WebFetchTool(allowed_domains=['a.com'], blocked_domains=['b.a.com']),
+                    allowed_domains=['a.com'],
+                    local=True,
+                ),
+                ['a.com'],
+                ['b.a.com'],
+                id='one-on-both-sides',
+            ),
+            pytest.param(
+                WebFetch(native=False, local=True, allowed_domains=['a.com']), ['a.com'], None, id='native-disabled'
+            ),
+        ],
+    )
+    async def test_bundled_tool_applies_filters_of_the_native_tool(
+        self,
+        allow_model_requests: None,
+        capability: WebFetch[object],
+        allowed_domains: list[str] | None,
+        blocked_domains: list[str] | None,
+    ):
+        """The bundled tool runs in place of the native tool, so it applies the same filters."""
+
+        def respond(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+            if any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts):
+                return ModelResponse(parts=[TextPart('done')])
+            return ModelResponse(parts=[ToolCallPart('web_fetch', {'url': 'https://a.com'})])
+
+        response = httpx2.Response(200, text='Hello', headers={'content-type': 'text/plain'})
+        model = FunctionModel(respond, profile=ModelProfile(supported_native_tools=frozenset()))
+        with patch(
+            'pydantic_ai.common_tools.web_fetch.safe_download', new_callable=AsyncMock, return_value=response
+        ) as safe_download:
+            await Agent(model, capabilities=[capability]).run('fetch')
+        sent = safe_download.call_args.kwargs
+        assert (sent['allowed_domains'], sent['blocked_domains']) == (allowed_domains, blocked_domains)
+
+    def test_raises_without_web_fetch_group(self, monkeypatch: pytest.MonkeyPatch):
+        monkeypatch.setitem(sys.modules, 'pydantic_ai.common_tools.web_fetch', None)
+        with pytest.raises(UserError, match='requires `local=True`'):
+            WebFetch(native=False, local=Tool(_fetch), allowed_domains=['a.com'])
+
+    def test_native_disabled_without_local_asks_for_one(self):
+        """`local=True` would keep the filters, so the error asks for a local tool rather than for native."""
+        with pytest.raises(UserError, match='requires an explicit local tool'):
+            WebFetch(native=False, allowed_domains=['a.com'])
+
+    @pytest.mark.parametrize(
+        'capability',
+        [
+            pytest.param(lambda: WebFetch(local=True, allowed_domains=['a.com']), id='bundled'),
+            pytest.param(
+                lambda: WebFetch(local=web_fetch_tool(allowed_domains=['a.com']), allowed_domains=['a.com']),
+                id='bundled-tool-same-domains',
+            ),
+            pytest.param(
+                lambda: WebFetch(
+                    local=web_fetch_tool(allowed_domains=['a.com', 'b.com'], blocked_domains=['c.com', 'd.com']),
+                    allowed_domains=['b.com', 'a.com'],
+                    blocked_domains=['d.com', 'c.com'],
+                ),
+                id='bundled-tool-any-order',
+            ),
+            pytest.param(
+                lambda: WebFetch(
+                    local=web_fetch_tool(allowed_domains=['a.com'], blocked_domains=['b.a.com']),
+                    allowed_domains=['a.com'],
+                ),
+                id='bundled-tool-more-domains',
+            ),
+            pytest.param(
+                lambda: replace(WebFetch(local=True, allowed_domains=['a.com']), max_content_tokens=10), id='replaced'
+            ),
+        ],
+    )
+    async def test_bundled_tool_applying_the_filters_stays_available(
+        self, allow_model_requests: None, capability: Callable[[], WebFetch[object]]
+    ):
+        model = TestModel(call_tools=[], profile=ModelProfile(supported_native_tools=frozenset()))
+        await Agent(model, capabilities=[capability()]).run('fetch')
+        params = model.last_model_request_parameters
+        assert params is not None
+        assert [tool.name for tool in params.function_tools] == ['web_fetch']
+
+
+_MCP_URL = 'https://mcp.example.com/api'
+
+
+async def _sent_native_tools(*capabilities: AbstractCapability[object]) -> list[AbstractNativeTool]:
+    """The native tools sent to a model that supports all of them."""
+    sent: list[AbstractNativeTool] = []
+
+    def respond(_messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        sent.extend(info.model_request_parameters.native_tools)
+        return ModelResponse(parts=[TextPart('done')])
+
+    profile = ModelProfile(supported_native_tools=frozenset({MCPServerTool, WebFetchTool, WebSearchTool, XSearchTool}))
+    await Agent(FunctionModel(respond, profile=profile), capabilities=capabilities).run('hello')
+    return sent
+
+
+class TestNativeRestrictions:
+    """A field that restricts the native tool has to be set to the same value on a tool passed as `native`."""
+
+    @pytest.mark.parametrize(
+        ('capability', 'field'),
+        [
+            pytest.param(
+                lambda: WebFetch(native=WebFetchTool(), allowed_domains=['a.com']),
+                'allowed_domains',
+                id='web-fetch-allowed-domains',
+            ),
+            pytest.param(
+                lambda: WebFetch(native=WebFetchTool(), blocked_domains=['a.com']),
+                'blocked_domains',
+                id='web-fetch-blocked-domains',
+            ),
+            pytest.param(lambda: WebFetch(native=WebFetchTool(), max_uses=3), 'max_uses', id='web-fetch-max-uses'),
+            pytest.param(
+                lambda: WebFetch(native=WebFetchTool(allowed_domains=['a.com']), allowed_domains=['b.com']),
+                'allowed_domains',
+                id='web-fetch-other-value',
+            ),
+            pytest.param(
+                lambda: WebSearch(native=WebSearchTool(), allowed_domains=['a.com']),
+                'allowed_domains',
+                id='web-search-allowed-domains',
+            ),
+            pytest.param(
+                lambda: WebSearch(native=WebSearchTool(), blocked_domains=['a.com']),
+                'blocked_domains',
+                id='web-search-blocked-domains',
+            ),
+            pytest.param(lambda: WebSearch(native=WebSearchTool(), max_uses=3), 'max_uses', id='web-search-max-uses'),
+            pytest.param(
+                lambda: WebSearch(native=WebSearchTool(), external_web_access=False),
+                'external_web_access',
+                id='web-search-external-web-access',
+            ),
+            pytest.param(
+                lambda: XSearch(native=XSearchTool(), allowed_x_handles=['a']),
+                'allowed_x_handles',
+                id='x-search-allowed-handles',
+            ),
+            pytest.param(
+                lambda: XSearch(native=XSearchTool(), excluded_x_handles=['a']),
+                'excluded_x_handles',
+                id='x-search-excluded-handles',
+            ),
+            pytest.param(
+                lambda: XSearch(native=XSearchTool(), allowed_x_handles=['a'], fallback_subagent_model='xai:grok-4.3'),
+                'allowed_x_handles',
+                id='x-search-fallback-subagent',
+            ),
+            pytest.param(
+                lambda: MCP(_MCP_URL, native=MCPServerTool(id='s', url=_MCP_URL), local=False, allowed_tools=['only']),
+                'allowed_tools',
+                id='mcp-allowed-tools',
+            ),
+            # The tool a capability built is an instance like any other on a copy of that capability.
+            pytest.param(
+                lambda: replace(WebFetch(allowed_domains=['a.com']), allowed_domains=['b.com']),
+                'allowed_domains',
+                id='replaced',
+            ),
+        ],
+    )
+    def test_instance_raises(self, capability: Callable[[], AbstractCapability[object]], field: str):
+        with pytest.raises(UserError, match=rf'sets `{field}`, but the `\w+` instance in `native` does not set'):
+            capability()
+
+    def test_error_names_every_field_and_no_value(self):
+        with pytest.raises(UserError) as exc_info:
+            WebFetch(native=WebFetchTool(), allowed_domains=['a.com'], max_uses=3)
+        assert str(exc_info.value) == snapshot(
+            '`WebFetch` sets `allowed_domains`, `max_uses`, but the `WebFetchTool` instance in `native` does not set the '
+            "same value. Set it on that tool too, or use `native=True` to build the tool from the capability's fields."
+        )
+
+    @pytest.mark.parametrize(
+        ('capability', 'field'),
+        [
+            pytest.param(
+                WebFetch(native=lambda ctx: WebFetchTool(), allowed_domains=['a.com']),
+                'allowed_domains',
+                id='web-fetch',
+            ),
+            pytest.param(
+                WebSearch(native=lambda ctx: WebSearchTool(), allowed_domains=['a.com']),
+                'allowed_domains',
+                id='web-search',
+            ),
+            pytest.param(
+                XSearch(native=lambda ctx: XSearchTool(), allowed_x_handles=['a']), 'allowed_x_handles', id='x-search'
+            ),
+            pytest.param(
+                XSearch(native=lambda ctx: XSearchTool(), allowed_x_handles=['a'], fallback_subagent_model=TestModel()),
+                'allowed_x_handles',
+                id='x-search-fallback-subagent',
+            ),
+            pytest.param(
+                MCP(
+                    _MCP_URL,
+                    native=lambda ctx: MCPServerTool(id='s', url=_MCP_URL),
+                    local=False,
+                    allowed_tools=['only'],
+                ),
+                'allowed_tools',
+                id='mcp',
+            ),
+        ],
+    )
+    async def test_function_raises(self, capability: AbstractCapability[object], field: str):
+        with pytest.raises(UserError, match=rf'sets `{field}`, but the `\w+` returned by the `native` function'):
+            await _sent_native_tools(capability)
+
+    @pytest.mark.parametrize(
+        ('capabilities', 'field'),
+        [
+            pytest.param(
+                [WebFetch(blocked_domains=['a.com']), WebFetch(native=WebFetchTool())],
+                'blocked_domains',
+                id='web-fetch',
+            ),
+            pytest.param(
+                [WebSearch(allowed_domains=['a.com']), WebSearch(native=WebSearchTool())],
+                'allowed_domains',
+                id='web-search',
+            ),
+            pytest.param(
+                [XSearch(allowed_x_handles=['a']), XSearch(native=XSearchTool())], 'allowed_x_handles', id='x-search'
+            ),
+        ],
+    )
+    async def test_instance_of_merged_capability_is_checked(
+        self, capabilities: list[AbstractCapability[object]], field: str
+    ):
+        with pytest.raises(UserError, match=rf'sets `{field}`, but the `\w+` instance in `native` does not set'):
+            await _sent_native_tools(*capabilities)
+
+    @pytest.mark.parametrize(
+        ('capabilities', 'field'),
+        [
+            pytest.param(
+                [WebFetch(native=WebFetchTool(allowed_domains=['a.com'])), WebFetch()],
+                'allowed_domains',
+                id='web-fetch',
+            ),
+            pytest.param(
+                [WebFetch(native=WebFetchTool(blocked_domains=['a.com'])), WebFetch(blocked_domains=['b.com'])],
+                'blocked_domains',
+                id='web-fetch-other-value',
+            ),
+            pytest.param([WebSearch(native=WebSearchTool(max_uses=3)), WebSearch()], 'max_uses', id='web-search'),
+            pytest.param(
+                [WebSearch(native=WebSearchTool(external_web_access=False)), WebSearch()],
+                'external_web_access',
+                id='web-search-external-web-access',
+            ),
+            pytest.param(
+                [XSearch(native=XSearchTool(allowed_x_handles=['a'])), XSearch()], 'allowed_x_handles', id='x-search'
+            ),
+        ],
+    )
+    async def test_restricted_instance_replaced_by_merge_raises(
+        self, capabilities: list[AbstractCapability[object]], field: str
+    ):
+        with pytest.raises(UserError, match=rf'instance in `native` sets `{field}`, but merging'):
+            await _sent_native_tools(*capabilities)
+
+    @pytest.mark.parametrize(
+        ('capabilities', 'expected'),
+        [
+            pytest.param(
+                [WebFetch(native=WebFetchTool(allowed_domains=['a.com'])), WebFetch(allowed_domains=['a.com'])],
+                WebFetchTool(allowed_domains=['a.com']),
+                id='same-value',
+            ),
+            pytest.param(
+                [WebFetch(native=WebFetchTool()), WebFetch(max_uses=3)], WebFetchTool(max_uses=3), id='unrestricted'
+            ),
+            # `external_web_access=True` doesn't restrict the search.
+            pytest.param(
+                [WebSearch(native=WebSearchTool(external_web_access=True)), WebSearch()],
+                WebSearchTool(),
+                id='unrestricting',
+            ),
+            # The earlier capability sets the domain itself, so it merges like any other collection.
+            pytest.param(
+                [replace(WebFetch(allowed_domains=['a.com'])), WebFetch(allowed_domains=['b.com'])],
+                WebFetchTool(allowed_domains=['a.com', 'b.com']),
+                id='replaced',
+            ),
+            # Both are passed, and the later one wins.
+            pytest.param(
+                [WebFetch(native=WebFetchTool(allowed_domains=['a.com'])), WebFetch(native=WebFetchTool(max_uses=3))],
+                WebFetchTool(max_uses=3),
+                id='two-instances',
+            ),
+        ],
+    )
+    async def test_merged_tool_is_sent(
+        self, capabilities: list[AbstractCapability[object]], expected: AbstractNativeTool
+    ):
+        assert await _sent_native_tools(*capabilities) == [expected]
+
+    @pytest.mark.parametrize(
+        ('capability', 'expected'),
+        [
+            pytest.param(
+                WebFetch(native=WebFetchTool(allowed_domains=['a.com', 'b.com']), allowed_domains=['b.com', 'a.com']),
+                WebFetchTool(allowed_domains=['a.com', 'b.com']),
+                id='instance-any-order',
+            ),
+            pytest.param(
+                WebFetch(native=WebFetchTool(allowed_domains=['a.com'], max_uses=3), max_uses=3),
+                WebFetchTool(allowed_domains=['a.com'], max_uses=3),
+                id='instance-with-more-restrictions',
+            ),
+            pytest.param(
+                WebSearch(native=WebSearchTool(external_web_access=False), external_web_access=False),
+                WebSearchTool(external_web_access=False),
+                id='instance-external-web-access',
+            ),
+            # `external_web_access=True` doesn't restrict the search.
+            pytest.param(
+                WebSearch(native=WebSearchTool(), external_web_access=True), WebSearchTool(), id='unrestricting'
+            ),
+            pytest.param(
+                XSearch(native=lambda ctx: XSearchTool(allowed_x_handles=['a']), allowed_x_handles=['a']),
+                XSearchTool(allowed_x_handles=['a']),
+                id='function',
+            ),
+            pytest.param(
+                MCP(
+                    native=MCPServerTool(id='s', url=_MCP_URL, allowed_tools=['only']),
+                    local=False,
+                    allowed_tools=['only'],
+                ),
+                MCPServerTool(id='s', url=_MCP_URL, allowed_tools=['only']),
+                id='mcp-instance',
+            ),
+            pytest.param(
+                replace(WebFetch(allowed_domains=['a.com']), native=True, allowed_domains=['b.com']),
+                WebFetchTool(allowed_domains=['b.com']),
+                id='replaced-native-true',
+            ),
+        ],
+    )
+    async def test_matching_tool_is_sent(self, capability: AbstractCapability[object], expected: AbstractNativeTool):
+        assert await _sent_native_tools(capability) == [expected]
+
+    @pytest.mark.parametrize(
+        ('on_request', 'for_subagent'),
+        [
+            pytest.param(
+                XSearchTool(allowed_x_handles=['a']), XSearchTool(allowed_x_handles=['b']), id='other-handles'
+            ),
+            pytest.param(XSearchTool(allowed_x_handles=['a']), XSearchTool(), id='no-handles'),
+            pytest.param(None, XSearchTool(allowed_x_handles=['b']), id='omitted-on-request'),
+        ],
+    )
+    async def test_function_returning_another_tool_for_the_subagent_raises(
+        self, on_request: XSearchTool | None, for_subagent: XSearchTool
+    ):
+        def native(ctx: RunContext[object]) -> XSearchTool | None:
+            return on_request if ctx.tool_name is None else for_subagent
+
+        def call_x_search(_messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+            return ModelResponse(parts=[ToolCallPart('x_search', {'query': 'q'})])
+
+        agent = Agent(
+            FunctionModel(call_x_search, profile=ModelProfile(supported_native_tools=frozenset())),
+            capabilities=[XSearch(native=native, allowed_x_handles=['a'], fallback_subagent_model=TestModel())],
+        )
+        with pytest.raises(UserError, match='sets `allowed_x_handles`, but the `XSearchTool` returned by the `native`'):
+            await agent.run('search')
+
+    async def test_function_returning_none_omits_the_tool(self):
+        assert await _sent_native_tools(WebFetch(native=lambda ctx: None, allowed_domains=['a.com'])) == []
+
+    def test_function_without_restrictions_is_kept(self):
+        def native(ctx: RunContext[object]) -> WebFetchTool:
+            return WebFetchTool()  # pragma: no cover
+
+        assert WebFetch(native=native).get_native_tools() == [native]
+
+    async def test_native_tool_of_a_subclass_is_sent(self):
+        """A subclass's own default native tool isn't one the user passed."""
+
+        @dataclass(init=False)
+        class DocsFetch(WebFetch[object]):
+            def _default_native(self) -> WebFetchTool:
+                return WebFetchTool(max_uses=1)
+
+        assert await _sent_native_tools(DocsFetch(allowed_domains=['a.com'])) == [WebFetchTool(max_uses=1)]
+
+
 class _NoRestrictionsModel(FunctionModel):
     """A model with native web search and fetch that applies none of their restricting settings, like Gemini."""
 
@@ -675,15 +1138,26 @@ class TestUnsupportedNativeToolSettings:
         assert sent == []
 
     async def test_restricted_native_tool_uses_local_fallback(self):
-        """The local fallback runs in place of a native tool that would drop its domain filters."""
-
-        def web_fetch(url: str) -> str:
-            return url  # pragma: no cover
-
+        """The request offers the bundled fetch tool in place of a native tool that would drop the domain filters."""
         sent: list[tuple[list[str], list[AbstractNativeTool]]] = []
-        agent = Agent(self._model(sent), capabilities=[WebFetch(allowed_domains=['pydantic.dev'], local=web_fetch)])
+        agent = Agent(self._model(sent), capabilities=[WebFetch(allowed_domains=['pydantic.dev'], local=True)])
         await agent.run('fetch')
         assert sent == [(['web_fetch'], [])]
+
+    async def test_restricted_native_tool_rejects_local_tool_without_domain_filters(self):
+        """A `local` tool of the user's own doesn't apply the capability's domain filters, so it isn't a fallback."""
+        sent: list[tuple[list[str], list[AbstractNativeTool]]] = []
+        agent = Agent(self._model(sent), capabilities=[WebFetch(allowed_domains=['pydantic.dev'], local=_fetch)])
+        with pytest.raises(UserError, match=r'`WebFetchTool\.allowed_domains` not supported'):
+            await agent.run('fetch')
+        assert sent == []
+
+    async def test_restriction_on_native_tool_keeps_local_fallback(self):
+        """The request offers the local `_fetch` in place of the dropped native tool, which alone sets the filter."""
+        sent: list[tuple[list[str], list[AbstractNativeTool]]] = []
+        capability = WebFetch(native=WebFetchTool(allowed_domains=['pydantic.dev']), local=_fetch)
+        await Agent(self._model(sent), capabilities=[capability]).run('fetch')
+        assert sent == [(['_fetch'], [])]
 
     async def test_restricted_optional_native_tool_is_dropped(self):
         sent: list[tuple[list[str], list[AbstractNativeTool]]] = []
@@ -739,6 +1213,19 @@ class TestMCPCapability:
         native_sse = cap_sse.get_native_tools()[0]
         assert isinstance(native_sse, MCPServerTool)
         assert native_sse.id == 'server1.example.com'
+
+    def test_mcp_id_from_ipv6_url(self):
+        """An IPv6 host's `:`s are spelled `-`, as for `MCPToolset`, since `:` delimits instruction ids."""
+        from pydantic_ai.mcp import MCPToolset
+
+        url = 'http://[::1]:8000/mcp'
+        cap = MCP(url=url, native=True)
+        Agent(TestModel(), capabilities=[cap])
+        native = cap.get_native_tools()[0]
+        assert isinstance(native, MCPServerTool)
+        local = cap.local
+        assert isinstance(local, MCPToolset)
+        assert cap.id == native.id == local.id == MCPToolset(url).id == '--1'
 
     def test_mcp_capabilities_on_one_host_need_explicit_ids(self):
         """Two servers on one host derive the same id, so the agent asks for an explicit one on each."""
@@ -1025,6 +1512,115 @@ class TestMCPCapability:
         # The outer toolset should be a FilteredToolset wrapping the prepared toolset
         assert isinstance(toolset, FilteredToolset)
 
+    async def test_mcp_tool_prefix_applied_after_allowed_tools(self):
+        """`tool_prefix` renames the tools the model calls, while `allowed_tools` matches the server's own names."""
+        # `FastMCP` needs server deps; the `mcp` extra only pulls `fastmcp-slim[client]`.
+        pytest.importorskip('fastmcp.server')
+        from fastmcp import FastMCP
+
+        server = FastMCP('docs-server')
+
+        @server.tool
+        def search(query: str) -> str:
+            return f'results for {query}'
+
+        @server.tool
+        def delete(path: str) -> str:
+            return 'deleted'  # pragma: no cover
+
+        agent = Agent(TestModel(), capabilities=[MCP(local=server, allowed_tools=['search'], tool_prefix='docs')])
+        result = await agent.run('hi')
+        returns = iter_message_parts(result.all_messages(), ModelRequest, ToolReturnPart)
+        assert [(part.tool_name, part.content) for part in returns] == [('docs_search', 'results for a')]
+
+    @pytest.mark.parametrize('include_instructions', [True, False])
+    async def test_mcp_include_instructions(self, include_instructions: bool):
+        """`include_instructions` decides whether the server's instructions reach the model."""
+        # `FastMCP` needs server deps; the `mcp` extra only pulls `fastmcp-slim[client]`.
+        pytest.importorskip('fastmcp.server')
+        from fastmcp import FastMCP
+
+        server = FastMCP('docs-server', instructions='Always search the docs first.')
+        instructions: list[str | None] = []
+
+        def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            instructions.append(info.instructions)
+            return ModelResponse(parts=[TextPart('done')])
+
+        agent = Agent(
+            FunctionModel(model_fn),
+            instructions='Be brief.',
+            capabilities=[MCP(local=server, id='docs', include_instructions=include_instructions)],
+        )
+        await agent.run('hi')
+        if include_instructions:
+            assert instructions == snapshot(
+                [
+                    """\
+Be brief.
+
+<pyai:context id="toolset:docs">
+Always search the docs first.
+</pyai:context>
+A later <pyai:context> element with the same id replaces the earlier one and stays in effect until replaced again.\
+"""
+                ]
+            )
+        else:
+            assert instructions == snapshot(['Be brief.'])
+
+    @pytest.mark.parametrize('include_instructions', [True, False])
+    def test_mcp_include_instructions_url(self, include_instructions: bool):
+        """`include_instructions` reaches the local toolset built from `url=` and from a `local=` URL override."""
+        from pydantic_ai.mcp import MCPToolset
+
+        for cap in [
+            MCP[object](url='https://mcp.example.com/api', include_instructions=include_instructions),
+            MCP[object](
+                url='https://mcp.example.com/api',
+                native=True,
+                local='https://relay.example.com/api',
+                include_instructions=include_instructions,
+            ),
+        ]:
+            local = cast('MCPToolset[object]', cap.local)
+            assert isinstance(local, MCPToolset)
+            assert local.include_instructions is include_instructions
+
+    def test_mcp_tool_prefix_true_uses_explicit_id(self):
+        """`tool_prefix=True` prefixes with the explicit `id`, and the local toolset keeps that `id`."""
+        from pydantic_ai.mcp import MCPToolset
+
+        cap = MCP[object](url='https://mcp.example.com/api', id='docs', tool_prefix=True)
+        toolset = cap.get_toolset()
+        assert isinstance(toolset, PrefixedToolset)
+        assert toolset.prefix == 'docs'
+        local = toolset.wrapped
+        assert local is cap.local
+        assert isinstance(local, MCPToolset)
+        assert local.id == 'docs'
+
+    @pytest.mark.parametrize(
+        'kwargs',
+        [
+            pytest.param({}, id='url-derived-id'),
+            pytest.param({'defer_loading': True}, id='deferred'),
+            pytest.param(
+                {'native': MCPServerTool(id='docs', url='https://mcp.example.com/api'), 'local': True},
+                id='native-tool-id',
+            ),
+        ],
+    )
+    def test_mcp_tool_prefix_true_requires_explicit_id(self, kwargs: dict[str, Any]):
+        """`tool_prefix=True` never prefixes with an `id` the capability didn't get as `id=`."""
+        with pytest.raises(UserError, match=r'MCP\(tool_prefix=True\) uses the explicit `id` as the prefix'):
+            MCP(url='https://mcp.example.com/api', tool_prefix=True, **kwargs)
+
+    def test_mcp_empty_tool_prefix_raises(self):
+        """An empty prefix is a mistake, not a way to say "no prefix", which `None` already says."""
+        with pytest.raises(UserError, match=r"MCP\(tool_prefix=''\) would prefix nothing"):
+            MCP(url='https://mcp.example.com/api', tool_prefix='')
+
     def test_mcp_no_url_no_local_raises(self):
         """MCP() with neither `url=` nor `local=` raises — no way to construct a usable capability."""
         with pytest.raises(UserError, match='requires an explicit local tool'):
@@ -1209,6 +1805,7 @@ class TestPrepareToolsCapability:
                     parts=[ToolCallPart(tool_name='secret_tool', args={}, tool_call_id=IsStr())],
                     usage=RequestUsage(input_tokens=51, output_tokens=2),
                     model_name='function:model_fn:',
+                    model_id='function:function:model_fn:',
                     timestamp=IsDatetime(),
                     run_id=IsStr(),
                     conversation_id=IsStr(),
@@ -1232,6 +1829,7 @@ class TestPrepareToolsCapability:
                     parts=[TextPart(content='done')],
                     usage=RequestUsage(input_tokens=61, output_tokens=3),
                     model_name='function:model_fn:',
+                    model_id='function:function:model_fn:',
                     timestamp=IsDatetime(),
                     run_id=IsStr(),
                     conversation_id=IsStr(),
@@ -1342,6 +1940,7 @@ class TestOverrideWithSpec:
                     parts=[TextPart(content='instructions: from spec')],
                     usage=RequestUsage(input_tokens=51, output_tokens=3),
                     model_name='function:model_fn:',
+                    model_id='function:function:model_fn:',
                     timestamp=IsDatetime(),
                     run_id=IsStr(),
                     conversation_id=IsStr(),
@@ -1378,6 +1977,7 @@ class TestOverrideWithSpec:
                     parts=[TextPart(content='instructions: explicit')],
                     usage=RequestUsage(input_tokens=51, output_tokens=2),
                     model_name='function:model_fn:',
+                    model_id='function:function:model_fn:',
                     timestamp=IsDatetime(),
                     run_id=IsStr(),
                     conversation_id=IsStr(),
@@ -1414,6 +2014,7 @@ class TestOverrideWithSpec:
                         parts=[TextPart(content='instructions: from-spec-instructions')],
                         usage=RequestUsage(input_tokens=51, output_tokens=2),
                         model_name='function:model_fn:',
+                        model_id='function:function:model_fn:',
                         timestamp=IsDatetime(),
                         run_id=IsStr(),
                         conversation_id=IsStr(),
@@ -1475,6 +2076,7 @@ also from spec\
                     ],
                     usage=RequestUsage(input_tokens=51, output_tokens=5),
                     model_name='function:model_fn:',
+                    model_id='function:function:model_fn:',
                     timestamp=IsDatetime(),
                     run_id=IsStr(),
                     conversation_id=IsStr(),
@@ -1483,7 +2085,7 @@ also from spec\
         )
 
     async def test_run_with_spec_model_as_fallback(self):
-        """Spec model is used as fallback when no run-time model is provided."""
+        """Spec model is used as fallback when no run-time model is provided, and never over the run's own `model=`."""
         agent = Agent(None)  # No model set
 
         result = await agent.run('hello', spec={'model': 'test'})
@@ -1500,6 +2102,7 @@ also from spec\
                     parts=[TextPart(content='success (no tool calls)')],
                     usage=RequestUsage(input_tokens=51, output_tokens=4),
                     model_name='test',
+                    model_id='test',
                     timestamp=IsDatetime(),
                     provider_name='test',
                     run_id=IsStr(),
@@ -1508,8 +2111,11 @@ also from spec\
             ]
         )
 
+        result = await agent.run('hello', spec={'model': 'test'}, model=_text_model('from-run-arg'))
+        assert result.output == 'from-run-arg'
+
     async def test_run_with_spec_model_settings_merged(self):
-        """Spec model_settings are merged with run model_settings."""
+        """Spec model_settings are merged under run model_settings: the run's value wins on a key both set."""
 
         def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
             max_tokens = info.model_settings.get('max_tokens') if info.model_settings else None
@@ -1520,7 +2126,7 @@ also from spec\
 
         result = await agent.run(
             'hello',
-            spec={'model_settings': {'max_tokens': 100}},
+            spec={'model_settings': {'max_tokens': 100, 'temperature': 0.1}},
             model_settings={'temperature': 0.5},
         )
         assert 'max_tokens=100' in result.output
@@ -1537,6 +2143,7 @@ also from spec\
                     parts=[TextPart(content='max_tokens=100 temperature=0.5')],
                     usage=RequestUsage(input_tokens=51, output_tokens=3),
                     model_name='function:model_fn:',
+                    model_id='function:function:model_fn:',
                     timestamp=IsDatetime(),
                     run_id=IsStr(),
                     conversation_id=IsStr(),
@@ -1570,6 +2177,7 @@ also from spec\
                     parts=[TextPart(content='instructions: be helpful')],
                     usage=RequestUsage(input_tokens=51, output_tokens=3),
                     model_name='function:model_fn:',
+                    model_id='function:function:model_fn:',
                     timestamp=IsDatetime(),
                     run_id=IsStr(),
                     conversation_id=IsStr(),
@@ -1640,6 +2248,7 @@ from-spec\
                     ],
                     usage=RequestUsage(input_tokens=51, output_tokens=3),
                     model_name='function:model_fn:',
+                    model_id='function:function:model_fn:',
                     timestamp=IsDatetime(),
                     run_id=IsStr(),
                     conversation_id=IsStr(),
@@ -1648,7 +2257,7 @@ from-spec\
         )
 
     async def test_run_with_spec_metadata_merged(self):
-        """Spec metadata is merged with run metadata."""
+        """Spec metadata is merged under run metadata: the run's value wins on a key both set."""
 
         def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
             return make_text_response('ok')
@@ -1657,13 +2266,13 @@ from-spec\
 
         result = await agent.run(
             'hello',
-            spec={'metadata': {'spec_key': 'spec_val'}},
-            metadata={'run_key': 'run_val'},
+            spec={'metadata': {'spec_key': 'spec_val', 'source': 'spec'}},
+            metadata={'run_key': 'run_val', 'source': 'run'},
         )
         assert result.output == 'ok'
-        # Run metadata should take precedence, spec metadata should be present
-        assert result.metadata is not None
-        assert result.metadata == snapshot({'agent_key': 'agent_val', 'spec_key': 'spec_val', 'run_key': 'run_val'})
+        assert result.metadata == snapshot(
+            {'agent_key': 'agent_val', 'spec_key': 'spec_val', 'source': 'run', 'run_key': 'run_val'}
+        )
         assert result.all_messages() == snapshot(
             [
                 ModelRequest(
@@ -1676,6 +2285,7 @@ from-spec\
                     parts=[TextPart(content='ok')],
                     usage=RequestUsage(input_tokens=51, output_tokens=1),
                     model_name='function:model_fn:',
+                    model_id='function:function:model_fn:',
                     timestamp=IsDatetime(),
                     run_id=IsStr(),
                     conversation_id=IsStr(),
@@ -1752,6 +2362,7 @@ class TestGetModelHook:
                     parts=[TextPart(content='success (no tool calls)')],
                     usage=RequestUsage(input_tokens=51, output_tokens=4),
                     model_name='test',
+                    model_id='test',
                     timestamp=IsDatetime(),
                     provider_name='test',
                     run_id=IsStr(),
@@ -2848,6 +3459,7 @@ class TestGetWrapperToolsetHook:
                     parts=[TextPart(content="tools: ['cap_my_tool']")],
                     usage=RequestUsage(input_tokens=51, output_tokens=2),
                     model_name='function:model_fn:',
+                    model_id='function:function:model_fn:',
                     timestamp=IsDatetime(),
                     run_id=IsStr(),
                     conversation_id=IsStr(),
@@ -2946,6 +3558,7 @@ class TestGetWrapperToolsetHook:
                     parts=[TextPart(content="tools: ['my_tool']")],
                     usage=RequestUsage(input_tokens=51, output_tokens=2),
                     model_name='function:model_fn:',
+                    model_id='function:function:model_fn:',
                     timestamp=IsDatetime(),
                     run_id=IsStr(),
                     conversation_id=IsStr(),
@@ -2992,6 +3605,7 @@ class TestGetWrapperToolsetHook:
                     parts=[TextPart(content="tools: ['a_b_tool']")],
                     usage=RequestUsage(input_tokens=51, output_tokens=2),
                     model_name='function:model_fn:',
+                    model_id='function:function:model_fn:',
                     timestamp=IsDatetime(),
                     run_id=IsStr(),
                     conversation_id=IsStr(),
@@ -3038,6 +3652,7 @@ class TestGetWrapperToolsetHook:
                     parts=[TextPart(content="tools: ['runtime_my_tool']")],
                     usage=RequestUsage(input_tokens=51, output_tokens=2),
                     model_name='function:model_fn:',
+                    model_id='function:function:model_fn:',
                     timestamp=IsDatetime(),
                     run_id=IsStr(),
                     conversation_id=IsStr(),
@@ -3086,6 +3701,7 @@ class TestGetWrapperToolsetHook:
                     parts=[TextPart(content="tools: ['cap_my_tool'], descs: ['[prepared] Original.']")],
                     usage=RequestUsage(input_tokens=51, output_tokens=6),
                     model_name='function:model_fn:',
+                    model_id='function:function:model_fn:',
                     timestamp=IsDatetime(),
                     run_id=IsStr(),
                     conversation_id=IsStr(),

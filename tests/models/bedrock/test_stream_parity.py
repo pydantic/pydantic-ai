@@ -45,19 +45,34 @@ pytestmark = [
 _TESTS_DIR = Path(__file__).parents[2]
 
 
-def _recorded_streams() -> dict[str, HttpInteraction]:
+def _has_stream(path: Path) -> bool:
+    return b'/converse-stream' in path.read_bytes()
+
+
+def _recorded_streams(path: Path) -> dict[str, HttpInteraction]:
     streams: dict[str, HttpInteraction] = {}
-    for path in sorted(_TESTS_DIR.rglob('*.yaml')):
-        if '/converse-stream' not in path.read_text():
-            continue
-        # cassetter reads both its own format and the vcrpy one older cassettes were recorded in.
-        cassette = Cassette(path, record_mode=RecordMode.NONE)
-        cassette.load()
-        for index, interaction in enumerate(cassette.interactions):
-            # An error response has no stream to compare.
-            if interaction.request.uri.endswith('/converse-stream') and interaction.response.status == 200:
-                streams[f'{path.relative_to(_TESTS_DIR)}#{index}'] = interaction
+    # cassetter reads both its own format and the vcrpy one older cassettes were recorded in.
+    cassette = Cassette(path, record_mode=RecordMode.NONE)
+    cassette.load()
+    for index, interaction in enumerate(cassette.interactions):
+        # An error response has no stream to compare.
+        if interaction.request.uri.endswith('/converse-stream') and interaction.response.status == 200:
+            streams[f'{path.relative_to(_TESTS_DIR)}#{index}'] = interaction
     return streams
+
+
+# Every pytest-xdist worker of every job collects this module, so only the cassettes named for Bedrock are read.
+_BEDROCK_CASSETTES = (
+    [
+        path
+        for path in sorted(_TESTS_DIR.rglob('*.yaml'))
+        if 'bedrock' in str(path.relative_to(_TESTS_DIR)) and _has_stream(path)
+    ]
+    if imports_successful()
+    else []
+)
+# A cassette that holds only error responses has no stream to compare, so it gets no case.
+_STREAM_CASSETTES = [path for path in _BEDROCK_CASSETTES if _recorded_streams(path)]
 
 
 class _RecordedBody:
@@ -101,10 +116,11 @@ def replay() -> Iterator[_Replay]:
     client.close()
 
 
-def _fold(events: list[dict[str, Any]]) -> dict[str, Any]:
+def _fold(events: list[dict[str, Any]], *, keeps_whitespace_blocks: bool) -> dict[str, Any]:  # noqa: C901
     """Fold `ConverseStream` events into the `Converse` response they stream."""
     blocks: dict[int, dict[str, Any]] = {}
     tool_inputs: dict[int, str] = {}
+    citations: dict[int, list[dict[str, Any]]] = {}
     response: dict[str, Any] = {}
     for event in events:
         if start := event.get('contentBlockStart'):
@@ -119,6 +135,8 @@ def _fold(events: list[dict[str, Any]]) -> dict[str, Any]:
             block = blocks.setdefault(index, {})
             if 'text' in delta:
                 block['text'] = block.get('text', '') + delta['text']
+            if 'citation' in delta:
+                citations.setdefault(index, []).append(delta['citation'])
             if 'toolUse' in delta:
                 tool_inputs[index] += delta['toolUse'].get('input', '')
             if 'toolResult' in delta:
@@ -138,15 +156,27 @@ def _fold(events: list[dict[str, Any]]) -> dict[str, Any]:
             response |= {key: metadata[key] for key in ('usage', 'metrics', 'trace') if key in metadata}
     for index, tool_input in tool_inputs.items():
         blocks[index]['toolUse']['input'] = json.loads(tool_input) if tool_input else {}
+    # `Converse` returns a cited text block as `citationsContent`, holding the text and its citations.
+    for index, block_citations in citations.items():
+        text = blocks[index].pop('text', '')
+        blocks[index]['citationsContent'] = {'content': [{'text': text}], 'citations': block_citations}
     # `Converse` leaves out the whitespace-only text blocks that `ConverseStream` sends, like Qwen3's `''` and `'\n\n'`
-    # (live-verified on Qwen3 models; see `test_bedrock_qwen_stream_whitespace_text_blocks`).
-    content = [block for _, block in sorted(blocks.items()) if 'text' not in block or block['text'].strip()]
+    # (live-verified on Qwen3 models; see `test_bedrock_qwen_stream_whitespace_text_blocks`). It keeps Claude's: the
+    # `' '` between two cited blocks comes back from `Converse` too (recorded in `test_citations.py` before Claude
+    # requests were streamed).
+    content = [
+        block
+        for _, block in sorted(blocks.items())
+        if keeps_whitespace_blocks or 'text' not in block or block['text'].strip()
+    ]
     return {'output': {'message': {'role': 'assistant', 'content': content}}, **response}
 
 
 def _comparable(response: ModelResponse) -> dict[str, Any]:
     fields = {field.name: getattr(response, field.name) for field in dataclasses.fields(response)}
-    del fields['timestamp']
+    # Measured per request, so the streamed and complete requests differ.
+    for name in ('timestamp', 'request_timestamp', 'duration'):
+        del fields[name]
     # A return part stamps the time it was built.
     fields['parts'] = [
         {'type': type(part).__name__, **dataclasses.asdict(part), 'timestamp': None} | _comparable_args(part)
@@ -170,7 +200,10 @@ async def _streamed_and_complete(
     def recorded_response() -> dict[str, Any]:
         output = replay.client.converse_stream(modelId=model_name, messages=[])
         # The request ID comes from the HTTP headers, which a stream and a complete response share.
-        return _fold([dict(event) for event in output['stream']]) | {'ResponseMetadata': output['ResponseMetadata']}
+        events = [dict(event) for event in output['stream']]
+        return _fold(events, keeps_whitespace_blocks='anthropic' in model_name) | {
+            'ResponseMetadata': output['ResponseMetadata']
+        }
 
     response = cast('ConverseResponseTypeDef', await anyio.to_thread.run_sync(recorded_response))
     complete = await model._process_response(response)  # pyright: ignore[reportPrivateUsage]
@@ -181,13 +214,18 @@ async def _streamed_and_complete(
     return _comparable(streamed.get()), _comparable(complete)
 
 
-async def test_recorded_streams_match_the_complete_response(replay: _Replay) -> None:
-    streams = _recorded_streams()
+def test_stream_cassettes_are_found() -> None:
     # Guards against a cassette format change silently leaving nothing to compare.
-    assert len(streams) > 10
+    assert sum(len(_recorded_streams(path)) for path in _STREAM_CASSETTES) > 10
+    # The one test that scans every cassette, so that a Bedrock stream recorded under a path that does not name
+    # Bedrock cannot go uncompared.
+    assert [path for path in sorted(_TESTS_DIR.rglob('*.yaml')) if _has_stream(path)] == _BEDROCK_CASSETTES
 
+
+@pytest.mark.parametrize('path', _STREAM_CASSETTES, ids=lambda path: str(path.relative_to(_TESTS_DIR)))
+async def test_recorded_streams_match_the_complete_response(path: Path, replay: _Replay) -> None:
     streamed: dict[str, dict[str, Any]] = {}
     complete: dict[str, dict[str, Any]] = {}
-    for name, interaction in streams.items():
+    for name, interaction in _recorded_streams(path).items():
         streamed[name], complete[name] = await _streamed_and_complete(interaction, replay)
     assert streamed == complete

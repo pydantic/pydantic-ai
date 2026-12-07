@@ -6,18 +6,19 @@ from abc import ABC, abstractmethod
 from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, Mapping
 from contextlib import asynccontextmanager, contextmanager, suppress
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Literal, Self, cast, get_type_hints
+from typing import TYPE_CHECKING, Any, Literal, Required, Self, cast, get_type_hints
 
 import anyio
 from pydantic import ConfigDict, TypeAdapter, ValidationError, with_config
-from pydantic.errors import PydanticUserError
 from temporalio import activity, workflow
 from temporalio.common import RetryPolicy
 from temporalio.exceptions import ActivityError, ApplicationError
-from temporalio.workflow import ActivityConfig
-from typing_extensions import TypedDict
+from temporalio.workflow import ActivityConfig, ChildWorkflowConfig
+from typing_extensions import TypedDict, TypeIs
 
 from pydantic_ai import AbstractToolset, FunctionToolset, ToolsetTool, WrapperToolset
+from pydantic_ai.durable_exec._engine_support import revalidate_function_args
+from pydantic_ai.durable_exec._non_retryable import NON_RETRYABLE_ERRORS, is_non_retryable as _shared_is_non_retryable
 from pydantic_ai.durable_exec._toolset import (
     CallToolResult,
     DurableToolsetBase,
@@ -25,16 +26,11 @@ from pydantic_ai.durable_exec._toolset import (
     unwrap_tool_call_result,
     wrap_tool_call_result,
 )
-from pydantic_ai.exceptions import FallbackExceptionGroup, UnexpectedModelBehavior, UserError
+from pydantic_ai.exceptions import FallbackExceptionGroup, UserError
 from pydantic_ai.tools import AgentDepsT, RunContext, ToolDefinition
 from pydantic_ai.toolsets._dynamic import DynamicToolset
-from pydantic_ai.workspaces import (
-    WorkspaceOutputLimitError,
-    WorkspaceReadOnlyError,
-    WorkspaceTimeoutError,
-    WorkspaceUnavailableError,
-)
 
+from ._model_errors import retry_policy_type, shortest_next_retry_delay
 from ._run_context import TemporalRunContext
 
 if TYPE_CHECKING:
@@ -163,27 +159,84 @@ both this guard and the non-retryable entry below. The core-stamped name has no 
 """
 
 
+def is_non_retryable(
+    error: BaseException,
+    non_retryable_model_errors: tuple[type[Exception], ...] = (),
+    retry_policy: RetryPolicy | None = None,
+    policy_type: Callable[[BaseException], str] = retry_policy_type,
+) -> bool:
+    """Whether a retry can't fix `error` on Temporal.
+
+    That's an error the shared [`is_non_retryable`][pydantic_ai.durable_exec.is_non_retryable] counts, one of
+    `non_retryable_model_errors`, or an error whose `policy_type`, the type its `ApplicationError` would report on its
+    own, `retry_policy` names in its `non_retryable_error_types`. A `FallbackExceptionGroup` from a `FallbackModel`
+    whose models all failed counts only when every error in it does, so a chain that ran into rate limits or outages is
+    still retried, and one whose errors the retry policy names on their own isn't.
+    """
+    if isinstance(error, FallbackExceptionGroup):
+        return all(
+            is_non_retryable(member, non_retryable_model_errors, retry_policy, policy_type)
+            for member in error.exceptions
+        )
+    if _shared_is_non_retryable(error) or isinstance(error, non_retryable_model_errors):
+        return True
+    return retry_policy is not None and policy_type(error) in (retry_policy.non_retryable_error_types or ())
+
+
 def with_non_retryable_errors(retry_policy: RetryPolicy | None) -> RetryPolicy:
-    """Return a copy of `retry_policy` with the framework's non-retryable errors ensured."""
+    """Return a copy of `retry_policy` with the framework's non-retryable errors ensured.
+
+    The policy names each class, and `non_retryable_subclasses_as_application_errors` covers their subclasses.
+    """
     retry_policy = copy.copy(retry_policy) if retry_policy else RetryPolicy()
     existing = retry_policy.non_retryable_error_types or []
     additional = [
-        UserError.__name__,
-        PydanticUserError.__name__,
-        UnexpectedModelBehavior.__name__,
-        FallbackExceptionGroup.__name__,
-        # A retry cannot fix a workspace timeout, output flood, read-only refusal, or lost environment;
-        # restarting a command could repeat its already-completed side effects.
-        WorkspaceTimeoutError.__name__,
-        WorkspaceOutputLimitError.__name__,
-        WorkspaceReadOnlyError.__name__,
-        WorkspaceUnavailableError.__name__,
+        *(error_type.__name__ for error_type in NON_RETRYABLE_ERRORS),
         # An over-limit payload is deterministic, so Temporal's default unlimited retries would resend the
         # same oversized result forever and hang the workflow instead of ever surfacing an error (#7110).
         *PAYLOAD_SIZE_ERROR_TYPES,
     ]
     retry_policy.non_retryable_error_types = [*existing, *(name for name in additional if name not in existing)]
     return retry_policy
+
+
+@contextmanager
+def non_retryable_subclasses_as_application_errors(
+    non_retryable_model_errors: tuple[type[Exception], ...] = (),
+) -> Generator[None]:
+    """Raise a subclass of one of `NON_RETRYABLE_ERRORS` as a non-retryable `ApplicationError`.
+
+    A retry policy's `non_retryable_error_types` matches the exact name of the error's class, so naming
+    `UnexpectedModelBehavior` doesn't cover `ContentFilterError`, and naming `UserError` doesn't cover an
+    application's own subclass of it. The `ApplicationError` keeps the error's class name and message, which is
+    what Temporal reports for an exception it converts, and has the error as its cause. An error of a listed class
+    itself is raised unchanged, as the policy already names it.
+
+    A `FallbackExceptionGroup` is raised as a non-retryable `ApplicationError` when every error in it is
+    non-retryable, counting `non_retryable_model_errors` and the activity's retry policy. Otherwise the retry policy
+    retries it: when every retryable error in it is a model error whose provider asked for a wait with `retry_after`,
+    as a retryable `ApplicationError` whose `next_retry_delay` is the shortest of those waits, the earliest some model
+    in the chain should accept a request, and unchanged otherwise.
+    """
+    try:
+        yield
+    except NON_RETRYABLE_ERRORS as error:
+        if type(error) in NON_RETRYABLE_ERRORS:
+            raise
+        raise ApplicationError(str(error), type=type(error).__name__, non_retryable=True) from error
+    except FallbackExceptionGroup as error:
+        retry_policy = activity.info().retry_policy if activity.in_activity() else None
+        if is_non_retryable(error, non_retryable_model_errors, retry_policy):
+            raise ApplicationError(str(error), type=type(error).__name__, non_retryable=True) from error
+        retryable = [
+            member
+            for member in error.exceptions
+            if not is_non_retryable(member, non_retryable_model_errors, retry_policy)
+        ]
+        next_retry_delay = shortest_next_retry_delay(retryable)
+        if next_retry_delay is None:
+            raise
+        raise ApplicationError(str(error), type=type(error).__name__, next_retry_delay=next_retry_delay) from error
 
 
 @contextmanager
@@ -290,6 +343,35 @@ def validate_activity_config(config: ActivityConfig, source: str) -> ActivityCon
         raise UserError(f'Invalid Temporal `ActivityConfig` in {source}: {e}') from e
 
 
+_ValidatedChildWorkflowConfig = with_config(ConfigDict(extra='forbid', arbitrary_types_allowed=True))(
+    TypedDict(
+        '_ValidatedChildWorkflowConfig',
+        get_type_hints(ChildWorkflowConfig, include_extras=True),  # pyright: ignore[reportArgumentType]
+        total=ChildWorkflowConfig.__total__,
+    )
+)
+_child_workflow_config_adapter = cast('TypeAdapter[ChildWorkflowConfig]', TypeAdapter(_ValidatedChildWorkflowConfig))
+
+
+class ChildWorkflowOperationConfig(TypedDict, total=False):
+    """Select a child workflow for a tool-call operation."""
+
+    child_workflow: Required[ChildWorkflowConfig]
+
+
+def is_child_workflow_metadata(value: object) -> TypeIs[ChildWorkflowOperationConfig]:
+    """Whether a tool's `'temporal'` metadata value selects a child workflow."""
+    return isinstance(value, dict) and 'child_workflow' in value
+
+
+def validate_child_workflow_config(config: ChildWorkflowConfig, source: str) -> ChildWorkflowConfig:
+    """Return `config` validated into Temporal's own types, or raise a `UserError`."""
+    try:
+        return _child_workflow_config_adapter.validate_python(config)
+    except ValidationError as e:
+        raise UserError(f'Invalid Temporal `ChildWorkflowConfig` in {source}: {e}') from e
+
+
 def resolve_tool_activity_config(
     tool: ToolsetTool[Any] | None,
     tool_name: str,
@@ -297,8 +379,8 @@ def resolve_tool_activity_config(
 ) -> ActivityConfig | Literal[False]:
     """Resolve per-tool Temporal activity config.
 
-    Reads `tool.tool_def.metadata['temporal']` first, then falls back to the explicit
-    `tool_activity_config` dict keyed by tool name. Returns an `ActivityConfig` dict
+    Reads `tool.tool_def.metadata['temporal']` first, then `tool.tool_def.durable`, then falls back to the
+    explicit `tool_activity_config` dict keyed by tool name. Returns an `ActivityConfig` dict
     (possibly empty), or `False` to skip activity wrapping.
 
     The config is validated back into Temporal's own types: a `DynamicToolset`'s tools are
@@ -339,13 +421,13 @@ def toolset_temporal_activities(toolset: AbstractToolset[Any]) -> list[Callable[
 
 
 async def call_tool_in_activity(
-    toolset: AbstractToolset[AgentDepsT],
+    toolset: FunctionToolset[AgentDepsT],
     name: str,
     tool_args: dict[str, Any],
     ctx: RunContext[AgentDepsT],
     tool: ToolsetTool[AgentDepsT],
 ) -> CallToolResult:
-    args = tool.args_validator.validate_python(tool_args)
+    args = revalidate_function_args(toolset, tool, tool_args)
     return await wrap_tool_call_result(toolset.call_tool(name, args, ctx, tool))
 
 

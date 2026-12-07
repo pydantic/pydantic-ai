@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import re
 import subprocess
@@ -45,12 +46,20 @@ BenchmarkJob = TypedDict('BenchmarkJob', {'needs': str, 'if': str})
 ConditionalJob = TypedDict('ConditionalJob', {'if': str})
 
 
+class DependentJob(TypedDict, total=False):
+    needs: str | list[str]
+
+
 WORKFLOW_ADAPTER: TypeAdapter[Workflow] = TypeAdapter(Workflow)
 CLASSIFIER_JOB_ADAPTER: TypeAdapter[ClassifierJob] = TypeAdapter(ClassifierJob)
 CHECK_JOB_ADAPTER: TypeAdapter[CheckJob] = TypeAdapter(CheckJob)
 JOB_STEPS_ADAPTER: TypeAdapter[JobSteps] = TypeAdapter(JobSteps)
 BENCHMARK_JOB_ADAPTER: TypeAdapter[BenchmarkJob] = TypeAdapter(BenchmarkJob)
 CONDITIONAL_JOB_ADAPTER: TypeAdapter[ConditionalJob] = TypeAdapter(ConditionalJob)
+DEPENDENT_JOB_ADAPTER: TypeAdapter[DependentJob] = TypeAdapter(DependentJob)
+JOB_ADAPTER: TypeAdapter[dict[str, object]] = TypeAdapter(dict[str, object])
+SERVICES_ADAPTER: TypeAdapter[dict[str, dict[str, object]]] = TypeAdapter(dict[str, dict[str, object]])
+STRING_ADAPTER: TypeAdapter[str] = TypeAdapter(str)
 
 
 def _workflow(path: Path = WORKFLOW) -> Workflow:
@@ -67,6 +76,7 @@ def _classify(
     total: int | str | None = None,
     count_api_failure: bool = False,
     files_api_failure: bool = False,
+    status: str = 'modified',
 ) -> dict[str, str]:
     workflow = _workflow(workflow_path)
     classify_job = CLASSIFIER_JOB_ADAPTER.validate_python(workflow['jobs']['classify'])
@@ -95,7 +105,10 @@ fi
     runner_temp = tmp_path / 'runner-temp'
     runner_temp.mkdir()
     output = tmp_path / 'github-output'
-    files = '\n'.join(f'{new}\t{old}' for new, old in changed_files)
+    files = '\n'.join(
+        f'{new}\t{old}\t{status}' if workflow_path == BENCHMARK_WORKFLOW else f'{new}\t{old}'
+        for new, old in changed_files
+    )
     env = {
         **os.environ,
         'PATH': f'{tmp_path}:{os.environ["PATH"]}',
@@ -129,6 +142,10 @@ fi
         ([('pydantic_ai_slim/README.md', '')], {'content_only': 'true', 'docs_changed': 'true'}),
         ([('src/pydantic_ai_harness/README.md', '')], {'content_only': 'true', 'docs_changed': 'true'}),
         ([('.agents/skills/review/SKILL.md', '')], {'content_only': 'true', 'docs_changed': 'false'}),
+        (
+            [('pydantic_ai_slim/pydantic_ai/.agents/skills/building-pydantic-ai-agents/references/TOOLS.md', '')],
+            {'content_only': 'true', 'docs_changed': 'true'},
+        ),
         ([('.macroscope/ignore.md', '')], {'content_only': 'false', 'docs_changed': 'false'}),
         ([('.macroscope/correctness/review-discipline.md', '')], {'content_only': 'false', 'docs_changed': 'false'}),
         ([('.macroscope/AGENTS.md', '')], {'content_only': 'false', 'docs_changed': 'false'}),
@@ -140,7 +157,7 @@ fi
         ([('.github/workflows/AGENTS.md', '')], {'content_only': 'false', 'docs_changed': 'false'}),
         ([('.github/ISSUE_TEMPLATE/bug.md', '')], {'content_only': 'false', 'docs_changed': 'false'}),
         ([('.github/ISSUE_TEMPLATE/bug.yaml', '')], {'content_only': 'false', 'docs_changed': 'false'}),
-        ([('src/pydantic_clai2/AGENTS.md', '')], {'content_only': 'true', 'docs_changed': 'false'}),
+        ([('src/pydantic_ai_pax/AGENTS.md', '')], {'content_only': 'true', 'docs_changed': 'false'}),
         (
             [('docs/agents.md', ''), ('.agents/skills/review/SKILL.md', '')],
             {'content_only': 'true', 'docs_changed': 'true'},
@@ -232,6 +249,7 @@ def test_incomplete_pr_file_list_defaults_to_full_ci(
         'docs_changed': 'false',
         'clai2_only': 'false',
         'clai2_changed': 'true',
+        'clai2_web_changed': 'true',
         'harness_only': 'false',
         'pyright_changed': 'true',
     }
@@ -245,6 +263,7 @@ def test_non_pr_events_keep_full_ci_defaults(tmp_path: Path):
         'docs_changed': 'false',
         'clai2_only': 'false',
         'clai2_changed': 'true',
+        'clai2_web_changed': 'true',
         'harness_only': 'false',
         'pyright_changed': 'true',
     }
@@ -253,12 +272,16 @@ def test_non_pr_events_keep_full_ci_defaults(tmp_path: Path):
 @pytest.mark.parametrize(
     ('changed_files', 'clai2_changed'),
     [
-        ([('src/pydantic_clai2/pydantic_clai2/ui/prompt/image_input.py', '')], 'true'),
-        ([('tests/clai2/test_image_input.py', '')], 'true'),
+        ([('src/pydantic_ai_pax/pydantic_ai_pax/ui/prompt/image_input.py', '')], 'true'),
+        ([('tests/pax/test_image_input.py', '')], 'true'),
         ([('.github/workflows/ci.yml', '')], 'true'),
+        ([('.github/actions/setup-uv/action.yml', '')], 'true'),
+        ([('.github/workflows/pax-web.yml', '')], 'false'),
+        ([('.github/scripts/test_ci_content_classifier.py', '')], 'false'),
+        ([('.github/scripts/test_agentic_workflow_guard.py', '')], 'false'),
         ([('src/pydantic_ai_harness/pydantic_ai_harness/media/__init__.py', '')], 'false'),
         ([('docs/agent.md', '')], 'false'),
-        ([('src/code.py', 'src/pydantic_clai2/pydantic_clai2/code.py')], 'true'),
+        ([('src/code.py', 'src/pydantic_ai_pax/pydantic_ai_pax/code.py')], 'true'),
     ],
 )
 def test_clai2_clipboard_runs_only_for_clai2_changes(
@@ -269,6 +292,30 @@ def test_clai2_clipboard_runs_only_for_clai2_changes(
     assert outputs['clai2_changed'] == clai2_changed
 
 
+@pytest.mark.parametrize(
+    ('changed_files', 'expected'),
+    [
+        ([('src/pydantic_ai_pax/web-ui/src/App.tsx', '')], 'true'),
+        ([('tests/pax/browser/test_web_browser.py', '')], 'true'),
+        ([('.github/workflows/ci.yml', '')], 'true'),
+        ([('.github/workflows/pax-web.yml', '')], 'true'),
+        ([('.github/actions/build-pax-web-ui/action.yml', '')], 'true'),
+        ([('.github/actions/setup-uv/action.yml', '')], 'true'),
+        ([('pyproject.toml', '')], 'true'),
+        ([('uv.lock', '')], 'true'),
+        ([('.github/scripts/test_ci_content_classifier.py', '')], 'false'),
+        ([('docs/agent.md', '')], 'false'),
+        ([('src/renamed.py', '.github/workflows/pax-web.yml')], 'true'),
+    ],
+)
+def test_clai2_web_runs_for_its_workflow_and_dependencies(
+    tmp_path: Path, changed_files: list[tuple[str, str]], expected: str
+):
+    outputs = _classify(tmp_path, changed_files)
+
+    assert outputs['clai2_web_changed'] == expected
+
+
 HARNESS_SOURCE = 'src/pydantic_ai_harness/pydantic_ai_harness/media/__init__.py'
 
 
@@ -277,15 +324,15 @@ HARNESS_SOURCE = 'src/pydantic_ai_harness/pydantic_ai_harness/media/__init__.py'
     [
         ([(HARNESS_SOURCE, '')], 'true'),
         ([('tests/harness/media/test_media.py', '')], 'true'),
-        ([(HARNESS_SOURCE, ''), ('tests/clai2/test_image_input.py', '')], 'true'),
+        ([(HARNESS_SOURCE, ''), ('tests/pax/test_image_input.py', '')], 'true'),
         ([(HARNESS_SOURCE, ''), ('docs/harness/media.md', '')], 'true'),
         ([(HARNESS_SOURCE, ''), ('src/pydantic_ai_harness/README.md', '')], 'true'),
         ([(HARNESS_SOURCE, ''), ('docs/agent.md', ''), ('AGENTS.md', '')], 'true'),
-        ([('src/pydantic_clai2/pydantic_clai2/code.py', ''), ('README.md', '')], 'true'),
+        ([('src/pydantic_ai_pax/pydantic_ai_pax/code.py', ''), ('README.md', '')], 'true'),
         ([('src/pydantic_ai_harness/pydantic_ai_harness/new.py', HARNESS_SOURCE)], 'true'),
         # The narrower tiers win.
         ([('docs/harness/media.md', '')], 'false'),
-        ([('src/pydantic_clai2/pydantic_clai2/code.py', '')], 'false'),
+        ([('src/pydantic_ai_pax/pydantic_ai_pax/code.py', '')], 'false'),
         # Anything outside the two packages and content reaches the rest of the workspace.
         ([(HARNESS_SOURCE, ''), ('pydantic_ai_slim/pydantic_ai/agent/__init__.py', '')], 'false'),
         ([(HARNESS_SOURCE, ''), ('uv.lock', '')], 'false'),
@@ -310,15 +357,17 @@ def test_harness_only_tier(tmp_path: Path, changed_files: list[tuple[str, str]],
 def test_harness_only_tier_skips_only_jobs_outside_the_harness():
     jobs = _workflow()['jobs']
     harness_skip = "needs.classify.outputs.harness_only != 'true'"
-    for name in ('mypy', 'test-temporal-latest', 'test-examples', 'test-fastmcp-4'):
+    for name in ('mypy', 'test-temporal-latest', 'test-examples'):
         assert harness_skip in CONDITIONAL_JOB_ADAPTER.validate_python(jobs[name])['if']
     for name in (
         'quality',
+        'complexity',
         'docs-assets',
         'test',
         'test-all-extras',
         'test-durable-exec',
         'test-lowest-versions',
+        'test-fastmcp-3',
         'test-harness-browser-use',
         'coverage',
     ):
@@ -351,6 +400,39 @@ def test_agent_data_uses_content_only_route(tmp_path: Path, changed_files: list[
 @pytest.mark.parametrize(
     ('filename', 'expected'),
     [
+        ('pydantic_ai_slim/pydantic_ai/models/openai.py', 'false'),
+        ('pydantic_ai_slim/pydantic_ai/models/anthropic.py', 'false'),
+        ('pydantic_ai_slim/pydantic_ai/models/concurrency.py', 'true'),
+        ('pydantic_ai_slim/pydantic_ai/providers/openai.py', 'false'),
+        ('pydantic_ai_slim/pydantic_ai/providers/__init__.py', 'true'),
+        ('pydantic_ai_slim/pydantic_ai/capabilities/tool_search.py', 'true'),
+        ('pydantic_ai_slim/pydantic_ai/profiles/openai.py', 'false'),
+        ('pydantic_ai_slim/pydantic_ai/profiles/decision.py', 'true'),
+        ('pydantic_ai_slim/pydantic_ai/durable_exec/_operation.py', 'true'),
+        ('pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_agent.py', 'false'),
+        ('pydantic_ai_slim/pydantic_ai/embeddings/test.py', 'true'),
+        ('pydantic_ai_slim/pydantic_ai/embeddings/openai.py', 'false'),
+        ('pydantic_ai_slim/pydantic_ai/images/test.py', 'true'),
+        ('pydantic_ai_slim/pydantic_ai/images/openai.py', 'false'),
+        ('pydantic_ai_slim/pydantic_ai/workspaces/conformance.py', 'false'),
+        ('pydantic_ai_slim/pydantic_ai/workspaces/local.py', 'true'),
+        ('pydantic_ai_slim/pydantic_ai/ui/__init__.py', 'false'),
+        ('pydantic_ai_slim/pydantic_ai/realtime/__init__.py', 'false'),
+        ('pydantic_ai_slim/pydantic_ai/common_tools/webfetch.py', 'false'),
+        ('pydantic_ai_slim/pydantic_ai/_ssrf.py', 'false'),
+        ('pydantic_ai_slim/pydantic_ai/retries.py', 'false'),
+        ('pydantic_ai_slim/pydantic_ai/new_module.py', 'true'),
+        ('pydantic_evals/pydantic_evals/evaluators/llm_as_a_judge.py', 'false'),
+        ('pydantic_evals/pydantic_evals/generation.py', 'false'),
+        ('pydantic_evals/pydantic_evals/online_capability.py', 'false'),
+        ('pydantic_evals/pydantic_evals/_online.py', 'false'),
+        ('pydantic_evals/pydantic_evals/_otel_emit.py', 'false'),
+        ('pydantic_evals/pydantic_evals/online.py', 'false'),
+        ('tests/models/conftest.py', 'false'),
+        ('tests/cassette_utils.py', 'true'),
+        ('tests/cassette_hooks.py', 'true'),
+        ('tests/benchmarks/data/input.json', 'true'),
+        ('examples/pydantic_ai_examples/weather_agent.py', 'false'),
         ('pydantic_ai_slim/pydantic_ai/agent/__init__.py', 'true'),
         ('pydantic_graph/pydantic_graph/graph.py', 'true'),
         ('pydantic_evals/pydantic_evals/evaluators/common.py', 'true'),
@@ -360,27 +442,27 @@ def test_agent_data_uses_content_only_route(tmp_path: Path, changed_files: list[
         ('tests/__init__.py', 'true'),
         ('tests/cost_guards.py', 'true'),
         ('tests/_inline_snapshot.py', 'true'),
-        ('tests/data/input.json', 'true'),
-        ('tests/test_tools.py', 'true'),
+        ('tests/data/input.json', 'false'),
+        ('tests/test_tools.py', 'false'),
         ('pyproject.toml', 'true'),
         ('pydantic_ai_slim/pyproject.toml', 'true'),
         ('src/pydantic_ai_harness/pyproject.toml', 'true'),
-        ('src/pydantic_clai2/pyproject.toml', 'true'),
+        ('src/pydantic_ai_pax/pyproject.toml', 'true'),
         ('clai/pyproject.toml', 'true'),
         ('uv.lock', 'true'),
         ('uv.toml', 'true'),
         ('.python-version', 'true'),
         ('requirements-dev.txt', 'true'),
         ('src/pydantic_ai_harness/requirements.in', 'true'),
-        ('src/pydantic_clai2/web-ui/package-lock.json', 'true'),
-        ('src/pydantic_clai2/web-ui/package.json', 'true'),
+        ('src/pydantic_ai_pax/web-ui/package-lock.json', 'false'),
+        ('src/pydantic_ai_pax/web-ui/package.json', 'false'),
         ('src/pydantic_ai_harness/uv.lock', 'true'),
         ('src/pydantic_ai_harness/setup.cfg', 'true'),
         ('tests/harness/pytest.ini', 'true'),
         ('pytest.ini', 'true'),
         ('.github/workflows/benchmark.yml', 'true'),
         ('.github/scripts/test_ci_content_classifier.py', 'true'),
-        ('Makefile', 'true'),
+        ('Makefile', 'false'),
         ('codspeed.yml', 'true'),
         ('unknown/input.json', 'true'),
         ('src/new_package/module.py', 'true'),
@@ -396,17 +478,18 @@ def test_agent_data_uses_content_only_route(tmp_path: Path, changed_files: list[
         ('examples/README.md', 'false'),
         ('examples/guide.mdc', 'false'),
         ('pydantic_ai_slim/README.md', 'false'),
+        ('pydantic_ai_slim/pydantic_ai/README.md', 'false'),
         ('pydantic_evals/pydantic_evals/README.md', 'false'),
         ('pydantic_graph/README.md', 'false'),
         ('agent_docs/index.md', 'false'),
         ('.agents/skills/review/SKILL.md', 'false'),
         ('.agents/data/catalog.tsv', 'false'),
         ('.claude/skills/review/SKILL.md', 'false'),
-        ('src/pydantic_ai_harness/pydantic_ai_harness/filesystem/_capability.py', 'false'),
+        ('src/pydantic_ai_harness/pydantic_ai_harness/file_system/_capability.py', 'false'),
         ('tests/harness/repo_context/fixtures/AGENTS.md', 'false'),
         ('tests/harness/conftest.py', 'false'),
-        ('src/pydantic_clai2/pydantic_clai2/_app.py', 'false'),
-        ('tests/clai2/test_app.py', 'false'),
+        ('src/pydantic_ai_pax/pydantic_ai_pax/app.py', 'false'),
+        ('tests/pax/test_app.py', 'false'),
         ('clai/clai/__init__.py', 'false'),
         ('tests/clai/test_cli.py', 'false'),
     ],
@@ -423,9 +506,13 @@ def test_benchmark_classifier_uses_benchmark_inputs(tmp_path: Path, filename: st
         ([('docs/new.md', 'pydantic_ai_slim/pydantic_ai/old.py')], 'true'),
         ([('pydantic_ai_slim/pydantic_ai/new.py', 'docs/old.md')], 'true'),
         ([('src/pydantic_ai_harness/new.py', 'pydantic_evals/pydantic_evals/old.py')], 'true'),
-        ([('pydantic_graph/pydantic_graph/new.py', 'src/pydantic_clai2/old.py')], 'true'),
+        ([('pydantic_graph/pydantic_graph/new.py', 'src/pydantic_ai_pax/old.py')], 'true'),
+        ([('docs/new.md', 'pydantic_ai_slim/pydantic_ai/models/function.py')], 'true'),
+        ([('docs/new.md', 'pydantic_ai_slim/pydantic_ai/providers/openai.py')], 'false'),
+        ([('tests/new.py', 'tests/test_tools.py')], 'false'),
+        ([('tests/new|name.py', 'tests/conftest.py')], 'true'),
         ([('docs/new.md', 'docs/old.md')], 'false'),
-        ([('src/pydantic_clai2/new.py', 'src/pydantic_ai_harness/old.py')], 'false'),
+        ([('src/pydantic_ai_pax/new.py', 'src/pydantic_ai_harness/old.py')], 'false'),
         ([('docs/guide.md', ''), ('tests/conftest.py', '')], 'true'),
     ],
 )
@@ -441,8 +528,8 @@ def test_benchmark_classifier_skips_filesystem_documentation_pr(tmp_path: Path):
     changed_files = [
         ('THREAT_MODEL.md', ''),
         ('docs/harness/filesystem.md', ''),
-        ('src/pydantic_ai_harness/pydantic_ai_harness/filesystem/README.md', ''),
-        ('src/pydantic_ai_harness/pydantic_ai_harness/filesystem/_capability.py', ''),
+        ('src/pydantic_ai_harness/pydantic_ai_harness/file_system/README.md', ''),
+        ('src/pydantic_ai_harness/pydantic_ai_harness/file_system/_capability.py', ''),
     ]
     outputs = _classify(tmp_path, changed_files, workflow_path=BENCHMARK_WORKFLOW)
 
@@ -487,6 +574,50 @@ def test_benchmark_non_pr_events_keep_full_run_defaults(tmp_path: Path, event_na
     assert outputs == {'run_benchmarks': 'true'}
 
 
+@pytest.mark.parametrize(
+    ('status', 'expected'),
+    [
+        pytest.param('added', 'true', id='added'),
+        pytest.param('copied', 'true', id='copied'),
+        pytest.param('renamed', 'true', id='renamed'),
+        pytest.param('', 'true', id='empty-status'),
+        pytest.param('unexpected', 'true', id='unexpected-status'),
+        pytest.param('removed', 'false', id='removed'),
+    ],
+)
+def test_benchmark_classifier_keeps_new_source_and_unknown_status_conservative(
+    tmp_path: Path, status: str, expected: str
+):
+    outputs = _classify(
+        tmp_path,
+        [('pydantic_ai_slim/pydantic_ai/providers/new.py', '')],
+        workflow_path=BENCHMARK_WORKFLOW,
+        status=status,
+    )
+    assert outputs == {'run_benchmarks': expected}
+
+
+@pytest.mark.parametrize(
+    ('filename', 'previous_filename', 'expected'),
+    [
+        ('tests/benchmarks/README.md', '', 'false'),
+        ('tests/benchmarks/AGENTS.md', '', 'false'),
+        ('tests/benchmarks/data/prompt.md', '', 'true'),
+        ('tests/benchmarks/README.md', 'tests/benchmarks/data/prompt.md', 'true'),
+        ('tests/benchmarks/data/prompt.md', 'tests/benchmarks/README.md', 'true'),
+    ],
+)
+def test_benchmark_classifier_distinguishes_documentation_from_markdown_workloads(
+    tmp_path: Path, filename: str, previous_filename: str, expected: str
+):
+    assert _classify(
+        tmp_path,
+        [(filename, previous_filename)],
+        workflow_path=BENCHMARK_WORKFLOW,
+        status='renamed' if previous_filename else 'modified',
+    ) == {'run_benchmarks': expected}
+
+
 def test_benchmark_job_is_gated_on_the_classifier_output():
     benchmark = BENCHMARK_JOB_ADAPTER.validate_python(_workflow(BENCHMARK_WORKFLOW)['jobs']['benchmarks'])
 
@@ -515,19 +646,20 @@ def test_python_test_jobs_use_content_only_output():
         'test-lowest-versions',
         'test-temporal-latest',
         'test-examples',
-        'test-fastmcp-4',
+        'test-fastmcp-3',
         'test-harness-browser-use',
-        'test-clai2-clipboard',
+        'test-pax-clipboard',
         'coverage',
     ):
         job = CONDITIONAL_JOB_ADAPTER.validate_python(jobs[name])
         assert "needs.classify.outputs.content_only != 'true'" in job['if']
 
-    quality = CONDITIONAL_JOB_ADAPTER.validate_python(jobs['quality'])
-    assert quality['if'] == "needs.classify.outputs.content_only != 'true'"
+    for name in ('quality', 'complexity'):
+        job = CONDITIONAL_JOB_ADAPTER.validate_python(jobs[name])
+        assert job['if'] == "needs.classify.outputs.content_only != 'true'"
 
 
-def test_docs_checks_cover_harness_readmes():
+def test_docs_only_job_runs_docs_and_skill_example_tests():
     docs_job = JOB_STEPS_ADAPTER.validate_python(_workflow()['jobs']['docs-only'])
     snippet_steps = [step for step in docs_job['steps'] if step.get('name') == 'Test documentation snippets']
     assert len(snippet_steps) == 1
@@ -541,6 +673,8 @@ def test_docs_checks_cover_harness_readmes():
         'tests/harness/test_docs_parity.py',
         'tests/harness/test_doc_snippets.py',
         'tests/harness/test_workspace_quickstarts.py',
+        # A change to only the core skill's Markdown runs this job, not `test`.
+        'tests/test_skill_examples.py',
     ):
         assert test_path in command
 
@@ -567,18 +701,23 @@ def test_aggregate_requires_the_selected_lightweight_job():
 
     assert 'content-checks' in docs_skips
     assert 'docs-only' not in docs_skips
-    assert {'docs-only', 'docs-assets'} <= content_skips
+    assert {'docs-only', 'docs-assets', 'test-pax-web'} <= content_skips
     assert 'content-checks' not in content_skips
     assert {'docs-only', 'content-checks'} <= clai2_skips
     assert {'docs-only', 'content-checks'} <= tag_skips
     assert {'docs-only', 'content-checks'} <= default_skips
-    assert 'test-clai2-clipboard' in check['needs']
-    assert 'test-clai2-clipboard' not in clai2_skips
-    assert 'test-clai2-clipboard' in tag_skips
+    assert 'test-pax-web' in default_skips
+    assert 'test-pax-clipboard' in check['needs']
+    assert 'test-pax-web' in check['needs']
+    assert 'test-pax-clipboard' not in clai2_skips
+    assert 'test-pax-web' not in clai2_skips
+    assert 'test-pax-clipboard' in tag_skips
     assert harness_skips - harness_docs_skips == {'docs-only'}
     assert harness_docs_skips <= harness_skips
+    assert {'test-pax-web'} <= harness_skips
     for job in (
         'quality',
+        'complexity',
         'docs-assets',
         'test',
         'test-all-extras',
@@ -591,8 +730,124 @@ def test_aggregate_requires_the_selected_lightweight_job():
     assert harness_skips <= set(check['needs'])
 
 
-def test_clai2_clipboard_job_is_gated_on_the_classifier_output():
-    job = CONDITIONAL_JOB_ADAPTER.validate_python(_workflow()['jobs']['test-clai2-clipboard'])
+def test_latest_versions_canary_runs_on_tags_without_gating_any_job():
+    jobs = _workflow()['jobs']
+    canary = CONDITIONAL_JOB_ADAPTER.validate_python(jobs['latest-versions-canary'])
+    assert canary['if'] == "startsWith(github.ref, 'refs/tags/')"
+    for name, job in jobs.items():
+        needs = DEPENDENT_JOB_ADAPTER.validate_python(job).get('needs', [])
+        assert 'latest-versions-canary' not in ([needs] if isinstance(needs, str) else needs), name
+
+
+def test_only_tag_jobs_of_ci_run_setup_uv_without_the_retry():
+    direct = {
+        (path.name, name)
+        for path in (WORKFLOW, WORKFLOW.with_name('pax-web.yml'))
+        for name, job in _workflow(path)['jobs'].items()
+        if 'astral-sh/setup-uv@' in json.dumps(job)
+    }
+    assert direct == {('ci.yml', 'release-build'), ('ci.yml', 'gh-aw-engine-pin')}
+
+
+def _services(job: object) -> dict[str, dict[str, object]]:
+    return SERVICES_ADAPTER.validate_python(JOB_ADAPTER.validate_python(job).get('services', {}))
+
+
+def test_ci_service_images_are_pinned_by_digest():
+    for name, job in _workflow()['jobs'].items():
+        for service in _services(job).values():
+            image = STRING_ADAPTER.validate_python(service['image'])
+            assert re.fullmatch(r'[^\s@]+:[^\s@]+@sha256:[0-9a-f]{64}', image), name
+
+
+def test_merge_group_cancels_the_run_once_a_job_check_needs_fails():
+    """Each job `check` needs, directly or not, has a companion that cancels a merge group's run once it fails.
+
+    `check` runs `if: always()`, so it then reports the failure at once instead of after the slowest job. A failed
+    job's dependents end skipped, which their companions don't act on, so the jobs they need get one too.
+    """
+    jobs = _workflow()['jobs']
+    needed: set[str] = set()
+    pending = list(CHECK_JOB_ADAPTER.validate_python(jobs['check'])['needs'])
+    while pending:
+        name = pending.pop()
+        if name not in needed:
+            needed.add(name)
+            needs = DEPENDENT_JOB_ADAPTER.validate_python(jobs[name]).get('needs', [])
+            pending.extend([needs] if isinstance(needs, str) else needs)
+    # `classify` gates every job, so its failure skips the rest at once.
+    needed.discard('classify')
+    companions = {name for name in jobs if name.startswith('cancel-after-')}
+    assert companions == {f'cancel-after-{name}' for name in needed}
+    for name in sorted(needed):
+        companion = JOB_ADAPTER.validate_python(jobs[f'cancel-after-{name}'])
+        assert companion['needs'] == name
+        assert companion['if'] == (
+            f"${{{{ !cancelled() && github.event_name == 'merge_group' && "
+            f"(needs.{name}.result == 'failure' || needs.{name}.result == 'cancelled') }}}}"
+        )
+        # It runs no repository code, so it alone holds `actions: write`.
+        assert companion['permissions'] == {'actions': 'write'}
+        assert JOB_STEPS_ADAPTER.validate_python(companion)['steps'] == [
+            {
+                'name': 'Cancel the merge group run',
+                'env': {'GH_TOKEN': '${{ github.token }}'},
+                'run': 'gh run cancel "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY"',
+            }
+        ]
+
+
+def test_live_service_images_daily_runs_the_ci_jobs_on_their_floating_tags():
+    ci_jobs = _workflow()['jobs']
+    daily_jobs = _workflow(WORKFLOW.with_name('live-service-images-daily.yml'))['jobs']
+    tested = set(daily_jobs) - {'report'}
+    assert tested == {name for name, job in ci_jobs.items() if _services(job)}
+
+    for name in tested:
+        ci = JOB_ADAPTER.validate_python(ci_jobs[name])
+        daily = JOB_ADAPTER.validate_python(daily_jobs[name])
+        # Every pinned reference to the image, the Redis cluster step's included, moves to the floating tag.
+        expected = json.dumps({key: ci[key] for key in ('timeout-minutes', 'services', 'env', 'steps')})
+        for service, config in _services(ci).items():
+            pinned = STRING_ADAPTER.validate_python(config['image'])
+            floating = STRING_ADAPTER.validate_python(_services(daily)[service]['image'])
+            assert '@' not in floating, name
+            assert pinned.startswith(floating.rpartition(':')[0] + ':'), name
+            expected = expected.replace(pinned, floating)
+        # The daily job's first step records the digest the floating tag resolved to.
+        steps = TypeAdapter(list[object]).validate_python(daily['steps'])
+        actual = {key: daily[key] for key in ('timeout-minutes', 'services', 'env')} | {'steps': steps[1:]}
+        assert actual == json.loads(expected), name
+
+
+def test_pax_clipboard_job_is_gated_on_the_classifier_output():
+    job = CONDITIONAL_JOB_ADAPTER.validate_python(_workflow()['jobs']['test-pax-clipboard'])
 
     assert "needs.classify.outputs.clai2_changed == 'true'" in job['if']
     assert "github.ref_type != 'tag'" in job['if']
+
+
+def test_pax_web_workflow_is_gated_on_the_classifier_output():
+    job = CONDITIONAL_JOB_ADAPTER.validate_python(_workflow()['jobs']['test-pax-web'])
+
+    assert job['if'] == (
+        "needs.classify.outputs.content_only != 'true' && needs.classify.outputs.clai2_web_changed == 'true'"
+    )
+
+
+def test_pax_bleeding_validates_the_published_commit():
+    bleeding = _workflow(WORKFLOW.with_name('pax-bleeding.yml'))
+    jobs = bleeding['jobs']
+    validate = TypeAdapter(dict[str, object]).validate_python(jobs['validate'])
+    publish = TypeAdapter(dict[str, object]).validate_python(jobs['publish'])
+    assert validate['uses'] == './.github/workflows/pax-web.yml'
+    assert publish['needs'] == 'validate'
+    for workflow, job in (
+        (bleeding, 'publish'),
+        (_workflow(WORKFLOW.with_name('pax-web.yml')), 'web-ui'),
+    ):
+        steps = JOB_STEPS_ADAPTER.validate_python(workflow['jobs'][job])['steps']
+        checkout = steps[0]
+        assert str(checkout['uses']).startswith('actions/checkout@')
+        options = TypeAdapter(dict[str, object]).validate_python(checkout['with'])
+        assert options['ref'] == '${{ github.sha }}'

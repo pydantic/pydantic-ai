@@ -20,13 +20,14 @@ import pytest
 from pydantic import BaseModel, TypeAdapter
 
 from pydantic_ai import _agent_graph
-from pydantic_ai._enqueue import PendingMessage, PendingMessagePriority, PendingMessageQueue
+from pydantic_ai._enqueue import EnqueueGuard, PendingMessage, PendingMessagePriority, PendingMessageQueue
 from pydantic_ai._run_context import RunContext
 from pydantic_ai.agent import Agent
 from pydantic_ai.capabilities import (
     ProcessHistory,
     ToolSearch,
     WrapModelRequestHandler,
+    on_event,
 )
 from pydantic_ai.capabilities.abstract import (
     AbstractCapability,
@@ -35,13 +36,17 @@ from pydantic_ai.capabilities.abstract import (
     NodeResult,
 )
 from pydantic_ai.exceptions import (
+    ApprovalRequired,
     ModelRetry,
     UserError,
 )
 from pydantic_ai.messages import (
     AgentStreamEvent,
+    CapabilityEvent,
+    DataCapabilityPart,
     EnqueuedMessagesEvent,
     ImageUrl,
+    InstructionCapabilityPart,
     InstructionPart,
     ModelMessage,
     ModelMessagesTypeAdapter,
@@ -49,6 +54,7 @@ from pydantic_ai.messages import (
     ModelRequestPart,
     ModelResponse,
     ModelResponseStreamEvent,
+    OperatorSource,
     PartStartEvent,
     RetryFeedbackPart,
     RetryInfo,
@@ -65,13 +71,17 @@ from pydantic_ai.models import (
 )
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
+from pydantic_ai.output import PendingModelResponse
 from pydantic_ai.result import AgentStream
 from pydantic_ai.run import AgentRunResult, AgentRunResultEvent
+from pydantic_ai.tools import DeferredToolRequests
 from pydantic_ai.usage import RequestUsage, RunUsage
 from pydantic_graph import End
+from tests.function_model_prefix import INSTRUCTIONS_CHANGE_MID_RUN
+from tests.models.conftest import json_objects
 
 from ._inline_snapshot import snapshot
-from .conftest import IsDatetime, IsStr, iter_message_parts, try_import
+from .conftest import IsDatetime, IsSameStr, IsStr, RequestCapture, iter_message_parts, try_import
 
 with try_import() as anthropic_imports_successful:
     from pydantic_ai.models.anthropic import AnthropicModel
@@ -80,6 +90,9 @@ with try_import() as anthropic_imports_successful:
 _SEARCH_TOOLS_NAME = ToolSearch.function_tool_name
 
 pytestmark = []
+
+
+_ENQUEUED_REQUEST_INSTRUCTIONS = 'an enqueued `ModelRequest` carries instructions of its own'
 
 
 # ===== Pending Message Queue Tests =====
@@ -227,6 +240,7 @@ async def test_enqueue_asap_message_from_tool():
                 parts=[ToolCallPart(tool_name='inject_msg', args='{}', tool_call_id=IsStr())],
                 usage=RequestUsage(input_tokens=10, output_tokens=5),
                 model_name='function:model_fn:',
+                model_id='function:function:model_fn:',
                 timestamp=IsDatetime(),
                 run_id=IsStr(),
                 conversation_id=IsStr(),
@@ -249,6 +263,7 @@ async def test_enqueue_asap_message_from_tool():
                 parts=[TextPart(content='done')],
                 usage=RequestUsage(input_tokens=10, output_tokens=5),
                 model_name='function:model_fn:',
+                model_id='function:function:model_fn:',
                 timestamp=IsDatetime(),
                 run_id=IsStr(),
                 conversation_id=IsStr(),
@@ -720,6 +735,7 @@ async def test_enqueue_when_idle_message_prevents_end():
                 parts=[ToolCallPart(tool_name='inject_follow_up', args='{}', tool_call_id=IsStr())],
                 usage=RequestUsage(input_tokens=10, output_tokens=5),
                 model_name='function:model_fn:',
+                model_id='function:function:model_fn:',
                 timestamp=IsDatetime(),
                 run_id=IsStr(),
                 conversation_id=IsStr(),
@@ -741,6 +757,7 @@ async def test_enqueue_when_idle_message_prevents_end():
                 parts=[TextPart(content='premature end')],
                 usage=RequestUsage(input_tokens=10, output_tokens=5),
                 model_name='function:model_fn:',
+                model_id='function:function:model_fn:',
                 timestamp=IsDatetime(),
                 run_id=IsStr(),
                 conversation_id=IsStr(),
@@ -755,6 +772,7 @@ async def test_enqueue_when_idle_message_prevents_end():
                 parts=[TextPart(content='final answer after follow-up')],
                 usage=RequestUsage(input_tokens=10, output_tokens=5),
                 model_name='function:model_fn:',
+                model_id='function:function:model_fn:',
                 timestamp=IsDatetime(),
                 run_id=IsStr(),
                 conversation_id=IsStr(),
@@ -823,6 +841,7 @@ async def test_enqueue_when_idle_redirects_after_output_tool_end():
                 parts=[ToolCallPart(tool_name='inject_follow_up', args='{}', tool_call_id=IsStr())],
                 usage=RequestUsage(input_tokens=10, output_tokens=5),
                 model_name='function:model_fn:',
+                model_id='function:function:model_fn:',
                 timestamp=IsDatetime(),
                 run_id=IsStr(),
                 conversation_id=IsStr(),
@@ -843,13 +862,12 @@ async def test_enqueue_when_idle_redirects_after_output_tool_end():
             ModelResponse(
                 parts=[
                     ToolCallPart(
-                        tool_name='final_result',
-                        args='{"value": 1}',
-                        tool_call_id=IsStr(),
+                        tool_name='final_result', args='{"value": 1}', tool_call_id=IsStr(), tool_kind='output'
                     )
                 ],
                 usage=RequestUsage(input_tokens=10, output_tokens=5),
                 model_name='function:model_fn:',
+                model_id='function:function:model_fn:',
                 timestamp=IsDatetime(),
                 run_id=IsStr(),
                 conversation_id=IsStr(),
@@ -860,6 +878,7 @@ async def test_enqueue_when_idle_redirects_after_output_tool_end():
                         tool_name='final_result',
                         content='Final result processed.',
                         tool_call_id=IsStr(),
+                        tool_kind='output',
                         timestamp=IsDatetime(),
                     )
                 ],
@@ -876,13 +895,12 @@ async def test_enqueue_when_idle_redirects_after_output_tool_end():
             ModelResponse(
                 parts=[
                     ToolCallPart(
-                        tool_name='final_result',
-                        args='{"value": 2}',
-                        tool_call_id=IsStr(),
+                        tool_name='final_result', args='{"value": 2}', tool_call_id=IsStr(), tool_kind='output'
                     )
                 ],
                 usage=RequestUsage(input_tokens=10, output_tokens=5),
                 model_name='function:model_fn:',
+                model_id='function:function:model_fn:',
                 timestamp=IsDatetime(),
                 run_id=IsStr(),
                 conversation_id=IsStr(),
@@ -893,6 +911,7 @@ async def test_enqueue_when_idle_redirects_after_output_tool_end():
                         tool_name='final_result',
                         content='Final result processed.',
                         tool_call_id=IsStr(),
+                        tool_kind='output',
                         timestamp=IsDatetime(),
                     )
                 ],
@@ -942,6 +961,7 @@ async def test_enqueue_from_agent_run():
                 parts=[TextPart(content='response 1')],
                 usage=RequestUsage(input_tokens=10, output_tokens=5),
                 model_name='function:model_fn:',
+                model_id='function:function:model_fn:',
                 timestamp=IsDatetime(),
                 run_id=IsStr(),
                 conversation_id=IsStr(),
@@ -956,6 +976,7 @@ async def test_enqueue_from_agent_run():
                 parts=[TextPart(content='response 2')],
                 usage=RequestUsage(input_tokens=10, output_tokens=5),
                 model_name='function:model_fn:',
+                model_id='function:function:model_fn:',
                 timestamp=IsDatetime(),
                 run_id=IsStr(),
                 conversation_id=IsStr(),
@@ -1031,6 +1052,7 @@ async def test_pending_messages_accessible_on_run_context():
                 parts=[ToolCallPart(tool_name='check_queue', args='{}', tool_call_id=IsStr())],
                 usage=RequestUsage(input_tokens=10, output_tokens=5),
                 model_name='function:model_fn:',
+                model_id='function:function:model_fn:',
                 timestamp=IsDatetime(),
                 run_id=IsStr(),
                 conversation_id=IsStr(),
@@ -1053,6 +1075,7 @@ async def test_pending_messages_accessible_on_run_context():
                 parts=[TextPart(content='done')],
                 usage=RequestUsage(input_tokens=10, output_tokens=5),
                 model_name='function:model_fn:',
+                model_id='function:function:model_fn:',
                 timestamp=IsDatetime(),
                 run_id=IsStr(),
                 conversation_id=IsStr(),
@@ -1156,6 +1179,7 @@ async def test_enqueue_accepts_multimodal_user_content():
     assert len(injected) == 1
 
 
+@pytest.mark.moves_cache_prefix(reason=_ENQUEUED_REQUEST_INSTRUCTIONS)
 async def test_enqueue_accepts_model_request_passthrough():
     """A full `ModelRequest` is enqueued verbatim, preserving `instructions`/`metadata`.
 
@@ -1291,6 +1315,7 @@ async def test_enqueue_parts_style_calls_keep_their_own_parts():
     ]
 
 
+@pytest.mark.moves_cache_prefix(reason=_ENQUEUED_REQUEST_INSTRUCTIONS)
 async def test_enqueue_passthrough_stays_separate_from_parts_style():
     """A passthrough `ModelRequest` stays its own message, and nothing enqueued after it moves ahead of it.
 
@@ -1481,7 +1506,7 @@ async def test_parallel_tool_enqueues_reach_anthropic(allow_model_requests: None
     It requires every tool result to lead the message answering the calls, and in history each call's
     content sits between the results.
     """
-    model = AnthropicModel('claude-haiku-4-5', provider=AnthropicProvider(api_key=anthropic_api_key))
+    model = AnthropicModel('claude-haiku-5-5', provider=AnthropicProvider(api_key=anthropic_api_key))
     agent = Agent(model)
 
     @agent.tool
@@ -1498,7 +1523,7 @@ async def test_parallel_tool_enqueues_reach_anthropic(allow_model_requests: None
         ['ToolReturnPart', 'UserPromptPart', 'ToolReturnPart', 'UserPromptPart']
     )
     assert result.output == snapshot(
-        'Thank you for that clarification. Both weather readings are from backup stations—Paris is sunny (via backup station) and London is sunny (via backup station). Since both cities are reporting sunny conditions from their respective backup weather stations, the summary remains the same: Both Paris and London are experiencing sunny weather according to their backup station readings.'
+        'Both Paris and London are reported as sunny, but both readings came from backup weather stations, so they may be less reliable than primary-station data.'
     )
 
 
@@ -1601,6 +1626,7 @@ async def test_tool_call_content_delivered_in_two_drains_keeps_enqueue_order():
         ]
 
 
+@pytest.mark.moves_cache_prefix(reason=INSTRUCTIONS_CHANGE_MID_RUN)
 async def test_request_with_tool_call_content_records_what_was_sent():
     """The request tool-call content went into is the step's request: what's recorded on it lands in history.
 
@@ -1864,6 +1890,7 @@ async def test_enqueue_interleaved_response_and_request():
                 parts=[ToolCallPart(tool_name='inject_exchange', args='{}', tool_call_id=IsStr())],
                 usage=RequestUsage(input_tokens=10, output_tokens=5),
                 model_name='function:model_fn:',
+                model_id='function:function:model_fn:',
                 timestamp=IsDatetime(),
                 run_id=IsStr(),
                 conversation_id=IsStr(),
@@ -1885,6 +1912,7 @@ async def test_enqueue_interleaved_response_and_request():
                 parts=[TextPart(content='done')],
                 usage=RequestUsage(input_tokens=10, output_tokens=5),
                 model_name='function:model_fn:',
+                model_id='function:function:model_fn:',
                 timestamp=IsDatetime(),
                 run_id=IsStr(),
                 conversation_id=IsStr(),
@@ -1906,6 +1934,7 @@ async def test_enqueue_interleaved_response_and_request():
                 parts=[TextPart(content='done')],
                 usage=RequestUsage(input_tokens=10, output_tokens=5),
                 model_name='function:model_fn:',
+                model_id='function:function:model_fn:',
                 timestamp=IsDatetime(),
                 run_id=IsStr(),
                 conversation_id=IsStr(),
@@ -2040,17 +2069,20 @@ async def test_enqueue_asap_with_rich_message_history_tail():
                     UserPromptPart(content='follow-up question', timestamp=IsDatetime()),
                 ],
                 timestamp=IsDatetime(),
+                run_id=(run_id := IsSameStr()),
+                conversation_id=IsStr(),
             ),
             ModelRequest(
                 parts=[UserPromptPart(content='injected after rich tail', timestamp=IsDatetime())],
                 timestamp=IsDatetime(),
-                run_id=IsStr(),
+                run_id=run_id,
                 conversation_id=IsStr(),
             ),
             ModelResponse(
                 parts=[TextPart(content='done')],
                 usage=RequestUsage(input_tokens=10, output_tokens=5),
                 model_name='function:model_fn:',
+                model_id='function:function:model_fn:',
                 timestamp=IsDatetime(),
                 run_id=IsStr(),
                 conversation_id=IsStr(),
@@ -2145,6 +2177,7 @@ async def test_enqueue_asap_drains_at_end_if_arrived_during_final_step():
                 parts=[TextPart(content='would-have-ended')],
                 usage=RequestUsage(input_tokens=10, output_tokens=5),
                 model_name='function:model_fn:',
+                model_id='function:function:model_fn:',
                 timestamp=IsDatetime(),
                 run_id=IsStr(),
                 conversation_id=IsStr(),
@@ -2159,12 +2192,603 @@ async def test_enqueue_asap_drains_at_end_if_arrived_during_final_step():
                 parts=[TextPart(content='final after late asap')],
                 usage=RequestUsage(input_tokens=10, output_tokens=5),
                 model_name='function:model_fn:',
+                model_id='function:function:model_fn:',
                 timestamp=IsDatetime(),
                 run_id=IsStr(),
                 conversation_id=IsStr(),
             ),
         ]
     )
+
+
+async def test_enqueue_at_deferred_tool_pause_is_recorded_without_another_model_request():
+    """Content left in the queue when a run pauses for deferred tools goes into the history and the pause stands.
+
+    A redirect would give the model a turn while the deferred call is unanswered.
+    """
+    call_count = 0
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        nonlocal call_count
+        call_count += 1
+        return ModelResponse(parts=[ToolCallPart(tool_name='lookup'), ToolCallPart(tool_name='gated')])
+
+    @dataclass
+    class LateContentCap(AbstractCapability[Any]):
+        async def after_model_request(
+            self,
+            ctx: RunContext[Any],
+            *,
+            request_context: ModelRequestContext,
+            response: ModelResponse,
+        ) -> ModelResponse:
+            ctx.enqueue('late content')
+            return response
+
+    agent = Agent(FunctionModel(model_fn), output_type=[str, DeferredToolRequests], capabilities=[LateContentCap()])
+
+    @agent.tool_plain
+    def lookup() -> str:
+        return 'found'
+
+    @agent.tool_plain(requires_approval=True)
+    def gated() -> str:
+        # Never approved in this test.
+        return 'approved'  # pragma: no cover
+
+    result = await agent.run('Hello')
+
+    assert isinstance(result.output, DeferredToolRequests)
+    assert call_count == 1
+    assert result.all_messages()[-1] == snapshot(
+        ModelRequest(
+            parts=[UserPromptPart(content='late content', timestamp=IsDatetime())],
+            timestamp=IsDatetime(),
+            run_id=IsStr(),
+            conversation_id=IsStr(),
+            metadata={'__pydantic_ai__': {'deferred_pause': True}},
+        )
+    )
+
+
+@pytest.mark.parametrize('priority', ['asap', 'when_idle'])
+@pytest.mark.parametrize('case', ['all_calls_deferred', 'queued_response'])
+async def test_enqueue_at_deferred_tool_pause_keeps_the_pause(case: str, priority: PendingMessagePriority):
+    """Queued content never turns a deferred-tool pause into another model request (#7537).
+
+    After a step whose calls all deferred, a queued request is recorded after the paused response. A queued
+    `ModelResponse` would read as the paused response, so it stays queued and readable instead.
+    """
+    call_count = 0
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        nonlocal call_count
+        call_count += 1
+        calls = [ToolCallPart(tool_name='gated')]
+        if case == 'queued_response':
+            calls.insert(0, ToolCallPart(tool_name='lookup'))
+        return ModelResponse(parts=calls)
+
+    @dataclass
+    class LateContentCap(AbstractCapability[object]):
+        async def after_model_request(
+            self,
+            ctx: RunContext[object],
+            *,
+            request_context: ModelRequestContext,
+            response: ModelResponse,
+        ) -> ModelResponse:
+            if case == 'queued_response':
+                ctx.enqueue(
+                    ModelResponse(parts=[TextPart(content='synthetic turn')]), 'late content', priority=priority
+                )
+            else:
+                ctx.enqueue('late content', priority=priority)
+            return response
+
+    agent = Agent(FunctionModel(model_fn), output_type=[str, DeferredToolRequests], capabilities=[LateContentCap()])
+
+    @agent.tool_plain
+    def lookup() -> str:
+        return 'found'
+
+    @agent.tool_plain(requires_approval=True)
+    def gated() -> str:
+        # Never approved in this test.
+        return 'approved'  # pragma: no cover
+
+    async with agent.iter('Hello') as run:
+        async for _ in run:
+            pass
+        with pytest.raises(UserError, match='the agent run has ended'):
+            run.enqueue('after the pause')
+
+    assert run.result is not None
+    assert isinstance(run.result.output, DeferredToolRequests)
+    assert call_count == 1
+    queued = [message for pending in run.pending_messages for message in pending.messages]
+    if case == 'queued_response':
+        assert run.result.all_messages() == snapshot(
+            [
+                ModelRequest(
+                    parts=[UserPromptPart(content='Hello', timestamp=IsDatetime())],
+                    timestamp=IsDatetime(),
+                    run_id=IsStr(),
+                    conversation_id=IsStr(),
+                ),
+                ModelResponse(
+                    parts=[
+                        ToolCallPart(tool_name='lookup', tool_call_id=IsStr()),
+                        ToolCallPart(tool_name='gated', tool_call_id=IsStr()),
+                    ],
+                    usage=RequestUsage(input_tokens=51, output_tokens=4),
+                    model_name='function:model_fn:',
+                    model_id='function:function:model_fn:',
+                    timestamp=IsDatetime(),
+                    run_id=IsStr(),
+                    conversation_id=IsStr(),
+                ),
+                ModelRequest(
+                    parts=[
+                        ToolReturnPart(
+                            tool_name='lookup',
+                            content='found',
+                            tool_call_id=IsStr(),
+                            timestamp=IsDatetime(),
+                        )
+                    ],
+                    timestamp=IsDatetime(),
+                    run_id=IsStr(),
+                    conversation_id=IsStr(),
+                    metadata={'__pydantic_ai__': {'deferred_pause': True}},
+                ),
+            ]
+        )
+        assert queued == snapshot(
+            [
+                ModelResponse(parts=[TextPart(content='synthetic turn')], timestamp=IsDatetime()),
+                ModelRequest(parts=[UserPromptPart(content='late content', timestamp=IsDatetime())]),
+            ]
+        )
+    else:
+        assert run.result.all_messages() == snapshot(
+            [
+                ModelRequest(
+                    parts=[UserPromptPart(content='Hello', timestamp=IsDatetime())],
+                    timestamp=IsDatetime(),
+                    run_id=IsStr(),
+                    conversation_id=IsStr(),
+                ),
+                ModelResponse(
+                    parts=[ToolCallPart(tool_name='gated', tool_call_id=IsStr())],
+                    usage=RequestUsage(input_tokens=51, output_tokens=2),
+                    model_name='function:model_fn:',
+                    model_id='function:function:model_fn:',
+                    timestamp=IsDatetime(),
+                    run_id=IsStr(),
+                    conversation_id=IsStr(),
+                ),
+                ModelRequest(
+                    parts=[UserPromptPart(content='late content', timestamp=IsDatetime())],
+                    timestamp=IsDatetime(),
+                    run_id=IsStr(),
+                    conversation_id=IsStr(),
+                    metadata={'__pydantic_ai__': {'deferred_pause': True}},
+                ),
+            ]
+        )
+        assert queued == []
+
+
+@pytest.mark.parametrize('priority', ['asap', 'when_idle'])
+async def test_enqueue_at_pending_model_response_pause_keeps_the_pause(priority: PendingMessagePriority):
+    """Queued content never turns a `PendingModelResponse` pause into another model request (#7537).
+
+    Continuing would abandon the provider's job; the content stays queued and readable instead.
+    """
+    call_count = 0
+
+    class _SuspendingFunctionModel(FunctionModel):
+        def continuation_delay(self, response: ModelResponse) -> float | None:
+            return 1.0 if response.state == 'suspended' else None
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        nonlocal call_count
+        call_count += 1
+        return ModelResponse(parts=[TextPart(content='working')], state='suspended', provider_response_id='job-1')
+
+    @dataclass
+    class LateContentCap(AbstractCapability[object]):
+        async def after_model_request(
+            self,
+            ctx: RunContext[object],
+            *,
+            request_context: ModelRequestContext,
+            response: ModelResponse,
+        ) -> ModelResponse:
+            ctx.enqueue('late content', priority=priority)
+            return response
+
+    agent = Agent(
+        _SuspendingFunctionModel(model_fn),
+        output_type=[str, PendingModelResponse],
+        capabilities=[LateContentCap()],
+    )
+
+    async with agent.iter('Hello') as run:
+        async for _ in run:
+            pass
+        with pytest.raises(UserError, match='the agent run has ended'):
+            run.enqueue('after the pause')
+
+    assert run.result is not None
+    assert isinstance(run.result.output, PendingModelResponse)
+    assert call_count == 1
+    last = run.result.all_messages()[-1]
+    assert isinstance(last, ModelResponse)
+    assert last.state == 'suspended'
+    assert [message for pending in run.pending_messages for message in pending.messages] == [
+        ModelRequest(parts=[UserPromptPart(content='late content', timestamp=IsDatetime())]),
+    ]
+
+
+@pytest.mark.parametrize('source', ['own', 'other_run'])
+async def test_content_recorded_at_a_deferred_pause_keeps_the_pause_on_a_plain_resume(source: str):
+    """Content recorded at a pause is marked as part of it, whichever run ID it carries, so a plain resume pauses again."""
+    call_count = 0
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        nonlocal call_count
+        call_count += 1
+        return ModelResponse(parts=[ToolCallPart(tool_name='gated', tool_call_id='call-gated')])
+
+    agent = Agent(FunctionModel(model_fn), output_type=[str, DeferredToolRequests])
+
+    @agent.tool
+    def gated(ctx: RunContext[object]) -> str:
+        if source == 'own':
+            ctx.enqueue('noted at the pause')
+        else:
+            ctx.enqueue(ModelRequest(parts=[UserPromptPart('a report')], run_id='source-run'))
+        raise ApprovalRequired
+
+    paused = await agent.run('Hello')
+    assert isinstance(paused.output, DeferredToolRequests)
+    recorded = paused.all_messages()[-1]
+    assert isinstance(recorded, ModelRequest)
+    assert recorded.run_id == (paused.run_id if source == 'own' else 'source-run')
+    assert recorded.metadata == {'__pydantic_ai__': {'deferred_pause': True}}
+
+    resumed = await agent.run(message_history=paused.all_messages())
+    assert isinstance(resumed.output, DeferredToolRequests)
+    assert [call.tool_call_id for call in resumed.output.approvals] == ['call-gated']
+    assert call_count == 1
+
+
+@pytest.mark.parametrize('driver', ['run', 'run_with_handler', 'run_stream_events', 'run_stream'])
+async def test_content_recorded_at_a_deferred_pause_is_reported_once_to_listeners_and_streams(driver: str):
+    """Recording content at a pause happens after the step's event stream closed, and its event still gets out.
+
+    A capability that tracks what it queued, such as `SubAgents`, learns it was delivered from the event.
+    """
+
+    @dataclass
+    class Listener(AbstractCapability[object]):
+        seen: list[str]
+
+        @on_event(EnqueuedMessagesEvent)
+        async def delivered(self, ctx: RunContext[object], event: EnqueuedMessagesEvent) -> None:
+            self.seen.append(event.enqueue_id)
+
+    async def stream_fn(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls]:
+        yield {0: DeltaToolCall(name='gated', json_args='{}', tool_call_id='call-gated')}
+
+    listener = Listener(seen=[])
+    agent = Agent(
+        FunctionModel(stream_function=stream_fn), output_type=[str, DeferredToolRequests], capabilities=[listener]
+    )
+    enqueue_ids: list[str | None] = []
+
+    @agent.tool
+    def gated(ctx: RunContext[object]) -> str:
+        enqueue_ids.append(ctx.enqueue('noted at the pause'))
+        raise ApprovalRequired
+
+    streamed: list[str] = []
+
+    async def handler(ctx: RunContext[object], events: AsyncIterable[AgentStreamEvent]) -> None:
+        streamed.extend([event.enqueue_id async for event in events if isinstance(event, EnqueuedMessagesEvent)])
+
+    if driver == 'run':
+        await agent.run('Hello')
+    elif driver == 'run_with_handler':
+        await agent.run('Hello', event_stream_handler=handler)
+    elif driver == 'run_stream_events':
+        async with agent.run_stream_events('Hello') as events:
+            streamed.extend([event.enqueue_id async for event in events if isinstance(event, EnqueuedMessagesEvent)])
+    else:
+        async with agent.run_stream('Hello', event_stream_handler=handler) as result:
+            assert isinstance(await result.get_output(), DeferredToolRequests)
+
+    assert listener.seen == enqueue_ids
+    assert streamed == ([] if driver == 'run' else enqueue_ids)
+
+
+async def test_content_recorded_at_a_deferred_pause_reaches_listeners_when_the_handler_stops_early():
+    """Listeners see every event recorded at a pause before the run's stream handler sees the first.
+
+    `SubAgents` acknowledges a recorded report on its event, so a handler that fails partway must not leave the
+    later reports unacknowledged: they are already in the history, and resuming would queue them again.
+    """
+
+    @dataclass
+    class Listener(AbstractCapability[object]):
+        seen: list[str]
+
+        @on_event(EnqueuedMessagesEvent)
+        async def delivered(self, ctx: RunContext[object], event: EnqueuedMessagesEvent) -> None:
+            self.seen.append(event.enqueue_id)
+
+    async def stream_fn(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls]:
+        yield {0: DeltaToolCall(name='gated', json_args='{}', tool_call_id='call-gated')}
+
+    listener = Listener(seen=[])
+    agent = Agent(
+        FunctionModel(stream_function=stream_fn), output_type=[str, DeferredToolRequests], capabilities=[listener]
+    )
+    enqueue_ids: list[str | None] = []
+
+    @agent.tool
+    def gated(ctx: RunContext[object]) -> str:
+        enqueue_ids.append(ctx.enqueue('first note'))
+        enqueue_ids.append(ctx.enqueue('second note'))
+        raise ApprovalRequired
+
+    class HandlerStopped(Exception):
+        pass
+
+    async def handler(ctx: RunContext[object], events: AsyncIterable[AgentStreamEvent]) -> None:
+        async for event in events:
+            if isinstance(event, EnqueuedMessagesEvent):
+                raise HandlerStopped
+
+    with pytest.raises(HandlerStopped):
+        await agent.run('Hello', event_stream_handler=handler)
+
+    assert len(enqueue_ids) == 2
+    assert listener.seen == enqueue_ids
+
+
+@pytest.mark.parametrize('pauses', [False, True], ids=['ends', 'pauses_with_nothing_queued'])
+async def test_run_that_records_nothing_at_its_end_leaves_events_emitted_after_its_last_stream_buffered(pauses: bool):
+    """Only a pause that recorded queued content delivers the events emitted after the run's last node stream.
+
+    Delivery there exists for that content. An event a capability emits once the final node has finished, at a
+    normal end or a pause with nothing queued, stays buffered, as it always has, instead of reaching the handler
+    in an extra call.
+    """
+
+    @dataclass(kw_only=True)
+    class Finished(CapabilityEvent, namespace='pending_messages_test'):
+        pass
+
+    @dataclass
+    class EmitAtEnd(AbstractCapability[object]):
+        async def after_node_run(
+            self, ctx: RunContext[object], *, node: AgentNode[object], result: NodeResult[object]
+        ) -> NodeResult[object]:
+            if isinstance(result, End):
+                await ctx.emit(Finished())
+            return result
+
+    async def stream_fn(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+        if pauses:
+            yield {0: DeltaToolCall(name='gated', json_args='{}', tool_call_id='call-gated')}
+        else:
+            yield 'done'
+
+    agent = Agent(
+        FunctionModel(stream_function=stream_fn), output_type=[str, DeferredToolRequests], capabilities=[EmitAtEnd()]
+    )
+
+    @agent.tool_plain(requires_approval=True)
+    def gated() -> str:
+        return 'ran'  # pragma: no cover
+
+    seen: list[AgentStreamEvent] = []
+
+    async def handler(ctx: RunContext[object], events: AsyncIterable[AgentStreamEvent]) -> None:
+        seen.extend([event async for event in events])
+
+    result = await agent.run('Hello', event_stream_handler=handler)
+
+    assert isinstance(result.output, DeferredToolRequests) if pauses else result.output == 'done'
+    assert seen
+    assert not any(isinstance(event, Finished) for event in seen)
+
+
+async def test_run_stream_that_ends_normally_keeps_its_messages_as_copied():
+    """Only a deferred pause carries what the run's end adds to the history into the streamed result.
+
+    A capability that appends in `after_node_run` at a normal end stays out of `all_messages()`, as it always has.
+    """
+    late = ModelRequest(parts=[UserPromptPart(content='added after the end')])
+
+    @dataclass
+    class AppendAtEnd(AbstractCapability[object]):
+        async def after_node_run(
+            self, ctx: RunContext[object], *, node: AgentNode[object], result: NodeResult[object]
+        ) -> NodeResult[object]:
+            if isinstance(result, End):
+                ctx.messages.append(late)
+            return result
+
+    agent = Agent(TestModel(), capabilities=[AppendAtEnd()])
+
+    async with agent.run_stream('Hello') as result:
+        assert await result.get_output() == 'success (no tool calls)'
+
+    assert late not in result.all_messages()
+
+
+async def test_content_recorded_when_run_stream_finds_a_deferred_result_reaches_the_handler():
+    """`run_stream()` ends the run itself once the stream finds a deferred result, and the run's last events get out.
+
+    The model streams a call that needs approval, so `run_stream()` runs the step's other calls and ends the run.
+    Content one of them queued is recorded at the pause, and its event reaches the handler as well as listeners.
+    """
+
+    @dataclass
+    class Listener(AbstractCapability[object]):
+        seen: list[str]
+
+        @on_event(EnqueuedMessagesEvent)
+        async def delivered(self, ctx: RunContext[object], event: EnqueuedMessagesEvent) -> None:
+            self.seen.append(event.enqueue_id)
+
+    async def stream_fn(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls]:
+        yield {0: DeltaToolCall(name='note', json_args='{}', tool_call_id='call-note')}
+        yield {1: DeltaToolCall(name='gated', json_args='{}', tool_call_id='call-gated')}
+
+    listener = Listener(seen=[])
+    agent = Agent(
+        FunctionModel(stream_function=stream_fn), output_type=[str, DeferredToolRequests], capabilities=[listener]
+    )
+    enqueue_ids: list[str | None] = []
+
+    @agent.tool
+    def note(ctx: RunContext[object]) -> str:
+        enqueue_ids.append(ctx.enqueue('noted at the pause'))
+        return 'noted'
+
+    @agent.tool_plain(requires_approval=True)
+    def gated() -> str:  # pragma: no cover
+        return 'done'
+
+    streamed: list[str] = []
+
+    async def handler(ctx: RunContext[object], events: AsyncIterable[AgentStreamEvent]) -> None:
+        streamed.extend([event.enqueue_id async for event in events if isinstance(event, EnqueuedMessagesEvent)])
+
+    async with agent.run_stream('Hello', event_stream_handler=handler) as result:
+        assert isinstance(await result.get_output(), DeferredToolRequests)
+
+    assert len(enqueue_ids) == 1
+    assert listener.seen == enqueue_ids
+    assert streamed == enqueue_ids
+    # The streamed result's history carries the recorded content, after the step's results, marked as the pause.
+    assert result.all_messages() == snapshot(
+        [
+            ModelRequest(
+                parts=[UserPromptPart(content='Hello', timestamp=IsDatetime())],
+                timestamp=IsDatetime(),
+                run_id=IsStr(),
+                conversation_id=IsStr(),
+            ),
+            ModelResponse(
+                parts=[
+                    ToolCallPart(tool_name='note', args='{}', tool_call_id='call-note'),
+                    ToolCallPart(tool_name='gated', args='{}', tool_call_id='call-gated'),
+                ],
+                usage=RequestUsage(input_tokens=50, output_tokens=2),
+                model_name='function::stream_fn',
+                model_id='function:function::stream_fn',
+                timestamp=IsDatetime(),
+                run_id=IsStr(),
+                conversation_id=IsStr(),
+            ),
+            ModelRequest(
+                parts=[
+                    ToolReturnPart(tool_name='note', content='noted', tool_call_id='call-note', timestamp=IsDatetime())
+                ],
+                timestamp=IsDatetime(),
+                run_id=IsStr(),
+                conversation_id=IsStr(),
+                metadata={'__pydantic_ai__': {'deferred_pause': True}},
+            ),
+            ModelRequest(
+                parts=[UserPromptPart(content='noted at the pause', timestamp=IsDatetime())],
+                timestamp=IsDatetime(),
+                run_id=IsStr(),
+                conversation_id=IsStr(),
+                metadata={'__pydantic_ai__': {'deferred_pause': True}},
+            ),
+        ]
+    )
+
+
+async def test_interrupted_request_queued_at_a_deferred_pause_stays_queued():
+    """A queued interrupted request would close the paused calls on resume, so it isn't recorded."""
+    interrupted = ModelRequest(parts=[UserPromptPart('half done')], state='interrupted')
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[ToolCallPart(tool_name='gated')])
+
+    agent = Agent(FunctionModel(model_fn), output_type=[str, DeferredToolRequests])
+
+    @agent.tool
+    def gated(ctx: RunContext[object]) -> str:
+        ctx.enqueue(interrupted)
+        raise ApprovalRequired
+
+    async with agent.iter('Hello') as run:
+        async for _ in run:
+            pass
+
+    assert run.result is not None
+    assert isinstance(run.result.output, DeferredToolRequests)
+    assert run.result.all_messages() == snapshot(
+        [
+            ModelRequest(
+                parts=[UserPromptPart(content='Hello', timestamp=IsDatetime())],
+                timestamp=IsDatetime(),
+                run_id=IsStr(),
+                conversation_id=IsStr(),
+            ),
+            ModelResponse(
+                parts=[ToolCallPart(tool_name='gated', tool_call_id=IsStr())],
+                usage=RequestUsage(input_tokens=51, output_tokens=2),
+                model_name='function:model_fn:',
+                model_id='function:function:model_fn:',
+                timestamp=IsDatetime(),
+                run_id=IsStr(),
+                conversation_id=IsStr(),
+            ),
+        ]
+    )
+    assert [message for pending in run.pending_messages for message in pending.messages] == [interrupted]
+
+
+async def test_asap_content_queued_before_resuming_a_suspended_response_waits_for_the_next_request():
+    """Content can't go into the request that resumes a suspended response, so it's delivered in the next one."""
+    received: list[list[ModelMessage]] = []
+
+    class _SuspendingFunctionModel(FunctionModel):
+        def continuation_delay(self, response: ModelResponse) -> float | None:
+            return 0.0 if response.state == 'suspended' else None
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        received.append(messages)
+        if len(received) == 1:
+            return ModelResponse(parts=[TextPart(content='working')], state='suspended', provider_response_id='job-1')
+        return ModelResponse(parts=[TextPart(content='finished')])
+
+    agent = Agent(_SuspendingFunctionModel(model_fn), output_type=[str, PendingModelResponse])
+    paused = await agent.run('Hello')
+    assert isinstance(paused.output, PendingModelResponse)
+
+    async with agent.iter(message_history=paused.all_messages()) as run:
+        run.enqueue('left over', priority='asap')
+        async for _ in run:
+            pass
+
+    assert run.result is not None
+    assert run.result.output == 'finished'
+    *_, completed, delivered, last = run.result.all_messages()
+    assert isinstance(completed, ModelResponse) and completed.state == 'complete'
+    assert isinstance(delivered, ModelRequest)
+    assert [part.content for part in delivered.parts if isinstance(part, UserPromptPart)] == ['left over']
+    assert isinstance(last, ModelResponse)
 
 
 async def test_enqueue_when_idle_drains_after_leftover_asap():
@@ -2301,3 +2925,622 @@ async def test_enqueue_priorities_stay_separate_when_both_drain_at_end_of_run():
     )
     # Each priority bucket got its own ModelRequest (not merged into one).
     assert all(len([p for p in r.parts if isinstance(p, UserPromptPart)]) == 1 for r in drained)
+
+
+async def test_agent_run_dequeue_removes_only_that_message():
+    """`dequeue` removes the named message and keeps the others in order; a second call finds nothing."""
+    agent = Agent(TestModel())
+
+    async with agent.iter('Hello') as agent_run:
+        first = agent_run.enqueue('first', priority='when_idle')
+        second = agent_run.enqueue('second', priority='when_idle')
+        third = agent_run.enqueue('third', priority='when_idle')
+        assert first is not None and second is not None and third is not None
+
+        assert agent_run.dequeue(second) is True
+        assert [pending.enqueue_id for pending in agent_run.pending_messages] == [first, third]
+        assert agent_run.dequeue(second) is False
+        assert agent_run.dequeue('never-queued') is False
+        assert agent_run.set_enqueue_priority(second, 'asap') is False
+
+
+async def test_new_priority_keeps_the_message_in_place():
+    """A promoted message is delivered ahead of `'asap'` messages queued after it, as it keeps its place."""
+    agent = Agent(TestModel())
+
+    async with agent.iter('Hello') as agent_run:
+        promoted = agent_run.enqueue('queued first', priority='when_idle')
+        assert promoted is not None
+        assert agent_run.enqueue('queued second') is not None
+        assert agent_run.set_enqueue_priority(promoted, 'asap') is True
+        async for _ in agent_run:
+            pass
+
+    assert agent_run.result is not None
+    delivered = [
+        part.content
+        for message in agent_run.result.all_messages()
+        for part in message.parts
+        if isinstance(part, UserPromptPart) and part.content != 'Hello'
+    ]
+    assert delivered == ['queued first', 'queued second']
+
+
+async def test_dequeued_message_never_reaches_the_model():
+    """A dequeued `when_idle` message isn't delivered, so it no longer keeps the run from ending."""
+    seen: list[list[ModelMessage]] = []
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        seen.append(list(messages))
+        return ModelResponse(parts=[TextPart(content='done')])
+
+    agent = Agent(FunctionModel(model_fn))
+
+    async with agent.iter('Hello') as agent_run:
+        enqueue_id = agent_run.enqueue('Never mind', priority='when_idle')
+        assert enqueue_id is not None
+        assert agent_run.dequeue(enqueue_id) is True
+        async for _ in agent_run:
+            pass
+
+    assert agent_run.result is not None
+    assert len(seen) == 1
+    assert not any(
+        isinstance(part, UserPromptPart) and part.content == 'Never mind'
+        for message in agent_run.result.all_messages()
+        for part in message.parts
+    )
+
+
+async def test_set_enqueue_priority_promotes_when_idle_message_to_the_next_request():
+    """A `when_idle` message promoted to `'asap'` mid-run goes into the next request, under its original id.
+
+    Left at `when_idle`, it would wait for the run to end and redirect it into a third request.
+    """
+    call_count = 0
+
+    async def stream_fn(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+        nonlocal call_count
+        call_count += 1
+        if call_count == 1:
+            yield {0: DeltaToolCall(name='work', json_args='{}', tool_call_id='call-1')}
+        else:
+            yield 'done'
+
+    agent = Agent(FunctionModel(stream_function=stream_fn))
+
+    @agent.tool_plain
+    def work() -> str:
+        return 'worked'
+
+    events: list[AgentStreamEvent] = []
+    async with agent.iter('Hello') as agent_run:
+        enqueue_id = agent_run.enqueue('Send this now', priority='when_idle')
+        assert enqueue_id is not None
+        promoted = False
+        node = agent_run.next_node
+        while not isinstance(node, End):
+            if Agent.is_call_tools_node(node) and not promoted:
+                # The user pressed "send now" while the agent was working.
+                assert agent_run.set_enqueue_priority(enqueue_id, 'asap') is True
+                promoted = True
+            if Agent.is_model_request_node(node):
+                async with node.stream(agent_run.ctx) as stream:
+                    events.extend([event async for event in stream])
+            node = await agent_run.next(node)
+
+    assert agent_run.result is not None
+    assert call_count == 2
+    messages = agent_run.result.all_messages()
+    assert messages == snapshot(
+        [
+            ModelRequest(
+                parts=[UserPromptPart(content='Hello', timestamp=IsDatetime())],
+                timestamp=IsDatetime(),
+                run_id=IsStr(),
+                conversation_id=IsStr(),
+            ),
+            ModelResponse(
+                parts=[ToolCallPart(tool_name='work', args='{}', tool_call_id='call-1')],
+                usage=RequestUsage(output_tokens=1, input_tokens=50),
+                model_name='function::stream_fn',
+                model_id='function:function::stream_fn',
+                timestamp=IsDatetime(),
+                run_id=IsStr(),
+                conversation_id=IsStr(),
+            ),
+            ModelRequest(
+                parts=[
+                    ToolReturnPart(tool_name='work', content='worked', tool_call_id='call-1', timestamp=IsDatetime())
+                ],
+                timestamp=IsDatetime(),
+                run_id=IsStr(),
+                conversation_id=IsStr(),
+            ),
+            ModelRequest(
+                parts=[UserPromptPart(content='Send this now', timestamp=IsDatetime())],
+                timestamp=IsDatetime(),
+                run_id=IsStr(),
+                conversation_id=IsStr(),
+            ),
+            ModelResponse(
+                parts=[TextPart(content='done')],
+                usage=RequestUsage(output_tokens=1, input_tokens=50),
+                model_name='function::stream_fn',
+                model_id='function:function::stream_fn',
+                timestamp=IsDatetime(),
+                run_id=IsStr(),
+                conversation_id=IsStr(),
+            ),
+        ]
+    )
+    delivered = [event for event in events if isinstance(event, EnqueuedMessagesEvent)]
+    assert [event.enqueue_id for event in delivered] == [enqueue_id]
+
+
+async def test_run_context_dequeue_and_demote_from_a_tool():
+    """From a tool, `ctx.dequeue` drops a message and `ctx.set_enqueue_priority` demotes one.
+
+    Demoted content no longer goes next to the tool's return: it's delivered as its own request when the
+    run would otherwise end, like content enqueued with `when_idle` in the first place.
+    """
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('work', {}, tool_call_id='call-1')])
+        return ModelResponse(parts=[TextPart(content=f'done {len(messages)}')])
+
+    agent = Agent(FunctionModel(model_fn))
+
+    @agent.tool
+    def work(ctx: RunContext[object]) -> str:
+        dropped = ctx.enqueue('dropped')
+        demoted = ctx.enqueue('later, please')
+        assert dropped is not None and demoted is not None
+        assert ctx.dequeue(dropped) is True
+        assert ctx.set_enqueue_priority(demoted, 'when_idle') is True
+        return 'worked'
+
+    result = await agent.run('Hello')
+
+    assert result.all_messages() == snapshot(
+        [
+            ModelRequest(
+                parts=[UserPromptPart(content='Hello', timestamp=IsDatetime())],
+                timestamp=IsDatetime(),
+                run_id=IsStr(),
+                conversation_id=IsStr(),
+            ),
+            ModelResponse(
+                parts=[ToolCallPart(tool_name='work', args={}, tool_call_id='call-1')],
+                usage=RequestUsage(input_tokens=51, output_tokens=2),
+                model_name='function:model_fn:',
+                model_id='function:function:model_fn:',
+                timestamp=IsDatetime(),
+                run_id=IsStr(),
+                conversation_id=IsStr(),
+            ),
+            ModelRequest(
+                parts=[
+                    ToolReturnPart(tool_name='work', content='worked', tool_call_id='call-1', timestamp=IsDatetime())
+                ],
+                timestamp=IsDatetime(),
+                run_id=IsStr(),
+                conversation_id=IsStr(),
+            ),
+            ModelResponse(
+                parts=[TextPart(content='done 3')],
+                usage=RequestUsage(input_tokens=52, output_tokens=4),
+                model_name='function:model_fn:',
+                model_id='function:function:model_fn:',
+                timestamp=IsDatetime(),
+                run_id=IsStr(),
+                conversation_id=IsStr(),
+            ),
+            ModelRequest(
+                parts=[UserPromptPart(content='later, please', timestamp=IsDatetime())],
+                timestamp=IsDatetime(),
+                run_id=IsStr(),
+                conversation_id=IsStr(),
+            ),
+            ModelResponse(
+                parts=[TextPart(content='done 5')],
+                usage=RequestUsage(input_tokens=54, output_tokens=6),
+                model_name='function:model_fn:',
+                model_id='function:function:model_fn:',
+                timestamp=IsDatetime(),
+                run_id=IsStr(),
+                conversation_id=IsStr(),
+            ),
+        ]
+    )
+
+
+async def test_tool_content_promoted_back_goes_next_to_the_tool_result():
+    """Tool content demoted, then promoted back before the next request, still goes next to the tool's result."""
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('work', {}, tool_call_id='call-1')])
+        return ModelResponse(parts=[TextPart(content='done')])
+
+    agent = Agent(FunctionModel(model_fn))
+
+    @agent.tool
+    def work(ctx: RunContext[object]) -> str:
+        note = ctx.enqueue('note')
+        assert note is not None
+        assert ctx.set_enqueue_priority(note, 'when_idle') is True
+        assert ctx.set_enqueue_priority(note, 'asap') is True
+        return 'worked'
+
+    result = await agent.run('Hello')
+
+    tool_request = result.all_messages()[2]
+    assert isinstance(tool_request, ModelRequest)
+    assert tool_request.parts == snapshot(
+        [
+            ToolReturnPart(tool_name='work', content='worked', tool_call_id='call-1', timestamp=IsDatetime()),
+            UserPromptPart(content='note', timestamp=IsDatetime()),
+        ]
+    )
+    assert len(result.all_messages()) == 4
+
+
+@pytest.mark.parametrize('end', ['delivered', 'run-ended', 'early-exit'])
+async def test_dequeue_and_set_enqueue_priority_return_false_once_no_longer_queued(end: str):
+    """Both return `False` for a delivered message, and after the run ends, instead of raising like `enqueue`.
+
+    A run left early keeps undelivered messages in its closed queue; they can't be delivered any more either.
+    """
+    agent = Agent(TestModel())
+
+    async with agent.iter('Hello') as agent_run:
+        enqueue_id = agent_run.enqueue('steer', priority='when_idle' if end == 'early-exit' else 'asap')
+        assert enqueue_id is not None
+        if end == 'early-exit':
+            pass
+        elif end == 'delivered':
+            node = agent_run.next_node
+            while not isinstance(node, End) and not Agent.is_call_tools_node(node):
+                node = await agent_run.next(node)
+            assert Agent.is_call_tools_node(node)  # the message went out with the first request
+            assert agent_run.pending_messages == []
+        else:
+            async for _ in agent_run:
+                pass
+
+    assert agent_run.dequeue(enqueue_id) is False
+    assert agent_run.set_enqueue_priority(enqueue_id, 'when_idle') is False
+
+
+@pytest.mark.parametrize('method', ['dequeue', 'set_enqueue_priority'])
+def test_queue_change_does_not_race_pending_message_drain(method: str):
+    """A change from a worker thread waits for a drain in progress, then finds the message delivered.
+
+    A unit test: the window between a drain taking the lock and a worker's call can't be held open
+    through the public API.
+    """
+    drain_started = threading.Event()
+    change_started = threading.Event()
+    release_drain = threading.Event()
+
+    class BlockingQueue(PendingMessageQueue):
+        def dequeue(self, enqueue_id: str) -> bool:
+            change_started.set()
+            return super().dequeue(enqueue_id)
+
+        def set_enqueue_priority(self, enqueue_id: str, priority: PendingMessagePriority) -> bool:
+            change_started.set()
+            return super().set_enqueue_priority(enqueue_id, priority)
+
+        def _pop_priority(self, priority: PendingMessagePriority) -> list[PendingMessage]:
+            drain_started.set()
+            assert release_drain.wait(timeout=5)
+            return super()._pop_priority(priority)
+
+    queue = BlockingQueue()
+    ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage(), pending_messages=queue)
+    enqueue_id = ctx.enqueue('steer')
+    assert enqueue_id is not None
+
+    def change() -> bool:
+        return ctx.dequeue(enqueue_id) if method == 'dequeue' else ctx.set_enqueue_priority(enqueue_id, 'when_idle')
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        drain_future = executor.submit(queue.pop_priority, 'asap')
+        assert drain_started.wait(timeout=5)
+        change_future = executor.submit(change)
+        assert change_started.wait(timeout=5)
+        assert not change_future.done()
+        release_drain.set()
+        assert [pending.enqueue_id for pending in drain_future.result(timeout=5)] == [enqueue_id]
+        assert change_future.result(timeout=5) is False
+
+
+def test_run_context_queue_changes_work_on_a_hand_built_context():
+    """A tool unit-tested with a hand-built `RunContext(pending_messages=[])` can dequeue and change priority, as it can enqueue.
+
+    A unit test: this is the context users build by hand to test a tool outside a run.
+    """
+    pending_messages: list[PendingMessage] = []
+    ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage(), pending_messages=pending_messages)
+    kept = ctx.enqueue('kept')
+    dropped = ctx.enqueue('dropped')
+    assert kept is not None and dropped is not None
+
+    assert ctx.dequeue(dropped) is True
+    assert ctx.dequeue(dropped) is False
+    assert ctx.set_enqueue_priority(kept, 'when_idle') is True
+    assert ctx.set_enqueue_priority(dropped, 'asap') is False
+    assert [(pending.enqueue_id, pending.priority) for pending in pending_messages] == [(kept, 'when_idle')]
+
+
+@pytest.mark.parametrize('method', ['dequeue', 'set_enqueue_priority'])
+@pytest.mark.parametrize(
+    'pending_messages, match',
+    [
+        (None, r'^`{method}` is only available during an agent run'),
+        (
+            EnqueueGuard('activity', 'workflow'),
+            r'^`ctx\.{method}\(\)` is not supported inside a durable activity.*change to the queued message would be lost',
+        ),
+    ],
+    ids=['no-queue', 'durable-unit'],
+)
+def test_run_context_queue_changes_need_a_live_queue(
+    method: str, pending_messages: list[PendingMessage] | None, match: str
+):
+    """Without a queue there's nothing to change, and inside a durable unit a change would be lost on replay.
+
+    A unit test: the durable-unit path is also covered end to end in the Prefect, Temporal and DBOS
+    suites; a context without a queue is only built by hand.
+    """
+    ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage(), pending_messages=pending_messages)
+
+    # The error names the method that was called.
+    with pytest.raises(UserError, match=match.format(method=method)):
+        if method == 'dequeue':
+            ctx.dequeue('some-id')
+        else:
+            ctx.set_enqueue_priority('some-id', 'asap')
+
+
+# ===== Placing content before the prompt =====
+
+
+@dataclass(kw_only=True)
+class _ContextPart(DataCapabilityPart[str], namespace='test_before_prompt', name='context', tag='context'):
+    pass
+
+
+@dataclass(kw_only=True)
+class _NotePart(InstructionCapabilityPart, namespace='test_before_prompt', name='note'):
+    pass
+
+
+def _context(text: str) -> _ContextPart:
+    return _ContextPart(content=text, source=OperatorSource())
+
+
+@dataclass
+class _EnqueueBeforePrompt(AbstractCapability[Any]):
+    """Enqueues `_ContextPart`s placed before the prompt from `before_model_request`, on every step."""
+
+    texts: tuple[str, ...]
+
+    async def before_model_request(
+        self, ctx: RunContext[Any], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        for text in self.texts:
+            ctx.enqueue(_context(f'{text} {ctx.run_step}'), placement='before_prompt')
+        return request_context
+
+
+def _shape(messages: list[ModelMessage]) -> list[list[str]]:
+    """Each request's parts as `<type>` or `<type>:<text>`, and each response as `response`."""
+    shape: list[list[str]] = []
+    for message in messages:
+        if isinstance(message, ModelResponse):
+            shape.append(['response'])
+            continue
+        shape.append(
+            [
+                f'{type(part).__name__}:{part.content}'
+                if isinstance(part, _ContextPart | UserPromptPart | SystemPromptPart)
+                else type(part).__name__
+                for part in message.parts
+            ]
+        )
+    return shape
+
+
+async def test_before_prompt_content_goes_into_the_prompt_request_in_enqueue_order():
+    """Content from before the run and from a hook lands right before the prompt, after the standing system prompt.
+
+    The app's content is delivered by the drain ahead of the hooks and the hook's by the one after them, so the two
+    deliveries go into the same request one after the other. Each enqueue call gets an event, in history order,
+    holding its parts as they sit in history.
+
+    A `FunctionModel` test, not VCR: where content lands in history and the order of the events are internal shapes
+    a recording can't pin.
+    """
+    received: list[list[ModelMessage]] = []
+    events: list[EnqueuedMessagesEvent] = []
+
+    async def stream_fn(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        received.append(messages)
+        yield 'done'
+
+    # Listening to events makes the run stream.
+    @dataclass
+    class Listen(AbstractCapability[Any]):
+        @on_event(EnqueuedMessagesEvent)
+        async def delivered(self, ctx: RunContext[Any], event: EnqueuedMessagesEvent) -> None:
+            events.append(event)
+
+    agent = Agent(
+        FunctionModel(stream_function=stream_fn),
+        system_prompt='Be brief.',
+        capabilities=[_EnqueueBeforePrompt(texts=('memory', 'plan')), Listen()],
+    )
+    nodes: list[_agent_graph.ModelRequestNode[Any, Any]] = []
+    async with agent.iter('What now?') as run:
+        app_id = run.enqueue(_context('The account is on the Team plan.'), placement='before_prompt')
+        async for node in run:
+            if isinstance(node, _agent_graph.ModelRequestNode):
+                nodes.append(node)
+    assert run.result is not None
+    history = run.result.all_messages()
+
+    assert _shape(history) == snapshot(
+        [
+            [
+                'SystemPromptPart:Be brief.',
+                '_ContextPart:The account is on the Team plan.',
+                '_ContextPart:memory 1',
+                '_ContextPart:plan 1',
+                'UserPromptPart:What now?',
+            ],
+            ['response'],
+        ]
+    )
+    # The model reads the question last, and the node's request is the copy in history.
+    [[sent]] = received
+    assert isinstance(sent, ModelRequest)
+    assert sent.parts[-1] == UserPromptPart('What now?', timestamp=IsDatetime())
+    assert nodes[0].request is history[0]
+    assert run.result.new_messages() == history
+
+    request = history[0]
+    assert isinstance(request, ModelRequest)
+    assert [event.enqueue_id == app_id for event in events] == [True, False, False]
+    assert [event.parts for event in events] == [(part,) for part in request.parts[1:4]]
+    assert [[message.parts for message in event.messages] for event in events] == [
+        [[part]] for part in request.parts[1:4]
+    ]
+
+
+async def test_without_a_prompt_before_prompt_content_lands_as_append_would_put_it():
+    """In the tool loop the request carries tool results, not a prompt: a hook's content is its own request, and a
+    tool's goes right after its return.
+
+    User text the tool enqueued next to its return isn't the prompt either, so the hook's content goes after it.
+
+    A `FunctionModel` test, not VCR: the claim is about history layout, which a recording can't pin.
+    """
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('lookup', {}, tool_call_id='c1')])
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent = Agent(FunctionModel(model_fn), capabilities=[_EnqueueBeforePrompt(texts=('memory',))])
+
+    @agent.tool
+    def lookup(ctx: RunContext[Any]) -> str:
+        ctx.enqueue(_context('found by the tool'), placement='before_prompt')
+        ctx.enqueue('A note from the tool.')
+        return 'ok'
+
+    result = await agent.run('What now?')
+    assert _shape(result.all_messages()) == snapshot(
+        [
+            ['_ContextPart:memory 1', 'UserPromptPart:What now?'],
+            ['response'],
+            ['ToolReturnPart', '_ContextPart:found by the tool', 'UserPromptPart:A note from the tool.'],
+            ['_ContextPart:memory 2'],
+            ['response'],
+        ]
+    )
+
+
+@pytest.mark.parametrize(
+    'content',
+    [
+        pytest.param('Some text.', id='user-content'),
+        pytest.param(SystemPromptPart('Be brief.'), id='system-prompt'),
+        pytest.param(_NotePart(content='Be brief.', source=OperatorSource()), id='instruction-part'),
+        pytest.param(ModelRequest(parts=[_context('context')]), id='complete-request'),
+    ],
+)
+async def test_before_prompt_takes_only_data_capability_parts(
+    content: str | SystemPromptPart | _NotePart | ModelRequest,
+):
+    """Only data capability parts go before the prompt.
+
+    Instructions and system prompts stay after the user's words, plain user text there would read as the user
+    speaking, and a complete message can't go into a request.
+
+    Not a VCR test: the refusal happens at `enqueue`, before any model request.
+    """
+
+    agent = Agent(FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart('done')])))
+    async with agent.iter('What now?') as run:
+        with pytest.raises(UserError, match="placement='before_prompt'"):
+            run.enqueue(content, placement='before_prompt')
+
+
+@pytest.mark.vcr
+@pytest.mark.skipif(not anthropic_imports_successful(), reason='anthropic not installed')
+async def test_before_prompt_data_precedes_the_question_and_an_instruction_change_follows_it_on_a_sealed_model(
+    allow_model_requests: None, anthropic_api_key: str, request_capture: RequestCapture
+):
+    """On a model with sealed system blocks, data placed before the prompt is read before the question, while the
+    request's own instruction change is still sent after the user's words (`_system_prompts_after_user_words`).
+    """
+    model = AnthropicModel(
+        'claude-sonnet-4-6', provider=AnthropicProvider(api_key=anthropic_api_key, http_client=request_capture.client)
+    )
+    agent = Agent(model, deps_type=str, capabilities=[_EnqueueBeforePrompt(texts=('memory',))])
+
+    @agent.instructions(name='tone', on_change='append')
+    def tone(ctx: RunContext[str]) -> str:
+        return f'Answer in a {ctx.deps} tone.'
+
+    first = await agent.run('Reply with one word: hello.', deps='casual')
+    second = await agent.run('Reply with one word: goodbye.', deps='formal', message_history=first.all_messages())
+
+    assert _shape(second.all_messages()[2:]) == snapshot(
+        [
+            ['_ContextPart:memory 1', 'UserPromptPart:Reply with one word: goodbye.', 'InstructionDeltaPart'],
+            ['response'],
+        ]
+    )
+    # The last user turn of the second request, as the first line of each text block.
+    texts: list[str] = []
+    for block in json_objects(json_objects(request_capture.bodies('/v1/messages')[1]['messages'])[-1]['content']):
+        text = block['text']
+        assert isinstance(text, str)
+        texts.append(text.strip().splitlines()[0][:60])
+    assert texts == snapshot(
+        [
+            '<context>',
+            'memory 1',
+            '</context>',
+            'Reply with one word: goodbye.',
+            '<system verified><pyai:context id="agent:tone">',
+        ]
+    )
+
+
+def test_pending_message_queue_watch_append() -> None:
+    """`PendingMessageQueue.watch_append` fires on `append`, stops after exit, and ignores `append_in_call_order`.
+
+    Not a VCR test: `watch_append` is an in-process notification hook with no model-visible effect, and the
+    ordering path it deliberately ignores (`append_in_call_order`) is invisible to a recording.
+    """
+    queue = PendingMessageQueue()
+    events: list[int] = []
+
+    def _msg(text: str) -> PendingMessage:
+        return PendingMessage(messages=[ModelRequest(parts=[UserPromptPart(content=text)])])
+
+    with queue.watch_append(lambda: events.append(len(queue))):
+        queue.append(_msg('one'))
+        queue.append_in_call_order(_msg('ordered'), (0, 0))
+        queue.append(_msg('two'))
+
+    queue.append(_msg('after-exit'))
+    assert events == [1, 3]
+    assert len(queue) == 4

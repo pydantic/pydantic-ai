@@ -29,11 +29,13 @@ from pydantic_ai import (
     ToolReturnPart,
     UserPromptPart,
 )
+from pydantic_ai.capabilities import ToolSearch
+from pydantic_ai.messages import NativeToolSearchCallPart, NativeToolSearchReturnPart
 
 from ..._inline_snapshot import snapshot
 from ...cassette_utils import single_request_body
 from ...conftest import try_import
-from ..conftest import AnthropicModelFactory, RequestCapture, message_shape
+from ..conftest import AnthropicModelFactory, RequestCapture, content_blocks, message_shape
 
 if TYPE_CHECKING:
     from cassetter import Cassette
@@ -91,7 +93,7 @@ async def test_carried_thinking_accepted_after_tool_result(
     that turn carries only the answer text the user saw. The recorded 200 behind `result.output` is the
     point — the placement the mapper chose is one the API accepts.
     """
-    model: AnthropicModel = anthropic_model('claude-sonnet-4-5', capture=True)
+    model: AnthropicModel = anthropic_model('claude-sonnet-5-5', capture=True)
     agent = Agent(model)
 
     @agent.tool_plain
@@ -160,7 +162,7 @@ Duration measures price sensitivity to rates, and the lookup came back with 8.1 
         ]
     )
     assert result.output == snapshot(
-        "A longer duration means more interest-rate risk, as the bond's price will be more sensitive to changes in interest rates."
+        "A longer duration means more interest-rate risk, because the bond's price moves more for each change in yields."
     )
 
 
@@ -173,8 +175,8 @@ async def test_carried_thinking_accepted_with_thinking_enabled(
 
     Anthropic only constrains how an assistant turn may open — a `thinking` block first — once thinking is
     enabled, and that is the configuration every user reaching this code path is in: reasoning only exists
-    to be carried because the model produced it. The other recording here is thinking-disabled, so it
-    could not have caught a rule that only applies with the `thinking` object present.
+    to be carried because the model produced it. The other recording here sends no `thinking` object,
+    so it could not have caught a rule that only applies with the `thinking` object present.
     """
     model: AnthropicModel = anthropic_model('claude-sonnet-4-5', capture=True)
     agent = Agent(
@@ -205,6 +207,110 @@ async def test_carried_thinking_accepted_with_thinking_enabled(
     )
 
 
+# A `tool_search` call whose result opens the next response
+# (https://github.com/pydantic/pydantic-ai/issues/13239): the API stopped for `get_time` before the search result,
+# and the response with the result also carries reasoning. The result goes out as an assistant turn of its own,
+# ahead of the carried reasoning, so nothing sits between the `server_tool_use` and its result.
+_LATE_TOOL_SEARCH_RESULT_HISTORY: list[ModelMessage] = [
+    ModelRequest(parts=[UserPromptPart(content='Find the weather tool, and also call get_time.')]),
+    ModelResponse(
+        parts=[
+            NativeToolSearchCallPart(
+                args={'queries': ['weather']},
+                tool_call_id='srvtoolu_01',
+                provider_name='anthropic',
+                provider_details={'strategy': 'regex'},
+            ),
+            ToolCallPart('get_time', {}, 'toolu_01'),
+        ],
+        provider_name='anthropic',
+    ),
+    ModelRequest(parts=[ToolReturnPart('get_time', '12:00', 'toolu_01')]),
+    ModelResponse(
+        parts=[
+            NativeToolSearchReturnPart(
+                content={'discovered_tools': [{'name': 'get_weather'}]},
+                tool_call_id='srvtoolu_01',
+                provider_name='anthropic',
+            ),
+            ThinkingPart(content='The search found get_weather, and get_time said 12:00.', provider_name='anthropic'),
+            TextPart(content='It is 12:00, and I found get_weather.'),
+        ],
+        provider_name='anthropic',
+    ),
+]
+
+
+@pytest.mark.parametrize(
+    ('model_name', 'model_settings', 'expected_thinking'),
+    [
+        pytest.param('claude-sonnet-5-5', None, None, id='sonnet-5-5'),
+        # With extended thinking on, an assistant turn's opening is constrained, and the last assistant turn here
+        # opens with text.
+        pytest.param(
+            'claude-sonnet-4-6',
+            {'anthropic_thinking': {'type': 'enabled', 'budget_tokens': 1024}},
+            snapshot({'type': 'enabled', 'budget_tokens': 1024}),
+            id='sonnet-4-6-thinking',
+        ),
+    ],
+)
+async def test_carried_thinking_accepted_after_late_tool_search_result(
+    allow_model_requests: None,
+    anthropic_model: AnthropicModelFactory,
+    request_capture: RequestCapture,
+    model_name: str,
+    model_settings: AnthropicModelSettings | None,
+    expected_thinking: dict[str, object] | None,
+):
+    """Anthropic answers a request whose late `tool_search_tool_result` is an assistant turn ahead of the reasoning."""
+    agent = Agent(
+        anthropic_model(model_name, capture=True),
+        capabilities=[ToolSearch(strategy='regex')],
+        model_settings=model_settings,
+    )
+
+    @agent.tool_plain
+    def get_time() -> str:
+        """The current time."""
+        return '12:00'  # pragma: no cover
+
+    @agent.tool_plain(defer_loading=True)
+    def get_weather(city: str) -> str:
+        """The current weather in a city."""
+        return 'Sunny'  # pragma: no cover
+
+    result = await agent.run('Thanks. Just say done.', message_history=_LATE_TOOL_SEARCH_RESULT_HISTORY)
+
+    body = request_capture.body('/v1/messages')
+    assert body.get('thinking') == expected_thinking
+    # The split keeps the tools the search discovered.
+    assert content_blocks(body, 'tool_search_tool_result') == snapshot(
+        [
+            {
+                'tool_use_id': 'srvtoolu_01',
+                'type': 'tool_search_tool_result',
+                'content': {
+                    'type': 'tool_search_tool_search_result',
+                    'tool_references': [{'tool_name': 'get_weather', 'type': 'tool_reference'}],
+                },
+            }
+        ]
+    )
+    assert message_shape(body) == snapshot(
+        [
+            ('user', ['text']),
+            ('assistant', ['server_tool_use', 'tool_use']),
+            ('user', ['tool_result']),
+            ('assistant', ['tool_search_tool_result']),
+            ('user', ['text']),
+            ('assistant', ['text']),
+            ('user', ['text']),
+        ]
+    )
+    assert result.output == snapshot('Done.')
+
+
 async def test_carried_thinking_accepted_on_bedrock_transport(
     allow_model_requests: None,
     anthropic_bedrock_client: AsyncAnthropicBedrock,
@@ -213,9 +319,9 @@ async def test_carried_thinking_accepted_on_bedrock_transport(
     """The synthesized turn is accepted on a transport other than the direct Claude API.
 
     `AnthropicModel` also serves `AsyncAnthropicBedrock`, `AsyncAnthropicVertex`, `AsyncAnthropicFoundry`
-    and `AsyncAnthropicBedrockMantle` clients, all of which now emit this turn. This file already carries
-    the scar of a transport claim inferred from a direct-API result rather than measured (see
-    `_INLINE_SYSTEM_PROMPT_UNSUPPORTED_CLIENTS`), so the one transport the credentials reach is recorded.
+    and `AsyncAnthropicBedrockMantle` clients, all of which now emit this turn. Transport support has been
+    inferred from docs rather than measured before (Foundry's mid-conversation system messages were excluded
+    that way), so the one transport the credentials reach is recorded.
     Vertex, Foundry and Mantle stay inferred from this and from `BedrockConverseModel`'s own coverage.
     """
     model = AnthropicModel(

@@ -9,19 +9,24 @@ from unittest.mock import AsyncMock, patch
 from uuid import uuid4
 
 import pytest
+from dirty_equals import IsStr
 from opentelemetry.trace import NoOpTracer, Tracer, get_tracer
 
 import pydantic_ai_harness
 import pydantic_ai_harness.compaction as compaction
-from pydantic_ai import Agent
+from pydantic_ai import Agent, RunContext
+from pydantic_ai.capabilities import Capability, Hooks
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
+    AgentInstructionSource,
+    CompactionPart,
+    InstructionDeltaPart,
+    InstructionId,
     ModelMessage,
     ModelMessagesTypeAdapter,
     ModelRequest,
     ModelResponse,
     SpeechPart,
-    SystemPromptPart,
     TextPart,
     ToolAvailabilityDeltaPart,
     ToolCallPart,
@@ -33,6 +38,7 @@ from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentedModel
 from pydantic_ai.models.test import TestModel
+from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.usage import RequestUsage, RunUsage, UsageLimits
 from pydantic_ai_harness.compaction import (
@@ -40,7 +46,7 @@ from pydantic_ai_harness.compaction import (
     ClampOversizedMessages,
     ClearToolResults,
     ContextUsage,
-    ContextUsageEvent,
+    ContextUsageMeasuredEvent,
     DeduplicateFileReads,
     ReportContextUsage,
     SlidingWindowCompaction,
@@ -54,6 +60,7 @@ from pydantic_ai_harness.compaction import (
     resolve_context_window,
 )
 from pydantic_ai_harness.compaction._shared import resolve_token_trigger
+from pydantic_ai_harness.compaction._summary import SUMMARY_METADATA_KEY, SUMMARY_TIME_METADATA_KEY
 
 try:
     from logfire.testing import CaptureLogfire
@@ -103,6 +110,7 @@ def _ctx(model: Any = None, *, messages: list[ModelMessage] | None = None) -> An
         messages: list[ModelMessage] = dataclasses.field(default_factory=list[ModelMessage])
         usage_limits: UsageLimits | None = None
         model: Model = dataclasses.field(default_factory=TestModel)
+        model_settings: ModelSettings | None = None
         deps: None = None
         conversation_id: str | None = None
         tracer: Tracer = dataclasses.field(default_factory=NoOpTracer)
@@ -641,7 +649,7 @@ class TestRequestModelIsTheOneResolved:
     async def test_a_summarizing_tier_calls_the_request_model(self, monkeypatch: pytest.MonkeyPatch):
         """The same rule for the model a summarizing tier inherits when it has none of its own."""
         self._windows(monkeypatch, run=10_000_000, request=1_000)
-        seen: list[Any] = []
+        seen: list[Model] = []
 
         class _Recording:
             async def compact(self, messages: list[ModelMessage], ctx: Any) -> list[ModelMessage]:
@@ -790,6 +798,20 @@ class TestTriggerBoundary:
         assert len(request_context.messages) < 6
 
 
+def test_an_instruction_change_before_a_summary_in_its_request_is_not_estimated():
+    """A merged request can hold an earlier window's instruction change ahead of the summary that opened the
+    current one; core doesn't render it, so it isn't counted, while the change after the summary is."""
+    state = InstructionId(AgentInstructionSource(), name='state')
+    old = InstructionDeltaPart(id=state, content='superseded ' * 500)
+    new = InstructionDeltaPart(id=state, content='current')
+    summary = CompactionPart(content='Summary.')
+
+    with_old = estimate_token_count([ModelRequest(parts=[old, summary, new])])
+
+    assert with_old == estimate_token_count([ModelRequest(parts=[summary, new])])
+    assert with_old > estimate_token_count([ModelRequest(parts=[summary])])
+
+
 def test_tool_availability_delta_adds_nothing_to_the_estimate():
     """The part itself carries no message text, so it adds nothing to the estimate.
 
@@ -856,6 +878,43 @@ class TestProgressiveToolSchemas:
         parameters = ModelRequestParameters(function_tools=[tool])
 
         assert estimate_context_tokens(messages, model_request_parameters=parameters) > estimate_token_count(messages)
+
+    async def test_load_capability_reveal_is_counted_through_a_real_run(self):
+        """Contract for the hand-built reveals above: a real `load_capability` produces what they encode.
+
+        They assume core records a reveal as a `ToolAvailabilityDeltaPart` and sends the revealed
+        tool's definition in the next request's parameters. If either stops holding, the schema
+        drops out of this estimate.
+        """
+        capability = Capability[object](id='workspace', description='Workspace tools.', defer_loading=True)
+
+        @capability.tool_plain(description='x' * 1_000)
+        def read_workspace(path: str) -> str:
+            return path  # pragma: no cover - only the schema matters
+
+        # Read the request where a compaction capability would: before the model maps deltas away.
+        hooks = Hooks[object]()
+        schema_tokens: list[int] = []
+
+        @hooks.on.before_model_request
+        async def measure(ctx: RunContext[object], request_context: ModelRequestContext) -> ModelRequestContext:
+            messages = request_context.messages
+            parameters = request_context.model_request_parameters
+            with_schemas = estimate_context_tokens(messages, model_request_parameters=parameters)
+            schema_tokens.append(with_schemas - estimate_context_tokens(messages))
+            return request_context
+
+        def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if len(messages) == 1:
+                return ModelResponse(parts=[ToolCallPart(tool_name='load_capability', args={'id': 'workspace'})])
+            return ModelResponse(parts=[TextPart(content='done')])
+
+        agent: Agent[object, str] = Agent(FunctionModel(model_fn), capabilities=[capability, hooks])
+        await agent.run('start')
+
+        [before_load, after_load] = schema_tokens
+        assert before_load == 0
+        assert after_load >= 1_000 // 4
 
 
 class TestStrategyWindowOverride:
@@ -1008,7 +1067,7 @@ class TestReportContextUsage:
         request_context = _request_context(_history(2))
         assert await monitor.before_model_request(ctx, request_context) is request_context
 
-        assert [type(event) for event in ctx.emitted] == [ContextUsageEvent]
+        assert [type(event) for event in ctx.emitted] == [ContextUsageMeasuredEvent]
         event = ctx.emitted[0]
         assert event.window_tokens == 1_000
         assert event.used_tokens > 0
@@ -1429,33 +1488,71 @@ class TestNewExports:
 
 
 class TestPositionalCompatibility:
-    """The new fields are keyword-only, so they cannot shift an existing positional argument.
+    """Only a strategy's subject is positional; the old positional calls still work, with a warning, until 1.0.
 
-    Every strategy here is a plain dataclass whose own fields are positional, so inserting a
-    field next to a related one would rebind every argument after it in existing call sites.
+    Every other field is keyword-only, so adding a field can't shift an existing positional argument.
     """
 
     def test_sliding_window(self):
-        assert SlidingWindowCompaction(None, 1_000, 40).keep_messages == 40
+        with pytest.warns(
+            pydantic_ai_harness.HarnessDeprecationWarning, match='positionally to `SlidingWindowCompaction`'
+        ):
+            strategy = SlidingWindowCompaction(None, 1_000, 40)  # pyright: ignore[reportCallIssue]
+        assert strategy == SlidingWindowCompaction(max_tokens=1_000, keep_messages=40)
 
     def test_summarizing_compaction(self):
-        strategy = SummarizingCompaction('openai:gpt-4o', None, 1_000, 15, None, '{messages}', len)
+        with pytest.warns(
+            pydantic_ai_harness.HarnessDeprecationWarning, match='positionally to `SummarizingCompaction`'
+        ):
+            strategy = SummarizingCompaction('openai:gpt-4o', None, 1_000, 15, None, '{messages}', len)  # pyright: ignore[reportCallIssue]
         assert strategy.keep_messages == 15
         assert strategy.tokenizer is len
 
     def test_clear_tool_results(self):
-        assert ClearToolResults(None, 1_000, 5).keep_pairs == 5
+        with pytest.warns(pydantic_ai_harness.HarnessDeprecationWarning, match='positionally to `ClearToolResults`'):
+            strategy = ClearToolResults(None, 1_000, 5)  # pyright: ignore[reportCallIssue]
+        assert strategy == ClearToolResults(max_tokens=1_000, keep_pairs=5)
 
     def test_deduplicate_file_reads(self):
-        strategy = DeduplicateFileReads(lambda call: None, '[superseded]', None, 1_000)
+        def file_key(call: ToolCallPart) -> str | None:
+            raise NotImplementedError
+
+        with pytest.warns(
+            pydantic_ai_harness.HarnessDeprecationWarning, match='positionally to `DeduplicateFileReads`'
+        ):
+            strategy = DeduplicateFileReads(file_key, '[superseded]', None, 1_000)  # pyright: ignore[reportCallIssue]
         assert strategy.max_tokens == 1_000
 
     def test_tiered_compaction(self):
-        strategy = TieredCompaction([SlidingWindowCompaction(max_tokens=1)], 100, len)
+        with pytest.warns(pydantic_ai_harness.HarnessDeprecationWarning, match='positionally to `TieredCompaction`'):
+            strategy = TieredCompaction([SlidingWindowCompaction(max_tokens=1)], 100, len)  # pyright: ignore[reportCallIssue]
         assert strategy.tokenizer is len
 
     def test_limit_warner(self):
-        assert WarnNearLimits(10, 1_000, 2_000).max_total_tokens == 2_000
+        with pytest.warns(pydantic_ai_harness.HarnessDeprecationWarning, match='positionally to `WarnNearLimits`'):
+            warner = WarnNearLimits(10, 1_000, 2_000)  # pyright: ignore[reportCallIssue]
+        assert warner == WarnNearLimits(max_iterations=10, max_context_tokens=1_000, max_total_tokens=2_000)
+
+    def test_only_the_subject_is_positional(self):
+        positional = {
+            cls.__name__: [f.name for f in dataclasses.fields(cls) if f.init and not f.kw_only]
+            for cls in (
+                SlidingWindowCompaction,
+                SummarizingCompaction,
+                ClearToolResults,
+                DeduplicateFileReads,
+                TieredCompaction,
+                WarnNearLimits,
+            )
+        }
+        assert positional == {
+            'SlidingWindowCompaction': [],
+            'SummarizingCompaction': ['model'],
+            'ClearToolResults': [],
+            'DeduplicateFileReads': [],
+            'TieredCompaction': ['tiers'],
+            'WarnNearLimits': [],
+        }
 
     def test_the_new_fields_stay_keyword_only(self):
 
@@ -1600,8 +1697,8 @@ class TestInstructionDeltaCounting:
     @pytest.mark.parametrize(
         ('content', 'rendered'),
         [
-            ('New state', '<context id="agent:state">\nNew state\n</context>'),
-            (None, '<context id="agent:state">\nThis context has been withdrawn.\n</context>'),
+            ('New state', '<pyai:context id="agent:state">\nNew state\n</pyai:context>'),
+            (None, '<pyai:context id="agent:state">\nThis context has been withdrawn.\n</pyai:context>'),
         ],
     )
     def test_rendered_updates_count(self, content: str | None, rendered: str) -> None:
@@ -1745,7 +1842,11 @@ class TestSummarizerMustWriteText:
         assert result.output is True
         first = result.all_messages()[0]
         assert isinstance(first, ModelRequest)
-        assert any(isinstance(part, SystemPromptPart) and 'Summary.' in part.content for part in first.parts)
+        assert first.parts == [
+            CompactionPart(
+                content='Summary.', metadata={SUMMARY_METADATA_KEY: True, SUMMARY_TIME_METADATA_KEY: IsStr()}
+            )
+        ]
 
 
 pytestmark = [pytest.mark.filterwarnings('ignore::pydantic_ai_harness.HarnessDeprecationWarning')]

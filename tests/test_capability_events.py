@@ -3,15 +3,25 @@
 from __future__ import annotations
 
 import re
+import warnings
 from collections.abc import AsyncIterable, AsyncIterator
 from dataclasses import dataclass, field, replace
+from decimal import Decimal
 from typing import Any
 
 import pydantic
 import pytest
 
 from pydantic_ai import Agent, CapabilityEvent, CustomEvent, RunContext, UnknownCapabilityEvent
-from pydantic_ai.capabilities import AbstractCapability, Capability, Hooks, ProcessEventStream, WrapperCapability
+from pydantic_ai._enqueue import UnitSideEffects
+from pydantic_ai.capabilities import (
+    AbstractCapability,
+    Capability,
+    CombinedCapability,
+    Hooks,
+    ProcessEventStream,
+    WrapperCapability,
+)
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
     CAPABILITY_EVENT_TYPES,
@@ -26,10 +36,17 @@ from pydantic_ai.messages import (
 from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.tool_manager import ToolManager
-from pydantic_ai.toolsets import AbstractToolset, WrapperToolset
+from pydantic_ai.toolsets import AbstractToolset, FunctionToolset, WrapperToolset
 from pydantic_ai.toolsets.abstract import ToolsetTool
 
 from ._inline_snapshot import snapshot
+from .conftest import IsStr
+from .unbuildable_event import (
+    PAYLOAD_DROPPED_WARNING,
+    SECRET,
+    UNBUILDABLE_EVENT_WARNING,
+    unbuildable_event_registered,
+)
 
 FILE_SYSTEM_EVENTS = 'test_file_system'
 
@@ -283,6 +300,62 @@ def test_unknown_kind_and_late_registration():
     assert pydantic.TypeAdapter[AgentStreamEvent](AgentStreamEvent).validate_python(wire) == ReadyEvent(value=42)
 
 
+def test_unbuildable_event_class_degrades_to_unknown():
+    """A registered class whose schema can't be built is left out of the union, instead of failing every decode (#16264).
+
+    Its tag degrades to the unknown envelope as an unregistered one does, and a warning names the class. Durable unit
+    results carry the family union, so before this even an empty result failed to decode.
+    """
+    with unbuildable_event_registered() as events:
+        with pytest.warns(UserWarning, match=UNBUILDABLE_EVENT_WARNING):
+            adapter = pydantic.TypeAdapter(UnitSideEffects)
+        assert adapter.validate_json(b'{"enqueued":[],"emitted":[]}').emitted == []
+
+        wire = (
+            b'{"enqueued":[],"emitted":[{"event_kind":"capability","kind":"unbuildable_test.charge","amount":"1.5"}]}'
+        )
+        with pytest.warns(UserWarning, match="Unknown event kind 'unbuildable_test.charge'"):
+            effects = adapter.validate_json(wire)
+        assert effects.emitted == snapshot(
+            [UnknownCapabilityEvent(kind='unbuildable_test.charge', data={'amount': '1.5'})]
+        )
+
+        # A capability can still emit an instance inside a durable unit. Without its class's schema nothing knows which
+        # fields it keeps off the wire, so it's carried as its envelope alone: a secret its schema excludes or redacts
+        # never reaches the journal. There's one warning per class, and no serializer warning.
+        live = UnitSideEffects(
+            emitted=[
+                events.charge(amount=Decimal('1.5'), api_key=SECRET),
+                events.refund(amount=Decimal('1.5'), token=SECRET),
+            ]
+        )
+        with warnings.catch_warnings(record=True) as record:
+            warnings.simplefilter('always')
+            dumped = adapter.dump_json(live)
+            assert adapter.dump_json(live) == dumped
+        assert [str(w.message) for w in record] == [IsStr(regex=PAYLOAD_DROPPED_WARNING + '.*')] * 2
+        assert SECRET.encode() not in dumped
+        assert b'1.5' not in dumped
+        with pytest.warns(UserWarning, match="Unknown event kind 'unbuildable_test.(charge|refund)'"):
+            assert adapter.validate_json(dumped).emitted == snapshot(
+                [
+                    UnknownCapabilityEvent(kind='unbuildable_test.charge'),
+                    UnknownCapabilityEvent(kind='unbuildable_test.refund'),
+                ]
+            )
+
+        # The stream event union, which plain runs build, degrades the same way.
+        with pytest.warns(UserWarning, match=UNBUILDABLE_EVENT_WARNING):
+            stream_adapter = pydantic.TypeAdapter[AgentStreamEvent](AgentStreamEvent)
+        event = FileReadEvent(path='a.txt')
+        assert stream_adapter.validate_python(stream_adapter.dump_python(event)) == event
+        with pytest.warns(UserWarning, match="Unknown event kind 'unbuildable_test.charge'"):
+            unknown = stream_adapter.validate_python(
+                events.charge(amount=Decimal('1.5'), api_key=SECRET, capability_id='billing')
+            )
+        assert unknown == snapshot(UnknownCapabilityEvent(kind='unbuildable_test.charge', capability_id='billing'))
+
+
 def test_mutable_decision_field_serializes():
     event = ThingStartEvent()
     event.cancel()
@@ -330,6 +403,20 @@ async def test_hook_emission_stamps_an_explicit_id() -> None:
     assert [event.capability_id for event in events if isinstance(event, FileReadEvent)] == ['my_id']
 
 
+async def test_hook_emission_from_a_deferred_group_member_stamps_the_member_id() -> None:
+    """A member of a deferred group emits under its own `id` once the group is loaded, not the group's."""
+
+    async def load_then_text(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+        if len(messages) == 1:
+            yield {0: DeltaToolCall(name='load_capability', json_args='{"id": "group"}')}
+        else:
+            yield 'done'
+
+    group = CombinedCapability([EmitCapability(id='member')], id='group', description='Group.', defer_loading=True)
+    events = await _collect(Agent(FunctionModel(stream_function=load_then_text), capabilities=[group]))
+    assert [event.capability_id for event in events if isinstance(event, FileReadEvent)] == ['member']
+
+
 async def test_hook_emission_stamps_a_synthetic_id_when_unnamed() -> None:
     """An unnamed capability is attributed by the run-local handle, which reads as one.
 
@@ -365,6 +452,60 @@ async def test_capability_tool_emission_stamps_attribution() -> None:
     stamped = [event.capability_id for event in unnamed if isinstance(event, FileReadEvent)]
     assert len(stamped) == 1
     assert stamped[0] is not None and re.fullmatch(r'<capability:[0-9a-f]{6}>', stamped[0]), stamped[0]
+
+
+async def test_prefixed_capability_tool_emission_stamps_attribution() -> None:
+    """A capability tool exposed through `prefix_tools()` still emits under its capability.
+
+    `PrefixedToolset` hands the tool the unprefixed name as `ctx.tool_name`, while the tool manager
+    holds it under the prefixed name, so resolving the owner must account for the prefix. The event
+    keeps stamping `ctx.tool_name`, which stays the tool's own name inside the wrapper.
+    """
+    capability = Capability[Any](id='files')
+
+    @capability.tool
+    async def read_file(ctx: RunContext[Any]) -> str:
+        await ctx.emit(FileReadEvent(path='tool.txt'))
+        return 'ok'
+
+    async def prefixed_tool_then_text(
+        messages: list[ModelMessage], info: AgentInfo
+    ) -> AsyncIterator[DeltaToolCalls | str]:
+        if not _has_tool_return(messages):
+            yield {0: DeltaToolCall(name='fs_read_file', json_args='{}', tool_call_id='call_1')}
+        else:
+            yield 'done'
+
+    events = await _collect(
+        Agent(FunctionModel(stream_function=prefixed_tool_then_text), capabilities=[capability.prefix_tools('fs')])
+    )
+    assert [event for event in events if isinstance(event, FileReadEvent)] == [
+        FileReadEvent(path='tool.txt', capability_id='files', tool_call_id='call_1', tool_name='read_file')
+    ]
+
+
+async def test_renamed_capability_tool_emission_stamps_attribution() -> None:
+    """A capability tool renamed by `RenamedToolset` still emits under its capability."""
+    toolset = FunctionToolset[Any]()
+
+    @toolset.tool
+    async def read_file(ctx: RunContext[Any]) -> str:
+        await ctx.emit(FileReadEvent(path='tool.txt'))
+        return 'ok'
+
+    async def renamed_tool_then_text(
+        messages: list[ModelMessage], info: AgentInfo
+    ) -> AsyncIterator[DeltaToolCalls | str]:
+        if not _has_tool_return(messages):
+            yield {0: DeltaToolCall(name='open_file', json_args='{}', tool_call_id='call_1')}
+        else:
+            yield 'done'
+
+    capability = Capability[Any](id='files', toolsets=[toolset.renamed({'open_file': 'read_file'})])
+    events = await _collect(Agent(FunctionModel(stream_function=renamed_tool_then_text), capabilities=[capability]))
+    assert [event for event in events if isinstance(event, FileReadEvent)] == [
+        FileReadEvent(path='tool.txt', capability_id='files', tool_call_id='call_1', tool_name='read_file')
+    ]
 
 
 async def test_multiple_instances_get_distinct_run_ids() -> None:
@@ -594,7 +735,7 @@ async def test_pre_set_capability_id_is_preserved():
 
 
 async def test_emission_with_unresolvable_tool_name_attributes_nothing():
-    """A context whose `tool_name` no longer resolves in the tool manager attributes no capability.
+    """A context whose tool no longer resolves in the tool manager attributes no capability.
 
     This can happen when a context copy outlives a dynamic toolset change; the emission still
     succeeds for a `CustomEvent`, un-attributed.
@@ -605,7 +746,7 @@ async def test_emission_with_unresolvable_tool_name_attributes_nothing():
 
     @agent.tool
     async def read_file(ctx: RunContext[Any]) -> str:
-        stale = dc.replace(ctx, tool_name='vanished')
+        stale = dc.replace(ctx, tool_name='vanished', _dispatched_tool_name='vanished')
         await stale.emit(BridgeEvent())
         return 'ok'
 

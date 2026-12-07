@@ -49,6 +49,7 @@ from pydantic_ai_harness.daytona_sandbox import (
 from .fake_daytona import CreateParams, FakeClient, FakeDaytona, FakeSandbox
 
 pytestmark = pytest.mark.anyio(backends=['asyncio'])
+posix_only = pytest.mark.skipif(os.name != 'posix', reason='needs a POSIX host')
 
 
 @pytest.fixture
@@ -57,7 +58,7 @@ def no_retry_delay(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 # Every command runs under a `sh` that sends its stdout and stderr to per-command files.
-_WRAPPER = 'sh -c \'"$@" </dev/null >/tmp/MARK.out 2>/tmp/MARK.err\' sh'
+_WRAPPER = 'sh -c \'exec "$@" </dev/null >/tmp/MARK.out 2>/tmp/MARK.err\' sh'
 
 
 def _unmarked(command: str | None) -> str:
@@ -197,6 +198,7 @@ class TestCommands:
         await backend.run(['true'], env={'B': '3'})
         assert _unmarked(fake_daytona.sandboxes[0].process_command) == f'{_WRAPPER} env -- A=1 B=3 true'
 
+    @posix_only
     async def test_env_names_that_are_not_shell_identifiers_reach_the_command(
         self, fake_daytona: FakeDaytona, tmp_path: Path
     ) -> None:
@@ -206,12 +208,27 @@ class TestCommands:
         result = await backend.run(['env'], env={'C-D': 'command'})
         assert {'A.B=sandbox', 'C-D=command'} <= set(result.stdout.splitlines())
 
+    @posix_only
     async def test_command_stdin_is_at_eof(self, fake_daytona: FakeDaytona, tmp_path: Path) -> None:
         fake_daytona.host_root = tmp_path.resolve()
         backend = DaytonaSandboxBackend()
         with anyio.fail_after(5):
             result = await backend.run(['sh', '-c', 'if read line; then echo unexpected; else echo eof; fi'])
         assert result.stdout == 'eof\n'
+
+    @posix_only
+    @pytest.mark.parametrize('env', [{}, {'A': '1'}], ids=['no-env', 'env'])
+    async def test_argv_named_like_a_shell_builtin_runs_the_program(
+        self, fake_daytona: FakeDaytona, tmp_path: Path, env: dict[str, str]
+    ) -> None:
+        """The wrapper's `sh` must not resolve `argv[0]` as a builtin; only a real `sh` shows that, not a recording."""
+        fake_daytona.host_root = tmp_path.resolve()
+        backend = await started()
+        # `/bin/echo` prints the backslash as is; dash's builtin `echo` would turn `\n` into a newline.
+        assert (await backend.run(['echo', 'a\\nb'], env=env)).stdout == 'a\\nb\n'
+        # No `cd` or `exit` program is on `PATH`, so both exit 127 instead of acting on the wrapper.
+        assert (await backend.run(['cd', '/'], env=env)).exit_code == 127
+        assert (await backend.run(['exit', '3'], env=env)).exit_code == 127
 
     async def test_large_output_is_exact_and_a_timeout_keeps_a_bounded_tail(self, fake_daytona: FakeDaytona) -> None:
         backend = await started()
@@ -403,6 +420,7 @@ class TestCommands:
         assert sandbox.process_sessions == set()
         assert fake_daytona.closed_clients == 1
 
+    @posix_only
     async def test_a_missing_working_dir_is_a_workspace_error(self, fake_daytona: FakeDaytona, tmp_path: Path) -> None:
         fake_daytona.host_root = tmp_path.resolve()
         missing = f'{tmp_path.resolve()}/missing'
@@ -656,6 +674,24 @@ class TestErrorsAndFilesystem:
         await DaytonaSandboxBackend().get_sandbox()
         assert fake_daytona.create_params[0].labels == {'created-by': 'pydantic-ai'}
 
+    async def test_secrets_pass_through(self, fake_daytona: FakeDaytona) -> None:
+        await started(secrets={'GH_TOKEN': 'github-token'})
+        assert fake_daytona.create_params[0].secrets == {'GH_TOKEN': 'github-token'}
+        # Only the Secret's name is sent; the variable is not set as a plain environment variable.
+        assert fake_daytona.create_params[0].env_vars is None
+
+    def test_secrets_of_the_wrong_shape_are_refused(self) -> None:
+        with pytest.raises(TypeError, match=r'^`secrets` maps environment variable names to Secret names'):
+            DaytonaSandboxBackend(secrets=['GH_TOKEN'])  # pyright: ignore[reportArgumentType]
+
+    def test_a_secret_shadowed_by_env_is_refused(self) -> None:
+        with pytest.raises(ValueError, match=r'^GH_TOKEN cannot be in both `env` and `secrets`$'):
+            DaytonaSandboxBackend(secrets={'GH_TOKEN': 'github-token'}, env={'GH_TOKEN': 'x'})
+
+    async def test_no_secrets_by_default(self, fake_daytona: FakeDaytona) -> None:
+        await DaytonaSandboxBackend().get_sandbox()
+        assert fake_daytona.create_params[0].secrets is None
+
     async def test_refused_creation_names_the_provider_and_the_sdk_message(self, fake_daytona: FakeDaytona) -> None:
         fake_daytona.create_error = DaytonaNotFoundError("Snapshot 'nope' not found", status_code=404)
         with pytest.raises(
@@ -835,6 +871,7 @@ class TestErrorsAndFilesystem:
         with pytest.raises(NotADirectoryError, match=r"^Not a directory in the Daytona sandbox: '/pkg'$"):
             await backend.make_dir('/pkg')
 
+    @posix_only
     async def test_write_follows_symlink_and_preserves_mode(self, fake_daytona: FakeDaytona, tmp_path: Path) -> None:
         fake_daytona.host_root = tmp_path.resolve()
         backend = await started()
@@ -859,7 +896,10 @@ class TestErrorsAndFilesystem:
         with pytest.raises(NotADirectoryError):
             await backend.write_bytes(f'{tmp_path}/{below}/a.py', b'x')
 
-    @pytest.mark.skipif(os.geteuid() == 0, reason='root ignores directory permissions')
+    @pytest.mark.skipif(
+        os.name == 'nt' or getattr(os, 'geteuid', lambda: 1)() == 0,
+        reason='root ignores directory permissions, and Windows does not enforce POSIX file modes',
+    )
     async def test_writing_into_a_protected_directory_is_permission_denied(
         self, fake_daytona: FakeDaytona, tmp_path: Path
     ) -> None:

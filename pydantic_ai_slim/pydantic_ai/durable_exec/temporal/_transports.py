@@ -12,7 +12,7 @@ from pydantic_ai._instrumentation import (
     model_request_telemetry_url_ids,
 )
 from pydantic_ai.capabilities._dynamic import DynamicCapability
-from pydantic_ai.capabilities.abstract import leaf_capabilities
+from pydantic_ai.capabilities.abstract import AbstractCapability, leaf_capabilities
 from pydantic_ai.capabilities.mcp import MCP
 from pydantic_ai.durable_exec._capability_operation import (
     CapabilityMethodDeclaration,
@@ -25,10 +25,16 @@ from pydantic_ai.durable_exec._operation import (
     ModelCancelSuspendedResponseParams,
     ModelCompactMessagesParams,
     ModelRequestParams,
+    ParameterTransports,
     ToolsetCallToolParams,
     ToolsetGetToolsParams,
 )
-from pydantic_ai.durable_exec._toolset import CallToolResult, DynamicToolsResult
+from pydantic_ai.durable_exec._toolset import (
+    CallToolResult,
+    DynamicToolsResult,
+    Instructions,
+    revalidate_function_call,
+)
 from pydantic_ai.durable_exec._workspace import WorkspaceCall, WorkspaceCallParams, WorkspaceCallResult
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import AgentStreamEvent, ModelMessage, ModelResponse
@@ -42,12 +48,14 @@ from pydantic_ai.toolsets.function import FunctionToolsetTool
 from pydantic_ai.workspaces import WorkspaceRef
 
 from ._operation_backend import TemporalParameterTransport
+from ._spec import TEMPORAL_ENGINE_SPEC
 from ._toolset import CallToolParams, GetToolsParams
 
 if TYPE_CHECKING:
     from pydantic_ai.agent.abstract import AbstractAgent
     from pydantic_ai.output import OutputDataT
     from pydantic_ai.tools import AgentDepsT
+    from pydantic_ai.toolsets import DynamicToolset
 
     from ._durability import TemporalDurability
 
@@ -130,6 +138,15 @@ class _GetToolsTransport(TemporalParameterTransport[ToolsetGetToolsParams, tuple
         )
 
 
+class _GetInstructionsTransport(_GetToolsTransport):
+    """An MCP server's `get_instructions` takes the parameters `get_tools` does, and returns its instructions.
+
+    The result type is what the workflow decodes the activity's result as, so it can't be `get_tools`'.
+    """
+
+    result_type = Instructions
+
+
 class _MCPCallTransport(TemporalParameterTransport[ToolsetCallToolParams, tuple[CallToolParams, Any]]):
     wire_type = CallToolParams
     result_type = CallToolResult
@@ -204,6 +221,7 @@ class _RequestParams:
     telemetry_mcp_url_tool_names: set[str] | None = None
     serialized_run_context: Any
     model_id: str | None = None
+    attempt: int = 1
 
 
 @dataclass(kw_only=True)
@@ -277,45 +295,7 @@ def restore_telemetry_mcp_url_ids(
     """Restore URL provenance omitted from the provider request payload."""
     legacy_dynamic_local_ids: set[str] = set()
     if url_ids is None:
-        url_ids = model_request_telemetry_url_ids(parameters)
-        explicit_ids: set[tuple[str | None, str | None]] = set()
-        if agent is not None:
-            configured_capabilities = list(leaf_capabilities(agent.root_capability))
-            url_ids.update(mcp_telemetry_url_ids(configured_capabilities))
-            if any(isinstance(capability, DynamicCapability) for capability in configured_capabilities):
-                # Legacy payloads cannot resolve a dynamic capability's local MCP toolset.
-                # Match the metadata MCPToolset writes before treating equal IDs as MCP-owned.
-                legacy_dynamic_local_ids = {
-                    tool.capability_id
-                    for tool in parameters.function_tools
-                    if tool.capability_id is not None
-                    and tool.capability_id == tool.toolset_id
-                    and tool.metadata is not None
-                    and {'meta', 'annotations', 'task'} <= tool.metadata.keys()
-                    and isinstance(tool.metadata['task'], bool)
-                }
-                url_ids.update(legacy_dynamic_local_ids)
-            for toolset in agent.toolsets:
-                url_ids.update(mcp_telemetry_url_ids([], toolset))
-            # Legacy payloads omit per-run provenance. Static explicit IDs can be recovered
-            # from the agent; dynamic and per-run overrides leave only the resolved native tool.
-            for capability in configured_capabilities:
-                if isinstance(capability, MCP) and capability._telemetry_url_derived_id is None:  # pyright: ignore[reportPrivateUsage]
-                    if isinstance(capability.native, MCPServerTool):
-                        explicit_ids.add((capability.native.id, capability.native.url))
-                    elif capability.native is not False:
-                        # A configured native factory can own an explicit ID before it resolves.
-                        explicit_ids.add((capability.id, capability.url))
-        # An unconfigured native tool could come from a dynamic or per-run capability, or a
-        # direct request. Legacy wire data cannot distinguish an equal caller-chosen ID, so
-        # withhold that spelling from telemetry when no configured explicit ID claims it.
-        for tool in parameters.native_tools:
-            if (
-                isinstance(tool, MCPServerTool)
-                and (tool.id, tool.url) not in explicit_ids
-                and MCP(tool.url, native=True, local=False).id == tool.id
-            ):
-                url_ids.add(tool.id)
+        url_ids, legacy_dynamic_local_ids = _legacy_url_ids(parameters, agent)
     parameters._telemetry_mcp_url_ids = url_ids  # pyright: ignore[reportPrivateUsage]
     if toolset_ids is None:
         toolset_ids = legacy_dynamic_local_ids
@@ -326,6 +306,61 @@ def restore_telemetry_mcp_url_ids(
                 toolset_ids.update(mcp_telemetry_url_toolset_ids(toolset))
     parameters._telemetry_mcp_url_toolset_ids = toolset_ids  # pyright: ignore[reportPrivateUsage]
     parameters._telemetry_mcp_url_tool_names = tool_names  # pyright: ignore[reportPrivateUsage]
+
+
+def _legacy_url_ids(
+    parameters: ModelRequestParameters, agent: AbstractAgent[AgentDepsT, OutputDataT] | None
+) -> tuple[set[str], set[str]]:
+    """The URL IDs a legacy payload omitted, and the local IDs of dynamic capabilities' MCP toolsets among them."""
+    url_ids = model_request_telemetry_url_ids(parameters)
+    legacy_dynamic_local_ids: set[str] = set()
+    configured_capabilities: list[AbstractCapability[Any]] = []
+    if agent is not None:
+        configured_capabilities = list(leaf_capabilities(agent.root_capability))
+        url_ids.update(mcp_telemetry_url_ids(configured_capabilities))
+        if any(isinstance(capability, DynamicCapability) for capability in configured_capabilities):
+            # Legacy payloads cannot resolve a dynamic capability's local MCP toolset.
+            # Match the metadata MCPToolset writes before treating equal IDs as MCP-owned.
+            legacy_dynamic_local_ids = {
+                tool.capability_id
+                for tool in parameters.function_tools
+                if tool.capability_id is not None
+                and tool.capability_id == tool.toolset_id
+                and tool.metadata is not None
+                and {'meta', 'annotations', 'task'} <= tool.metadata.keys()
+                and isinstance(tool.metadata['task'], bool)
+            }
+            url_ids.update(legacy_dynamic_local_ids)
+        for toolset in agent.toolsets:
+            url_ids.update(mcp_telemetry_url_ids([], toolset))
+    url_ids.update(_unclaimed_native_url_ids(parameters, configured_capabilities))
+    return url_ids, legacy_dynamic_local_ids
+
+
+def _unclaimed_native_url_ids(
+    parameters: ModelRequestParameters, configured_capabilities: list[AbstractCapability[Any]]
+) -> list[str]:
+    """The IDs of native MCP server tools that equal their URL's ID and that no configured explicit ID claims."""
+    # Legacy payloads omit per-run provenance. Static explicit IDs can be recovered
+    # from the agent; dynamic and per-run overrides leave only the resolved native tool.
+    explicit_ids: set[tuple[str | None, str | None]] = set()
+    for capability in configured_capabilities:
+        if isinstance(capability, MCP) and capability._telemetry_url_derived_id is None:  # pyright: ignore[reportPrivateUsage]
+            if isinstance(capability.native, MCPServerTool):
+                explicit_ids.add((capability.native.id, capability.native.url))
+            elif capability.native is not False:
+                # A configured native factory can own an explicit ID before it resolves.
+                explicit_ids.add((capability.id, capability.url))
+    # An unconfigured native tool could come from a dynamic or per-run capability, or a
+    # direct request. Legacy wire data cannot distinguish an equal caller-chosen ID, so
+    # withhold that spelling from telemetry when no configured explicit ID claims it.
+    return [
+        tool.id
+        for tool in parameters.native_tools
+        if isinstance(tool, MCPServerTool)
+        and (tool.id, tool.url) not in explicit_ids
+        and MCP(tool.url, native=True, local=False).id == tool.id
+    ]
 
 
 class _ModelRequestTransport(TemporalParameterTransport[ModelRequestParams, tuple[_RequestParams, Any]]):
@@ -347,6 +382,7 @@ class _ModelRequestTransport(TemporalParameterTransport[ModelRequestParams, tupl
                 telemetry_mcp_url_tool_names=params.model_request_parameters._telemetry_mcp_url_tool_names,  # pyright: ignore[reportPrivateUsage]
                 serialized_run_context=self._durability.run_context_type.serialize_run_context(ctx),
                 model_id=params.model_id,
+                attempt=params.attempt,
             ),
             ctx.deps,
         )
@@ -367,6 +403,7 @@ class _ModelRequestTransport(TemporalParameterTransport[ModelRequestParams, tupl
             model_settings=cast(ModelSettings | None, request.model_settings),
             model_request_parameters=request.model_request_parameters,
             run_context=ctx,
+            attempt=request.attempt,
         )
 
 
@@ -505,3 +542,54 @@ class _WorkspaceCallTransport(TemporalParameterTransport[WorkspaceCallParams, tu
         wire, deps = payload
         ctx = self._durability.deserialize_operation_run_context(wire.serialized_run_context, deps)
         return WorkspaceCallParams(run_context=ctx, ref=wire.ref, call=wire.call)
+
+
+class TemporalParameterTransports(ParameterTransports):
+    """Carry every operation's parameters into a Temporal activity."""
+
+    # `PydanticAIPayloadConverter` dumps with `to_json`, which dumps by alias by default.
+    _function_args_by_alias = True
+
+    def __init__(self, durability: TemporalDurability[Any]) -> None:
+        self._durability = durability
+
+    def model_request(self, result_type: object) -> _ModelRequestTransport:
+        return _ModelRequestTransport(self._durability, result_type=result_type)
+
+    def compact_messages(self) -> _CompactMessagesTransport:
+        return _CompactMessagesTransport(self._durability)
+
+    def cancel_suspended_response(self) -> _CancelTransport:
+        return _CancelTransport(self._durability)
+
+    def event_stream_handler(self) -> _EventStreamHandlerTransport:
+        return _EventStreamHandlerTransport(self._durability)
+
+    def capability_operation(self, declaration: CapabilityMethodDeclaration) -> _CapabilityOperationTransport:
+        return _CapabilityOperationTransport(self._durability, declaration)
+
+    def workspace_call(self) -> _WorkspaceCallTransport:
+        return _WorkspaceCallTransport(self._durability)
+
+    def function_call(self, toolset: FunctionToolset[Any]) -> _FunctionCallTransport:
+        return _FunctionCallTransport(self._durability, toolset)
+
+    async def prepare_function_call(
+        self, toolset: FunctionToolset[Any], params: ToolsetCallToolParams
+    ) -> ToolsetCallToolParams:
+        return await revalidate_function_call(toolset, params, engine_spec=TEMPORAL_ENGINE_SPEC)
+
+    def mcp_call(self, toolset: AbstractToolset[Any]) -> _MCPCallTransport:
+        return _MCPCallTransport(self._durability, toolset)
+
+    def get_tools(self, toolset: AbstractToolset[Any]) -> _GetToolsTransport:
+        return _GetToolsTransport(self._durability)
+
+    def get_instructions(self, toolset: AbstractToolset[Any]) -> _GetInstructionsTransport:
+        return _GetInstructionsTransport(self._durability)
+
+    def dynamic_get_tools(self, toolset: DynamicToolset[Any]) -> _DynamicGetToolsTransport:
+        return _DynamicGetToolsTransport(self._durability)
+
+    def dynamic_call(self, toolset: DynamicToolset[Any]) -> _DynamicCallTransport:
+        return _DynamicCallTransport(self._durability)

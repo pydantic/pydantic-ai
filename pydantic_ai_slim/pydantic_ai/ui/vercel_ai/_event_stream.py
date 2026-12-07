@@ -11,6 +11,7 @@ from pydantic_core import to_json
 from ...exceptions import RunCancelled, RunTimedOut
 from ...messages import (
     ERROR_OUTCOMES,
+    CapabilityLoadDeltaEvent,
     CompactionPart,
     CustomEvent,
     EnqueuedMessagesEvent,
@@ -18,6 +19,8 @@ from ...messages import (
     FinishReason as PydanticFinishReason,
     FunctionToolCallEvent,
     FunctionToolResultEvent,
+    ModelResponseRejectedEvent,
+    ModelSettingsDeltaEvent,
     NativeToolCallPart,
     NativeToolReturnPart,
     OutputToolCallEvent,
@@ -36,15 +39,29 @@ from ...output import OutputDataT
 from ...run import AgentRunResultEvent
 from ...tools import AgentDepsT, DeferredToolRequests
 from .. import UIEventStream
-from .._adapter import compaction_payload, enqueued_messages_for_client
+from .._adapter import (
+    capability_load_delta_payload,
+    compaction_payload,
+    enqueued_messages_for_client,
+    model_response_rejected_payload,
+    model_settings_delta_payload,
+    tool_availability_delta_payload,
+)
+from .._utils import TOOL_INTERRUPTED_BY_ERROR, client_error_text, client_tool_return, return_ui_visibility
 from ._utils import (
+    CAPABILITY_LOAD_DELTA_DATA_TYPE,
     COMPACTION_DATA_TYPE,
-    DATA_CHUNK_TYPES,
     ENQUEUED_MESSAGES_DATA_TYPE,
+    MODEL_RESPONSE_REJECTED_DATA_TYPE,
+    MODEL_SETTINGS_DELTA_DATA_TYPE,
     TOOL_AVAILABILITY_DELTA_DATA_TYPE,
+    DataCarryingChunk,
     dump_message_metadata,
     dump_provider_metadata,
+    dump_text_metadata,
+    iter_citation_source_chunks,
     iter_metadata_chunks,
+    merged_text_citations,
     tool_return_output,
 )
 from .request_types import RequestData
@@ -134,6 +151,11 @@ class VercelAIEventStream(UIEventStream[RequestData, BaseChunk, AgentDepsT, Outp
     `output-error` with no input announcement in between.
     """
 
+    _text_parts: list[TextPart] = field(default_factory=list[TextPart])
+    """Text parts streamed so far into the current UI text part."""
+    _source_urls: set[str] = field(default_factory=set[str])
+    """Web source URLs already emitted as `source-url` chunks, so each source is listed once per message."""
+
     @property
     def response_headers(self) -> Mapping[str, str] | None:
         return VERCEL_AI_DSP_HEADERS
@@ -188,8 +210,29 @@ class VercelAIEventStream(UIEventStream[RequestData, BaseChunk, AgentDepsT, Outp
         # normally fires at the call/result event, but a mid-stream error aborts the run before either,
         # leaving the client stuck in `input-streaming`. The base class synthesizes the open part's
         # `PartEndEvent` on error, which `handle_tool_call_end` stashes here, so flush whatever remains.
-        for part in self._streamed_call_parts.values():
-            yield self._tool_input_available_chunk(part)
+        # On SDK v6+ the call is closed with `tool-input-error` instead, as the run discarded it:
+        # `tool-input-available` would have the client run it through `onToolCall`. Its error text is
+        # the synthetic closeout result, under the same visibility as the base class's closeout: nothing
+        # is sent when that result is hidden, e.g. a `'private'` call took over the call's id.
+        # A cancelled run whose `on_cancel` raised stopped these calls rather than failing them, so they're left as
+        # `on_cancelled` leaves them.
+        for part in () if self._on_cancel_failed else self._streamed_call_parts.values():
+            if self.sdk_version < 6:
+                yield self._tool_input_available_chunk(part)
+                continue
+            closeout = ToolReturnPart(
+                tool_name=part.tool_name,
+                content=TOOL_INTERRUPTED_BY_ERROR,
+                tool_call_id=part.tool_call_id,
+                outcome='failed',
+            )
+            visibility = return_ui_visibility(closeout, self._call_ui_visibilities, self.default_ui_visibility)
+            client_closeout = client_tool_return(closeout, visibility)
+            if client_closeout is not closeout:
+                # As the base class's closeout does: the client holding the history is warned once.
+                self._closeout_hid_tools = True
+            if client_closeout is not None:
+                yield self._tool_input_error_chunk(part, client_closeout)
         self._streamed_call_parts.clear()
 
         # No `MessageMetadataChunk` here: an errored run has no `AgentRunResultEvent` to source
@@ -206,12 +249,16 @@ class VercelAIEventStream(UIEventStream[RequestData, BaseChunk, AgentDepsT, Outp
 
     async def handle_text_start(self, part: TextPart, follows_text: bool = False) -> AsyncIterator[BaseChunk]:
         provider_metadata = dump_provider_metadata(
-            id=part.id, provider_name=part.provider_name, provider_details=part.provider_details
+            id=part.id,
+            provider_name=part.provider_name,
+            provider_details=part.provider_details,
+            canonical_system=self._canonical_system_for(part.provider_name),
         )
         if follows_text:
             message_id = self.message_id
         else:
             message_id = self.new_message_id()
+            self._text_parts = []
             yield TextStartChunk(id=message_id, provider_metadata=provider_metadata)
 
         if part.content:
@@ -225,11 +272,15 @@ class VercelAIEventStream(UIEventStream[RequestData, BaseChunk, AgentDepsT, Outp
             yield TextDeltaChunk(id=self.message_id, delta=delta.content_delta, provider_metadata=provider_metadata)
 
     async def handle_text_end(self, part: TextPart, followed_by_text: bool = False) -> AsyncIterator[BaseChunk]:
+        # Consecutive text parts stream into one UI text part, whose metadata is sent on its `text-end` chunk.
+        self._text_parts.append(part)
         if not followed_by_text:
-            provider_metadata = dump_provider_metadata(
-                id=part.id, provider_name=part.provider_name, provider_details=part.provider_details
+            yield TextEndChunk(
+                id=self.message_id,
+                provider_metadata=dump_text_metadata(self._text_parts, canonical_system_for=self._canonical_system_for),
             )
-            yield TextEndChunk(id=self.message_id, provider_metadata=provider_metadata)
+            for chunk in iter_citation_source_chunks(merged_text_citations(self._text_parts), self._source_urls):
+                yield chunk
 
     async def handle_thinking_start(
         self, part: ThinkingPart, follows_thinking: bool = False
@@ -240,6 +291,7 @@ class VercelAIEventStream(UIEventStream[RequestData, BaseChunk, AgentDepsT, Outp
             signature=part.signature,
             provider_name=part.provider_name,
             provider_details=part.provider_details,
+            canonical_system=self._canonical_system_for(part.provider_name),
         )
         yield ReasoningStartChunk(id=message_id, provider_metadata=provider_metadata)
         if part.content:
@@ -264,6 +316,7 @@ class VercelAIEventStream(UIEventStream[RequestData, BaseChunk, AgentDepsT, Outp
             signature=part.signature,
             provider_name=part.provider_name,
             provider_details=part.provider_details,
+            canonical_system=self._canonical_system_for(part.provider_name),
         )
         yield ReasoningEndChunk(id=self.message_id, provider_metadata=provider_metadata)
 
@@ -289,6 +342,7 @@ class VercelAIEventStream(UIEventStream[RequestData, BaseChunk, AgentDepsT, Outp
                 tool_kind=part.tool_kind,
                 provider_name=part.provider_name,
                 provider_details=part.provider_details,
+                canonical_system=self._canonical_system_for(part.provider_name),
             ),
         )
         if part.args:
@@ -317,9 +371,10 @@ class VercelAIEventStream(UIEventStream[RequestData, BaseChunk, AgentDepsT, Outp
         # Stash the streamed part. `_handle_tool_call` (post-validation) takes over emission
         # in the normal flow and pops the stash. If the agent raises before the call event
         # fires (e.g. output-tool `UnexpectedModelBehavior` with no `final_result`, or a
-        # mid-stream error while the call is still streaming), the stash survives and the
-        # `tool-input-available` is backfilled by `_handle_tool_result` or, for an interrupted
-        # run with no result event, flushed by `on_error`.
+        # mid-stream error while the call is still streaming), the stash survives and
+        # `_handle_tool_result` or, for an interrupted run with no result event, `on_error` closes
+        # it: with `tool-input-error` on SDK v6+, so the client doesn't run a discarded call
+        # through `onToolCall`, and with a backfilled `tool-input-available` on v5.
         self._streamed_call_parts[part.tool_call_id] = part
         return
         # Marks this an async generator.
@@ -335,8 +390,32 @@ class VercelAIEventStream(UIEventStream[RequestData, BaseChunk, AgentDepsT, Outp
                 id=part.id,
                 provider_name=part.provider_name,
                 provider_details=part.provider_details,
+                canonical_system=self._canonical_system_for(part.provider_name),
                 tool_kind=part.tool_kind,
             ),
+        )
+
+    def _tool_input_error_chunk(self, part: ToolCallPart, result: ToolReturnPart) -> ToolInputErrorChunk:
+        """Build the `tool-input-error` chunk closing a tool call that didn't run, in place of `tool-input-available`.
+
+        The client keeps the call in `output-error`, which reloads as a `'failed'` return. A discarded call's
+        closeout can be a `'success'` stub ("Tool not executed …") or `'interrupted'`, so that outcome rides the
+        metadata channel as the claim `load_messages` restores, as `dump_messages` does for an outcome the part
+        state can't represent.
+        """
+        return ToolInputErrorChunk(
+            tool_call_id=part.tool_call_id,
+            tool_name=part.tool_name,
+            input=part.args_as_dict(),
+            provider_metadata=dump_provider_metadata(
+                id=part.id,
+                provider_name=part.provider_name,
+                provider_details=part.provider_details,
+                canonical_system=self._canonical_system_for(part.provider_name),
+                tool_kind=part.tool_kind,
+                outcome=result.outcome if result.outcome in ('success', 'interrupted') else None,
+            ),
+            error_text=client_error_text(result),
         )
 
     async def handle_function_tool_call(self, event: FunctionToolCallEvent) -> AsyncIterator[BaseChunk]:
@@ -383,6 +462,7 @@ class VercelAIEventStream(UIEventStream[RequestData, BaseChunk, AgentDepsT, Outp
                 id=part.id,
                 provider_name=part.provider_name,
                 provider_details=part.provider_details,
+                canonical_system=self._canonical_system_for(part.provider_name),
                 tool_kind=part.tool_kind,
             ),
         )
@@ -391,9 +471,7 @@ class VercelAIEventStream(UIEventStream[RequestData, BaseChunk, AgentDepsT, Outp
         if self.sdk_version >= 6 and part.outcome == 'denied':
             yield ToolOutputDeniedChunk(tool_call_id=part.tool_call_id)
         elif part.outcome in ERROR_OUTCOMES:
-            yield ToolOutputErrorChunk(
-                tool_call_id=part.tool_call_id, error_text=part.model_response_str(wrap_if_error=False)
-            )
+            yield ToolOutputErrorChunk(tool_call_id=part.tool_call_id, error_text=client_error_text(part))
         else:
             # `'success'` and `'interrupted'` both render as neutral tool output. Only the error
             # outcomes are errors; `'interrupted'` (a call cut off before it produced a result)
@@ -411,18 +489,28 @@ class VercelAIEventStream(UIEventStream[RequestData, BaseChunk, AgentDepsT, Outp
     async def handle_compaction(self, part: CompactionPart) -> AsyncIterator[BaseChunk]:
         yield DataChunk(
             type=COMPACTION_DATA_TYPE,
-            data=compaction_payload(part),
+            data=compaction_payload(part, canonical_system=self._canonical_system_for(part.provider_name)),
         )
 
     async def handle_function_tool_result(self, event: FunctionToolResultEvent) -> AsyncIterator[BaseChunk]:
         async for chunk in self._handle_tool_result(event.part):
             yield chunk
 
+    async def handle_model_response_rejected(self, event: ModelResponseRejectedEvent) -> AsyncIterator[BaseChunk]:
+        # In the step that streamed the rejected response, which ends here: the next response gets a step of its own.
+        yield DataChunk(type=MODEL_RESPONSE_REJECTED_DATA_TYPE, data=model_response_rejected_payload(event))
+
+    async def handle_capability_load_delta(self, event: CapabilityLoadDeltaEvent) -> AsyncIterator[BaseChunk]:
+        yield DataChunk(type=CAPABILITY_LOAD_DELTA_DATA_TYPE, data=capability_load_delta_payload(event.part))
+
+    async def handle_model_settings_delta(self, event: ModelSettingsDeltaEvent) -> AsyncIterator[BaseChunk]:
+        yield DataChunk(type=MODEL_SETTINGS_DELTA_DATA_TYPE, data=model_settings_delta_payload(event.part))
+
     async def handle_tool_availability_delta(self, event: ToolAvailabilityDeltaEvent) -> AsyncIterator[BaseChunk]:
         part = event.part
         yield DataChunk(
             type=TOOL_AVAILABILITY_DELTA_DATA_TYPE,
-            data={'added': part.tools_added, 'tool_call_id': part.tool_call_id},
+            data=tool_availability_delta_payload(part),
         )
 
     async def handle_enqueued_messages(self, event: EnqueuedMessagesEvent) -> AsyncIterator[BaseChunk]:
@@ -439,6 +527,7 @@ class VercelAIEventStream(UIEventStream[RequestData, BaseChunk, AgentDepsT, Outp
             messages,
             sdk_version=self.sdk_version,
             generate_message_id=lambda _message, role, index: f'{event.enqueue_id}-{role}-{index}',
+            default_ui_visibility=self.default_ui_visibility,
         )
         yield DataChunk(
             type=ENQUEUED_MESSAGES_DATA_TYPE,
@@ -458,7 +547,7 @@ class VercelAIEventStream(UIEventStream[RequestData, BaseChunk, AgentDepsT, Outp
         # A data-carrying chunk payload (`DataChunk`, `SourceUrlChunk`, etc.) is passed through verbatim,
         # mirroring the tool-return metadata passthrough.
         payload = event.to_payload()
-        if isinstance(payload, DATA_CHUNK_TYPES):
+        if isinstance(payload, DataCarryingChunk):
             yield payload
         else:
             # The data is always the bare payload, whether or not the event is tool-scoped: a
@@ -472,9 +561,22 @@ class VercelAIEventStream(UIEventStream[RequestData, BaseChunk, AgentDepsT, Outp
 
         invalidated_part = self._invalidated_tool_calls.pop(tool_call_id, None)
         streamed_part = self._streamed_call_parts.pop(tool_call_id, None)
+        # The call closes with `tool-input-error` on SDK v6+ when its args failed validation, or when it
+        # was streamed but never made available: the run discarded it, by skipping it after the final
+        # result or by erroring or being cancelled before it ran. Backfilling `tool-input-available`
+        # would have the client run it through `onToolCall`.
+        input_error_part = invalidated_part
+        if (
+            input_error_part is None
+            and streamed_part is not None
+            and self.sdk_version >= 6
+            and part.outcome != 'denied'
+        ):
+            input_error_part = streamed_part
 
-        # Backfill `tool-input-available` if `_handle_tool_call` didn't emit it for this
-        # streamed call. Two cases:
+        # On SDK v5, backfill `tool-input-available` if `_handle_tool_call` didn't emit it for
+        # this streamed call (on v6+ only a denied call still gets the backfill; the others close
+        # with `tool-input-error` above). Two cases:
         # - The call was skipped because a final result was already processed: its call
         #   event is unvalidated (`args_valid is None`), so `_handle_tool_call` kept the
         #   stash, and the stub return arrives here.
@@ -482,41 +584,29 @@ class VercelAIEventStream(UIEventStream[RequestData, BaseChunk, AgentDepsT, Outp
         #   `UnexpectedModelBehavior` with no prior `final_result`). The base class then
         #   synthesizes a `ToolReturnPart(outcome='failed')` for the pending call, which
         #   arrives here.
-        # Without the backfill, v5/v6 frontends would move the call out of `input-streaming`
-        # with no input announcement in between.
-        # `invalidated_part is not None` means `_handle_tool_call` deliberately suppressed
-        # the chunk for the v6 invalidated path — don't backfill in that case.
-        if streamed_part is not None and invalidated_part is None:
+        # Without the backfill, a v5 frontend, or a v6 one for a denied call, would move the call
+        # out of `input-streaming` with no input announcement in between.
+        # `input_error_part is not None` means the chunk is deliberately suppressed on v6, for an
+        # invalidated or discarded call — don't backfill in that case.
+        if streamed_part is not None and input_error_part is None:
             yield self._tool_input_available_chunk(streamed_part)
 
         if self.sdk_version >= 6 and part.outcome == 'denied':
             yield ToolOutputDeniedChunk(tool_call_id=tool_call_id)
-        elif invalidated_part is not None:
-            # The original `tool-input-available` was suppressed because `args_valid=False`.
-            # Complete the v6 lifecycle by emitting `tool-input-error` instead of letting the
-            # result chunk (success/output-error) fire — the call never actually executed.
-            # `error_text` comes from `ToolReturnPart.model_response_str()` — the retry feedback
-            # itself, or the status part on the exhaustive output-strategy skip path (which says
-            # e.g. "Output tool not used …").
-            yield ToolInputErrorChunk(
-                tool_call_id=tool_call_id,
-                tool_name=invalidated_part.tool_name,
-                input=invalidated_part.args_as_dict(),
-                provider_metadata=dump_provider_metadata(
-                    id=invalidated_part.id,
-                    provider_name=invalidated_part.provider_name,
-                    provider_details=invalidated_part.provider_details,
-                    tool_kind=invalidated_part.tool_kind,
-                ),
-                error_text=part.model_response_str(wrap_if_error=False),
-            )
+        elif input_error_part is not None:
+            # The original `tool-input-available` was suppressed because `args_valid=False`, or
+            # never sent for a call the run discarded. Complete the v6 lifecycle by emitting
+            # `tool-input-error` instead of letting the result chunk (success/output-error) fire —
+            # the call never actually executed. `error_text` comes from
+            # `ToolReturnPart.model_response_str()` — the retry feedback itself, the synthetic
+            # interruption message, or the status part on the exhaustive output-strategy skip path
+            # (which says e.g. "Output tool not used …").
+            yield self._tool_input_error_chunk(input_error_part, part)
         elif part.outcome in ERROR_OUTCOMES:
             # A retry takes the error channel like a failure does, and its `error_text` is the
             # feedback itself — unwrapped, and with none of the instruction framing the retry part
             # it replaces rendered (https://github.com/pydantic/pydantic-ai/pull/4869).
-            yield ToolOutputErrorChunk(
-                tool_call_id=tool_call_id, error_text=part.model_response_str(wrap_if_error=False)
-            )
+            yield ToolOutputErrorChunk(tool_call_id=tool_call_id, error_text=client_error_text(part))
         else:
             # `'success'` and `'interrupted'` both render as neutral tool output. Only the error
             # outcomes are errors; a synthesized `'interrupted'` return (from message-history repair)

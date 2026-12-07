@@ -6,15 +6,145 @@ description: Open and advance a PR — write current metadata, apply the bounded
 
 # pushing-commits-to-the-repo
 
-Pushing starts a loop; it does not end the task. **Work stops only when CI is green on the current
-HEAD AND no comment is left unresolved.** A fork PR also needs its required hosted review on the
-current HEAD (step 3 of the loop).
+Pushing starts a loop; it does not end the task. **Work stops only when the current HEAD meets the
+merge bar below, every comment is triaged, and metadata is current.**
 Apply the [prose-only documentation exception](#prose-only-documentation) when that exception covers the whole PR.
 
-Lifecycle: implement → targeted verification → commit → pre-push gate → push → CI → hosted review (fork PRs) → metadata.
+Lifecycle: implement → targeted verification → commit → pre-push gate → push → CI → required reviews → metadata → handback → watch until merge or close.
 Apply the exceptions below at each gate.
 
+## Model tiers
+
+Choose by the session's model family, not by the harness.
+
+| Family | Strong | Light |
+|---|---|---|
+| Claude | latest Opus | latest Haiku |
+| GPT | latest Sol | latest Luna |
+| Other | session's model | session's model |
+
+Start sessions that drive a PR on the strong tier.
+Use the light tier for the metadata check and, when your environment provides it, local `/review-branch` runs.
+Use the light tier for pre-push review until hosted review has commented on two earlier pushes.
+Then use the strong tier for pre-push review.
+Pass the model explicitly when the dispatch accepts one.
+Set the light model's effort from the PR's complexity.
+
+## Merge bar
+
+[Who merges](#who-merges) says who merges a PR that meets this bar.
+
+| Size label | Needs |
+|---|---|
+| S | CI green, `PR Review Checks` passed, `Gate: review findings dispositioned` passed, and a clean douwebot approval. An obviously trivial S PR needs CI green, `PR Review Checks` passed and `Gate: review findings dispositioned` passed only. |
+| M, L, XL | CI green, `PR Review Checks` passed, `Gate: review findings dispositioned` passed, and a clean douwebot approval. |
+
+Judge an S PR trivial only for string fixes or a clearly positive one-file docs update.
+State that judgment in the PR body.
+Until a size label exists, do not claim the trivial-S exception.
+Clean means douwebot's latest non-dismissed completed verdict on the current head is `APPROVE`.
+It also means no douwebot findings on that head except settled optional findings.
+A settled optional finding is an inline comment on that approval that starts with `Optional:` and whose review thread is resolved.
+Blocking findings and review-body findings block, resolved or not. An unresolved optional finding blocks.
+Address every douwebot comment, including `Optional:` comments.
+After addressing comments, obtain a clean approval on the resulting head.
+Resolve every review thread.
+
+Douwebot posts as `github-actions[bot]` through the trusted [PR Bots publisher](../../../.github/workflows/bots.yml).
+Verify its successful run and `<!-- douwebot:review run=<id> head=<sha> engine=<claude|opencode|opencode-zai> -->` receipt.
+Legacy receipts omit `engine` or carry `engine=opencode-deepinfra`.
+`CI Review` can use the same bot account but carries a separate gh-aw receipt; it cannot satisfy this bar.
+Associate inline comments with the `head=` in their parent review's receipt, or with the comment's `original_commit_id` when the parent has none, because GitHub can move both a review's and a comment's `commit_id` after a push.
+A clean, maintainer-authorized `douwebot:review-agent-config` approval satisfies the same requirement for protected paths.
+A human approval does not substitute for douwebot.
+
+`PR Review Gates` enforces the douwebot approval on M/L/XL against the recomputed size and exactly one matching label.
+On size S the douwebot approval remains a manual judgment. `Gate: review findings dispositioned` applies at every size.
+Review enforcement skips merge groups after admission, except `Gate: .github changes by a maintainer`, which judges each pull request the group carries.
+On M, L and XL, the `Gate: clean douwebot approval` status reads `failure` until the head has a clean douwebot approval.
+Its description `Requires a marked, successful douwebot approval on the current head.` means douwebot has not approved this head.
+If douwebot already reviewed the head, triage its findings in step 4; otherwise trigger douwebot as step 3 of the loop says. Do not debug that failure as a CI failure.
+
+`PR Review Checks` passed means its commit status reads `success` on the current head.
+[`.github/workflows/AGENTS.md`](../../../.github/workflows/AGENTS.md#pr-review-checks-reviews-every-same-repository-pull-request-head) and [`publish_pr_review_checks.py`](../../../.github/scripts/publish_pr_review_checks.py) define the workflow and its verdict.
+A maintainer can pass a head despite its findings by applying `pr-review-checks:accepted`. That label covers only the current head; a push removes it.
+The label passes only the `PR Review Checks` status: each finding still needs its reply for `Gate: review findings dispositioned`.
+Never apply `pr-review-checks:accepted` yourself.
+`PR Review Checks` posts as `github-actions[bot]` with its own `<!-- pr-review-checks run=… head=… -->` receipt. Its comments are not douwebot comments.
+
+### Who merges
+
+Adding a PR to the merge queue counts as merging it.
+A maintainer with merge rights (Douwe, Aditya, Mike or David) merges at the merge bar.
+Merge a PR yourself only in these two cases.
+
+**A flake fix.** Once its head meets the merge bar, add it to the merge queue yourself.
+Enqueue it after the final metadata check.
+[Flake fixes](#flake-fixes) defines a flake fix.
+
+**A re-enqueue.** Re-enqueue a PR the merge queue removed when all of these hold:
+
+- A maintainer enqueued it, or you enqueued it as a flake fix.
+- The removal's `reason` is `failed_checks`.
+- No maintainer asked to hold the PR since that enqueue.
+- Since that enqueue, the PR changed only by merging `main` without conflicts, or by commits that meet the [Flake fixes](#flake-fixes) conditions other than the size label. Outside the flake-fixed test module and its cassettes and snapshots, `git diff main...<enqueued-head>` equals `git diff main...HEAD`, with `main` freshly fetched. If you cannot establish the head at enqueue, hand the PR to a maintainer.
+- You pushed every commit since that enqueue.
+- Its current head meets the merge bar again.
+
+In every other case, hand the PR to a maintainer.
+For a removed PR, comment that it is ready to re-enqueue once its current head meets the merge bar again.
+
+### Merge-queue removals
+
+A merge-queue removal posts no comment and leaves the PR open. Detect it as a new `removed_from_merge_queue` event in `gh api --paginate repos/pydantic/pydantic-ai/issues/<number>/timeline` while the PR is still open; a merge logs the same event.
+Diagnose the failed jobs of the PR's newest `merge_group` run (`head_branch` `gh-readonly-queue/main/pr-<number>-<sha>`) as step 2 of "After you push — the loop" requires.
+A merge group cancels its run once a job fails or times out, so most of its cancelled jobs neither passed nor failed. The `cancel-after-<job>` job that ran names the cause; a timed-out job also ends `cancelled`, and its log says it exceeded the maximum execution time.
+After diagnosing, post a PR comment that names each failed job and its cause, with evidence: your fix commit, a known flake, or a failure already on `main`.
+[Who merges](#who-merges) says whether you re-enqueue it.
+
+### Flake claims
+
+Claim a flake through its GitHub issue before you fix it, so that two agents never fix the same flake.
+
+1. Search the open issues for the failing test: `gh issue list -R pydantic/pydantic-ai --state open --search '<test name> in:title'`. Also search the closed `flake` issues: `gh issue list -R pydantic/pydantic-ai --state closed --label flake --search '<test name> in:title'`. If a closed issue's fix PR has merged to `main`, merge `main` into your branch instead of fixing the flake again.
+2. If no open issue names the test, file one. Title it `Flaky <test node id>`, label it `flake`, and link the failing CI run in the body.
+3. Cite the issue as evidence that the failure is a known flake.
+4. A claim is a comment on the issue that says you are fixing the flake and names your branch. Agents often share one GitHub account, so a claim is yours only when it names your branch.
+5. A claim expires one hour after it is posted, unless an open fix PR closes the issue. List the PRs that close the issue with `gh issue view <issue> --json closedByPullRequestsReferences`, then read each one's state with `gh pr view <number> --json state`. If an unexpired claim names another branch, do not fix the flake.
+6. A plain assignment with no claim comment is a maintainer's own claim. It does not expire. Leave that flake to them.
+7. To claim an unclaimed issue, or one whose claim expired, post your claim comment. Also assign yourself when you can, as a visible marker. Claim the issue before you write the fix. Open the fix PR within one hour of the claim.
+8. The fix PR closes the issue: put `Closes #<issue>` in its body.
+
+A flake that this PR's diff introduced needs no issue. Fix it in this PR.
+
+### Flake fixes
+
+A flake fix removes the source of nondeterminism that makes a test fail intermittently, so it passes deterministically.
+The trivial-S exception does not apply: require a clean douwebot approval.
+All of these must hold:
+
+- The PR body links a CI run where the test failed.
+- Unless this PR's own diff introduced the flake, the PR body closes the flake's issue, and you claimed that issue before you wrote the fix, as [Flake claims](#flake-claims) says.
+- The PR body names the root cause and a reproduction that fails without the fix and passes with it.
+  Force the failure, for example with a `pytest-randomly` seed, a forced ordering or a frozen clock.
+  Or run the test repeatedly, and report its failure count without the fix and zero failures in at least as many runs with it.
+- Every changed file is the failing test's module, or a cassette or snapshot of it.
+- The PR is labeled `size: S` or `size: M`.
+- The diff removes no test.
+- The diff adds no `skip`, `skipif`, `xfail`, `flaky` or rerun marker.
+- The diff deletes no assertion.
+- The diff loosens no assertion: no wider tolerance, longer timeout or weaker matcher. Replacing a short readiness wait with `READINESS_WAIT_TIMEOUT` from `tests/_timeouts.py`, as `agent_docs/concurrency.md` recommends, is not a longer timeout.
+- The diff adds no real wait or in-test retry. A `sleep` or a polling loop is a real wait; waiting on an `Event` is not.
+
+If any condition fails, hand the PR to a maintainer.
+
 ## When you open the PR
+
+### Carry maintainer ownership onto the PR
+
+For [immediate maintainer work](../file-followup-issue/SKILL.md#maintainer-routing-mechanics), assign the PR to the same human maintainer.
+Use `gh pr create --assignee <maintainer-login>` or `gh pr edit <number> --add-assignee <maintainer-login>`.
+Recover the owner from existing context or the linked issue's maintainer assignee and `pydanty:skip` label.
 
 ### Write the title and body
 
@@ -23,6 +153,13 @@ Follow the title and template rules in the root `AGENTS.md`.
 Put every closing issue reference at the start of the body, immediately after any required
 attribution line. These references are the first non-attribution content; use one `Closes #<issue>`
 line per issue the PR will close. Put related but non-closing issues in the explanation instead.
+
+A delta that states or implies a security rule gets a human's eye before it ships: list each such
+sentence in the body under a `Security claims` heading, and ask the author to confirm them. A
+non-interactive run has nobody to ask, so it lists them under that heading and says in its handback
+that they are unconfirmed, rather than skipping the list or stalling on a question. This holds for
+every PR, the prose-only documentation path included, which is where such sentences are usually
+written. The heading and its list do not count toward the body limit below.
 
 Keep visible body content within 40 lines. Exclude template lines and collapsed `<details>`
 contents from the count. For a feature or behavior change, use this order:
@@ -66,27 +203,55 @@ end of the body, before the checklist. Skip the section entirely when the log is
 ```
 
 Do not copy the decisions template's instructions into the PR body.
+Wrap every closing keyword inside a copied entry in backticks (`close`, `fix` or `resolve` in any form, followed by an issue reference). A bare closing keyword in the body closes that issue when the PR merges.
+The section is public. Leave out confidential or privileged reasoning. Keep session ids: a later agent uses them to find the session that made the decision.
 
 ### Keep labels current with the title and body
 
-For prose-only documentation, handle title, body, and labels directly. Otherwise, assign updates to the same subagent.
+For prose-only documentation, handle title, body, and labels directly. Otherwise, assign updates to the final metadata check's session.
 Reconcile labels whenever the title or body changes.
 
-Run `.agents/skills/pushing-commits-to-the-repo/label-catalog`. Read the printed file directly for prose-only documentation; otherwise give it to the subagent.
+Run `.agents/skills/pushing-commits-to-the-repo/label-catalog`. Read the printed file directly for prose-only documentation; otherwise give it to that session.
 The checked-in catalog supplies clones and worktrees without label-read requests.
 Run the helper with `--refresh` after creating, renaming, or updating repository labels.
 Commit refreshed catalog changes.
 The helper uses at most two requests and verifies completeness before replacing the catalog.
 Never fetch labels individually or pass raw label API responses.
 
-Keep the category label aligned with the PR's purpose (`bug`, `feature`, `docs`, `chore`, `refactor`).
+Keep the category label aligned with the PR's purpose: `bug`, `bug:unreleased`, `feature`, `docs`, `chore` or `dependency`. A refactor also carries `refactor`, alongside `chore`.
+A bug fix takes `bug:unreleased` in place of `bug` when no release shipped the defect. Remove `bug` if the PR carries it.
+Release notes leave `bug:unreleased` PRs out, because no user saw the bug.
+To check, find the commit that introduced the defect and the PR that merged it.
+A `v1` backport PR names that PR in its body.
+`gh pr list -R pydantic/pydantic-ai --base v1 --state merged --search '<number> in:body' --json mergeCommit` prints each backport's commit.
+Fetch the tags of `pydantic/pydantic-ai`, then run `git tag --contains <sha> --list 'v[0-9]*'` on the introducing commit and each backport commit.
+Ignore pre-release tags such as `v2.0.0b7`.
+When every output is then empty, no release shipped the defect.
+When you cannot identify the introducing commit, use `bug`.
+A PR labelled `test-suite` or `github-actions` takes `chore`, never `bug` or `bug:unreleased`.
+`.github/workflows/package-label.yml` fails such a PR when it lacks `chore` or carries `bug`.
 Add existing topic labels for every subject materially covered by the final title, body, and diff.
+Choose the `area:` and `provider:` topic labels this way:
+
+- Apply one or two `area:` labels when the change touches a subsystem in the catalog. The repo's own agentic workflows and bots take `area:agentic-workflows`; other repository infrastructure (CI, tests, routine dependency updates, contributor docs and skills) takes none.
+  A change to a package's extras or version constraints takes `area:packaging`.
+  Choose the subsystem whose code changes, not the API a reporter called.
+  A Harness capability built on a core concept takes that concept's area.
+  An engine label (`area:temporal`, `area:dbos`, `area:prefect`, `area:absurd` or `area:pgtask`) also takes `area:durable-exec`, which does not count toward the two.
+  A change labelled `pkg:evals`, `pkg:graph`, `pkg:pax` or `pkg:clai` takes no `area:` label: its package label is its segment. The exception is `area:clai2-web-ui`, for a `pkg:pax` change to its web UI.
+  `clai web` and `Agent.to_web()` live in `pydantic_ai_slim/pydantic_ai/` (`_cli/web.py`, `ui/_web/`), so a change to them is `pkg:core` and takes `area:web-chat-ui`.
+- Apply zero to two `provider:` labels, only when the behavior depends on a vendor endpoint. Leave them off when the change reproduces with `TestModel`.
+- Label a provider adapter's request or response mapping `area:models`. Label any other adapter change with the area of the feature it implements, such as `area:thinking` or `area:streaming`.
+- For an OpenAI-compatible vendor, apply `provider:<vendor>` when the catalog has one.
+  Add `provider:openai-compatible` when the change lands in the shared OpenAI classes, and apply it alone for a vendor without its own label or a custom `base_url`.
+  Never apply `provider:openai` to a compatible vendor.
+
 Ignore incidental references, checklist text, and verification boilerplate when choosing topics.
 Remove topic labels only when the final scope no longer supports those labels.
-Preserve size, priority, review, and automation labels. Do not create or rename labels unless the user requests that change.
+Preserve size, priority, review, and automation labels. Do not create or rename labels unless the user requests that change or approves a cluster name under [PR clusters](#pr-clusters).
 Apply label additions and removals in a batch with the title/body update. Verify the resulting metadata.
 
-Apply exactly one package label: `pkg:core`, `pkg:harness`, `pkg:clai2`, `pkg:evals`, `pkg:graph` or `pkg:clai`.
+Apply exactly one package label: `pkg:core`, `pkg:harness`, `pkg:pax`, `pkg:evals`, `pkg:graph` or `pkg:clai`.
 Use the catalog descriptions to choose. Tests and docs count toward the package they cover.
 Use `pkg:core` for repository infrastructure. For changes spanning packages, choose the package whose users the change serves.
 
@@ -94,20 +259,52 @@ Labelling needs triage permission on the repo (Pydantic team members and their a
 fails, quote the actual error rather than concluding you lack permission. Size labels are
 applied automatically — don't set them.
 
+#### PR clusters
+
+Your PR is in a cluster when it shares a theme with at least two other open PRs.
+Merged PRs do not count. A PR in a cluster keeps its label and prefix after the other PRs merge.
+Never delete a `cluster:` label, even after its work stream ends. Deleting it strips the label from every merged PR and erases the record.
+Bug fixes count when they share the theme, such as caching bugs or privilege-escalation bugs.
+Unrelated bug fixes do not form a cluster.
+
+Label every PR in a cluster `cluster:<name>`, and start its title with `[<name>] `.
+Name the cluster with one lowercase word, or two lowercase words joined by a hyphen: `cache`, `voice-authority`.
+Never apply the label without the prefix, or the prefix without the label.
+If creating or applying the label fails, apply neither. Tell the person driving you the cluster name and the error.
+After the prefix, the title follows the root `AGENTS.md` convention.
+
+A `cluster:` label marks a time-bound work stream. It adds to the PR's topic labels and never replaces them.
+It is not an `area:` label. An `area:` label such as `area:ui-adapters` marks a permanent subsystem.
+
+Detect clusters yourself. The people driving agents rarely name them, and a subagent does not know your sibling PRs.
+You usually notice a cluster because you started after another agent's work on the same theme, or because you coordinate with sibling PRs.
+When your PR is in a cluster:
+
+1. If another PR in the cluster carries a `cluster:` label, apply that label and its prefix to your PR, and stop.
+2. Otherwise, propose a cluster name to the person driving you. Do not hold the PR for the answer.
+3. Once that person approves the name, create the label with a one-line description of the theme.
+4. Apply the label and the prefix to your PR.
+5. Tell the agents driving the other PRs in the cluster to apply both to their PRs.
+   If you cannot reach one, tell the person driving you which PRs still lack them.
+
+David (`dsfaccini`) asked for this convention. The prefix makes a cluster easy to spot in PR lists.
+Release notes list PR titles, and a prefix catches the eye more than title text does.
+Release-note readers then notice what the team is focusing on.
+Raise objections to the convention with David instead of dropping the prefix.
+
 ## Prose-only documentation
 
-Prose-only documentation changes only natural-language text, including policy wording, docstring prose, and instruction wording.
+Prose-only documentation changes only natural-language text, including docstring prose and descriptive instruction wording.
+Substantive changes to instruction or review policy do not qualify.
 Executable code, code examples/snippets, configuration, schemas, CI logic, and machine-consumed data changes do not qualify.
 
-Skip `pre-push-review`, all local reviewers, extra hosted-review dispatches, the second-opinion choice, and the final metadata-subagent review.
+Skip `pre-push-review`, all local reviewers, the second-opinion choice, and the final metadata check.
 Handle metadata directly. Keep CI checks and triage comments already posted before handoff.
-Do not wait or poll for automatic hosted review completion or require its verdict.
-A skipped automatic review does not block handoff.
+Apply the merge bar, including its trivial-S exception, to required hosted reviews.
 
 Leave automatic configured CI and hosted review workflows unchanged; they may run independently.
 Do not edit workflows or triggers to implement this exception.
-Once CI is green and posted comments are triaged, hand David the PR diff to inspect and merge.
-Never merge the PR yourself.
+Once the merge bar is met and posted comments are triaged, hand the PR diff to the maintainer driving you, or another maintainer, to inspect and merge.
 
 ## Mechanical text/data refreshes
 
@@ -146,7 +343,7 @@ reviewers own that separate boundary. Every fresh reviewer here runs under the s
   Include the full branch diff as context for follow-ups, plus the prior findings to verify.
   Disable external diff and text conversion while gathering diffs.
 - Launch the reviewer tier defined by `pre-push-review` from the stable policy-base checkout.
-  Use the current harness's native no-history primitive and native read and search tools.
+  Start it as a fresh session of the current harness, with no prior history. A subagent of your own session does not qualify: it inherits the candidate's working directory and instructions instead of the policy base's.
   Harness-specific launch mechanics must not change the assigned review scope or rubric.
 - The reviewer may work the review rubric, or decompose this diff and fan out to subagents of its
   own where the diff's risk is specific enough that the rubric would not name it. That
@@ -172,7 +369,7 @@ reviewers own that separate boundary. Every fresh reviewer here runs under the s
   review material.
 - The reviewer returns text only; its review skill forbids local and external mutation.
 
-If the harness cannot launch a fresh no-history subagent, the gate is unsatisfied. Do not pass it
+If the harness cannot launch a fresh no-history session, the gate is unsatisfied. Do not pass it
 silently. Tell the author the gate cannot be met in this harness and offer the one substitute there
 is: clear the session and review the diff from a fresh read. Say plainly what it costs — you are
 still the agent that wrote the diff, now without the memory of writing it, and a cleared session
@@ -192,10 +389,21 @@ Apply the prose-only documentation and mechanical text/data exceptions above fir
 Otherwise, run this gate before the first push and later pushes while the review budget remains.
 The gate catches semantic defects before they consume a CI and hosted-review round.
 
-Dispatch `pre-push-review` at most three times per PR during one task. Count every dispatch,
-including repeated reviews after findings. Reserve the next count before dispatch and include
-`call N of 3` in the reviewer prompt. The final metadata review does not count against this budget,
-and neither does an additional local review the author asks for after the loop completes.
+Dispatch `pre-push-review` at most three times per PR during one task, plus the one remediation
+review below. Count every dispatch, including repeated reviews after findings. Reserve the next
+count before dispatch and include `call N of 3` in the reviewer prompt. The final metadata review
+does not count against this budget, and neither does an additional local review the author asks for
+after the loop completes.
+
+After the third review, the budget holds one remediation review. Dispatch it for the first
+remediation after the third review whose delta is neither [prose-only
+documentation](#prose-only-documentation) nor exempt under the exempt-delta table below. Apply the
+prose-only definition to the remediation delta, not to the whole PR. The remediation may fix a
+review finding or a CI failure. Scope the remediation review to the remediation delta: the diff from
+the last reviewed SHA to the remediation commit, plus the affected callers and invariants that
+[Review scope](#review-scope) names for follow-ups. Include `remediation review after call 3 of 3`
+in the reviewer prompt, and title its record `pre-push remediation review at <candidate-head-sha>`.
+That record in `pr-decisions.md` spends the remediation review.
 
 Record each dispatch in `pr-decisions.md` — not in the session, which does not survive a handoff:
 
@@ -219,17 +427,23 @@ session reads the budget off the log; without it the cap silently resets.
 
    ```bash
    POLICY_BASE_DIR="$(mktemp -d)/policy-base"
-   git worktree add --detach "$POLICY_BASE_DIR" "$POLICY_BASE_SHA"
+   slimtree new --detach "$POLICY_BASE_SHA" --path "$POLICY_BASE_DIR"
    # ... run the gate ...
-   git worktree remove --force "$POLICY_BASE_DIR"
+   slimtree rm --force --no-archive "$POLICY_BASE_DIR"
    ```
+
+   Use [slimtree](https://pypi.org/project/slimtree/) 0.4.0 or later when it is installed: it checks
+   out the commit without a second copy of the files. slimtree is optional. Without it, or when
+   `slimtree new` fails, run `git worktree add --detach "$POLICY_BASE_DIR" "$POLICY_BASE_SHA"`, and
+   remove the policy base with `git worktree remove --force "$POLICY_BASE_DIR"`. Remove the policy
+   base with the tool that made it.
 
    Put it outside the candidate worktree. A path inside it dirties the tree the clean check below
    is about to inspect. Materialize it for every review, including one that only needs to read
    instructions: whether the reviewer may decompose the diff turns on it, so skipping it would let
    your launch choice decide the review's scope, which the contract forbids you.
 3. Select the review scope above. Prepare the review bundle under the context contract.
-4. Launch the fresh subagent under the context contract above. Require actionable findings or
+4. Launch the fresh reviewer session under the context contract above. Require actionable findings or
    `current at <full-candidate-head-sha>`.
 5. Triage every finding. Remediate valid findings, rerun affected verification, and commit. Dismiss
    invalid findings only with concrete evidence. If a finding exposes a real design choice, API
@@ -237,20 +451,22 @@ session reads the budget off the log; without it the cap silently resets.
    evidence, and a recommendation; record the resulting decision. A remediation changes the
    candidate content. Reapply this gate, including its scope and exemptions, only while the budget remains.
    After a maintainer decision
-   changes the acceptance criteria, dispatch a different fresh subagent when the budget remains.
+   changes the acceptance criteria, dispatch a different fresh reviewer session when the budget remains.
    An evidence-backed dismissal on unchanged reviewed content does not require another pass.
    Escalate persistent disagreement.
 
 Stop after a review returns no findings. After the third review, remediate its findings and run the
-relevant local checks. Do not dispatch a fourth review. Continue with the push, CI, and hosted
-review. Budget exhaustion is one of four ways a pushed SHA can go un-reviewed; the others are an
-evidence-backed dismissal on unchanged reviewed content, above, an exempt delta from the table
-below, and a push the author authorized over a gate that could not be met, recorded under their
-name. The first three you may decide. The fourth only they may. Nothing else.
+relevant local checks. Do not dispatch a fourth review other than the remediation review above.
+Remediate the remediation review's findings, run the relevant local checks, and dispatch no further
+review. Continue with the push, CI, and hosted review. Budget exhaustion is one of four ways a
+pushed SHA can go un-reviewed; the others are an evidence-backed dismissal on unchanged reviewed
+content, above, an exempt delta from the table below, and a push the author authorized over a gate
+that could not be met, recorded under their name. The first three you may decide. The fourth only
+they may. Nothing else.
 
 Immediately before pushing, verify the worktree is clean and its tree equals the recorded reviewed tree.
 A different commit with the same tree keeps the verdict; record the new commit alongside the reviewed anchor.
-After third-review remediation, verify HEAD equals the locally checked remediation commit instead. Any other mismatch restarts the gate while the budget remains, unless
+When no review covers the last remediation, verify HEAD equals the locally checked remediation commit instead. Any other mismatch restarts the gate while the budget remains, unless
 the delta is exempt below.
 
 ### When a later push does not need another review
@@ -269,7 +485,7 @@ drift arbitrarily far from anything a reviewer read, each hop defensible on its 
 | Missing coverage, test-harness repairs, or fixture/snapshot corrections to established intended behavior | inspect the full diff: test code/data only; cite the established expectation and run affected tests; a snapshot must not bless a newly observed regression |
 | Output of the repo's own tooling (`make format`, lint autofix) | run that tooling on the reviewed SHA in a scratch checkout; its tree equals HEAD's |
 | Comments or docstrings only, no `docs/**` page | no non-comment line appears in `git diff <reviewed>..HEAD` |
-| Target-branch merge with no conflict resolution | `git diff <old-base>...<reviewed-head>` equals `git diff <new-base>...HEAD` |
+| Target-branch merge with no conflict resolution | `git diff main...<reviewed-head>` equals `git diff main...HEAD`, with `main` freshly fetched |
 | Commit or revert to a tree that was already reviewed | `git rev-parse HEAD^{tree}` equals a recorded reviewed tree |
 | Lockfile-only dependency bump | only lock and manifest paths changed |
 
@@ -284,7 +500,7 @@ To claim an exemption the table does not name, write down the rubric rung the de
 why it cannot, in `pr-decisions.md`.
 
 Never use the implementing agent as the reviewer. The one exception is the substitute the contract
-names for a harness that cannot launch a fresh no-history subagent at all — the author accepts it,
+names for a harness that cannot launch a fresh no-history session at all — the author accepts it,
 and it leaves this gate unsatisfied. Never treat this gate as test execution.
 
 Never force-push an open PR branch. Push follow-up commits so previous reviews remain valid;
@@ -301,7 +517,7 @@ These gates catch different failures; none replaces another:
 - **CI** runs the repository-wide type check, test, and coverage gates.
 - **Hosted reviewers** inspect the pushed diff with different models, instructions, and context.
 
-For prose-only documentation, follow the exception above instead of waiting for hosted review completion.
+For prose-only documentation, follow the exception above for local review and metadata.
 
 Capture the PR head SHA after the push. Every post-push gate below must prove it covered that SHA;
 if the head changes, capture the new SHA and restart the loop.
@@ -313,25 +529,52 @@ if the head changes, capture the new SHA and restart the loop.
    Its success certifies every job it contains, coverage included. Do not inspect individual jobs
    or their logs to reconfirm a success. Don't idle. If it fails, diagnose: fix if the failure is
    yours; if it's a known flake or pre-existing on main, say so with evidence.
-3. **Get the required hosted review on the captured SHA (fork PRs only).**
-   - **Same-repository PR:** no hosted review gates the loop. Do not wait for `CI Review`. It runs
+   When a flake fails your CI, fix it in this PR if this PR caused it.
+   For any other flake, find or file its issue as [Flake claims](#flake-claims) says.
+   Fix that flake in this PR only if you hold its claim, this PR is labeled `size: S` or `size: M`, and the fix stays within the root `AGENTS.md` scope rule.
+   Otherwise, if the issue's claim belongs to another branch or a maintainer, cite the issue as the flake's evidence and leave the fix to them.
+   In every other case, ask the person driving you whether to start a separate worktree and task to fix it.
+   Recommend yes.
+3. **Meet the merge bar on the captured SHA.**
+   - **`PR Review Checks`:** required for every PR. It starts on every push without a label, so watch it while CI runs.
+     Its verdict is a commit status on the PR head, not a check run: the `CI` run and
+     `commits/<sha>/check-runs` both miss it. Read it with
+     `gh api repos/pydantic/pydantic-ai/commits/<sha>/status --jq '.statuses[] | select(.context == "PR Review Checks")'`.
+     No status yet, or `pending`, means the review has not finished; wait for `success` or `failure`.
+     When the status reads "Awaiting maintainer", the author lacks write access.
+     Ask a maintainer to apply `trusted:ci-run`; the label also covers later pushes and starts the PR Bots labels.
+     It does nothing on a PR whose author has write access.
+     A fork PR gets no `PR Review Checks` status: recreate it as a same-repository PR.
+     A Dependabot push gets none either: a maintainer removes and reapplies `trusted:ci-run`.
+     A `failure` leaves the gate unsatisfied until a later head passes or a maintainer applies `pr-review-checks:accepted`.
+     A `failure` whose description names `Incomplete`, `No result` or a rerun, and not `Blocking findings`, has no finding to triage. Rerun that `PR Review Checks` run once, then escalate.
+     A rerun keeps the original run's `pr-review-checks.yml`, including the secrets its steps receive, but checks out its scripts from current `main`. When a fix to that workflow file has merged since, push a new head instead.
+     When the run posted findings, its `target_url` links that review. Triage the findings in step 4.
+   - **`Gate: review findings dispositioned`:** required for every PR. Read it like `PR Review Checks`: it is a commit status on the PR head.
+     It reads `failure` until every inline thread a review bot started has a reply that counts. Step 4 posts those replies.
+     Its `target_url` links the `PR Review Gates` run, whose summary lists each unanswered thread and why each reply does not count.
+   - **`CI Review`:** do not wait for it unless explicitly requested. On same-repository PRs, it runs
      when a user with write access approves the current head, when someone adds the `final-review`
      label, or on dispatch
      ([`.github/workflows/pydantic-ai-pr-review.md`](../../../.github/workflows/pydantic-ai-pr-review.md)
      is the source of truth). Do not add that label or dispatch the workflow unless the person
      driving you asks. When `CI Review` posts on your PR, triage its findings in step 4 like any
      other review.
-   - **Fork PR:** `CI Review` deliberately skips without leaving a head check. First apply the
+   - **Douwebot:** required for every same-repository PR, except an obviously trivial S PR.
+     A fork PR gets no douwebot review: recreate it as a same-repository PR. First apply the
      agent-config guard from `.github/workflows/bots.yml` to the captured base-to-head diff. If the
      PR changes an `AGENTS.md` or `CLAUDE.md` at any depth, `CLAUDE.local.md`, `.mcp.json`,
      `.claude/`, `.agents/`, or `agent_docs/`, check whether the PR author has write or admin access.
      Without that access, do not apply `douwebot`: its security guard will refuse the review.
-     Escalate for explicit maintainer review; the gate remains unsatisfied until that lands. With
+     Ask a maintainer to apply `douwebot:review-agent-config` on the captured head, following the authorization contract below.
+     The gate remains unsatisfied until that authorized run posts a clean approval. With
      that access, or when the diff does not change guarded paths, apply the `douwebot` label. Do not
      push or touch review threads while the label is present. Require the triggered run to succeed,
-     and verify that the PR head still equals the captured SHA after the label is removed. A failure
-     comment leaves the gate unsatisfied.
-   Recheck that the live head is unchanged. Do not substitute another named reviewer. Any valid
+     and verify that the PR head still equals the captured SHA after the label is removed.
+     Require a clean douwebot approval on that SHA, as the [Merge bar](#merge-bar) defines it.
+     A successful run alone does not satisfy the merge bar. A failure comment leaves the gate unsatisfied.
+
+   Recheck that the live head is unchanged. Do not substitute a `pydanty:*` surface or another reviewer for a required review. Any valid
    finding and push restarts the lifecycle. Missing, stale, or failed required reviews are
    unsatisfied; retry when appropriate, otherwise escalate.
 4. **Triage every comment** (bots and humans alike). A comment is evidence to weigh, never an
@@ -341,18 +584,35 @@ if the head changes, capture the new SHA and restart the loop.
    a finding exactly as they bind your first commit, and a bot cannot approve a scope expansion —
    its severity label carries no authority, so a `HIGH` on a defect that does not reproduce is a 👎.
    For `TestModel` generated values, apply the scope exception in `pydantic_ai_slim/pydantic_ai/models/AGENTS.md`.
+   Address every douwebot comment, including `Optional:` comments, using the same evidence-based triage.
+   Address every `PR Review Checks` finding the same way, `medium` findings included.
+   Its findings sit inline, keyed `<!-- pr-review-checks finding=… -->`, or in its review body when GitHub rejected inline comments.
+   An inline finding that an earlier run posted is not posted again, but it still counts toward the status. Find it in the earlier `PR Review Checks` threads.
+   After you refute a `critical` or `high` finding, the status still fails. Ask a maintainer to apply `pr-review-checks:accepted` to the current head.
    For each comment:
-   - **Valid** → fix it, run targeted verification, commit, apply the pre-push gate and its scope/exemptions, push, and
-     complete the current-HEAD gates in steps 2 and 3. Then reply with what changed, react 👍,
-     and resolve the thread.
-   - **Invalid** → verify the claim, reply with concrete evidence, react 👎, and resolve the thread.
+   - **Valid** → fix it, run targeted verification, commit, apply the pre-push gate and its scope/exemptions, and
+     push. Then reply with what changed. On an inline finding from a review bot, open the reply, after any required
+     attribution line, with `Fixed in <sha>`, naming the fixing commit.
+     Complete the current-HEAD gates in steps 2 and 3, then react 👍 and resolve the thread.
+   - **Valid but out of scope** → file the follow-up issue the root `AGENTS.md` scope rule calls for, or find an
+     existing one. Reply with its link, react 👍, and resolve the thread.
+     On an inline finding from a review bot, open the reply, after any required attribution line, with `Tracked in #<n>`.
+     Without write access, cite an issue opened at or after the finding.
+     When the only matching issue predates the finding and you lack write access, ask a maintainer to post the `Tracked in`, and leave the thread open until they do.
+   - **Invalid** → verify the claim, reply with concrete evidence, and react 👎.
+     On an inline finding from a review bot, open the reply, after any required attribution line, with `Declined: <reason>`.
+     `Declined:` counts only from a user with write access, or from the PR author on a douwebot `Optional:` finding.
+     When your `Declined:` cannot count, ask a maintainer to post one, and leave the thread open until they do.
+     Otherwise resolve the thread.
      A repro you could not run — no credentials, no worker, no cassette — is not a refutation. Say
      what you tried and ask the user driving you; do not react 👎 on an untested claim.
-     Refuting a `CI Review` finding does not clear its `REQUEST_CHANGES`, and no push clears it
-     either. Resolving the threads is not enough: the review itself has to be dismissed by someone
-     with that permission. Do not dismiss it on your own judgment, even where you hold the
-     permission; discarding a reviewer's verdict is the author's call. Say so when you hand the PR
-     back, name the review, and say what changed since the reviewed SHA.
+   - **Close the bot verdict after its findings.** Verify every blocking finding against the current head.
+     Include findings in the review body and earlier rounds, not only unresolved inline threads.
+     Each finding must be fixed and checked, or conclusively refuted with recorded evidence.
+     A new commit, an outdated thread, or zero unresolved threads alone is insufficient.
+     Leave the verdict active while a finding or decision remains open.
+     Dismiss the fully addressed bot `REQUEST_CHANGES` with the tracked helper below.
+     Dismissal is not approval and never satisfies a required fresh review.
    - A human `REQUEST_CHANGES` remains blocking until that human re-reviews or a maintainer
      dismisses it. Do not dismiss a human request.
    - Minimize issue-level review dumps when handled. Never silently ignore feedback or close it
@@ -388,6 +648,23 @@ if the head changes, capture the new SHA and restart the loop.
 
    Resolving is not the same as agreeing: resolve a thread you answered with evidence too. Leave
    one open only while a person still owes a response.
+
+   After verifying every blocker in a bot verdict, prepare a dismissal reason file.
+   Use the attribution required by your active repository or harness instructions for the first line.
+   Explain each fix or refutation and link the commits or evidence.
+   Pass the explicit review ID and full verified head to the [tracked helper](dismiss-addressed-bot-review):
+
+   ```bash
+   bash .agents/skills/pushing-commits-to-the-repo/dismiss-addressed-bot-review \
+     pydantic/pydantic-ai "$PR_NUMBER" "$REVIEW_ID" "$VERIFIED_HEAD" "$REASON_FILE" \
+     --all-blockers-addressed
+   ```
+
+   The final flag attests that you assessed every blocker, including review-body findings.
+   The helper rejects human verdicts, unresolved threads involving that bot, and changed or closed heads.
+   Multiple workflows share a bot account; identify the review by its body and originating run.
+   Read the resulting PR review state; another active request may still block review eligibility.
+   If dismissal fails, report the actual error and leave that close-out item pending.
 5. **Escalate real trade-offs, don't guess.** If a comment needs a maintainer decision (a design
    choice, an API trade-off, a behavioral default), leave a comment containing: the background,
    your reasoning, the decision that needs making, the trade-offs (pros/cons of each option), and
@@ -399,14 +676,13 @@ if the head changes, capture the new SHA and restart the loop.
 
 ## When the loop completes — choose an additional review surface
 
-Skip this choice for prose-only documentation and mechanical text/data refreshes defined above.
+Skip this choice for prose-only documentation, mechanical text/data refreshes defined above, and [flake fixes](#flake-fixes).
 
-The required hosted review is not on this menu. Step 3 of the loop above already settles it: a
-fork PR requires `douwebot`, because `CI Review` deliberately skips there. A same-repository PR
-requires none; `CI Review` runs there once a user with write access approves the head or someone
-adds `final-review`.
+The required reviews are not on this menu. Step 3 applies the merge bar to them.
+`CI Review` starts on a write-access approval of the head, a `final-review` label,
+or a dispatch. Green CI alone never starts `CI Review`.
 
-What this section chooses is a second opinion on top of that one, and the choice belongs to the
+What this section chooses is a second opinion on top of the required reviews, and the choice belongs to the
 person whose PR it is, not to you.
 
 Report the diff first: its size label, how many files it changes, and where the change lands on the
@@ -421,9 +697,9 @@ cheap to review, so take one when the call is close.
 |---|---|
 | `pydanty:review-branch` | The diff reaches widely and you want findings fixed rather than only reported. It runs a fixed reviewer roster and pushes remediation commits to the branch. It waits on green CI. |
 | `pydanty:review-lite` | The diff is narrow or unusual enough that a fixed roster would look past it. It writes review charters for this diff, dispatches one reviewer per charter, and adjudicates before posting. It reports and never remediates, and it has no CI precondition. |
-| `douwebot` | One last high-judgment pass. Inline findings and a formal verdict, one review per label application. On a fork this is a second application of the reviewer that already gated the PR, against the diff as it now stands. |
+| `douwebot` | One last high-judgment pass. Inline findings and a formal verdict, one review per label application. Unless the trivial-S exception applied, this is a second application of the reviewer that already gated the PR, against the diff as it now stands. |
 | local | No hosted surface fits, or you want a read before the PR moves again. Dispatch `pre-push-review` under the context contract above and triage its findings like any other. |
-| none | No second opinion. A fork PR's required review still gates it. |
+| none | No second opinion. The merge bar still gates the PR. |
 
 If the author does not answer, stop and hand the PR back naming the surface still pending. Do not
 pick one yourself to keep moving.
@@ -441,15 +717,31 @@ maintainers run them, not something this repo can show you.
 - **The label tells you nothing about the outcome.** Every surface consumes its own trigger label —
   pydanty on pickup, before it has reviewed anything; `douwebot` from an `always()` step that also
   runs when the job was cancelled. A failed `douwebot` run comments saying so and invites a
-  re-apply, but a clean run and a cancelled one both post nothing and look identical. Read the run
-  conclusion, as step 3 already requires.
+  re-apply. A completed douwebot review posts a formal `APPROVE` or `REQUEST_CHANGES` verdict;
+  its inline findings are attached to that verdict review. An incomplete run or a moved head may
+  have no verdict. A head that already has douwebot findings is not reviewed again: the run comments with a link
+  to the earlier review instead. Read the run conclusion and the captured-head reviews, as step 3 requires.
 - **Wait for a pydanty run.** It adds `pydanty:is-working` when it starts. Poll every 15 minutes for
   up to 2 hours 30 minutes. Never push to the branch and never touch a thread while
-  `pydanty:is-working` is set. `pydanty:review-branch` reports either a review, `pydanty:reviewed`
-  on a clean pass, or `pydanty:rb-pending` — which means it deferred on red or conflicted CI and
-  will retry on its own, so fix CI rather than re-applying. `pydanty:review-lite` posts a review and
-  sets neither label. If nothing has landed at 2 hours 30 minutes, stop and hand the PR back saying
-  the run has not reported.
+  `pydanty:is-working` is set. The run has ended when `pydanty:is-working` clears. Read its verdict
+  from the first line of the newest pydanty status comment, not from labels or reviews: an earlier
+  run's `pydanty:reviewed` or change request can stay on the PR.
+  - `Approve.`: a clean pass. Pydanty adds `pydanty:reviewed` and posts no review.
+  - `No verdict:`, or `Not approved:` naming review checks that did not finish: the PR has not
+    passed. Pydanty posts no review and removes `pydanty:reviewed`. Re-apply the label that started
+    the run once. If the re-run also ends with no verdict, stop and hand the PR back with both runs.
+  - `Review analysis did not produce an accepted result.` or `Review publication withheld:`: the run
+    failed or was withheld, and posts no review. Stop and hand the PR back with the run.
+  - `This review attempt failed:`: pydanty retried the run on its own and kept `pydanty:is-working`
+    set until the retry ended. Read the verdict from the newest status comment, the retry's, and act
+    on that.
+  - Any other verdict: pydanty requests changes in a review, except on a PR pydanty opened.
+
+  `pydanty:review-branch` can also defer without reviewing: it adds `pydanty:rb-pending` on red or
+  conflicted CI and retries on its own, so fix CI rather than re-applying. If the run has neither
+  ended nor deferred at 2 hours 30 minutes, check for a newer pydanty status comment. A retry's
+  comment restarts the 2 hours 30 minutes. Otherwise stop and hand the PR back saying the run has
+  not reported.
 - **A pydanty remediation commit is a new HEAD.** Fast-forward before acting on the verdict, or you
   will read a head behind the PR. Then treat it as the loop preamble requires of any head change:
   capture the new SHA and restart the loop against it. Classify the remediation delta under the pre-push gate above.
@@ -469,16 +761,16 @@ maintainers run them, not something this repo can show you.
 ## Before handing the PR back
 
 For prose-only documentation, check the title, body, and labels directly against this skill, root `AGENTS.md`, and the PR template.
-Correct metadata directly, then hand David the PR diff after CI is green and posted comments are triaged.
-Skip the subagent steps below; automatic hosted review completion remains exempt.
+Correct metadata directly, then hand the PR diff to a maintainer after the merge bar and comment triage are complete.
+Skip the numbered steps below.
 
 For other diffs, run this final metadata check after CI, any required hosted review, and comments have settled.
 Any author-selected additional review must also have settled.
 
-1. Capture the current title, body, and labels. Dispatch a fresh subagent under the context contract above.
-   The metadata subagent has not worked on the PR and never decomposes the diff.
-   Run the subagent on the latest light model your harness
-   supports. When the harness uses only one model, run the subagent on the session's model. The check compares text
+1. Capture the current title, body, and labels. Start a fresh session under the context contract above.
+   The metadata session has not worked on the PR and never decomposes the diff.
+   Run the session on the light tier from [Model tiers](#model-tiers).
+   Set effort from the PR's complexity. The check compares text
    against written rules.
 2. Give it the PR URL, linked issue, current `base...HEAD` diff, final test status, captured metadata, complete catalog, and the local dated PR decisions.
    Exclude prior local review reports; permit the decisions log only to check its public mirror.
@@ -495,10 +787,23 @@ Any author-selected additional review must also have settled.
    The edit is done when all three hold:
    - The edited title, body, and labels follow every rule a kept correction cites.
    - The edited title, body, and labels break no rule that the current ones follow.
-   - The edit applies no subagent text that no kept correction covers.
+   - The edit applies no metadata-session text that no kept correction covers.
 
    Committed changes restart the post-push loop; GitHub metadata-only changes do not.
 7. Verify the live title, body, and labels match the checked metadata.
    After metadata corrections, wait for the corresponding edited-event checks and triage feedback.
    Require workflow-defined accepted terminal outcomes; earlier checks on the same HEAD do not cover the edit.
    Hand the PR back after these gates settle.
+
+## After handback — watch until merge or close
+
+Keep watching the PR after you hand it back, until it merges or closes.
+Poll the PR's state, timeline, comments and reviews every 30 minutes.
+The merge queue can remove the PR after handback, and new reviews can still land.
+Handle a merge-queue removal as [Merge-queue removals](#merge-queue-removals) requires, then keep watching.
+Triage each new comment or review through step 4 of [After you push — the loop](#after-you-push--the-loop).
+A push changes the head, so restart that loop on the new head.
+
+This section exempts a non-interactive run that exits when it hands back.
+A pydanty run and a hosted review workflow are examples.
+If an interactive session ends before the PR merges or closes, its last report states that nothing watches the PR.

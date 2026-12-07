@@ -1,0 +1,130 @@
+"""Carry a durable unit's non-retryable failure as data, for engines that can't be told not to retry it.
+
+A unit that fails with an error a retry can't fix ([`is_non_retryable`][pydantic_ai.durable_exec.is_non_retryable])
+fails the same way on every attempt. Where the engine's retry policy can't be told to skip an error type, the unit
+returns the failure as its result instead of raising it, so the engine records a completed unit and doesn't retry
+it, and the caller raises it again from the record:
+
+- Azure Durable Task and Render Workflows run the unit in an activity or child task run, whose retry policy retries
+  every failure, and the orchestration or parent task raises the recorded error.
+- Absurd and pgtask retry a whole task rather than one step, whatever the error, so the step journals the failure:
+  the attempt that ran the step fails with the error itself, and each attempt of the retried task replays the
+  recorded failure rather than running the step, say a tool that raised `UsageLimitExceeded`, again. The task still
+  fails on every remaining attempt. Only an error that rebuilds as its own class is journaled (see
+  `journals_failure`), as workflow code that caught it on the first attempt, like `ModelFallback` catching a
+  `ContentFilterError`, must catch it again on a replay.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Awaitable, Callable, Mapping
+from typing import TypeGuard
+
+from pydantic_ai._utils import is_str_dict
+from pydantic_ai.durable_exec import NON_RETRYABLE_ERRORS
+from pydantic_ai.exceptions import (
+    SuspendedResponseExpired,
+    UnexpectedModelBehavior,
+    UsageLimitExceeded,
+    UserError,
+)
+from pydantic_ai.workspaces import WorkspaceReadOnlyError, WorkspaceTimeoutError, WorkspaceUnavailableError
+
+from ._retry_after import Step
+
+__all__ = (
+    'failure_record',
+    'is_recorded_failure',
+    'journals_failure',
+    'raise_recorded_failure',
+    'rebuild_failure',
+    'recorded_failure',
+    'step_recording_non_retryable',
+)
+
+_FAILURE_KEY = '__pydantic_ai_harness_non_retryable__'
+
+_BUILT_FROM_MESSAGE: dict[str, Callable[[str], Exception]] = {
+    error_type.__name__: error_type
+    for error_type in (
+        UserError,
+        UnexpectedModelBehavior,
+        UsageLimitExceeded,
+        SuspendedResponseExpired,
+        WorkspaceTimeoutError,
+        WorkspaceReadOnlyError,
+        WorkspaceUnavailableError,
+    )
+}
+"""The non-retryable error classes rebuilt from the recorded message alone."""
+
+
+def failure_record(error: Exception) -> dict[str, str]:
+    """The JSON record of the non-retryable `error`: its message, and its class or the listed class it subclasses.
+
+    An error [`is_non_retryable`][pydantic_ai.durable_exec.is_non_retryable] counts without its class being listed,
+    like a `FallbackExceptionGroup` whose every error is non-retryable, is recorded with its own class.
+    """
+    error_type = next((cls for cls in type(error).__mro__ if cls in NON_RETRYABLE_ERRORS), type(error))
+    return {'type': error_type.__name__, 'message': str(error)}
+
+
+def rebuild_failure(record: Mapping[str, object]) -> Exception:
+    """The non-retryable error a `failure_record` recorded, rebuilt with its recorded class and message.
+
+    A class that takes more than a message to build, like `FallbackExceptionGroup`, is rebuilt as a `UserError` that
+    names it, which a retry can't fix either.
+    """
+    type_name, message = str(record.get('type')), str(record.get('message'))
+    build = _BUILT_FROM_MESSAGE.get(type_name)
+    return build(message) if build is not None else UserError(f'{type_name}: {message}')
+
+
+def journals_failure(error: Exception) -> bool:
+    """Whether a step journals `error` as its result: it's non-retryable, and rebuilds as its own class.
+
+    Any other error fails the step without a record, so a retried task runs the step again, as it would anyway.
+    """
+    return _BUILT_FROM_MESSAGE.get(type(error).__name__) is type(error)
+
+
+def recorded_failure(error: Exception) -> dict[str, object]:
+    """The journaled result a step records instead of failing with the non-retryable `error`."""
+    return {_FAILURE_KEY: failure_record(error)}
+
+
+def is_recorded_failure(value: object) -> TypeGuard[dict[str, object]]:
+    """Whether a journaled step result is a recorded non-retryable failure."""
+    return is_str_dict(value) and value.keys() == {_FAILURE_KEY} and is_str_dict(value[_FAILURE_KEY])
+
+
+def raise_recorded_failure(value: object) -> None:
+    """Raise the non-retryable error a journaled step result recorded, if it recorded one."""
+    if is_recorded_failure(value):
+        record = value[_FAILURE_KEY]
+        assert is_str_dict(record)
+        raise rebuild_failure(record)
+
+
+async def step_recording_non_retryable(name: str, body: Callable[[], Awaitable[object]], *, step: Step) -> object:
+    """Run `body` as the step `name`, journaling a non-retryable failure as the step's result.
+
+    The attempt that runs `body` raises the error itself; an attempt that replays the step raises it rebuilt from
+    the journal.
+    """
+    raised: list[Exception] = []
+
+    async def attempt() -> object:
+        try:
+            return await body()
+        except Exception as error:
+            if not journals_failure(error):
+                raise
+            raised.append(error)
+            return recorded_failure(error)
+
+    result = await step(name, attempt)
+    if raised:
+        raise raised[0]
+    raise_recorded_failure(result)
+    return result

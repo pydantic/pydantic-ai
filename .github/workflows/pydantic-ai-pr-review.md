@@ -4,8 +4,8 @@ name: "CI Review"
 description: "AI-driven PR review on the Pydantic AI gh-aw shim, triggered once the PR's current head has passed CI and is approved, labeled `final-review`, or dispatched: inline comments + a single review verdict. Prompt iterable from a Logfire managed variable; read-only via gh-aw safe-outputs."
 on:
   # Review a PR once it is about to merge, not on every push. One agent slot serves
-  # every PR (`engine.concurrency` below), so a review per passing push queued for
-  # hours. Each of these is a request:
+  # every PR (`engine.concurrency` in `shared/engine-zai.md`), so a review per
+  # passing push queued for hours. Each of these is a request:
   #
   # - an APPROVED review of the current head from a user with write access or
   #   higher (`pull_request_review`);
@@ -45,10 +45,15 @@ on:
   # It gates the actor, not the code — a collaborator can still open a PR from a
   # fork, which `eligibility` rejects separately. gh-aw's own `workflow_run` guard
   # is no help there either: it asserts the triggering run belongs to this repo,
-  # true of a fork PR, whose CI run the base repo owns. Forks are reviewed on
-  # demand via the `douwebot` label path in bots.yml.
+  # true of a fork PR, whose CI run the base repo owns. No workflow reviews a
+  # fork PR: a maintainer recreates it as a same-repository PR.
   roles: [admin, maintainer, write]
   bots: [pydantic-docs]
+# CI Review handles arbitrary PR branch names. Eligibility verifies the triggering
+# head repository, live PR repository, author permission, and exact current head.
+threat-detection-suppress:
+  - rule: CTR-021
+    reason: Review all same-repository PR branches after eligibility validates the exact head and permissions.
 permissions:
   contents: read
   # safe-outputs perform the actual writes in a separate conclusion job; the
@@ -111,6 +116,7 @@ safe-outputs:
   footer: false
   activation-comments: false
   report-failure-as-issue: false
+  report-failed-jobs: false
   noop:
     report-as-issue: false
   missing-tool:
@@ -131,42 +137,6 @@ safe-outputs:
     # rerun dedup in `eligibility`, and `supersede-older-reviews`, which filters
     # `review.body.includes(marker)` and is a silent no-op without it.
     footer: always
-  threat-detection:
-    # Detection has an independent budget and the same unknown-model constraint.
-    max-ai-credits: -1
-    # Detection uses the stateful Claude CLI, so it retains normal recovery.
-    engine:
-      id: claude
-      model: ${{ vars.GH_AW_MODEL }}
-      env:
-        ANTHROPIC_BASE_URL: https://api.z.ai/api/anthropic
-        ANTHROPIC_API_KEY: ${{ secrets.ZAI_API_KEY }}
-        GH_AW_HARNESS_MAX_RETRIES: "3"
-# The Z.AI engine from `shared/engine-zai.md`, inlined rather than imported: gh-aw allows
-# one `engine` across a workflow and its imports, and only this workflow sets
-# `concurrency`. Keep everything else here equal to that file, including the
-# `runtimes`, `max-ai-credits` and `safe-outputs.threat-detection` it sets.
-runtimes:
-  uv: {}
-max-ai-credits: -1
-engine:
-  id: claude
-  model: ${{ vars.GH_AW_MODEL }}
-  command: /tmp/gh-aw/bin/pydantic-ai-runner-launch
-  env:
-    ANTHROPIC_BASE_URL: https://api.z.ai/api/anthropic
-    ANTHROPIC_API_KEY: ${{ secrets.ZAI_API_KEY }}
-    GITHUB_WORKFLOW: ${{ github.workflow }}
-    PYDANTIC_AI_TRIGGER_EVENT: ${{ github.event_name }}
-    PYDANTIC_AI_RUN_ATTEMPT: ${{ github.run_attempt }}
-    PYDANTIC_AI_TASK_KEY: ${{ github.workflow }}:${{ github.event_name }}:${{ github.event.pull_request.number || github.event.issue.number || github.event.workflow_run.head_branch || github.ref_name }}:${{ github.event.pull_request.head.sha || github.event.workflow_run.head_sha || github.sha }}:${{ github.event.comment.id || github.event.issue.id || (github.event_name == 'workflow_dispatch' && github.run_id) || '' }}
-    # The custom shim is stateless, so an outer retry repeats the whole task.
-    GH_AW_HARNESS_MAX_RETRIES: "0"
-  # One review at a time across all PRs, on the shared Z.AI account. gh-aw applies
-  # this group by default, but drops it for a workflow with `pull_request*` triggers.
-  concurrency:
-    group: "gh-aw-claude-${{ github.workflow }}"
-    queue: max
 timeout-minutes: 30
 env:
   # Must equal `timeout-minutes` above. The shim subtracts teardown headroom from it
@@ -175,72 +145,35 @@ env:
   # never reaches the agent container, hence this duplicate; `agentic_workflow_guard.py`
   # fails the build if the two ever diverge.
   PYDANTIC_AI_JOB_TIMEOUT_MINUTES: "30"
+engine:
+  model: anthropic/${{ vars.GH_AW_ZAI_MODEL }}
+# `shared/checkout.md`, plus `ref:`. The setup steps run on the default branch, whichever event started the run, and
+# `Check out the PR head` below is the only step that checks out the PR.
+checkout:
+  ref: ${{ github.event.repository.default_branch }}
+  fetch-depth: 0
+  pull-request: false
 # Keep in this file, not an import: see `daily-aic-guardrail` in `.github/workflows/AGENTS.md`.
 max-daily-ai-credits: -1
 imports:
+  - uses: shared/review-publication.md
+    with:
+      dependencies: [agent, safe_outputs, eligibility]
+      condition: (!cancelled()) && needs.agent.result != 'skipped'
+      pr_number: ${{ needs.eligibility.outputs.pr_number }}
+      head_sha: ${{ needs.eligibility.outputs.head_sha }}
+      workflow_id: pydantic-ai-pr-review
+      failure_label: ci-review-failed
   - shared/network-vendor-domains.md
   - shared/otel-logfire.md
   - shared/tool-hints.md
   - shared/repo-context.md
   - shared/rigor.md
   - shared/review-context.md
-  - shared/checkout.md
+  - shared/engine-zai.md
   - shared/provider-health.md
-  - shared/pre-steps.md
   - shared/pre-agent-steps.md
 pre-agent-steps:
-  # Check out the PR head. `workflow_run` starts the job on the default branch, and
-  # gh-aw's own "Checkout PR branch" step is gated on `github.event.pull_request` /
-  # `aw_context`, so under that trigger it no-ops — without this the agent would
-  # review `main`. Under the other triggers it checks out the PR branch, which can
-  # have moved past the head `eligibility` resolved.
-  #
-  # The steps after this one run workspace scripts over contributor-authored code,
-  # which is safe only because of the collaborator + same-repo gates above. gh-aw
-  # does not backstop that under `workflow_run`: its "Restore agent config folders
-  # from base branch" step is gated on *its* checkout having succeeded, so it never
-  # runs there, and nothing restores `AGENTS.md`, `agent_docs/` or `scripts/` from base.
-  #
-  # Fetched by commit, not by head branch: a PR merged in the minutes between
-  # `eligibility` and this step has its branch deleted, and the branch fetch then
-  # failed the whole run. GitHub serves any reachable commit by SHA, and the review
-  # still posts on the merged PR.
-  - name: Check out the PR head
-    env:
-      HEAD_SHA: ${{ needs.eligibility.outputs.head_sha }}
-    run: |
-      set -euo pipefail
-      git fetch --no-tags origin "$HEAD_SHA"
-      git checkout --detach "$HEAD_SHA"
-  # Pre-fetch PR context into `$GITHUB_WORKSPACE/.review-context/`: pr-details, PR
-  # comments, review threads (with annotated diff hunks + resolved/outdated
-  # state), annotated per-file diffs, related issues, AGENTS.md excerpts for
-  # changed dirs, file orderings for sub-agent fan-out, and a PR-size summary.
-  # The agent reads these files instead of calling the GitHub API at run time.
-  # Non-fatal: missing context just reduces signal.
-  #
-  # The script lives at scripts/ (NOT .github/scripts/) because gh-aw's
-  # "Save/Restore agent config folders from base branch" step snapshots and
-  # restores `.github/` (and other managed agent-config folders) from the
-  # BASE branch — making any new file added under those folders unreliable
-  # for steps that run after the restore. `scripts/` is outside that set,
-  # matching where the legacy reviewer's gather-review-context.sh already
-  # lives. The script is a fork of scripts/gather-review-context.sh — see
-  # the TODO at the top of the fork.
-  - name: Gather PR review context
-    env:
-      GH_TOKEN: ${{ github.token }}
-      PR_NUMBER: ${{ needs.eligibility.outputs.pr_number }}
-      REPO: ${{ github.repository }}
-    run: |
-      set -uo pipefail
-      script=scripts/gather-pydantic-ai-review-context.sh
-      if [ -x "$script" ]; then
-        "$script" "$PR_NUMBER" "$REPO" \
-          || echo "::warning::${script} failed; reviewer will run with less context"
-      else
-        echo "::warning::${script} not present; reviewer will run with less context"
-      fi
   # The agent job waits its turn in gh-aw's per-workflow agent slot (the compiled
   # `gh-aw-<engine>-<workflow>` concurrency group, `queue: max`), which serves one
   # review at a time across all PRs, and `eligibility` ran before that wait. A PR
@@ -248,7 +181,10 @@ pre-agent-steps:
   # harness finds it before starting the model, so the slot is held only for setup.
   # The new head's CI run queues its own review. Any failure here fails open and the
   # review goes ahead.
+  #
+  # This runs before the checkout below, which skips a PR this step skipped.
   - name: Skip a PR that closed or moved on while queued
+    id: stale-pr
     env:
       GH_TOKEN: ${{ github.token }}
       PR: repos/${{ github.repository }}/pulls/${{ needs.eligibility.outputs.pr_number }}
@@ -268,16 +204,84 @@ pre-agent-steps:
       fi
       [ "$live" = "open at ${HEAD_SHA}" ] && exit 0
       msg="Not reviewing ${HEAD_SHA}: the PR is now ${live}."
-      if jq -cn --arg m "$msg" '{type: "noop", message: $m}' >> "$SAFE_OUTPUTS"; then
+      if mkdir -p "$(dirname "$SAFE_OUTPUTS")" && jq -cn --arg m "$msg" '{type: "noop", message: $m}' >> "$SAFE_OUTPUTS"; then
         echo "$msg" >> "$GITHUB_STEP_SUMMARY"
+        echo 'skipped=true' >> "$GITHUB_OUTPUT"
       else
         echo "::warning::could not write the noop; reviewing ${HEAD_SHA} anyway"
+      fi
+  # Check out the PR head. Every trigger starts the job on the default branch, and
+  # `checkout:` above turns off gh-aw's own "Checkout PR branch" step, so without this
+  # the agent would review `main`.
+  #
+  # Keep setup actions, package managers and version managers out of the steps after
+  # this one; the `agent-setup-checkout` check enforces it.
+  #
+  # The steps after this one work on contributor-authored code, which is safe only
+  # because of the collaborator + same-repo gates above.
+  #
+  # Fetched by commit, not by head branch: a PR merged in the minutes between
+  # `eligibility` and this step has its branch deleted, and the branch fetch then
+  # failed the whole run. GitHub serves any reachable commit by SHA, and the review
+  # still posts on the merged PR.
+  - name: Check out the PR head
+    if: steps.stale-pr.outputs.skipped != 'true'
+    env:
+      HEAD_SHA: ${{ needs.eligibility.outputs.head_sha }}
+    run: |
+      set -euo pipefail
+      git fetch --no-tags origin "$HEAD_SHA"
+      git checkout --detach "$HEAD_SHA"
+  # Stands in for gh-aw's "Restore agent config folders from base branch" step, which
+  # compiles only with its own PR checkout. Runs on every event, after the PR-head
+  # checkout, and restores the same paths as gh-aw's.
+  #
+  # Only tracked files are removed, so inline sub-agents and skills that gh-aw restored
+  # from the activation artifact stay.
+  - name: Restore agent config folders from base branch
+    if: steps.stale-pr.outputs.skipped != 'true'
+    env:
+      BASE: ${{ github.event.pull_request.base.sha || format('origin/{0}', github.event.repository.default_branch) }}
+    run: |
+      set -euo pipefail
+      paths=(.agents .github .pydantic-ai AGENTS.md)
+      git ls-files -z -- "${paths[@]}" .mcp.json | xargs -0r rm -rf --
+      git ls-tree -z --name-only "$BASE" -- "${paths[@]}" | xargs -0r git restore --source="$BASE" --worktree --
+  # Pre-fetch PR context into `$GITHUB_WORKSPACE/.review-context/`: pr-details, PR
+  # comments, review threads (with annotated diff hunks + resolved/outdated
+  # state), annotated per-file diffs, related issues, AGENTS.md excerpts for
+  # changed dirs, file orderings for sub-agent fan-out, and a PR-size summary.
+  # The agent reads these files instead of calling the GitHub API at run time.
+  # Non-fatal: missing context just reduces signal.
+  #
+  # The workspace holds the PR head, so this runs the default branch's copy of the
+  # script, as "Privileged pull request workflows run only on same-repository
+  # branches" in `AGENTS.md` requires. A PR's change to the script takes effect once
+  # it merges. The script is a fork of scripts/gather-review-context.sh — see the
+  # TODO at the top of the fork.
+  - name: Gather PR review context
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PR_NUMBER: ${{ needs.eligibility.outputs.pr_number }}
+      REPO: ${{ github.repository }}
+    run: |
+      set -uo pipefail
+      path=scripts/gather-pydantic-ai-review-context.sh
+      script="$RUNNER_TEMP/gather-pydantic-ai-review-context.sh"
+      # Without `ref`, the contents API serves the default branch.
+      # The script runs itself again as `"$0"`, so it needs the execute bit.
+      if gh api -H 'Accept: application/vnd.github.raw+json' "repos/${REPO}/contents/${path}" > "$script" \
+        && chmod +x "$script"; then
+        "$script" "$PR_NUMBER" "$REPO" \
+          || echo "::warning::${path} failed; reviewer will run with less context"
+      else
+        echo "::warning::could not fetch ${path} from the default branch; reviewer will run with less context"
       fi
 
 jobs:
   eligibility:
     # Everything that decides whether this PR is worth a review happens here, in
-    # shell, before a single token is spent. Every exit path writes `reason` so a
+    # shell, before a single token is spent. Every eligibility decision writes `reason` so a
     # skipped run explains itself in the job summary.
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -315,9 +319,11 @@ jobs:
           LABEL_NAME: ${{ github.event.label.name }}
           EVENT_PR_NUMBER: ${{ github.event.pull_request.number }}
           EVENT_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          EVENT_BASE_REF: ${{ github.event.pull_request.base.ref }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
           AW_CONTEXT: ${{ github.event.inputs.aw_context }}
           # Must match gh-aw's GH_AW_CALLER_WORKFLOW_ID for this workflow.
-          REVIEW_MARKER: "<!-- gh-aw-workflow-call-id: ${{ github.repository }}/pydantic-ai-pr-review -->"
+          REVIEW_CALL_ID: "${{ github.repository }}/pydantic-ai-pr-review"
         run: |
           set -euo pipefail
 
@@ -325,8 +331,8 @@ jobs:
           # reviewer is responsible for. Left empty — and the step below then
           # no-ops — for the skips where a marker would claim a reviewer that was
           # never going to run: a CI run that is not a PR run or did not pass, a
-          # review or label that is not a request, and a fork, which `douwebot`
-          # covers instead. A fork head is not unmarkable (it resolves in this
+          # review or label that is not a request, and a fork, which no workflow
+          # reviews. A fork head is not unmarkable (it resolves in this
           # repository through `refs/pull/<n>/head`, so the check run would post
           # and show); it is deliberately unmarked.
           MARKER_SHA=''
@@ -394,23 +400,37 @@ jobs:
             PR_NUMBER=$(printf '%s' "$PRS" | jq -r '.[0]')
           fi
 
-          # --- Read the PR's live state, in one round trip --------------------
+          # --- Read the PR's live state and every status context --------------
           # `isRequired` is only exposed on the GraphQL rollup, and only when the
           # PR number is passed to it.
-          PR_JSON=$(gh api graphql -f query='
-            query($owner:String!, $name:String!, $pr:Int!) {
+          PR_PAGES=$(gh api graphql --paginate --slurp -f query='
+            query($owner:String!, $name:String!, $pr:Int!, $endCursor:String) {
               repository(owner:$owner, name:$name) {
                 pullRequest(number:$pr) {
                   state isDraft reviewDecision isCrossRepository
                   baseRefName headRefName headRefOid
-                  commits(last:1) { nodes { commit { statusCheckRollup { contexts(first:100) { nodes {
+                  commits(last:1) { nodes { commit { statusCheckRollup { contexts(first:100, after:$endCursor) {
+                    pageInfo { hasNextPage endCursor }
+                    nodes {
                     __typename
                     ... on CheckRun { name conclusion isRequired(pullRequestNumber:$pr) }
                     ... on StatusContext { context state isRequired(pullRequestNumber:$pr) }
                   } } } } } }
                 }
               }
-            }' -F owner="${REPO%%/*}" -F name="${REPO##*/}" -F pr="$PR_NUMBER" --jq '.data.repository.pullRequest')
+            }' -F owner="${REPO%%/*}" -F name="${REPO##*/}" -F pr="$PR_NUMBER")
+          printf '%s' "$PR_PAGES" | jq -e '
+            if length == 0 or any(.[]; .errors != null or .data.repository.pullRequest == null)
+            then error("PR status query failed") else . end' >/dev/null
+          if ! printf '%s' "$PR_PAGES" | jq -e '
+            .[0].data.repository.pullRequest.headRefOid as $head
+            | all(.[]; .data.repository.pullRequest.headRefOid == $head)' >/dev/null; then
+            skip "PR #${PR_NUMBER} moved while reading required checks"
+          fi
+          PR_JSON=$(printf '%s' "$PR_PAGES" | jq '
+            .[0].data.repository.pullRequest as $pr
+            | [.[].data.repository.pullRequest.commits.nodes[0].commit.statusCheckRollup.contexts.nodes[]?] as $checks
+            | $pr | .commits.nodes[0].commit.statusCheckRollup.contexts.nodes = $checks')
 
           HEAD_SHA=$(printf '%s' "$PR_JSON" | jq -r '.headRefOid')
           HEAD_REF=$(printf '%s' "$PR_JSON" | jq -r '.headRefName')
@@ -420,8 +440,8 @@ jobs:
           [ "$(printf '%s' "$PR_JSON" | jq -r '.isDraft')" = 'false' ] || skip "PR #${PR_NUMBER} is a draft"
           # The checkout step fetches the head commit from this repository, where a
           # fork head is reachable too, and runs workspace scripts over it with
-          # repository secrets in scope; forks go through the `douwebot` label path
-          # instead.
+          # repository secrets in scope. No workflow reviews a fork PR: a maintainer
+          # recreates it as a same-repository PR.
           [ "$(printf '%s' "$PR_JSON" | jq -r '.isCrossRepository')" = 'false' ] \
             || skip "PR #${PR_NUMBER} is from a fork"
 
@@ -429,6 +449,13 @@ jobs:
           # about the PR's current head — set only past the fork gate, so a request
           # on a fork PR skips as silently as the `workflow_run` path does.
           [ -n "$MARKER_SHA" ] || MARKER_SHA="$HEAD_SHA"
+
+          # --- Default-branch base ---------------------------------------------
+          # An approval or label requests a review only on a PR into the default branch.
+          if [ "$EVENT_NAME" = 'pull_request_review' ] || [ "$EVENT_NAME" = 'pull_request' ]; then
+            [ -n "$EVENT_BASE_REF" ] && [ "$EVENT_BASE_REF" = "$DEFAULT_BRANCH" ] \
+              || skip "PR #${PR_NUMBER} is based on ${EVENT_BASE_REF}, not ${DEFAULT_BRANCH}"
+          fi
 
           # --- Current-head authority ----------------------------------------
           # The PR moved on while CI was running: reviewing the CI run's head would
@@ -469,6 +496,10 @@ jobs:
           # skips here until `CI` has passed on the head. An approval is checked
           # again by the `workflow_run` of the `CI` run that passes; a label or
           # dispatch must be repeated.
+          printf '%s' "$PR_JSON" | jq -e '
+            any(.commits.nodes[0].commit.statusCheckRollup.contexts.nodes[];
+              (.name // .context) == "check" and .isRequired and (.conclusion // .state) == "SUCCESS")
+          ' >/dev/null || skip "required check has not passed on ${HEAD_SHA}"
           FAILING=$(printf '%s' "$PR_JSON" | jq -r '
             [ .commits.nodes[0].commit.statusCheckRollup.contexts.nodes[]
               | select(.isRequired)
@@ -484,11 +515,14 @@ jobs:
 
           # --- Deduplicate reruns ----------------------------------------------
           # A rerun of the same CI run, a second approval or a repeated label
-          # re-fires this workflow. Match our own marker, not the bot account: every
-          # gh-aw reviewer here posts as `github-actions[bot]`, so an actor match
-          # would let a UI Security Review on this head suppress this review entirely.
-          ALREADY=$(printf '%s' "$REVIEWS" | jq --arg sha "$HEAD_SHA" --arg marker "$REVIEW_MARKER" \
-            '[.[] | select(.commit_id == $sha and ((.body // "") | contains($marker)))] | length')
+          # re-fires this workflow. Match our own marker, not the bot account: douwebot
+          # and PR Review Checks also post as `github-actions[bot]`, so an actor match
+          # would let their review on this head suppress this review entirely.
+          # Accept both footer encodings to deduplicate across compiler versions.
+          ALREADY=$(printf '%s' "$REVIEWS" | jq --arg sha "$HEAD_SHA" --arg caller "$REVIEW_CALL_ID" '
+            [.[] | select(.commit_id == $sha) | select((.body // "") |
+              contains("<!-- gh-aw-workflow-call-id: \($caller) -->") or
+              contains("[gh-aw-workflow-call-id]: # \"\($caller | @uri)\""))] | length')
           [ "$ALREADY" -eq 0 ] || skip "already reviewed ${HEAD_SHA}"
 
           {
@@ -529,31 +563,6 @@ jobs:
             output: { title: $reason, summary: "This commit was not reviewed: \($reason)." }
           }' | gh api "repos/${REPO}/check-runs" --input -
 
-  flag_failed_review:
-    # Labels the PR when this run posted no review; a later run that does clears it.
-    needs: [agent, safe_outputs, eligibility]
-    if: (!cancelled()) && needs.agent.result != 'skipped'
-    runs-on: ubuntu-slim
-    timeout-minutes: 5
-    permissions:
-      pull-requests: write
-    steps:
-      - env:
-          GH_TOKEN: ${{ github.token }}
-          PR: repos/${{ github.repository }}/pulls/${{ needs.eligibility.outputs.pr_number }}
-          LABELS: repos/${{ github.repository }}/issues/${{ needs.eligibility.outputs.pr_number }}/labels
-          SHA: ${{ needs.eligibility.outputs.head_sha }}
-          FAILED: ${{ needs.safe_outputs.result != 'success' || !(contains(needs.agent.outputs.output_types, 'submit_pull_request_review') || contains(needs.agent.outputs.output_types, 'noop')) }}
-        run: |
-          # Runs for different heads overlap, so only the run for the current head owns the label.
-          head=$(gh api "$PR" -q .head.sha)
-          [ "$head" = "$SHA" ] || exit 0
-          if [ "$FAILED" = true ]; then
-            gh api "$LABELS" -f 'labels[]=ci-review-failed' --silent
-          else
-            gh api -X DELETE "$LABELS/ci-review-failed" --silent || true
-          fi
-
   fetch_dynamic_prompt:
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -565,6 +574,8 @@ jobs:
       - name: Check out the prompt resolver action and default prompt
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
+          # Without `ref:`, a pull request event checks out the PR's merge commit.
+          ref: ${{ github.event.repository.default_branch }}
           persist-credentials: false
           sparse-checkout: |
             .github/actions/fetch-dynamic-prompt
@@ -593,7 +604,9 @@ resolved before you started and are authoritative — do not re-derive them:
 - Head branch: `${{ needs.eligibility.outputs.head_ref }}`
 - Base branch: `${{ needs.eligibility.outputs.base_ref }}`
 
-The head commit above is checked out for you, so files you `Read` are the PR's versions.
+The head commit above is checked out for you, so files you `Read` are the PR's versions,
+except `.agents/`, `.github/`, `.pydantic-ai/` and the root `AGENTS.md`, which are the
+default branch's.
 
 Your review comments are pinned to that pull request for you; you do not pass a pull
 request number to `create_pull_request_review_comment` or `submit_pull_request_review`.

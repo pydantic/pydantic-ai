@@ -23,18 +23,19 @@ from collections.abc import Generator
 from typing import Any
 
 import pytest
-
-from tests.conftest import detach_dbos_logging
+from pydantic import BaseModel
 
 try:
     from dbos import DBOS, DBOSConfig, SetWorkflowID
+    from dbos._error import DBOSUnexpectedStepError
 
     from pydantic_ai.durable_exec.dbos import DBOSDurability
 except ImportError:  # pragma: lax no cover
     pytest.skip('dbos not installed', allow_module_level=True)
 
-from pydantic_ai import Agent, ToolDefinition
-from pydantic_ai.exceptions import UsageLimitExceeded
+from pydantic_ai import Agent, Tool, ToolDefinition
+from pydantic_ai.capabilities import HandleDeferredToolCalls
+from pydantic_ai.exceptions import UsageLimitExceeded, UserError
 from pydantic_ai.messages import (
     ModelRequest,
     ModelResponse,
@@ -47,6 +48,12 @@ from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.toolsets.function import FunctionToolset
 from pydantic_ai.usage import UsageLimits
 from pydantic_ai_harness import CodeMode
+from tests.harness.code_mode.stored_sessions import stored_session_pool
+
+
+class Total(BaseModel):
+    total: int
+
 
 pytestmark = pytest.mark.xdist_group(name='harness-dbos')
 
@@ -61,7 +68,6 @@ def dbos_instance(tmp_path_factory: pytest.TempPathFactory) -> Generator[DBOS, A
     dbos_config: DBOSConfig = {
         'name': 'pydantic_ai_harness_dbos_tests',
         'system_database_url': f'sqlite:///{dbos_sqlite_file}',
-        'run_admin_server': False,
         'enable_otlp': False,
     }
     dbos = DBOS(config=dbos_config)
@@ -70,7 +76,6 @@ def dbos_instance(tmp_path_factory: pytest.TempPathFactory) -> Generator[DBOS, A
         yield dbos
     finally:
         DBOS.destroy()
-        detach_dbos_logging()
 
 
 # ---------------------------------------------------------------------------
@@ -89,10 +94,12 @@ def add(a: int, b: int) -> int:
 
 
 _captured_tool_defs: list[list[ToolDefinition]] = []
+_captured_instructions: list[str | None] = []
 
 
 def _code_mode_model(messages: list[ModelRequest | ModelResponse], info: AgentInfo) -> ModelResponse:
     _captured_tool_defs.append(info.function_tools)
+    _captured_instructions.append(info.instructions)
 
     for msg in messages:
         if isinstance(msg, ModelResponse):
@@ -127,6 +134,22 @@ code_mode_agent = Agent(
 )
 
 
+remote_code_mode_agent = Agent(
+    FunctionModel(_code_mode_model),
+    name='remote_code_mode_dbos_agent',
+    toolsets=[FunctionToolset(tools=[add], id='math')],
+    capabilities=[
+        CodeMode(id='code', monty_sandbox=stored_session_pool),
+        DBOSDurability(),
+    ],
+)
+
+
+@DBOS.workflow()
+def run_remote_code_mode_agent(prompt: str) -> str:
+    return str(remote_code_mode_agent.run_sync(prompt).output)
+
+
 @DBOS.workflow()
 def run_code_mode_agent(prompt: str) -> dict[str, Any]:
     result = code_mode_agent.run_sync(prompt)
@@ -148,6 +171,8 @@ def run_limited_code_mode_agent(prompt: str, tool_calls_limit: int) -> None:
         _limit_errors.append(str(error))
         if len(_limit_errors) == 1:
             raise _LimitAbortCrash from error
+        # Recovery runs on a DBOS executor thread, where `run_sync` sets a new event loop that nothing else closes.
+        asyncio.get_event_loop().close()
         raise
 
 
@@ -190,9 +215,171 @@ def run_gather_agent(prompt: str) -> str:
     return gather_agent.run_sync(prompt).output
 
 
+class _ReplayCrash(BaseException):
+    """Leave the workflow pending after its first step is recorded, so recovery replays it."""
+
+
+_lookups = 0
+_replay_model_calls: list[list[str]] = []
+
+
+@DBOS.step(name='code_mode_lookup_v1')
+async def _lookup_v1() -> str:
+    return 'v1'
+
+
+@DBOS.step(name='code_mode_lookup_v2')
+async def _lookup_v2() -> str:
+    # DBOS fails the replay before running this step.
+    return 'v2'  # pragma: no cover
+
+
+async def lookup() -> str:
+    """Look up a value. The first attempt crashes, and the recovery calls a differently named step."""
+    global _lookups
+    _lookups += 1
+    if _lookups == 1:
+        await _lookup_v1()
+        raise _ReplayCrash
+    return await _lookup_v2()
+
+
+def _replay_model(messages: list[ModelRequest | ModelResponse], info: AgentInfo) -> ModelResponse:
+    seen = [str(part.content) for message in messages for part in message.parts if isinstance(part, ToolReturnPart)]
+    _replay_model_calls.append(seen)
+    if seen:
+        return ModelResponse(parts=[TextPart(content='final answer')])
+    prompt = next(part.content for part in messages[0].parts if isinstance(part, UserPromptPart))
+    code = f"try:\n    r = await {prompt}()\nexcept Exception:\n    r = 'caught'\nr"
+    if prompt == 'lookup_in_order':
+        code = f"try:\n    r = {prompt}()\nexcept Exception:\n    r = 'caught'\nr"
+    return ModelResponse(parts=[ToolCallPart(tool_name='run_code', args={'code': code}, tool_call_id='replay')])
+
+
+replay_agent = Agent(
+    FunctionModel(_replay_model),
+    name='code_mode_dbos_replay_agent',
+    toolsets=[FunctionToolset(tools=[lookup, Tool(lookup, name='lookup_in_order', sequential=True)], id='lookup')],
+    capabilities=[CodeMode(), DBOSDurability()],
+)
+
+
+async def diverge() -> str:
+    """Fail as a diverged replay would."""
+    raise DBOSUnexpectedStepError('wf', 1, 'v2', 'v1')
+
+
+async def misconfigured() -> str:
+    """Fail with a configuration error."""
+    raise UserError('misconfigured')
+
+
+outside_workflow_agent = Agent(
+    FunctionModel(_replay_model),
+    name='code_mode_dbos_outside_workflow_agent',
+    toolsets=[FunctionToolset(tools=[diverge, misconfigured], id='diverge')],
+    capabilities=[CodeMode(), DBOSDurability()],
+)
+
+
+async def delete_scratch() -> str:
+    """Delete the scratch directory, once approved."""
+    # DBOS refuses the wait for the approval, so the tool never runs.
+    return 'deleted'  # pragma: no cover
+
+
+waiting_approval_agent = Agent(
+    FunctionModel(_replay_model),
+    name='code_mode_dbos_waiting_approval_agent',
+    toolsets=[FunctionToolset(tools=[Tool(delete_scratch, requires_approval=True)], id='scratch')],
+    capabilities=[
+        CodeMode(tools=['delete_scratch']),
+        HandleDeferredToolCalls(handler=lambda ctx, requests, token: None),
+        DBOSDurability(),
+    ],
+)
+
+
+@DBOS.workflow()
+def run_waiting_approval_agent(prompt: str) -> str:
+    return waiting_approval_agent.run_sync(prompt).output
+
+
+def _submit_model(messages: list[ModelRequest | ModelResponse], info: AgentInfo) -> ModelResponse:
+    code = 'total = await add(a=40, b=2)\nfinal_result(total=total)'
+    return ModelResponse(parts=[ToolCallPart(tool_name='run_code', args={'code': code}, tool_call_id='submit')])
+
+
+submit_agent = Agent(
+    FunctionModel(_submit_model),
+    name='code_mode_dbos_submit_agent',
+    output_type=Total,
+    toolsets=[FunctionToolset(tools=[add], id='math')],
+    capabilities=[CodeMode(allow_final_output=True), DBOSDurability()],
+)
+
+
+def _diverge_then_submit_model(messages: list[ModelRequest | ModelResponse], info: AgentInfo) -> ModelResponse:
+    code = 'future = diverge()\nfinal_result(total=1)'
+    return ModelResponse(parts=[ToolCallPart(tool_name='run_code', args={'code': code}, tool_call_id='submit')])
+
+
+diverge_then_submit_agent = Agent(
+    FunctionModel(_diverge_then_submit_model),
+    name='code_mode_dbos_diverge_then_submit_agent',
+    output_type=Total,
+    toolsets=[FunctionToolset(tools=[diverge], id='diverge')],
+    capabilities=[CodeMode(allow_final_output=True), DBOSDurability()],
+)
+
+
+@DBOS.workflow()
+def run_diverge_then_submit_agent(prompt: str) -> int:
+    return diverge_then_submit_agent.run_sync(prompt).output.total
+
+
+@DBOS.workflow()
+def run_replay_agent(prompt: str) -> str:
+    return replay_agent.run_sync(prompt).output
+
+
+def _spin_model(messages: list[ModelRequest | ModelResponse], info: AgentInfo) -> ModelResponse:
+    last = messages[-1]
+    assert isinstance(last, ModelRequest)
+    for part in last.parts:
+        if isinstance(part, ToolReturnPart):
+            return ModelResponse(parts=[TextPart(content=f'done: {part.content}')])
+    code = 'y = 0\nfor i in range(1_000_000):\n    y += 1\ny'
+    return ModelResponse(parts=[ToolCallPart(tool_name='run_code', args={'code': code}, tool_call_id='spin')])
+
+
+spin_agent = Agent(
+    FunctionModel(_spin_model),
+    name='code_mode_dbos_spin_agent',
+    capabilities=[CodeMode(resource_limits={'max_duration_seconds': 0.001}), DBOSDurability()],
+)
+
+
+@DBOS.workflow()
+def run_spin_agent(prompt: str) -> str:
+    return spin_agent.run_sync(prompt).output
+
+
+@DBOS.workflow()
+def run_submit_agent(prompt: str) -> dict[str, int]:
+    result = submit_agent.run_sync(prompt)
+    return {'total': result.output.total, 'requests': result.usage.requests}
+
+
 # ---------------------------------------------------------------------------
 # Tests
 # ---------------------------------------------------------------------------
+
+
+def test_remote_code_mode_with_an_id_runs_in_dbos_workflow(dbos_instance: DBOS) -> None:
+    """Turn activities are Temporal's: under DBOS a `CodeMode` with an `id` and a remote sandbox runs as before."""
+    with SetWorkflowID(str(uuid.uuid4())):
+        assert run_remote_code_mode_agent('Calculate 3 + 4') == 'done: 7'
 
 
 def test_code_mode_runs_in_dbos_workflow(dbos_instance: DBOS) -> None:
@@ -203,6 +390,7 @@ def test_code_mode_runs_in_dbos_workflow(dbos_instance: DBOS) -> None:
     model requests through DBOS steps: `DBOSDurability` is transparent outside
     a workflow, so a passing run alone would not show durability engaged."""
     _captured_tool_defs.clear()
+    _captured_instructions.clear()
 
     workflow_id = str(uuid.uuid4())
     with SetWorkflowID(workflow_id):
@@ -260,15 +448,18 @@ def test_code_mode_runs_in_dbos_workflow(dbos_instance: DBOS) -> None:
     # The model was called twice (first request + after tool return), both
     # should see the same tool definitions.
     assert len(_captured_tool_defs) == 2
-    for tool_defs in _captured_tool_defs:
+    for tool_defs, instructions in zip(_captured_tool_defs, _captured_instructions, strict=True):
         tool_names = [td.name for td in tool_defs]
         # CodeMode wraps `add` into `run_code` -- the model should only see `run_code`
         assert 'run_code' in tool_names
         assert 'add' not in tool_names
 
+        # The catalog crosses the model request in the instructions, not in `run_code`'s description.
+        assert instructions is not None
+        assert 'async def add' in instructions
         run_code_td = next(td for td in tool_defs if td.name == 'run_code')
         assert run_code_td.description is not None
-        assert 'async def add' in run_code_td.description
+        assert 'async def add' not in run_code_td.description
         assert run_code_td.parameters_json_schema['properties']['code']['type'] == 'string'
 
     # 6. Durability engaged: model requests were recorded as DBOS steps
@@ -287,6 +478,7 @@ def test_tool_calls_limit_refuses_during_recovery(
 ) -> None:
     _limit_errors.clear()
     _captured_tool_defs.clear()
+    _captured_instructions.clear()
     _additions.clear()
     workflow_id = str(uuid.uuid4())
     with SetWorkflowID(workflow_id), pytest.raises(_LimitAbortCrash):
@@ -325,3 +517,64 @@ def test_gathered_calls_overlap_in_dbos_workflow(dbos_instance: DBOS) -> None:
         output = run_gather_agent('Gather three fetches.')
 
     assert output == "done: ['a', 'b', 'c']"
+
+
+@pytest.mark.parametrize('tool_name', ['lookup', 'lookup_in_order'])
+def test_replay_divergence_in_nested_call_fails_the_workflow(dbos_instance: DBOS, tool_name: str) -> None:
+    """DBOS's error for a diverged replay fails the workflow, as it does for a native tool call.
+
+    It must not reach the sandbox, where a `try/except` would hide it and the run would succeed.
+    """
+    global _lookups
+    _lookups = 0
+    _replay_model_calls.clear()
+    workflow_id = str(uuid.uuid4())
+    with SetWorkflowID(workflow_id), pytest.raises(_ReplayCrash):
+        run_replay_agent(tool_name)
+
+    handle = DBOS.resume_workflow(workflow_id)
+    with pytest.raises(DBOSUnexpectedStepError, match='code_mode_lookup_v1 was recorded when code_mode_lookup_v2'):
+        handle.get_result()
+    assert _replay_model_calls == [[]]
+
+
+def test_elapsed_time_limit_is_off_in_dbos_workflow(dbos_instance: DBOS) -> None:
+    """DBOS replays `run_code`, so an elapsed-time limit could make a replay take another path."""
+    with SetWorkflowID(str(uuid.uuid4())):
+        output = run_spin_agent('Spin.')
+
+    assert output == 'done: 1000000'
+
+
+@pytest.mark.parametrize('tool_name', ['diverge', 'misconfigured'])
+def test_snippet_still_catches_the_error_outside_a_workflow(dbos_instance: DBOS, tool_name: str) -> None:
+    """Outside a workflow `DBOSDurability` is transparent, so the snippet handles the error as before."""
+    assert outside_workflow_agent.run_sync(tool_name).output == 'final answer'
+    assert _replay_model_calls[-1] == ['caught']
+
+
+def test_refused_wait_in_nested_call_fails_the_workflow(dbos_instance: DBOS) -> None:
+    """DBOS's refusal to wait for an approval fails the workflow, as it does for a native tool call.
+
+    It must not reach the sandbox, where a `try/except` would hide it and the run would succeed.
+    """
+    _replay_model_calls.clear()
+    with (
+        SetWorkflowID(str(uuid.uuid4())),
+        pytest.raises(UserError, match='DBOS does not support waiting for external events yet'),
+    ):
+        run_waiting_approval_agent('delete_scratch')
+    assert _replay_model_calls == [[]]
+
+
+def test_code_mode_submits_final_output_in_dbos_workflow(dbos_instance: DBOS) -> None:
+    """`run_code` runs in the workflow under DBOS, so the code can submit the run's output."""
+    with SetWorkflowID(str(uuid.uuid4())):
+        result = run_submit_agent('Add 40 and 2')
+    assert result == {'total': 42, 'requests': 1}
+
+
+def test_divergence_in_a_call_never_awaited_fails_the_workflow_before_output(dbos_instance: DBOS) -> None:
+    """A diverged call the snippet never awaited fails the workflow instead of letting its output through."""
+    with SetWorkflowID(str(uuid.uuid4())), pytest.raises(DBOSUnexpectedStepError):
+        run_diverge_then_submit_agent('go')

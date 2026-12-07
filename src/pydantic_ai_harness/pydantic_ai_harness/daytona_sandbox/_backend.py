@@ -6,7 +6,6 @@ both streams to files that are downloaded once it exits.
 
 from __future__ import annotations
 
-import asyncio
 import contextlib
 import errno
 import logging
@@ -19,8 +18,8 @@ from typing import TYPE_CHECKING, Literal
 
 import anyio
 import anyio.lowlevel
+import anyio.to_thread
 
-from pydantic_ai.exceptions import UserError
 from pydantic_ai.workspaces import (
     CommandResult,
     FileEntry,
@@ -31,21 +30,27 @@ from pydantic_ai.workspaces import (
     WorkspaceError,
     WorkspaceOutputLimitError,
     WorkspaceRef,
+    WorkspaceTimeoutError,
     WorkspaceUnavailableError,
 )
+from pydantic_ai_harness._typeguards import is_mapping
 from pydantic_ai_harness._workspace_provider import (
     absolute_path,
+    check_env_types,
+    check_provider,
     check_timeout,
     command_argv,
     command_deadline,
+    require_asyncio,
     run_to_completion,
     running_on_asyncio,
     safe_credential_reason,
     stop_shielded,
 )
+from pydantic_ai_harness.computer_use import Display, SupportsDisplay, UnsupportedActionError
 
 if TYPE_CHECKING:
-    from daytona import AsyncDaytona, AsyncSandbox
+    from daytona import AsyncComputerUse, AsyncDaytona, AsyncSandbox
 
     from pydantic_ai.workspaces import WorkspaceCommand
 
@@ -53,8 +58,17 @@ __all__ = ('DaytonaSandboxBackend',)
 
 try:
     import daytona
+    from daytona.common.errors import SOURCE_PROXY
 except ImportError as error:
     raise ImportError('Install `pydantic-ai-harness[daytona]` to use DaytonaSandbox.') from error
+
+from pydantic_ai_harness.computer_use._display import LazyDisplay, checked_desktop_size
+from pydantic_ai_harness.daytona_sandbox._desktop import (
+    ADD_CHROMIUM_NO_SANDBOX_FLAG,
+    DISPLAY,
+    REQUEST_TIMEOUT as _REQUEST_TIMEOUT,
+    DaytonaDisplayDriver,
+)
 
 _AUTH_MESSAGE = (
     'Daytona rejected the credentials. Set DAYTONA_API_KEY, or pass a configured `AsyncDaytona` as `client=`.'
@@ -65,7 +79,6 @@ _MISSING_CREDENTIALS_MESSAGE = (
 _OUTPUT_LIMIT_MESSAGE = (
     'Daytona command output exceeded the 10 MiB limit; redirect it to a file and read part of it instead'
 )
-_REQUEST_TIMEOUT = 30
 # Bound sandbox creation and attachment so a wedged control plane cannot hang acquisition.
 _CREATE_TIMEOUT = 120
 # For create, start, and delete.
@@ -82,15 +95,16 @@ _OUTPUT_PREVIEW_BYTES = 64 * 1024
 logger = logging.getLogger(__name__)
 
 
-def _require_asyncio() -> None:
-    if not running_on_asyncio():
-        raise UserError('Daytona needs the asyncio event loop: the Daytona SDK runs its calls on asyncio tasks.')
+_ASYNCIO_ONLY = 'Daytona needs the asyncio event loop: the Daytona SDK runs its calls on asyncio tasks.'
 
 
-def _new_client() -> AsyncDaytona:
-    """An `AsyncDaytona` configured from the environment: `DAYTONA_API_KEY`, or a JWT token and organization ID."""
+async def _new_client() -> AsyncDaytona:
+    """An `AsyncDaytona` built off the event loop, because its constructor checks for dotenv files.
+
+    It reads `DAYTONA_API_KEY`, or a JWT token and organization ID, from the environment.
+    """
     try:
-        return daytona.AsyncDaytona()
+        return await anyio.to_thread.run_sync(daytona.AsyncDaytona)
     except daytona.DaytonaAuthenticationError as error:
         # The SDK reads the credentials here, so this is a missing key rather than a rejected one.
         raise WorkspaceUnavailableError(_MISSING_CREDENTIALS_MESSAGE) from error
@@ -106,12 +120,12 @@ async def destroy_sandbox(client: AsyncDaytona | None, sandbox_id: str) -> None:
     Raises:
         UserError: The event loop is not asyncio.
     """
-    _require_asyncio()
+    require_asyncio(_ASYNCIO_ONLY)
     if not sandbox_id.strip():
         raise ValueError('Daytona workspace ref id cannot be empty')
     owned: AsyncDaytona | None = None
     if client is None:
-        client = owned = _new_client()
+        client = owned = await _new_client()
     try:
         sandbox = await client.get(sandbox_id, request_timeout=_REQUEST_TIMEOUT)
         if not _in_deleted_state(sandbox):
@@ -123,6 +137,20 @@ async def destroy_sandbox(client: AsyncDaytona | None, sandbox_id: str) -> None:
     finally:
         if owned is not None:
             await _close_quietly(owned)
+
+
+def secrets_error(secrets: Mapping[str, str] | None, env: Mapping[str, str] | None) -> TypeError | ValueError | None:
+    """What is wrong with `secrets` on its own (`TypeError`, as for `env`) or beside `env` (`ValueError`), if anything."""
+    if secrets is None:
+        return None
+    if not is_mapping(secrets) or any(type(key) is not str or type(value) is not str for key, value in secrets.items()):
+        return TypeError(
+            "`secrets` maps environment variable names to Secret names, such as {'GH_TOKEN': 'github-token'}"
+        )
+    if shadowed := sorted(name for name in env or {} if name in secrets):
+        # `env` is set on every command, so it would hide the placeholder the proxy replaces.
+        return ValueError(f'{", ".join(shadowed)} cannot be in both `env` and `secrets`')
+    return None
 
 
 def _in_deleted_state(sandbox: AsyncSandbox) -> bool:
@@ -144,19 +172,12 @@ def _translate(error: Exception, context: str, *, path: str | None = None) -> Ex
     retry as transient. A not-found answer is a missing `path` for a path operation, and a refused
     request otherwise.
     """
-    if path is not None and isinstance(error, daytona.DaytonaError):
-        # Path failures carry the POSIX `strerror` text, as a 400 or, for a read, a 500.
-        message = str(error).lower()
-        if 'too many levels of symbolic links' in message:
-            return OSError(errno.ELOOP, 'Too many levels of symbolic links in the Daytona sandbox', path)
-        for phrase, error_type in (
-            ('Not a directory', NotADirectoryError),
-            ('Is a directory', IsADirectoryError),
-            ('Permission denied', PermissionError),
-            ('File exists', FileExistsError),
-        ):
-            if phrase.lower() in message:
-                return error_type(f'{phrase} in the Daytona sandbox: {path!r}')
+    if (
+        path is not None
+        and isinstance(error, daytona.DaytonaError)
+        and (path_error := _path_error(error, path)) is not None
+    ):
+        return path_error
     if path is not None and isinstance(error, daytona.DaytonaForbiddenError):
         # Toolbox authorization is about the requested file, not the API credentials.
         return PermissionError(f'Permission denied in the Daytona sandbox: {path!r}')
@@ -174,6 +195,23 @@ def _translate(error: Exception, context: str, *, path: str | None = None) -> Ex
     ):
         return WorkspaceError(f'{context}: {error}')
     return error
+
+
+def _path_error(error: daytona.DaytonaError, path: str) -> OSError | None:
+    """The `OSError` named by the POSIX `strerror` text of a failed path operation, or `None` if it names none."""
+    # Path failures carry the POSIX `strerror` text, as a 400 or, for a read, a 500.
+    message = str(error).lower()
+    if 'too many levels of symbolic links' in message:
+        return OSError(errno.ELOOP, 'Too many levels of symbolic links in the Daytona sandbox', path)
+    for phrase, error_type in (
+        ('Not a directory', NotADirectoryError),
+        ('Is a directory', IsADirectoryError),
+        ('Permission denied', PermissionError),
+        ('File exists', FileExistsError),
+    ):
+        if phrase.lower() in message:
+            return error_type(f'{phrase} in the Daytona sandbox: {path!r}')
+    return None
 
 
 async def _probe(sandbox: AsyncSandbox) -> WorkspaceUnavailableError | None:
@@ -218,20 +256,11 @@ async def _mapped_errors(
         raise translated from error
 
 
-async def _close_client(client: AsyncDaytona) -> None:
-    await client.close()
-    # `close()` cancels the SDK's event connection task without waiting for it. On a loop that is not
-    # drained afterwards, such as `Agent.run_sync`'s, the task then never closes its connection.
-    connecting = getattr(getattr(client, '_event_dispatcher', None), '_connect_task', None)
-    if connecting is not None:
-        await asyncio.wait([connecting])
-
-
 async def _close_quietly(client: AsyncDaytona) -> None:
     """Close an API client, bounded and shielded; a failure is logged, not raised."""
     with anyio.move_on_after(_TEARDOWN_TIMEOUT, shield=True) as deadline:
         try:
-            await _close_client(client)
+            await client.close()
         except Exception as error:
             logger.warning('Could not close the Daytona API client: %r', error)
     if deadline.cancelled_caught:
@@ -268,7 +297,7 @@ class _DaytonaProcess:
         self._process = sandbox.process
         self._session_id = f'pydantic-ai-{uuid.uuid4().hex}'
         self._marker = f'pydantic-ai-end-{uuid.uuid4().hex}'
-        self._out, self._err = f'/tmp/{self._marker}.out', f'/tmp/{self._marker}.err'
+        self._out, self._error = f'/tmp/{self._marker}.out', f'/tmp/{self._marker}.err'
         self._command_id: str | None = None
         self._finished = False
         self.missing_cwd = False
@@ -287,7 +316,8 @@ class _DaytonaProcess:
             argv = ['env', '--', *(f'{name}={value}' for name, value in env.items()), *argv]
         missing_cwd = f'{{ printf %s {self._marker}-cwd >{self._out}; exit 125; }}'
         prefix = f'cd -- {shlex.quote(cwd)} || {missing_cwd}; ' if cwd is not None else ''
-        script = f'{prefix}"$@" </dev/null >{self._out} 2>{self._err}'
+        # `exec`, so an `argv[0]` named like a builtin (`echo`, `cd`, `exit`) runs the program on `PATH`.
+        script = f'{prefix}exec "$@" </dev/null >{self._out} 2>{self._error}'
         return shlex.join(['sh', '-c', script, 'sh', *argv])
 
     async def start(self, line: str) -> None:
@@ -330,27 +360,27 @@ class _DaytonaProcess:
                 with anyio.fail_after(_REQUEST_TIMEOUT):
                     # Sizes first: a command can grow a file without writing it (`truncate`).
                     sizes = await self._process.exec(
-                        f'for f in {self._out} {self._err}; do if [ -e "$f" ]; then wc -c < "$f"; else echo 0; fi; done',
+                        f'for f in {self._out} {self._error}; do if [ -e "$f" ]; then wc -c < "$f"; else echo 0; fi; done',
                         timeout=_REQUEST_TIMEOUT,
                     )
                     try:
-                        out_size, err_size = (int(size) for size in sizes.result.split())
+                        out_size, error_size = (int(size) for size in sizes.result.split())
                     except ValueError:
                         raise WorkspaceError(f'Could not read the command output sizes: {sizes.result!r}') from None
-                    if out_size + err_size > _MAX_OUTPUT_BYTES:
+                    if out_size + error_size > _MAX_OUTPUT_BYTES:
                         stdout, stderr = await self._excerpts('head', _OUTPUT_PREVIEW_BYTES)
                         raise WorkspaceOutputLimitError(
                             _OUTPUT_LIMIT_MESSAGE, limit=_MAX_OUTPUT_BYTES, stdout=stdout, stderr=stderr
                         )
                     out = await self._sandbox.fs.download_file(self._out, _REQUEST_TIMEOUT) if out_size else b''
-                    err = await self._sandbox.fs.download_file(self._err, _REQUEST_TIMEOUT) if err_size else b''
+                    error = await self._sandbox.fs.download_file(self._error, _REQUEST_TIMEOUT) if error_size else b''
                     # A background child can keep writing after the sizes were read.
-                    if len(out) + len(err) > _MAX_OUTPUT_BYTES:
+                    if len(out) + len(error) > _MAX_OUTPUT_BYTES:
                         raise WorkspaceOutputLimitError(
                             _OUTPUT_LIMIT_MESSAGE,
                             limit=_MAX_OUTPUT_BYTES,
                             stdout=out[:_OUTPUT_PREVIEW_BYTES].decode(errors='replace'),
-                            stderr=err[:_OUTPUT_PREVIEW_BYTES].decode(errors='replace'),
+                            stderr=error[:_OUTPUT_PREVIEW_BYTES].decode(errors='replace'),
                         )
         finally:
             await self._remove_output_files()
@@ -358,19 +388,19 @@ class _DaytonaProcess:
         if f'{self._marker}-cwd' in stdout:
             self.missing_cwd = True
             return CommandResult(exit_code=exit_code, stdout='', stderr='')
-        return CommandResult(exit_code=exit_code, stdout=stdout, stderr=err.decode(errors='replace'))
+        return CommandResult(exit_code=exit_code, stdout=stdout, stderr=error.decode(errors='replace'))
 
     async def _excerpts(self, end: Literal['head', 'tail'], limit: int) -> tuple[str, str]:
         """At most `limit` bytes from one end of each output file, cut in the sandbox before transfer."""
-        paths = (self._out, self._err)
+        paths = (self._out, self._error)
         cuts = '; '.join(f'{end} -c {limit} -- {path} > {path}.part 2>/dev/null || : > {path}.part' for path in paths)
         await self._process.exec(cuts, timeout=_REQUEST_TIMEOUT)
-        out, err = [await self._sandbox.fs.download_file(f'{path}.part', _REQUEST_TIMEOUT) for path in paths]
-        return out.decode(errors='replace'), err.decode(errors='replace')
+        out, error = [await self._sandbox.fs.download_file(f'{path}.part', _REQUEST_TIMEOUT) for path in paths]
+        return out.decode(errors='replace'), error.decode(errors='replace')
 
     async def _remove_output_files(self) -> None:
         """Best effort: a file left behind only takes space in the sandbox's `/tmp`."""
-        paths = f'{self._out} {self._err} {self._out}.part {self._err}.part'
+        paths = f'{self._out} {self._error} {self._out}.part {self._error}.part'
         with anyio.move_on_after(_REQUEST_TIMEOUT, shield=True):
             try:
                 await self._process.exec(f'rm -f -- {paths}', timeout=_REQUEST_TIMEOUT)
@@ -392,7 +422,13 @@ class _DaytonaProcess:
         await self._remove_output_files()
 
 
-class DaytonaSandboxBackend(WorkspaceBackend, SupportsCommands, SupportsFilesystem, SupportsRealpath):
+class DaytonaSandboxBackend(
+    WorkspaceBackend,
+    SupportsCommands,
+    SupportsFilesystem,
+    SupportsRealpath,
+    SupportsDisplay,
+):
     """A [Daytona](https://www.daytona.io) sandbox as a Pydantic AI [`WorkspaceBackend`][pydantic_ai.workspaces.WorkspaceBackend].
 
     Commands and file operations run inside a Daytona sandbox, so the host is never exposed.
@@ -423,6 +459,14 @@ class DaytonaSandboxBackend(WorkspaceBackend, SupportsCommands, SupportsFilesyst
             sandbox's own default when `None`, discovered with `pwd -P` on first use.
         env: Environment variables every command gets; a command's own `env` is layered on top.
             They are also set on a newly created sandbox.
+        secrets: Daytona's `secrets` for a newly created sandbox, passed to `AsyncDaytona.create`
+            unchanged: environment variable name to Secret name. The variable holds a placeholder, and
+            Daytona swaps in the real value in HTTPS request headers as requests leave for the Secret's
+            `hosts` (any host if it has none). An attached sandbox keeps the ones it was created with.
+        desktop: Whether the sandbox has a display for [`ComputerUse`][pydantic_ai_harness.computer_use.ComputerUse],
+            started on first use: `True` for 1280x800, or its `(width, height)`. The size applies to a new sandbox,
+            since Daytona can't resize a running one. The snapshot needs Daytona's desktop packages, which the default
+            snapshot has.
     """
 
     def __init__(
@@ -436,15 +480,18 @@ class DaytonaSandboxBackend(WorkspaceBackend, SupportsCommands, SupportsFilesyst
         allow_internet_access: bool = True,
         working_dir: str | None = None,
         env: Mapping[str, str] | None = None,
+        secrets: Mapping[str, str] | None = None,
+        desktop: bool | tuple[int, int] = False,
     ) -> None:
-        if ref is not None and ref.provider != 'daytona':
-            raise ValueError(f"unsupported workspace provider {ref.provider!r}; expected 'daytona'")
-        if ref is not None and not ref.id.strip():
-            raise ValueError('Daytona workspace ref id cannot be empty')
+        if ref is not None:
+            check_provider(ref, 'daytona')
+            if not ref.id.strip():
+                raise ValueError('Daytona workspace ref id cannot be empty')
         if sandbox is not None and ref is not None:
             raise ValueError('pass either `sandbox` or `ref`, not both')
-        if env is not None and any(type(key) is not str or type(value) is not str for key, value in env.items()):
-            raise TypeError('env keys and values must be strings')
+        check_env_types(env)
+        if (error := secrets_error(secrets, env)) is not None:
+            raise error
         self._ref = ref if sandbox is None else WorkspaceRef(provider='daytona', id=sandbox.id)
         self._sandbox = sandbox
         self._client = client
@@ -453,7 +500,19 @@ class DaytonaSandboxBackend(WorkspaceBackend, SupportsCommands, SupportsFilesyst
         self._create_name: str | None = None
         self._auto_stop_interval = auto_stop_interval
         self._allow_internet_access = allow_internet_access
-        self._env = dict(env or {})
+        self._desktop_size = checked_desktop_size(desktop)
+        # Commands see the desktop too, so a program the agent starts from the shell opens on it.
+        self._env = {**({'DISPLAY': DISPLAY} if self._desktop_size else {}), **(env or {})}
+        self._display = (
+            None
+            if self._desktop_size is None
+            else LazyDisplay(
+                DaytonaDisplayDriver(self._computer_use_api), self._start_display, operation=self._display_operation
+            )
+        )
+        # Whether this backend has seen the desktop running, so a later start of a stopped one is a restart.
+        self._desktop_seen = False
+        self._secrets = dict(secrets) if secrets is not None else None
         self._working_dir = absolute_path('working_dir', working_dir)
         # `working_dir()` must return a canonical absolute path, resolved once with `pwd -P`.
         self._resolved_working_dir: str | None = None
@@ -479,7 +538,7 @@ class DaytonaSandboxBackend(WorkspaceBackend, SupportsCommands, SupportsFilesyst
         Attaching by `ref` to a sandbox that no longer exists raises `WorkspaceUnavailableError`; it
         does not create a replacement.
         """
-        _require_asyncio()
+        require_asyncio(_ASYNCIO_ONLY)
         async with self._lock:
             if (sandbox := self._sandbox) is None:
                 sandbox = await self._acquire_locked()
@@ -493,7 +552,7 @@ class DaytonaSandboxBackend(WorkspaceBackend, SupportsCommands, SupportsFilesyst
     async def _acquire_locked(self) -> AsyncSandbox:
         """Create or attach to the sandbox; the caller holds `_lock`."""
         if self._client is None:
-            self._client = _new_client()
+            self._client = await _new_client()
         client = self._client
         if self._ref is not None:
             sandbox = await self._attach(client, self._ref.id)
@@ -522,10 +581,15 @@ class DaytonaSandboxBackend(WorkspaceBackend, SupportsCommands, SupportsFilesyst
         name = self._create_name
         if (existing := await self._find_created(client, name)) is not None:
             return existing
+        env_vars = dict(self._env)
+        if self._desktop_size is not None:
+            width, height = self._desktop_size
+            env_vars['VNC_RESOLUTION'] = f'{width}x{height}'
         params = daytona.CreateSandboxFromSnapshotParams(
             name=name,
             snapshot=self._snapshot,
-            env_vars=self._env or None,
+            env_vars=env_vars or None,
+            secrets=self._secrets,
             auto_stop_interval=self._auto_stop_interval,
             network_block_all=not self._allow_internet_access,
             labels={'created-by': 'pydantic-ai'},
@@ -621,6 +685,7 @@ class DaytonaSandboxBackend(WorkspaceBackend, SupportsCommands, SupportsFilesyst
             # Under the lock, so a sandbox still being created is recorded before its client closes.
             async with self._lock:
                 client, self._client, self._sandbox, self._resolved_working_dir = self._client, None, None, None
+                self._mark_display_stopped()
             if client is not None:
                 await _close_quietly(client)
 
@@ -636,6 +701,7 @@ class DaytonaSandboxBackend(WorkspaceBackend, SupportsCommands, SupportsFilesyst
             if self._operations == 0 and self._close_after_operation and self._owns_client and self._client is not None:
                 # Detached before any await, so an operation starting meanwhile opens its own client.
                 client, self._client, self._sandbox, self._resolved_working_dir = self._client, None, None, None
+                self._mark_display_stopped()
                 await run_to_completion(lambda: _close_quietly(client))
 
     async def working_dir(self) -> str:
@@ -666,6 +732,8 @@ class DaytonaSandboxBackend(WorkspaceBackend, SupportsCommands, SupportsFilesyst
             argv = command_argv(command, shell)
             # Acquiring the sandbox has its own bound; the timeout is the command's alone.
             sandbox = await self.get_sandbox()
+            if self._display is not None:
+                await self._display.start()
             process = _DaytonaProcess(sandbox)
             line = process.command_line(argv, cwd=self._working_dir, env={**self._env, **(env or {})})
             async with command_deadline(timeout, stop=process.kill, output=lambda: (process.stdout, process.stderr)):
@@ -804,6 +872,73 @@ class DaytonaSandboxBackend(WorkspaceBackend, SupportsCommands, SupportsFilesyst
                     return False
                 raise
             return True
+
+    @property
+    def display(self) -> Display | None:
+        """The sandbox's desktop, when created with `desktop=True`."""
+        return self._display
+
+    def _mark_display_stopped(self) -> None:
+        # The sandbox may stop before it is attached again, and its desktop with it.
+        if self._display is not None:
+            self._display.mark_stopped()
+
+    @asynccontextmanager
+    async def _display_operation(self) -> AsyncGenerator[None]:
+        async with self._operation():
+            sandbox = await self.get_sandbox()
+            try:
+                async with _mapped_errors('The Daytona desktop failed', sandbox=sandbox):
+                    try:
+                        yield
+                    except (WorkspaceUnavailableError, UnsupportedActionError):
+                        raise
+                    except WorkspaceError as error:
+                        # Such as keys it couldn't let go of, which may come from a lost sandbox.
+                        if (gone := await _probe(sandbox)) is not None:
+                            raise gone from error
+                        raise
+            except daytona.DaytonaTimeoutError as error:
+                raise WorkspaceTimeoutError(f'The Daytona desktop did not answer in time: {error}') from error
+            except daytona.DaytonaRateLimitError:
+                raise  # temporary, so a durable execution engine can retry it
+            except daytona.DaytonaError as error:
+                # Such as a desktop that stopped with its sandbox. The next call starts the display again.
+                raise WorkspaceError(f'The Daytona desktop failed: {error}') from error
+
+    def _computer_use_api(self) -> AsyncComputerUse:
+        # The display calls it inside `_display_operation`, which attaches the sandbox and keeps it attached.
+        assert self._sandbox is not None
+        return self._sandbox.computer_use
+
+    async def _start_display(self) -> bool:
+        """Start the desktop unless it runs. Return whether it restarted after this backend saw it running."""
+        sandbox = await self.get_sandbox()
+        computer_use = sandbox.computer_use
+        try:
+            status = await computer_use.get_status(request_timeout=_REQUEST_TIMEOUT)
+            stopped = status.status != 'active'
+            if stopped:
+                await computer_use.start(request_timeout=_REQUEST_TIMEOUT)
+        except daytona.DaytonaServiceUnavailableError as error:
+            if not _is_desktop_broken(error):
+                raise
+            raise WorkspaceUnavailableError(
+                f'The desktop of the Daytona sandbox {sandbox.id!r} stopped answering. Stop and start the sandbox '
+                f'to bring it back. ({error})'
+            ) from error
+        await sandbox.process.exec(ADD_CHROMIUM_NO_SANDBOX_FLAG, timeout=_REQUEST_TIMEOUT)
+        # Daytona doesn't say whether the desktop ran before, so only a restart this backend saw is reported.
+        restarted, self._desktop_seen = stopped and self._desktop_seen, True
+        return restarted
+
+
+def _is_desktop_broken(error: daytona.DaytonaServiceUnavailableError) -> bool:
+    """Whether a 503 error comes from a broken desktop, not from Daytona's proxy briefly refusing traffic.
+
+    A desktop that took input before it started answers every request with `connection is shut down`.
+    """
+    return error.source != SOURCE_PROXY and 'connection is shut down' in error.message
 
 
 def _check_path(path: str) -> None:

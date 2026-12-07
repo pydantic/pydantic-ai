@@ -155,6 +155,13 @@ Use [Pydantic Evals](evals.md) to track retrieval quality across a dataset of re
 
 ## Providers
 
+### Cloudflare Workers AI
+
+Use [`CloudflareEmbeddingModel`][pydantic_ai.embeddings.cloudflare.CloudflareEmbeddingModel]
+or the `cloudflare:` prefix through `Embedder`. The adapter uses Cloudflare's OpenAI-compatible
+embedding endpoint. See [Cloudflare](models/cloudflare.md#embeddings) for account authentication
+and model selection.
+
 ### OpenAI
 
 [`OpenAIEmbeddingModel`][pydantic_ai.embeddings.openai.OpenAIEmbeddingModel] works with OpenAI's embeddings API and any [OpenAI-compatible provider](models/overview.md#openai-compatible-providers).
@@ -301,6 +308,8 @@ async def main():
 _(To run this example, ensure `asyncio` is imported and add `asyncio.run(main())`; no other changes are needed.)_
 
 See the [Google Embeddings documentation](https://ai.google.dev/gemini-api/docs/embeddings) for available models.
+
+When the Gemini API omits token usage, [`result.usage.unmeasured_requests`][pydantic_ai.usage.UsageBase.unmeasured_requests] is `1`, so instrumentation omits an automatic `operation.cost` estimate. Explicit [`result.cost()`][pydantic_ai.embeddings.EmbeddingResult.cost] uses the zero token counts and can return a zero estimate when pricing data is available.
 
 ##### Google Cloud
 
@@ -514,6 +523,8 @@ Authentication with AWS Bedrock uses standard AWS credentials. See the [Bedrock 
 
 Ensure your AWS account has access to the Bedrock embedding models you want to use. See [AWS Bedrock model access](https://docs.aws.amazon.com/bedrock/latest/userguide/model-access.html) for details.
 
+boto3 retries a failed request as its client is [configured to](models/bedrock.md#configuring-retries), and starts no further retry once the request is cancelled.
+
 #### Basic Usage
 
 ```python {title="bedrock_embeddings.py" test="skip"}
@@ -618,7 +629,7 @@ embedder = Embedder(
 
 #### Concurrency Settings
 
-Models that don't support batch embedding (Titan and Nova) make individual API requests for each input text. By default, these requests run concurrently with a maximum of 5 parallel requests.
+Models that don't support batch embedding (Titan and Nova) make individual API requests for each input text. Cohere models accept up to 96 texts per request, so a longer input is split into requests of 96 texts. The embeddings are returned in input order, and a split call has no [`provider_response_id`][pydantic_ai.embeddings.EmbeddingResult.provider_response_id]. By default, Titan and Nova requests, and the requests of a split Cohere call, run concurrently with a maximum of 5 parallel requests. Each request runs in an AnyIO worker thread, from the pool that [Bedrock chat requests share](models/bedrock.md#concurrent-requests), which allows 40 at a time per event loop by default.
 
 You can adjust this with the `bedrock_max_concurrency` setting:
 
@@ -638,6 +649,8 @@ embedder = Embedder(
     settings=BedrockEmbeddingSettings(bedrock_max_concurrency=2),
 )
 ```
+
+When a request fails, the requests already sent still finish, and those still waiting for a slot aren't sent. The call then raises that failure. When several requests failed, it raises the first [`ModelAPIError`][pydantic_ai.exceptions.ModelAPIError] among them, with all the failures in an `ExceptionGroup` as its `__context__`, or that `ExceptionGroup` itself when none of them is a `ModelAPIError`.
 
 #### Regional Prefixes (Cross-Region Inference)
 
@@ -884,7 +897,7 @@ embedder = Embedder('{{ openai:embedding }}', instrument=True)
 Embedder.instrument_all()
 ```
 
-See the [Debugging and Monitoring guide](logfire.md) for more details on using Logfire with Pydantic AI.
+See the [Debugging and Monitoring guide](logfire.md#using-logfire) for Logfire setup and more details on using it with Pydantic AI.
 
 ## Two-stage retrieval with rerankers
 

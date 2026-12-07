@@ -89,6 +89,7 @@ Would you like help finding a current source or additional details on where to l
 
 The web fetch tool allows your agent to fetch the content of web pages and convert them to markdown.
 It uses [SSRF protection](https://owasp.org/www-community/attacks/Server_Side_Request_Forgery) to prevent server-side request forgery attacks.
+The private addresses it refuses are described under [Blocked addresses](input.md#blocked-addresses); `allow_local_urls=True` allows them, except cloud metadata addresses, which stay blocked.
 
 ### Installation
 
@@ -126,6 +127,7 @@ By default the tool caps returned text at 50,000 characters (`max_content_length
 downloaded response body at 50 MiB (`max_download_bytes`). Pass `None` for either to disable that limit.
 Unusually complex HTML may still exceed the tool's separate conversion limit; the tool then asks the model to try something else.
 HTML is converted to markdown in a worker thread, at most four pages at a time per event loop; further HTML responses wait for a free slot.
+JSON is indented in a worker thread, only as far as the returned text needs. With `max_content_length=None`, a JSON response whose indented form would pass 20 million characters is returned as fetched.
 
 !!! warning "Credentials in `headers`"
     Headers configured via `web_fetch_tool(headers=...)` are sent to whatever URL the model requests,

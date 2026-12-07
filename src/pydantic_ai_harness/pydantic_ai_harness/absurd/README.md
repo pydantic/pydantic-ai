@@ -10,6 +10,29 @@ a task the capability is transparent.
 
 > While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](https://pydantic.dev/docs/ai/harness/#version-policy).
 
+```mermaid
+flowchart TB
+    accTitle: Absurd Durability: resume a crashed run from its last saved step
+    accDescr: On a worker's first attempt, a model request and a tool call each finish, and each is saved to Postgres as an Absurd step. The worker crashes before the next model request's step is saved, so Absurd retries the task. On the retried task, AbsurdDurability returns stored results from the saved steps with no model or tool call, then the next model request runs live.
+    subgraph first["Worker, attempt 1"]
+        done["model request, tool call<br/>each one finishes"]
+        crash["next model request<br/>worker crashes before<br/>the step is saved"]:::blocked
+    end
+    steps[("Postgres<br/>Absurd steps")]:::external
+    subgraph retry["Task retried"]
+        replay["AbsurdDurability()<br/>returns stored results,<br/>no model or tool call"]:::capability
+        live["next model request<br/>runs live"]
+    end
+    done -.-x crash
+    done -->|"each saved as a step"| steps
+    crash -.->|"Absurd retries<br/>the task"| replay
+    steps -->|"saved steps"| replay
+    replay --> live
+    classDef capability stroke:#E520E9,stroke-width:2px
+    classDef external stroke:#0E9C86,stroke-width:2px
+    classDef blocked stroke:#E5533D,stroke-width:2px,stroke-dasharray:4 3
+```
+
 ## Installation
 
 uv:
@@ -74,8 +97,11 @@ call. Step names are built from the agent's `name` and each toolset's `id`:
 |---|---|
 | `{name}__model.request` | one model request segment |
 | `{name}__model.request_stream` | one streamed model request segment |
+| `{name}__model.request.retry_after`, `{name}__model.request_stream.retry_after`, `{name}__model.compact_messages.retry_after`, `{name}__model.cancel_suspended_response.retry_after` | the wait a model error's `retry_after` asked for, before that model operation runs again |
 | `{name}__model.compact_messages` | one model message-compaction operation |
+| `{name}__model.count_tokens` | one token count ahead of a model request, with `count_tokens_before_request` |
 | `{name}__model.cancel_suspended_response` | tearing down a suspended response |
+| `{name}__sleep` | a wait before checking again on a response the model provider is still working on, such as a batch |
 | `{name}__capability__{capability_id}.{operation}` | an operation contributed by another capability |
 | `{name}__function_toolset__{id}.validate_args` | running a function tool's `args_validator` |
 | `{name}__function_toolset__{id}.call_tool:{tool}` | a function tool call |
@@ -89,10 +115,54 @@ A model other than the agent's default adds its id to the step name
 the same task or the same tool called twice, gets an encounter-order suffix (`#2`, `#3`, ...). Await
 one run before starting the next in the same task.
 
+A run started without `run_id=` gets a default built from the task ID, the agent's `name`, and how
+many runs that agent has started in the task so far, and its default `conversation_id` follows from
+it. A retried task therefore gives each run the IDs it had before the crash. Runs are numbered in the
+order they start, so pass `run_id=` to runs of one agent that start concurrently. A run started inside
+a step, such as a sub-agent called from a tool, gets a random ID: the step's result is replayed
+without running it again.
+
+An async function tool with [`durable=False`](https://pydantic.dev/docs/ai/capabilities/durable_execution/overview/#running-a-tool-outside-the-durable-unit) gets no step:
+it runs in the task handler on every attempt, so keep it deterministic and free of I/O.
+
+A tool call, model request or other step that raises an error a retry can't fix, such as `UserError` or
+`UsageLimitExceeded` (any of `pydantic_ai.durable_exec.NON_RETRYABLE_ERRORS`), has
+that failure checkpointed: the task fails with the error, and each attempt of the retried task raises it
+again from the checkpoint instead of running the step. Absurd can't be told not to retry a task for one
+error, so the task still uses its remaining attempts. Only an error of one of those classes itself, which can be
+rebuilt from its message, is checkpointed, so workflow code that caught it the first time catches it again: a
+subclass such as `ContentFilterError`, and a `FallbackExceptionGroup`, `PydanticUserError` or
+`WorkspaceOutputLimitError`, are not, and the step runs again as before.
+
 These are not checkpointed and run again on replay:
 
 - a tool call that raises `ModelRetry`, `ToolFailed`, `CallDeferred`, or `ApprovalRequired`;
+- a tool call whose `ToolReturn.content` holds items that aren't `UserContent`;
 - tools from a `DynamicToolset`.
+
+Upgrading Pydantic AI to a version in which stateless
+[`OpenAICompaction`](https://pydantic.dev/docs/ai/models/openai/#message-compaction) emits
+[compaction events](https://pydantic.dev/docs/ai/capabilities/compaction/#compaction-events) adds
+two `{name}__event_stream_handler` steps, one per event, to a run in which it compacts, so tasks
+already in flight that compact this way and have an `event_stream_handler` resume with a different
+step sequence: let them finish on the previous version before upgrading. Runs without an
+`event_stream_handler`, or that don't use `OpenAICompaction(stateless=True)`, are unaffected by
+that.
+
+With [`ModelFallback`](https://pydantic.dev/docs/ai/capabilities/model-fallback/), or a hook of your
+own that raises
+[`RetryModelRequest`](https://pydantic.dev/docs/ai/capabilities/custom/#model-request-attempts),
+stateless `OpenAICompaction` now compacts in each request attempt, for the model serving it. Every
+attempt that reaches compaction emits a compaction start event, even when its candidate isn't an
+`OpenAIResponsesModel` and declines to compact; only an `OpenAIResponsesModel` candidate makes the
+compaction call. When an attempt fails, its compaction is discarded and a later
+`OpenAIResponsesModel` candidate compacts again. Stateless `OpenAICompaction` also makes a run retry
+a request that exceeds the model's context window, even without `ModelFallback`: the request is
+compacted and sent again, which is one more compaction call and one more model request. A task
+already in flight that used stateless `OpenAICompaction` and hits either case can therefore resume
+with extra steps; let it finish on the previous version before upgrading. Without `ModelFallback`, a
+hook that raises `RetryModelRequest`, or an overflow, a step makes one attempt and compacts once, as
+before.
 
 ## Constraints
 
@@ -103,9 +173,62 @@ These are not checkpointed and run again on replay:
 - A step is checkpointed after it runs, so a crash between a tool's side effect and its checkpoint
   re-runs the tool. Keep side effects in tools and in an `event_stream_handler` idempotent.
 - Function, MCP, or dynamic toolsets passed per run with `run(toolsets=...)` inside a task raise a
-  `UserError`; register them on the agent instead. `ExternalToolset` is allowed.
+  `UserError`; register them on the agent instead. `ExternalToolset` is allowed, and so is a
+  `FunctionToolset` whose tools are all async and set `durable=False`.
 - Streaming inside a task is not live: the model stream is consumed inside the step, then its
   final response is replayed to the caller, one event per part.
+- The waits between checks of a background response or a [`BatchModelRequests`](https://pydantic.dev/docs/ai/core-concepts/batch/#durable-execution) batch are
+  Absurd sleeps: the task is suspended until a wait is over, so no worker holds it while a batch is
+  processed. When Absurd wakes the task, its run passes the waits it already did straight away.
+- A model request that fails with a model error that has a `retry_after` (read from a provider's
+  `Retry-After` header, for example) is checkpointed as a failed attempt. The task then sleeps that
+  long with Absurd's durable `sleep_for` (the `{name}__model.request.retry_after` step), which
+  suspends it until then without using one of its attempts, and the request runs again as the next
+  occurrence of its step. The wait is capped at the delay the task's `RetryStrategy` would wait
+  before its next attempt, or at a minute, whichever is longer. Each model request waits at most as
+  many times as the task has attempts left after the current one; after that, the model error fails
+  the run and Absurd's own retry applies.
+  The suspension leaves `agent.run` as Absurd's `SuspendTask`, so an `on_model_request_error` hook
+  that handles every exception has to re-raise it.
+
+## Waiting for approvals and answers
+
+A [`HandleDeferredToolCalls`](https://pydantic.dev/docs/ai/capabilities/handle-deferred-tool-calls/#a-handler-that-takes-a-token)
+handler that takes a resume token, and [`AskUser`](https://pydantic.dev/docs/ai/harness/ask-user/), get an answer on a deferred tool call
+without ending the run, through
+[`wait_for_external_event`](https://pydantic.dev/docs/ai/api/pydantic-ai/external_events/#pydantic_ai.external_events.wait_for_external_event). Inside a task, the
+wait is an Absurd event: the task is suspended until the answer arrives, so a person can take days
+and no worker holds the task meanwhile, and the woken task replays its checkpoints without asking again.
+
+- **The token names the task's queue**: it's `<queue name>:<event key>`, where the event key is a
+  UUID a `{name}__external_event.{wait}` step draws for each wait (`{wait}` is the `name` of
+  `HandleDeferredToolCalls`, `'deferred_tool_calls'` by default, or `'ask_user_question'` for
+  `AskUser`), so a token for an earlier wait never resolves a later one.
+- **The handler runs in a `{name}__external_event.{wait}.ask` step**, in the worker running the
+  task, with the run's own `RunContext`. The step is checkpointed, so a woken or retried task
+  doesn't call it again, and an answer it returns in place is reused. A crash before its checkpoint
+  runs it again: keep it quick and idempotent, for example by keying the message it sends on the token.
+- **The answer is an Absurd event**:
+  `resolve_external_event(client, token, payload)` from `pydantic_ai_harness.absurd` emits it on
+  the token's queue with an `AsyncAbsurd` client for the same database, and
+  `fail_external_event(client, token, reason)` ends the wait without an answer. Absurd keeps the
+  first event emitted under a name, so the first resolution ends the wait and a later one has no
+  effect. An event that `resolve_external_event` didn't emit, such as the `DeferredToolResults`
+  JSON emitted with a plain `emit_event`, ends the wait with an
+  [`ExternalEventError`](https://pydantic.dev/docs/ai/api/pydantic-ai/external_events/#pydantic_ai.external_events.ExternalEventError) instead of an answer.
+- **A `timeout` is the event wait's timeout**, rounded up to whole seconds, as Absurd takes them.
+  When it expires, Absurd wakes the task, the wait raises `ExternalEventError`, and
+  `HandleDeferredToolCalls` denies the pending calls. A `{name}__external_event.{wait}.timed_out`
+  step records that, so a later attempt of the task doesn't wait again, even if the token was
+  resolved in the meantime. Without a `timeout`, the task waits until the event arrives.
+
+The event key is in the task's checkpoints and isn't a secret: anyone who can write to the Absurd
+database can emit the event and resolve the wait without going through your approval endpoint, so
+protect the database as you would the tasks themselves, and authorize the approver in your endpoint.
+
+The suspension leaves `agent.run` as Absurd's `SuspendTask`, as a durable sleep does; let it
+propagate to the worker. Changing a wait's `name`, or adding or removing a wait, changes the task's
+step names, so let in-flight tasks finish on the previous version before deploying it.
 
 ## Parallel execution
 

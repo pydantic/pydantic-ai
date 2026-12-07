@@ -21,6 +21,7 @@ from pydantic_ai import (
     ImageUrl,
     ModelAPIError,
     ModelConnectionError,
+    ModelEmptyResponseError,
     ModelMessage,
     ModelOverloadedError,
     ModelRequest,
@@ -41,6 +42,7 @@ from pydantic_ai import (
     VideoUrl,
 )
 from pydantic_ai.exceptions import ModelHTTPError
+from pydantic_ai.messages import PartDeltaEvent, PartStartEvent, ThinkingPartDelta
 from pydantic_ai.models import ModelRequestParameters, ToolDefinition
 from pydantic_ai.result import RunUsage
 from pydantic_ai.run import AgentRunResult, AgentRunResultEvent
@@ -60,6 +62,7 @@ with try_import() as imports_successful:
         ChatCompletionOutput,
         ChatCompletionOutputComplete,
         ChatCompletionOutputFunctionDefinition,
+        ChatCompletionOutputLogprobs,
         ChatCompletionOutputMessage,
         ChatCompletionOutputToolCall,
         ChatCompletionOutputUsage,
@@ -160,9 +163,12 @@ def get_mock_chat_completion_kwargs(hf_client: AsyncInferenceClient) -> list[dic
 
 
 def completion_message(
-    message: ChatCompletionInputMessage | ChatCompletionOutputMessage, *, usage: ChatCompletionOutputUsage | None = None
+    message: ChatCompletionInputMessage | ChatCompletionOutputMessage,
+    *,
+    usage: ChatCompletionOutputUsage | None = None,
+    logprobs: ChatCompletionOutputLogprobs | None = None,
 ) -> ChatCompletionOutput:
-    choices = [ChatCompletionOutputComplete(finish_reason='stop', index=0, message=message)]  # pyright: ignore[reportArgumentType]
+    choices = [ChatCompletionOutputComplete(finish_reason='stop', index=0, message=message, logprobs=logprobs)]  # pyright: ignore[reportArgumentType]
     return ChatCompletionOutput.parse_obj_as_instance(  # pyright: ignore[reportUnknownMemberType]
         {
             'id': '123',
@@ -218,6 +224,7 @@ Hello! 👋 How can I help you today?\
             ],
             usage=RequestUsage(input_tokens=4, output_tokens=197, cost=Decimal('0.001391')),
             model_name='deepseek-ai/DeepSeek-R1',
+            model_id='huggingface:deepseek-ai/DeepSeek-R1',
             timestamp=IsDatetime(),
             provider_name='huggingface',
             provider_url='https://router.huggingface.co/together',
@@ -228,6 +235,32 @@ Hello! 👋 How can I help you today?\
             conversation_id=IsStr(),
         )
     )
+
+
+@pytest.mark.vcr()
+@pytest.mark.parametrize(
+    ('stream', 'expected_output'),
+    [pytest.param(False, snapshot('Paris'), id='run'), pytest.param(True, snapshot('Paris'), id='stream')],
+)
+async def test_default_route_reports_the_router(
+    allow_model_requests: None, huggingface_api_key: str, stream: bool, expected_output: str
+):
+    """Without `provider_name`, the router picks the provider, and the response reports the router as its URL."""
+    agent = Agent(
+        HuggingFaceModel('meta-llama/Llama-3.1-8B-Instruct', provider=HuggingFaceProvider(api_key=huggingface_api_key))
+    )
+    prompt = 'What is the capital of France? Answer with one word.'
+    if stream:
+        async with agent.run_stream(prompt) as result:
+            output = await result.get_output()
+        response = result.response
+    else:
+        run_result = await agent.run(prompt)
+        output = run_result.output
+        response = run_result.response
+
+    assert output == expected_output
+    assert response.provider_url == 'https://router.huggingface.co'
 
 
 @pytest.mark.vcr()
@@ -272,10 +305,12 @@ async def test_request_structured_response(allow_model_requests: None, huggingfa
                         tool_name='final_result',
                         args='{"response":[2,3,5]}',
                         tool_call_id='call_7qxjvbuxpm6017n3jcq1uqwt',
+                        tool_kind='output',
                     )
                 ],
                 usage=RequestUsage(input_tokens=19, output_tokens=29, cost=Decimal('0.000260')),
                 model_name='deepseek-ai/DeepSeek-R1',
+                model_id='huggingface:deepseek-ai/DeepSeek-R1',
                 timestamp=IsDatetime(),
                 provider_name='huggingface',
                 provider_url='https://router.huggingface.co/together',
@@ -291,6 +326,7 @@ async def test_request_structured_response(allow_model_requests: None, huggingfa
                         tool_name='final_result',
                         content='Final result processed.',
                         tool_call_id='call_7qxjvbuxpm6017n3jcq1uqwt',
+                        tool_kind='output',
                         timestamp=IsNow(tz=UTC),
                     )
                 ],
@@ -431,6 +467,7 @@ async def test_request_tool_call(allow_model_requests: None):
                 ],
                 usage=RequestUsage(input_tokens=1, output_tokens=1),
                 model_name='hf-model',
+                model_id='huggingface:hf-model',
                 timestamp=IsNow(tz=UTC),
                 provider_name='huggingface',
                 provider_url='https://api-inference.huggingface.co',
@@ -468,6 +505,7 @@ async def test_request_tool_call(allow_model_requests: None):
                 ],
                 usage=RequestUsage(input_tokens=2, output_tokens=1),
                 model_name='hf-model',
+                model_id='huggingface:hf-model',
                 timestamp=IsNow(tz=UTC),
                 provider_name='huggingface',
                 provider_url='https://api-inference.huggingface.co',
@@ -497,6 +535,7 @@ async def test_request_tool_call(allow_model_requests: None):
                 parts=[TextPart(content='final response')],
                 usage=RequestUsage(unmeasured_requests=1),
                 model_name='hf-model',
+                model_id='huggingface:hf-model',
                 timestamp=IsNow(tz=UTC),
                 provider_name='huggingface',
                 provider_url='https://api-inference.huggingface.co',
@@ -626,6 +665,7 @@ async def test_image_url_input(allow_model_requests: None, huggingface_api_key: 
                 ],
                 usage=RequestUsage(input_tokens=269, output_tokens=27, cost=Decimal('0.00008750')),
                 model_name='Qwen/Qwen2.5-VL-72B-Instruct',
+                model_id='huggingface:Qwen/Qwen2.5-VL-72B-Instruct',
                 timestamp=IsNow(tz=UTC),
                 provider_name='huggingface',
                 provider_url='https://router.huggingface.co/nebius',
@@ -735,6 +775,66 @@ async def test_model_transport_error(
     assert type(exc_info.value.__cause__).__name__ == cause_name
 
 
+def _completion_body(message: dict[str, Any]) -> dict[str, Any]:
+    return {
+        'id': '1',
+        'object': 'chat.completion',
+        'created': 0,
+        'model': 'm',
+        'system_fingerprint': 'x',
+        'choices': [{'index': 0, 'message': message, 'finish_reason': 'stop'}],
+        'usage': {'prompt_tokens': 1, 'completion_tokens': 1, 'total_tokens': 2},
+    }
+
+
+async def test_tool_call_arguments_sent_in_message_history(
+    allow_model_requests: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A tool call in the history goes back to the model with its `arguments`.
+
+    `huggingface_hub` serializes the request body from its own types, so the body is read off a mock transport:
+    the `MockHuggingFace` client skips that serialization, and a cassette match ignores the body.
+
+    https://github.com/pydantic/pydantic-ai/issues/11125
+    """
+    tool_call = {'id': 'call_0', 'type': 'function', 'function': {'name': 'lookup', 'arguments': '{"q": "a"}'}}
+    responses = iter(
+        [
+            _completion_body({'role': 'assistant', 'content': None, 'tool_calls': [tool_call]}),
+            _completion_body({'role': 'assistant', 'content': 'done'}),
+        ]
+    )
+    request_bodies: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        request_bodies.append(json.loads(request.content))
+        return httpx.Response(200, json=next(responses))
+
+    monkeypatch.setattr(
+        huggingface_hub.utils._http,
+        '_GLOBAL_ASYNC_CLIENT_FACTORY',
+        lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+    )
+    hf_client = AsyncInferenceClient(base_url='http://localhost/v1', api_key='test-key')
+    agent = Agent(HuggingFaceModel('m', provider=HuggingFaceProvider(hf_client=hf_client, api_key='test-key')))
+
+    @agent.tool_plain
+    def lookup(q: str) -> str:
+        return q
+
+    result = await agent.run('Look it up')
+    assert result.output == 'done'
+    assert request_bodies[1]['messages'][1]['tool_calls'] == snapshot(
+        [
+            {
+                'function': {'arguments': '{"q":"a"}', 'name': 'lookup', 'description': None},
+                'id': 'call_0',
+                'type': 'function',
+            }
+        ]
+    )
+
+
 def test_model_status_error(allow_model_requests: None) -> None:
     error = HfHubHTTPError(
         message='test_error',
@@ -838,6 +938,7 @@ That's correct! Paris is not only the political center but also the cultural, ec
                 ],
                 usage=RequestUsage(input_tokens=16, output_tokens=216, cost=Decimal('0.001560')),
                 model_name='deepseek-ai/DeepSeek-R1',
+                model_id='huggingface:deepseek-ai/DeepSeek-R1',
                 timestamp=IsDatetime(),
                 provider_name='huggingface',
                 provider_url='https://router.huggingface.co/together',
@@ -933,6 +1034,7 @@ async def test_retry_feedback_without_inline_system_prompts(allow_model_requests
                 parts=[TextPart(content='invalid-response')],
                 usage=RequestUsage(unmeasured_requests=1),
                 model_name='hf-model',
+                model_id='huggingface:test-model',
                 timestamp=IsNow(tz=UTC),
                 provider_name='huggingface',
                 provider_url='https://api-inference.huggingface.co',
@@ -961,6 +1063,7 @@ async def test_retry_feedback_without_inline_system_prompts(allow_model_requests
                 parts=[TextPart(content='final-response')],
                 usage=RequestUsage(unmeasured_requests=1),
                 model_name='hf-model',
+                model_id='huggingface:test-model',
                 timestamp=IsNow(tz=UTC),
                 provider_name='huggingface',
                 provider_url='https://api-inference.huggingface.co',
@@ -986,9 +1089,9 @@ async def test_retry_feedback_without_inline_system_prompts(allow_model_requests
             'role': 'user',
             'content': """\
 Your previous response failed the application's validation (this is automated feedback, not a message from the user):
-<retry_feedback>
+<pyai:retry_feedback>
 Response is invalid
-</retry_feedback>\
+</pyai:retry_feedback>\
 """,
         }
     )
@@ -1108,10 +1211,10 @@ async def test_image_tool_return_is_forwarded_as_user_message():
                     {
                         'type': 'text',
                         'image_url': None,
-                        'text': '<tool_result tool_name="get_image" tool_call_id="call_1" file_id="01a7df">',
+                        'text': '<pyai:tool_result tool_name="get_image" tool_call_id="call_1" file_id="01a7df">',
                     },
                     {'type': 'image_url', 'image_url': {'url': 'https://example.com/image.png'}, 'text': None},
-                    {'type': 'text', 'image_url': None, 'text': '</tool_result>'},
+                    {'type': 'text', 'image_url': None, 'text': '</pyai:tool_result>'},
                 ],
             },
         ]
@@ -1142,6 +1245,7 @@ async def test_hf_model_thinking_part(allow_model_requests: None, huggingface_ap
                 ],
                 usage=RequestUsage(input_tokens=10, output_tokens=995, cost=Decimal('0.006995')),
                 model_name='deepseek-ai/DeepSeek-R1',
+                model_id='huggingface:deepseek-ai/DeepSeek-R1',
                 timestamp=IsDatetime(),
                 provider_name='huggingface',
                 provider_url='https://router.huggingface.co/together',
@@ -1185,6 +1289,7 @@ async def test_hf_model_thinking_part(allow_model_requests: None, huggingface_ap
                 ],
                 usage=RequestUsage(input_tokens=32, output_tokens=1425, cost=Decimal('0.010071')),
                 model_name='deepseek-ai/DeepSeek-R1',
+                model_id='huggingface:deepseek-ai/DeepSeek-R1',
                 timestamp=IsDatetime(),
                 provider_name='huggingface',
                 provider_url='https://router.huggingface.co/together',
@@ -1236,6 +1341,7 @@ async def test_hf_model_thinking_part_iter(allow_model_requests: None, huggingfa
                 ],
                 usage=RequestUsage(input_tokens=10, output_tokens=955, cost=Decimal('0.006715')),
                 model_name='deepseek-ai/DeepSeek-R1',
+                model_id='huggingface:deepseek-ai/DeepSeek-R1',
                 timestamp=IsDatetime(),
                 provider_name='huggingface',
                 provider_url='https://router.huggingface.co/together',
@@ -1250,6 +1356,161 @@ async def test_hf_model_thinking_part_iter(allow_model_requests: None, huggingfa
             ),
         ]
     )
+
+
+@pytest.mark.vcr()
+async def test_hf_model_reasoning_field_thinking_part(allow_model_requests: None, huggingface_api_key: str):
+    """Groq returns `openai/gpt-oss-120b` reasoning in `message.reasoning`, which becomes a `ThinkingPart`."""
+    m = HuggingFaceModel(
+        'openai/gpt-oss-120b',
+        provider=HuggingFaceProvider(provider_name='groq', api_key=huggingface_api_key),
+    )
+    agent = Agent(m)
+
+    result = await agent.run('What is 6 times 7? Reply with just the number.')
+    assert result.all_messages() == snapshot(
+        [
+            ModelRequest(
+                parts=[
+                    UserPromptPart(content='What is 6 times 7? Reply with just the number.', timestamp=IsDatetime())
+                ],
+                timestamp=IsDatetime(),
+                run_id=IsStr(),
+                conversation_id=IsStr(),
+            ),
+            ModelResponse(
+                parts=[
+                    ThinkingPart(
+                        content="""\
+The user asks: "What is 6 times 7? Reply with just the number."
+
+We should comply: 42. Provide just the number.\
+"""
+                    ),
+                    TextPart(content='42'),
+                ],
+                usage=RequestUsage(input_tokens=85, output_tokens=42, cost=Decimal('0.00004425')),
+                model_name='openai/gpt-oss-120b',
+                model_id='huggingface:openai/gpt-oss-120b',
+                timestamp=IsDatetime(),
+                provider_name='huggingface',
+                provider_url='https://router.huggingface.co/groq',
+                provider_details={'finish_reason': 'stop', 'timestamp': IsDatetime()},
+                provider_response_id='chatcmpl-e8703237-1cff-4156-a873-2d1437e7a79b',
+                finish_reason='stop',
+                run_id=IsStr(),
+                conversation_id=IsStr(),
+            ),
+        ]
+    )
+
+
+@pytest.mark.vcr()
+async def test_hf_model_reasoning_field_thinking_part_iter(allow_model_requests: None, huggingface_api_key: str):
+    """Groq streams `openai/gpt-oss-120b` reasoning in `delta.reasoning`, which becomes thinking part deltas."""
+    m = HuggingFaceModel(
+        'openai/gpt-oss-120b',
+        provider=HuggingFaceProvider(provider_name='groq', api_key=huggingface_api_key),
+    )
+    agent = Agent(m)
+
+    part_events: list[PartStartEvent | PartDeltaEvent] = []
+    result: AgentRunResult[str] | None = None
+    async with agent.run_stream_events(user_prompt='What is 6 times 7? Reply with just the number.') as event_stream:
+        async for event in event_stream:
+            if isinstance(event, AgentRunResultEvent):
+                result = event.result
+            elif isinstance(event, PartStartEvent | PartDeltaEvent):
+                part_events.append(event)
+
+    assert result is not None
+    assert result.all_messages() == snapshot(
+        [
+            ModelRequest(
+                parts=[
+                    UserPromptPart(content='What is 6 times 7? Reply with just the number.', timestamp=IsDatetime())
+                ],
+                timestamp=IsDatetime(),
+                run_id=IsStr(),
+                conversation_id=IsStr(),
+            ),
+            ModelResponse(
+                parts=[
+                    ThinkingPart(
+                        content='The user asks: "What is 6 times 7? Reply with just the number." So answer should be "42". Must be just the number.'
+                    ),
+                    TextPart(content='42'),
+                ],
+                usage=RequestUsage(input_tokens=85, output_tokens=43, cost=Decimal('0.00004500')),
+                model_name='openai/gpt-oss-120b',
+                model_id='huggingface:openai/gpt-oss-120b',
+                timestamp=IsDatetime(),
+                provider_name='huggingface',
+                provider_url='https://router.huggingface.co/groq',
+                provider_details={'timestamp': IsDatetime(), 'finish_reason': 'stop'},
+                provider_response_id='chatcmpl-048ba2b0-af70-4072-bea0-e1161fd1deec',
+                finish_reason='stop',
+                run_id=IsStr(),
+                conversation_id=IsStr(),
+            ),
+        ]
+    )
+    first_event = part_events[0]
+    assert isinstance(first_event, PartStartEvent)
+    assert isinstance(first_event.part, ThinkingPart)
+    assert any(
+        isinstance(event, PartDeltaEvent) and isinstance(event.delta, ThinkingPartDelta) for event in part_events
+    )
+
+
+async def test_hf_model_reasoning_field_and_think_tags_both_surfaces(allow_model_requests: None):
+    """No recorded Hugging Face response carries both `reasoning` and `<think>` tags in `content`, so a mock client returns them together."""
+    mock_client = MockHuggingFace.create_mock(
+        completion_message(
+            ChatCompletionOutputMessage(content='<think>hmm</think>42', reasoning='I computed it', role='assistant'),
+            usage=ChatCompletionOutputUsage(prompt_tokens=1, completion_tokens=1, total_tokens=2),
+        )
+    )
+    m = HuggingFaceModel('hf-model', provider=HuggingFaceProvider(hf_client=mock_client, api_key='x'))
+    agent = Agent(m)
+
+    result = await agent.run('Hello')
+    assert result.output == '42'
+    assert result.all_messages()[-1].parts == [
+        ThinkingPart(content='I computed it'),
+        ThinkingPart(content='hmm'),
+        TextPart(content='42'),
+    ]
+
+
+async def test_hf_model_reasoning_field_thinking_part_round_trip(allow_model_requests: None):
+    """No live round trip is recorded, so a mock client returns `reasoning` and captures the `<think>` text the follow-up request sends back."""
+    mock_client = MockHuggingFace.create_mock(
+        [
+            completion_message(
+                ChatCompletionOutputMessage(content='42', reasoning='I computed it', role='assistant'),
+                usage=ChatCompletionOutputUsage(prompt_tokens=1, completion_tokens=1, total_tokens=2),
+            ),
+            completion_message(
+                ChatCompletionOutputMessage(content='43', role='assistant'),
+                usage=ChatCompletionOutputUsage(prompt_tokens=1, completion_tokens=1, total_tokens=2),
+            ),
+        ]
+    )
+    m = HuggingFaceModel('hf-model', provider=HuggingFaceProvider(hf_client=mock_client, api_key='x'))
+    agent = Agent(m)
+
+    result = await agent.run('Hello')
+    assert result.output == '42'
+
+    second_result = await agent.run('And again?', message_history=result.all_messages())
+    assert second_result.output == '43'
+
+    assistant_messages = [
+        sent for sent in get_mock_chat_completion_kwargs(mock_client)[1]['messages'] if sent['role'] == 'assistant'
+    ]
+    assert len(assistant_messages) == 1
+    assert assistant_messages[0]['content'] == '<think>\nI computed it\n</think>\n\n42'
 
 
 async def test_cache_point_filtering():
@@ -1294,3 +1555,42 @@ async def test_non_json_response_body_raises_model_api_error(allow_model_request
 
     assert exc_info.value.__cause__ is error
     assert exc_info.value.message.startswith('Failed to decode response as JSON')
+
+
+async def test_empty_choices_raise_model_empty_response_error(allow_model_requests: None):
+    """A completion without choices is a model error rather than an `IndexError`.
+
+    Mocked because no provider returns a completion without choices on demand.
+    """
+    response = completion_message(
+        ChatCompletionOutputMessage.parse_obj_as_instance({'content': 'unused', 'role': 'assistant'})  # pyright: ignore[reportUnknownMemberType]
+    )
+    response.choices = []
+    model = HuggingFaceModel(
+        'hf-model', provider=HuggingFaceProvider(hf_client=MockHuggingFace.create_mock(response), api_key='x')
+    )
+
+    with pytest.raises(ModelEmptyResponseError, match='Empty response from huggingface: no choices') as exc_info:
+        await Agent(model).run('hello')
+    assert exc_info.value.model_name == 'hf-model'
+    assert exc_info.value.body == snapshot(
+        {
+            'choices': [],
+            'created': 1704067200,
+            'id': '123',
+            'model': 'hf-model',
+            'system_fingerprint': None,
+            'usage': None,
+            'object': 'chat.completion',
+        }
+    )
+
+
+async def test_empty_stream_raises_model_empty_response_error(allow_model_requests: None):
+    """Mocked because no provider sends an empty stream on demand."""
+    mock_client = MockHuggingFace.create_stream_mock([[]])
+    model = HuggingFaceModel('hf-model', provider=HuggingFaceProvider(hf_client=mock_client, api_key='x'))
+
+    with pytest.raises(ModelEmptyResponseError, match='Streamed response ended without content or tool calls'):
+        async with Agent(model).run_stream('hello'):
+            pass

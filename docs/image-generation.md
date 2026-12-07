@@ -1,5 +1,5 @@
 ---
-description: "Generate and edit images from Python with the Pydantic AI ImageGenerator API, using GPT Image, Gemini and Grok Imagine models from OpenAI, Google and xAI."
+description: 'Generate and edit images from Python with the Pydantic AI ImageGenerator API, using OpenAI, Google, xAI and Cloudflare Workers AI.'
 ---
 
 # Image Generation
@@ -95,7 +95,8 @@ xAI that is exactly the name of the provider you selected; Google additionally a
 its pre-v2 names, and reads off the client's transport rather than the provider name which file store it resolves — the
 Gemini Files API on the Gemini Developer API, Cloud Storage (`gs://`) on Vertex AI — as covered under
 [Google image generation](models/google.md#image-generation). OpenAI's image-edit endpoint requires file
-content, so use `BinaryImage` or `ImageUrl` with OpenAI. Image URLs downloaded by Pydantic AI are limited to 50 MiB.
+content, so use `BinaryImage` or `ImageUrl` with OpenAI. Image URLs downloaded by Pydantic AI are limited to 50 MiB
+each and 500 MiB in total per `generate` call.
 
 Editing applies to the whole image: masked editing, where a mask restricts the edit to a region, is not supported.
 Of the providers below only OpenAI exposes that primitive, so there is nothing portable to map it onto yet.
@@ -114,6 +115,14 @@ reports OpenAI's image endpoints as unsupported, and it has no xAI upstream. The
 image-only output, matching the `ImageGenerator` result contract and avoiding unused text output.
 
 ## Providers
+
+### Cloudflare Workers AI
+
+[`CloudflareImageGenerationModel`][pydantic_ai.images.cloudflare.CloudflareImageGenerationModel]
+uses Cloudflare's native image endpoints with the `cloudflare:` prefix. FLUX.2 accepts reference
+images through multipart requests; other native image models use JSON for text-to-image generation.
+See [Cloudflare image generation](models/cloudflare.md#image-generation) for account setup,
+supported controls and reference-image limits. This adapter requires no optional provider SDK.
 
 A `'provider:model-name'` string configures the provider from its usual environment variables.
 
@@ -264,6 +273,8 @@ Use one of these settings to control output geometry:
 prefixed because the providers use different concepts and value ranges. An explicit provider-specific geometry setting
 takes precedence over the value a portable setting maps to, and warns only when the two disagree.
 
+The Cloudflare image models add `cloudflare_steps`, `cloudflare_seed`, `cloudflare_guidance`, and `cloudflare_negative_prompt`; see [Cloudflare](models/cloudflare.md#image-generation).
+
 Gemini takes the aspect ratio as a native request field, so the ratio you ask for is sent as-is and Gemini decides
 whether it can honor it; a rejection arrives as a [`ModelHTTPError`][pydantic_ai.exceptions.ModelHTTPError]. OpenAI and
 xAI cannot carry every ratio: OpenAI has no ratio field at all, so Pydantic AI maps the ratio to one of the model
@@ -296,7 +307,7 @@ ratio and answers for itself. Every Grok Imagine dash is the transport rather th
 `ImageAspectRatio` enum `xai-sdk` generates has no member for `1:4`, `1:8`, `4:1`, `4:5`, `5:4`, `8:1` or `21:9`, so
 the request cannot carry them.
 
-| Ratio | GPT Image 1.x | GPT Image 2 | Gemini 2.5 Flash | Gemini 3 Pro | Gemini 3.1 Flash / Flash Lite | Grok Imagine |
+| Ratio | GPT Image 1.x | GPT Image 2 and 2.6 | Gemini 2.5 Flash | Gemini 3 Pro | Gemini 3.1 Flash / Flash Lite | Grok Imagine |
 | --- | --- | --- | --- | --- | --- | --- |
 | `1:1` | `1024×1024` | `1024×1024` | `1024×1024` | `1024×1024` | `1024×1024` | `1024×1024` |
 | `1:2` | — | `704×1408` | — | — | — | `704×1408` |
@@ -321,13 +332,18 @@ the request cannot carry them.
 
 ### Supported Exact `dimensions`
 
+Cloudflare forwards exact dimensions as width/height for the provider to validate. FLUX.1 Schnell
+has no size control and rejects geometry settings. Cloudflare maps `aspect_ratio` to integral
+dimensions preserving the ratio with the longest edge at most 1024 pixels; its model-specific
+limits can reject a resulting shape. See [Cloudflare](models/cloudflare.md#image-generation).
+
 `dimensions` also accepts non-canonical geometries when the selected model documents or has been verified to produce
 them exactly:
 
 | Model family | Exact dimensions accepted |
 | --- | --- |
 | GPT Image 1.x (`gpt-image-1`, `gpt-image-1-mini`, `gpt-image-1.5`) | `1024×1024`, `1024×1536`, or `1536×1024`. |
-| GPT Image 2 | Any positive dimensions where both sides are multiples of 16, the longest edge is at most 3840, the aspect ratio does not exceed 3:1, and the total area is between 655,360 and 8,294,400 pixels. |
+| GPT Image 2 and 2.6 (`gpt-image-2`, `gpt-image-2.6-flare`, `gpt-image-2.6-sunburst`) | Any positive dimensions where both sides are multiples of 16, the longest edge is at most 3840, the aspect ratio does not exceed 3:1, and the total area is between 655,360 and 8,294,400 pixels. |
 | Any other OpenAI model except DALL·E | Any positive dimensions, forwarded as `size` for OpenAI to accept or reject. |
 | Gemini 2.5 Flash Image | The ten dimensions shown in its canonical column above. This model has no separate resolution tier. |
 | Gemini 3.1 Flash Lite Image | The fourteen `1K` dimensions shown in its column above. This model serves no other tier. |
@@ -465,7 +481,12 @@ Image generation raises the same exceptions as the rest of Pydantic AI:
   type the selected provider does not accept, or `dimensions` the selected model cannot produce exactly.
 - [`ModelHTTPError`][pydantic_ai.exceptions.ModelHTTPError] for other 4xx and 5xx provider responses, and
   [`ModelAPIError`][pydantic_ai.exceptions.ModelAPIError] when the provider cannot be reached. xAI's gRPC status codes
-  are mapped onto these same two exceptions.
+  are mapped onto these same two exceptions. From Google, OpenAI and xAI, the error is also an instance of an error
+  category like [`ModelRateLimitError`][pydantic_ai.exceptions.ModelRateLimitError] or
+  [`ModelUnavailableError`][pydantic_ai.exceptions.ModelUnavailableError] when the provider says what went wrong, as
+  when a [model request fails](models/overview.md#handling-model-api-errors). From all three, a provider that cannot
+  be reached raises a [`ModelConnectionError`][pydantic_ai.exceptions.ModelConnectionError], or a
+  [`ModelTimeoutError`][pydantic_ai.exceptions.ModelTimeoutError] when an attempt times out.
 
 Because a block is reported as an exception rather than an empty result, you can retry a rejected prompt explicitly:
 
@@ -520,7 +541,7 @@ Each call opens a span named `image_generation {model}` carrying `gen_ai.operati
 `gen_ai.output.type='image'`. `image_generation` is a custom operation name: the OpenTelemetry GenAI conventions
 enumerate no value for image generation, while `image` is one of their standard output types.
 
-See the [Debugging and Monitoring guide](logfire.md) for more details on using Logfire with Pydantic AI.
+See the [Debugging and Monitoring guide](logfire.md#using-logfire) for Logfire setup and more details on using it with Pydantic AI.
 
 ## Testing
 

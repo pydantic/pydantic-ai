@@ -1,6 +1,6 @@
 # Background Tools
 
-`BackgroundTools` lets selected tools run in the background while the agent continues without waiting. Use it when the model can work on something else until the result is ready.
+Run slow tools in the background so the agent keeps working without waiting. Use `BackgroundTools` when the model can handle other work until the result is ready.
 
 [Source](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_ai_harness/pydantic_ai_harness/background_tools/)
 
@@ -33,9 +33,31 @@ async def slow_research(query: str) -> str:
     return f'Research findings for {query!r}'
 ```
 
-By default, any tool with `metadata={'background': True}` runs in the background. `BackgroundTools` tells the model how to continue while the tool runs.
+By default, any tool with `metadata={'background': True}`, or `long_running=True` in its [behavior annotations](https://pydantic.dev/docs/ai/tools-toolsets/tools/#behavior-annotations), runs in the background. `BackgroundTools` tells the model how to continue while the tool runs.
 
 > While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](https://pydantic.dev/docs/ai/harness/#version-policy).
+
+```mermaid
+flowchart TB
+    accTitle: Background Tools: slow tools run while the agent keeps working
+    accDescr: The model calls slow_research(query) through BackgroundTools. BackgroundTools starts slow_research in the background and immediately returns a started message with a task ID, so the model continues with other calls or ends its turn. When slow_research finishes, BackgroundTools enqueues a BackgroundToolResultPart with the result and the same task ID for the next model request. If the run stops early, unfinished background tasks are cancelled.
+    model(["model"])
+    cap["BackgroundTools()"]:::capability
+    tool["slow_research<br/>runs in background"]
+    part["BackgroundToolResultPart<br/>result + same task ID"]:::capability
+    cancelled["unfinished task cancelled<br/>on early stop"]:::blocked
+
+    model -->|"slow_research(query)"| cap
+    cap -->|"starts background task"| tool
+    cap -->|"started + task ID;<br/>model keeps working"| model
+    tool -->|"finishes"| part
+    part -->|"enqueued for next request"| model
+    tool -.-x|"run stops early"| cancelled
+
+    classDef capability stroke:#E520E9,stroke-width:2px
+    classDef external stroke:#0E9C86,stroke-width:2px
+    classDef blocked stroke:#E5533D,stroke-width:2px,stroke-dasharray:4 3
+```
 
 ## Selecting which tools run in the background
 
@@ -44,9 +66,11 @@ By default, any tool with `metadata={'background': True}` runs in the background
 ```python
 from pydantic_ai_harness import BackgroundTools
 
-# By metadata key (default)
-BackgroundTools()                                 # tools with metadata={'background': True}
-BackgroundTools(tools={'background': True})       # explicit form
+# Default: metadata={'background': True}, or long_running=True
+BackgroundTools()
+
+# By metadata key
+BackgroundTools(tools={'background': True})       # metadata only; ignores long_running
 BackgroundTools(tools={'kind': 'research'})       # custom metadata key
 
 # By name
@@ -56,14 +80,36 @@ BackgroundTools(tools=['slow_research', 'deep_dig'])
 BackgroundTools(tools=lambda ctx, td: td.name.startswith('research_'))
 ```
 
+### Long-running tools
+
+The default selector also picks up a tool you annotate with `long_running=True`, so a tool that states it's slow
+runs in the background without extra metadata:
+
+```python
+from pydantic_ai import Agent, ToolAnnotations
+from pydantic_ai_harness import BackgroundTools
+
+agent = Agent('openai:gpt-5.6-sol', capabilities=[BackgroundTools()])
+
+@agent.tool_plain(annotations=ToolAnnotations(long_running=True))
+async def render_video(script: str) -> str:
+    return f'Rendered {script!r}'
+```
+
+A tool's `background` metadata wins over the annotation: `metadata={'background': False}` keeps a long-running
+tool in the foreground, and `metadata={'background': 'optional'}` lets the model decide. A tool with
+`long_running=False`, or no annotation, isn't affected. When you pass your own `tools=...` selector, it replaces
+the default, and the annotation only counts if your selector checks it.
+
 ### Letting the model decide
 
 Use `metadata={'background': 'optional'}` to let the model decide for each call. The model sees a
 `run_in_background` argument, but your function does not receive it.
 
 A tool selected by `BackgroundTools(tools=...)` always runs in the background. Sequential tools,
-realtime sessions, and calls that code mode's `run_code` makes from its sandbox run normally, even
-with `run_in_background`. Do not use `run_in_background` as one of your function's own parameters.
+sequential runs (see [Durable execution](#durable-execution)), realtime sessions, and calls that
+code mode's `run_code` makes from its sandbox run normally, even with `run_in_background`. Do not
+use `run_in_background` as one of your function's own parameters.
 
 ```python
 from pydantic_ai import Agent
@@ -100,38 +146,56 @@ agent = Agent(
 
 ## What happens during a run
 
-The model first receives a message saying that the tool has started. The message includes a task ID.
-When the tool finishes, the model receives the result with the same task ID.
+When a background tool is called, the model immediately receives a started message with a task ID.
+When the tool finishes, the run enqueues a `BackgroundToolResultPart` (from
+`pydantic_ai_harness.background_tools`), a `CapabilityPart`, for the next `ModelRequest`.
 
-Each follow-up is a `ModelRequest` containing a `UserPromptPart` whose first content item is
-`TextContent` with `metadata={'origin': 'pydantic-ai-harness.background_tools.result.v1', 'tool_call_id': original_tool_call_id}`,
-including handled failure notifications. This identifies the entire completion part, including any
-files and extra content. The metadata is not sent to the model and survives native message
-serialization and merging consecutive requests. The Vercel AI and AG-UI message conversions omit
-this metadata. A history loaded back from them keeps the text and its framing, but the follow-up
-is then an ordinary user prompt.
+- **History and UI adapters:** Find follow-ups in history by `BackgroundToolResultPart`; its
+  `tool_name`, `tool_call_id`, and `outcome` fields identify the call. The Vercel AI and AG-UI
+  message conversions omit capability parts, so follow-ups stay in server-side history.
+- **Framing and return values:** Each follow-up wraps returned text, files, and
+  `ToolReturn.content` (adjacent text joined on separate lines) in
+  `<tool_result tool_name="..." tool_call_id="...">` tags, adding `outcome="failed"` for handled
+  failures, with a note that the tool wrote it (not the user or the application) so the model reads
+  it as the tool's output for that pending call rather than something the user said. Text that looks
+  like the frame's own tag or an application frame such as `<system>` is left in place with a note
+  naming the tool as its author, so it can't close the frame early or speak as the application.
+  `ToolReturn.metadata` is discarded.
+- **Errors and retries:** `ModelRetry`, `ToolFailed`, `ApprovalRequired`, and `CallDeferred` are
+  delivered as failed follow-ups, whether the tool raises them or a `before_tool_execute` or
+  `after_tool_execute` hook does. A `ValidationError` from such a hook is delivered the same way.
+  `ModelRetry` and `ValidationError` count toward `retries` when delivered, and a result resets the
+  count (the started message does neither, so `ctx.retry` and `ctx.last_attempt` match sequential
+  tools). Any other tool exception ends the run with the original exception; running out of retries
+  or raising `CancelledError` also ends the run. In all three cases, the run ends at its next step,
+  so a model request already in progress finishes first. A tool can call `ctx.cancel()` to stop the
+  run and its other background tools.
 
-The follow-up wraps what the tool returned in `<tool_result tool_name="..." tool_call_id="...">`
-tags, the same tags Pydantic AI puts around tool files it sends on the user channel. This tells the
-model the text is the tool's output rather than something the user said, and which pending call it
-completes. A closing `</tool_result>` tag inside the output is escaped, so the output cannot end the
-frame early. A failed call is framed the same way with `outcome="failed"`, wrapping the message from
-`ModelRetry` or `ToolFailed`.
+A run waits for its background tools to finish, also when it pauses for deferred tools. A pending call
+counts toward `tool_calls_limit`. At a deferred-tool pause, the results are added to the message history
+after the paused step, in the order the calls were made, so a resumed run sees them, even after a restart.
+A failed tool still ends the run.
 
-Text and files returned by the tool are sent to the model. `ToolReturn.metadata` is discarded.
-`ModelRetry`, `ToolFailed`, approval, and deferral errors are reported to the model as text, also
-when a `before_tool_execute` or `after_tool_execute` hook raises them. A `ValidationError` from
-such a hook is reported too, as a sequential tool retries it. Any other tool exception ends the
-run with the original exception, as it does for a sequential tool.
-Running out of retries or raising `CancelledError` also ends the run. The run ends at its next step, so
-a model request already in progress finishes first. A tool can call `ctx.cancel()` to stop the run and
-the other background tools.
+Results stay queued instead, and `BackgroundTools` doesn't queue them again, in two cases:
 
-A normal run waits for its background tools to finish. A pending call counts toward
-`tool_calls_limit`. If the run pauses for deferred tools or stops early, unfinished tools are
-cancelled, and results that have not been delivered yet are dropped, even from tools that finished.
-Resuming the run does not deliver them. Async tools must allow cancellation; ignoring it can prevent
-the run from stopping.
+- other queued content includes a `ModelResponse` or an interrupted request;
+- the run ends with a [`PendingModelResponse`](https://pydantic.dev/docs/ai/batch/#ending-a-run-while-it-waits),
+  which ends it once its request is submitted: background tools still running are cancelled, and only
+  results that already arrived stay queued.
+
+Results left queued aren't delivered. When you drive the run with `agent.iter()`, you can read them
+from `AgentRun.pending_messages`. With `run()`, `run_sync()`, `run_stream()` or a UI adapter, they're
+dropped.
+
+A tool's own `timeout` bounds how long the run waits for it, and a run's
+[`timeout`](https://pydantic.dev/docs/ai/timeouts/#bounding-a-whole-run) bounds the whole wait.
+
+Because the pause waits, `DeferredToolRequests` reaches the caller only after the slowest background
+tool finishes. To answer approvals while background tools keep running, resolve them inside the run
+with a [`HandleDeferredToolCalls`](https://pydantic.dev/docs/ai/deferred-tools/#resolving-deferred-calls-with-a-handler)
+handler.
+If the run stops early, unfinished tools are cancelled and results that have not been delivered
+are dropped. Async tools must allow cancellation; ignoring it can prevent the run from stopping.
 
 > [!WARNING]
 > Python cannot stop a synchronous tool before it returns. Cancelling the run will still wait for
@@ -148,16 +212,14 @@ the run from stopping.
 - A sequential tool can overlap background work that started earlier. Tools that must not overlap
   should protect their shared data or should not run in the background.
 - Realtime sessions already run tools concurrently, so `BackgroundTools` leaves them unchanged.
-- A `ModelRetry` from a background tool, or from its execute hooks, counts against the tool's
-  `retries` only when the tool finishes before the agent's next step. A slower tool's retries are
-  not counted, so `UsageLimits.request_limit` is what bounds a model that keeps retrying it.
 - `after_tool_execute`, `on_tool_execute_error`, and the `wrap_tool_execute` hooks of capabilities
   listed after `BackgroundTools` run inside the background task and see the real result.
   `wrap_tool_execute` hooks of capabilities listed before it, and tool result events, see the
   started message.
-- The result reaches the model as a user message, in plain text that names the tool and task. A
-  tool that returns untrusted content, such as a fetched web page, can make that content look like
-  another task's result. Delimit or sanitize such output inside the tool.
+- Follow-ups are delivered on the user channel inside `<tool_result>` framing with an authorship
+  note (including on text imitating a frame), but untrusted tool output (such as a fetched web page)
+  can still contain prompt-injection text. Sanitize or constrain untrusted output inside the tool
+  when needed.
 - List `RepairToolArguments`, or `Coder`, which includes it, before `BackgroundTools`. Otherwise a
   malformed call that sets `run_in_background` is retried instead of repaired. A repaired call runs
   in the foreground.
@@ -172,16 +234,24 @@ the agent's message history.
 
 `BackgroundTools` works with Temporal.
 
+A run that executes tools sequentially runs background tools in the foreground. AWS Lambda does this
+in every durable run, and Absurd and pgtask do it by default. The model is not told about background
+calls, and a warning names the tools that run in the foreground.
+
+Absurd and pgtask suspend a run by ending it, which would cancel any background task still running
+and lose its result. So inside an Absurd or pgtask task with
+`parallel_execution_mode='parallel_ordered_events'`, a run raises `UserError` when it prepares its
+tools and one would run in the background: usually before its first model request, or later if a
+background tool only becomes available mid-run, for example through `defer_loading` or a dynamic toolset.
+
 With DBOS, put durable work in an explicit DBOS step and call that step from the background tool.
+DBOS runs tools sequentially when a workspace is attached and no toolset runs in a child workflow, so
+background tools run in the foreground there too. With child-workflow toolsets, DBOS instead marks every
+other tool `sequential`, so those background tools run in the foreground without the warning.
 
-Do not call `ctx.enqueue()` inside a durable activity or task. Its messages cannot be restored during
-replay.
-
-## API
-
-```python {test="skip"}
-BackgroundTools(tools: ToolSelector = {'background': True})
-```
+A background tool's `ctx.enqueue()` inside its durable activity, step or task is carried in that unit's
+recorded result and queued when the tool finishes, on replay too, not while it runs. Other durable units,
+such as an `event_stream_handler`'s, still refuse it.
 
 ## Agent spec (YAML/JSON)
 
@@ -217,3 +287,10 @@ agent = Agent.from_file('agent.yaml', custom_capability_types=[BackgroundTools])
 
 - [Injecting messages during a run](https://ai.pydantic.dev/message-history/#injecting-messages-mid-run)
 - [Pydantic AI capabilities](https://ai.pydantic.dev/capabilities/)
+
+## API
+
+`BackgroundTools` and `BackgroundToolResultPart` are exported from
+`pydantic_ai_harness.background_tools`. See the
+[docs page](https://pydantic.dev/docs/ai/harness/background-tools/#api-reference) for signatures
+and defaults.

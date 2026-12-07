@@ -7,9 +7,10 @@ import os
 import re
 import ssl
 import warnings
+import weakref
 from abc import ABC
-from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
-from contextlib import AsyncExitStack, asynccontextmanager
+from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence
+from contextlib import AsyncExitStack, asynccontextmanager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from typing import (
@@ -31,13 +32,14 @@ import pydantic_core
 from pydantic import AnyUrl, Field, TypeAdapter
 from typing_extensions import TypedDict
 
-from pydantic_ai.tools import AgentDepsT, RunContext, ToolDefinition
+from pydantic_ai.tools import AgentDepsT, RunContext, ToolAnnotations, ToolDefinition
 
 # Which HTTPX the HTTP kwargs below belong to is the installed fastmcp's to decide: fastmcp 3 is
 # built on legacy `httpx`, fastmcp 4 — like the MCP SDK v2 under it — on `httpx2`, and the `[mcp]`
 # extra admits both. We only use their shared interfaces, so these unions type them without
 # importing a family that the other generation's installs don't ship.
 from ._http import AsyncHTTPClient, HTTPAuth, HTTPTimeout
+from ._run_context import get_current_run_context, set_current_run_context
 from .direct import model_request
 from .toolsets.abstract import AbstractToolset, ToolsetTool
 
@@ -55,6 +57,7 @@ try:
         StdioTransport,
         StreamableHttpTransport,
     )
+    from fastmcp.client.transports.config import MCPConfigTransport
     from fastmcp.exceptions import ToolError
     from fastmcp.mcp_config import infer_transport_type_from_url
 except ImportError as _import_error:
@@ -65,38 +68,44 @@ except ImportError as _import_error:
     ) from _import_error
 
 # `mcp.types` serves either SDK generation: v2 keeps it as an exact re-export of `mcp_types`.
-# SDK v2 renamed `McpError` to `MCPError`; fastmcp re-exports whichever the installed SDK has,
-# but doesn't mark the re-export as public, so pyright must be told to allow the import.
-from fastmcp.exceptions import McpError  # pyright: ignore[reportPrivateImportUsage]
+# SDK v2 renamed `McpError` to `MCPError`; fastmcp re-exports whichever the installed SDK has.
+from fastmcp.exceptions import McpError
 from mcp import types as mcp_types
 
-# In-process MCP servers (`FastMCP` / `FastMCP1Server`) live in the *server* halves of fastmcp /
-# the MCP SDK respectively. The lightweight `[mcp]` install (`fastmcp-slim[client]`) does NOT ship
-# them, so guard those imports separately — `MCPToolsetClient` widens to `Any` for the missing
-# names, and code that takes an in-process server is unreachable in that environment.
+# fastmcp's in-process `FastMCP` server lives in its *server* half, which the lightweight `[mcp]` install
+# (`fastmcp-slim[client]`) does NOT ship, so guard that import separately — `MCPToolsetClient` widens to `Any`
+# for it, and code that takes an in-process server is unreachable in that environment.
 if TYPE_CHECKING:
     from fastmcp.client.client import CallToolResult
     from fastmcp.server import FastMCP
-    from mcp.server.fastmcp import FastMCP as FastMCP1Server
 else:
     try:
         from fastmcp.server import FastMCP
     except ImportError:  # pragma: no cover
         FastMCP = Any
-    try:
-        from mcp.server.fastmcp import FastMCP as FastMCP1Server
-    except ImportError:
-        FastMCP1Server = Any
 
 
 # after mcp imports so any import error maps to this file, not _mcp.py
 from . import _mcp, _utils, exceptions, messages, models
 from ._mcp_apps import MCP_APP_METADATA_KEY, MCPAppToolResult
-from ._mcp_compat import is_mcp_sdk_v2, mcp_field, mcp_optional_field, mcp_validated_field
+from ._mcp_compat import MCP_SDK_V2 as _MCP_SDK_V2, mcp_field, mcp_optional_field, mcp_validated_field
+from ._removed_names import removed_names_getattr
 from ._unsupported_settings import suppress_warnings as suppress_unsupported_setting_warnings
 from .settings import ModelSettings
 
-_MCP_SDK_V2 = is_mcp_sdk_v2()
+
+class _MCPSDKServer(Protocol):
+    """The MCP SDK's own in-process server: `MCPServer` in SDK v2, `mcp.server.fastmcp.FastMCP` in SDK v1.
+
+    Typed by shape because no import names it on both SDK generations.
+    """
+
+    @property
+    def name(self) -> str: ...
+
+    def streamable_http_app(self) -> object: ...
+
+
 _JSON_SCHEMA_ADAPTER = TypeAdapter(dict[str, Any])
 _STOP_SEQUENCES_ADAPTER = TypeAdapter(list[str])
 _EXTENSIONS_ADAPTER = TypeAdapter(dict[str, dict[str, Any]])
@@ -112,7 +121,7 @@ _CallToolTask = Callable[..., Awaitable[_ToolTask]]
 def _load_call_tool_task() -> _CallToolTask | None:
     """Load FastMCP's task extension when an `MCPToolset` is constructed."""
     try:
-        import fastmcp_tasks  # pyright: ignore[reportMissingImports]
+        import fastmcp_tasks
     except ImportError:
         return None
     return cast(_CallToolTask, fastmcp_tasks.call_tool_task)  # pyright: ignore[reportUnknownMemberType]
@@ -668,7 +677,10 @@ TOOL_SCHEMA_VALIDATOR = pydantic_core.SchemaValidator(
 # Group 1: variable name
 # Group 2: the ':-' separator (to detect if default syntax is used)
 # Group 3: the default value (can be empty)
-_ENV_VAR_PATTERN = re.compile(r'\$\{([^}:]+)(:-([^}]*))?\}')
+# Group 4: the closing '}', empty when the reference is never closed. Matching an unclosed reference
+# (left unexpanded) consumes it, so a later `${` inside it isn't rescanned to the end of the string;
+# requiring the '}' makes expansion quadratic in the string's length.
+_ENV_VAR_PATTERN = re.compile(r'\$\{([^}:]+)(:-([^}]*))?(\}?)')
 
 
 _SHUTDOWN_GRACE_SECONDS = 3
@@ -724,10 +736,11 @@ metadata.
 """
 
 
-MCPToolsetClient: TypeAlias = FastMCPClient[Any] | ClientTransport | FastMCP | FastMCP1Server | AnyUrl | Path | str
+MCPToolsetClient: TypeAlias = FastMCPClient[Any] | ClientTransport | FastMCP | _MCPSDKServer | AnyUrl | Path | str
 """Anything `MCPToolset` accepts as its `client` argument — a pre-built `fastmcp.Client`, a FastMCP
-`ClientTransport`, an in-process `FastMCP` server, an `AnyUrl`/URL string, a script `Path`, or a
-URL/path/script string.
+`ClientTransport`, an in-process `fastmcp.FastMCP` server or MCP SDK server (`MCPServer` on SDK v2,
+`mcp.server.fastmcp.FastMCP` on SDK v1), an `AnyUrl`/URL string, a script `Path`, or a URL/path/script
+string.
 
 For multi-server JSON config files, use [`load_mcp_toolsets`][pydantic_ai.mcp.load_mcp_toolsets]
 instead — it expands env vars and constructs one `MCPToolset` per server entry."""
@@ -849,6 +862,9 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
     - The server sends a `notifications/tools/list_changed` notification
     - The toolset is fully exited (last `__aexit__` matches the first `__aenter__`)
 
+    On the 2026-07-28 MCP protocol (FastMCP 4's default), a server can only send that notification
+    while it handles a request, so a change it makes between requests doesn't invalidate the cache.
+
     Set to `False` for servers that change tools dynamically without sending notifications, or when
     passing a pre-built FastMCP Client (the cache-invalidation message handler isn't installed in
     that case, so caches are only invalidated by session close).
@@ -869,10 +885,20 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
     """
 
     include_instructions: bool
-    """Whether to include the server's `initialize` instructions string in the agent's instruction set.
+    """Whether to add the server's instructions to the agent's instructions.
 
-    Defaults to `False` for backward compatibility. When `True`, the instructions returned by the
-    server during initialization are added to the agent's instructions.
+    Off by default. The server writes this text, and the model receives it with the same authority
+    as instructions you write yourself, so only enable this for servers you trust.
+
+    The instructions are read each time the toolset connects, and on a toolset with an
+    [`id`][pydantic_ai.mcp.MCPToolset.id] they use
+    [`on_change='append'`][pydantic_ai.messages.InstructionPart.on_change], keyed `toolset:<id>`:
+    if a later connection brings different instructions, the new text is appended to the
+    conversation rather than rewriting the cached instruction prefix. A stdio or in-process server
+    without an `id` has nothing to key them by, so changed instructions rewrite the prefix.
+
+    A toolset built with `tools` never adds them: its session opens at the first request that needs it,
+    mid-run, and the instructions would appear then.
     """
 
     include_return_schema: bool | None
@@ -905,6 +931,7 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
     """
 
     _id: str | None
+    _id_explicit: bool = True
     _server_info: mcp_types.Implementation | None
     _server_capabilities: ServerCapabilities | None
     _instructions: str | None
@@ -915,16 +942,29 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
     _exit_stack: AsyncExitStack | None
     _user_message_handler: MessageHandlerT | None
     _call_tool_task: _CallToolTask | None
-    _server_initiated_handlers: list[str]
     _telemetry_url_derived_id: str | None
     # Defaulted at class level so a subclass that doesn't call `MCPToolset.__init__` (like a test double
     # with canned results) is an ordinary toolset rather than missing them.
     _client_source: MCPToolsetClient | None = None
+    # The run a kept-alive stdio session was opened in, while that session is open. Its connection task runs
+    # without it (see `_enter_client`), so the sampling handler reads it from here instead.
+    _session_run_context: RunContext[object] | None = None
+    # While a kept-alive stdio session is open, the runs of the requests in flight on it, one entry per request and
+    # `None` for one made outside any run. Its sampling handler serves a request in the run making requests when
+    # that run is the only caller (see `_sampling_run_context`).
+    _calling_run_contexts: list[RunContext[object] | None] | None = None
+    _warned_ambiguous_sampling_run: bool = False
     _client_options: _ClientOptions | None = None
     _auth_func: MCPAuthFunc[AgentDepsT] | None = None
     _headers_func: MCPHeadersFunc[AgentDepsT] | None = None
     _static_auth: HTTPAuth | Literal['oauth'] | str | None = None
     _static_headers: dict[str, str] | None = None
+    # Bumped by each tools `list_changed` notification, so a `tools/list` response that was in flight
+    # when it arrived isn't cached.
+    _tools_cache_generation: int = 0
+    # The tool list given as `tools=`: `get_tools` builds from it without connecting, and the session opens at
+    # the first request that needs it. Defaulted at class level for the same reason as `_client_source`.
+    _kept_tools: list[mcp_types.Tool] | None = None
 
     @functools.cached_property
     def _enter_lock(self) -> anyio.Lock:
@@ -947,6 +987,7 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
         cache_prompts: bool = True,
         include_instructions: bool = False,
         include_return_schema: bool | None = None,
+        tools: Sequence[mcp_types.Tool] | None = None,
         # Sampling — high-level shortcut and low-level escape hatch
         sampling_model: models.Model | None = None,
         sampling_handler: SamplingHandler[Any, Any] | None = None,
@@ -970,9 +1011,10 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
 
         Args:
             client: How to connect to the MCP server. See the class docstring for accepted shapes.
-            id: An optional unique identifier for this toolset. Required for use in durable execution
-                environments like Temporal or DBOS, where it identifies the toolset's activities/steps
-                within a workflow.
+            id: An optional unique identifier for this toolset. Without one, a toolset for a server URL
+                uses the URL's hostname. See [`MCPToolset.id`][pydantic_ai.mcp.MCPToolset.id]. Durable
+                execution environments like Temporal or DBOS require an explicit one, as it identifies the
+                toolset's activities/steps within a workflow.
             max_retries: Maximum number of times a tool call may be retried after a `ModelRetry`.
                 `None` inherits the agent's retry count at runtime.
             tool_error_behavior: `'retry'` (default) raises
@@ -995,6 +1037,15 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
                 [`MCPToolset.include_instructions`][pydantic_ai.mcp.MCPToolset.include_instructions].
             include_return_schema: Whether to include return schemas in tool definitions. See
                 [`MCPToolset.include_return_schema`][pydantic_ai.mcp.MCPToolset.include_return_schema].
+            tools: A list of the server's tools, as returned by
+                [`list_tools()`][pydantic_ai.mcp.MCPToolset.list_tools], to build the agent's tools from
+                without connecting to the server. Then [`get_tools`][pydantic_ai.mcp.MCPToolset.get_tools]
+                lists no tools from the server, and the session opens lazily at the first request that
+                needs one, such as a tool call, and stays open until the toolset is exited. Without it
+                (the default), the toolset connects when it is entered, which is once per agent run, and
+                lists the server's tools. The list is used as given: refreshing it when the server's
+                tools change is up to you. Cannot be combined with `include_instructions`, which reads
+                the server's instructions as it connects.
             sampling_model: A Pydantic AI model the server may sample from. Mutually exclusive with
                 `sampling_handler`.
             sampling_handler: A FastMCP-shaped sampling handler. Use for full control over the
@@ -1037,25 +1088,24 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
                 the installed fastmcp is 3) to use for HTTP transports — useful for self-signed
                 certificates or custom connection pooling. Mutually exclusive with `headers`.
                 The toolset never closes a user-supplied client: the caller owns its lifecycle,
-                and the toolset can reconnect with it across runs.
+                and the toolset can reconnect with it across runs. Every run's session, including
+                with a function passed as `auth`, uses this client and so shares its cookie jar:
+                pass `verify` instead when runs act for different users.
 
         Raises:
             ValueError: If a pre-built `fastmcp.Client` is passed alongside any of the kwargs that
                 would otherwise build a default Client (sampling, elicitation, headers, etc.), or
                 if `sampling_model` and `sampling_handler` are both passed, if `headers` and
-                `http_client` are both passed, or if `auth` or `headers` is a function and `client`
-                isn't a URL.
+                `http_client` are both passed, if `auth` or `headers` is a function and `client`
+                isn't a URL, or if `tools` and `include_instructions` are both passed.
         """
+        self._kept_tools = _validated_kept_tools(tools, include_instructions=include_instructions)
         # FastMCP 4 folds registered client extensions into a session when it connects. Import the
         # optional task package here, rather than at module import time, so only an MCPToolset opts
         # the process into that extension and a pre-built but not-yet-entered Client still sees it.
         self._call_tool_task = _load_call_tool_task() if _MCP_SDK_V2 else None
         self._telemetry_url_derived_id = None
 
-        # Names the options whose handlers a modern session can never call, so `__aenter__` can warn.
-        # Only options passed here are recorded: handlers configured on a pre-built `fastmcp.Client`
-        # are stored in a private attribute with no public accessor, so that path stays silent.
-        self._server_initiated_handlers = []
         # Assigned before the client is built: `_build_client` reads it to install the sampling handler.
         self.sampling_model = sampling_model
         if isinstance(client, FastMCPClient):
@@ -1073,19 +1123,7 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
                 'headers': headers,
                 'http_client': http_client,
             }
-            conflicts = [name for name, value in forwarded_values.items() if value is not None]
-            # `init_timeout`/`read_timeout` use `_UNSET` as their default so we can detect "passed
-            # explicitly" vs "default" without coupling to the literal default values.
-            if init_timeout is not _UNSET:
-                conflicts.append('init_timeout')
-            if read_timeout is not _UNSET:
-                conflicts.append('read_timeout')
-            if conflicts:
-                names = ', '.join(repr(n) for n in conflicts)
-                raise ValueError(
-                    f'Cannot pass {names} alongside a pre-built `fastmcp.Client` — '
-                    'configure these on the Client itself instead.'
-                )
+            _reject_options_for_prebuilt_client(forwarded_values, init_timeout=init_timeout, read_timeout=read_timeout)
             self.client = client
             self._user_message_handler = None
             self._client_source = None
@@ -1102,20 +1140,7 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
                     '`headers` and `http_client` are mutually exclusive — set headers on the `http_client` instead.'
                 )
 
-            # A function of the run context can't be resolved until a run starts: the toolset then
-            # only acts as a template that `for_run` copies with the resolved value.
-            if callable(auth):
-                self._auth_func, static_auth = auth, None
-            else:
-                self._auth_func, static_auth = None, auth
-            if callable(headers):
-                self._headers_func, static_headers = headers, None
-            else:
-                self._headers_func, static_headers = None, headers
-            if (self._auth_func is not None or self._headers_func is not None) and not _is_url(client):
-                raise ValueError(
-                    'A function for `auth` or `headers` only applies to HTTP transports built from a URL string.'
-                )
+            static_auth, static_headers = self._set_run_context_functions(client, auth=auth, headers=headers)
 
             # Resolve sentinels to actual defaults now that the conflict check has run.
             if init_timeout is _UNSET:
@@ -1142,12 +1167,8 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
             self._static_headers = static_headers
             self.client = self._build_client(auth=static_auth, headers=static_headers)
             self._user_message_handler = message_handler
-            if sampling_handler is not None or sampling_model is not None:
-                self._server_initiated_handlers.append('sampling_model' if sampling_model else 'sampling_handler')
-            if elicitation_handler is not None:
-                self._server_initiated_handlers.append('elicitation_handler')
 
-        self._id = id
+        self._set_id(id)
         self.max_retries = max_retries
         self.tool_error_behavior = tool_error_behavior
         self.process_tool_call = process_tool_call
@@ -1168,13 +1189,56 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
         self._running_count = 0
         self._exit_stack = None
 
+    def _set_run_context_functions(
+        self,
+        client: MCPToolsetClient,
+        *,
+        auth: HTTPAuth | Literal['oauth'] | str | MCPAuthFunc[AgentDepsT] | None,
+        headers: dict[str, str] | MCPHeadersFunc[AgentDepsT] | None,
+    ) -> tuple[HTTPAuth | Literal['oauth'] | str | None, dict[str, str] | None]:
+        """Keep `auth` and `headers` given as functions of the run context; return the static ones."""
+        # A function of the run context can't be resolved until a run starts: the toolset then
+        # only acts as a template that `for_run` copies with the resolved value.
+        if callable(auth):
+            self._auth_func, static_auth = auth, None
+        else:
+            self._auth_func, static_auth = None, auth
+        if callable(headers):
+            self._headers_func, static_headers = headers, None
+        else:
+            self._headers_func, static_headers = None, headers
+        if (self._auth_func is not None or self._headers_func is not None) and not _is_url(client):
+            raise ValueError(
+                'A function for `auth` or `headers` only applies to HTTP transports built from a URL string.'
+            )
+        return static_auth, static_headers
+
     @property
     def id(self) -> str | None:
+        """The toolset's `id`: the one it was given, or else its server URL's hostname.
+
+        A hostname-derived `id`, with `-` in place of the `:`s of an IPv6 address, keys the server's
+        [instructions](../mcp/client.md#server-instructions) and labels the toolset in error messages.
+        It isn't stamped on tool definitions' `toolset_id`, telemetry masks it, and durable execution
+        doesn't accept it: an activity or step name has to be one you chose, so pass `id=` explicitly
+        there. A stdio or in-process server without one has no `id`.
+        """
         return self._id
 
     @id.setter
     def id(self, value: str | None) -> None:
-        self._id = value
+        self._set_id(value)
+
+    def _set_id(self, value: str | None) -> None:
+        self._id_explicit = value is not None
+        self._id = value if value is not None else _host_derived_id(self.client)
+        # A hostname-derived `id` comes from the server URL, so telemetry masks it like the `MCP` capability's
+        # URL-derived ids: in tool definitions' `toolset_id` and in instruction ids. A chosen one is the caller's label.
+        self._telemetry_url_derived_id = None if self._id_explicit else self._id
+
+    @property
+    def _explicit_id(self) -> str | None:
+        return self._id if self._id_explicit else None
 
     @property
     def label(self) -> str:
@@ -1190,8 +1254,9 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
     def server_info(self) -> mcp_types.Implementation:
         """The server's implementation info, when the server provided it.
 
-        Raises [`AttributeError`][AttributeError] when accessed before the toolset has been entered,
-        or when a modern MCP session's server omitted the optional `serverInfo` stamp.
+        Raises [`AttributeError`][AttributeError] when accessed before the session has opened, which is
+        when the toolset is entered or, with the [`tools` argument][pydantic_ai.mcp.MCPToolset.__init__], at the first
+        request that needs a session, or when a modern MCP session's server omitted the optional `serverInfo` stamp.
         """
         if self._server_info is None:
             if self._initialized:
@@ -1206,7 +1271,9 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
     def capabilities(self) -> ServerCapabilities:
         """The capabilities advertised by the server during initialization.
 
-        Raises [`AttributeError`][AttributeError] when accessed before the toolset has been entered.
+        Raises [`AttributeError`][AttributeError] when accessed before the session has opened, which is
+        when the toolset is entered or, with the [`tools` argument][pydantic_ai.mcp.MCPToolset.__init__], at the first
+        request that needs a session.
         """
         if self._server_capabilities is None:
             raise AttributeError(f'`{self.__class__.__name__}.capabilities` is only available after initialization.')
@@ -1216,7 +1283,9 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
     def instructions(self) -> str | None:
         """The instructions sent by the server during initialization.
 
-        Raises [`AttributeError`][AttributeError] when accessed before the toolset has been entered.
+        Raises [`AttributeError`][AttributeError] when accessed before the session has opened, which is
+        when the toolset is entered or, with the [`tools` argument][pydantic_ai.mcp.MCPToolset.__init__], at the first
+        request that needs a session.
         """
         if not self._initialized:
             raise AttributeError(f'`{self.__class__.__name__}.instructions` is only available after initialization.')
@@ -1224,7 +1293,7 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
 
     @property
     def is_running(self) -> bool:
-        """Whether the toolset is currently entered (the FastMCP session is open)."""
+        """Whether the toolset is currently entered: the FastMCP session is open, unless `tools` defers opening it to the first request that needs it."""
         return self._running_count > 0
 
     def set_sampling_model(self, model: models.Model) -> None:
@@ -1235,14 +1304,7 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
         existing session continue using the previously configured handler.
         """
         self.sampling_model = model
-        # The callback this installs replaces any handler passed to `__init__`, and the two options
-        # are mutually exclusive, so the recorded name is swapped rather than added alongside.
-        handlers = self._server_initiated_handlers
-        if 'sampling_handler' in handlers:
-            handlers[handlers.index('sampling_handler')] = 'sampling_model'
-        elif 'sampling_model' not in handlers:
-            handlers.append('sampling_model')
-        self.client.set_sampling_callback(_build_sampling_handler(model))  # pyright: ignore[reportUnknownMemberType]
+        self.client.set_sampling_callback(_build_sampling_handler(self, model))  # pyright: ignore[reportUnknownMemberType]
 
     def _build_client(
         self, *, auth: HTTPAuth | Literal['oauth'] | str | None, headers: dict[str, str] | None
@@ -1261,7 +1323,7 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
         sampling_handler = options['sampling_handler']
         if self.sampling_model is not None:
             # `set_sampling_model` replaces the handler passed to `__init__`, if there was one.
-            sampling_handler = _build_sampling_handler(self.sampling_model)
+            sampling_handler = _build_sampling_handler(self, self.sampling_model)
         return FastMCPClient[Any](
             transport=transport,
             sampling_handler=sampling_handler,
@@ -1307,20 +1369,35 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
         vars(run_toolset).pop('_enter_lock', None)
         run_toolset._auth_func = None
         run_toolset._headers_func = None
-        run_toolset._server_initiated_handlers = list(self._server_initiated_handlers)
         run_toolset.client = run_toolset._build_client(auth=auth, headers=headers)
         return run_toolset
 
     @asynccontextmanager
     async def _connected(self) -> AsyncGenerator[None]:
-        """Enter the toolset around a direct request to the server, refusing one that only resolves per run."""
+        """Enter the toolset around a direct request to the server, refusing one that only resolves per run.
+
+        On a kept-alive stdio session, the request's run is recorded while it's in flight (see `_sampling_run_context`).
+        """
         if self._resolves_per_run:
             raise exceptions.UserError(
                 f'{self.label} gets its `auth` or `headers` from the run context, so it can only connect to '
                 'the server as part of an agent run, or through the copy `await toolset.for_run(ctx)` returns.'
             )
         async with self:
-            yield
+            if self._kept_tools is not None:
+                # Entering opens nothing with a kept tool list, so this is where the session opens. It stays open
+                # for as long as the toolset is entered, which an agent run does for its whole length.
+                await self._ensure_session()
+            if (calling := self._calling_run_contexts) is None:
+                yield
+                return
+            run_context = get_current_run_context()
+            calling.append(run_context)
+            try:
+                yield
+            finally:
+                # By identity: `RunContext` equality compares `deps`, which needn't be comparable.
+                del calling[next(i for i, recorded in enumerate(calling) if recorded is run_context)]
 
     @property
     def _initialized(self) -> bool:
@@ -1329,6 +1406,7 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
         return self._server_capabilities is not None
 
     def _invalidate_tools_cache(self) -> None:
+        self._tools_cache_generation += 1
         self._cached_tools = None
 
     def _invalidate_resources_cache(self) -> None:
@@ -1337,126 +1415,151 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
     def _invalidate_prompts_cache(self) -> None:
         self._cached_prompts = None
 
+    def _server_metadata(
+        self, init_result: mcp_types.InitializeResult | None
+    ) -> tuple[mcp_types.Implementation | None, mcp_types.ServerCapabilities, str | None]:
+        """The connected server's info, capabilities and instructions, from whichever session generation it opened."""
+        if init_result is None:
+            if not _MCP_SDK_V2:
+                # FastMCP 3 always initializes on connect unless the client was built
+                # with `auto_initialize=False`, so this is an uninitialized client, not
+                # a session generation.
+                raise exceptions.UserError(
+                    'The FastMCP client connected but never initialized — was it built '
+                    'with `auto_initialize=False`? `MCPToolset` needs an initialized client.'
+                )
+            raw_server_info = getattr(self.client, 'server_info', None)
+            capabilities = getattr(self.client, 'server_capabilities', None)
+            raw_instructions = getattr(self.client, 'instructions', None)
+            if not isinstance(capabilities, mcp_types.ServerCapabilities):
+                raise exceptions.UserError(
+                    'This client opened without an `initialize` handshake and exposes no '
+                    '`server_capabilities` to read server metadata from. If the client was '
+                    'built with `auto_initialize=False`, remove that; otherwise upgrade '
+                    '`fastmcp` to a version that provides era-neutral server metadata.'
+                )
+            # On modern sessions `serverInfo` is an optional display-only stamp the
+            # server may omit, so an absent identity must not fail the connection.
+            server_info = raw_server_info if isinstance(raw_server_info, mcp_types.Implementation) else None
+            instructions = raw_instructions if isinstance(raw_instructions, str) else None
+            return server_info, capabilities, instructions
+        server_info = mcp_field(init_result, 'server_info', mcp_types.Implementation)
+        return server_info, init_result.capabilities, init_result.instructions
+
+    async def _enter_client(self, exit_stack: AsyncExitStack) -> tuple[bool, RunContext[object] | None]:
+        """Enter the client on `exit_stack`, and return whether it keeps the connection and the run it was opened in.
+
+        Only a kept-alive stdio session keeps its connection, and returns a run.
+        """
+        transport = self.client.transport
+        if isinstance(transport, MCPConfigTransport) and len(transport.config.mcpServers) == 1:
+            transport = transport.transport
+        # A kept-alive stdio transport starts a connection task that outlives this run, and
+        # `asyncio.create_task` snapshots the current context into it: the run's
+        # `RunContext` would pin the agent, toolset and transport until the server stops.
+        # Connect it without the ambient run context; every other transport keeps it.
+        keeps_connection = isinstance(transport, StdioTransport) and transport.keep_alive
+        session_run_context = get_current_run_context() if keeps_connection else None
+        with set_current_run_context(None) if keeps_connection else nullcontext():
+            await exit_stack.enter_async_context(self.client)
+        return keeps_connection, session_run_context
+
     async def __aenter__(self) -> Self:
         if self._resolves_per_run:
             # There's nothing to connect with until a run resolves `auth`/`headers`: each run enters
             # its own copy instead, so entering this one (e.g. via `async with agent:`) is a no-op.
             return self
         async with self._enter_lock:
-            if self._running_count == 0:
-                # Build the exit stack inside an `async with` so any failure after
-                # `enter_async_context(self.client)` cleans up the open session — only commit the
-                # stack and write `_server_info`/`_server_capabilities`/`_instructions` to `self`
-                # once initialization fully succeeds, so `_initialized` can't see stale data from a
-                # session that got torn down mid-setup.
-                async with AsyncExitStack() as exit_stack:
-                    await exit_stack.enter_async_context(self.client)
-                    # A modern (sessionless) session has no `initialize` handshake, so server
-                    # metadata comes from era-neutral client properties; older clients only populate
-                    # `initialize_result`.
-                    init_result = self.client.initialize_result
-                    if init_result is None:
-                        if not _MCP_SDK_V2:
-                            # FastMCP 3 always initializes on connect unless the client was built
-                            # with `auto_initialize=False`, so this is an uninitialized client, not
-                            # a session generation.
-                            raise exceptions.UserError(
-                                'The FastMCP client connected but never initialized — was it built '
-                                'with `auto_initialize=False`? `MCPToolset` needs an initialized client.'
-                            )
-                        raw_server_info = getattr(self.client, 'server_info', None)
-                        capabilities = getattr(self.client, 'server_capabilities', None)
-                        raw_instructions = getattr(self.client, 'instructions', None)
-                        if not isinstance(capabilities, mcp_types.ServerCapabilities):
-                            raise exceptions.UserError(
-                                'This client opened without an `initialize` handshake and exposes no '
-                                '`server_capabilities` to read server metadata from. If the client was '
-                                'built with `auto_initialize=False`, remove that; otherwise upgrade '
-                                '`fastmcp` to a version that provides era-neutral server metadata.'
-                            )
-                        # On modern sessions `serverInfo` is an optional display-only stamp the
-                        # server may omit, so an absent identity must not fail the connection.
-                        server_info = raw_server_info if isinstance(raw_server_info, mcp_types.Implementation) else None
-                        instructions = raw_instructions if isinstance(raw_instructions, str) else None
-                    else:
-                        server_info = mcp_field(init_result, 'server_info', mcp_types.Implementation)
-                        capabilities = init_result.capabilities
-                        instructions = init_result.instructions
-                    server_capabilities = ServerCapabilities.from_mcp_sdk(capabilities)
-                    # SEP-2575 made MCP stateless, so a modern session holds no connection for the
-                    # server to issue requests back over: it refuses sampling and elicitation, and
-                    # `logging/setLevel` is handshake-era only.
-                    modern_session = init_result is None
-                    if self._server_initiated_handlers and modern_session:
-                        # With `fastmcp-tasks` loaded, a task parked on `input_required` is answered
-                        # through the elicitation handler (`tasks/get` polling + `tasks/update`), so
-                        # on a modern session that handler can still fire — for task input only.
-                        dead_handlers = [
-                            name
-                            for name in self._server_initiated_handlers
-                            if name != 'elicitation_handler' or self._call_tool_task is None
-                        ]
-                        if dead_handlers:
-                            names = ', '.join(f'`{name}`' for name in dead_handlers)
-                            warnings.warn(
-                                f'{names} will never be called: {self.label} negotiated a modern MCP session, '
-                                'which holds no connection for the server to issue sampling or elicitation '
-                                'requests over.',
-                                UserWarning,
-                                stacklevel=2,
-                            )
-                    if self.log_level is not None:
-                        if modern_session:
-                            warnings.warn(
-                                f'`log_level` was not applied: {self.label} negotiated a modern MCP session, '
-                                'and the modern MCP protocol has no `logging/setLevel` request — the server '
-                                'sends every level and leaves filtering to the client. Filter by level in '
-                                '`log_handler` instead.',
-                                UserWarning,
-                                stacklevel=2,
-                            )
-                        else:
-                            with warnings.catch_warnings():
-                                warnings.filterwarnings(
-                                    'ignore',
-                                    message='The logging capability is deprecated.*',
-                                    category=Warning,
-                                )
-                                await self.client.session.set_logging_level(self.log_level)
-                    self._exit_stack = exit_stack.pop_all()
-                    self._server_info = server_info
-                    self._server_capabilities = server_capabilities
-                    self._instructions = instructions
+            if self._running_count == 0 and self._kept_tools is None:
+                await self._open_session()
             self._running_count += 1
         return self
+
+    async def _ensure_session(self) -> None:
+        """Open the session unless it's open, for a toolset with a kept tool list, whose entering doesn't."""
+        async with self._enter_lock:
+            if self._exit_stack is None:
+                await self._open_session()
+
+    async def _open_session(self) -> None:
+        """Connect to the server and record what it says about itself; the caller holds `_enter_lock`."""
+        # Build the exit stack inside an `async with` so any failure after
+        # `enter_async_context(self.client)` cleans up the open session — only commit the
+        # stack and write `_server_info`/`_server_capabilities`/`_instructions` to `self`
+        # once initialization fully succeeds, so `_initialized` can't see stale data from a
+        # session that got torn down mid-setup.
+        async with AsyncExitStack() as exit_stack:
+            keeps_connection, session_run_context = await self._enter_client(exit_stack)
+            # A modern (sessionless) session has no `initialize` handshake, so server
+            # metadata comes from era-neutral client properties; older clients only populate
+            # `initialize_result`.
+            init_result = self.client.initialize_result
+            server_info, capabilities, instructions = self._server_metadata(init_result)
+            server_capabilities = ServerCapabilities.from_mcp_sdk(capabilities)
+            # `logging/setLevel` is handshake-era only: the modern protocol has no such request.
+            modern_session = init_result is None
+            if self.log_level is not None:
+                if modern_session:
+                    warnings.warn(
+                        f'`log_level` was not applied: {self.label} negotiated a modern MCP session, '
+                        'and the modern MCP protocol has no `logging/setLevel` request — the server '
+                        'sends every level and leaves filtering to the client. Filter by level in '
+                        '`log_handler` instead.',
+                        UserWarning,
+                        stacklevel=3,
+                    )
+                else:
+                    with warnings.catch_warnings():
+                        warnings.filterwarnings(
+                            'ignore',
+                            message='The logging capability is deprecated.*',
+                            category=Warning,
+                        )
+                        await self.client.session.set_logging_level(self.log_level)  # pyright: ignore[reportDeprecated]
+            self._exit_stack = exit_stack.pop_all()
+            self._server_info = server_info
+            self._server_capabilities = server_capabilities
+            self._instructions = instructions
+            self._session_run_context = session_run_context
+            self._calling_run_contexts = [] if keeps_connection else None
 
     async def __aexit__(self, *args: Any) -> bool | None:
         if self._resolves_per_run:
             return None
-        async with self._enter_lock:
-            if self._running_count == 0:
-                raise ValueError(f'`{self.__class__.__name__}.__aexit__` called more times than `__aenter__`')
-            self._running_count -= 1
-            if self._running_count == 0 and self._exit_stack is not None:
-                await self._exit_stack.aclose()
-                self._exit_stack = None
-                self._server_info = None
-                self._server_capabilities = None
-                self._instructions = None
-                self._cached_tools = None
-                self._cached_resources = None
-                self._cached_prompts = None
+        # Shielded so an exit inside a cancelled scope still releases its entry and closes the session.
+        with anyio.CancelScope(shield=True):
+            async with self._enter_lock:
+                if self._running_count == 0:
+                    raise ValueError(f'`{self.__class__.__name__}.__aexit__` called more times than `__aenter__`')
+                self._running_count -= 1
+                if self._running_count == 0 and self._exit_stack is not None:
+                    await self._exit_stack.aclose()
+                    self._exit_stack = None
+                    self._server_info = None
+                    self._server_capabilities = None
+                    self._instructions = None
+                    self._session_run_context = None
+                    self._calling_run_contexts = None
+                    self._cached_tools = None
+                    self._cached_resources = None
+                    self._cached_prompts = None
         return None
 
     async def get_instructions(self, ctx: RunContext[AgentDepsT]) -> messages.InstructionPart | None:
         """Return the server's instructions if `include_instructions` is enabled."""
-        if not self.include_instructions:
+        if not self.include_instructions or self._kept_tools is not None:
             return None
-        if not self._initialized or self._instructions is None:
+        if not self._initialized:
             return None
-        # Instructions are captured once during `__aenter__` and don't change across runs while
-        # the toolset stays entered — so they're static from the agent's perspective, not dynamic.
-        return messages.InstructionPart(content=self._instructions, dynamic=False)
+        # Instructions are captured during `__aenter__` and don't change while the toolset stays
+        # entered, so they're static for prompt caching. A later connection can bring different text,
+        # which appends as a change rather than rewriting the prefix. Appending addresses the block by
+        # its key, so a server with neither an `id` nor a URL to key it by keeps rewriting.
+        if self.id is None:
+            return None if self._instructions is None else messages.InstructionPart(content=self._instructions)
+        # A keyed server contributes its block even while it sends no instructions, so instructions a later
+        # connection adds are appended as a change, and ones it drops are withdrawn, without moving the prefix.
+        return messages.InstructionPart(content=self._instructions or '', dynamic=False, on_change='append')
 
     async def list_tools(self) -> list[mcp_types.Tool]:
         """Retrieve the tools currently exposed by the server.
@@ -1468,13 +1571,16 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
         if self.cache_tools and self._cached_tools is not None:
             return self._cached_tools
         async with self._connected():
+            generation = self._tools_cache_generation
             tools = await self.client.list_tools()
-            if self.cache_tools:
+            # A `list_changed` notification that arrived while the request was in flight makes this list stale.
+            if self.cache_tools and generation == self._tools_cache_generation:
                 self._cached_tools = tools
             return tools
 
     async def get_tools(self, ctx: RunContext[AgentDepsT]) -> dict[str, ToolsetTool[AgentDepsT]]:
-        mcp_tools = await self.list_tools()
+        # A kept tool list is built from as it is, without connecting.
+        mcp_tools = self._kept_tools if self._kept_tools is not None else await self.list_tools()
         tools: dict[str, ToolsetTool[AgentDepsT]] = {}
         for mcp_tool in mcp_tools:
             if not _is_visible_to(mcp_tool, 'model'):
@@ -1500,6 +1606,7 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
                         'task': not _MCP_SDK_V2
                         and (task_support == 'required' or (task_support == 'optional' and self.prefer_tasks)),
                     },
+                    annotations=_map_tool_annotations(mcp_tool.annotations),
                     return_schema=output_schema or None,
                     include_return_schema=self.include_return_schema,
                 ),
@@ -1547,7 +1654,8 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
                 self.client, name=name, arguments=args, meta=metadata, raise_on_error=raise_on_error
             )
         else:
-            tool_task = await self.client.call_tool(
+            # FastMCP 3's client-requested tasks (SEP-1686); FastMCP 4's `call_tool` has no `task` parameter.
+            tool_task: _ToolTask = await cast(Any, self.client).call_tool(
                 name=name, arguments=args, task=True, meta=metadata, raise_on_error=raise_on_error
             )
         return await tool_task.result()
@@ -1626,38 +1734,67 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
                 # re-raise unchanged so a concurrent cancellation grouped alongside is never swallowed.
                 if self.tool_error_behavior == 'error':
                     raise
-                matched, rest = eg.split((ToolError, McpError))
-                if matched is None or rest is not None:
+                if (tool_error := self._tool_error_in_group(eg)) is None:
                     raise
-                # A protocol error remains retryable even when completed tool errors are configured
-                # as failed results. Prefer it over a concurrent ToolError when both are present.
-                error_group = matched
-                behavior = self.tool_error_behavior
-                if behavior == 'failed':
-                    protocol_errors, _ = matched.split(McpError)
-                    if protocol_errors is not None:
-                        error_group = protocol_errors
-                        behavior = 'retry'
-
-                # Descend through any nesting to a representative leaf.
-                error: BaseException = error_group
-                while isinstance(error, _utils.BaseExceptionGroup):
-                    error = error.exceptions[0]
+                error, behavior = tool_error
                 _raise_mcp_tool_error(str(error), behavior, cause=eg)
 
         if result.is_error:
-            if result.structured_content is None and not result.content:
-                message = f'Tool {name!r} returned an error'
-            else:
-                mapped_error = _map_mcp_call_tool_result(result, prefer_structured=True)
-                message = messages.ToolReturnPart(tool_name=name, content=mapped_error).model_response_str(
-                    wrap_if_error=False
-                )
-                if not message:
-                    message = f'Tool {name!r} returned an error'
-            _raise_mcp_tool_error(message, self.tool_error_behavior)
+            _raise_mcp_tool_error(_tool_error_result_message(name, result), self.tool_error_behavior)
 
         return result
+
+    def _sampling_run_context(self) -> RunContext[object] | None:
+        """The run a sampling request on a kept-alive stdio session is served in.
+
+        stdio doesn't link a server's sampling request to the request it was sent during, so this is the run making
+        requests when it's the only caller with requests in flight, and otherwise the run that opened the session.
+        When requests from several callers are in flight, that may not be the caller whose request sent it, so the
+        first time it happens the toolset warns.
+        """
+        calling = self._calling_run_contexts or []
+        # A run's requests can each carry their own `RunContext`, all with the run's `run_id`.
+        calling_runs = {run_context.run_id for run_context in calling if run_context is not None}
+        callers = len(calling_runs) + any(run_context is None for run_context in calling)
+        if callers == 1 and calling_runs:
+            return calling[-1]
+        if callers > 1 and not self._warned_ambiguous_sampling_run:
+            self._warned_ambiguous_sampling_run = True
+            warnings.warn(
+                f'{self.label} got a sampling request while more than one agent run, or an agent run and code outside '
+                "any run, had requests in flight over one kept-alive stdio connection, which doesn't say which "
+                'request sent it, so it was served in the run that opened the connection. Give each concurrent run '
+                'its own stdio `MCPToolset`, or connect over Streamable HTTP.',
+                UserWarning,
+                stacklevel=2,
+            )
+        return self._session_run_context
+
+    def _tool_error_in_group(
+        self, eg: _utils.BaseExceptionGroup[BaseException]
+    ) -> tuple[BaseException, Literal['retry', 'error', 'failed']] | None:
+        """The leaf error a group of tool and protocol errors is reported by, and the behavior it gets.
+
+        `None` when the group holds anything else, which `_call_tool_checked` re-raises unchanged.
+        """
+        matched, rest = eg.split((ToolError, McpError))
+        if matched is None or rest is not None:
+            return None
+        # A protocol error remains retryable even when completed tool errors are configured
+        # as failed results. Prefer it over a concurrent ToolError when both are present.
+        error_group = matched
+        behavior = self.tool_error_behavior
+        if behavior == 'failed':
+            protocol_errors, _ = matched.split(McpError)
+            if protocol_errors is not None:
+                error_group = protocol_errors
+                behavior = 'retry'
+
+        # Descend through any nesting to a representative leaf.
+        error: BaseException = error_group
+        while isinstance(error, _utils.BaseExceptionGroup):
+            error = error.exceptions[0]
+        return error, behavior
 
     async def call_tool(
         self,
@@ -1709,7 +1846,8 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
             resource_uri=resource_uri,
             tool_input=model_args,
             result=_call_tool_result_to_wire(sent),
-            toolset_id=self.id,
+            # Only an `id` chosen for the server identifies it to the app, as before ids were derived.
+            toolset_id=self._explicit_id,
         )
         return messages.ToolReturn(return_value=return_value, metadata={MCP_APP_METADATA_KEY: app})
 
@@ -1918,10 +2056,37 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
         return f'{self.__class__.__name__}({", ".join(repr_args)})'
 
     def __eq__(self, value: object, /) -> bool:
-        return isinstance(value, MCPToolset) and self._id == value._id and self.client is value.client
+        # A chosen `id` behaves differently from the same one derived from the URL (durable execution, tool
+        # definitions' `toolset_id`), so the two toolsets aren't interchangeable.
+        return (
+            isinstance(value, MCPToolset)
+            and self._id == value._id
+            and self._id_explicit == value._id_explicit
+            and self.client is value.client
+        )
 
     def __hash__(self) -> int:
-        return hash((self._id, id(self.client)))
+        return hash((self._id, self._id_explicit, id(self.client)))
+
+
+def _validated_kept_tools(
+    tools: Sequence[mcp_types.Tool] | None, *, include_instructions: bool
+) -> list[mcp_types.Tool] | None:
+    """A copy of the kept tool list, refusing one alongside `include_instructions`, which reads them as the session opens."""
+    if tools is None:
+        return None
+    if include_instructions:
+        raise ValueError(
+            "`tools` and `include_instructions` are mutually exclusive: the server's instructions are only "
+            'read when the toolset connects, which `tools` defers until the first tool call.'
+        )
+    return list(tools)
+
+
+def _host_derived_id(client: object) -> str | None:
+    """The `id` an `MCPToolset` without one takes from its server URL's hostname, or `None` without a URL."""
+    url = getattr(getattr(client, 'transport', None), 'url', None)
+    return _utils.host_derived_id(url) if isinstance(url, str) else None
 
 
 def _build_message_handler(toolset: MCPToolset[Any], user_handler: MessageHandlerT | None) -> MessageHandlerT:
@@ -1929,19 +2094,54 @@ def _build_message_handler(toolset: MCPToolset[Any], user_handler: MessageHandle
 
     The toolset's own cache invalidation runs first, then the user-supplied handler (if any).
     """
+    # Hold the toolset weakly. FastMCP's stdio connection task keeps this handler alive while the
+    # server runs, so a strong reference would keep the toolset, its client and its transport alive
+    # too, and the transport's finalizer, which stops the server, would never run.
+    toolset_ref = weakref.ref(toolset)
 
     async def handler(message: Any) -> None:
-        notification = getattr(message, 'root', message)
-        if isinstance(notification, mcp_types.ToolListChangedNotification):
-            toolset._invalidate_tools_cache()  # pyright: ignore[reportPrivateUsage]
-        elif isinstance(notification, mcp_types.ResourceListChangedNotification):
-            toolset._invalidate_resources_cache()  # pyright: ignore[reportPrivateUsage]
-        elif isinstance(notification, mcp_types.PromptListChangedNotification):
-            toolset._invalidate_prompts_cache()  # pyright: ignore[reportPrivateUsage]
+        current_toolset = toolset_ref()
+        if current_toolset is not None:
+            notification = getattr(message, 'root', message)
+            if isinstance(notification, mcp_types.ToolListChangedNotification):
+                current_toolset._invalidate_tools_cache()  # pyright: ignore[reportPrivateUsage]
+            elif isinstance(notification, mcp_types.ResourceListChangedNotification):
+                current_toolset._invalidate_resources_cache()  # pyright: ignore[reportPrivateUsage]
+            elif isinstance(notification, mcp_types.PromptListChangedNotification):
+                current_toolset._invalidate_prompts_cache()  # pyright: ignore[reportPrivateUsage]
         if user_handler is not None:
             await user_handler(message)
 
     return handler
+
+
+def _tool_error_result_message(name: str, result: CallToolResult) -> str:
+    """The message a tool result the server flagged as an error is raised with."""
+    if result.structured_content is None and not result.content:
+        return f'Tool {name!r} returned an error'
+    mapped_error = _map_mcp_call_tool_result(result, prefer_structured=True)
+    message = messages.ToolReturnPart(tool_name=name, content=mapped_error).model_response_str(wrap_if_error=False)
+    if not message:
+        message = f'Tool {name!r} returned an error'
+    return message
+
+
+def _reject_options_for_prebuilt_client(
+    forwarded_values: Mapping[str, object], *, init_timeout: float | None, read_timeout: float | None
+) -> None:
+    """Refuse `MCPToolset` options that would only configure a default Client, alongside a pre-built one."""
+    conflicts = [name for name, value in forwarded_values.items() if value is not None]
+    # `init_timeout`/`read_timeout` use `_UNSET` as their default so we can detect "passed
+    # explicitly" vs "default" without coupling to the literal default values.
+    if init_timeout is not _UNSET:
+        conflicts.append('init_timeout')
+    if read_timeout is not _UNSET:
+        conflicts.append('read_timeout')
+    if conflicts:
+        names = ', '.join(repr(n) for n in conflicts)
+        raise ValueError(
+            f'Cannot pass {names} alongside a pre-built `fastmcp.Client` — configure these on the Client itself instead.'
+        )
 
 
 def _is_url(client: MCPToolsetClient) -> bool:
@@ -2048,8 +2248,10 @@ class _BorrowedHTTPClient:
         return attr
 
 
-def _build_sampling_handler(sampling_model: models.Model) -> SamplingHandler[Any, Any]:
+def _build_sampling_handler(toolset: MCPToolset[Any], sampling_model: models.Model) -> SamplingHandler[Any, Any]:
     """Build a FastMCP-shaped sampling handler that delegates to a Pydantic AI model."""
+    # Held weakly, like the message handler: a kept-alive stdio connection task keeps this handler alive.
+    toolset_ref = weakref.ref(toolset)
 
     async def handler(
         sampling_messages: list[mcp_types.SamplingMessage],
@@ -2064,8 +2266,18 @@ def _build_sampling_handler(sampling_model: models.Model) -> SamplingHandler[Any
         if stop_sequences is not None:  # pragma: no branch
             model_settings['stop_sequences'] = stop_sequences
 
+        # A kept-alive stdio connection task calls this without a run, so the model request runs in the run
+        # making requests on the session, or the one that opened it (see `_sampling_run_context`), as it runs in
+        # the calling run on every other connection: `ConcurrencyLimitedModel` reads it to refuse the agent's
+        # own limiter, whose slot that run holds.
+        run_context = get_current_run_context()
+        if run_context is None and (current_toolset := toolset_ref()) is not None:
+            run_context = current_toolset._sampling_run_context()  # pyright: ignore[reportPrivateUsage]
         # The server chose these `stop_sequences`, not the user, so a sampling model that ignores them doesn't warn.
-        with suppress_unsupported_setting_warnings(['stop_sequences'] if stop_sequences is not None else []):
+        with (
+            set_current_run_context(run_context),
+            suppress_unsupported_setting_warnings(['stop_sequences'] if stop_sequences is not None else []),
+        ):
             model_response = await model_request(sampling_model, pai_messages, model_settings=model_settings)
         return mcp_types.CreateMessageResult(
             role='assistant',
@@ -2144,6 +2356,22 @@ def _map_mcp_call_tool_result(result: CallToolResult, *, prefer_structured: bool
         return structured
 
     return _map_mcp_tool_results(result.content)
+
+
+def _map_tool_annotations(mcp_annotations: mcp_types.ToolAnnotations | None) -> ToolAnnotations | None:
+    """Map an MCP tool's `ToolAnnotations` to Pydantic AI's [`ToolAnnotations`][pydantic_ai.tools.ToolAnnotations] behavior hints.
+
+    Returns `None` when the server declared no annotations, so unannotated tools keep the all-`None` default.
+    The MCP `title` hint is intentionally not carried here (it's not a behavior hint).
+    """
+    if mcp_annotations is None:
+        return None
+    return ToolAnnotations(
+        read_only=mcp_optional_field(mcp_annotations, 'read_only_hint', bool),
+        destructive=mcp_optional_field(mcp_annotations, 'destructive_hint', bool),
+        idempotent=mcp_optional_field(mcp_annotations, 'idempotent_hint', bool),
+        open_world=mcp_optional_field(mcp_annotations, 'open_world_hint', bool),
+    )
 
 
 def _map_mcp_tool_results(
@@ -2248,6 +2476,25 @@ def _resource_content_to_pai(
         assert_never(resource)
 
 
+def _substitute_env_var(match: re.Match[str]) -> str:
+    """The replacement for one `_ENV_VAR_PATTERN` match: an unclosed reference stays as written."""
+    if not match.group(4):
+        return match.group(0)
+    var_name = match.group(1)
+    has_default = match.group(2) is not None
+    default_value = match.group(3) if has_default else None
+
+    # Check if variable exists in environment
+    if var_name in os.environ:
+        return os.environ[var_name]
+    elif has_default:
+        # Use default value if the :- syntax was present (even if empty string)
+        return default_value or ''
+    else:
+        # No default value and variable not set - raise error
+        raise ValueError(f'Environment variable ${{{var_name}}} is not defined')
+
+
 def _expand_env_vars(value: Any) -> Any:
     """Recursively expand environment variables in a JSON structure.
 
@@ -2266,22 +2513,7 @@ def _expand_env_vars(value: Any) -> Any:
     if isinstance(value, str):
         # Find all environment variable references in the string
         # Supports both ${VAR_NAME} and ${VAR_NAME:-default} syntax
-        def replace_match(match: re.Match[str]) -> str:
-            var_name = match.group(1)
-            has_default = match.group(2) is not None
-            default_value = match.group(3) if has_default else None
-
-            # Check if variable exists in environment
-            if var_name in os.environ:
-                return os.environ[var_name]
-            elif has_default:
-                # Use default value if the :- syntax was present (even if empty string)
-                return default_value or ''
-            else:
-                # No default value and variable not set - raise error
-                raise ValueError(f'Environment variable ${{{var_name}}} is not defined')
-
-        value = _ENV_VAR_PATTERN.sub(replace_match, value)
+        value = _ENV_VAR_PATTERN.sub(_substitute_env_var, value)
 
         return value
     elif isinstance(value, dict):
@@ -2324,7 +2556,8 @@ def load_mcp_toolsets(config_path: str | Path) -> list[AbstractToolset[Any]]:
     The configuration file uses the same `mcpServers` JSON shape as Claude Desktop, Claude Code,
     and Cursor. Each server entry produces one [`MCPToolset`][pydantic_ai.mcp.MCPToolset], wrapped
     in a [`PrefixedToolset`][pydantic_ai.toolsets.PrefixedToolset] using the server's name as prefix
-    to disambiguate tools across multiple servers.
+    to disambiguate tools across multiple servers. An entry with both `command` and `url` runs `command`
+    and ignores `url` and `headers`.
 
     Environment variables can be referenced in the configuration file using:
 
@@ -2371,3 +2604,20 @@ def load_mcp_toolsets(config_path: str | Path) -> list[AbstractToolset[Any]]:
         toolsets.append(toolset.prefixed(name))
 
     return toolsets
+
+
+_USE_MCP_TOOLSET = (
+    'use `MCPToolset`, which picks the transport from its arguments; its timeout and retry defaults differ.'
+)
+
+_REMOVED_IN_V2 = {
+    'MCPServerStdio': _USE_MCP_TOOLSET,
+    'MCPServerSSE': _USE_MCP_TOOLSET,
+    'MCPServerStreamableHTTP': _USE_MCP_TOOLSET,
+    'MCPServerHTTP': _USE_MCP_TOOLSET,
+    'load_mcp_servers': 'use `load_mcp_toolsets`.',
+}
+
+# Kept from type checkers, which would otherwise accept any name on this module.
+if not TYPE_CHECKING:  # pragma: no branch
+    __getattr__ = removed_names_getattr(__name__, _REMOVED_IN_V2)

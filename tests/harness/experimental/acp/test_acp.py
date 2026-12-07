@@ -56,9 +56,9 @@ from pydantic_ai.workspaces import LocalWorkspaceBackend
 from pydantic_ai_harness import FileSystem, Shell
 from pydantic_ai_harness.experimental import HarnessExperimentalWarning
 from pydantic_ai_harness.experimental.acp import (
-    AcpSession,
-    AcpSessionConfig,
-    AcpTerminalToolset,
+    ACPSession,
+    ACPSessionConfig,
+    ACPTerminalToolset,
     InMemorySessionStore,
     PydanticAIACPAgent,
     ToolCallPresentation,
@@ -87,7 +87,8 @@ from pydantic_ai_harness.experimental.acp._serialize import (
     chunk_text,
 )
 from pydantic_ai_harness.experimental.acp._session import SessionState
-from pydantic_ai_harness.filesystem import FileSystemToolset, FileWrittenEvent
+from pydantic_ai_harness.file_system import FILE_SYSTEM_TOOL_NAMES, FileSystemToolset, FileWrittenEvent
+from pydantic_ai_harness.shell import SHELL_TOOL_NAMES
 from tests.harness.experimental.acp._acp_clients import (
     RecordingClient,
     RecordingClientBase,
@@ -227,7 +228,7 @@ def _approval_agent(executed: list[str]) -> Agent[None, str]:
 class _PerRunApprovalCapability(AbstractCapability[None]):
     """A session capability whose `for_run()` supplies an approval-gated tool the pre-run scan cannot see.
 
-    `get_toolset()` contributes nothing until the run, so `_approval_tool_names` cannot know its
+    `get_toolset()` contributes nothing until the run, so `_scan_approval_names` cannot know its
     `delete_file` pauses for approval and the call is announced as running. The run still pauses it
     (the per-run instance carries the same tool with `requires_approval=True`), which is exactly the
     per-run gap from #820.
@@ -252,11 +253,11 @@ class _PerRunApprovalCapability(AbstractCapability[None]):
         )
 
 
-def _for_run_approval_session(executed: list[str]) -> Callable[[AcpSession], AcpSessionConfig[None]]:
+def _for_run_approval_session(executed: list[str]) -> Callable[[ACPSession], ACPSessionConfig[None]]:
     """A `session_config` handing the adapter a capability that builds its approval tool per run."""
 
-    def session_config(_session: AcpSession) -> AcpSessionConfig[None]:
-        return AcpSessionConfig(deps=None, capabilities=[_PerRunApprovalCapability(executed)])
+    def session_config(_session: ACPSession) -> ACPSessionConfig[None]:
+        return ACPSessionConfig(deps=None, capabilities=[_PerRunApprovalCapability(executed)])
 
     return session_config
 
@@ -394,19 +395,19 @@ def _workspace_agent() -> Agent[_Workspace, str]:
 
 class TestSessionConfig:
     def test_config_is_an_immutable_value(self) -> None:
-        first = AcpSessionConfig(deps=_Workspace(cwd='/x'))
-        second = AcpSessionConfig(deps=_Workspace(cwd='/x'))
+        first = ACPSessionConfig(deps=_Workspace(cwd='/x'))
+        second = ACPSessionConfig(deps=_Workspace(cwd='/x'))
         assert first == second  # dataclass value equality
         assert first.toolsets is None  # documented default
         with pytest.raises(FrozenInstanceError):
             first.deps = _Workspace(cwd='/y')  # pyright: ignore[reportAttributeAccessIssue]  # frozen
 
     async def test_factory_receives_setup_and_supplies_deps(self) -> None:
-        seen: list[AcpSession] = []
+        seen: list[ACPSession] = []
 
-        def make(session: AcpSession) -> AcpSessionConfig[_Workspace]:
+        def make(session: ACPSession) -> ACPSessionConfig[_Workspace]:
             seen.append(session)
-            return AcpSessionConfig(deps=_Workspace(cwd=session.cwd))
+            return ACPSessionConfig(deps=_Workspace(cwd=session.cwd))
 
         # The factory's per-session deps must override this constructor fallback.
         adapter = PydanticAIACPAgent(_workspace_agent(), deps=_Workspace(cwd='/fallback'), session_config=make)
@@ -445,7 +446,7 @@ class TestSessionConfig:
         # during initialize, so an embedder whose session_config connects them must say so.
         adapter: PydanticAIACPAgent[None, str] = PydanticAIACPAgent(
             Agent(TestModel()),
-            session_config=lambda _session: AcpSessionConfig(deps=None),
+            session_config=lambda _session: ACPSessionConfig(deps=None),
             mcp_capabilities=schema.McpCapabilities(http=True, sse=True),
         )
         capabilities = (await adapter.initialize(protocol_version=1)).agent_capabilities
@@ -468,7 +469,7 @@ class TestSessionConfig:
         adapter = PydanticAIACPAgent(
             _workspace_agent(),
             deps=_Workspace(cwd='/fallback'),
-            session_config=lambda s: AcpSessionConfig(deps=_Workspace(cwd=s.cwd)),
+            session_config=lambda s: ACPSessionConfig(deps=_Workspace(cwd=s.cwd)),
         )
         client = FakeClient()
         adapter.on_connect(client)
@@ -482,8 +483,8 @@ class TestSessionConfig:
         assert [raw_output for _id, _status, raw_output in client.tool_completions()] == ['/a', '/b']
 
     async def test_async_factory_is_awaited(self) -> None:
-        async def make(session: AcpSession) -> AcpSessionConfig[_Workspace]:
-            return AcpSessionConfig(deps=_Workspace(cwd=session.cwd))
+        async def make(session: ACPSession) -> ACPSessionConfig[_Workspace]:
+            return ACPSessionConfig(deps=_Workspace(cwd=session.cwd))
 
         adapter = PydanticAIACPAgent(_workspace_agent(), deps=_Workspace(cwd='/fallback'), session_config=make)
         client = FakeClient()
@@ -504,7 +505,7 @@ class TestSessionConfig:
             return 'from-extra'
 
         adapter = PydanticAIACPAgent(
-            Agent(TestModel()), session_config=lambda _s: AcpSessionConfig(deps=None, toolsets=[extra])
+            Agent(TestModel()), session_config=lambda _s: ACPSessionConfig(deps=None, toolsets=[extra])
         )
         client = FakeClient()
         adapter.on_connect(client)
@@ -525,7 +526,7 @@ class TestSessionConfig:
         client = FakeClient()
         backend = LocalWorkspaceBackend(working_dir=tmp_path)
         adapter = PydanticAIACPAgent(
-            agent, session_config=lambda _session: AcpSessionConfig(deps=None, workspace=backend)
+            agent, session_config=lambda _session: ACPSessionConfig(deps=None, workspace=backend)
         )
         adapter.on_connect(client)
         await adapter.initialize(protocol_version=1)
@@ -1517,7 +1518,7 @@ class TestPermission:
     async def test_external_tool_calls_are_rejected(self) -> None:
         adapter: PydanticAIACPAgent[None, str] = PydanticAIACPAgent(Agent(TestModel()))
         requests = DeferredToolRequests(calls=[ToolCallPart(tool_name='run_remote', tool_call_id='c1')])
-        state = SessionState(session_id='sid', config=AcpSessionConfig(deps=None), cwd='.')
+        state = SessionState(session_id='sid', config=ACPSessionConfig(deps=None), cwd='.')
         turn = _TurnState(conn=FakeClient(), session_id='sid', cwd='.', approval_names=frozenset())
         with pytest.raises(RequestError) as exc:
             await adapter._resolve_approvals(turn, state, requests)  # pyright: ignore[reportPrivateUsage]
@@ -1531,10 +1532,9 @@ class TestPermission:
         # `in_progress`.
 
         adapter: PydanticAIACPAgent[None, str] = PydanticAIACPAgent(_approval_agent([]))
-        config: AcpSessionConfig[None] = AcpSessionConfig(deps=None, toolsets=[CombinedToolset([])])
+        config: ACPSessionConfig[None] = ACPSessionConfig(deps=None, toolsets=[CombinedToolset([])])
 
-        names = adapter._approval_tool_names(config)  # pyright: ignore[reportPrivateUsage]
-        plain = adapter._known_non_approval_names(config)  # pyright: ignore[reportPrivateUsage]
+        names, plain = adapter._scan_approval_names(config)  # pyright: ignore[reportPrivateUsage]
 
         assert names == frozenset({'delete_file'})
         assert plain == frozenset()
@@ -1645,9 +1645,9 @@ class TestCancellation:
         # regardless, so the late-learned terminal must still be killed and released.
         client = RecordingClient(block_create=True)
         agent = Agent(TestModel(call_tools=['run_command']))
-        toolset = AcpTerminalToolset[None](client=client, session_id='sid', cwd='/ws')
+        toolset = ACPTerminalToolset[None](client=client, session_id='sid', cwd='/ws')
         adapter: PydanticAIACPAgent[None, str] = PydanticAIACPAgent(
-            agent, session_config=lambda _session: AcpSessionConfig(deps=None, toolsets=[toolset])
+            agent, session_config=lambda _session: ACPSessionConfig(deps=None, toolsets=[toolset])
         )
         adapter.on_connect(client)
         await adapter.initialize(protocol_version=1)
@@ -1982,7 +1982,11 @@ class TestSessionClose:
         # uncancellable (cancel no longer finds it) and would persist over the closed session.
         with pytest.raises(RequestError) as excinfo:
             await asyncio.wait_for(queued, timeout=5)
-        assert excinfo.value.code == -32602
+        assert excinfo.value.code == -32002
+        assert excinfo.value.data == {
+            'sessionId': session_id,
+            'reason': 'session was closed while the prompt was queued',
+        }
         assert await store.load(session_id) == snapshot
 
     async def test_close_awaits_the_in_flight_turn_before_returning(self) -> None:
@@ -2019,12 +2023,13 @@ class TestSessionClose:
 
 
 class TestErrors:
-    async def test_prompt_for_unknown_session_raises_invalid_params(self) -> None:
+    async def test_prompt_for_unknown_session_raises_resource_not_found(self) -> None:
         adapter: PydanticAIACPAgent[None, str] = PydanticAIACPAgent(Agent(TestModel()))
         adapter.on_connect(FakeClient())
         with pytest.raises(RequestError) as excinfo:
             await adapter.prompt(prompt=[acp.text_block('hi')], session_id='missing')
-        assert excinfo.value.code == -32602  # invalid_params
+        assert excinfo.value.code == -32002  # resource_not_found
+        assert excinfo.value.data == {'sessionId': 'missing'}
 
     async def test_empty_prompt_is_handled(self) -> None:
         adapter: PydanticAIACPAgent[None, str] = PydanticAIACPAgent(Agent(TestModel(custom_output_text='ok')))
@@ -2106,7 +2111,7 @@ class TestEntryPoints:
         await run_acp_stdio(
             _workspace_agent(),
             deps=_Workspace(cwd='/fallback'),
-            session_config=lambda s: AcpSessionConfig(deps=_Workspace(cwd=s.cwd)),
+            session_config=lambda s: ACPSessionConfig(deps=_Workspace(cwd=s.cwd)),
             permission_policy=lambda call: call.tool_name,
         )
 
@@ -2330,11 +2335,11 @@ class TestEntryPoints:
                 1: DeltaToolCall(name='run_command', json_args=json.dumps({'command': 'echo hi'})),
             }
 
-        def session_config(session: AcpSession) -> AcpSessionConfig[None]:
+        def session_config(session: ACPSession) -> ACPSessionConfig[None]:
             capabilities = [
                 capability for capability in (acp_filesystem(session), acp_terminal(session)) if capability is not None
             ]
-            return AcpSessionConfig(deps=None, capabilities=capabilities)
+            return ACPSessionConfig(deps=None, capabilities=capabilities)
 
         adapter = PydanticAIACPAgent(Agent(FunctionModel(stream_function=stream)), session_config=session_config)
         client = RecordingClient(files={'notes.txt': 'hello'}, output='hi')
@@ -2369,11 +2374,11 @@ class TestDefaultCodingPresenter:
     def test_handler_names_match_the_filesystem_and_shell_tools(self) -> None:
         # Recognition couples to tool names, so a rename in those capabilities would silently
         # degrade rich rendering to generic JSON. This fails loudly instead.
-        filesystem = FileSystem[None]().get_toolset()
+        filesystem = FileSystem[None](tools=FILE_SYSTEM_TOOL_NAMES).get_toolset()
         assert isinstance(filesystem, FileSystemToolset)
         fs_tools = set(filesystem.tools)
-        shell_tools = set(Shell[None]().get_toolset().tools)
-        assert set(_HANDLERS) <= fs_tools | shell_tools
+        shell_tools = set(Shell[None](tools=SHELL_TOOL_NAMES).get_toolset().tools)
+        assert set(_HANDLERS) == fs_tools | shell_tools
 
     def test_edit_file_yields_edit_kind_location_and_diff(self) -> None:
         presentation = default_coding_presenter(
@@ -2543,6 +2548,8 @@ class TestPresenterArgValidation:
     def test_execute_requires_a_command(self) -> None:
         assert default_coding_presenter(_tool_call('run_command', {'foo': 'bar'})) is None
         assert default_coding_presenter(_tool_call('start_command', {})) is None
+        assert default_coding_presenter(_tool_call('shell', {'command': ''})) is None
+        assert default_coding_presenter(_tool_call('shell', {'command': 'pwd'})) == ToolCallPresentation(kind='execute')
 
     def test_command_ref_requires_a_command_id(self) -> None:
         assert default_coding_presenter(_tool_call('check_command', {'command_id': 'abc'})) is not None
@@ -2552,11 +2559,21 @@ class TestPresenterArgValidation:
     def test_grep_requires_a_pattern(self) -> None:
         assert default_coding_presenter(_tool_call('search_files', {'junk': 'x'})) is None
         assert default_coding_presenter(_tool_call('find_files', {})) is None
+        assert default_coding_presenter(_tool_call('grep', {'pattern': ''})) is None
+        assert default_coding_presenter(_tool_call('grep', {'pattern': 'TODO', 'path': 'src'})) == ToolCallPresentation(
+            kind='search', locations=(schema.ToolCallLocation(path='src'),)
+        )
 
     def test_list_directory_matches_by_name_alone(self) -> None:
-        # Its only argument is optional, so it cannot be arg-validated -- documented exception.
+        # Their arguments are all optional, so they cannot be arg-validated -- documented exception.
         presentation = default_coding_presenter(_tool_call('list_directory', {'unrelated': 1}))
         assert presentation is not None and presentation.kind == 'search'
+        list_files = default_coding_presenter(_tool_call('list_files', {'glob': '*.py'}))
+        assert list_files == ToolCallPresentation(kind='search')
+        list_files_in_dir = default_coding_presenter(_tool_call('list_files', {'path': 'src', 'glob': '*.py'}))
+        assert list_files_in_dir == ToolCallPresentation(
+            kind='search', locations=(schema.ToolCallLocation(path='src'),)
+        )
 
     def test_empty_path_falls_back(self) -> None:
         assert default_coding_presenter(_tool_call('read_file', {'path': ''})) is None
@@ -2661,8 +2678,8 @@ class TestWorkspaceRooting:
         write = DeltaToolCall(name='write_file', json_args=json.dumps({'path': 'note.txt', 'content': 'hi'}))
         agent = Agent(_calls_tool_each_turn(write))  # the agent itself has no filesystem tools
 
-        def session_config(session: AcpSession) -> AcpSessionConfig[None]:
-            return AcpSessionConfig(
+        def session_config(session: ACPSession) -> ACPSessionConfig[None]:
+            return ACPSessionConfig(
                 deps=None,
                 capabilities=[FileSystem[None](root_dir=session.cwd)],
                 workspace=LocalWorkspaceBackend(session.cwd),
@@ -2698,8 +2715,8 @@ class TestWorkspaceRooting:
         async def record(ctx: RunContext[None], event: FileWrittenEvent) -> None:
             seen.append(event)
 
-        def session_config(session: AcpSession) -> AcpSessionConfig[None]:
-            return AcpSessionConfig(
+        def session_config(session: ACPSession) -> ACPSessionConfig[None]:
+            return ACPSessionConfig(
                 deps=None,
                 capabilities=[FileSystem[None](root_dir=session.cwd), hooks],
                 workspace=LocalWorkspaceBackend(session.cwd),

@@ -105,7 +105,11 @@ async def _seed(store: InMemoryStepStore | SqliteStepStore) -> None:
 
 
 def _toolset(
-    store: InMemoryStepStore | SqliteStepStore, *, scope: SearchScope = 'all', context_lines: int = 5
+    store: InMemoryStepStore | SqliteStepStore,
+    *,
+    scope: SearchScope = 'all',
+    context_lines: int = 5,
+    max_scanned_messages: int = 2_000,
 ) -> ConversationSearchToolset[None]:
     return ConversationSearchToolset(
         SnapshotHistorySource(store),
@@ -115,6 +119,7 @@ def _toolset(
         bm25_k1=1.5,
         bm25_b=0.75,
         scope=scope,
+        max_scanned_messages=max_scanned_messages,
     )
 
 
@@ -148,6 +153,18 @@ def _rows(database: Path, sql: str, parameters: tuple[object, ...] = ()) -> list
         return conn.execute(sql, parameters).fetchall()
     finally:
         conn.close()
+
+
+async def _write(database: Path, sql: str, parameters: tuple[object, ...] = ()) -> None:
+    """Commit one statement from a worker thread, as another process would, without blocking the event loop."""
+
+    def write() -> None:
+        conn = sqlite3.connect(database)
+        with conn:
+            conn.execute(sql, parameters)
+        conn.close()
+
+    await anyio.to_thread.run_sync(write)
 
 
 def _recording_tracer() -> tuple[Tracer, InMemorySpanExporter]:
@@ -187,7 +204,7 @@ _QUERIES = (
 
 class TestFullTextIndex:
     async def test_index_answers_match_the_scan(self, tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
-        """Every query, scope, `run_id`, and context width answers exactly as the scan does.
+        """Every query, scope, `run_id`, context width, and scan cut answers exactly as the scan does.
 
         The queries include FTS5 query syntax, which must be searched as text, not interpreted.
         """
@@ -206,13 +223,13 @@ class TestFullTextIndex:
         ]
         with caplog.at_level(logging.WARNING, logger=_LOGGER):
             for scope, conversation_id, run_id in cases:
-                for context_lines in (0, 2):
-                    scanned = _toolset(memory, scope=scope, context_lines=context_lines)
-                    indexed = _toolset(sqlite, scope=scope, context_lines=context_lines)
+                for context_lines, limit in ((0, 2_000), (2, 2_000), (2, 3)):
+                    scanned = _toolset(memory, scope=scope, context_lines=context_lines, max_scanned_messages=limit)
+                    indexed = _toolset(sqlite, scope=scope, context_lines=context_lines, max_scanned_messages=limit)
                     for query in _QUERIES:
                         expected = await _search(scanned, query, conversation_id=conversation_id, run_id=run_id)
                         actual = await _search(indexed, query, conversation_id=conversation_id, run_id=run_id)
-                        assert actual == expected, (scope, conversation_id, run_id, context_lines, query)
+                        assert actual == expected, (scope, conversation_id, run_id, context_lines, limit, query)
 
         assert caplog.records == []
         indexed_runs = _rows(tmp_path / 'sessions.db', 'SELECT run_id FROM conversation_search_runs ORDER BY run_id')
@@ -343,10 +360,7 @@ class TestFullTextIndex:
                 raced.append(True)
                 # The other process indexes the run between this search's check and its write.
                 await _search(_toolset(SqliteStepStore(database=database)), 'moose')
-                conn = sqlite3.connect(database)
-                with conn:
-                    conn.execute("UPDATE conversation_search_messages SET hash = 'written-first'")
-                conn.close()
+                await _write(database, "UPDATE conversation_search_messages SET hash = 'written-first'")
             return await original(source, run_id=run_id)
 
         monkeypatch.setattr(SnapshotHistorySource, 'run_history', run_history)
@@ -423,10 +437,7 @@ class TestFullTextIndex:
 
         async def run_history(source: SnapshotHistorySource, *, run_id: str) -> list[ModelMessage]:
             history = await original(source, run_id=run_id)
-            conn = sqlite3.connect(database)
-            with conn:
-                conn.execute('DELETE FROM runs WHERE run_id = ?', (run_id,))
-            conn.close()
+            await _write(database, 'DELETE FROM runs WHERE run_id = ?', (run_id,))
             return history
 
         monkeypatch.setattr(SnapshotHistorySource, 'run_history', run_history)
