@@ -23,6 +23,7 @@ from pydantic_ai.messages import (
     RunInstructionSource,
     ToolsetInstructionSource,
 )
+from pydantic_ai.models import ModelRequestParameters
 from pydantic_ai.tools import RunContext, ToolDefinition
 
 if TYPE_CHECKING:
@@ -256,6 +257,9 @@ def _excluded_fields(obj: object, *, is_framework: bool) -> frozenset[str]:
     if isinstance(obj, ToolDefinition) and obj.annotations is None:
         # Left out while unset, so keys stay what they were before the field was added.
         excluded_fields |= {'annotations'}
+    if isinstance(obj, ModelRequestParameters) and obj.ephemeral_turn is None:
+        # Left out while unset, so keys stay what they were before the field was added.
+        excluded_fields |= {'ephemeral_turn'}
     return excluded_fields
 
 

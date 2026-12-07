@@ -542,7 +542,7 @@ class ModelRequestParameters:
     without changing it.
     """
 
-    ephemeral_turn: EphemeralTurn | None = None
+    ephemeral_turn: Annotated[EphemeralTurn | None, Field(exclude_if=lambda turn: turn is None)] = None
     """The [`run_ephemeral`][pydantic_ai.agent.AbstractAgent.run_ephemeral] side turn this request belongs to, if any.
 
     Also set, with `nested=True`, on the requests of runs nested inside it. Models refuse provider-side conversation
