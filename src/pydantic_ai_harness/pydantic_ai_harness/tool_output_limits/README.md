@@ -480,6 +480,11 @@ endpoints reject non-streaming requests and others reject streaming ones. The ha
 the summary run's own `RunContext` and event stream; the outer `Agent.run(...)` handler is not
 inherited and never sees the summary token deltas.
 
+The parent agent's `StreamGuardrail` does not screen summary events. Buffer summary output
+and apply your application's screening and redaction policy before forwarding it to clients.
+Keep the handler's `RunContext` private because it can contain sensitive tool data. Use
+`drain_summary_events` if you only need the streaming transport.
+
 ## Edge cases
 
 - Raw `bytes` returns spill verbatim and are never stringify-truncated; `Truncate` / `Summarize`
