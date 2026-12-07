@@ -293,7 +293,11 @@ async def test_the_turn_start_refresh_validates_the_saved_setting(folder: Path, 
     declaration = next(plugin for plugin in DEFAULT_PLUGINS if plugin.id == 'sandbox')
     try:
         await plugins.load_all()
-        for saved, expected in (({'bubblewrap': 'true'}, True), ({'bubblewrap': 'maybe'}, False)):
+        for saved, expected in (
+            ({'bubblewrap': 'maybe'}, False),
+            ({'bubblewrap': 'true'}, True),
+            ({'bubblewrap': 'maybe'}, True),
+        ):
             store.save_plugin(declaration.model_copy(update={'settings': saved}))
             await loaded_entry(plugins).dispatch(TurnStart(text='go'))
             assert loaded_plugin(plugins).bubblewrap() is expected

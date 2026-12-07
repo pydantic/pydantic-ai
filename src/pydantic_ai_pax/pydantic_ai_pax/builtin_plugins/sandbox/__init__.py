@@ -27,7 +27,6 @@ from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from time import monotonic
-from typing import Self
 
 import anyio
 import anyio.lowlevel
@@ -340,10 +339,8 @@ class SandboxPlugin(Plugin[SandboxSettings]):
     `/sandbox bubblewrap` wraps this folder's commands in bubblewrap instead, keeping every conversation in place.
     """
 
-    @classmethod
-    def from_host(cls, host: PluginHost[None]) -> Self:
-        # Tagged, so a build without bubblewrap uses the default instead of failing to load `sandbox`.
-        return cls(host, host.settings(SandboxSettings, requires={'bubblewrap': [BUBBLEWRAP_FEATURE]}))
+    # Tagged, so a build without bubblewrap uses the default instead of failing to load `sandbox`.
+    requires = {'bubblewrap': [BUBBLEWRAP_FEATURE]}
 
     def __init__(self, host: PluginHost[None], settings: SandboxSettings) -> None:
         super().__init__(host, settings)
@@ -447,7 +444,9 @@ class SandboxPlugin(Plugin[SandboxSettings]):
     async def on_turn_start(self, event: TurnStart) -> None:
         del event
         if (database := self.host.settings_database) is not None:
-            self._bubblewrap_on = await to_thread.run_sync(_saved_bubblewrap, database, self.host.name)
+            self._bubblewrap_on = await to_thread.run_sync(
+                _saved_bubblewrap, database, self.host.name, self._bubblewrap_on
+            )
         self._mint_in_background(reached_only=False)
 
     def render(self, event: AgentStreamEvent) -> RenderableType | None:
@@ -669,12 +668,13 @@ class SandboxPlugin(Plugin[SandboxSettings]):
 BUBBLEWRAP_OFF = '/sandbox bubblewrap off turns it off.'
 
 
-def _saved_bubblewrap(database: Path, name: str) -> bool:
+def _saved_bubblewrap(database: Path, name: str, current: bool) -> bool:
+    """The saved `bubblewrap`, validated as at load; `current` while the saved settings are invalid."""
     saved = next((plugin for plugin in SettingsStore(database).plugins() if plugin.id == name), None)
     try:
         return saved is not None and SandboxSettings.model_validate(saved.settings).bubblewrap
     except ValidationError:
-        return False
+        return current
 
 
 _SET_BY_CLAI = frozenset({'GH_TOKEN', *SANDBOX_ENV})
