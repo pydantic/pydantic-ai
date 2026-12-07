@@ -1020,7 +1020,7 @@ def _parse_json_or_str(raw: str | None) -> Any:
         return None
     try:
         return json.loads(raw)
-    except ValueError:
+    except (ValueError, RecursionError):
         return raw
 
 
@@ -1044,7 +1044,7 @@ class FishAudioAgentsRealtimeModel(RealtimeModel):
 
     agent_id: str
     _: KW_ONLY
-    settings: RealtimeModelSettings | None = None
+    settings: RealtimeModelSettings | None = field(default=None, repr=False)
     unsupported_settings = frozenset({'max_tokens', 'parallel_tool_calls', 'input_transcription_model', 'reconnect'})
     _provider: FishAudioProvider = field(init=False, repr=False)
 
@@ -1071,13 +1071,18 @@ class FishAudioAgentsRealtimeModel(RealtimeModel):
         self._provider = provider
 
     @staticmethod
-    def _validate_agent_id(agent_id: str) -> None:
+    def _is_safe_path_segment(value: str) -> bool:
+        """Return whether `value` is a single safe URL path segment."""
+        return (
+            bool(value)
+            and value not in ('.', '..')
+            and not any(ch in _AGENT_ID_FORBIDDEN_CHARS or ch.isspace() for ch in value)
+        )
+
+    @classmethod
+    def _validate_agent_id(cls, agent_id: str) -> None:
         """Ensure `agent_id` is a single safe URL path segment before interpolating it into REST URLs."""
-        if (
-            not agent_id
-            or agent_id in ('.', '..')
-            or any(ch in _AGENT_ID_FORBIDDEN_CHARS or ch.isspace() for ch in agent_id)
-        ):
+        if not cls._is_safe_path_segment(agent_id):
             raise UserError(f'Invalid Fish Audio `agent_id` {agent_id!r}: expected a non-empty single path segment.')
 
     @property
@@ -1293,6 +1298,11 @@ class FishAudioAgentsRealtimeModel(RealtimeModel):
                 model_name=self.agent_id,
                 message='Fish Audio Agents session response did not match the expected schema.',
             ) from None
+        if not self._is_safe_path_segment(session.session_id):
+            raise RealtimeError(
+                model_name=self.agent_id,
+                message='Fish Audio Agents session response returned an invalid `session_id`.',
+            )
         if session.transport != 'livekit':
             raise RealtimeError(
                 model_name=self.agent_id,
@@ -1666,6 +1676,7 @@ class FishAudioAgentsRealtimeConnection(RealtimeConnection):
         self._native_part_index = 0
         self._response_open = False
         self._calls_open = False
+        self._calls_batch_deadline: float | None = None
         self._turn_interrupted = False
         self._agent_state: str | None = None
         self._active_agent_segments: set[str] = set()
@@ -1819,14 +1830,14 @@ class FishAudioAgentsRealtimeConnection(RealtimeConnection):
                 await _utils.cancel_and_drain(read)
 
     def _next_timeout(self) -> float | None:
-        if self._calls_open and not self._response_open:
-            return _TOOL_CALL_BATCH_WINDOW
+        if self._calls_batch_deadline is not None:
+            return max(0.0, self._calls_batch_deadline - asyncio.get_running_loop().time())
         if self._transcript_tail_deadline is not None:
             return max(0.0, self._transcript_tail_deadline - asyncio.get_running_loop().time())
         return None
 
     def _on_timeout(self) -> list[RealtimeCodecEvent]:
-        if self._calls_open and not self._response_open:
+        if self._calls_batch_deadline is not None:
             return self._end_calls()
         self._transcript_tail_deadline = None
         self._active_agent_segments.clear()
@@ -1870,7 +1881,7 @@ class FishAudioAgentsRealtimeConnection(RealtimeConnection):
         try:
             data = _loads_obj(event.payload)
             parsed = self._parse_agent_event(data)
-        except (UnicodeDecodeError, ValueError) as e:
+        except (UnicodeDecodeError, ValueError, RecursionError) as e:
             # Frame validation failed BEFORE any turn/lifecycle state was mutated.
             error_event = RealtimeSessionErrorEvent(
                 message=f'Failed to parse {_PROVIDER_LABEL} event: {e}', recoverable=True
@@ -1951,6 +1962,8 @@ class FishAudioAgentsRealtimeConnection(RealtimeConnection):
             self._fire_and_forget_tool_call_ids.add(call.call_id)
         args = call.params if isinstance(call.params, str) else to_json(call.params or {}).decode()
         self._calls_open = True
+        if not self._response_open and self._calls_batch_deadline is None:
+            self._calls_batch_deadline = asyncio.get_running_loop().time() + _TOOL_CALL_BATCH_WINDOW
         return [ToolCall(tool_call_id=call.call_id, tool_name=call.tool_name, args=args, response_usage_follows=True)]
 
     @staticmethod
@@ -2167,10 +2180,12 @@ class FishAudioAgentsRealtimeConnection(RealtimeConnection):
         if self._calls_open and not interrupted:
             return self._end_calls()
         self._calls_open = False
+        self._calls_batch_deadline = None
         return self._finalize_response(interrupted=interrupted, provider_details=provider_details)
 
     def _end_calls(self) -> list[RealtimeCodecEvent]:
         self._calls_open = False
+        self._calls_batch_deadline = None
         self._response_open = False
         self._turn_interrupted = False
         self._transcript_tail_deadline = None
@@ -2181,6 +2196,7 @@ class FishAudioAgentsRealtimeConnection(RealtimeConnection):
         self, *, interrupted: bool, provider_details: dict[str, Any] | None = None
     ) -> list[RealtimeCodecEvent]:
         self._turn_interrupted = False
+        self._calls_batch_deadline = None
         self._transcript_tail_deadline = None
         if not self._response_open:
             return []
@@ -2194,6 +2210,7 @@ class FishAudioAgentsRealtimeConnection(RealtimeConnection):
     def _reset_turn_state(self) -> None:
         self._response_open = False
         self._calls_open = False
+        self._calls_batch_deadline = None
         self._turn_interrupted = False
         self._transcript_tail_deadline = None
         self._active_agent_segments.clear()

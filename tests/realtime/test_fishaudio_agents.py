@@ -32,6 +32,7 @@ from pydantic_ai.messages import (
     AudioUrl,
     BinaryAudio,
     CachePoint,
+    FunctionToolResultEvent,
     ModelResponse,
     NativeToolCallPart,
     NativeToolReturnPart,
@@ -2865,25 +2866,26 @@ async def test_client_tool_call_mid_filler_keeps_speech_part_and_waits_for_post_
             )
         )
         transport.push(_AgentStateEvent(state='thinking'))
-        # Agent speaks the actual weather answer after thinking, then returns to `listening`.
-        transport.push(_AgentStateEvent(state='speaking'))
-        transport.push(_AudioChunkEvent(data=PCM_CHUNK))
-        transport.push(
-            _TranscriptionEvent(
-                participant_identity='agent_1',
-                segment_id='seg_answer',
-                text='Sunny and 22C in Tokyo.',
-                is_final=True,
-                is_delta=False,
-                stream_started=True,
-                stream_closed=True,
-            )
-        )
-        transport.push(_AgentStateEvent(state='listening'))
-        transport.push_agent_event({'type': 'session.ended', 'reason': 'agent_hangup'})
 
         async for event in session:
-            if isinstance(event, RealtimeTurnCompleteEvent):
+            if isinstance(event, FunctionToolResultEvent):
+                # Agent speaks the actual weather answer only after receiving the tool result.
+                transport.push(_AgentStateEvent(state='speaking'))
+                transport.push(_AudioChunkEvent(data=PCM_CHUNK))
+                transport.push(
+                    _TranscriptionEvent(
+                        participant_identity='agent_1',
+                        segment_id='seg_answer',
+                        text='Sunny and 22C in Tokyo.',
+                        is_final=True,
+                        is_delta=False,
+                        stream_started=True,
+                        stream_closed=True,
+                    )
+                )
+                transport.push(_AgentStateEvent(state='listening'))
+                transport.push_agent_event({'type': 'session.ended', 'reason': 'agent_hangup'})
+            elif isinstance(event, RealtimeTurnCompleteEvent):
                 turn_completes += 1
 
         messages = session.all_messages()
@@ -2951,3 +2953,92 @@ async def test_failed_or_cancelled_livekit_join_ends_pending_session() -> None:
     with pytest.raises(RealtimeError, match='join boom'):
         async with agent.realtime(model_flaky).session():
             pass  # pragma: no cover
+
+
+async def test_tool_call_batch_deadline_expires_despite_idle_silence_frames(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Continuous dropped silence audio frames while thinking must not indefinitely reset the tool batch window."""
+    now = 200.0
+    loop = asyncio.get_running_loop()
+    monkeypatch.setattr(loop, 'time', lambda: now)
+    monkeypatch.setattr(rt_fish, '_TOOL_CALL_BATCH_WINDOW', 0.05)
+
+    transport = FakeLiveKitTransport()
+    conn = FishAudioAgentsRealtimeConnection(transport, session_id='sess_batch_silence')
+    orig_next = transport.next_event
+
+    async def _clocked_next() -> _TransportEvent:
+        nonlocal now
+        ev = await orig_next()
+        if isinstance(ev, _AudioChunkEvent):
+            now += 0.03
+        return ev
+
+    transport.next_event = _clocked_next
+    transport.push(_AgentStateEvent(state='thinking'))
+    transport.push_agent_event(
+        {'type': 'client_tool.call', 'callId': 'c_silent', 'toolName': 'ping', 'params': {}, 'expectsResponse': True}
+    )
+    # Two 30 ms ticks of idle silence push elapsed time past the 50 ms batch deadline.
+    transport.push(_AudioChunkEvent(data=b'\x00' * 480))
+    transport.push(_AudioChunkEvent(data=b'\x00' * 480))
+    transport.push_agent_event({'type': 'session.ended', 'reason': 'user_hangup'})
+
+    flat = [ev for frame in [f async for f in conn.frames()] for ev in frame]
+    usage_idx = next(i for i, ev in enumerate(flat) if isinstance(ev, rt_fish.SessionUsage))
+    call_idx = next(i for i, ev in enumerate(flat) if isinstance(ev, rt_fish.ToolCall))
+    assert call_idx < usage_idx
+
+
+async def test_deeply_nested_json_recursion_error_is_recoverable(monkeypatch: pytest.MonkeyPatch) -> None:
+    """`RecursionError` from deeply nested JSON (e.g. CPython 3.11–3.14 `json.loads`) is handled cleanly."""
+    real_loads = rt_fish.json.loads
+
+    def _fail_nested(raw: str, *args: Any, **kwargs: Any) -> Any:
+        if raw.startswith('[[['):
+            raise RecursionError('maximum recursion depth exceeded')
+        return real_loads(raw, *args, **kwargs)
+
+    monkeypatch.setattr(rt_fish.json, 'loads', _fail_nested)
+    assert rt_fish._parse_json_or_str('[[[1]]]') == '[[[1]]]'  # pyright: ignore[reportPrivateUsage]
+
+    transport = FakeLiveKitTransport()
+    conn = FishAudioAgentsRealtimeConnection(transport, session_id='sess_deep')
+    transport.push(_DataEvent(topic='agent-event', payload=b'[[[1]]]'))
+    transport.push_agent_event({'type': 'session.ended', 'reason': 'user_hangup'})
+    flat = [ev for frame in [f async for f in conn.frames()] for ev in frame]
+    assert any(
+        isinstance(ev, RealtimeSessionErrorEvent) and ev.recoverable and 'Failed to parse' in ev.message for ev in flat
+    )
+
+
+async def test_unsafe_session_id_in_response_rejected() -> None:
+    """Session responses with path/query delimiters in `session_id` fail fast before any cleanup POST."""
+    rest_bad_id = FakeFishRest(
+        session_response={
+            'session_id': '../evil?x=1',
+            'transport': 'livekit',
+            'livekit_url': 'wss://livekit.fish.test',
+            'token': 'jwt_tok',
+        }
+    )
+    model = FishAudioAgentsRealtimeModel(
+        AGENT_ID,
+        provider=FishAudioProvider(api_key='fish_test_key', http_client=rest_bad_id.make_client()),
+        settings=FishAudioAgentsRealtimeModelSettings(fishaudio_agents_tool_sync='off'),
+    )
+    agent = Agent()
+    with pytest.raises(RealtimeError, match='invalid `session_id`'):
+        async with agent.realtime(model).session():
+            pass  # pragma: no cover
+
+
+def test_model_repr_excludes_settings() -> None:
+    """`repr(model)` omits `settings` so fallback API keys and secrets are never logged via repr."""
+    model = FishAudioAgentsRealtimeModel(
+        AGENT_ID,
+        provider=FishAudioProvider(api_key='fish_test_key'),
+        settings=FishAudioAgentsRealtimeModelSettings(
+            fishaudio_agents_llm_fallback={'primary': {'api_key': 'sk-secret-fallback-key'}},
+        ),
+    )
+    assert 'sk-secret-fallback-key' not in repr(model)
