@@ -30,7 +30,7 @@ from typing import Any
 import anyio
 import pytest
 
-from pydantic_ai import Agent, AgentStreamEvent, RunContext, ToolDefinition
+from pydantic_ai import Agent, AgentStreamEvent, RunContext, ToolDefinition, UserError
 from pydantic_ai.capabilities import AbstractCapability, LocalWorkspace, ValidatedToolArgs, durable_operation
 from pydantic_ai.messages import CapabilityEvent, ModelMessage, ModelRequest, ModelResponse, TextPart, ToolCallPart
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
@@ -45,7 +45,7 @@ from pydantic_ai_harness.shell import Shell
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 
 from ..append_only import skip_unless_installed
-from ..capability_cases import DURABLE_DBOS, DURABLE_TEMPORAL, ID_LESS_TOOLSETS
+from ..capability_cases import DURABLE_DBOS, DURABLE_TEMPORAL
 from ._contracts import CASES, assert_holds, contract_cases
 from ._durable_cases import build_case, counting_requests, installed, journal_breaks, one_call_per_response
 
@@ -85,22 +85,41 @@ def _call_tools(*calls: tuple[str, dict[str, Any]]) -> FunctionModel:
     return FunctionModel(respond)
 
 
-def _case_agent(name: str) -> Agent[None, str]:
+def _case_agent(name: str) -> Agent[None, str] | str:
     calls = CASES[name].calls
     assert calls is not None
     directory = Path(tempfile.mkdtemp(prefix=f'harness_durable_tool_io_{name}_'))
+    capabilities = build_case(name, directory)
+    durability = DBOSDurability[None]()
+    if any(cap.durable_unsupported_reason(durability.engine_spec) is not None for cap in capabilities):
+        with pytest.raises(UserError, match='does not support durable execution') as exc_info:
+            Agent(
+                one_call_per_response(calls.made, calls.model_profile),
+                name=f'{name}_agent',
+                deps_type=type(None),
+                capabilities=[*capabilities, durability],
+            )
+        return str(exc_info.value)
     return Agent(
         one_call_per_response(calls.made, calls.model_profile),
         name=f'{name}_agent',
         deps_type=type(None),
-        capabilities=[*build_case(name, directory), DBOSDurability[None]()],
+        capabilities=[*capabilities, durability],
     )
 
 
-_AGENTS: dict[str, Agent[None, str]] = {
-    name: _case_agent(name) for name, case in CASES.items() if DURABLE_DBOS.applies(name, case) and installed(name)
-}
+_AGENTS: dict[str, Agent[None, str]] = {}
 """The agent that makes each case's calls, for every case `DURABLE_DBOS` applies to whose dependency is installed."""
+_BUILD_ERRORS: dict[str, str] = {}
+"""Verified durable-unsupported refusals recorded per case so `assert_holds` checks `DURABLE_DBOS.exempt`."""
+for _name, _case in CASES.items():
+    if not (DURABLE_DBOS.applies(_name, _case) and installed(_name)):
+        continue
+    _built = _case_agent(_name)
+    if isinstance(_built, str):
+        _BUILD_ERRORS[_name] = _built
+    else:
+        _AGENTS[_name] = _built
 
 
 def _workflow(agent: Agent[None, str]) -> Callable[[], Awaitable[str]]:
@@ -124,6 +143,9 @@ async def test_dbos_recovery_does_not_repeat_tool_requests(
     name: str, dbos: DBOS, count_requests: Callable[[], Counter[str]]
 ) -> None:
     skip_unless_installed(name, CASES[name].requires)
+    if name in _BUILD_ERRORS:
+        assert_holds(DURABLE_DBOS, name, [f'agent construction refused: {_BUILD_ERRORS[name]}'])
+        return
     calls = CASES[name].calls
     assert calls is not None
     workflow_id = str(uuid.uuid4())
@@ -342,19 +364,26 @@ async def test_dbos_recovery_replays_plan_tool_events_in_recorded_order(
 
 @pytest.mark.parametrize(
     'name',
-    [
-        name
-        for name, case in sorted(CASES.items())
-        if DURABLE_TEMPORAL.applies(name, case) and name not in ID_LESS_TOOLSETS
-    ],
+    [name for name, case in sorted(CASES.items()) if DURABLE_TEMPORAL.applies(name, case)],
 )
 def test_prefect_wraps_every_toolset_temporal_does(name: str, tmp_path: Path) -> None:
     """Prefect, like Temporal, runs each function tool in its own unit, named after the toolset's `id`, so it refuses
     the same id-less toolsets."""
     skip_unless_installed(name, CASES[name].requires)
+    capabilities = build_case(name, tmp_path)
+    prefect = PrefectDurability[None]()
+    if any(cap.durable_unsupported_reason(prefect.engine_spec) is not None for cap in capabilities):
+        with pytest.raises(UserError, match='does not support durable execution'):
+            Agent(
+                _call_tools(),
+                name=f'wrapped_{uuid.uuid4().hex}',
+                deps_type=type(None),
+                capabilities=[*capabilities, prefect],
+            )
+        return
     Agent(
         _call_tools(),
         name=f'wrapped_{uuid.uuid4().hex}',
         deps_type=type(None),
-        capabilities=[*build_case(name, tmp_path), PrefectDurability[None]()],
+        capabilities=[*capabilities, prefect],
     )

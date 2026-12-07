@@ -29,7 +29,7 @@ flowchart TB
 
 ## The problem
 
-A loop that calls a model until a condition it never reaches keeps calling until something stops it. Pydantic AI's `UsageLimits` caps tokens, requests and cost for a single `run()`. It does not cover a period longer than one run, a per-tenant share of an allowance, or a counter shared by several workers: with a daily ceiling spread across a queue, each worker sees only its own spend.
+A loop that calls a model until a condition it never reaches keeps calling until something stops it. Pydantic AI's `UsageLimits` caps tokens, requests and cost for a `run()`, counting on from the usage the run carries in with `conversation=` or `usage=`. It does not cover a time period such as a day, a per-tenant share of an allowance, or a counter shared by several workers: with a daily ceiling spread across a queue, each worker sees only its own spend.
 
 Provider usage APIs are polled and report requests only after they are made. That is enough to reconcile a bill, not to refuse a runaway loop's next request.
 
@@ -394,7 +394,7 @@ async def start_if_funded(
 
 Prefer it to `any(s.exhausted for s in await limits.status(...))`: `status` omits budgets it cannot resolve, so with every budget scoped and no `scope` given, `any()` returns `False` having checked nothing, while `exhausted` raises `UserError` naming the budgets that need a `scope` or a run context. It reserves nothing; the durable operations then account for the workflow's model responses.
 
-For a ceiling on one run only, Pydantic AI's own [`UsageLimits`](https://pydantic.dev/docs/ai/core-concepts/agent/#usage-limits) works in-process with no store, and adds input-token limits (cumulative and per request) that `SpendLimits` lacks. Use `Budget(tokens=..., window='run')` when the same configuration also needs a longer window, a tenant scope, or a counter shared between processes.
+For a ceiling on one run, or on a whole conversation carried with `conversation=`, Pydantic AI's own [`UsageLimits`](https://pydantic.dev/docs/ai/core-concepts/agent/#usage-limits) works in-process with no store, and adds input-token limits (cumulative and per request) that `SpendLimits` lacks. `Budget(window='run')` instead counts only what each run adds, even when the run continues a conversation. Use `Budget(tokens=..., window='run')` when the same configuration also needs a longer window, a tenant scope, or a counter shared between processes.
 
 ## Tracing
 

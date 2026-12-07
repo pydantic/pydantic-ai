@@ -58,6 +58,7 @@ from pydantic_ai_pax.cli.self_update import (
 )
 from pydantic_ai_pax.commands import set_completions
 from pydantic_ai_pax.config import Settings, UpdateChannel
+from pydantic_ai_pax.config.builtins import MINIMAL_PLUGINS
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import InstallProgress
@@ -255,9 +256,12 @@ def test_latest_reads_pypi_and_the_bleeding_release(monkeypatch: pytest.MonkeyPa
 
 def test_bleeding_url() -> None:
     assert bleeding_url(environ={}) == BLEEDING_URL
-    assert bleeding_url(environ={'CLAI_BLEEDING_URL': ''}) == BLEEDING_URL
+    assert bleeding_url(environ={'PAX_BLEEDING_URL': '', 'CLAI_BLEEDING_URL': ''}) == BLEEDING_URL
     fork = 'https://github.com/me/pydantic-ai/releases/download/clai2-bleeding'
+    pax_fork = 'https://github.com/me/pydantic-ai/releases/download/pax-bleeding'
     assert bleeding_url(environ={'CLAI_BLEEDING_URL': f'{fork}/'}) == fork
+    assert bleeding_url(environ={'PAX_BLEEDING_URL': '', 'CLAI_BLEEDING_URL': f'{fork}/'}) == fork
+    assert bleeding_url(environ={'PAX_BLEEDING_URL': f'{pax_fork}/', 'CLAI_BLEEDING_URL': f'{fork}/'}) == pax_fork
 
 
 def test_latest_reports_failures() -> None:
@@ -765,9 +769,9 @@ def test_install_after_exit_starts_windows_powershell() -> None:
         '-ExecutionPolicy',
         'Bypass',
         '-Command',
-        '$s = $env:CLAI_UPDATE_SCRIPT; Remove-Item Env:CLAI_UPDATE_SCRIPT; & ([ScriptBlock]::Create($s))',
+        '$s = $env:PAX_UPDATE_SCRIPT; Remove-Item Env:PAX_UPDATE_SCRIPT; & ([ScriptBlock]::Create($s))',
     ]
-    assert env == {'SystemRoot': r'D:\Win', 'CLAI_UPDATE_SCRIPT': 'Write-Host é'}
+    assert env == {'SystemRoot': r'D:\Win', 'PAX_UPDATE_SCRIPT': 'Write-Host é'}
     install_after_exit('', environ={}, start=start)
     assert started[1][0][0] == r'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe'
 
@@ -1240,7 +1244,15 @@ async def test_update_after_another_process_replaced_the_install_imports_nothing
 
 def _args(**options: object) -> argparse.Namespace:
     defaults: dict[str, object] = dict(
-        agent=None, model=None, request_limit=None, database=None, web=False, port=None, token_file=None, plugin=[]
+        agent=None,
+        model=None,
+        request_limit=None,
+        database=None,
+        web=False,
+        port=None,
+        token_file=None,
+        minimal=False,
+        plugin=[],
     )
     return argparse.Namespace(**(defaults | options))
 
@@ -1284,6 +1296,22 @@ def test_relaunch_argv(tmp_path: Path) -> None:
         '--resume',
         'abc',
     ]
+    # A `--minimal` launch keeps its plugin restriction, in the terminal and with `--web`.
+    assert relaunch_argv(_args(minimal=True), executable='/b/pax', session_id='s') == [
+        '/b/pax',
+        '--minimal',
+        '--resume',
+        's',
+    ]
+    assert relaunch_argv(_args(minimal=True, web=True), executable='/b/pax', session_id=None) == [
+        '/b/pax',
+        '--web',
+        '--minimal',
+    ]
+    # With `-x`, `--minimal` comes first and the launch's plugins after it, as the new build parses them.
+    assert relaunch_argv(
+        _args(minimal=True, plugin=['scanner']), executable='/b/pax', session_id='s', launch_plugins=['scanner']
+    ) == ['/b/pax', '--minimal', '--plugin', 'scanner', '--resume', 's']
     # The launch's `-x` plugins still loaded restart too; one dropped since launch (`gone`) stays off.
     plugins = _args(plugin=['sandbox', 'gone', 'mcp'])
     assert relaunch_argv(plugins, executable='/b/pax', session_id='s', launch_plugins=['sandbox', 'mcp']) == [
@@ -1315,7 +1343,45 @@ def test_cli_execs_the_new_build(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     assert execs == [
         ('/b/pax', ['/b/pax', '--model', 'test', '--database', str(tmp_path / 'config.db'), '--resume', 'new'])
     ]
+    assert 'PAX_RELAUNCH_WEB' not in os.environ, 'no web UI to hand over'
     assert 'CLAI_RELAUNCH_WEB' not in os.environ, 'no web UI to hand over'
+
+
+def test_cli_execs_the_new_build_with_resolved_agent_spec(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A relative `--agent` spec path is resolved at launch so `/update` finds it from a `--worktree` checkout."""
+    spec = tmp_path / 'agent.yml'
+    spec.write_text('model: test\n', encoding='utf-8')
+    other = tmp_path / 'worktree'
+    other.mkdir()
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr('sys.argv', ['pax', '--database', 'config.db', '--agent', 'agent.yml'])
+
+    async def chat(*args: object, **kwargs: object) -> None:
+        monkeypatch.chdir(other)
+        raise Relaunch(executable='/b/pax', session_id='new')
+
+    execs: list[tuple[str, list[str]]] = []
+    monkeypatch.setattr(app, 'chat', chat)
+
+    def execv(path: str, argv: list[str]) -> None:
+        execs.append((path, argv))
+
+    monkeypatch.setattr(os, 'execv', execv)
+    cli_module.run()
+    assert execs == [
+        (
+            '/b/pax',
+            [
+                '/b/pax',
+                '--agent',
+                str(spec.resolve()),
+                '--database',
+                str((tmp_path / 'config.db').resolve()),
+                '--resume',
+                'new',
+            ],
+        )
+    ]
 
 
 WEB_TOKEN = 'k' * 43
@@ -1341,7 +1407,7 @@ def test_cli_hands_the_web_ui_to_the_new_build(tmp_path: Path, monkeypatch: pyte
 
     monkeypatch.setattr('pydantic_ai_pax.cli.web.run_web', run_web)
     monkeypatch.setattr(os, 'execv', execv)
-    monkeypatch.setenv('CLAI_RELAUNCH_WEB', f'4321 {WEB_TOKEN}')
+    monkeypatch.setenv('PAX_RELAUNCH_WEB', f'4321 {WEB_TOKEN}')
     cli_module.run()
     [call] = calls
     assert (call['port'], call['token'], call['restart']) == (0, WEB_TOKEN, WebHandoff(port=4321, token=WEB_TOKEN))
@@ -1360,6 +1426,7 @@ def test_cli_hands_the_web_ui_to_the_new_build(tmp_path: Path, monkeypatch: pyte
         's',
     ]
     assert WEB_TOKEN not in ' '.join(argv)
+    assert 'PAX_RELAUNCH_WEB' not in os.environ
     assert os.environ['CLAI_RELAUNCH_WEB'] == f'4321 {WEB_TOKEN}'
 
 
@@ -1399,6 +1466,52 @@ def test_update_restarts_with_the_plugins_still_launched(tmp_path: Path, monkeyp
     assert execs == [['/tools/pax', '--plugin', 'second', '--database', str(tmp_path / 'config.db')]]
 
 
+def test_update_keeps_what_a_minimal_launch_let_in(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A plugin enabled during a `--minimal` launch stays loaded after `/update`, as after `/reload`."""
+    updates, _ = _updates(['main'])
+
+    def build(*, channel: Callable[[], UpdateChannel], current: Installed) -> Updates:
+        return updates
+
+    monkeypatch.setattr(session_runtime, 'Updates', build)
+    inputs(monkeypatch, ['/plugins enable first', '/update now', '/exit'])
+    real_chat = app.chat
+    seen: list[object] = []
+
+    async def chat(*args: object, store: SettingsStore, only_plugins: frozenset[str] | None, **kwargs: object) -> None:
+        seen.append(only_plugins)
+        if len(seen) > 1:
+            return
+        await real_chat(
+            Agent(TestModel()),
+            deps=None,
+            settings=Settings(model='test', update_channel='main'),
+            console=Console(file=StringIO(), width=200),
+            store=store,
+            # `--minimal` names plugins every launch declares; stubs stand in for them.
+            builtin_plugins=[PROBE.model_copy(update={'id': name}) for name in ('first', 'second', *MINIMAL_PLUGINS)],
+            only_plugins=only_plugins,
+        )
+
+    execs: list[list[str]] = []
+
+    def execv(path: str, argv: list[str]) -> None:
+        execs.append(argv)
+
+    monkeypatch.setattr(app, 'chat', chat)
+    monkeypatch.setattr(os, 'execv', execv)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv('CLAI_RELAUNCH_ONLY', '')  # So the variable the CLI sets is unset again after the test.
+    monkeypatch.setattr('sys.argv', ['pax', '--database', 'config.db', '--minimal'])
+    cli_module.run()
+    assert execs == [['/tools/pax', '--minimal', '--database', str(tmp_path / 'config.db')]]
+    assert os.environ['CLAI_RELAUNCH_ONLY'] == '\n'.join(sorted({*MINIMAL_PLUGINS, 'first'}))
+    # The new build's `--minimal` launch lets `first` in again, and leaves the variable out of the environment.
+    cli_module.run()
+    assert seen == [MINIMAL_PLUGINS, {*MINIMAL_PLUGINS, 'first'}]
+    assert 'CLAI_RELAUNCH_ONLY' not in os.environ
+
+
 @pytest.mark.parametrize(
     ('value', 'handoff'),
     [
@@ -1424,6 +1537,24 @@ def test_a_terminal_session_serves_the_handed_over_web_ui(
     monkeypatch.setattr(app, 'chat', chat)
     cli_module.run()
     assert calls[0]['web'] == handoff
+
+
+def test_relaunch_web_prefers_pax_over_legacy_clai_and_pops_both(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr('sys.argv', ['pax', '--database', str(tmp_path / 'c.db'), '-m', 'test'])
+    monkeypatch.setenv('PAX_RELAUNCH_WEB', f'5555 {WEB_TOKEN}')
+    monkeypatch.setenv('CLAI_RELAUNCH_WEB', f'4321 {WEB_TOKEN}')
+    calls: list[dict[str, object]] = []
+
+    async def chat(*args: object, **kwargs: object) -> None:
+        calls.append(kwargs)
+        assert 'PAX_RELAUNCH_WEB' not in os.environ
+        assert 'CLAI_RELAUNCH_WEB' not in os.environ
+
+    monkeypatch.setattr(app, 'chat', chat)
+    cli_module.run()
+    assert calls[0]['web'] == WebHandoff(port=5555, token=WEB_TOKEN)
 
 
 async def test_shell_exits_after_an_install(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

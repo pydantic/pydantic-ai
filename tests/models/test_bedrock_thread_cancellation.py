@@ -11,6 +11,7 @@ botocore's own retry loop decides what to send after the request was given up on
 
 from __future__ import annotations
 
+import asyncio
 import socket
 import threading
 import time
@@ -42,6 +43,7 @@ with try_import() as imports_successful:
     from botocore.hooks import HierarchicalEmitter
     from mypy_boto3_bedrock_runtime import BedrockRuntimeClient
 
+    from pydantic_ai.embeddings.bedrock import BedrockEmbeddingModel
     from pydantic_ai.models.bedrock import BedrockConverseModel
     from pydantic_ai.providers.bedrock import BedrockProvider
 
@@ -246,7 +248,8 @@ class _StubEndpoint:
         self.release = threading.Event()
         self.finished = threading.Event()
         """Set once the botocore call returns or raises."""
-        # A `ConverseStream` response's event stream is closed unread, so the `Converse` body serves both operations.
+        # A `ConverseStream` response's event stream and an `InvokeModel` response's body are closed unread, so the
+        # `Converse` body serves every operation.
         self.success = _RawResponse(
             b'{"output": {"message": {"role": "assistant", "content": [{"text": "retried"}]}}, "stopReason": "end_turn",'
             b' "usage": {"inputTokens": 1, "outputTokens": 1, "totalTokens": 2}}'
@@ -281,6 +284,12 @@ class _StubEndpoint:
     @property
     def model(self) -> BedrockConverseModel:
         return BedrockConverseModel('us.amazon.nova-micro-v1:0', provider=BedrockProvider(bedrock_client=self.client))
+
+    @property
+    def embedding_model(self) -> BedrockEmbeddingModel:
+        return BedrockEmbeddingModel(
+            'amazon.titan-embed-text-v2:0', provider=BedrockProvider(bedrock_client=self.client)
+        )
 
 
 @pytest.fixture
@@ -346,3 +355,78 @@ async def test_abandonment_does_not_stop_another_clients_call(allow_model_reques
     endpoint.release.set()
     assert await anyio.to_thread.run_sync(endpoint.finished.wait, READINESS_WAIT_TIMEOUT)
     assert other.attempts == 2
+
+
+async def _release_once_settled(endpoint: _StubEndpoint, given_up: anyio.Event) -> None:
+    """Release the endpoint's first attempt once the event loop has acted on giving up on the request.
+
+    An `anyio` cancellation can't interrupt the wait for a thread that isn't given up on, so a request that still waits
+    on its thread then gets the attempt's outcome, and the test fails at once rather than hang until the attempt's wait
+    times out.
+    """
+    await given_up.wait()
+    await anyio.wait_all_tasks_blocked()
+    endpoint.release.set()
+
+
+@pytest.mark.parametrize('anyio_backend', ['asyncio'])
+async def test_embedding_past_an_asyncio_deadline_sends_no_further_attempt(
+    allow_model_requests: None, no_backoff: None, anyio_backend: str
+):
+    """An `embed` call whose `asyncio.timeout` or `asyncio.wait_for` deadline passes while an attempt is in flight
+    sends no retry once that attempt fails."""
+    endpoint = _StubEndpoint(failures=3)
+    with pytest.raises(TimeoutError):
+        async with asyncio.timeout(None) as deadline:
+
+            def expire() -> None:
+                deadline.reschedule(asyncio.get_running_loop().time())
+
+            endpoint.on_sent = expire
+            await endpoint.embedding_model.embed('hi', input_type='query')
+    endpoint.release.set()
+    assert await anyio.to_thread.run_sync(endpoint.finished.wait, READINESS_WAIT_TIMEOUT)
+    assert endpoint.attempts == 1
+
+
+async def test_embedding_past_an_anyio_deadline_ends_on_time(allow_model_requests: None, no_backoff: None):
+    """An `embed` call whose `anyio.fail_after` deadline passes while an attempt is in flight raises `TimeoutError`
+    without waiting for that attempt, and sends no retry once it fails.
+
+    An `anyio` deadline can't interrupt the wait for a thread that isn't given up on, so it would otherwise end only
+    once botocore's retries ran out, with their error rather than `TimeoutError`.
+    """
+    endpoint = _StubEndpoint(failures=3)
+    given_up = anyio.Event()
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(_release_once_settled, endpoint, given_up)
+        with pytest.raises(TimeoutError):
+            with anyio.fail_after(None) as deadline:
+
+                def expire() -> None:
+                    deadline.deadline = anyio.current_time()
+                    given_up.set()
+
+                endpoint.on_sent = expire
+                await endpoint.embedding_model.embed('hi', input_type='query')
+    assert await anyio.to_thread.run_sync(endpoint.finished.wait, READINESS_WAIT_TIMEOUT)
+    assert endpoint.attempts == 1
+
+
+async def test_embedding_response_after_abandonment_is_closed(allow_model_requests: None):
+    """An `InvokeModel` response that succeeds after its `embed` call was given up on has its body closed."""
+    endpoint = _StubEndpoint(failures=0)
+    given_up = anyio.Event()
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(_release_once_settled, endpoint, given_up)
+        with anyio.CancelScope() as scope:
+
+            def cancel() -> None:
+                scope.cancel()
+                given_up.set()
+
+            endpoint.on_sent = cancel
+            await endpoint.embedding_model.embed('hi', input_type='query')
+        assert scope.cancelled_caught
+    assert await anyio.to_thread.run_sync(endpoint.success.closed.wait, READINESS_WAIT_TIMEOUT)
+    assert endpoint.attempts == 1

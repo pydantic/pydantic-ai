@@ -190,7 +190,15 @@ updated task still runs. These settings are fixed when tasks register and cannot
 
 For task configuration, see [Task options and tool opt-out](#task-options-and-tool-opt-out).
 
-A failed chained task run can retry while the entry task run waits. Retrying the entry task run restarts
+A chained task run whose operation raises an error a retry can't fix
+([`NON_RETRYABLE_ERRORS`][pydantic_ai.durable_exec.NON_RETRYABLE_ERRORS], such as `UserError` or `UsageLimitExceeded`)
+isn't retried: a task's `Retry` applies to every failure, so the task run finishes with the error as its result instead,
+and the calling task run raises it again: its class, or the listed class it subclasses, with its message. A
+`FallbackExceptionGroup` whose every error is one of these, an `UnsupportedSettingWarning` raised for a `fallback_on`
+that names it, a `PydanticUserError` or a `WorkspaceOutputLimitError` comes back as a `UserError` that names it, and
+other attributes of the error are dropped.
+
+Any other failed chained task run can retry while the entry task run waits. Retrying the entry task run restarts
 `agent.run(...)`, so model and tool calls that already finished may run again. The Render SDK also does not let this
 integration assign stable idempotency keys to chained calls.
 Either kind of retry can repeat an external action performed before its result was recorded; use application-level

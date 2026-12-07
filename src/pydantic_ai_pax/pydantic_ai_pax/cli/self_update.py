@@ -24,7 +24,7 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from functools import cache, partial
 from importlib import metadata
@@ -62,9 +62,11 @@ PACKAGES = (
 )
 """Requirements installed together from one commit's sdists; `scripts/build_bleeding.sh` builds the same list."""
 BLEEDING_URL = 'https://github.com/pydantic/pydantic-ai/releases/download/clai2-bleeding'
-"""The release the `clai2-bleeding` workflow publishes: one sdist per package and the manifest."""
-BLEEDING_URL_VARIABLE = 'CLAI_BLEEDING_URL'
+"""The release the `pax-bleeding` workflow publishes: one sdist per package and the manifest."""
+BLEEDING_URL_VARIABLE = 'PAX_BLEEDING_URL'
 """Points `main` at another copy of the release, such as a fork's or a local folder served over HTTP."""
+_LEGACY_BLEEDING_URL_VARIABLE = 'CLAI_BLEEDING_URL'
+"""Fallback variable for `BLEEDING_URL_VARIABLE`."""
 MANIFEST = 'clai2-bleeding.json'
 """Names the commit the release's sdists were built from."""
 _COMMIT_ARCHIVE = re.compile(r'.*[/-]([0-9a-f]{40})\.tar\.gz')
@@ -101,8 +103,12 @@ _MANIFEST = TypeAdapter(_Manifest)
 
 
 def bleeding_url(*, environ: Mapping[str, str] = os.environ) -> str:
-    """The `clai2-bleeding` release's download folder: `CLAI_BLEEDING_URL` when set, otherwise Pax's own release."""
-    return environ.get(BLEEDING_URL_VARIABLE, '').rstrip('/') or BLEEDING_URL
+    """The `clai2-bleeding` release's download folder: `PAX_BLEEDING_URL` (or `CLAI_BLEEDING_URL`), else Pax's own release."""
+    return (
+        environ.get(BLEEDING_URL_VARIABLE, '').rstrip('/')
+        or environ.get(_LEGACY_BLEEDING_URL_VARIABLE, '').rstrip('/')
+        or BLEEDING_URL
+    )
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -343,7 +349,7 @@ def _start_detached(argv: Sequence[str], env: Mapping[str, str]) -> None:  # pra
     subprocess.Popen(argv, creationflags=_CREATE_NEW_CONSOLE, close_fds=True, env=env)
 
 
-_SCRIPT_VARIABLE = 'CLAI_UPDATE_SCRIPT'
+_SCRIPT_VARIABLE = 'PAX_UPDATE_SCRIPT'
 
 
 def install_after_exit(
@@ -388,11 +394,14 @@ class Relaunch(SystemExit):
         new_session_id: str | None = None,
         web: WebHandoff | None = None,
         launch_plugins: Sequence[str] = (),
+        only_plugins: Collection[str] | None = None,
         workspace: str | None = None,
     ) -> None:
         """Resume `session_id` when set, or else start the new conversation under `new_session_id`; serve `web` again.
 
         `launch_plugins` are the `-x` plugins still loaded for the launch, which the new build loads too.
+        `only_plugins` are the plugins a `--minimal` launch may load by now, with those enabled or added since, which
+        the new build's `--minimal` launch may load too.
         `workspace` is the directory to start in, when the session may have left the one Pax started in.
         """
         super().__init__(0)
@@ -401,6 +410,7 @@ class Relaunch(SystemExit):
         self.new_session_id = new_session_id
         self.web = web
         self.launch_plugins = tuple(launch_plugins)
+        self.only_plugins = None if only_plugins is None else frozenset(only_plugins)
         self.workspace = workspace
 
 

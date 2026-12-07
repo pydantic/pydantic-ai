@@ -65,7 +65,7 @@ from pydantic_ai_harness.step_persistence.conversations import (
 )
 from pydantic_ai_harness.sub_agents import DelegationReports, DelegationTasks
 from pydantic_ai_pax.models.context_window import ContextWindowModel
-from pydantic_ai_pax.plugins import ConversationChanged
+from pydantic_ai_pax.plugins import ConversationChanged, ConversationDeleted, ConversationDeletedReason
 from pydantic_ai_pax.runtime.auxiliary_usage import (
     AuxiliaryUsage,
     AuxiliaryUsageStore,
@@ -723,6 +723,8 @@ class Session(Generic[DepsT, OutputT]):
         """The Git checkout `workspace` is in, read once, when a session is first saved here."""
         self.on_change: Callable[[ConversationChanged], Awaitable[None]] | None = None
         """Told when `conversation_id` or `title` changes; the shell fires it to plugins."""
+        self.on_delete: Callable[[ConversationDeleted], Awaitable[None]] | None = None
+        """Told when a conversation is deleted or an explicit unused ID is claimed; the shell fires it to plugins."""
         self.claim: Callable[[str], AbstractContextManager[None]] = lambda conversation_id: nullcontext()
         """Reserves a conversation for `resume`, raising `ValueError` when another live session holds it."""
         self.on_resumed: Callable[[], Awaitable[None]] | None = None
@@ -883,11 +885,17 @@ class Session(Generic[DepsT, OutputT]):
         if self.on_change is not None:
             await self.on_change(ConversationChanged(conversation_id=identity[0], title=identity[1]))
 
-    async def clear(self, conversation_id: str | None = None) -> None:
+    async def deleted(self, conversation_id: str, *, reason: ConversationDeletedReason = 'deleted') -> None:
+        """Tell `on_delete` that `conversation_id` was deleted or claimed fresh, so plugins can drop its state."""
+        if self.on_delete is not None:
+            await self.on_delete(ConversationDeleted(conversation_id=conversation_id, reason=reason))
+
+    async def clear(self, conversation_id: str | None = None, *, notify: bool = True) -> None:
         """Start a new conversation without replacing the agent or plugins.
 
         It is saved under `conversation_id` once its first prompt is, or under a random ID by default.
-        Raises `ValueError` when a saved conversation already uses `conversation_id`.
+        Raises `ValueError` when a saved conversation already uses `conversation_id`. `notify=False`
+        leaves `ConversationDeleted(reason='reused')` to the caller once startup plugins have loaded.
         """
         if self._running:
             raise RuntimeError('Cannot replace the history of a running conversation')
@@ -908,44 +916,75 @@ class Session(Generic[DepsT, OutputT]):
             self.summary = ConversationSummary(id=conversation_id or str(uuid4()), workspace=self.workspace)
         finally:
             self._running = False
+        if conversation_id is not None and notify:
+            await self.deleted(conversation_id, reason='reused')
         await self._publish()
 
-    async def _fork(self, conversation_id: str | None = None) -> str:
-        """Save a copy of this conversation under `conversation_id`, or a random ID, and continue in the copy.
+    async def fork(
+        self,
+        conversation_id: str | None = None,
+        *,
+        message_count: int | None = None,
+        title_suffix: str = '',
+        notify: bool = True,
+    ) -> ConversationSummary:
+        """Save a copy of this conversation under `conversation_id`, or a random ID, and switch to it.
 
-        The original is left as it was saved. Raises `ValueError` when a saved conversation already
-        uses `conversation_id`. This is `--fork-session`, named after Claude Code's flag: unlike
-        `/fork`, which runs a copy in the background, this session switches into the copy.
+        The original stays saved and unchanged. Raises `ValueError` when a saved conversation already
+        uses `conversation_id`, persistence is unconfigured, or `message_count` is out of range.
+
+        `--fork-session` keeps `title_suffix=''` to match Claude Code's flag; interactive `/fork`
+        passes `' (fork)'` so the new branch stands apart from the original in `/resume`. When
+        `message_count` truncates the history, the new session starts with a clean Monty REPL and
+        replays the kept history; a full-history fork copies the REPL state and keeps the live transcript.
         """
         if self._running:
             raise RuntimeError('Cannot fork a running conversation')
         if self.conversations is None:
             raise ValueError('Session persistence is not configured')
+        count = len(self._messages) if message_count is None else message_count
+        if not (0 <= count <= len(self._messages)):
+            raise ValueError(f'Fork point {count} is out of range for {len(self._messages)} messages.')
         self._running = True
         try:
             if conversation_id is not None:
                 await self._ensure_unused(conversation_id)
             await self._flush_unsaved_turn()
             source = self.summary
+            copied = list(self._messages[:count])
+            truncated = count < len(self._messages)
+            title = (
+                source.title
+                if not title_suffix or source.title.endswith(title_suffix)
+                else f'{source.title}{title_suffix}'
+            )
             copy = ConversationSummary(
                 id=conversation_id or str(uuid4()),
                 workspace=self.workspace,
-                title=source.title,
+                title=title,
                 subtitle=source.subtitle,
                 tags=source.tags,
                 title_source=source.title_source,
                 model=self.model,
             )
-            self.summary = await self.conversations.save(
-                summary=await self._with_checkout(copy), messages=self._messages
-            )
+            saved = await self.conversations.save(summary=await self._with_checkout(copy), messages=copied)
+            self.summary = saved
+            self._messages = copied
             self._auxiliary_usage.clear()
-            await self._copy_repl(source.id, self.summary.id)
-            telemetry.record('conversation forked', messages=len(self._messages))
+            if not truncated:
+                await self._copy_repl(source.id, self.summary.id)
+            elif self.repl_states is not None:
+                # Truncated forks start with a clean REPL; also clear any leftover file for an explicit ID.
+                await to_thread.run_sync(self.repl_states.delete, self.summary.id)
+            telemetry.record('conversation forked', messages=len(copied), truncated=truncated)
         finally:
             self._running = False
+        if conversation_id is not None and notify:
+            await self.deleted(conversation_id, reason='reused')
         await self._publish()
-        return f'Forked {source.title} ({source.id}) into {self.summary.id}.'
+        if truncated and self.on_resumed is not None:
+            await self.on_resumed()
+        return self.summary
 
     async def _copy_repl(self, source: str, target: str) -> None:
         """Give the fork `target` its own copy of the `run_code` REPL `source` saved."""
