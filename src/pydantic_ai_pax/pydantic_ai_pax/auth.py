@@ -29,7 +29,7 @@ from pydantic_ai_pax.config.credential_store import (
     save_codex_credentials,
 )
 from pydantic_ai_pax.config.settings_store import SettingsStore
-from pydantic_ai_pax.models import LOGIN_ALIASES, codex as codex_models, github_copilot, login_names
+from pydantic_ai_pax.models import LOGIN_ALIASES, claude_agent, codex as codex_models, github_copilot, login_names
 from pydantic_ai_pax.models.accounts import remember
 from pydantic_ai_pax.models.profiles import ALL, DEFAULT, account, parse_model, split_profile, with_profile
 from pydantic_ai_pax.plugins import PluginLogin
@@ -94,6 +94,8 @@ async def login_command(
         raise ValueError(f'{name}@* means every {name} account, so it cannot be signed in to. Run /login {name}@NAME.')
     if profile == DEFAULT:
         profile = None
+    if name == claude_agent.ACCOUNT:
+        return await _claude_agent_login(profile, store=store, dialogs=dialogs)
     plugin = plugins.get(name)
     message = await _sign_in(name, profile=profile, codex=codex, plugins=plugins, store=store, dialogs=dialogs)
     # A plugin keeps its own tokens; for the rest, a saved login is what tells success from a cancelled prompt.
@@ -103,6 +105,19 @@ async def login_command(
             name, message=message, store=store, codex=codex, profile=profile, select_default=select_default
         )
     return message
+
+
+async def _claude_agent_login(profile: str | None, *, store: SettingsStore | None, dialogs: Dialogs | None) -> str:
+    """Claude Code's own sign-in for another account, which needs the terminal; the default is Claude Code's login."""
+    if profile is None:
+        raise ValueError(
+            'claude-agent uses your own Claude Code login by default: run `claude auth login`. '
+            'To use another Claude account, run /login claude-agent@NAME.'
+        )
+    if dialogs is not None:  # Claude Code asks in the terminal, with no dialogs to ask through.
+        target = account(claude_agent.ACCOUNT, profile)
+        raise ValueError(f'Sign in to {target} in the terminal: /login {target}.')
+    return await claude_agent.login(profile=profile, store=store)
 
 
 async def _add_subscription_models(

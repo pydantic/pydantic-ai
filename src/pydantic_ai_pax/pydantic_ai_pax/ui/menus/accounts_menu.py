@@ -338,12 +338,14 @@ async def new_account(store: SettingsStore, plugins: Mapping[str, PluginLogin], 
 _KINDS = {
     'subscription': 'Subscription',
     'plugin': 'Plugin sign-in',
+    'claude code': 'Claude Code',
     'connection': 'Connection',
     'api key': 'API key',
 }
 _HOW = {
     'subscription': 'Signs in through the browser.',
     'plugin': 'Signs in through the plugin.',
+    'claude code': "Runs Claude Code's own sign-in in the terminal; the default account is your normal Claude Code login.",
     'connection': 'Asks for a server or key, as /model add does.',
     'api key': 'Asks for a key or a /keys entry. Other settings come from the environment.',
 }

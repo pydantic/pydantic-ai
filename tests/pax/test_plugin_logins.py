@@ -82,15 +82,21 @@ def test_rejects_a_malformed_login_name(name: str) -> None:
         PluginLogin(name=name, handler=signed_in)
 
 
-@pytest.mark.parametrize('name', ['codex', 'copilot', 'openai-codex', 'github-copilot'])
+@pytest.mark.parametrize('name', ['codex', 'copilot', 'openai-codex', 'github-copilot', 'claude-agent'])
 def test_rejects_a_login_clai_already_has(name: str) -> None:
     with pytest.raises(ValueError, match='sign-in Pax already has'):
         PluginLogin(name=name, handler=signed_in)
 
 
 def test_login_names_list_clai_sign_ins_first_then_plugins_sorted() -> None:
-    assert login_names() == ('openai-codex', 'github-copilot')
-    assert login_names(['zeta', 'claude', 'claude']) == ('openai-codex', 'github-copilot', 'claude', 'zeta')
+    assert login_names() == ('openai-codex', 'github-copilot', 'claude-agent')
+    assert login_names(['zeta', 'claude', 'claude']) == (
+        'openai-codex',
+        'github-copilot',
+        'claude-agent',
+        'claude',
+        'zeta',
+    )
 
 
 async def test_loader_merges_logins_and_the_later_plugin_wins(tmp_path: Path) -> None:
@@ -137,5 +143,5 @@ async def test_shell_runs_and_completes_a_plugin_login(tmp_path: Path, monkeypat
         Agent('test'), deps=None, settings=Settings(model='test'), console=Console(file=output, width=200), store=store
     )
     assert 'Signed in to Claude Code.' in output.getvalue()
-    assert completions[0] == {'openai-codex', 'github-copilot', 'claude'}
+    assert completions[0] == {'openai-codex', 'github-copilot', 'claude-agent', 'claude'}
     assert {'claude-test:a', 'claude-test:b'} <= set(store.models())
