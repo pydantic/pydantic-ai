@@ -801,6 +801,8 @@ class RepoContext(AbstractCapability[AgentDepsT]):
         assert self._cached_working_dir is not None, 'a note is only rendered once the directory is resolved'
         label = context_file_label(context_file.path, self._cached_working_dir)
         raw = context_file_part_content(context_file)
+        # A configured name such as `.github/copilot-instructions.md` can sit in a clone of its own inside `directory`.
+        lowered = lowered or await _in_nested_clone(ctx.workspace, context_file.path, directory)
         operator_text = None if lowered else _inline_text(context_file, source, label)
         content = raw if operator_text is None else operator_text
         # A note an earlier version, or the other kind, left holds the file's text as it was sent then.
@@ -998,6 +1000,18 @@ async def _git_state(
                 state = 'clone' if marker.is_dir else 'submodule'
         states[node] = state
     return state
+
+
+async def _in_nested_clone(workspace: Workspace, file: Path, directory: Path) -> bool:
+    """Whether a directory between `directory` and `file`, `directory` itself excluded, holds a `.git`."""
+    try:
+        parents = file.relative_to(directory).parents
+    except ValueError:
+        return False
+    for parent in parents:
+        if parent != Path('.') and await stat_or_none(workspace, str(directory / parent / '.git')) is not None:
+            return True
+    return False
 
 
 def _inline_text(context_file: ContextFile, source: WorkspaceSource, label: str) -> str | None:

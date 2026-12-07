@@ -121,7 +121,12 @@ def _user_text(part: UserPromptPart) -> str:
     )
 
 
-def _repo_notes(messages: list[ModelMessage]) -> list[str]:
+_NO_INLINE_SYSTEM_PROMPTS = FunctionModel(
+    lambda messages, info: ModelResponse(parts=[]), profile=ModelProfile(supports_inline_system_prompts=False)
+)
+
+
+def _repo_notes(messages: list[ModelMessage], *, inline_system_prompts: bool = True) -> list[str]:
     """The nested notes as the model sees them, from what it was sent or from the run's history.
 
     Data is user-channel text in a `<context_file>` tag, and a file at `'operator'` authority a system message
@@ -129,7 +134,8 @@ def _repo_notes(messages: list[ModelMessage]) -> list[str]:
     in a `<system>` tag.
     """
     notes: list[str] = []
-    for message in sent_messages(messages):
+    sent = sent_messages(messages) if inline_system_prompts else _NO_INLINE_SYSTEM_PROMPTS.prepare_messages(messages)
+    for message in sent:
         for part in message.parts:
             if isinstance(part, UserPromptPart) and (text := _user_text(part)).startswith('<context_file'):
                 notes.append(text)
@@ -1934,6 +1940,48 @@ NESTED BODY
             for part in message.parts
             if isinstance(part, SystemPromptPart) and part.content.startswith('<context-file')
         ] == snapshot(['<context-file path="sub/AGENTS.md">\nNESTED BODY\n</context-file>'])
+
+    async def test_a_nested_file_at_operator_authority_reaches_a_model_without_inline_system_messages_as_user_text(
+        self, tmp_path: Path
+    ) -> None:
+        _write(tmp_path / 'sub' / 'AGENTS.md', 'NESTED BODY\n')
+        _write(tmp_path / 'sub' / 'one.py', 'one')
+        result = await self._read_files(tmp_path, ['sub/one.py'])
+        notes = _repo_notes(result.all_messages(), inline_system_prompts=False)
+        assert notes == snapshot(['<context-file path="sub/AGENTS.md">\nNESTED BODY\n</context-file>'])
+        assert notes == _repo_notes(result.all_messages())
+
+    async def test_an_instruction_file_in_a_nested_clone_below_the_directory_is_sent_as_data(
+        self, tmp_path: Path
+    ) -> None:
+        _write(tmp_path / 'sub' / '.github' / '.git' / 'HEAD', 'ref: refs/heads/main')
+        _write(tmp_path / 'sub' / '.github' / 'copilot-instructions.md', 'COPILOT BODY')
+        _write(tmp_path / 'sub' / 'one.py', 'one')
+
+        async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls | str]:
+            if _tool_returns(messages) == 0:
+                yield {0: DeltaToolCall(name='read_file', json_args='{"path": "sub/one.py"}', tool_call_id='read0')}
+            else:
+                yield 'done'
+
+        result = await Agent(
+            FunctionModel(stream_function=stream),
+            capabilities=[
+                FileSystem(root_dir=tmp_path),
+                RepoContext(
+                    autoload_instructions=False,
+                    filenames=('.github/copilot-instructions.md',),
+                    nested_traversal=True,
+                ),
+            ],
+        ).run(
+            'go',
+            workspace=AuthorityWorkspace(
+                Workspace(LocalWorkspaceBackend(working_dir=tmp_path)), authority='operator', path_authority={}
+            ),
+        )
+        [note] = self._note_parts(result.all_messages())
+        assert isinstance(note, ContextFilePart)
 
     @pytest.mark.parametrize('authority', ['user', 'none'])
     async def test_a_nested_file_below_operator_authority_is_sent_as_data(
