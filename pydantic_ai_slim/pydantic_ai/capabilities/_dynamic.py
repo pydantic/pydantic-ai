@@ -221,11 +221,26 @@ class PerStepDynamicCapability(ResolvedDynamicCapability[AgentDepsT]):
         self._step = step
         return True
 
+    def _snapshot(
+        self,
+    ) -> tuple[AbstractCapability[AgentDepsT], tuple[str | None, int] | None, AbstractCapability[AgentDepsT] | None]:
+        return self.wrapped, self._step, self._returned
+
+    def _restore(
+        self,
+        state: tuple[
+            AbstractCapability[AgentDepsT], tuple[str | None, int] | None, AbstractCapability[AgentDepsT] | None
+        ],
+    ) -> None:
+        self.wrapped, self._step, self._returned = state
+
     async def step_toolset(self, ctx: RunContext[AgentDepsT]) -> AbstractToolset[AgentDepsT] | None:
         """The toolset of the current step's capabilities, the same instance until they change."""
         if self._toolset_of is not self.wrapped:
-            self._toolset_of = self.wrapped
-            self._step_toolset = await _evaluate_agent_toolset(self.wrapped.get_toolset(), ctx)
+            wrapped = self.wrapped
+            # Marked only once built, so a build that raises is retried rather than answered with the previous toolset.
+            self._step_toolset = await _evaluate_agent_toolset(wrapped.get_toolset(), ctx)
+            self._toolset_of = wrapped
         return self._step_toolset
 
     def get_model_settings(self) -> Callable[[RunContext[AgentDepsT]], ModelSettings]:
@@ -307,13 +322,20 @@ async def refresh_per_step_capabilities(ctx: RunContext[AgentDepsT]) -> None:
     """Call the factory of each `DynamicCapability(per_run_step=True)` in the run for the step `ctx` is on."""
     per_step = [cap for cap in ctx.capabilities.values() if isinstance(cap, PerStepDynamicCapability)]
     previous = [registered_beneath(capability) for capability in per_step]
-    refreshed = [
-        (capability, registered)
-        for capability, registered in zip(per_step, previous)
-        if await capability.for_run_step(ctx)
-    ]
-    if refreshed:
-        _register_beneath(ctx.capabilities, refreshed)
+    saved = [capability._snapshot() for capability in per_step]  # pyright: ignore[reportPrivateUsage]
+    refreshed: list[tuple[PerStepDynamicCapability[AgentDepsT], list[AbstractCapability[Any]]]] = []
+    try:
+        for capability, registered in zip(per_step, previous):
+            if await capability.for_run_step(ctx):
+                refreshed.append((capability, registered))
+        if refreshed:
+            _register_beneath(ctx.capabilities, refreshed)
+    except BaseException:
+        # Not left installed and marked as refreshed with the registry still on the previous step's capabilities:
+        # a later call on this step would skip the check and run what was refused.
+        for capability, state in zip(per_step, saved):
+            capability._restore(state)  # pyright: ignore[reportPrivateUsage]
+        raise
 
 
 def has_per_step_capabilities(capabilities: Iterable[AbstractCapability[Any]]) -> bool:
