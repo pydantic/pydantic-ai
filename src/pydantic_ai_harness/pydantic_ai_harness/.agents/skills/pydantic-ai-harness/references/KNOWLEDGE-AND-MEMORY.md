@@ -260,7 +260,7 @@ Gotchas:
   `conversation_id` on its `RunRecord`s.
 - Recovery of compaction-dropped messages depends on pre-compaction snapshots still being
   retained (`max_snapshots_per_run` can prune them). Without the full-text index (non-SQLite
-  stores, custom sources, subclasses) the corpus is rebuilt on every call, so cost grows with
+  stores, a `SqliteStepStore` with a non-default `media_store`, custom sources, subclasses) the corpus is rebuilt on every call, so cost grows with
   in-scope history; with it, a search re-renders only runs whose `complete` snapshots changed,
   though every run record is still listed to apply the scope.
 - One search scores only the newest `max_scanned_messages` in-scope messages and says so in its

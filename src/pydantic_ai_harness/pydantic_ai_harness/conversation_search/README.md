@@ -151,7 +151,7 @@ use two, give each its own `id` and wrap them in [PrefixTools](https://pydantic.
 - An inherited request that gets an instruction change in a later run is indexed again with that change, so its other parts can match twice. A run that branches from before such a change, followed by one that continues past it, indexes from the changed request onward once more.
 - The tokenizer splits on word characters, so scripts written without spaces (Chinese, Japanese, Thai) match only a whole unbroken run, not a word inside it.
 - Without the full-text index, the corpus is rebuilt on each call from every in-scope run's snapshots, and every run record in the store is listed to apply the scope. A large store or history makes each search proportionally slower, even though only the newest `max_scanned_messages` are scored ([#9361](https://github.com/pydantic/pydantic-ai/issues/9361)). With it, a search reads only the snapshots of runs that changed since the last one.
-- Reading snapshots restores externalized media even though the index only names files; stores with remote media backends pay that fetch per search, or per re-indexed run with the full-text index.
+- Reading snapshots restores externalized media even though the index only names files; stores with remote media backends pay that fetch per search (such a store never uses the full-text index).
 - Once the full-text index exists, deleting a run's row needs FTS5, so a process whose SQLite lacks FTS5 cannot delete runs from that database.
 - Deleting a run removes its messages from search, but FTS5 can keep words of them in its own tables until it merges them away. `secure-delete` would erase them, but an older SQLite (before 3.42) could then no longer delete runs from that database.
 
