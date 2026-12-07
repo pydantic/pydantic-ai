@@ -129,11 +129,11 @@ class DurabilityEngineSpec:
 
     This tells a capability that runs its own code in the durable container whether that code must not
     branch on elapsed wall-clock time: a wall-clock limit that fires on one execution but not on its
-    replay would make them diverge. Temporal, Azure Durable Task, DBOS, Hatchet, AWS Lambda, Absurd, and
-    pgtask set it: each re-runs the container's code on recovery and matches its durable units to the recorded
-    ones by position, or for Absurd by name and occurrence count. Prefect keeps the default because it
-    caches task results by input rather than by position, and Render because a retried run starts over
-    with no recorded progress.
+    replay would make them diverge. Temporal, Azure Durable Task, DBOS, Hatchet, AWS Lambda, Absurd,
+    and pgtask set it: each re-runs the container's code on recovery and matches its durable units to
+    the recorded ones by position, or for Absurd by name and occurrence count. Prefect keeps the
+    default because it caches task results by input rather than by position, and Render because a
+    retried run starts over with no recorded progress.
     """
 
     thread_wakeable_loop: bool = True
