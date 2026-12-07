@@ -24,7 +24,12 @@ from pydantic_ai.messages import (
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai_harness._work_log_kinds import WORK_LOG_READ_KIND, WORK_LOG_SEARCH_KIND
 from pydantic_ai_harness.compaction._context_window import DEFAULT_CONTEXT_WINDOW
-from pydantic_ai_harness.compaction._pinning import is_pinned_pair, reinject_pinned
+from pydantic_ai_harness.compaction._pinning import (
+    is_pinned_pair,
+    missing_pinned_pairs,
+    reinject_pinned,
+    restored_response_count,
+)
 from pydantic_ai_harness.compaction._receipts import receipt_capability_id
 from pydantic_ai_harness.compaction._shared import (
     compact_with_span,
@@ -339,7 +344,9 @@ class ResetCompaction(AbstractCapability[AgentDepsT]):
             work_log_incomplete=await self._work_log_incomplete(ctx, messages, cutoff, log_id),
         )
         record_span_attributes({'compaction.reset.number': facts.number})
-        kept_responses = sum(isinstance(message, ModelResponse) for message in tail)
+        # `reinject_pinned` restores dropped pinned tool pairs, each with its response, ahead of the turns.
+        restored = missing_pinned_pairs(messages, [*head, *turns, *tail])
+        kept_responses = sum(isinstance(message, ModelResponse) for message in tail) + restored_response_count(restored)
         parts: list[ModelRequestPart] = [
             ResetNoticePart(
                 # The capability's own wording, or the operator's `notice`, with only facts filled in.
@@ -364,28 +371,12 @@ class ResetCompaction(AbstractCapability[AgentDepsT]):
         compacted = reinject_pinned(
             messages, [*head, ModelRequest(parts=parts), *turns, *tail], insert_at=notice_index + 1
         )
-        self._sync_kept_responses(compacted, notice_index, kept_responses)
         return keep_loaded_state(
             messages,
             compacted,
             kept_from=len(compacted) - len(tail) - len(turns),
             deferred_ids=deferred_capability_ids(ctx),
             preserve=self.preserve_loaded_capabilities,
-        )
-
-    @staticmethod
-    def _sync_kept_responses(compacted: list[ModelMessage], notice_index: int, kept_responses: int) -> None:
-        """Update `ResetNoticePart.kept_responses` when `reinject_pinned` added responses for pinned tool pairs."""
-        total_responses = sum(isinstance(message, ModelResponse) for message in compacted)
-        if total_responses == kept_responses:
-            return
-        notice_request = compacted[notice_index]
-        assert isinstance(notice_request, ModelRequest)
-        notice_part = notice_request.parts[0]
-        assert isinstance(notice_part, ResetNoticePart)
-        compacted[notice_index] = replace(
-            notice_request,
-            parts=[replace(notice_part, kept_responses=total_responses), *notice_request.parts[1:]],
         )
 
     async def _work_log_incomplete(

@@ -30,6 +30,7 @@ from pydantic_ai.messages import (
     ToolReturnPart,
     UserPromptPart,
 )
+from pydantic_ai.usage import RequestUsage
 from pydantic_ai_harness._provenance import harness_origin
 from pydantic_ai_harness.compaction._summary import is_summary_part
 from pydantic_ai_harness.compaction._tool_pairs import ToolPair, iter_tool_pairs
@@ -197,6 +198,21 @@ def _missing_by_key(
     return missing
 
 
+def missing_pinned_pairs(original: Sequence[ModelMessage], compacted: Sequence[ModelMessage]) -> list[ToolPair]:
+    """The pinned tool pairs of *original* that *compacted* dropped, which `reinject_pinned` restores."""
+    pinned_pairs = collect_pinned_pairs(original)
+    if not pinned_pairs:
+        return []
+    return _missing_by_key(
+        pinned_pairs, collect_pinned_pairs(compacted), lambda pair: (pair.call_part, pair.return_part)
+    )
+
+
+def restored_response_count(missing_pairs: Sequence[ToolPair]) -> int:
+    """How many `ModelResponse`s `reinject_pinned` adds to restore *missing_pairs*."""
+    return sum(1 for _ in groupby(missing_pairs, key=lambda pair: pair.call_position[0]))
+
+
 def _pair_messages(original: Sequence[ModelMessage], missing_pairs: Sequence[ToolPair]) -> list[ModelMessage]:
     """Reconstruct missing pinned pairs as `ModelResponse` -> `ModelRequest` exchanges.
 
@@ -206,10 +222,12 @@ def _pair_messages(original: Sequence[ModelMessage], missing_pairs: Sequence[Too
     messages: list[ModelMessage] = []
     for response_index, group in groupby(missing_pairs, key=lambda pair: pair.call_position[0]):
         ordered = sorted(group, key=lambda pair: pair.call_position[1])
-        source = original[response_index]
-        assert isinstance(source, ModelResponse)
-        messages.append(ModelResponse(parts=[pair.call_part for pair in ordered], timestamp=source.timestamp))
-        messages.append(ModelRequest(parts=[pair.return_part for pair in ordered]))
+        response = original[response_index]
+        request = original[ordered[0].return_position[0]]
+        assert isinstance(response, ModelResponse) and isinstance(request, ModelRequest)
+        # Copies keep the provider fields adapters check before sending a response's server-side state back.
+        messages.append(replace(response, parts=[pair.call_part for pair in ordered], usage=RequestUsage()))
+        messages.append(replace(request, parts=[pair.return_part for pair in ordered]))
     return messages
 
 
@@ -294,15 +312,8 @@ def reinject_pinned(
     messages must stay as they were.
     """
     pinned_parts = collect_pinned(original)
-    pinned_pairs = collect_pinned_pairs(original)
-    if not pinned_parts and not pinned_pairs:
-        return compacted
     missing_parts = _missing_by_key(pinned_parts, collect_pinned(compacted), lambda part: part) if pinned_parts else []
-    missing_pairs = (
-        _missing_by_key(pinned_pairs, collect_pinned_pairs(compacted), lambda pair: (pair.call_part, pair.return_part))
-        if pinned_pairs
-        else []
-    )
+    missing_pairs = missing_pinned_pairs(original, compacted)
     if not missing_parts and not missing_pairs:
         return compacted
     leading = _leading_context_len(compacted)

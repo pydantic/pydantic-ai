@@ -31,6 +31,7 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
+from pydantic_ai.usage import RequestUsage
 from pydantic_ai_harness.compaction import (
     ClampOversizedMessages,
     ClearToolResults,
@@ -268,6 +269,28 @@ class TestPinToolCall:
         assert isinstance(trimmed[1], ModelResponse) and trimmed[1].parts == [pinned_call]
         assert isinstance(trimmed[2], ModelRequest) and trimmed[2].parts == [pinned_ret]
         assert trimmed[3] == _user('follow up')
+
+    def test_reinjected_pair_keeps_the_original_messages_fields(self) -> None:
+        call, ret = pin_tool_call(
+            ToolCallPart('read', {}, tool_call_id='c1', id='fc_1'),
+            ToolReturnPart('read', 'body', tool_call_id='c1'),
+        )
+        response = ModelResponse(
+            parts=[TextPart('reading'), call],
+            model_name='gpt-5',
+            timestamp=_T1,
+            provider_name='openai',
+            provider_url='https://api.openai.com/v1',
+            provider_response_id='resp_1',
+            run_id='run-1',
+        )
+        request = ModelRequest(parts=[ret], timestamp=_T2, run_id='run-1')
+        restored = reinject_pinned([_user('start'), response, request, _user('latest')], [_user('latest')])
+        assert restored == [
+            replace(response, parts=[call], usage=RequestUsage()),
+            replace(request, parts=[ret]),
+            _user('latest'),
+        ]
 
     async def test_concurrent_calls_both_pinned_stay_grouped_in_call_order(self) -> None:
         call_a, ret_a = pin_tool_call(
