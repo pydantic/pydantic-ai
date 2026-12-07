@@ -14,9 +14,16 @@ Import-light, as the entry point cannot wait for the agent and UI dependencies.
 import os
 import re
 import sys
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
+from typing import TYPE_CHECKING
 
-from dotenv import find_dotenv, load_dotenv
+from dotenv import load_dotenv
+
+if TYPE_CHECKING:
+    from pydantic_ai_pax.runtime.workspace_trust import WorkspaceTrust
 
 PATH_VARIABLES = ('XDG_CONFIG_HOME', 'XDG_STATE_HOME', 'HOME', 'USERPROFILE')
 """What `paths.py` reads, directly or through `Path.home()`, to locate Pax's config and state folders."""
@@ -32,42 +39,81 @@ startup before you can reject the folder.
 _NAME = re.compile(r'(?:export\s+)?(?:\'([^\']+)\'|([^\s=#\'"]+))')
 
 
+_AFTER_TRUST: ContextVar[bool] = ContextVar('pax_dotenv_after_trust', default=False)
+"""Whether the terminal session loads the folder's `.env` once you trust it; only the `pax` command turns it on."""
+
+
+@contextmanager
+def loading_after_trust() -> Iterator[None]:
+    """Let the terminal session load the folder's `.env` after you answer Yes, and say so when it doesn't.
+
+    The `pax` command runs its launch inside this. `chat()` called from code never touches a `.env` without it.
+    """
+    token = _AFTER_TRUST.set(True)
+    try:
+        yield
+    finally:
+        _AFTER_TRUST.reset(token)
+
+
+def loads_after_trust() -> bool:
+    """Whether this launch is the `pax` command's, which loads a trusted folder's `.env` in the terminal session."""
+    return _AFTER_TRUST.get()
+
+
+def _nearest_dotenv(folder: Path) -> str | None:
+    """The nearest `.env` from `folder` up to the root, as `find_dotenv` walks."""
+    for directory in (folder, *folder.parents):
+        candidate = directory / '.env'
+        if candidate.is_file():
+            return str(candidate)
+    return None
+
+
 def _disabled() -> bool:
     """Whether `PYTHON_DOTENV_DISABLED` turns `.env` loading off, as `load_dotenv` reads it."""
     return os.getenv('PYTHON_DOTENV_DISABLED', '').casefold() in {'1', 'true', 't', 'yes', 'y'}
 
 
-def _loadable_dotenv(*, report_outside: bool = False) -> str | None:
-    """The `.env` that trusting the current folder would load, or `None` when trusting it would load nothing.
+def _loadable_dotenv(
+    *, report_outside: bool = False, trust: 'WorkspaceTrust | None' = None, folder: Path | None = None
+) -> str | None:
+    """The `.env` that trusting `folder` would load, or `None` when trusting it would load nothing.
 
-    That is the nearest one, unless loading is disabled, it is not a regular file (named pipes must not block
-    automatic startup), or it lies above the repository: a parent's own `.env` is not covered by this folder's trust,
-    so with `report_outside` it is named on stderr and skipped. Every caller goes through this, so they agree.
+    That is the nearest one from `folder` (the current folder by default), unless loading is disabled, it is not a
+    regular file (named pipes must not block automatic startup), or it lies outside what the trust covers: the
+    folder the decision was made for (`trust.decided_for`), or the folder the question is about until there is one,
+    which is the repository. A parent's own `.env` is not covered by this folder's trust, so with `report_outside` it
+    is named on stderr and skipped. Every caller goes through this, so they agree.
     """
     from pydantic_ai_pax.runtime.workspace_trust import trust_scope
 
     if _disabled():
         return None
-    path = find_dotenv(usecwd=True)
+    start = (folder or Path.cwd()).resolve()
+    path = _nearest_dotenv(start)
     if not path or not Path(path).is_file():
         return None
-    if trust_scope(Path(path).parent).key != trust_scope(Path.cwd()).key:
+    covered = (trust.decided_for or trust.scope.key) if trust is not None else trust_scope(start).key
+    if not Path(path).parent.resolve().is_relative_to(covered.resolve()):
         if report_outside:
             print(
-                f"Not loading the `.env` at {path!r}: it is outside the folder's trust, which covers its repository.",
+                f"Not loading the `.env` at {path!r}: it is outside the folder's trust, which covers {str(covered)!r}.",
                 file=sys.stderr,
             )
         return None
     return path
 
 
-def untrusted_notice(*, asked: bool = False) -> str | None:
+def untrusted_notice(
+    *, asked: bool = False, trust: 'WorkspaceTrust | None' = None, folder: Path | None = None
+) -> str | None:
     """Say that the `.env` is not loaded because its folder is not trusted; `None` when trusting would load none.
 
     `asked` is for after the trust prompt, where `/trust` is the way to change the answer.
     """
     try:
-        path = _loadable_dotenv()
+        path = _loadable_dotenv(trust=trust, folder=folder)
     except OSError:  # pragma: no cover -- unreadable folders have no `.env` to mention.
         return None
     if path is None:
@@ -116,7 +162,9 @@ def _closes(text: str, quote: str) -> bool:
     return re.search(rf'(?<!\\){quote}', text) is not None
 
 
-def pending_variables(*, limit: int = 8) -> str | None:
+def pending_variables(
+    *, limit: int = 8, trust: 'WorkspaceTrust | None' = None, folder: Path | None = None
+) -> str | None:
     """Say which variables a Yes at the trust prompt would apply from the `.env`, by name and never by value.
 
     `None` when there is no `.env` that `load_project_dotenv` would load, or nothing in it that it applies.
@@ -124,7 +172,7 @@ def pending_variables(*, limit: int = 8) -> str | None:
     from pydantic_ai_pax.ui.rendering.tool_output import terminal_text
 
     try:
-        path = _loadable_dotenv()
+        path = _loadable_dotenv(trust=trust, folder=folder)
         if path is None:
             return None
         found, truncated = _preview_names(path)
@@ -139,14 +187,14 @@ def pending_variables(*, limit: int = 8) -> str | None:
     return f'`.env` sets {shown}{more}.{incomplete} Answering Yes applies {"it" if len(names) == 1 else "them"} to this session.'
 
 
-def load_project_dotenv() -> None:
-    """Load the nearest `.env` from the current folder or a parent in its trust scope, keeping what your environment sets.
+def load_project_dotenv(*, trust: 'WorkspaceTrust | None' = None, folder: Path | None = None) -> None:
+    """Load the nearest `.env` from `folder` or a parent the trust covers, keeping what your environment sets.
 
     Values for `PATH_VARIABLES` are ignored, with a notice, as Pax's own folders are not the project's to move.
     """
     path: str | None = None
     try:
-        path = _loadable_dotenv(report_outside=True)
+        path = _loadable_dotenv(report_outside=True, trust=trust, folder=folder)
         if path is not None:
             before = {name: os.environ.get(name) for name in PATH_VARIABLES}
             load_dotenv(path)

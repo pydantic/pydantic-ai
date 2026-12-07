@@ -20,10 +20,15 @@ from pydantic_ai_pax.app import _decide_trust  # pyright: ignore[reportPrivateUs
 from pydantic_ai_pax.config import Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
-from pydantic_ai_pax.dotenv_loading import load_project_dotenv, pending_variables, untrusted_notice
+from pydantic_ai_pax.dotenv_loading import (
+    load_project_dotenv,
+    loading_after_trust,
+    pending_variables,
+    untrusted_notice,
+)
 from pydantic_ai_pax.paths import config_dir, state_dir
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
-from pydantic_ai_pax.runtime.workspace_trust import trust_scope
+from pydantic_ai_pax.runtime.workspace_trust import WorkspaceTrust, trust_scope
 from pydantic_ai_pax.ui.rendering.splash import Splash
 
 
@@ -267,7 +272,8 @@ async def test_dotenv_loads_after_yes_at_the_trust_prompt(
 
     shell = shell_in(folder, store)
     try:
-        await _decide_trust(shell, console=Console(file=io.StringIO(), force_terminal=True), ask=yes)
+        with loading_after_trust():
+            await _decide_trust(shell, console=Console(file=io.StringIO(), force_terminal=True), ask=yes)
     finally:
         await shell.close('exit')
     assert os.environ['CLAI_DOTENV_TEST'] == 'from dotenv'
@@ -292,7 +298,8 @@ async def test_trust_prompt_names_the_dotenv_variables_but_not_their_values(
 
     shell = shell_in(project, store)
     try:
-        await _decide_trust(shell, console=Console(file=io.StringIO(), force_terminal=True), ask=no)
+        with loading_after_trust():
+            await _decide_trust(shell, console=Console(file=io.StringIO(), force_terminal=True), ask=no)
     finally:
         await shell.close('exit')
     [details] = asked
@@ -396,7 +403,8 @@ async def test_dotenv_stays_unloaded_after_no_at_the_trust_prompt(
     output = io.StringIO()
     shell = shell_in(folder, store)
     try:
-        await _decide_trust(shell, console=Console(file=output, force_terminal=True, width=300), ask=no)
+        with loading_after_trust():
+            await _decide_trust(shell, console=Console(file=output, force_terminal=True, width=300), ask=no)
     finally:
         await shell.close('exit')
     assert 'CLAI_DOTENV_TEST' not in os.environ
@@ -418,11 +426,73 @@ async def test_dotenv_stays_unloaded_with_a_notice_after_the_trust_prompt_is_dis
     output = io.StringIO()
     shell = shell_in(folder, store)
     try:
-        await _decide_trust(shell, console=Console(file=output, force_terminal=True, width=300), ask=dismiss)
+        with loading_after_trust():
+            await _decide_trust(shell, console=Console(file=output, force_terminal=True, width=300), ask=dismiss)
     finally:
         await shell.close('exit')
     assert 'CLAI_DOTENV_TEST' not in os.environ
     assert 'as its folder is not trusted. Run `/trust` to trust it' in Text.from_ansi(output.getvalue()).plain
+
+
+async def test_a_chat_called_from_code_never_loads_or_mentions_a_dotenv(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, folder: Path
+) -> None:
+    """Only the `pax` command loads a `.env`: the library's trust prompt neither names it, loads it nor mentions it."""
+    store = SettingsStore(tmp_path / 'config.db')
+    monkeypatch.chdir(folder)
+    monkeypatch.setattr('sys.stdin.isatty', lambda: True)
+    asked: list[str] = []
+
+    async def yes(target: str, details: str) -> bool:
+        asked.append(details)
+        return True
+
+    output = io.StringIO()
+    shell = shell_in(folder, store)
+    try:
+        await _decide_trust(shell, console=Console(file=output, force_terminal=True, width=300), ask=yes)
+    finally:
+        await shell.close('exit')
+    assert 'CLAI_DOTENV_TEST' not in os.environ
+    assert '.env' not in asked[0] and '.env' not in output.getvalue()
+
+
+def test_a_decision_made_for_an_ancestor_covers_a_dotenv_in_it_outside_a_repository(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Outside a repository, trusting `foo` covers `foo/sub`, so the `.env` in `foo` is the decision's own."""
+    foo = tmp_path / 'foo'
+    sub = foo / 'sub'
+    sub.mkdir(parents=True)
+    (foo / '.env').write_text('CLAI_DOTENV_TEST=from foo\n')
+    store = SettingsStore(tmp_path / 'config.db')
+    store.set_workspace_trust(foo, trusted=True)
+    trust = WorkspaceTrust.saved(store, sub)
+    monkeypatch.delenv('CLAI_DOTENV_TEST', raising=False)
+
+    assert trust.decided_for == foo
+    load_project_dotenv(trust=trust, folder=sub)
+
+    assert os.environ['CLAI_DOTENV_TEST'] == 'from foo'
+    monkeypatch.delenv('CLAI_DOTENV_TEST', raising=False)
+
+
+def test_a_parent_dotenv_outside_what_the_decision_covers_is_skipped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    parent = tmp_path / 'parent'
+    sub = parent / 'sub'
+    sub.mkdir(parents=True)
+    (parent / '.env').write_text('CLAI_DOTENV_TEST=from parent\n')
+    store = SettingsStore(tmp_path / 'config.db')
+    store.set_workspace_trust(sub, trusted=True)
+    trust = WorkspaceTrust.saved(store, sub)
+    monkeypatch.delenv('CLAI_DOTENV_TEST', raising=False)
+
+    load_project_dotenv(trust=trust, folder=sub)
+
+    assert 'CLAI_DOTENV_TEST' not in os.environ
+    assert 'outside the folder' in capsys.readouterr().err
 
 
 def test_untrusted_notice_names_only_a_dotenv_that_trust_would_load(

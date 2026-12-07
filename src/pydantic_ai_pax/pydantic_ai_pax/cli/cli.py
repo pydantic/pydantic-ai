@@ -12,6 +12,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, TypeAlias, get_args
 
+from pydantic_ai_pax.dotenv_loading import loading_after_trust
 from pydantic_ai_pax.runtime.launch import launch_session_id
 from pydantic_ai_pax.ui.rendering.splash import Splash
 from pydantic_ai_pax.ui.stderr_relay import relay_stderr
@@ -323,7 +324,7 @@ def _launch(args: argparse.Namespace, parser: argparse.ArgumentParser, splash: S
             )
             return
         # `chat` relays stderr itself; this also covers the `git` calls around it.
-        with relay_stderr():
+        with relay_stderr(), loading_after_trust():
             # Before the session, so commits made during it count as changes on exit.
             launched = worktree or _launched_worktree(relaunched=relaunched)
             asyncio.run(
@@ -394,8 +395,8 @@ def _load_trusted_dotenv(args: argparse.Namespace, store: 'SettingsStore') -> No
         and (sys.stdin.isatty() and sys.stdout.isatty())
     )
     if trust.trusted:
-        load_project_dotenv()
-    elif not asked_later and (notice := untrusted_notice()) is not None:
+        load_project_dotenv(trust=trust, folder=Path.cwd())
+    elif not asked_later and (notice := untrusted_notice(trust=trust, folder=Path.cwd())) is not None:
         print(notice, file=sys.stderr)
 
 

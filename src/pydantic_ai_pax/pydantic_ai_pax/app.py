@@ -24,7 +24,7 @@ from pydantic_ai_pax.config import SETTING_FIELDS, PluginSettings, Settings
 from pydantic_ai_pax.config.builtins import DEFAULT_PLUGINS, STOCK_PLUGINS
 from pydantic_ai_pax.config.project_settings import ProjectSettings, load_project_settings, with_current_approvals
 from pydantic_ai_pax.config.settings_store import SettingsStore
-from pydantic_ai_pax.dotenv_loading import load_project_dotenv, pending_variables, untrusted_notice
+from pydantic_ai_pax.dotenv_loading import load_project_dotenv, loads_after_trust, pending_variables, untrusted_notice
 from pydantic_ai_pax.pax_docs import LEGACY_CAPABILITY_ID, ClaiDocs, PaxDocs
 from pydantic_ai_pax.plugins import SessionEndReason
 from pydantic_ai_pax.plugins.loader import SessionPlugins
@@ -34,7 +34,7 @@ from pydantic_ai_pax.runtime.reloading import reload_clai
 from pydantic_ai_pax.runtime.session import StockAgent
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
 from pydantic_ai_pax.runtime.stock_agent import open_configured_stock_agent
-from pydantic_ai_pax.runtime.workspace_trust import display_path, prompt_detail
+from pydantic_ai_pax.runtime.workspace_trust import WorkspaceTrust, display_path, prompt_detail
 from pydantic_ai_pax.runtime.worktrees import Worktree
 from pydantic_ai_pax.ui.prompt.prompt_transcript import TranscriptBuffer
 from pydantic_ai_pax.ui.prompt.terminal import Terminal
@@ -359,11 +359,12 @@ async def _decide_trust(
     assert trust is not None, 'create_shell sets the trust of every session it builds'
     if trust.decided or not (console.is_terminal and sys.stdin.isatty()):
         return
-    target, detail = await to_thread.run_sync(
-        lambda: (display_path(trust.scope.key), prompt_detail(trust, Path(shell.session.workspace)))
-    )
-    if (dotenv := await to_thread.run_sync(pending_variables)) is not None:
-        detail = f'{detail}\n{dotenv}'
+    folder = Path(shell.session.workspace)
+    target, detail = await to_thread.run_sync(lambda: (display_path(trust.scope.key), prompt_detail(trust, folder)))
+    # Only the `pax` command loads a `.env`; a `chat()` called from code never reads one.
+    dotenv_on = loads_after_trust()
+    if dotenv_on:
+        detail = await _with_dotenv_variables(detail, trust, folder)
     if ask is None:
         from pydantic_ai_pax.ui.menus.trust_prompt import ask_trust
 
@@ -371,8 +372,8 @@ async def _decide_trust(
     else:
         trusted = await ask(target, detail)
     if trusted is None:
-        if (notice := await to_thread.run_sync(lambda: untrusted_notice(asked=True))) is not None:
-            console.print(notice, style=theme.color(theme.INFO), markup=False)
+        if dotenv_on:
+            await _say_dotenv_untrusted(console, trust, folder)
         console.print(
             'Untrusted for this session. /trust changes it.',
             style=theme.color(theme.INFO),
@@ -381,12 +382,26 @@ async def _decide_trust(
         return
     await shell.process.decide_trust(trust, trusted=trusted)
     if trusted:
-        await to_thread.run_sync(load_project_dotenv)
-    else:
-        if (notice := await to_thread.run_sync(lambda: untrusted_notice(asked=True))) is not None:
-            console.print(notice, style=theme.color(theme.INFO), markup=False)
-        held = '' if trust.scope.remembered else ' for this session'
-        console.print(f'Untrusted{held}. /trust changes it.', style=theme.color(theme.INFO), markup=False)
+        if dotenv_on:
+            await to_thread.run_sync(lambda: load_project_dotenv(trust=trust, folder=folder))
+        return
+    if dotenv_on:
+        await _say_dotenv_untrusted(console, trust, folder)
+    held = '' if trust.scope.remembered else ' for this session'
+    console.print(f'Untrusted{held}. /trust changes it.', style=theme.color(theme.INFO), markup=False)
+
+
+async def _with_dotenv_variables(detail: str, trust: WorkspaceTrust, folder: Path) -> str:
+    """`detail`, with the variables a Yes would apply from the folder's `.env` named on a line of their own."""
+    dotenv = await to_thread.run_sync(lambda: pending_variables(trust=trust, folder=folder))
+    return detail if dotenv is None else f'{detail}\n{dotenv}'
+
+
+async def _say_dotenv_untrusted(console: Console, trust: WorkspaceTrust, folder: Path) -> None:
+    """Say that the folder's `.env` is not loaded because the folder isn't trusted, when trusting it would load one."""
+    notice = await to_thread.run_sync(lambda: untrusted_notice(asked=True, trust=trust, folder=folder))
+    if notice is not None:
+        console.print(notice, style=theme.color(theme.INFO), markup=False)
 
 
 async def _start_session(
