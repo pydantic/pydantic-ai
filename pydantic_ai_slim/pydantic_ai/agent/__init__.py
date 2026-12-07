@@ -114,7 +114,6 @@ from ..capabilities._dynamic import (
 from ..capabilities._ordering import collect_leaves, has_capability_type
 from ..capabilities._pending_messages import PendingMessageDrainCapability
 from ..capabilities.abstract import (
-    INSTRUCTIONS_ON_CHANGE_NEEDS_ID,
     _combine_duplicate_capabilities,  # pyright: ignore[reportPrivateUsage]
     _declares_default_id,  # pyright: ignore[reportPrivateUsage]
     _reject_class_crossing_id,  # pyright: ignore[reportPrivateUsage]
@@ -6137,12 +6136,6 @@ def _reject_nested_deferral(capability: AbstractCapability[Any]) -> None:
             )
 
 
-def _reject_instructions_on_change_without_id(capability: AbstractCapability[Any]) -> None:
-    """Reject `instructions_on_change` on a capability with no `id` to key its instructions by."""
-    if capability.instructions_on_change is not None and capability.id is None:
-        raise exceptions.UserError(INSTRUCTIONS_ON_CHANGE_NEEDS_ID)
-
-
 def _validate_capability_ids(capabilities: Sequence[AbstractCapability[Any]]) -> set[str]:
     """Validate capability `id`s and return the set of explicit ones.
 
@@ -6170,7 +6163,6 @@ def _validate_capability_ids(capabilities: Sequence[AbstractCapability[Any]]) ->
                 'Deferred capabilities must use stable explicit `id` values. '
                 'Pass `id=...` when using `defer_loading=True`.'
             )
-        _reject_instructions_on_change_without_id(cap)
         if cap.defer_loading is True:
             _reject_nested_deferral(cap)
         if cap.id is None:

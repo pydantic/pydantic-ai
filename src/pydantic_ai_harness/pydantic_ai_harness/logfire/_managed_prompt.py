@@ -7,7 +7,7 @@ import warnings
 from collections.abc import Callable, Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any
 
 import logfire
 from logfire.variables import Variable
@@ -15,6 +15,7 @@ from pydantic_handlebars import HandlebarsError
 
 from pydantic_ai import TemplateStr
 from pydantic_ai.capabilities import AbstractCapability, CapabilityOrdering, Instrumentation
+from pydantic_ai.messages import InstructionPart
 from pydantic_ai.tools import AgentDepsT, RunContext
 
 if TYPE_CHECKING:
@@ -138,11 +139,6 @@ class ManagedPrompt(AbstractCapability[AgentDepsT]):
     (the one backing the module-level [`logfire.var`][logfire.var]) is used. Ignored, with a
     warning, when `name` is a `Variable`."""
 
-    instructions_on_change: Literal['append'] | None = field(default='append', kw_only=True)
-    """The prompt is resolved once per run, so a new version published between runs of a conversation is
-    appended as a change (a diff, when that's shorter) rather than rewriting the cached prompt. The text is the
-    operator's own prompt, from Logfire or the code default (rendered against `deps` when `render_template=True`)."""
-
     _variable: Variable[str] = field(init=False, repr=False, compare=False)
     """The managed variable backing the prompt (declared from the slug, or the one passed in)."""
 
@@ -251,16 +247,22 @@ class ManagedPrompt(AbstractCapability[AgentDepsT]):
         """Run outermost so the prompt's baggage envelops the whole run, including the run span."""
         return CapabilityOrdering(position='outermost', wraps=[Instrumentation])
 
-    def get_instructions(self) -> Callable[[RunContext[AgentDepsT]], str | None]:
-        """Provide the resolved prompt to the agent's system prompt."""
+    def get_instructions(self) -> Callable[[RunContext[AgentDepsT]], InstructionPart | None]:
+        """Provide the resolved prompt to the agent's system prompt.
 
-        def instructions(ctx: RunContext[AgentDepsT]) -> str | None:
+        The prompt is resolved once per run, so a new version published between runs of a conversation is
+        appended as a change (a diff, when that's shorter) rather than rewriting the cached prompt. The text
+        is the operator's own prompt, from Logfire or the code default (rendered against `deps` when
+        `render_template=True`).
+        """
+
+        def instructions(ctx: RunContext[AgentDepsT]) -> InstructionPart | None:
             active = self._active.get()
             if active is None:
                 return None
             if active.template is not None:
-                return active.template.render(ctx.deps)
-            return active.resolved.value
+                return InstructionPart(active.template.render(ctx.deps), on_change='append')
+            return InstructionPart(active.resolved.value, on_change='append')
 
         return instructions
 

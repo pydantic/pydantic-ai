@@ -112,17 +112,14 @@ class SourcedInstruction(Generic[AgentDepsT]):
 
 
 def append_on_change_by_default(
-    instructions: Sequence[SourcedInstruction[AgentDepsT]], *, key: str, literals: bool = False
+    instructions: Sequence[SourcedInstruction[AgentDepsT]], *, key: str
 ) -> list[SourcedInstruction[AgentDepsT]]:
-    """Make the blocks of a capability append their changes.
+    """Make the computed blocks of a framework-owned capability append their changes.
 
     Built-in and harness capabilities whose instructions change between requests or runs use this, so
-    their changes extend the cached prompt rather than rewriting it, and
-    [`instructions_on_change='append'`][pydantic_ai.capabilities.AbstractCapability.instructions_on_change]
-    applies it to any capability. A block with no id of its own, because its capability has no `id`, is
-    keyed `capability:<key>`. A block whose author chose a policy is left as it is, and so is literal text,
-    which can't change within a run, unless `literals` is set: a capability that can be reloaded with new
-    text between runs needs its literals to append too.
+    their changes extend the cached prompt rather than rewriting it. A block with no id of its own,
+    because its capability has no `id`, is keyed `capability:<key>`. Literal text, which can't change,
+    and a block whose author chose a policy are left as they are.
     """
     return [
         replace(
@@ -130,7 +127,7 @@ def append_on_change_by_default(
             id=sourced.id or InstructionId(CapabilityInstructionSource(key), name=sourced.name),
             on_change='append',
         )
-        if (literals or sourced.dynamic) and sourced.on_change == 'rewrite'
+        if sourced.dynamic and sourced.on_change == 'rewrite'
         else sourced
         for sourced in instructions
     ]
@@ -250,9 +247,9 @@ async def resolve_sourced_instructions_and_removals(
     for sourced in instructions:
         instruction = sourced.instruction
         if isinstance(instruction, InstructionPart):
-            _add_instruction_part(context, instruction, sourced.id, sourced.on_change)
+            _add_instruction_part(context, instruction, sourced.id)
         elif isinstance(instruction, str):
-            _add_instruction_text(context, instruction, sourced.id, sourced.on_change)
+            _add_instruction_text(context, instruction, sourced.id)
         elif (
             part := await resolve_instruction_function(
                 sourced,
@@ -284,15 +281,8 @@ class _ResolveInstructionsContext:
 
 
 def _add_instruction_part(
-    context: _ResolveInstructionsContext,
-    instruction: InstructionPart,
-    instruction_id: InstructionId | None,
-    on_change: InstructionChangePolicy,
+    context: _ResolveInstructionsContext, instruction: InstructionPart, instruction_id: InstructionId | None
 ) -> None:
-    if on_change == 'append':
-        # The capability appends its changes (`instructions_on_change='append'`): a literal that can change
-        # between runs is dynamic, so it sorts with the appending blocks rather than the shared literal prefix.
-        instruction = replace(instruction, on_change='append', dynamic=True)
     if not (content := instruction.content.strip()) and instruction.on_change != 'append':
         return
     _flush_instruction_group(context)
@@ -301,27 +291,19 @@ def _add_instruction_part(
 
 
 def _add_instruction_text(
-    context: _ResolveInstructionsContext,
-    text: str,
-    instruction_id: InstructionId | None,
-    on_change: InstructionChangePolicy,
+    context: _ResolveInstructionsContext, text: str, instruction_id: InstructionId | None
 ) -> None:
     if not (content := text.strip()):
         return
     if context.group and (instruction_id is None or context.group_key != instruction_id):
         _flush_instruction_group(context)
     context.group_key = instruction_id
-    context.group.append(
-        InstructionPart(content=content, id=instruction_id, on_change=on_change, dynamic=on_change == 'append')
-    )
+    context.group.append(InstructionPart(content=content, id=instruction_id))
 
 
 def _flush_instruction_group(context: _ResolveInstructionsContext) -> None:
     if content := InstructionPart.join(context.group):
-        first = context.group[0]
-        context.parts.append(
-            InstructionPart(content=content, id=first.id, on_change=first.on_change, dynamic=first.dynamic)
-        )
+        context.parts.append(InstructionPart(content=content, id=context.group[0].id))
     context.group.clear()
     context.parts.extend(context.pending_parts)
     context.pending_parts.clear()

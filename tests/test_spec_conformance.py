@@ -47,7 +47,7 @@ KNOWN: dict[str, dict[str, str]] = {
     'BatchModelRequests': dict.fromkeys(('id', 'description', 'defer_loading'), _DISAGREEMENT),
     'Instrumentation': dict.fromkeys(('description', 'defer_loading'), _DISAGREEMENT),
     'NativeTool': dict.fromkeys(('id', 'description', 'defer_loading'), _DISAGREEMENT),
-    'PrefixTools': dict.fromkeys(('id', 'description', 'defer_loading', 'instructions_on_change'), _DISAGREEMENT),
+    'PrefixTools': dict.fromkeys(('id', 'description', 'defer_loading'), _DISAGREEMENT),
 }
 
 KNOWN_REJECTED: dict[str, str] = {

@@ -4,7 +4,7 @@ from collections.abc import AsyncIterable, Awaitable, Callable, Mapping, Sequenc
 from copy import copy
 from dataclasses import dataclass, field, replace
 from datetime import datetime
-from typing import TYPE_CHECKING, Any, Literal, Self, cast
+from typing import TYPE_CHECKING, Any, Self, cast
 
 from pydantic import ValidationError
 from typing_extensions import TypeIs
@@ -18,7 +18,7 @@ from pydantic_ai._instructions import (
     validate_instruction_id_segment,
 )
 from pydantic_ai._utils import aclose_all, gather, replace_no_init
-from pydantic_ai.exceptions import ModelRetry, RetryModelRequest, UserError
+from pydantic_ai.exceptions import ModelRetry, RetryModelRequest
 from pydantic_ai.messages import AgentStreamEvent, Authority, ModelMessage, ModelResponse, ToolCallPart
 from pydantic_ai.settings import ModelSettings, merge_model_settings
 from pydantic_ai.tools import (
@@ -37,7 +37,6 @@ from pydantic_ai.workspaces import Workspace, WorkspaceBackend, WorkspaceRef
 from ._on_event import collect_on_event_methods, marked_listens_to
 from ._ordering import collect_leaves, is_innermost, sort_capabilities
 from .abstract import (
-    INSTRUCTIONS_ON_CHANGE_NEEDS_ID,
     AbstractCapability,
     AgentModel,
     RawOutput,
@@ -84,7 +83,6 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
     """
 
     capabilities: Sequence[AbstractCapability[AgentDepsT]]
-    instructions_on_change: Literal['append'] | None = field(default=None, kw_only=True)
     # Combined capabilities are flattened for hook/tool ordering, but public instruction overrides
     # belong to the container itself and therefore need a composition view that retains it.
     _instruction_sources: Sequence[AbstractCapability[AgentDepsT]] = field(init=False, repr=False)
@@ -99,15 +97,12 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
     def __post_init__(self) -> None:
         if self.id is not None:
             validate_instruction_id_segment(self.id, kind='Capability id')
-        if self.instructions_on_change is not None and self.id is None:
-            raise UserError(INSTRUCTIONS_ON_CHANGE_NEEDS_ID)
         instruction_sources: list[AbstractCapability[AgentDepsT]] = []
         for capability in self.capabilities:
             if (
                 isinstance(capability, CombinedCapability)
                 and not is_deferred_group(capability)
                 and type(capability).get_instructions is CombinedCapability.get_instructions
-                and capability.instructions_on_change is None
             ):
                 # Its own view, not its `capabilities`: those have already been flattened, so any
                 # container *it* retained would be splatted back out and its override lost. Every
@@ -398,13 +393,11 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
     def _collect_instructions(self) -> list[SourcedInstruction[AgentDepsT]]:
         relayed = self._collect_child_instructions()
         if type(self).get_instructions is CombinedCapability.get_instructions:
-            return self._append_instruction_changes(relayed)
+            return relayed
         # `get_instructions` is a public extension point, so a subclass that overrides it decides what
         # this container says. What it hands back is usually its children's own parts, and those stay
         # attributed to whoever authored them; anything else it wrote itself.
-        return self._append_instruction_changes(
-            self._attribute_container_instructions(normalize_instructions(self.get_instructions()), relayed)
-        )
+        return self._attribute_container_instructions(normalize_instructions(self.get_instructions()), relayed)
 
     def _collect_child_instructions(self) -> list[SourcedInstruction[AgentDepsT]]:
         """Collect what the children contribute, without asking whether this container overrode them.
