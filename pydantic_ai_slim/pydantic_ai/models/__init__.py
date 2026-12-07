@@ -33,7 +33,7 @@ from copy import copy
 from dataclasses import dataclass, field, fields, is_dataclass, replace
 from datetime import datetime, timedelta
 from difflib import get_close_matches
-from functools import cache, cached_property, wraps
+from functools import cache, cached_property, partial, wraps
 from types import TracebackType
 from typing import (
     TYPE_CHECKING,
@@ -72,6 +72,7 @@ from .._file_input import (
     KNOWN_DOCUMENT_MEDIA_TYPES,
     FileInputKind,
     InlinesTextFile,
+    NamedToolFiles,
     SendableFile,
     text_file_content,
     unsupported_file_input,
@@ -160,6 +161,7 @@ from ..messages import (
     ModelResponseState,
     ModelResponseStreamEvent,
     ModelSettingsDeltaPart,
+    MultiModalContent,
     NativeToolCallPart,
     NativeToolSearchReturnPart as NativeToolSearchReturnPart,
     PartEndEvent,
@@ -1040,6 +1042,11 @@ class Model(AbstractModel, Generic[InterfaceClient]):
     Set by adapters whose tool result channel carries text only, so `prepare_messages` knows such a request has a
     frame in it.
     """
+    _names_every_tool_file: ClassVar[bool] = False
+    """Whether this adapter names every file a tool returned by its identifier, in text the model reads.
+
+    An adapter that names only some of them overrides `_tool_files_named_by_identifier`.
+    """
     _lookalike_notes_precede_tool_results: ClassVar[bool] = False
     """Whether the API takes a lookalike note ahead of a request's tool results.
 
@@ -1659,6 +1666,13 @@ class Model(AbstractModel, Generic[InterfaceClient]):
             return canonical_system
         return None if canonical_system == self.system else canonical_system
 
+    @property
+    def _pricing_provider_stamp(self) -> str | None:
+        """The `pricing_provider` to set on a response this model creates: its provider's, when that isn't `system`."""
+        provider = self.provider
+        pricing_provider = provider._pricing_provider if provider is not None else None  # pyright: ignore[reportPrivateUsage]
+        return None if pricing_provider == self.system else pricing_provider
+
     _honors_compaction_boundaries: ClassVar[bool] = False
     """Whether the adapter drops the history before a compaction part it sends, with `_trim_before_compaction`."""
 
@@ -2156,6 +2170,39 @@ class Model(AbstractModel, Generic[InterfaceClient]):
         """
         return False
 
+    def _tool_files_named_by_identifier(self, part: ToolReturnPart) -> Sequence[MultiModalContent]:
+        """The files of tool result `part` that this adapter's message mapping names by identifier."""
+        return part.files if self._names_every_tool_file else ()
+
+    def _user_files_named_by_identifier(self, part: UserPromptPart) -> Sequence[MultiModalContent]:
+        """The files of user prompt `part` that this adapter's message mapping names by identifier."""
+        return ()
+
+    def _named_tool_files(
+        self, messages: Sequence[ModelMessage], model_request_parameters: ModelRequestParameters | None
+    ) -> NamedToolFiles:
+        """`_tool_files_named_by_identifier` for one request, for an adapter whose answer depends on the request."""
+        return self._tool_files_named_by_identifier
+
+    def _file_texts(self, part: ToolReturnPart | UserPromptPart, *, named_tool_files: NamedToolFiles) -> list[str]:
+        """The texts about the files of tool result or user prompt `part` to check for lookalikes.
+
+        That's the identifier of each file the adapter names, and, in a tool result, the note sent in place of a file
+        the model can't read.
+        """
+        if isinstance(part, UserPromptPart):
+            return [file.identifier for file in self._user_files_named_by_identifier(part)]
+        if not part.files:
+            return []
+        named = {id(file) for file in named_tool_files(part)}
+        texts: list[str] = []
+        for file in part.files:
+            if isinstance(file, SendableFile) and (unsupported := unsupported_file_input(file, self.profile)):
+                texts.append(unsupported_file_note(file, unsupported))
+            elif id(file) in named:
+                texts.append(file.identifier)
+        return texts
+
     def _format_inlined_text_file(self, text: str, *, media_type: str, identifier: str) -> str:
         """Frame a text file for a message-mapping step that inlines it into a text prompt.
 
@@ -2309,9 +2356,12 @@ class Model(AbstractModel, Generic[InterfaceClient]):
             # wire carries. The pass below fits the parts rendered after this.
             messages = _fit_tool_call_ids(messages, tool_call_id_length)
         framing_announcement = self._framing_announcement(model_request_parameters)
+        file_texts = partial(
+            self._file_texts, named_tool_files=self._named_tool_files(authored, model_request_parameters)
+        )
         with capability_frames_in_scope(_capability_frames_of(model_request_parameters)):
             messages, has_frame = self._note_lookalike_frames(
-                authored, messages, announce=framing_announcement != 'never'
+                authored, messages, announce=framing_announcement != 'never', file_texts=file_texts
             )
         # Looked for before answered request-scoped prompts are dropped, so the announcement stays once it's in.
         had_system_prompt = _has_mid_conversation_system_prompt(messages, standing_prompt_count)
@@ -2503,7 +2553,12 @@ class Model(AbstractModel, Generic[InterfaceClient]):
         return False
 
     def _note_lookalike_frames(
-        self, authored: list[ModelMessage], messages: list[ModelMessage], *, announce: bool
+        self,
+        authored: list[ModelMessage],
+        messages: list[ModelMessage],
+        *,
+        announce: bool,
+        file_texts: _FileTexts,
     ) -> tuple[list[ModelMessage], bool]:
         """Note each item whose text resembles a framework frame, and announce the notes where needed.
 
@@ -2554,7 +2609,7 @@ class Model(AbstractModel, Generic[InterfaceClient]):
                 continue
             assert isinstance(original, ModelRequest)
             parts, frame_at = self._request_with_lookalike_notes(
-                original, message, first_request=index == first_request_index
+                original, message, first_request=index == first_request_index, file_texts=file_texts
             )
             following = messages[index + 1 : index + 2]
             earlier = _replies_noted_later(messages, index)
@@ -2584,6 +2639,7 @@ class Model(AbstractModel, Generic[InterfaceClient]):
         request: ModelRequest,
         *,
         first_request: bool,
+        file_texts: _FileTexts,
     ) -> tuple[list[ModelRequestPart], int | None]:
         """`request`'s parts with lookalike notes added, and where the announcement goes if this request carries it.
 
@@ -2604,7 +2660,9 @@ class Model(AbstractModel, Generic[InterfaceClient]):
         # With a system role, a tool's note goes right after the tool results even where the API takes it ahead of
         # them: a genuine change in the same turn was followed more reliably with the note after them.
         precede_tool_results = self._lookalike_notes_precede_tool_results and not inline_system
-        expanded = _with_capability_parts_rendered(authored, request, inlines_text_file=self._inlines_text_file)
+        expanded = _with_capability_parts_rendered(
+            authored, request, inlines_text_file=self._inlines_text_file, file_texts=file_texts
+        )
         # A tool or file note names the application's own mid-conversation system message in the same request, unless
         # the user's text there has a lookalike too, which "the other <system> block" would no longer pick out.
         # A capability part is never among the standing prompt the first request opens with, so neither is what it
@@ -2625,6 +2683,7 @@ class Model(AbstractModel, Generic[InterfaceClient]):
                         preceding=not precede_tool_results,
                         genuine_change=genuine_change,
                         relocated=self._moves_tool_files(part),
+                        file_texts=file_texts,
                     )
                 )
                 if self._moves_tool_files(part):
@@ -2660,6 +2719,7 @@ class Model(AbstractModel, Generic[InterfaceClient]):
         *,
         preceding: bool,
         genuine_change: bool,
+        file_texts: _FileTexts,
         relocated: bool = False,
     ) -> list[_FrameworkNote]:
         """The notes for tool result `part`'s lookalikes in `request`, naming its tool and call id.
@@ -2669,7 +2729,9 @@ class Model(AbstractModel, Generic[InterfaceClient]):
         own worded "following", and one in the result's own text keeps `preceding`.
         """
         if relocated and isinstance(part, ToolReturnPart):
-            in_text, in_files = _tool_result_lookalike_tags(part, inlines_text_file=self._inlines_text_file)
+            in_text, in_files = _tool_result_lookalike_tags(
+                part, inlines_text_file=self._inlines_text_file, file_texts=file_texts
+            )
             located = [(tags, preceding) for tags in (in_text,) if tags] + [
                 (tags, False) for tags in (in_files,) if tags
             ]
@@ -2792,7 +2854,7 @@ class Model(AbstractModel, Generic[InterfaceClient]):
                 sealed=source != 'tool' and self._seals_system_blocks,
                 tool_name=naming.get('tool_name', tool_name),
                 tool_call_id=naming.get('tool_call_id', tool_call_id),
-                model_name=naming.get('model_name'),
+                author_name=naming.get('author_name'),
                 frame_tag=naming.get('frame_tag'),
             ),
             timestamp=request.timestamp or _utils.now_utc(),
@@ -3337,6 +3399,8 @@ class StreamedResponse(ABC):
     provider_details: dict[str, Any] | None = field(default=None, init=False)
     canonical_system: str | None = field(default=None, init=False)
     """See [`ModelResponse.canonical_system`][pydantic_ai.messages.ModelResponse.canonical_system]. Set by the model that opened the stream."""
+    pricing_provider: str | None = field(default=None, init=False)
+    """See [`ModelResponse.pricing_provider`][pydantic_ai.messages.ModelResponse.pricing_provider]. Set by the model that opened the stream."""
     finish_reason: FinishReason | None = field(default=None, init=False)
     state: ModelResponseState = field(default='complete', init=False)
     """Lifecycle state of the response."""
@@ -3605,12 +3669,27 @@ class StreamedResponse(ABC):
             provider_name=self.provider_name,
             provider_url=self.provider_url,
             canonical_system=self.canonical_system,
+            pricing_provider=self.pricing_provider,
             provider_response_id=self.provider_response_id,
             provider_details=self.provider_details,
             finish_reason=self.finish_reason,
             state=state,
             metadata=self.metadata,
             failed_attempts=self.failed_attempts,
+        )
+
+    def _response_without_parts(self) -> ModelResponse:
+        """The fields of `get()` that token accounting reads, without building any parts; ignore its other fields.
+
+        Token limits are checked after every stream event, so this must not cost more as the response grows.
+        """
+        return ModelResponse(
+            parts=[],
+            usage=self.usage,
+            model_name=self.model_name,
+            timestamp=self.timestamp,
+            provider_response_id=self.provider_response_id,
+            metadata=self.metadata,
         )
 
     def _duration(self) -> timedelta | None:
@@ -3790,6 +3869,7 @@ class CompletedStreamedResponse(StreamedResponse):
         self.response = response
         self.state = response.state
         self.canonical_system = response.canonical_system
+        self.pricing_provider = response.pricing_provider
         self._replay_events = replay_events
 
     def __aiter__(self) -> AsyncIterator[ModelResponseStreamEvent]:
@@ -3837,6 +3917,10 @@ class CompletedStreamedResponse(StreamedResponse):
         if self.failed_attempts:
             response = replace(response, failed_attempts=[*self.failed_attempts, *(response.failed_attempts or [])])
         return response
+
+    def _response_without_parts(self) -> ModelResponse:
+        # `get()` takes these fields from `response`, not from this stream's own attributes.
+        return replace(self.response, parts=[])
 
     @property
     def usage(self) -> RequestUsage:
@@ -4005,10 +4089,11 @@ def infer_model_profile(model: str) -> ModelProfile:
 
     try:
         # `OpenAIProvider` profiles a name such as `gpt-6-luna` for the Responses API, `GoogleProvider` a Gemini
-        # model for `generateContent` and `CloudflareProvider` a Workers AI chat model, so each decisions endpoint's
-        # model class brings its own profile, as `OpenAIDecisionsModel._provider_model_profile`,
-        # `GoogleDecisionsModel._provider_model_profile` and `CloudflareDecisionsModel._provider_model_profile` do.
-        if provider in ('openai-decisions', 'google-decisions'):
+        # model for `generateContent`, and `CloudflareProvider` and `OpenRouterProvider` a chat model, so each
+        # decisions endpoint's model class brings its own profile, as `OpenAIDecisionsModel._provider_model_profile`,
+        # `GoogleDecisionsModel._provider_model_profile`, `CloudflareDecisionsModel._provider_model_profile` and
+        # `OpenRouterDecisionsModel._provider_model_profile` do.
+        if provider in ('openai-decisions', 'google-decisions', 'openrouter-decisions'):
             provider_profile = decision_model_profile(model_name)
         elif provider == 'cloudflare-decisions':
             from ..profiles.cloudflare import cloudflare_decisions_model_profile
@@ -4032,8 +4117,14 @@ def infer_model_profile(model: str) -> ModelProfile:
     return profile
 
 
+_DecisionsKind = Literal[
+    'system-one', 'openrouter-decisions', 'openai-decisions', 'google-decisions', 'cloudflare-decisions'
+]
+_DECISIONS_KINDS: tuple[_DecisionsKind, ...] = get_args(_DecisionsKind)
+
+
 def _decisions_model(
-    model_kind: Literal['system-one', 'openai-decisions', 'google-decisions', 'cloudflare-decisions'],
+    model_kind: _DecisionsKind,
     model_name: str,
     provider: Provider[object],
 ) -> Model:
@@ -4046,6 +4137,13 @@ def _decisions_model(
             if not isinstance(provider, SystemOneProvider):
                 raise UserError('System One models require a `SystemOneProvider`.')
             return SystemOneModel(model_name, provider=provider)
+        case 'openrouter-decisions':
+            from ..providers.openrouter import OpenRouterProvider
+            from .openrouter_decisions import OpenRouterDecisionsModel
+
+            if not isinstance(provider, OpenRouterProvider):
+                raise UserError('OpenRouter Decisions models require an `OpenRouterProvider`.')
+            return OpenRouterDecisionsModel(model_name, provider=provider)
         case 'openai-decisions':
             from ..providers.openai import OpenAIProvider
             from .openai_decisions import OpenAIDecisionsModel
@@ -4196,7 +4294,7 @@ def infer_model(  # noqa: C901
         if not isinstance(provider, CloudflareProvider):
             raise UserError('Cloudflare models require a `CloudflareProvider`.')
         return CloudflareChatModel(model_name, provider=provider)
-    elif model_kind in ('system-one', 'openai-decisions', 'google-decisions', 'cloudflare-decisions'):
+    elif model_kind in _DECISIONS_KINDS:
         return _decisions_model(model_kind, model_name, provider)
     elif model_kind == 'anthropic':
         from .anthropic import AnthropicModel
@@ -4215,7 +4313,7 @@ def infer_model(  # noqa: C901
 
         return XaiModel(model_name, provider=provider)
     else:
-        raise UserError(f'Unknown model: {model}')  # pragma: no cover
+        raise UserError(f'Unknown model: {model}')
 
 
 def _infer_google_model(
@@ -4345,7 +4443,8 @@ async def download_item(
     - Private/internal IP addresses are blocked by default
     - Cloud metadata endpoints (169.254.169.254) are always blocked
     - Hostnames are resolved before requests to prevent DNS rebinding
-    - Response bodies are limited to 50 MiB, and the files one model request downloads to 500 MiB in total
+    - Response bodies are limited to 50 MiB, and the files downloaded for one model or image generation request, or
+      for one realtime session's seeded history or tool result, to 500 MiB in total
 
     Set `item.force_download='allow-local'` to allow private IP addresses.
 
@@ -4404,6 +4503,40 @@ async def download_item(
         return DownloadedItem[str](data=data.decode('utf-8'), data_type=data_type)
     else:
         return DownloadedItem[bytes](data=data, data_type=data_type)
+
+
+@overload
+async def _download_item(
+    item: FileUrl,
+    data_format: Literal['bytes'],
+    type_format: Literal['mime', 'extension'] = 'mime',
+) -> DownloadedItem[bytes]: ...
+
+
+@overload
+async def _download_item(
+    item: FileUrl,
+    data_format: Literal['base64', 'base64_uri', 'text'],
+    type_format: Literal['mime', 'extension'] = 'mime',
+) -> DownloadedItem[str]: ...
+
+
+async def _download_item(  # pyright: ignore[reportUnusedFunction]
+    item: FileUrl,
+    data_format: Literal['bytes', 'base64', 'base64_uri', 'text'] = 'bytes',
+    type_format: Literal['mime', 'extension'] = 'mime',
+) -> DownloadedItem[str] | DownloadedItem[bytes]:
+    """`download_item` for the library's own callers, which must run inside a per-request download budget.
+
+    Raises a `RuntimeError` when none is open, so a caller that forgot to open one fails in its own tests instead of
+    downloading the per-file limit once per URL. Open one with `_open_request_download_budget()`.
+    """
+    if _request_download_budget.get() is None:
+        raise RuntimeError(
+            'File URLs must be downloaded within a per-request download budget; '
+            'open one with `_open_request_download_budget()`.'
+        )
+    return await download_item(item, data_format, type_format)
 
 
 @cache
@@ -5407,8 +5540,16 @@ class _RenderedCapabilityBody(UserPromptPart):
 _LookalikeSources: TypeAlias = list[tuple[LookalikeSource, list[str]]]
 
 
+_FileTexts: TypeAlias = Callable[[ToolReturnPart | UserPromptPart], list[str]]
+"""The texts about a tool result's or user prompt's files to check for lookalikes: `Model._file_texts`."""
+
+
 def _with_capability_parts_rendered(
-    authored: ModelRequest, request: ModelRequest, *, inlines_text_file: InlinesTextFile
+    authored: ModelRequest,
+    request: ModelRequest,
+    *,
+    inlines_text_file: InlinesTextFile,
+    file_texts: _FileTexts,
 ) -> list[tuple[ModelRequestPart, _LookalikeSources, ModelRequestPart]]:
     """Each of `request`'s parts with its authored form and its lookalikes, and every capability part rendered in place.
 
@@ -5418,17 +5559,18 @@ def _with_capability_parts_rendered(
     expanded: list[tuple[ModelRequestPart, _LookalikeSources, ModelRequestPart]] = []
     for original, part in zip(authored.parts, request.parts):
         if isinstance(part, CapabilityPart):
-            expanded.extend(_rendered_capability_part(part, inlines_text_file=inlines_text_file))
+            expanded.extend(_rendered_capability_part(part, inlines_text_file=inlines_text_file, file_texts=file_texts))
         else:
-            expanded.append((original, _lookalike_sources(original, inlines_text_file=inlines_text_file), part))
+            sources = _lookalike_sources(original, inlines_text_file=inlines_text_file, file_texts=file_texts)
+            expanded.append((original, sources, part))
     return expanded
 
 
 def _rendered_capability_part(
-    part: CapabilityPart, *, inlines_text_file: InlinesTextFile
+    part: CapabilityPart, *, inlines_text_file: InlinesTextFile, file_texts: _FileTexts
 ) -> list[tuple[ModelRequestPart, _LookalikeSources, ModelRequestPart]]:
     """The parts `part` renders as, each with its lookalikes, the way `_with_capability_parts_rendered` lists them."""
-    rendering = render_capability_part(part, inlines_text_file=inlines_text_file)
+    rendering = render_capability_part(part, inlines_text_file=inlines_text_file, file_texts=file_texts)
     if rendering.body is None:
         return [(new, [], new) for new in rendering.parts]
     request_scoped = is_downgraded_request_scoped(part)
@@ -5449,22 +5591,23 @@ def _rendered_capability_part(
 
 
 def _lookalike_sources(
-    part: ModelRequestPart, *, inlines_text_file: InlinesTextFile
+    part: ModelRequestPart, *, inlines_text_file: InlinesTextFile, file_texts: _FileTexts
 ) -> list[tuple[LookalikeSource, list[str]]]:
     """Who wrote the text in `part` that resembles a framework frame, with the system-voice tags and data frames it opens.
 
     A user prompt's text and its text files are checked separately, so each gets a note naming its author. A tool
-    result is checked whole, its text files included. Retry feedback is checked for the text it quotes, and a
-    compaction summary for the summarizer's text, not for the frame core puts around either. Text files are read as
-    UTF-8; other files have no text to check. A text file the adapter inlines (`inlines_text_file`) is checked as the
-    frame it inlines it in (`text_file_content`).
+    result is checked whole, its text files included. The texts about a part's files (`file_texts`) are checked with
+    the part's own text. Retry feedback is checked for the text it quotes, and a compaction summary for the
+    summarizer's text, not for the frame core puts around either. Text files are read as UTF-8; other files have no
+    text to check. A text file the adapter inlines (`inlines_text_file`) is checked as the frame it inlines it in
+    (`text_file_content`).
     """
     # TODO(v3): remove `RetryPromptPart`
     if isinstance(part, RetryPromptPart):  # pyright: ignore[reportDeprecated]
         part = _translate_legacy_retry_part(part)
     found: dict[LookalikeSource, list[str]] = {}
     tool_name = part.tool_name if isinstance(part, ToolReturnPart) else None
-    for source, text in _lookalike_texts(part, inlines_text_file=inlines_text_file):
+    for source, text in _lookalike_texts(part, inlines_text_file=inlines_text_file, file_texts=file_texts):
         if text is not None and (tags := lookalike_tags(text, tool_name=tool_name)):
             known = found.setdefault(source, [])
             known.extend(tag for tag in tags if tag not in known)
@@ -5472,7 +5615,7 @@ def _lookalike_sources(
 
 
 def _tool_result_lookalike_tags(
-    part: ToolReturnPart, *, inlines_text_file: InlinesTextFile
+    part: ToolReturnPart, *, inlines_text_file: InlinesTextFile, file_texts: _FileTexts
 ) -> tuple[list[str], list[str]]:
     """The system-voice tags and data frames lookalikes open in tool result `part`: in its own text, and in its text files."""
     in_text: list[str] = []
@@ -5482,27 +5625,40 @@ def _tool_result_lookalike_tags(
         found, text = (in_text, _text_of(item)) if file_text is None else (in_files, file_text)
         if text is not None:
             found.extend(tag for tag in lookalike_tags(text, tool_name=part.tool_name) if tag not in found)
+    for text in file_texts(part):
+        in_text.extend(tag for tag in lookalike_tags(text, tool_name=part.tool_name) if tag not in in_text)
     return in_text, in_files
 
 
 def _lookalike_texts(
-    part: ModelRequestPart, *, inlines_text_file: InlinesTextFile
+    part: ModelRequestPart, *, inlines_text_file: InlinesTextFile, file_texts: _FileTexts
 ) -> Iterator[tuple[LookalikeSource, str | None]]:
     """The texts in `part` to check for lookalike frames, each with its author, in the order their notes go."""
     if isinstance(part, UserPromptPart):
-        items: Sequence[UserContent] = [part.content] if isinstance(part.content, str) else part.content
-        for item in items:
-            yield 'user', _text_of(item)
-        for item in items:
-            yield 'file', text_file_content(item, inlines_text_file=inlines_text_file)
+        yield from _user_prompt_lookalike_texts(part, inlines_text_file=inlines_text_file, file_texts=file_texts)
     elif isinstance(part, ToolReturnPart):
         for item in part.content_items(mode='str', wrap_if_error=False):
             text = text_file_content(item, inlines_text_file=inlines_text_file)
             yield 'tool', _text_of(item) if text is None else text
+        for text in file_texts(part):
+            yield 'tool', text
     elif isinstance(part, RetryFeedbackPart):
         yield 'retry', _retry_feedback_text(part)
     elif isinstance(part, CompactionPart):
         yield 'summary', part.content
+
+
+def _user_prompt_lookalike_texts(
+    part: UserPromptPart, *, inlines_text_file: InlinesTextFile, file_texts: _FileTexts
+) -> Iterator[tuple[LookalikeSource, str | None]]:
+    """The `_lookalike_texts` of user prompt `part`: the user's own, then its text files'."""
+    items: Sequence[UserContent] = [part.content] if isinstance(part.content, str) else part.content
+    for item in items:
+        yield 'user', _text_of(item)
+    for text in file_texts(part):
+        yield 'user', text
+    for item in items:
+        yield 'file', text_file_content(item, inlines_text_file=inlines_text_file)
 
 
 def _text_of(item: object) -> str | None:

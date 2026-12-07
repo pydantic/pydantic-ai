@@ -19,6 +19,7 @@ from pydantic_ai.models.wrapper import WrapperModel
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import RunContext
 
+from ..._context_size import mark_context_window
 from .._operation_backend import durable_unit_scope
 from .._utils import reject_serving_wrapper
 from ._types import TaskConfig, default_task_config
@@ -64,6 +65,7 @@ class PrefectModel(WrapperModel):
             with durable_unit_scope():
                 response = await super(PrefectModel, self).request(messages, model_settings, model_request_parameters)
             _stamp_response_provenance(response, messages)
+            mark_context_window(response, self.wrapped.model_name, self.wrapped.context_window)
             return response
 
         self._wrapped_request = wrapped_request
@@ -92,6 +94,7 @@ class PrefectModel(WrapperModel):
                         pass
             response = streamed_response.get()
             _stamp_response_provenance(response, messages)
+            mark_context_window(response, self.wrapped.model_name, self.wrapped.context_window)
             return response
 
         self._wrapped_request_stream = request_stream_task

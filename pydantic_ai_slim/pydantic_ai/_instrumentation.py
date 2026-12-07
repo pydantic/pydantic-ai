@@ -24,6 +24,7 @@ from pydantic_graph._utils import get_traceparent
 from ._durable_replay import ReplaySnapshot, snapshot as replay_snapshot_now, start_as_current_span
 from ._genai_prices import best_effort_price
 from ._unsupported_settings import suppress_warnings as suppress_unsupported_setting_warnings
+from .exceptions import ModelHTTPError
 
 if TYPE_CHECKING:
     from typing import Self
@@ -72,6 +73,10 @@ MODEL_SETTING_ATTRIBUTES: tuple[
     'presence_penalty',
     'frequency_penalty',
 )
+
+# Response headers that carry the provider's request ID: OpenAI, Azure OpenAI and others use `x-request-id`, Anthropic `request-id`.
+_PROVIDER_REQUEST_ID_HEADERS = ('x-request-id', 'request-id')
+_PROVIDER_REQUEST_ID_ATTRIBUTE = 'pydantic_ai.provider.request_id'
 
 ANY_ADAPTER = TypeAdapter[Any](Any)
 _BASE64_ANY_ADAPTER = TypeAdapter[Any](Any, config=ConfigDict(ser_json_bytes='base64'))
@@ -993,6 +998,7 @@ def response_price_calculation(response: ModelResponse) -> PriceCalculation | No
         model_name=response.model_name,
         provider_api_url=response.provider_url,
         provider_name=response.provider_name,
+        pricing_provider=response.pricing_provider,
         genai_request_timestamp=response.timestamp,
         price_context=response.provider_details,
     )
@@ -1127,6 +1133,30 @@ def record_uncaught_errors(
 
 
 @contextmanager
+def record_provider_request_id(span: Span) -> Generator[None]:
+    """Put the provider's request ID on `span` when a `ModelHTTPError` leaves its scope.
+
+    The ID is an opaque handle the provider issues for support, not content, so it is recorded
+    whether or not `include_content` is set. Enter this inside `record_uncaught_errors`.
+    """
+    try:
+        yield
+    except ModelHTTPError as error:
+        set_provider_request_id(span, error)
+        raise
+
+
+def set_provider_request_id(span: Span, error: BaseException) -> None:
+    """Put the provider's request ID on `span` if `error` is a `ModelHTTPError` whose response carried one."""
+    if (
+        isinstance(error, ModelHTTPError)
+        and error.headers
+        and (request_id := next((error.headers[h] for h in _PROVIDER_REQUEST_ID_HEADERS if h in error.headers), None))
+    ):
+        span.set_attribute(_PROVIDER_REQUEST_ID_ATTRIBUTE, request_id)
+
+
+@contextmanager
 def open_model_request_span(
     settings: InstrumentationSettings,
     request_context: ModelRequestContext,
@@ -1174,6 +1204,7 @@ def open_model_request_span(
                 set_status_on_exception=False,
             ) as span,
             record_uncaught_errors(span, include_content=settings.include_content),
+            record_provider_request_id(span),
         ):
             # Set inside the `with`, because the policy names the span it speaks for.
             include_content_ctx.set(ContentPolicy(span, settings.include_content, settings.tracer))
@@ -1246,6 +1277,8 @@ def open_model_request_span(
 
                 attributes_to_set = response_attributes(accounted_response, response_model, price_calculation)
                 if time_to_first_chunk is not None:
+                    attributes_to_set['gen_ai.response.time_to_first_chunk'] = time_to_first_chunk
+                    # Deprecated: the metric's name, recorded on the span before the conventions named the attribute.
                     attributes_to_set['gen_ai.client.operation.time_to_first_chunk'] = time_to_first_chunk
                 span.set_attributes(attributes_to_set)
                 span.update_name(f'{operation} {request_model}')
