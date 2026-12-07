@@ -27,10 +27,8 @@ from pydantic_ai_harness.media import (
     FileMediaStore,
     MediaStore,
     SqliteMediaStore,
-    externalize_media,
-    restore_media,
 )
-from pydantic_ai_harness.step_persistence._messages import keyed_messages
+from pydantic_ai_harness.step_persistence._messages import externalize_history, keyed_messages, restore_history
 from pydantic_ai_harness.step_persistence._types import (
     ContinuableSnapshot,
     EventKind,
@@ -775,7 +773,7 @@ class FileStepStore:
     async def save_snapshot(self, snapshot: ContinuableSnapshot) -> None:
         messages_json: object = json.loads(ModelMessagesTypeAdapter.dump_json(snapshot.messages).decode('utf-8'))
         if self._media_store is not None:
-            messages_json = await externalize_media(
+            messages_json = await externalize_history(
                 messages_json,
                 media_store=self._media_store,
                 threshold_bytes=self._media_threshold_bytes,
@@ -922,7 +920,7 @@ class FileStepStore:
             return None
         data, messages_json = loaded
         if self._media_store is not None:
-            messages_json = await restore_media(messages_json, media_store=self._media_store)
+            messages_json = await restore_history(messages_json, media_store=self._media_store)
         messages: list[ModelMessage] = ModelMessagesTypeAdapter.validate_python(
             messages_json, context=STORED_HISTORY_CONTEXT
         )
@@ -992,7 +990,7 @@ class FileStepStore:
                     continue
                 messages_json = data['messages']
                 if self._media_store is not None:
-                    messages_json = await restore_media(messages_json, media_store=self._media_store)
+                    messages_json = await restore_history(messages_json, media_store=self._media_store)
                 messages: list[ModelMessage] = ModelMessagesTypeAdapter.validate_python(
                     messages_json, context=STORED_HISTORY_CONTEXT
                 )
@@ -1478,7 +1476,7 @@ class SqliteStepStore:
     async def save_snapshot(self, snapshot: ContinuableSnapshot) -> None:
         messages_json: object = json.loads(ModelMessagesTypeAdapter.dump_json(snapshot.messages).decode('utf-8'))
         if self._media_store is not None:
-            messages_json = await externalize_media(
+            messages_json = await externalize_history(
                 messages_json,
                 media_store=self._media_store,
                 threshold_bytes=self._media_threshold_bytes,
@@ -1554,7 +1552,7 @@ class SqliteStepStore:
         step_index, conv_id, parent_id, agent_name, timestamp_iso, state, messages_json_text, idempotency_key = row
         messages_json: object = json.loads(messages_json_text)
         if self._media_store is not None:
-            messages_json = await restore_media(messages_json, media_store=self._media_store)
+            messages_json = await restore_history(messages_json, media_store=self._media_store)
         messages: list[ModelMessage] = ModelMessagesTypeAdapter.validate_python(
             messages_json, context=STORED_HISTORY_CONTEXT
         )
@@ -1629,7 +1627,7 @@ class SqliteStepStore:
                     raise ValueError('snapshot row has wrong types')
                 messages_json: object = json.loads(messages_json_text)
                 if self._media_store is not None:
-                    messages_json = await restore_media(messages_json, media_store=self._media_store)
+                    messages_json = await restore_history(messages_json, media_store=self._media_store)
                 messages: list[ModelMessage] = ModelMessagesTypeAdapter.validate_python(
                     messages_json, context=STORED_HISTORY_CONTEXT
                 )

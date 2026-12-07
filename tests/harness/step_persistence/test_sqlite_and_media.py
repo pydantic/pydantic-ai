@@ -989,6 +989,29 @@ class TestSqliteStoresEachMessageOnce:
         assert _count(db, 'media') == 1
         assert _count(db, 'snapshot_messages') == 2
 
+    @pytest.mark.parametrize('backend', ['sqlite', 'file'])
+    async def test_repeated_instructions_are_stored_once(self, tmp_path: Path, backend: str) -> None:
+        instructions = 'Follow the rules. ' * 500
+        history: list[ModelMessage] = []
+        for turn in range(20):
+            history += [
+                ModelRequest(parts=[UserPromptPart(content=f'question {turn}')], instructions=instructions),
+                ModelResponse(parts=[TextPart(content=f'answer {turn}')]),
+            ]
+        history.append(ModelRequest(parts=[UserPromptPart(content='short')], instructions='Be brief.'))
+        store = (
+            SqliteStepStore(database=tmp_path / 'runs.db')
+            if backend == 'sqlite'
+            else FileStepStore(tmp_path / 'runs', media_store=FileMediaStore(tmp_path / 'media'))
+        )
+        await store.save_snapshot(ContinuableSnapshot(run_id='r1', step_index=0, messages=history))
+
+        stored = b''.join(path.read_bytes() for path in tmp_path.rglob('*') if path.is_file())
+        assert stored.count(b'Follow the rules. Follow') <= 2 * 500  # once, not once per request
+        snap = await store.latest_snapshot(run_id='r1')
+        assert snap is not None
+        assert snap.messages == history
+
     async def test_caller_owned_connection_round_trips(self, tmp_path: Path) -> None:
         conn = sqlite3.connect(tmp_path / 'runs.db', check_same_thread=False)
         try:

@@ -50,14 +50,14 @@ from pydantic_ai_harness.media import (
     PostgresConnection,
     PostgresMediaStore,
     PostgresPool,
-    externalize_media,
-    restore_media,
 )
 from pydantic_ai_harness.step_persistence._messages import (
     MessageRefs,
+    externalize_history,
     keyed_messages,
     message_refs,
     referenced_history_json,
+    restore_history,
 )
 from pydantic_ai_harness.step_persistence._store import (
     _DEFAULT_MEDIA_THRESHOLD_BYTES,  # pyright: ignore[reportPrivateUsage]
@@ -356,7 +356,7 @@ class PostgresStepStore:
         # acquires its own connection from the same pool, so doing it inside
         # would hold two connections per save and can exhaust a small pool.
         if self._media_store is not None:
-            messages_json = await externalize_media(
+            messages_json = await externalize_history(
                 messages_json,
                 media_store=self._media_store,
                 threshold_bytes=self._media_threshold_bytes,
@@ -468,7 +468,7 @@ class PostgresStepStore:
             messages_text = referenced_history_json(refs, stored)
         messages_json: object = json.loads(messages_text)
         if self._media_store is not None:
-            messages_json = await restore_media(messages_json, media_store=self._media_store)
+            messages_json = await restore_history(messages_json, media_store=self._media_store)
         messages: list[ModelMessage] = ModelMessagesTypeAdapter.validate_python(
             messages_json, context=STORED_HISTORY_CONTEXT
         )

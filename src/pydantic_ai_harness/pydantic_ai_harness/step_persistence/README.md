@@ -584,8 +584,10 @@ message past MongoDB's 16 MiB document cap. Every store except
 `InMemoryStepStore` moves any `BinaryContent.data` or string part `content` at
 or above `media_threshold_bytes` (default 64 KiB, shared by binary and text) to
 a `MediaStore` and leaves a content-addressed `media+sha256://` URI in the
-snapshot; `media_store=None` is the only opt-out. Reads are transparent:
-`latest_snapshot(...).messages` returns the original bytes and text.
+snapshot; `media_store=None` is the only opt-out. A request's `instructions` of
+1 KiB or more, which every request in a run repeats, are stored there too, once
+per distinct value. Reads are transparent: `latest_snapshot(...).messages`
+returns the original bytes and text.
 
 The marker format is versioned and upgrade-only: current readers restore older
 snapshots, but older releases can misread or reject newer markers, so keep a

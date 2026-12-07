@@ -43,13 +43,15 @@ from pymongo.errors import BulkWriteError, DuplicateKeyError
 from pydantic_ai.messages import ModelMessage, ModelMessagesTypeAdapter
 from pydantic_ai_harness._history import STORED_HISTORY_CONTEXT
 from pydantic_ai_harness._mongo_driver_info import harness_driver_info
-from pydantic_ai_harness.media import MediaStore, externalize_media, restore_media
+from pydantic_ai_harness.media import MediaStore
 from pydantic_ai_harness.media._mongo import MongoMediaStore
 from pydantic_ai_harness.step_persistence._messages import (
     MessageRefs,
+    externalize_history,
     keyed_messages,
     message_refs,
     referenced_history_json,
+    restore_history,
 )
 from pydantic_ai_harness.step_persistence._store import (
     _DEFAULT_MEDIA_THRESHOLD_BYTES,  # pyright: ignore[reportPrivateUsage]
@@ -261,7 +263,7 @@ class MongoStepStore:
         await self._ensure_indexes()
         messages_json: object = json.loads(ModelMessagesTypeAdapter.dump_json(snapshot.messages).decode('utf-8'))
         if self._media_store is not None:
-            messages_json = await externalize_media(
+            messages_json = await externalize_history(
                 messages_json,
                 media_store=self._media_store,
                 threshold_bytes=self._media_threshold_bytes,
@@ -369,7 +371,7 @@ class MongoStepStore:
 
         messages_json: object = json.loads(messages_text)
         if self._media_store is not None:
-            messages_json = await restore_media(messages_json, media_store=self._media_store)
+            messages_json = await restore_history(messages_json, media_store=self._media_store)
         messages: list[ModelMessage] = ModelMessagesTypeAdapter.validate_python(
             messages_json, context=STORED_HISTORY_CONTEXT
         )
