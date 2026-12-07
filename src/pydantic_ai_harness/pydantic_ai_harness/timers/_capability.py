@@ -94,8 +94,8 @@ class Timers(AbstractCapability[AgentDepsT]):
     id: str | None = 'timers'
 
     _binding: TimerRunBinding | None = field(default=None, init=False, repr=False, compare=False)
-    _draining: dict[InFlightWork[Any], Callable[[], None]] = field(
-        default_factory=dict[InFlightWork[Any], Callable[[], None]], init=False, repr=False, compare=False
+    _draining: dict[InFlightWork[None], Callable[[], None]] = field(
+        default_factory=dict[InFlightWork[None], Callable[[], None]], init=False, repr=False, compare=False
     )
     """This run's live `'drain'` timer work, with the callback that stops settling it."""
 
@@ -216,7 +216,7 @@ class Timers(AbstractCapability[AgentDepsT]):
         else:
             weakref.finalize(work, unsubscribe)
 
-    def _hold(self, work: InFlightWork[Any], unsubscribe: Callable[[], None]) -> None:
+    def _hold(self, work: InFlightWork[None], unsubscribe: Callable[[], None]) -> None:
         self._draining = {w: u for w, u in self._draining.items() if w.state == 'running'}
         self._draining[work] = unsubscribe
 
