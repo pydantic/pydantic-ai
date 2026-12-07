@@ -1546,6 +1546,12 @@ async def _request_hook_held(
         request_context = await run_hook(cap_ctx, request_context)
     except SkipModelRequest as e:
         raise _writes_model_turn(held, 'raise `SkipModelRequest` with a response') from e
+    except RetryModelRequest:
+        # The retry starts from the history the hook edited in place, so what it changed is checked as when it returns:
+        # an edited `ModelResponse` can't be carried into the next attempt as the model's own turn.
+        hold_added_messages(request_context.messages, snapshot, *held)
+        _check_instructions_unchanged(held, instructions, request_context)
+        raise
     except ModelRetry as e:
         # What it added is already in the history the deprecated mirroring appends to, and the retry keeps it.
         hold_added_messages(request_context.messages, snapshot, *held)
