@@ -9,9 +9,10 @@ from __future__ import annotations
 
 import copy
 import functools
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from typing import Any, TypeVar
 
 from pydantic_ai.capabilities import CompactionRequest, CompactionResult
@@ -38,6 +39,17 @@ TRIGGER_FIELDS = ('max_messages', 'max_tokens', 'max_fraction', 'context_window'
 
 _traced: ContextVar[bool] = ContextVar('pydantic_ai_harness.compaction.traced', default=False)
 """Whether a `traced_compaction` is running, so a handler it runs doesn't emit a span of its own."""
+
+
+@contextmanager
+def untraced() -> Iterator[None]:
+    """Run handlers without their own `compact_messages` spans, for a compaction that's recorded when it's applied."""
+    token = _traced.set(True)
+    try:
+        yield
+    finally:
+        _traced.reset(token)
+
 
 SPAN_NAME = 'compact_messages'
 """Static, low-cardinality span name emitted whenever a strategy compacts. The strategy name
@@ -300,22 +312,39 @@ async def with_receipts(
         reset_receipt_scope(token)
 
 
-def nested_usage(ctx: RunContext[Any]) -> RunUsage:
-    """A copy of the run's usage for a nested run, such as a summary, to count in.
+@dataclass
+class NestedUsage:
+    """The usage a nested run, such as a summary, counts in, and the run's usage when it started."""
 
-    The nested run checks the run's usage limits against it, so a summary is held to what the run has left. Settle it
-    with `settle_nested_usage` once the nested run is done.
+    usage: RunUsage
+    """A copy of the run's usage the nested run counts in, so it's checked against the run's usage limits."""
+    baseline: RunUsage
+    """The run's usage when the nested run started: what it counted is `usage` beyond this.
+
+    The run's own usage can move on meanwhile, as it does under a background compaction.
     """
-    return copy.deepcopy(ctx.usage)
+
+    @property
+    def spent(self) -> RunUsage:
+        """What the nested run counted."""
+        return self.usage - self.baseline
 
 
-def settle_nested_usage(ctx: RunContext[Any], usage: RunUsage) -> RequestUsage:
-    """What a nested run counted in *usage*, a `nested_usage` copy, beyond the run's own usage.
+def nested_usage(ctx: RunContext[Any]) -> NestedUsage:
+    """Usage for a nested run, such as a summary, to count in, checked against the run's usage limits.
 
-    Its requests are counted in the run's `usage.requests` now, so `request_limit` keeps bounding summaries and judges.
-    Its tokens and cost are returned, for the handler's `CompactionResult.usage`: core adds those to the run's usage.
+    Settle it with `settle_nested_usage` once the nested run is done, or `count_failed_nested_usage` when it failed.
     """
-    spent = copy.deepcopy(usage) - ctx.usage
+    return NestedUsage(copy.deepcopy(ctx.usage), copy.deepcopy(ctx.usage))
+
+
+def settle_nested_usage(ctx: RunContext[Any], nested: NestedUsage) -> RequestUsage:
+    """What the nested run counted in *nested*: its requests count in the run's `usage.requests` now.
+
+    So `request_limit` keeps bounding summaries and judges. Its tokens and cost are returned, for the handler's
+    `CompactionResult.usage`: core adds those to the run's usage.
+    """
+    spent = nested.spent
     ctx.usage.requests += spent.requests
     return RequestUsage(
         input_tokens=spent.input_tokens,
@@ -334,12 +363,12 @@ def settle_nested_usage(ctx: RunContext[Any], usage: RunUsage) -> RequestUsage:
     )
 
 
-def count_failed_nested_usage(ctx: RunContext[Any], usage: RunUsage) -> None:
-    """Count everything a nested run that failed counted in *usage*, a `nested_usage` copy, in the run's usage.
+def count_failed_nested_usage(ctx: RunContext[Any], nested: NestedUsage) -> None:
+    """Count everything a nested run that failed counted in *nested* in the run's usage, requests included.
 
-    A failed nested run leaves no `CompactionResult` to carry its tokens, so they're counted here, requests included.
+    A failed nested run leaves no `CompactionResult` to carry its tokens, so they're counted here.
     """
-    ctx.usage.incr(copy.deepcopy(usage) - ctx.usage)
+    ctx.usage.incr(nested.spent)
 
 
 def is_smaller(

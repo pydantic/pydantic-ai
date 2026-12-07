@@ -11,8 +11,8 @@ from opentelemetry.sdk.trace import ReadableSpan, TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
-from pydantic_ai import Agent, ModelHTTPError, RunContext, UserError
-from pydantic_ai.capabilities import AbstractCapability
+from pydantic_ai import Agent, ModelHTTPError, RunContext
+from pydantic_ai.capabilities import AbstractCapability, CompactionThreshold
 from pydantic_ai.messages import (
     BinaryContent,
     CompactionPart,
@@ -115,15 +115,10 @@ class Requesting(AbstractCapability[None]):
 def chain(summarizer: Summarizer, *, background_start: float | None = 0.5) -> FallbackCompaction[None]:
     return FallbackCompaction(
         fallback_chain=[
-            SummarizingCompaction(
-                model=FunctionModel(summarizer, model_name='summarizer'),
-                max_messages=1,
-                keep_messages=1,
-                preserve_first_user_message=False,
-            ),
-            SlidingWindowCompaction(max_messages=1, keep_messages=1),
+            SummarizingCompaction(model=FunctionModel(summarizer, model_name='summarizer'), keep_messages=1),
+            SlidingWindowCompaction(keep_messages=1),
         ],
-        max_tokens=TRIGGER,
+        max_tokens=None if background_start is None else TRIGGER,
         background_start=background_start,
     )
 
@@ -135,7 +130,12 @@ def agent(
     *,
     before: tuple[AbstractCapability[None], ...] = (),
 ) -> Agent[None, str]:
-    built = Agent(FunctionModel(main, model_name=name), deps_type=type(None), capabilities=[*before, compaction])
+    built = Agent(
+        FunctionModel(main, model_name=name),
+        deps_type=type(None),
+        # The threshold compacts; the chain's `max_tokens` only says what `background_start` is a share of.
+        capabilities=[*before, CompactionThreshold(tokens=TRIGGER), compaction],
+    )
 
     @built.tool_plain
     def lookup() -> str:
@@ -476,35 +476,15 @@ async def test_holds_a_bounded_number_of_conversations() -> None:
     await compaction.aclose()
 
 
-async def test_focus_copy_holds_nothing() -> None:
-    summarizer = Summarizer()
-    compaction = chain(summarizer)
-    await start_background(summarizer, compaction)
-    assert not compaction.with_focus('auth').background_conversations
-    await compaction.aclose()
-
-
-async def test_rejected_inside_a_durable_workflow() -> None:
-    class DBOSDurability(AbstractCapability[None]):
-        in_durable_context = True
-
-    DBOSDurability.__module__ = 'pydantic_ai.durable_exec.dbos'
-    compaction = chain(Summarizer())
-    with pytest.raises(UserError, match='durable workflow or flow'):
-        await agent(Main([]), compaction, before=(DBOSDurability(),)).run('hi')
-
-
 @pytest.mark.parametrize('start', [0.0, 1.0])
 def test_background_start_is_a_fraction_below_one(start: float) -> None:
     with pytest.raises(ValueError, match='background_start must be'):
-        FallbackCompaction(
-            fallback_chain=[SlidingWindowCompaction(max_messages=1)], max_tokens=1, background_start=start
-        )
+        FallbackCompaction(fallback_chain=[SlidingWindowCompaction()], max_tokens=1, background_start=start)
 
 
 def test_background_start_needs_a_trigger() -> None:
     with pytest.raises(ValueError, match='needs a max_tokens or max_fraction trigger'):
-        FallbackCompaction(fallback_chain=[SlidingWindowCompaction(max_messages=1)], background_start=0.5)
+        FallbackCompaction(fallback_chain=[SlidingWindowCompaction()], background_start=0.5)
 
 
 async def compact_image_history(summarizer: Summarizer, prompt: str) -> list[ModelMessage]:

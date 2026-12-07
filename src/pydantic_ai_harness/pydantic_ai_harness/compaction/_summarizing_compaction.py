@@ -1211,7 +1211,7 @@ async def write_summary(
                 result = await agent.run(
                     prompt,
                     conversation_id=ctx.conversation_id,
-                    usage=usage,
+                    usage=usage.usage,
                     usage_limits=reserved_usage_limits(ctx.usage_limits),
                     event_stream_handler=summarizer.event_stream_handler,
                 )

@@ -686,8 +686,8 @@ class RelevanceCompaction(AbstractCapability[AgentDepsT]):
                 group.start_soon(judge, index, group.cancel_scope)
         # The set counts as one request of the run, and settles like a summary's usage.
         counted = nested_usage(ctx)
-        counted.incr(usage)
-        counted.requests = ctx.usage.requests + 1
+        counted.usage.incr(usage)
+        counted.usage.requests = counted.baseline.requests + 1
         if error is not None:
             count_failed_nested_usage(ctx, counted)
             raise error
