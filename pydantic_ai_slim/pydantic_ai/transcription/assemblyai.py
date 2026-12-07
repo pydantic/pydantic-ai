@@ -3,10 +3,11 @@ from __future__ import annotations
 import re
 import time
 from dataclasses import dataclass, field
-from typing import Any, Literal, cast
+from typing import Any, Literal, Required, cast
 
 import anyio
 import httpx2
+from typing_extensions import TypedDict
 
 from pydantic_ai import _model_errors
 from pydantic_ai.exceptions import ModelAPIError, ModelTimeoutError, UserError
@@ -18,13 +19,14 @@ from pydantic_ai.usage import RequestUsage
 
 from ._helpers import (
     download_audio_bytes,
+    merge_headers,
     warn_dropped_languages,
     warn_unsupported_common_settings,
 )
 from .base import TranscriptionInput, TranscriptionModel
 from .profiles import TranscriptionModelProfile, TranscriptionModelProfileSpec
 from .result import TranscriptionResult
-from .settings import TranscriptionSettings, merge_transcription_settings
+from .settings import TranscriptionSettings
 
 LatestAssemblyAITranscriptionModelNames = Literal[
     'assemblyai-stt-3-7',
@@ -50,13 +52,24 @@ _ASSEMBLYAI_NON_CONTENT_SETTINGS = frozenset(
     }
 )
 
-_ASSEMBLYAI_SECRET_SETTINGS = frozenset(
-    {
-        'assemblyai_webhook_url',
-        'assemblyai_webhook_auth_header_name',
-        'assemblyai_webhook_auth_header_value',
-    }
-)
+_ASSEMBLYAI_SECRET_SETTINGS = frozenset({'assemblyai_webhook'})
+
+
+class AssemblyAIWebhook(TypedDict, total=False):
+    """Webhook configuration for AssemblyAI completion notifications.
+
+    Bundling `url` and its authentication header in one mapping keeps destination and credentials
+    bound together across shallow settings merges (`merge_transcription_settings`).
+    """
+
+    url: Required[str]
+    """Webhook URL for completion notifications."""
+
+    auth_header_name: str
+    """Header name sent with webhook requests."""
+
+    auth_header_value: str
+    """Secret header value sent with webhook requests."""
 
 
 class AssemblyAITranscriptionSettings(TranscriptionSettings, total=False):
@@ -91,14 +104,8 @@ class AssemblyAITranscriptionSettings(TranscriptionSettings, total=False):
     assemblyai_delete_after_transcribe: bool
     """Delete the transcript and any temporary upload on AssemblyAI immediately after fetching the completed result."""
 
-    assemblyai_webhook_url: str
-    """Webhook URL for completion notifications."""
-
-    assemblyai_webhook_auth_header_name: str
-    """Header name sent with webhook requests."""
-
-    assemblyai_webhook_auth_header_value: str
-    """Secret header value sent with webhook requests (always stripped from OpenTelemetry spans)."""
+    assemblyai_webhook: AssemblyAIWebhook
+    """Webhook configuration for completion notifications (always stripped from OpenTelemetry spans)."""
 
 
 @dataclass(init=False, eq=False)
@@ -167,19 +174,6 @@ class AssemblyAITranscriptionModel(TranscriptionModel):
     def system(self) -> str:
         """The transcription model provider."""
         return self._provider.name
-
-    def merge_settings(
-        self,
-        base: TranscriptionSettings | None,
-        overrides: TranscriptionSettings | None,
-    ) -> TranscriptionSettings | None:
-        """Merge settings while stripping inherited webhook auth headers if `assemblyai_webhook_url` changes."""
-        merged = merge_transcription_settings(base, overrides)
-        if not (base and overrides and merged):
-            return merged
-        result: dict[str, object] = dict(merged)
-        _strip_inherited_webhook_auth(result, base, overrides)
-        return cast(TranscriptionSettings, result)
 
     async def _submit(self, audio: TranscriptionInput, *, settings: AssemblyAITranscriptionSettings) -> str:
         """Upload (if needed) and submit a transcription job, returning its `transcript_id`."""
@@ -273,10 +267,7 @@ class AssemblyAITranscriptionModel(TranscriptionModel):
             await anyio.sleep(sleep_for)
 
     def _headers(self, settings: AssemblyAITranscriptionSettings) -> dict[str, str]:
-        headers: dict[str, str] = {'Authorization': self._provider.api_key}
-        if extra_headers := settings.get('extra_headers'):
-            headers.update(extra_headers)
-        return headers
+        return merge_headers({'Authorization': self._provider.api_key}, settings.get('extra_headers'))
 
     async def _resolve_audio_url(
         self, audio: TranscriptionInput, headers: dict[str, str], *, timeout: float | None = None
@@ -295,7 +286,7 @@ class AssemblyAITranscriptionModel(TranscriptionModel):
         ):
             return audio.url
         data, _ = await download_audio_bytes(audio)
-        upload_headers = {**headers, 'Content-Type': 'application/octet-stream'}
+        upload_headers = merge_headers(headers, {'Content-Type': 'application/octet-stream'})
         uploaded = await self._request_json(
             'POST', f'{self.base_url}/v2/upload', headers=upload_headers, content=data, timeout=timeout
         )
@@ -365,29 +356,6 @@ class AssemblyAITranscriptionModel(TranscriptionModel):
         )
 
 
-def _strip_inherited_webhook_auth(
-    merged: dict[str, object],
-    base: TranscriptionSettings,
-    overrides: TranscriptionSettings,
-) -> None:
-    # Bind webhook auth headers to the webhook URL they were configured alongside: overriding
-    # `assemblyai_webhook_url` to a different destination must never send inherited credentials
-    # (whether typed or in inherited `extra_body`) to the new destination.
-    if 'assemblyai_webhook_url' not in overrides or overrides.get('assemblyai_webhook_url') == base.get(
-        'assemblyai_webhook_url'
-    ):
-        return
-    if 'assemblyai_webhook_auth_header_value' not in overrides:
-        merged.pop('assemblyai_webhook_auth_header_name', None)
-        merged.pop('assemblyai_webhook_auth_header_value', None)
-    if 'extra_body' not in overrides and isinstance(base_extra := base.get('extra_body'), dict):
-        merged['extra_body'] = {
-            k: v
-            for k, v in base_extra.items()  # pyright: ignore[reportUnknownVariableType]
-            if k not in {'webhook_auth_header_name', 'webhook_auth_header_value'}
-        }
-
-
 def _remaining_timeout(deadline: float | None, model_name: str, label: str) -> float | None:
     if deadline is None:
         return None
@@ -395,6 +363,27 @@ def _remaining_timeout(deadline: float | None, model_name: str, label: str) -> f
     if remaining <= 0:
         raise ModelTimeoutError(model_name=model_name, message=f'Timed out waiting for {label}')
     return remaining
+
+
+def _validate_webhook_extra_body(
+    body: dict[str, Any],
+    webhook: AssemblyAIWebhook,
+    extra: dict[str, Any],
+) -> None:
+    if (
+        'webhook_url' in extra
+        and extra['webhook_url'] != webhook['url']
+        and ('webhook_auth_header_value' in body or 'webhook_auth_header_name' in body)
+        and 'webhook_auth_header_value' not in extra
+    ):
+        raise UserError(
+            'Cannot override `webhook_url` via `extra_body` while inheriting `assemblyai_webhook` auth headers.'
+        )
+    if 'webhook_url' not in extra and ('webhook_auth_header_value' in extra or 'webhook_auth_header_name' in extra):
+        raise UserError(
+            'Cannot combine `assemblyai_webhook` with `webhook_auth_header_*` in `extra_body`; '
+            'put `auth_header_name` and `auth_header_value` inside `assemblyai_webhook`.'
+        )
 
 
 def _build_submit_body(
@@ -412,15 +401,8 @@ def _build_submit_body(
     _apply_feature_body(body, settings)
     if isinstance(extra_body := settings.get('extra_body'), dict):
         extra = cast(dict[str, Any], extra_body)
-        if (
-            'webhook_url' in extra
-            and extra['webhook_url'] != settings.get('assemblyai_webhook_url')
-            and ('webhook_auth_header_value' in body or 'webhook_auth_header_name' in body)
-            and 'webhook_auth_header_value' not in extra
-        ):
-            raise UserError(
-                'Cannot override `webhook_url` via `extra_body` while inheriting `assemblyai_webhook_auth_header_*`.'
-            )
+        if webhook := settings.get('assemblyai_webhook'):
+            _validate_webhook_extra_body(body, webhook, extra)
         body.update(extra)
     return body
 
@@ -454,11 +436,14 @@ def _apply_feature_body(body: dict[str, Any], settings: AssemblyAITranscriptionS
         ('assemblyai_multichannel', 'multichannel'),
         ('assemblyai_redact_pii', 'redact_pii'),
         ('assemblyai_redact_pii_policies', 'redact_pii_policies'),
-        ('assemblyai_webhook_url', 'webhook_url'),
-        ('assemblyai_webhook_auth_header_name', 'webhook_auth_header_name'),
-        ('assemblyai_webhook_auth_header_value', 'webhook_auth_header_value'),
     )
     body.update({wire: val for key, wire in field_map if (val := settings.get(key)) is not None})
+    if webhook := settings.get('assemblyai_webhook'):
+        body['webhook_url'] = webhook['url']
+        if (header_name := webhook.get('auth_header_name')) is not None:
+            body['webhook_auth_header_name'] = header_name
+        if (header_value := webhook.get('auth_header_value')) is not None:
+            body['webhook_auth_header_value'] = header_value
 
 
 def _map_timestamps(

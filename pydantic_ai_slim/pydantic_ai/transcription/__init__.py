@@ -308,7 +308,7 @@ class Transcriber:
 
         instrument = self._instrument_default if self.instrument is None else self.instrument
         model = instrument_transcription_model(model, instrument)
-        settings = model.merge_settings(self._settings, settings)
+        settings = merge_transcription_settings(self._settings, settings)
         return await model.transcribe(audio, settings=settings)
 
     def transcribe_sync(

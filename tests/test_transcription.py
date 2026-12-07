@@ -1276,9 +1276,11 @@ async def test_instrumentation_strips_webhook_secrets_across_models(capfire: Cap
             TranscriptionSettings,
             {
                 'languages': ['en'],
-                'assemblyai_webhook_url': 'https://hook.example/cb?token=secret',
-                'assemblyai_webhook_auth_header_name': 'X-Secret',
-                'assemblyai_webhook_auth_header_value': 'super-secret',
+                'assemblyai_webhook': {
+                    'url': 'https://hook.example/cb?token=secret',
+                    'auth_header_name': 'X-Secret',
+                    'auth_header_value': 'super-secret',
+                },
             },
         ),
         instrument=InstrumentationSettings(include_content=True),

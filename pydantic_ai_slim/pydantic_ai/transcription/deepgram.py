@@ -16,6 +16,7 @@ from pydantic_ai.usage import RequestUsage
 from ._helpers import (
     download_audio_bytes,
     merge_extra_query,
+    merge_headers,
     normalize_media_type,
     warn_dropped_languages,
     warn_unsupported_common_settings,
@@ -178,9 +179,7 @@ class DeepgramTranscriptionModel(TranscriptionModel):
         profile = self.profile
         warn_unsupported_common_settings(self.model_name, settings, profile)
         query_params = _build_query_params(self.model_name, settings, profile)
-        headers: dict[str, str] = {'Authorization': f'Token {self._provider.api_key}'}
-        if extra_headers := settings.get('extra_headers'):
-            headers.update(extra_headers)
+        headers = merge_headers({'Authorization': f'Token {self._provider.api_key}'}, settings.get('extra_headers'))
 
         payload, request_id = await self._send_request(audio, settings, headers, query_params)
         return self._map_response(payload, settings=settings, request_id=request_id)
@@ -195,15 +194,16 @@ class DeepgramTranscriptionModel(TranscriptionModel):
         url = f'{self.base_url}/v1/listen'
         timeout = settings.get('timeout')
         params = tuple(query_params)
-        body, content = await self._prepare_payload(audio, settings, headers)
+        body, content, content_type = await self._prepare_payload(audio, settings)
+        request_headers = merge_headers(headers, {'Content-Type': content_type}) if content_type else headers
         try:
             if timeout is not None:
                 response = await self._provider.client.post(
-                    url, headers=headers, params=params, json=body, content=content, timeout=timeout
+                    url, headers=request_headers, params=params, json=body, content=content, timeout=timeout
                 )
             else:
                 response = await self._provider.client.post(
-                    url, headers=headers, params=params, json=body, content=content
+                    url, headers=request_headers, params=params, json=body, content=content
                 )
         except httpx2.HTTPStatusError as e:
             raise _model_errors.transport_status_error(self.model_name, e.response) from e
@@ -229,8 +229,7 @@ class DeepgramTranscriptionModel(TranscriptionModel):
         self,
         audio: AudioUrl | VideoUrl | BinaryContent,
         settings: DeepgramTranscriptionSettings,
-        headers: dict[str, str],
-    ) -> tuple[dict[str, Any] | None, bytes | None]:
+    ) -> tuple[dict[str, Any] | None, bytes | None, str | None]:
         if (
             isinstance(audio, (AudioUrl, VideoUrl))
             and not audio.force_download
@@ -239,7 +238,7 @@ class DeepgramTranscriptionModel(TranscriptionModel):
             body: dict[str, Any] = {'url': audio.url}
             if isinstance(extra_body := settings.get('extra_body'), dict):
                 body.update(cast(dict[str, Any], extra_body))
-            return body, None
+            return body, None, None
         if settings.get('extra_body') is not None:
             warn_unsupported_setting(self.model_name, 'extra_body', stacklevel=5)
         data, media_type = await download_audio_bytes(audio)
@@ -253,8 +252,7 @@ class DeepgramTranscriptionModel(TranscriptionModel):
                 'Deepgram binary transcription requires an audio, video, or octet-stream media type, '
                 f'got {media_type!r}'
             )
-        headers['Content-Type'] = base_media_type
-        return None, data
+        return None, data, base_media_type
 
     def _map_response(
         self,

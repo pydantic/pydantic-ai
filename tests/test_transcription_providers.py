@@ -27,8 +27,12 @@ from pydantic_ai.models import override_allow_model_requests
 from pydantic_ai.providers.assemblyai import AssemblyAIProvider
 from pydantic_ai.providers.deepgram import DeepgramProvider
 from pydantic_ai.providers.elevenlabs import ElevenLabsProvider
-from pydantic_ai.transcription import infer_transcription_model
-from pydantic_ai.transcription.assemblyai import AssemblyAITranscriptionModel, AssemblyAITranscriptionSettings
+from pydantic_ai.transcription import infer_transcription_model, merge_transcription_settings
+from pydantic_ai.transcription.assemblyai import (
+    AssemblyAITranscriptionModel,
+    AssemblyAITranscriptionSettings,
+    AssemblyAIWebhook,
+)
 from pydantic_ai.transcription.deepgram import DeepgramTranscriptionModel, DeepgramTranscriptionSettings
 from pydantic_ai.transcription.elevenlabs import ElevenLabsTranscriptionModel, ElevenLabsTranscriptionSettings
 from pydantic_ai.usage import RequestUsage
@@ -941,9 +945,11 @@ async def test_assemblyai_upload_submit_poll_and_delete(monkeypatch: pytest.Monk
             assemblyai_redact_pii_policies=['person_name'],
             assemblyai_poll_interval=0.0,
             assemblyai_delete_after_transcribe=True,
-            assemblyai_webhook_url='https://example.com/hook',
-            assemblyai_webhook_auth_header_name='x-hook',
-            assemblyai_webhook_auth_header_value='super-secret',
+            assemblyai_webhook=AssemblyAIWebhook(
+                url='https://example.com/hook',
+                auth_header_name='x-hook',
+                auth_header_value='super-secret',
+            ),
         ),
     )
     assert requests[0].headers['authorization'] == 'aai-test'
@@ -1153,66 +1159,53 @@ async def test_assemblyai_error_and_timeout_paths(monkeypatch: pytest.MonkeyPatc
             captured_wh,
         ),
     )
-    wh_transcriber = Transcriber(
-        AssemblyAITranscriptionModel('universal-2', provider=wh_provider),
-        settings=AssemblyAITranscriptionSettings(
-            assemblyai_webhook_url='https://good.example/hook',
-            assemblyai_webhook_auth_header_name='X-Hook-Secret',
-            assemblyai_webhook_auth_header_value='top-secret',
-        ),
+    wh_base = AssemblyAITranscriptionSettings(
+        assemblyai_webhook=AssemblyAIWebhook(
+            url='https://good.example/hook',
+            auth_header_name='X-Hook-Secret',
+            auth_header_value='top-secret',
+        )
     )
-    await wh_transcriber.transcribe(
+    # Overriding `assemblyai_webhook` replaces destination and auth headers atomically, even via public `merge_transcription_settings`
+    pre_merged = merge_transcription_settings(
+        wh_base, AssemblyAITranscriptionSettings(assemblyai_webhook=AssemblyAIWebhook(url='https://other.example/hook'))
+    )
+    await AssemblyAITranscriptionModel('universal-2', provider=wh_provider).transcribe(
         AudioUrl('https://example.com/a.mp3'),
-        settings=AssemblyAITranscriptionSettings(
-            assemblyai_webhook_url='https://other.example/hook',
-            assemblyai_webhook_auth_header_name='X-Other-Header',
-        ),
+        settings=pre_merged,
     )
     wh_body = json.loads(captured_wh[0].content)
     assert wh_body['webhook_url'] == 'https://other.example/hook'
     assert 'webhook_auth_header_name' not in wh_body
     assert 'webhook_auth_header_value' not in wh_body
 
-    # Inherited `extra_body` webhook auth headers are stripped too when overriding `assemblyai_webhook_url` (without mutating base)
-    base_extra: dict[str, Any] = {
-        'webhook_auth_header_name': 'X-Raw',
-        'webhook_auth_header_value': 'raw-secret',
-        'custom_opt': True,
-    }
+    # `extra_body` without `assemblyai_webhook` passes through normally
+    before_extra_only = len(captured_wh)
+    await AssemblyAITranscriptionModel('universal-2', provider=wh_provider).transcribe(
+        AudioUrl('https://example.com/a.mp3'),
+        settings={'extra_body': {'custom_opt': True}},
+    )
+    assert json.loads(captured_wh[before_extra_only].content)['custom_opt'] is True
+
+    # Combining `assemblyai_webhook` with `webhook_auth_header_*` in `extra_body` without `webhook_url` is rejected
     wh_extra_transcriber = Transcriber(
         AssemblyAITranscriptionModel('universal-2', provider=wh_provider),
         settings=AssemblyAITranscriptionSettings(
-            assemblyai_webhook_url='https://good.example/hook',
-            extra_body=base_extra,
+            extra_body={'webhook_auth_header_name': 'X-Raw', 'webhook_auth_header_value': 'raw-secret'}
         ),
     )
-    before_extra_wh = len(captured_wh)
-    await wh_extra_transcriber.transcribe(
-        AudioUrl('https://example.com/a.mp3'),
-        settings=AssemblyAITranscriptionSettings(assemblyai_webhook_url='https://other.example/hook'),
-    )
-    extra_wh_body = json.loads(captured_wh[before_extra_wh].content)
-    assert extra_wh_body['webhook_url'] == 'https://other.example/hook'
-    assert extra_wh_body['custom_opt'] is True
-    assert 'webhook_auth_header_name' not in extra_wh_body
-    assert 'webhook_auth_header_value' not in extra_wh_body
-    assert base_extra['webhook_auth_header_value'] == 'raw-secret'
+    with pytest.raises(UserError, match='Cannot combine `assemblyai_webhook`'):
+        await wh_extra_transcriber.transcribe(
+            AudioUrl('https://example.com/a.mp3'),
+            settings=AssemblyAITranscriptionSettings(
+                assemblyai_webhook=AssemblyAIWebhook(url='https://other.example/hook')
+            ),
+        )
 
-    # Inherited `extra_body` webhook credentials do NOT overwrite a replacement typed auth value
-    before_replace_wh = len(captured_wh)
-    await wh_extra_transcriber.transcribe(
-        AudioUrl('https://example.com/a.mp3'),
-        settings=AssemblyAITranscriptionSettings(
-            assemblyai_webhook_url='https://new.example/hook',
-            assemblyai_webhook_auth_header_name='X-New',
-            assemblyai_webhook_auth_header_value='new-secret',
-        ),
+    wh_transcriber = Transcriber(
+        AssemblyAITranscriptionModel('universal-2', provider=wh_provider),
+        settings=wh_base,
     )
-    replace_wh_body = json.loads(captured_wh[before_replace_wh].content)
-    assert replace_wh_body['webhook_url'] == 'https://new.example/hook'
-    assert replace_wh_body['webhook_auth_header_name'] == 'X-New'
-    assert replace_wh_body['webhook_auth_header_value'] == 'new-secret'
-
     before_evil = len(captured_wh)
     with pytest.raises(UserError, match='Cannot override `webhook_url` via `extra_body`'):
         await wh_transcriber.transcribe(
@@ -1874,3 +1867,58 @@ async def test_cohere_transcription_v2_timestamps_modes_and_errors(env: TestEnv)
 
     with pytest.raises(ModelConnectionError):
         await _cohere_model('cohere-transcribe-2.0', raise_connect, []).transcribe(AUDIO)
+
+
+async def test_case_insensitive_extra_headers_override_auth():
+    """Differently-cased auth keys in `extra_headers` replace defaults instead of sending duplicate headers."""
+    # AssemblyAI
+    aai_reqs: list[httpx2.Request] = []
+    aai_provider = AssemblyAIProvider(
+        api_key='default-aai',
+        http_client=_httpx2_client(
+            lambda req: httpx2.Response(200, json={'id': 'tr_hdr', 'status': 'completed', 'text': 'ok'}),
+            aai_reqs,
+        ),
+    )
+    await AssemblyAITranscriptionModel('universal-2', provider=aai_provider).transcribe(
+        AudioUrl('https://example.com/a.mp3'),
+        settings={'extra_headers': {'authorization': 'scoped-aai'}},
+    )
+    assert aai_reqs[0].headers.get_list('authorization') == ['scoped-aai']
+
+    # Deepgram
+    dg_reqs: list[httpx2.Request] = []
+    dg_provider = DeepgramProvider(
+        api_key='default-dg',
+        http_client=_httpx2_client(
+            lambda req: httpx2.Response(
+                200, json={'results': {'channels': [{'alternatives': [{'transcript': 'ok'}]}]}}
+            ),
+            dg_reqs,
+        ),
+    )
+    await DeepgramTranscriptionModel('nova-3', provider=dg_provider).transcribe(
+        AUDIO,
+        settings={'extra_headers': {'authorization': 'Token scoped-dg', 'content-type': 'audio/wav'}},
+    )
+    assert dg_reqs[0].headers.get_list('authorization') == ['Token scoped-dg']
+    assert dg_reqs[0].headers.get_list('content-type') == ['audio/ogg']
+
+    # ElevenLabs
+    el_reqs: list[httpx2.Request] = []
+    el_provider = ElevenLabsProvider(
+        api_key='default-el',
+        http_client=_httpx2_client(lambda req: httpx2.Response(200, json={'text': 'ok'}), el_reqs),
+    )
+    await ElevenLabsTranscriptionModel('scribe_v2', provider=el_provider).transcribe(
+        AUDIO,
+        settings={'extra_headers': {'XI-API-KEY': 'scoped-el'}},
+    )
+    assert el_reqs[0].headers.get_list('xi-api-key') == ['scoped-el']
+
+    # Cohere
+    if cohere_imports_successful():
+        co_reqs: list[httpx.Request] = []
+        co_model = _cohere_model('cohere-transcribe-2.0', lambda req: httpx.Response(200, json={'text': 'ok'}), co_reqs)
+        await co_model.transcribe(AUDIO, settings={'extra_headers': {'authorization': 'Bearer scoped-co'}})
+        assert co_reqs[0].headers.get_list('authorization') == ['Bearer scoped-co']

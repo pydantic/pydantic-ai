@@ -17,6 +17,7 @@ from pydantic_ai.usage import RequestUsage
 from ._helpers import (
     download_audio_bytes,
     merge_extra_query,
+    merge_headers,
     normalize_media_type,
     warn_dropped_languages,
     warn_unsupported_common_settings,
@@ -169,9 +170,7 @@ class ElevenLabsTranscriptionModel(TranscriptionModel):
         form_fields = _build_form_fields(self.model_name, settings, profile)
         multipart = await _build_multipart(audio, form_fields, profile)
 
-        headers: dict[str, str] = {'xi-api-key': self._provider.api_key}
-        if extra_headers := settings.get('extra_headers'):
-            headers.update(extra_headers)
+        headers = merge_headers({'xi-api-key': self._provider.api_key}, settings.get('extra_headers'))
 
         params = _build_query_params(settings)
         timeout = settings.get('timeout')

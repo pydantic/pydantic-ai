@@ -18,7 +18,7 @@ from pydantic_ai.providers import Provider, infer_provider
 from pydantic_ai.providers.google_cloud import GoogleCloudProvider
 from pydantic_ai.usage import RequestUsage
 
-from ._helpers import download_audio_bytes, warn_unsupported_common_settings
+from ._helpers import download_audio_bytes, merge_headers, warn_unsupported_common_settings
 from .base import TranscriptionInput, TranscriptionModel
 from .profiles import TranscriptionModelProfile, TranscriptionModelProfileSpec
 from .result import TranscriptionResult
@@ -298,23 +298,22 @@ class GoogleTranscriptionModel(TranscriptionModel):
             await anyio.sleep(sleep_for)
 
     async def _auth_headers(self, settings: GoogleTranscriptionSettings, method: str, url: str) -> dict[str, str]:
-        headers: dict[str, str] = {}
-        if extra_headers := settings.get('extra_headers'):
-            headers.update(extra_headers)
-        if any(key.lower() == 'authorization' for key in headers):
-            return headers
+        extra_headers = settings.get('extra_headers')
+        if extra_headers and any(key.lower() == 'authorization' for key in extra_headers):
+            return dict(extra_headers)
         credentials: Credentials | None = self._provider.credentials or self._adc_credentials
         if credentials is None:
             credentials = await anyio.to_thread.run_sync(_default_google_credentials)
             self._adc_credentials = credentials
+        auth_headers: dict[str, str] = {}
         await anyio.to_thread.run_sync(
             credentials.before_request,  # pyright: ignore[reportUnknownMemberType,reportUnknownArgumentType]
             GoogleAuthRequest(),
             method,
             url,
-            headers,
+            auth_headers,
         )
-        return headers
+        return merge_headers(auth_headers, extra_headers)
 
     async def _request_json(
         self,

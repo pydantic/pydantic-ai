@@ -42,14 +42,6 @@ class WrapperTranscriptionModel(TranscriptionModel):
         """Transcribe the given audio by delegating to the wrapped model."""
         return await self.wrapped.transcribe(audio, settings=settings)
 
-    def merge_settings(
-        self,
-        base: TranscriptionSettings | None,
-        overrides: TranscriptionSettings | None,
-    ) -> TranscriptionSettings | None:
-        """Merge settings by delegating to the wrapped model."""
-        return self.wrapped.merge_settings(base, overrides)
-
     @property
     def model_name(self) -> str:
         """The name of the wrapped transcription model."""

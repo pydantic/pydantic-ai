@@ -33,9 +33,7 @@ _SHARED_SECRET_SETTINGS = frozenset(
         'extra_headers',
         'extra_body',
         'extra_query',
-        'assemblyai_webhook_url',
-        'assemblyai_webhook_auth_header_name',
-        'assemblyai_webhook_auth_header_value',
+        'assemblyai_webhook',
     }
 )
 """Shared `TranscriptionSettings` keys that may carry credentials or tokens and are always stripped."""

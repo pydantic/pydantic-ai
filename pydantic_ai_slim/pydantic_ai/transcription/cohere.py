@@ -16,6 +16,7 @@ from pydantic_ai.usage import RequestUsage
 from ._helpers import (
     download_audio_bytes,
     merge_extra_query,
+    merge_headers,
     normalize_media_type,
     warn_dropped_languages,
     warn_unsupported_common_settings,
@@ -155,10 +156,7 @@ class CohereTranscriptionModel(TranscriptionModel):
 
     def _headers(self, settings: CohereTranscriptionSettings) -> dict[str, str]:
         wrapper = self._provider.client._client_wrapper  # pyright: ignore[reportPrivateUsage]
-        headers = dict(wrapper.get_headers())
-        if extra_headers := settings.get('extra_headers'):
-            headers.update(extra_headers)
-        return headers
+        return merge_headers(wrapper.get_headers(), settings.get('extra_headers'))
 
     async def _post_transcription(
         self,

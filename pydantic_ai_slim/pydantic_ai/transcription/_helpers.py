@@ -76,6 +76,16 @@ def warn_unsupported_common_settings(
         warn_unsupported_setting(model_name, f'timestamps={timestamps!r}', stacklevel=stacklevel + 1)
 
 
+def merge_headers(base: Mapping[str, str], extra: Mapping[str, str] | None) -> dict[str, str]:
+    """Merge `extra` headers onto `base` case-insensitively so overrides replace default headers."""
+    if not extra:
+        return dict(base)
+    override_lower = {k.lower() for k in extra}
+    merged = {k: v for k, v in base.items() if k.lower() not in override_lower}
+    merged.update(extra)
+    return merged
+
+
 def merge_extra_query(
     params: list[tuple[str, str]],
     extra_query: Mapping[str, str | int | float | bool | Sequence[str]] | None,
