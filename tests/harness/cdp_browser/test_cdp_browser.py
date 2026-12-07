@@ -1686,7 +1686,7 @@ class TestCDPBrowserWindow:
                 f'--user-data-dir={profile}',
                 '--no-first-run',
                 '--no-default-browser-check',
-                'https://accounts.example.com',
+                'https://accounts.example.com/',
             ]
         ]
 
@@ -1712,6 +1712,30 @@ class TestCDPBrowserWindow:
         async with toolset:
             await toolset.browser_cdp('Runtime.evaluate', {'expression': '1'})
         assert len(chrome.windows) == 1
+
+    async def test_a_failed_or_cancelled_run_hands_off_nothing(self, chrome: FakeChrome, tmp_path: Path):
+        toolset = CDPBrowser(user_data_dir=tmp_path / 'profile', allow_keep_open=True).get_toolset()
+        assert isinstance(toolset, CDPBrowserToolset)
+        with pytest.raises(ValueError):
+            async with toolset:
+                await toolset.browser_cdp('Runtime.evaluate', {'expression': '1'}, keep_open=True)
+                raise ValueError('the run failed')
+
+        asked = anyio.Event()
+
+        async def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if not tool_returns(messages):
+                return ModelResponse(parts=[ToolCallPart('browser_cdp', evaluate('1', keep_open=True))])
+            asked.set()
+            await anyio.sleep_forever()
+            raise AssertionError('unreachable')  # pragma: no cover
+
+        capability = CDPBrowser(user_data_dir=tmp_path / 'profile', allow_keep_open=True)
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(Agent(FunctionModel(respond), capabilities=[capability]).run, 'hi')
+            await asked.wait()
+            tg.cancel_scope.cancel()
+        assert chrome.windows == [] and commands(chrome, None).count('Browser.close') == 2
 
     async def test_a_run_in_another_runs_chrome_cannot_keep_it_open(
         self, chrome: FakeChrome, tmp_path: Path, monkeypatch: pytest.MonkeyPatch

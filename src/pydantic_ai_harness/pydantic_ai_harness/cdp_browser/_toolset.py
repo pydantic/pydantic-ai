@@ -15,6 +15,7 @@ from typing import Annotated, Self
 from urllib.parse import urlparse
 
 import anyio
+import anyio.lowlevel
 from pydantic import Field
 
 from pydantic_ai import RunContext
@@ -440,7 +441,8 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
         self._entered -= 1
         if self._entered == 0:
             try:
-                await self._close(hand_off=self._keep_open)
+                # Only a run that ends normally hands off: a failed or cancelled one just closes.
+                await self._close(hand_off=self._keep_open and args[0] is None)
             finally:
                 self._keep_open = False
         return None
@@ -450,15 +452,19 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
         if self._exit_stack is None:
             return
         stack, self._exit_stack = self._exit_stack, None
-        if hand_off and not self._in_shared_chrome:
-            self._reopen_url = await self._own_url()
-        await self._close_own_tab()
-        self._client, self._tab = None, None
-        self._targets.clear()
         try:
-            await stack.aclose()
+            if hand_off and not self._in_shared_chrome:
+                # `aclose()` passes no exception, so a cancelled run is told apart here.
+                await anyio.lowlevel.checkpoint_if_cancelled()
+                self._reopen_url = await self._own_url()
         finally:
-            self._reopen_url = None
+            await self._close_own_tab()
+            self._client, self._tab = None, None
+            self._targets.clear()
+            try:
+                await stack.aclose()
+            finally:
+                self._reopen_url = None
 
     async def _own_url(self) -> str:
         """The origin of the page this run's tab shows, if the egress policy allows it.
@@ -474,8 +480,11 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
                     'targetInfo'
                 )
                 url = info.get('url') if is_str_keyed_dict(info) else None
-        if isinstance(url, str) and await self._navigation_refusal(url) is None:
-            return f'{urlparse(url).scheme}://{urlparse(url).netloc}'
+        if isinstance(url, str):
+            parsed = urlparse(url)
+            origin = f'{parsed.scheme}://{parsed.netloc}/'
+            if await self._navigation_refusal(origin) is None:
+                return origin
         return 'about:blank'
 
     async def _close_own_tab(self) -> None:
