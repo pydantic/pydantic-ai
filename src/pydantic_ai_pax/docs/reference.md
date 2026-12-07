@@ -4233,7 +4233,7 @@ is only queried with this choice; a missing email leaves the tag out), and
 `false` turns the tag off. Choose **User tag** in
 `/plugins configure observability`, or set `user_tag` in the plugin settings.
 Everything Pax records itself (session roots, UI records, and plugin load
-failures) uses the `pax` instrumentation scope.
+failures) uses the `pax` instrumentation scope (`clai2` before this release).
 
 Prompts, responses, tool arguments/results, and binary content such as image
 attachments are left out by default, so a Logfire token, even one set up for
@@ -4282,7 +4282,7 @@ variables), which the plugin's Logfire instance then reads
 with instead of `LOGFIRE_API_KEY`. Nothing reads them unless a capability asks the
 instance for one, so the key is only used then. A missing key is reported, and
 the SDK falls back to `LOGFIRE_API_KEY` as if none were chosen. Pax's own agent
-is named `pax`, so its runs are `invoke_agent clai2` spans and Logfire Agent
+is named `pax` (`clai2` before this release), so its runs are `invoke_agent pax` spans and Logfire Agent
 Control can address it by that name. `ui_events` (default `true`; set `false` to opt out) adds spans and logs in the
 `pax` scope for UI interactions: menus, slash commands, `/set`, plugin actions,
 `/keys`, prompt submissions, steering, interrupts, completions, and session start,
