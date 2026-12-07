@@ -1145,8 +1145,13 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             task_renderers=self.loader.task_renderers,
         )
         self.status.subagent = self.tasks.focused
+
         # The footer counts what can run: a prompt the terminal edits stays in the queue plugins see, not in the count.
-        self.status.queued = lambda: len(self.editor.runnable_prompts()) if self.editor is not None else self.queued
+        def runnable() -> list[QueuedPrompt]:
+            return self.editor.runnable_prompts() if self.editor is not None else self._queued_prompts()
+
+        self.status.queued = lambda: len(runnable())
+        self.status.queued_at = lambda: next((entry.queued_at for entry in runnable()), None)
         self.status.updates = self.updates.segment
         self.status.live = self._live_segment
         self.forks = Forks(
