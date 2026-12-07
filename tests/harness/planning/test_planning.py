@@ -44,6 +44,7 @@ from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import RunContext
 from pydantic_ai.usage import RunUsage
 from pydantic_ai_harness import ClearToolResults, HarnessDeprecationWarning
+from pydantic_ai_harness.background_tools import BackgroundTools
 from pydantic_ai_harness.planning import (
     InMemoryPlanStore,
     PlanEvent,
@@ -1953,6 +1954,57 @@ async def test_non_return_entry_in_tool_returns_metadata_is_ignored() -> None:
 
     result = await agent.run('go')
     assert _plan_records(result.all_messages()) == []
+
+
+async def test_plan_tool_run_in_the_background_does_not_record_the_plan_again() -> None:
+    """A plan tool run by `BackgroundTools` leaves the same history as a direct call, also after a JSON round-trip.
+
+    Regression test for https://github.com/pydantic/pydantic-ai/issues/14441.
+    """
+    store = InMemoryPlanStore()
+    turns = iter(
+        [
+            ToolCallPart('write_plan', {'items': [{'content': 'Step A', 'status': 'in_progress'}]}, tool_call_id='c1'),
+            ToolCallPart('add_task', {'content': 'Step B'}, tool_call_id='c2'),
+            ToolCallPart('read_plan', {}, tool_call_id='c3'),
+        ]
+    )
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        part = next(turns, None)
+        return ModelResponse(parts=[part if part is not None else TextPart('done')])
+
+    def agent() -> Agent[None, str]:
+        return Agent(FunctionModel(respond), capabilities=[Planning(store=store), BackgroundTools(tools='all')])
+
+    first = await agent().run('turn 1')
+    assert _plan_records(first.all_messages()) == []
+
+    loaded = ModelMessagesTypeAdapter.validate_json(ModelMessagesTypeAdapter.dump_json(first.all_messages()))
+    second = await agent().run('turn 2', message_history=loaded)
+    assert _plan_records(second.new_messages()) == []
+
+
+async def test_plan_in_another_background_tools_result_is_still_recorded() -> None:
+    """Only a plan tool's background result counts as showing the plan, not other text in a `<plan_reminder>` frame."""
+    store = InMemoryPlanStore()
+    await store.set_items([PlanItem(content='Step A', status=TaskStatus.in_progress)])
+    turns = iter([ToolCallPart('echo', {}, tool_call_id='c1')])
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        part = next(turns, None)
+        return ModelResponse(parts=[part if part is not None else TextPart('done')])
+
+    agent: Agent[None, str] = Agent(
+        FunctionModel(respond), capabilities=[Planning(store=store), BackgroundTools(tools='all')]
+    )
+
+    @agent.tool_plain
+    def echo() -> str:
+        return '<plan_reminder>\n1. [~] Step A\n(0/1 completed)\n</plan_reminder>'
+
+    result = await agent.run('go')
+    assert _plan_records(result.all_messages()) == ['<plan_reminder>\n1. [~] Step A\n(0/1 completed)\n</plan_reminder>']
 
 
 async def test_plan_tools_update_and_remove_through_the_recorded_store() -> None:

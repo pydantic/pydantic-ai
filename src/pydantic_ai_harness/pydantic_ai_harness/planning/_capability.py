@@ -22,6 +22,7 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.toolsets import AgentToolset
+from pydantic_ai_harness._background_completion import BackgroundToolResultPart
 from pydantic_ai_harness._typeguards import is_object_dict, is_object_list_or_tuple
 from pydantic_ai_harness._warn import positional_args_deprecated, warn_argument_ignored
 from pydantic_ai_harness.planning._store import InMemoryPlanStore, PlanStore
@@ -34,6 +35,7 @@ from pydantic_ai_harness.planning._toolset import (
     available_tool_names,
     frame_plan_text,
     framed_plan,
+    plan_in_reply,
     render_plan,
     resolve_run_store,
     tool_call_store,
@@ -158,6 +160,9 @@ class Planning(AbstractCapability[AgentDepsT]):
 
     _resolved_store: PlanStore | None = field(default=None, init=False, repr=False, compare=False)
 
+    _plan_calls: set[str] = field(default_factory=set[str], init=False, repr=False, compare=False)
+    """The ids of this run's plan tool calls that are running or replied with the plan."""
+
     _toolset: PlanningToolset[AgentDepsT] | None = field(default=None, init=False, repr=False, compare=False)
     """The one `planning` toolset, shared with every per-run copy so durable execution sees the leaf it registered."""
 
@@ -176,6 +181,7 @@ class Planning(AbstractCapability[AgentDepsT]):
         self.get_toolset()
         clone = copy(self)
         clone._resolved_store = clone._resolve_store(ctx)
+        clone._plan_calls = set()
         return clone
 
     def resolve_store(self, ctx: RunContext[AgentDepsT]) -> PlanStore:
@@ -265,6 +271,10 @@ class Planning(AbstractCapability[AgentDepsT]):
         # A provider-resume turn hands back a history ending in a suspended `ModelResponse`, echoed to the
         # provider verbatim to continue the turn, so only a request whose tail is a `ModelRequest` gets a reminder.
         if not messages or not isinstance(messages[-1], ModelRequest):
+            return request_context
+        # Only a call whose reply hasn't arrived yet needs tracking.
+        self._plan_calls.intersection_update(_awaited_background_replies(messages, self._plan_calls))
+        if self._plan_calls:
             return request_context
         items = await self._read_plan(ctx)
         # Compaction replaces what came before its boundary, so a plan there is no longer seen by the model.
@@ -359,11 +369,14 @@ _PLAN_NOTE = (
 """The fixed note in the instructions while `inject` is set, saying what the plan's tag holds."""
 
 
+_PLAN_TOOL_NAMES = available_tool_names(subtasks=True)
+
+
 def _latest_plan(messages: Sequence[ModelMessage]) -> str | None:
     """The latest plan visible in `messages`, in its frame: one a plan tool returned or `Planning` recorded.
 
     Found by metadata or by type. A plan tool's return counts only while its content still holds the plan its metadata
-    names.
+    names; a plan tool's background result, by the plan it ends with.
     """
     for message in reversed(messages):
         if not isinstance(message, ModelRequest):
@@ -374,6 +387,10 @@ def _latest_plan(messages: Sequence[ModelMessage]) -> str | None:
                     plan = _plan_from_metadata(part.metadata, part.content) or _nested_plan(part)
                 case PlanReminderPart():
                     plan = frame_plan_text(part.content)
+                case BackgroundToolResultPart(tool_name=tool_name, content=str() as content) if (
+                    tool_name in _PLAN_TOOL_NAMES
+                ):
+                    plan = plan_in_reply(content)
                 case UserPromptPart() if not isinstance(part.content, str):
                     plan = _recorded_plan(part.content)
                 case _:
@@ -381,6 +398,25 @@ def _latest_plan(messages: Sequence[ModelMessage]) -> str | None:
             if plan is not None:
                 return plan
     return None
+
+
+def _awaited_background_replies(messages: Sequence[ModelMessage], plan_calls: set[str]) -> set[str]:
+    """The ids of the plan tool calls `BackgroundTools` runs whose replies, which will show the plan, haven't arrived."""
+    # A background call's own return is the "running in background" note, without the plan's metadata.
+    pending: set[str] = set()
+    for message in messages:
+        if not isinstance(message, ModelRequest):
+            continue
+        for part in message.parts:
+            if isinstance(part, BackgroundToolResultPart):
+                pending.discard(part.tool_call_id)
+            elif (
+                isinstance(part, ToolReturnPart)
+                and part.tool_call_id in plan_calls
+                and not (is_str_dict(part.metadata) and part.metadata.get('origin') == PLAN_ORIGIN)
+            ):
+                pending.add(part.tool_call_id)
+    return pending
 
 
 def _plan_from_metadata(metadata: object, content: object) -> str | None:

@@ -13,7 +13,7 @@ from pydantic import BaseModel
 
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.durable_exec import BaseDurabilityCapability
-from pydantic_ai.framing import register_tag, wrap
+from pydantic_ai.framing import close_tag, open_tag, register_tag, wrap
 from pydantic_ai.messages import ToolReturn
 from pydantic_ai.tools import AgentDepsT, RunContext, ToolFuncContext
 from pydantic_ai.toolsets import FunctionToolset, ToolsetTool
@@ -147,7 +147,8 @@ PLAN_ORIGIN = 'pydantic-ai-harness.planning.plan_reminder.v1'
 
 A plan tool's `ToolReturnPart` carries `{'origin': PLAN_ORIGIN, 'plan': <framed plan>}`. A plan `Planning` records is a
 `PlanReminderPart`; an earlier version recorded a `TextContent` with `{'origin': PLAN_ORIGIN}` instead. `Planning`
-finds the latest plan in the conversation by this metadata and that type, never by text.
+finds the latest plan in the conversation by this metadata and that type. A plan tool run by `BackgroundTools` loses
+the metadata, so there the plan is the last frame of its typed result (`plan_in_reply`).
 """
 
 _PLAN_REMINDER_TAG = register_tag('plan_reminder')
@@ -166,6 +167,13 @@ def frame_plan_text(plan: str) -> str:
     framing tag is escaped as `&lt;`.
     """
     return wrap(_PLAN_REMINDER_TAG, f'\n{plan}\n')
+
+
+def plan_in_reply(reply: str) -> str | None:
+    """The framed plan a plan tool's reply ends with: its last `<plan_reminder>` frame, as the frame's body is escaped."""
+    start = reply.rfind(open_tag(_PLAN_REMINDER_TAG))
+    end = reply.find(close := close_tag(_PLAN_REMINDER_TAG), start)
+    return reply[start : end + len(close)] if 0 <= start < end else None
 
 
 class _PlanReply(str):
@@ -543,16 +551,25 @@ class PlanningToolset(FunctionToolset[AgentDepsT]):
         store is resolved once for the call, so each durable operation it makes uses that store.
         """
         store = await resolve_run_store(ctx, self._capability, self)
-        # Always the run's turn first, so two calls can't each hold the lock the other waits for.
-        async with self._turn(('run', ctx.run_id)), self._turn(('store', id(store))):
-            if self._operations is None:
-                result = await super().call_tool(name, tool_args, ctx, tool)
-            else:
-                token = _TOOL_CALL_STORE.set(store)
-                try:
+        # Tracked from the start, as a background call can change the store before its reply arrives.
+        run_capability = find_run_capability(ctx, self._capability, self) or self._capability
+        calls = run_capability._plan_calls  # pyright: ignore[reportPrivateUsage]
+        calls.add(call_id := ctx.tool_call_id or '')
+        result: Any = None
+        try:
+            # Always the run's turn first, so two calls can't each hold the lock the other waits for.
+            async with self._turn(('run', ctx.run_id)), self._turn(('store', id(store))):
+                if self._operations is None:
                     result = await super().call_tool(name, tool_args, ctx, tool)
-                finally:
-                    _TOOL_CALL_STORE.reset(token)
+                else:
+                    token = _TOOL_CALL_STORE.set(store)
+                    try:
+                        result = await super().call_tool(name, tool_args, ctx, tool)
+                    finally:
+                        _TOOL_CALL_STORE.reset(token)
+        finally:
+            if not isinstance(result, _PlanReply):
+                calls.discard(call_id)
         if isinstance(result, _PlanReply):
             return ToolReturn(str(result), metadata={'origin': PLAN_ORIGIN, 'plan': result.plan})
         return result
