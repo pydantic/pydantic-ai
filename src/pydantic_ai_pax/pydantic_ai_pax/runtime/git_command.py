@@ -19,6 +19,6 @@ def git_options(*, hooks: bool = False) -> tuple[str, ...]:
     return options
 
 
-def git_command(*args: str, hooks: bool = False) -> list[str]:
-    """`git` argv for `args` prefixed with `git_options(hooks=hooks)`."""
-    return ['git', *git_options(hooks=hooks), *args]
+def git_command(git: str, *args: str, hooks: bool = False) -> list[str]:
+    """Argv running `git`, the program `processes.git_executable` found, with `git_options(hooks=hooks)` and `args`."""
+    return [git, *git_options(hooks=hooks), *args]

@@ -57,6 +57,7 @@ Pass a name in the form `<provider>:<model>` to [`Agent`][pydantic_ai.Agent] to 
 | [OpenAI Codex](openai-codex.md) | Subscription access | `openai-codex:` |
 | [OpenAI Decisions API](openai.md#decisions-api) | [Decision model](decision.md) | `openai-decisions:` |
 | [OpenRouter](openrouter.md) | Gateway | `openrouter:` |
+| [OpenRouter decisions](openrouter.md#decision-models) | [Decision models](decision.md) | `openrouter-decisions:` |
 | [Oracle Cloud Infrastructure (OCI) Generative AI](compatible-apis.md#oci-generative-ai) | Cloud platform | explicit [`OpenAICompatibleProvider`][pydantic_ai.providers.openai_compatible.OpenAICompatibleProvider] |
 | [Otari](compatible-apis.md#otari) | Gateway | `otari:` |
 | [OVHcloud AI Endpoints](compatible-apis.md#ovhcloud-ai-endpoints) | Cloud platform | `ovhcloud:` |
@@ -353,7 +354,7 @@ raise that as a model error too, before the agent sees the response, so it's han
 
 | Exception | Raised when |
 |---|---|
-| [`ModelEmptyResponseError`][pydantic_ai.exceptions.ModelEmptyResponseError] | The provider sent no response, e.g. a stream that ended before its first event, or a completion without choices. Often a transient glitch, so sending the request again may help. [`RetryOnModelErrors`](../capabilities/retry-on-model-errors.md) doesn't retry it by default; pass `retry_on=(*TRANSIENT_MODEL_ERRORS, ModelEmptyResponseError)` to include it. |
+| [`ModelEmptyResponseError`][pydantic_ai.exceptions.ModelEmptyResponseError] | The provider sent no response, e.g. a stream that ended before its first event, or a completion without choices. Often a transient glitch, so sending the request again may help, which [`RetryOnModelErrors`](../capabilities/retry-on-model-errors.md) does by default. In `fallback_on` and `retry_on`, it also stands for an [empty response the provider ended with an error](../capabilities/model-fallback.md#empty-error-responses). |
 | [`ModelInvalidResponseError`][pydantic_ai.exceptions.ModelInvalidResponseError] | The response couldn't be read, e.g. a completion that doesn't match the API's schema. Sending the same request again often gets the same response. |
 
 Both are also an [`UnexpectedModelBehavior`][pydantic_ai.exceptions.UnexpectedModelBehavior], which these responses used
@@ -546,7 +547,10 @@ which Pydantic AI refuses before sending it with a
 [`ModelFeatureUnsupportedError`][pydantic_ai.exceptions.ModelFeatureUnsupportedError] when the model's
 [profile](#inspecting-a-models-profile) says it doesn't support what the request asks for, like Native Output or a
 `tool_choice` that forces tool use. To fall back only on some of them, pass those categories
-as `fallback_on`, e.g. `fallback_on=(ModelRateLimitError, ModelUnavailableError, ModelServerError)`.
+as `fallback_on`, e.g. `fallback_on=(ModelRateLimitError, ModelUnavailableError, ModelServerError)`. To also fall
+back on an [empty response the provider ended with an error](../capabilities/model-fallback.md#empty-error-responses),
+which the agent otherwise sends a retry prompt or, when the output type allows `None`, accepts as `None`, name `ModelEmptyResponseError`:
+`fallback_on=(ModelAPIError, ModelEmptyResponseError)`.
 
 This behavior is controlled by the `fallback_on` parameter (see
 [`FallbackModel`][pydantic_ai.models.fallback.FallbackModel]), which accepts exception types,
@@ -825,14 +829,15 @@ print(result.output)
     the token limit mid-thinking), and an empty or thinking-only response with a `'content_filter'` finish
     reason raises [`ContentFilterError`][pydantic_ai.exceptions.ContentFilterError]. Other empty or thinking-only
     responses are re-prompted, up to the output retry limit. Non-empty responses are handled normally
-    regardless of finish reason: a function tool call truncated mid-arguments is re-prompted like any other
-    invalid-arguments failure, and only once its retry budget is exhausted does it surface as
-    [`IncompleteToolCall`][pydantic_ai.exceptions.IncompleteToolCall] (a subclass of
-    `OutputTokenLimitExceeded`, itself an `UnexpectedModelBehavior`). The exceptions are output that was cut off at
-    `'length'` into JSON that doesn't parse, or into a tool call with no arguments: an output tool call raises
-    `IncompleteToolCall` right away, and
-    [`NativeOutput`][pydantic_ai.output.NativeOutput] or [`PromptedOutput`][pydantic_ai.output.PromptedOutput]
-    text raises `OutputTokenLimitExceeded` right away.
+    regardless of finish reason, except for output that was cut off at `'length'`. A tool call, function or output
+    tool alike, whose arguments were cut off into JSON that doesn't parse, or into no arguments that the tool's
+    schema doesn't accept, raises [`IncompleteToolCall`][pydantic_ai.exceptions.IncompleteToolCall] (a subclass of
+    `OutputTokenLimitExceeded`, itself an `UnexpectedModelBehavior`) right away. A function tool call in a response
+    that also has an output tool call with valid arguments is not treated as cut off: under the `'graceful'` and
+    `'exhaustive'` [end strategies](../output.md#parallel-output-tool-calls) it's retried, and under `'early'` it's
+    skipped once that output becomes the final result. [`NativeOutput`][pydantic_ai.output.NativeOutput] or
+    [`PromptedOutput`][pydantic_ai.output.PromptedOutput] text that was cut off into JSON that doesn't parse raises
+    `OutputTokenLimitExceeded` right away.
 
     All of these are raised from the agent loop, after `model.request()` has already returned
     successfully, so an exception-based `fallback_on` can't catch them: not the default

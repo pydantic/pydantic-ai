@@ -499,9 +499,9 @@ unaffected.
 
 The docstrings are read from the enum's source, including the cell of a Jupyter or IPython notebook it was
 defined in. An opted-in enum with no source to read, such as one built by calling an opted-in enum class
-(`Priority('Urgency', {...})`), is sent as its plain list of values, with an
-[`EnumDocstringsUnavailableWarning`][pydantic_ai.exceptions.EnumDocstringsUnavailableWarning]; describe such
-options with [`Choices()`][pydantic_ai.output.Choices] instead.
+(`Priority('Urgency', {...})`) or one in a module installed as bytecode only, without its `.py` file, is sent as
+its plain list of values, with an [`EnumDocstringsUnavailableWarning`][pydantic_ai.exceptions.EnumDocstringsUnavailableWarning].
+Install the module's `.py` source, or describe such options with [`Choices()`][pydantic_ai.output.Choices] instead.
 
 Wherever Pydantic AI describes an opted-in enum to a model — a tool parameter, an [output type](output.md), or a
 field of a model of your own — the descriptions come along.
@@ -551,7 +551,9 @@ The same `annotations` argument is available on [`Tool`][pydantic_ai.tools.Tool]
 Annotations are facts you state about a tool, and they're never sent to the model. A capability may act on an
 annotation you set, since you set it on purpose. One you leave unset (`None`) means nothing and never changes
 anything. In Pydantic AI itself, [realtime sessions](realtime/tools.md#long-running-tools) act on `long_running=True`,
-and nothing acts on the other annotations yet. How a tool runs is also set by separate fields on the tool:
+and nothing acts on the other annotations yet. A capability that acts on an annotation says so in its docs: Pydantic AI
+Harness's [`BackgroundTools`](harness/background-tools.md#long-running-tools) runs a `long_running` tool in the
+background by default. How a tool runs is also set by separate fields on the tool:
 
 - `durable` decides whether a [durable execution](durable_execution/overview.md#running-a-tool-outside-the-durable-unit) engine runs the tool in a durable unit. Annotations don't change it: a `long_running` or `read_only` tool keeps the engine's default placement unless you set `durable` yourself.
 - `sequential` makes the tool a [barrier](tools-advanced.md#parallel-tool-calls-concurrency) that runs alone.
