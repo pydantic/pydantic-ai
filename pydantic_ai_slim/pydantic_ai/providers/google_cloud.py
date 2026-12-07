@@ -44,6 +44,11 @@ class GoogleCloudProvider(BaseGoogleProvider):
         """The Google Auth credentials configured on the underlying client, if any."""
         return self._client._api_client._credentials  # pyright: ignore[reportPrivateUsage]
 
+    @property
+    def http_client(self) -> AsyncHTTPClient | None:
+        """The async HTTP client configured on the underlying Google client, if any."""
+        return self._client._api_client._async_httpx_client  # pyright: ignore[reportPrivateUsage]
+
     def __init__(
         self,
         *,

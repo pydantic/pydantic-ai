@@ -243,7 +243,17 @@ class DeepgramTranscriptionModel(TranscriptionModel):
         if settings.get('extra_body') is not None:
             warn_unsupported_setting(self.model_name, 'extra_body', stacklevel=5)
         data, media_type = await download_audio_bytes(audio)
-        headers['Content-Type'] = normalize_media_type(media_type)
+        base_media_type = normalize_media_type(media_type)
+        if not (
+            base_media_type.startswith('audio/')
+            or base_media_type.startswith('video/')
+            or base_media_type == 'application/octet-stream'
+        ):
+            raise UserError(
+                'Deepgram binary transcription requires an audio, video, or octet-stream media type, '
+                f'got {media_type!r}'
+            )
+        headers['Content-Type'] = base_media_type
         return None, data
 
     def _map_response(

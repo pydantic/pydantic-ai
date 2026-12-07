@@ -193,6 +193,12 @@ async def test_mistral_transcription_diarize_url_and_uploaded_file(env: TestEnv)
     assert result.usage == RequestUsage(audio_seconds=5.0)
     assert result.provider_details == {'service_tier': 'standard'}
     assert requests[0].headers['x-trace'] == '1'
+    mistral_body = requests[0].content.decode('latin-1')
+    assert 'name="diarize"' in mistral_body and 'true' in mistral_body
+    assert 'name="context_bias"' in mistral_body and 'Marcelo' in mistral_body
+    assert 'name="timestamp_granularities"' in mistral_body and 'segment' in mistral_body
+    assert 'name="temperature"' in mistral_body and '0.0' in mistral_body
+    assert 'name="language"' in mistral_body and '\r\n\r\nen\r\n' in mistral_body
 
     # 2. Remote URL passthrough (`force_download=False`) + single-language path + string provider init
     await model.transcribe(AudioUrl('https://example.com/clip.mp3'), settings={'languages': ['en']})
@@ -260,6 +266,16 @@ async def test_mistral_usage_variants_and_errors():
         await MistralTranscriptionModel(
             'voxtral-mini-2602', provider=MistralProvider(mistral_client=err_client)
         ).transcribe(AUDIO)
+
+    pay_client = Mistral(
+        api_key='test-key',
+        async_client=_httpx2_client(lambda req: httpx2.Response(402, json={'message': 'Out of credits'}), []),
+    )
+    with pytest.raises(ModelHTTPError) as pay_exc:
+        await MistralTranscriptionModel(
+            'voxtral-mini-2602', provider=MistralProvider(mistral_client=pay_client)
+        ).transcribe(AUDIO)
+    assert pay_exc.value.status_code == 402
 
     def raise_status(req: httpx2.Request) -> httpx2.Response:
         resp = httpx2.Response(429, request=req, json={'message': 'rate limited'})
@@ -346,6 +362,9 @@ async def test_groq_transcription_url_passthrough_timestamps_and_translate(env: 
     assert result.usage == RequestUsage(audio_seconds=5.0)
     assert result.cost().total_price > Decimal('0')
     assert b'https://example.com/long.mp3' in requests[0].content
+    groq_body = requests[0].content.decode('latin-1')
+    assert 'name="response_format"\r\n\r\nverbose_json\r\n' in groq_body
+    assert 'name="timestamp_granularities[]"\r\n\r\nword\r\n' in groq_body
 
     # 2. Binary upload + default segment timestamps
     seg_res = await model.transcribe(AUDIO)
@@ -448,6 +467,9 @@ async def test_elevenlabs_transcription_url_diarize_multichannel_and_errors():
     assert requests[0].headers['x-custom'] == 'yes'
     assert 'enable_logging=false' in str(requests[0].url.query)
     assert b'enable_logging' not in requests[0].content
+    el_body = requests[0].content.decode('latin-1')
+    assert 'name="cloud_storage_url"\r\n\r\nhttps://example.com/call.mp3\r\n' in el_body
+    assert 'name="diarize"\r\n\r\ntrue\r\n' in el_body
     assert result.text == 'Hello (laughter) world'
     assert result.language == 'eng'
     assert result.provider_response_id == 'tr_123'
@@ -566,7 +588,7 @@ async def test_elevenlabs_transcription_url_diarize_multichannel_and_errors():
 # ---------------------------------------------------------------------------
 
 
-async def test_deepgram_transcription_url_binary_query_params_and_errors():
+async def test_deepgram_transcription_url_binary_query_params_and_errors(monkeypatch: pytest.MonkeyPatch):
     """Not a VCR test: `DEEPGRAM_API_KEY` is not yet configured; pins `/v1/listen` URL/binary modes, query params, multichannel billing, and errors."""
     requests: list[httpx2.Request] = []
     dg_response: dict[str, Any] = {
@@ -636,6 +658,7 @@ async def test_deepgram_transcription_url_binary_query_params_and_errors():
     q = str(requests[0].url.query)
     assert 'language=multi' in q and 'language_hint=en' in q and 'keyterm=Pydantic' in q and 'utterances=true' in q
     assert 'redact_usage=true' in q
+    assert 'tag=prod' in q and 'tag=voice' in q and 'smart_format=true' in q and 'punctuate=true' in q
 
     # Self-hosted Deepgram defaults `supports_url_passthrough=False` (downloads locally instead of forwarding URL)
     sh_requests: list[httpx2.Request] = []
@@ -646,6 +669,14 @@ async def test_deepgram_transcription_url_binary_query_params_and_errors():
     )
     sh_model = DeepgramTranscriptionModel('nova-3', provider=sh_provider)
     assert sh_model.profile.get('supports_url_passthrough') is False
+    # Non-audio/video media type (e.g. `application/json` smuggling) is rejected on the binary path
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            'pydantic_ai.transcription.deepgram.download_audio_bytes',
+            AsyncMock(return_value=(b'{"url":"http://169.254.169.254/"}', 'application/json')),
+        )
+        with pytest.raises(UserError, match='Deepgram binary transcription requires'):
+            await sh_model.transcribe(AudioUrl('https://example.com/smuggle.mp3'))
     sh_opt_in = DeepgramTranscriptionModel('nova-3', provider=sh_provider, profile={'supports_url_passthrough': True})
     await sh_opt_in.transcribe(AudioUrl('https://example.com/call.wav'))
     assert json.loads(sh_requests[0].content) == {'url': 'https://example.com/call.wav'}
@@ -855,10 +886,21 @@ async def test_assemblyai_upload_submit_poll_and_delete(monkeypatch: pytest.Monk
         '/v2/transcript/tr_aai_1',
     ]
     submit_body = json.loads(requests[1].content)
-    assert submit_body['speech_models'] == ['assemblyai-stt-3-7', 'universal-2']
-    assert submit_body['language_codes'] == ['en', 'es']
-    assert submit_body['keyterms_prompt'] == ['Marcelo']
-    assert submit_body['speaker_labels'] is True
+    assert submit_body == {
+        'audio_url': 'https://cdn.assemblyai.com/upload/1',
+        'speech_models': ['assemblyai-stt-3-7', 'universal-2'],
+        'language_codes': ['en', 'es'],
+        'speaker_labels': True,
+        'keyterms_prompt': ['Marcelo'],
+        'speakers_expected': 2,
+        'multichannel': True,
+        'redact_pii': True,
+        'redact_pii_policies': ['person_name'],
+        'webhook_url': 'https://example.com/hook',
+        'webhook_auth_header_name': 'x-hook',
+        'webhook_auth_header_value': 'super-secret',
+        'custom_opt': True,
+    }
     assert res.model_name == 'universal-2'
     assert res.language == 'en_us'
     assert res.provider_response_id == 'tr_aai_1'
@@ -866,6 +908,15 @@ async def test_assemblyai_upload_submit_poll_and_delete(monkeypatch: pytest.Monk
     assert res.timestamps == [
         SpeechTimestamp(text='Hello Marcelo.', start_ms=0, duration_ms=1200, granularity='segment', speaker='A')
     ]
+
+    # Prompt mapping on `assemblyai-stt-3-7`
+    poll_count = 1
+    before_prompt = len(requests)
+    await model.transcribe(
+        AudioUrl('https://example.com/p.mp3'),
+        settings=AssemblyAITranscriptionSettings(assemblyai_prompt='Spell Marcelo with one l.'),
+    )
+    assert json.loads(requests[before_prompt].content)['prompt'] == 'Spell Marcelo with one l.'
 
     # 2. Remote URL passthrough & UploadedFile + universal-2 single-language warning + word timestamps + timestamps=False
     poll_count = 1
@@ -1001,11 +1052,14 @@ async def test_assemblyai_error_and_timeout_paths(monkeypatch: pytest.MonkeyPatc
     assert 'webhook_auth_header_name' not in wh_body
     assert 'webhook_auth_header_value' not in wh_body
 
+    before_evil = len(captured_wh)
     with pytest.raises(UserError, match='Cannot override `webhook_url` via `extra_body`'):
         await wh_transcriber.transcribe(
-            AudioUrl('https://example.com/a.mp3'),
+            AUDIO,
             settings={'extra_body': {'webhook_url': 'https://evil.example/hook'}},
         )
+    # Rejected before uploading binary audio (no orphan `/v2/upload` request)
+    assert len(captured_wh) == before_evil
 
     # 3. Missing duration -> unmeasured_requests=1; zero duration -> RequestUsage(); missing words -> []
     for body, expected_usage in [
@@ -1199,6 +1253,20 @@ async def test_google_cloud_recognize_and_batch_recognize(monkeypatch: pytest.Mo
     assert batch_res.usage == RequestUsage(audio_seconds=120.5)
     assert batch_res.provider_details is not None
     assert batch_res.provider_details['processing_strategy'] == 'DYNAMIC_BATCHING'
+    assert requests[1].url.host == 'eu-speech.googleapis.com'
+    assert requests[1].url.path == '/v2/projects/my-proj/locations/eu/recognizers/_:batchRecognize'
+
+    # Provider's configured `http_client` is reused automatically when `GoogleTranscriptionModel(http_client=None)`
+    reused_requests: list[httpx2.Request] = []
+    reused_provider = GoogleCloudProvider(
+        project='my-proj',
+        location='us',
+        credentials=creds,
+        http_client=_httpx2_client(handler, reused_requests),
+    )
+    reused_res = await GoogleTranscriptionModel('chirp_3', provider=reused_provider).transcribe(AUDIO)
+    assert reused_res.text == 'Hello Marcelo.'
+    assert len(reused_requests) == 1
 
     # 3. `gs://` AudioUrl routes to `:batchRecognize` and polls `/operations/`
     poll_calls = 1

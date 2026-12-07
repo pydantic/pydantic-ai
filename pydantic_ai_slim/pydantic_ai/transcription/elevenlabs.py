@@ -8,7 +8,7 @@ import httpx2
 
 from pydantic_ai import _model_errors
 from pydantic_ai.exceptions import ModelAPIError, UserError
-from pydantic_ai.messages import AudioUrl, SpeechTimestamp, UploadedFile, VideoUrl
+from pydantic_ai.messages import AudioUrl, BinaryContent, SpeechTimestamp, UploadedFile, VideoUrl
 from pydantic_ai.models import check_allow_model_requests
 from pydantic_ai.providers import Provider, infer_provider
 from pydantic_ai.providers.elevenlabs import ElevenLabsProvider
@@ -167,13 +167,7 @@ class ElevenLabsTranscriptionModel(TranscriptionModel):
         profile = self.profile
         warn_unsupported_common_settings(self.model_name, settings, profile)
         form_fields = _build_form_fields(self.model_name, settings, profile)
-        files: dict[str, tuple[str, bytes, str]] | None = None
-        if isinstance(audio, (AudioUrl, VideoUrl)) and not audio.force_download:
-            form_fields['cloud_storage_url'] = audio.url
-        else:
-            data, media_type = await download_audio_bytes(audio)
-            base_media_type = normalize_media_type(media_type)
-            files = {'file': ('audio', data, base_media_type)}
+        multipart = await _build_multipart(audio, form_fields)
 
         headers: dict[str, str] = {'xi-api-key': self._provider.api_key}
         if extra_headers := settings.get('extra_headers'):
@@ -185,12 +179,10 @@ class ElevenLabsTranscriptionModel(TranscriptionModel):
         try:
             if timeout is not None:
                 response = await self._provider.client.post(
-                    url, headers=headers, params=params, data=form_fields, files=files, timeout=timeout
+                    url, headers=headers, params=params, files=multipart, timeout=timeout
                 )
             else:
-                response = await self._provider.client.post(
-                    url, headers=headers, params=params, data=form_fields, files=files
-                )
+                response = await self._provider.client.post(url, headers=headers, params=params, files=multipart)
         except httpx2.HTTPStatusError as e:
             raise _model_errors.transport_status_error(self.model_name, e.response) from e
         except httpx2.TransportError as e:
@@ -229,6 +221,24 @@ class ElevenLabsTranscriptionModel(TranscriptionModel):
             provider_response_id=response_id if isinstance(response_id, str) else None,
             provider_details=provider_details or None,
         )
+
+
+async def _build_multipart(
+    audio: AudioUrl | VideoUrl | BinaryContent,
+    form_fields: dict[str, str | list[str]],
+) -> list[tuple[str, tuple[None, str] | tuple[str, bytes, str]]]:
+    multipart: list[tuple[str, tuple[None, str] | tuple[str, bytes, str]]] = []
+    if isinstance(audio, (AudioUrl, VideoUrl)) and not audio.force_download:
+        form_fields['cloud_storage_url'] = audio.url
+    else:
+        data, media_type = await download_audio_bytes(audio)
+        multipart.append(('file', ('audio', data, normalize_media_type(media_type))))
+    for key, value in form_fields.items():
+        if isinstance(value, list):
+            multipart.extend((key, (None, item)) for item in value)
+        else:
+            multipart.append((key, (None, value)))
+    return multipart
 
 
 def _build_query_params(settings: ElevenLabsTranscriptionSettings) -> tuple[tuple[str, str], ...] | None:

@@ -130,7 +130,7 @@ class GoogleTranscriptionModel(TranscriptionModel):
         if not isinstance(resolved, GoogleCloudProvider):
             raise UserError('`GoogleTranscriptionModel` requires a `GoogleCloudProvider` or `provider="google-cloud"`.')
         self._provider = resolved
-        self._http_client = http_client or create_async_httpx2_client()
+        self._http_client = http_client or resolved.http_client or create_async_httpx2_client()
         super().__init__(settings=settings, profile=profile)
 
     def _default_profile(self) -> TranscriptionModelProfile:

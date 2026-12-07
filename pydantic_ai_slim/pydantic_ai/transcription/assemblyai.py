@@ -177,8 +177,9 @@ class AssemblyAITranscriptionModel(TranscriptionModel):
 
         headers = self._headers(typed_settings)
         timeout = typed_settings.get('timeout')
-        audio_url = await self._resolve_audio_url(audio, headers, timeout=timeout)
-        body = _build_submit_body(self.model_name, audio_url, typed_settings, profile)
+        # Build and validate request settings before uploading binary audio so rejected requests never leave orphan uploads.
+        body = _build_submit_body(self.model_name, '', typed_settings, profile)
+        body['audio_url'] = await self._resolve_audio_url(audio, headers, timeout=timeout)
         payload = await self._request_json(
             'POST', f'{self.base_url}/v2/transcript', headers=headers, json_body=body, timeout=timeout
         )
