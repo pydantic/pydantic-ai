@@ -4795,8 +4795,22 @@ class _PerRunAudit(AbstractCapability[object]):
         self.calls.append(TaskRunContext.get() is not None)
 
 
+@dataclass
+class _AuditingWrapper(WrapperCapability[object]):
+    calls: list[bool] = field(default_factory=list[bool])
+
+    async def before_run(self, ctx: RunContext[object]) -> None:
+        await self.record(ctx)
+
+    @durable_operation(name='record')
+    async def record(self, ctx: RunContext[object]) -> None:
+        self.calls.append(TaskRunContext.get() is not None)
+
+
 @pytest.mark.parametrize('blockbuster_enabled', [False])
-@pytest.mark.parametrize('case', ['unbound', 'id_less', 'wrapped', 'wrapped_replacement', 'engine_added_by_run'])
+@pytest.mark.parametrize(
+    'case', ['unbound', 'id_less', 'wrapped', 'wrapped_replacement', 'wrapper_operations', 'engine_added_by_run']
+)
 async def test_prefect_durability_rejects_unbound_durable_operations_from_per_run_capability(
     blockbuster_enabled: bool, case: str
 ) -> None:
@@ -4808,6 +4822,9 @@ async def test_prefect_durability_rejects_unbound_durable_operations_from_per_ru
         run_capabilities = [WrapperCapability(wrapped=audit)]
     if case == 'wrapped_replacement':
         agent_capabilities.insert(0, _PerRunAudit())
+    elif case == 'wrapper_operations':
+        audit = _AuditingWrapper(wrapped=AbstractCapability[object]())
+        run_capabilities = [audit]
     elif case == 'engine_added_by_run':
         agent_capabilities, run_capabilities = [], [PrefectDurability(), audit]
     agent = Agent(TestModel(), name=f'durability_per_run_operation_{case}', capabilities=agent_capabilities)

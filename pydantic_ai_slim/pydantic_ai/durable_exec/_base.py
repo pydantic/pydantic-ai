@@ -1179,7 +1179,8 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
             raise UserError(
                 f'{prefix} when they have `@durable_operation` methods the agent did not bind: {names}. '
                 f'Attach them at agent construction time so `{type(self).__name__}.for_agent()` binds their '
-                f'operations to {self.engine_name} {self.durable_unit_plural}.'
+                f'operations to {self.engine_name} {self.durable_unit_plural}, or replace a capability the agent was '
+                f'constructed with, unwrapped and under its `id`, to dispatch through its bound operations.'
             )
 
     def _has_unbound_operations(self, capability: AbstractCapability[AgentDepsT]) -> bool:
@@ -1187,15 +1188,17 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
 
         Dispatch only reaches the capability the run registered under its `id`, never one behind a wrapper.
         """
-        wrapped = isinstance(capability, WrapperCapability)
-        while isinstance(capability, WrapperCapability):
-            capability = capability.wrapped
-        if not (operations := collect_capability_operations(capability)):
-            return False
+        operations = collect_capability_operations(capability)
         if (capability_id := capability.id) is None:
             # An id-less capability that opts out of binding rejects its own durable runs.
-            return capability._durable_operations_need_id
-        return wrapped or any((capability_id, name) not in self._bound_capability_operations for name in operations)
+            unbound = bool(operations) and capability._durable_operations_need_id
+        else:
+            unbound = any((capability_id, name) not in self._bound_capability_operations for name in operations)
+        wrapped: list[AbstractCapability[AgentDepsT]] = []
+        while isinstance(capability, WrapperCapability):
+            capability = capability.wrapped
+            wrapped.append(capability)
+        return unbound or any(collect_capability_operations(layer) for layer in wrapped)
 
     def _validate_override_capabilities(self, capabilities: Sequence[AbstractCapability[AgentDepsT]]) -> None:
         """Validate what `override(capabilities=...)` keeps of the agent's own capabilities.
