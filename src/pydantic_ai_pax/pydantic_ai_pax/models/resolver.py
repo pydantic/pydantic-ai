@@ -55,6 +55,10 @@ def _check_built(provider: str, built: Mapping[str, str], *, plugin: bool) -> No
             raise _no_api_key(provider)
 
 
+_UNPOOLED = frozenset({'claude-agent'})
+"""Providers whose accounts run only when a model names one: `@*` and `accounts.pool` leave them out."""
+
+
 @dataclass(kw_only=True)
 class ModelResolver:
     """Load provider integrations on demand, retaining Codex authentication per conversation."""
@@ -149,6 +153,10 @@ class ModelResolver:
 
     async def _accounts(self, ref: ModelRef) -> 'list[Account]':
         """The accounts `@*`, or a pooled name without a profile, runs on; none for a name on one account."""
+        if ref.provider in _UNPOOLED:
+            if ref.profile == ALL:
+                raise UserError(f'{ref.provider} accounts are used one at a time: name one, as {ref.provider}@PROFILE.')
+            return []
         if ref.profile == ALL:
             if not (members := await self._pool(ref.provider)):
                 raise UserError(f'No {ref.provider} account is signed in. Add one with /accounts.')

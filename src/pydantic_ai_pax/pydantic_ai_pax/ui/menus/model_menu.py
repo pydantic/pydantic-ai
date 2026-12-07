@@ -196,6 +196,7 @@ def setting_label(key: str) -> str:
         'anthropic_thinking_display': 'Thinking Display',
         'anthropic_preserved_thinking': 'Preserved Thinking',
         'anthropic_interleaved_thinking': 'Interleaved Thinking',
+        'claude_agent_inherit_mcp_servers': 'Claude Code MCP Servers',
         'glm_thinking': 'Thinking (GLM)',
         'glm_clear_thinking': 'Clear Thinking (GLM)',
         'glm_reasoning_effort': 'Reasoning Effort (GLM)',

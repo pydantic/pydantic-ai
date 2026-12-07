@@ -32,6 +32,8 @@ def model_options(*, model: str) -> dict[str, tuple[str, ...]]:
         # Azure runs on Chat Completions, so it gets rows for the family defaults it sends.
         if provider in ('openrouter', 'vllm') or (provider == 'azure' and family_defaults):
             options = _openai_options(provider='openai-chat', name=name, family_defaults=family_defaults)
+    if provider == 'claude-agent':
+        options['claude_agent_inherit_mcp_servers'] = ()
     options['cache'] = ()
     options['context_window'] = ()
     if takes_endpoint(provider):
