@@ -449,6 +449,7 @@ class ProcessPlugins(Generic[DepsT]):
         self._sessions: list[SessionPlugins[DepsT]] = []
         self._loading: dict[str, Lock] = {}
         self._shared: dict[str, LoadedPlugin[DepsT]] = {}
+        self._agent_skips: set[str] = set()
         # A process-scoped plugin unloaded while turns run ends after the last of them: the plugin and its
         # pending turns, by `id`. Holding the plugin keeps its `id` from being reused meanwhile.
         self._ending: dict[int, tuple[LoadedPlugin[DepsT], int]] = {}
@@ -503,6 +504,13 @@ class ProcessPlugins(Generic[DepsT]):
         """Take `name` out of a launch limited to `only`, once `/plugins remove` removes it for good."""
         if self.only is not None:
             self.only.discard(name)
+
+    def note_agent_skip(self, name: str) -> bool:
+        """Record that `name` was skipped because the agent already provides it; `True` only the first time."""
+        if name in self._agent_skips:
+            return False
+        self._agent_skips.add(name)
+        return True
 
     def declared_entries(self, project: Mapping[str, PluginSettings], *, console: Console) -> list[DeclaredPlugin]:
         """Every declaration a session with `project` sees, sorted by name, with its path and origin."""
