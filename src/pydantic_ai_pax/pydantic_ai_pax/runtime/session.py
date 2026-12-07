@@ -47,7 +47,14 @@ from pydantic_ai.models.wrapper import WrapperModel
 from pydantic_ai.output import OutputSpec
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.usage import UsageLimits
-from pydantic_ai.workspaces import WorkspaceBackend, WorkspaceRef
+from pydantic_ai.workspaces import (
+    AuthorityWorkspace,
+    LocalWorkspaceBackend,
+    WindowsWorkspaceBackend,
+    Workspace,
+    WorkspaceBackend,
+    WorkspaceRef,
+)
 from pydantic_ai_harness.shell import LLM_API_KEY_ENV_PATTERNS
 from pydantic_ai_harness.step_persistence import (
     ContinuableSnapshot,
@@ -98,20 +105,22 @@ def session_context(session_id: str) -> Generator[None]:
         _CURRENT_SESSION_ID.reset(token)
 
 
-_FOLDER_AUTHORITY: ContextVar[tuple[str, Authority] | None] = ContextVar('pax_folder_authority', default=None)
-"""The running session's folder (`Session.workspace`) and the `authority` its `LocalWorkspace` gives its files."""
+_RUN_FOLDER: ContextVar[Workspace | None] = ContextVar('pax_run_folder', default=None)
+"""The session's folder as its `LocalWorkspace` gives it its files, whatever workspace the run itself works in."""
 
 
-async def folder_authority(directory: str | Path) -> Authority:
-    """The `authority` the running session gives the files in `directory`, when `directory` is the session's folder.
+async def authority_of_ancestor_file(path: Path) -> Authority:
+    """The `authority` the running session gives the file at `path`, in its folder or one above it up to the repo root.
 
-    `'operator'` for any other directory, a subfolder included, and outside a session's run.
+    The session folder's `LocalWorkspace` gives its files the level folder trust sets. A file in a folder above it has
+    that same level, as for the instruction files `RepoContext` walks up to, unless the folder's `path_authority`
+    names it. `'operator'` outside a session's run. It reads the folder's workspace even when a `/sandbox`
+    conversation's run works in the sandbox's own.
     """
-    if (folder := _FOLDER_AUTHORITY.get()) is None:
+    if (folder := _RUN_FOLDER.get()) is None:
         return 'operator'
-    session_folder, authority = folder
-    resolved = await to_thread.run_sync(Path(directory).resolve)
-    return authority if str(resolved) == session_folder else 'operator'
+    ancestors: dict[str, Authority] = {str(path.parent): 'operator'}
+    return await AuthorityWorkspace(folder, authority='operator', path_authority=ancestors).authority_of(str(path))
 
 
 class SessionStepStore(SqliteStepStore):
@@ -1140,7 +1149,7 @@ class Session(Generic[DepsT, OutputT]):
         cell = MontyCell(code=code)
         self._running = True
         try:
-            with session_context(self.summary.id), self._folder_authority():
+            with session_context(self.summary.id), self._run_folder():
                 _, capabilities = self._bind(await self._models())
                 self._add_local_workspace(capabilities)
                 await self.agent.run(
@@ -1169,7 +1178,7 @@ class Session(Generic[DepsT, OutputT]):
         if self.delegations is None:
             raise RuntimeError('This session delegates no tasks.')
         script = TaskPrompt(agent_name=agent_name, task_id=task_id, text=text)
-        with session_context(self.summary.id), self._folder_authority(), self.delegations.bind():
+        with session_context(self.summary.id), self._run_folder(), self.delegations.bind():
             run_model, capabilities = self._bind(await self._models())
             capabilities.append(script)
             self._add_local_workspace(capabilities)
@@ -1189,22 +1198,31 @@ class Session(Generic[DepsT, OutputT]):
             raise ValueError(script.refused)
 
     @contextmanager
-    def _folder_authority(self) -> Generator[None]:
-        """Keep the folder and level that `_add_local_workspace` sets for `folder_authority` to one run."""
-        token = _FOLDER_AUTHORITY.set(_FOLDER_AUTHORITY.get())
+    def _run_folder(self) -> Generator[None]:
+        """Keep the folder workspace that `_add_local_workspace` sets for `authority_of_ancestor_file` to one run."""
+        token = _RUN_FOLDER.set(_RUN_FOLDER.get())
         try:
             yield
         finally:
-            _FOLDER_AUTHORITY.reset(token)
+            _RUN_FOLDER.reset(token)
 
     def _add_local_workspace(self, capabilities: list[AgentCapability[DepsT]]) -> bool:
         """Add Pax's `LocalWorkspace` to a run's `capabilities` unless a configured one supplies it; whether it did.
 
-        It reads `trust` once, for that workspace and for the run's `folder_authority`, inside `_folder_authority`.
+        It reads `trust` once, for that workspace and for the run's `authority_of_ancestor_file`, inside `_run_folder`.
         """
         configured = [*(agent_capabilities(self.agent) or ()), *self.plugins]
         authority: Authority = 'operator' if self.trust is None else self.trust.authority
-        _FOLDER_AUTHORITY.set((self.workspace, authority))
+        backend = (
+            LocalWorkspaceBackend(self.workspace)
+            if supports_local_workspace()
+            else WindowsWorkspaceBackend(self.workspace)
+        )
+        _RUN_FOLDER.set(
+            Workspace(backend)
+            if authority == 'operator'
+            else AuthorityWorkspace(Workspace(backend), authority=authority)
+        )
         if (local := local_workspace(configured, self.workspace, self._messages, authority=authority)) is None:
             return False
         capabilities.append(local)
@@ -1254,7 +1272,7 @@ class Session(Generic[DepsT, OutputT]):
         submitted = [ModelRequest(parts=[UserPromptPart(content)])] if content is not None else []
         self._running = True
         self._accepting_steering = True
-        with session_context(self.summary.id), self._folder_authority():
+        with session_context(self.summary.id), self._run_folder():
             try:
                 previous = self._messages
                 run_id = str(uuid4())

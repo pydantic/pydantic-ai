@@ -228,8 +228,11 @@ still reach the model as the server wrote them.
 Where a server is configured only caps its `authority`, and never raises it. Your
 own servers and plugin-settings servers are capped at `"operator"`, so omitted, the
 field means `"operator"`. A server from a project file is capped at what
-[folder trust](docs/reference.md#folder-trust) gives that folder's files: `"none"`
-in an untrusted or undecided folder, `"operator"` in a trusted one. Omitted, it has
+[folder trust](docs/reference.md#folder-trust) gives that file, which Pax asks the
+session's workspace for: `"none"` in an untrusted or undecided folder, `"operator"`
+in a trusted one. A `.mcp.json` in a folder above the one you started in, up to the
+repository root, has the level of the folder you started in, even while a `/sandbox`
+conversation works in the sandbox's own workspace. Omitted, it has
 as much as that allows. Accepting a file with `/mcp trust accept` lets its servers
 run; it doesn't raise the cap. A server that asks for more than its folder allows
 is capped, and Pax prints a line naming the server, the level it asked for and the

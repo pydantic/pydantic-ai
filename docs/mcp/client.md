@@ -266,7 +266,13 @@ async def main():
     print(result.output)
 ```
 
-The loaded servers are configured by your code, wherever the file is, so they have the application's [authority](../capabilities/custom.md#where-the-content-came-from), like an `MCPToolset` you construct yourself.
+The loaded servers are configured by your code, wherever the file is, so they have the application's [authority](../capabilities/custom.md#where-the-content-came-from), like an `MCPToolset` you construct yourself. To send a server's text with less, lower it: `MCP(local=toolset).with_authority('none')`.
+
+| Where the server is configured | Authority |
+|---|---|
+| Your code: `MCPToolset(...)`, `MCP(...)` | The application's |
+| A file your code names: `load_mcp_toolsets(path)` | The application's, as you chose the file |
+| A file the application reads from a user's repository | Whatever the application gives that file; a client such as [Pax](../harness/pax.md) lowers it in a folder you haven't trusted |
 
 ## Tool call customization
 
