@@ -1181,7 +1181,8 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
                 f'{prefix} when they have `@durable_operation` methods the agent did not bind: {names}. '
                 f'Attach them at agent construction time so `{type(self).__name__}.for_agent()` binds their '
                 f'operations to {self.engine_name} {self.durable_unit_plural}, or replace a capability the agent was '
-                f'constructed with, unwrapped and under its `id`, to dispatch through its bound operations.'
+                f'constructed with, unwrapped, under its `id` and with its own implementation of each operation '
+                f'(same class, or a subclass that does not override them), to dispatch through its bound operations.'
             )
 
     def _has_unbound_operations(self, capability: AbstractCapability[AgentDepsT]) -> bool:
@@ -1194,10 +1195,10 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
             # An id-less capability that opts out of binding rejects its own durable runs.
             unbound = bool(operations) and capability._durable_operations_need_id
         else:
-            # A replacement dispatches through the bound declaration's method, so it must implement the same one.
+            # A replacement dispatches through the bound declaration's function, so it must use that same one.
             unbound = any(
                 (bound := self._capability_declarations.get((capability_id, name))) is None
-                or bound.function.__name__ != declaration.function.__name__
+                or bound.function is not declaration.function
                 for name, declaration in operations.items()
             )
         wrapped: list[AbstractCapability[AgentDepsT]] = []

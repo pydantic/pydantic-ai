@@ -4820,6 +4820,13 @@ class _RenamedAudit(AbstractCapability[object]):
         self.calls.append(TaskRunContext.get() is not None)
 
 
+@dataclass
+class _StrictAudit(_PerRunAudit):
+    @durable_operation(name='record')
+    async def record(self, ctx: RunContext[object]) -> None:
+        raise NotImplementedError
+
+
 @dataclass(init=False, kw_only=True)
 class _AuditingPrefectDurability(PrefectDurability):
     calls: ClassVar[list[bool]] = []
@@ -4842,6 +4849,7 @@ class _AuditingPrefectDurability(PrefectDurability):
         'wrapped',
         'wrapped_replacement',
         'renamed_replacement',
+        'overriding_replacement',
         'wrapper_operations',
         'engine_added_by_run',
         'engine_operations',
@@ -4861,9 +4869,9 @@ async def test_prefect_durability_rejects_unbound_durable_operations_from_per_ru
     elif case == 'wrapper_operations':
         audit = _AuditingWrapper(wrapped=AbstractCapability[object]())
         run_capabilities = [audit]
-    elif case == 'renamed_replacement':
+    elif case in ('renamed_replacement', 'overriding_replacement'):
         agent_capabilities.insert(0, _PerRunAudit())
-        audit = _RenamedAudit()
+        audit = _RenamedAudit() if case == 'renamed_replacement' else _StrictAudit()
         run_capabilities = [audit]
     elif case == 'engine_added_by_run':
         agent_capabilities, run_capabilities = [], [PrefectDurability(), audit]

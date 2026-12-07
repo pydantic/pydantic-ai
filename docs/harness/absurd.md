@@ -175,7 +175,8 @@ before.
   `override(capabilities=...)` whose
   [`@durable_operation`][pydantic_ai.capabilities.durable_operation] methods the agent didn't bind
   raises a `UserError`. Attach it to the agent instead; a replacement that keeps the `id` of one of
-  the agent's own capabilities dispatches through that capability's operations.
+  the agent's own capabilities and its implementation of each operation (same class, or a subclass
+  that doesn't override them) dispatches through that capability's operations.
 - Streaming inside a task is not live: the model stream is consumed inside the step, then its
   final response is replayed to the caller, one event per part.
 - The waits between checks of a background response or a [`BatchModelRequests`](../batch.md#durable-execution) batch are
