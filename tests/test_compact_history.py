@@ -68,8 +68,6 @@ with try_import() as logfire_imports_successful:
     from logfire.testing import CaptureLogfire
 
 COMPACTION_USAGE = RequestUsage(input_tokens=1000, output_tokens=50)
-MARKER = {'__pydantic_ai__': {'compaction_marker': True}}
-"""The metadata core stamps a summary it inserted as a marker with."""
 
 
 def warns_without_a_hook(no_hook: bool) -> AbstractContextManager[object]:
@@ -266,12 +264,10 @@ async def test_result_has_the_compacted_messages_records_and_usage():
     # is, with the summary as a marker before the message it kept.
     assert result.all_messages() == [
         *given[:3],
-        ModelRequest(parts=[CompactionPart(content='summary, about the database')], metadata=MARKER),
+        ModelRequest(parts=[CompactionPart(content='summary, about the database')]),
         given[-1],
     ]
-    assert result.new_messages() == [
-        ModelRequest(parts=[CompactionPart(content='summary, about the database')], metadata=MARKER)
-    ]
+    assert result.new_messages() == [ModelRequest(parts=[CompactionPart(content='summary, about the database')])]
     [record] = result.compactions
     assert (record.handler, record.reason, record.messages_before, record.messages_after, record.kept_from) == (
         'summarize',
@@ -439,7 +435,7 @@ async def test_a_run_started_by_a_handler_is_a_regular_run():
 
     given = history()
     result = await Agent(FunctionModel(not_sent), capabilities=[SummarizeWithAgent()]).compact_history(given)
-    assert result.all_messages() == [*given, ModelRequest(parts=[CompactionPart(content='a summary')], metadata=MARKER)]
+    assert result.all_messages() == [*given, ModelRequest(parts=[CompactionPart(content='a summary')])]
     assert result.compactions[0].kept_from == 5
 
 
@@ -628,7 +624,7 @@ async def test_a_handler_that_doesnt_return_the_added_request_itself(result_shap
     [record] = result.compactions
     assert record.replaced == given
     assert record.messages_before == len(given)
-    summary = ModelRequest(parts=[CompactionPart(content='summary')], metadata=MARKER)
+    summary = ModelRequest(parts=[CompactionPart(content='summary')])
     if result_shape == 'copied-tail':
         assert result.all_messages() == [*given[:3], summary, given[-1]]
         # The kept response is the given one, not the handler's copy.

@@ -16741,3 +16741,31 @@ def test_dump_load_roundtrip_keeps_the_output_tool_kind():
     tool_return = next(iter_message_parts(reloaded, ModelRequest, ToolReturnPart))
     assert (call.tool_name, call.tool_kind) == ('submit_report', 'output')
     assert (tool_return.tool_name, tool_return.tool_kind) == ('submit_report', 'output')
+
+
+async def test_a_summary_is_still_where_requests_start_after_a_round_trip():
+    """A compaction keeps the history its summary stands for, and the summary is still the boundary once reloaded.
+
+    Nothing but the `CompactionPart` marks it, so a dump and load, which keeps no message metadata, keeps it working:
+    the model isn't sent the summarized history again.
+    """
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('old question')]),
+        ModelResponse(parts=[TextPart('old answer')]),
+        ModelRequest(parts=[CompactionPart(content='summary of the old turn')]),
+        ModelRequest(parts=[UserPromptPart('new question')]),
+        ModelResponse(parts=[TextPart('new answer')]),
+    ]
+    reloaded = VercelAIAdapter.load_messages(VercelAIAdapter.dump_messages(history))
+    seen: list[list[ModelMessage]] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        seen.append(messages)
+        return ModelResponse(parts=[TextPart('done')])
+
+    await Agent(FunctionModel(respond)).run('latest question', message_history=reloaded)
+
+    [sent] = seen
+    texts = [part.content for message in sent for part in message.parts if isinstance(part, UserPromptPart | TextPart)]
+    assert texts == ['new question', 'new answer', 'latest question']
+    assert isinstance(sent[0].parts[0], CompactionPart)

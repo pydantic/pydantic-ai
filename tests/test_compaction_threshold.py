@@ -359,12 +359,10 @@ async def test_no_retrigger_after_compact_history(native: bool, via: str):
         'ModelResponse',
         'ModelRequest',
     ]
-    marks: dict[str, int | bool] = {'compaction_kept_responses': 1}
+    marks: dict[str, int] = {'compaction_kept_responses': 1}
     if native:
         # A response that's only a compaction leaves behind just its summary.
         marks = {'context_input_tokens': 0, **marks}
-    else:
-        marks = {'compaction_marker': True, **marks}
     assert messages[1].metadata == {'__pydantic_ai__': marks}
 
     result = await agent.run(message_history=await round_trip(messages, via))
@@ -426,7 +424,7 @@ async def test_no_retrigger_after_compact_history_kept_the_last_answer():
         history[0],
         ModelRequest(
             parts=[CompactionPart(content='summary for native')],
-            metadata={'__pydantic_ai__': {'compaction_marker': True, 'compaction_kept_responses': 1}},
+            metadata={'__pydantic_ai__': {'compaction_kept_responses': 1}},
         ),
         history[1],
     ]
@@ -462,8 +460,7 @@ async def test_kept_response_measures_the_history_before_the_compaction():
     model = CompactingModel(answer)
     agent = Agent(model, capabilities=[CompactionThreshold(), KeepLatestTurn()])
     compacted = (await agent.compact_history(ANSWERED_TOOL_CALL)).all_messages()
-    # Keep the marker, drop only the record of the responses it kept.
-    compacted[1].metadata = {'__pydantic_ai__': {'compaction_marker': True}}
+    compacted[1].metadata = None
 
     result = await agent.run(message_history=compacted)
 

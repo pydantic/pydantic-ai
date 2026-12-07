@@ -6662,32 +6662,6 @@ def _drop_compaction_parts(messages: Sequence[ModelMessage]) -> list[ModelMessag
 
 _PYDANTIC_AI_METADATA_KEY = '__pydantic_ai__'
 
-_COMPACTION_MARKER_KEY = 'compaction_marker'
-"""Key in a `ModelRequest`'s `__pydantic_ai__` metadata: its summary was inserted as a marker, ahead of what it kept.
-
-Internal, not public API. Every model is sent the history from the latest such summary on, since the history keeps
-the messages it stands for ahead of it. A summary without it replaced the history before it, like a strategy that
-compacts in its own hook does, so what's still ahead of it, like a first user message it kept, is sent.
-"""
-
-
-def _as_compaction_marker(request: ModelRequest) -> ModelRequest:  # pyright: ignore[reportUnusedFunction]
-    """A copy of `request`, which holds a summary, stamped as a compaction marker."""
-    metadata = dict(request.metadata or {})
-    namespace = metadata.get(_PYDANTIC_AI_METADATA_KEY)
-    metadata[_PYDANTIC_AI_METADATA_KEY] = {
-        **(namespace if _utils.is_str_dict(namespace) else {}),
-        _COMPACTION_MARKER_KEY: True,
-    }
-    return replace(request, metadata=metadata)
-
-
-def _is_compaction_marker(request: ModelRequest) -> bool:  # pyright: ignore[reportUnusedFunction]
-    """Whether `request` was stamped by `_as_compaction_marker`."""
-    namespace = (request.metadata or {}).get(_PYDANTIC_AI_METADATA_KEY)
-    return _utils.is_str_dict(namespace) and namespace.get(_COMPACTION_MARKER_KEY) is True
-
-
 SYNTHESIZED_TOOL_RETURN_METADATA_KEY = 'pydantic_ai_synthesized_tool_return'
 """Metadata key set to `True` on `ToolReturnPart`s synthesized for tool calls that never received a result."""
 

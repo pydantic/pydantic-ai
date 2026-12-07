@@ -78,9 +78,6 @@ from .function_model_prefix import COMPACTION_REWRITES_HISTORY
 
 COMPACTION_USAGE = RequestUsage(input_tokens=1000, output_tokens=50)
 
-MARKER = {'__pydantic_ai__': {'compaction_marker': True}}
-"""The metadata core stamps a summary it inserted into the history as a marker with."""
-
 
 def markers(messages: Sequence[ModelMessage]) -> list[ModelMessage]:
     """The messages holding a compaction part, which the history keeps with the messages they stand for."""
@@ -243,7 +240,7 @@ async def test_tool_requests_compaction_of_the_next_request():
     assert markers(result.all_messages()) == [
         ModelRequest(
             parts=[CompactionPart(content='summarize for primary')],
-            metadata={'__pydantic_ai__': {'compaction_marker': True, 'compaction_kept_responses': 1}},
+            metadata={'__pydantic_ai__': {'compaction_kept_responses': 1}},
         )
     ]
     # The compaction is billed, but it isn't a request step.
@@ -266,7 +263,7 @@ async def test_capability_order_is_the_fallback_chain():
     )
     result = await agent.run('hi')
     assert asked == ['wrapped', 'combined', 'first']
-    assert markers(result.all_messages()) == [ModelRequest(parts=[CompactionPart(content='first')], metadata=MARKER)]
+    assert markers(result.all_messages()) == [ModelRequest(parts=[CompactionPart(content='first')])]
 
 
 async def test_capability_ordering_decides_who_is_asked_first():
@@ -281,9 +278,7 @@ async def test_capability_ordering_decides_who_is_asked_first():
     )
     result = await agent.run('hi')
     assert asked == ['outermost']
-    assert markers(result.all_messages()) == [
-        ModelRequest(parts=[CompactionPart(content='outermost')], metadata=MARKER)
-    ]
+    assert markers(result.all_messages()) == [ModelRequest(parts=[CompactionPart(content='outermost')])]
 
 
 async def test_no_capability_compacts():
@@ -331,9 +326,7 @@ async def test_discarded_attempt_compacts_again_for_the_next_model():
 
     assert [request.conversation_request.model.model_name for request in summarize.calls] == ['primary', 'fallback']
     assert seen[0][0].parts[0] == CompactionPart(content='summarize for fallback')
-    assert markers(result.all_messages()) == [
-        ModelRequest(parts=[CompactionPart(content='summarize for fallback')], metadata=MARKER)
-    ]
+    assert markers(result.all_messages()) == [ModelRequest(parts=[CompactionPart(content='summarize for fallback')])]
     # The primary's discarded compaction was billed too, as both compactions count in the run's usage, but neither
     # counts as a request.
     usage = result.usage
@@ -505,9 +498,7 @@ async def test_streamed_compaction_failure_falls_back():
     async with agent.run_stream('hi') as result:
         assert await result.get_output() == 'hello'
     assert [request.conversation_request.model.model_name for request in summarize.calls] == ['fallback']
-    assert markers(result.all_messages()) == [
-        ModelRequest(parts=[CompactionPart(content='summarize for fallback')], metadata=MARKER)
-    ]
+    assert markers(result.all_messages()) == [ModelRequest(parts=[CompactionPart(content='summarize for fallback')])]
 
 
 async def test_streamed_request_is_compacted():
@@ -518,7 +509,7 @@ async def test_streamed_request_is_compacted():
     async with agent.run_stream('hi') as result:
         assert await result.get_output() == 'saw 1 messages'
     assert markers(result.all_messages()) == [
-        ModelRequest(parts=[CompactionPart(content='summarize for function::stream')], metadata=MARKER)
+        ModelRequest(parts=[CompactionPart(content='summarize for function::stream')])
     ]
 
 
@@ -973,7 +964,7 @@ async def test_resumed_request_stays_out_of_new_messages():
     assert (record.messages_before, record.messages_after) == (3, 4)
     *earlier, summary, resumed, response = result.all_messages()
     assert earlier == history[:2]
-    assert summary == ModelRequest(parts=[CompactionPart(content='summary')], metadata=MARKER)
+    assert summary == ModelRequest(parts=[CompactionPart(content='summary')])
     assert isinstance(resumed, ModelRequest) and resumed.parts == history[2].parts
     assert isinstance(response, ModelResponse)
     # The summary went in ahead of the resumed request, which isn't new, so only the history has it.
@@ -987,7 +978,7 @@ RESUMED_RUN_COMPACTION_NEW_MESSAGES: dict[int, list[ModelMessage]] = {
         [
             ModelRequest(
                 parts=[CompactionPart(content='summary')],
-                metadata={'__pydantic_ai__': {'compaction_marker': True, 'compaction_kept_responses': 1}},
+                metadata={'__pydantic_ai__': {'compaction_kept_responses': 1}},
             ),
             ModelResponse(
                 parts=[ToolCallPart(tool_name='my_tool', args={}, tool_call_id='call_1')],
@@ -1061,7 +1052,7 @@ RESUMED_RUN_COMPACTION_NEW_MESSAGES: dict[int, list[ModelMessage]] = {
             ),
             ModelRequest(
                 parts=[CompactionPart(content='summary')],
-                metadata={'__pydantic_ai__': {'compaction_marker': True, 'compaction_kept_responses': 1}},
+                metadata={'__pydantic_ai__': {'compaction_kept_responses': 1}},
             ),
             ModelResponse(
                 parts=[ToolCallPart(tool_name='my_tool', args={}, tool_call_id='call_2')],
@@ -1206,9 +1197,7 @@ async def test_context_overflow_is_compacted_and_retried_on_the_same_model():
     ]
     [record] = result.compactions
     assert (record.reason, record.handler, record.model_name) == ('context_overflow', 'summarize', 'primary')
-    assert markers(result.all_messages()) == [
-        ModelRequest(parts=[CompactionPart(content='summarize for primary')], metadata=MARKER)
-    ]
+    assert markers(result.all_messages()) == [ModelRequest(parts=[CompactionPart(content='summarize for primary')])]
     # The overflow isn't a failed attempt of its own: the retry is part of the same attempt.
     assert result.response.failed_attempts is None
 

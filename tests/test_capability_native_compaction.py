@@ -770,19 +770,23 @@ async def test_a_fallback_to_another_model_starts_at_the_summary_too():
     assert_sent_from(sent, summary)
 
 
-async def test_a_summary_written_in_place_of_the_history_is_sent_with_what_it_kept_ahead_of_it():
-    """A summary a strategy wrote by replacing the history itself isn't a marker: what it kept ahead of it is sent."""
+async def test_a_summary_is_the_boundary_with_no_record_of_how_it_was_written():
+    """A summary in a request is where every model starts, however it got into the history: nothing marks it.
+
+    So it survives anything that keeps the part, like a UI adapter's round trip, which keeps no message metadata. A
+    message a strategy kept ahead of its summary, like the first user message, is behind the boundary, so isn't sent.
+    """
     model = CompactingModel('primary', supports=False)
-    # Like a strategy that compacts in its own hook and keeps the first user message ahead of its summary.
     summarized: list[ModelMessage] = [
-        *history(),
+        ModelRequest(parts=[UserPromptPart('My name is Bob.')]),
         ModelRequest(parts=[CompactionPart(content='Bob asked about the weather.')]),
         ModelResponse(parts=[TextPart('It was sunny.')]),
     ]
     await Agent(model).run('What is my name?', message_history=summarized)
 
     [sent] = model.seen
-    assert sent_text(sent) == 'My name is Bob. Hi Bob! It was sunny. What is my name?'
+    assert sent_text(sent) == 'It was sunny. What is my name?'
+    assert isinstance(sent[0].parts[0], CompactionPart)
 
 
 async def test_a_model_that_cant_read_a_compaction_falls_back_to_the_summary_before_it():

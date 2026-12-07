@@ -670,9 +670,7 @@ async def test_prefect_agent_compact_history_compacts_in_its_flow(blockbuster_en
     # The summary goes in after the history it stands for, which it keeps.
     [*kept, summary] = result.all_messages()
     assert kept == given
-    assert summary == ModelRequest(
-        parts=[CompactionPart(content='a summary')], metadata={'__pydantic_ai__': {'compaction_marker': True}}
-    )
+    assert summary == ModelRequest(parts=[CompactionPart(content='a summary')])
 
 
 async def test_simple_agent_run_in_flow(allow_model_requests: None) -> None:

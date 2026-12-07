@@ -1243,12 +1243,11 @@ def _compaction_marker(
         if index == 0 or id(message) not in given_ids
     ]
     first = marker[0]
-    if isinstance(first, _messages.ModelRequest):
-        if all(isinstance(message, _messages.ModelRequest) for message in messages[:holder]):
-            standing = _standing_prompt_count(messages[: holder + 1]) - _standing_prompt_count(messages[:holder])
-            first = dataclasses.replace(first, parts=first.parts[standing:])
-        # So every model is sent the history from the summary on, not the messages it stands for ahead of it.
-        marker[0] = _messages._as_compaction_marker(first)  # pyright: ignore[reportPrivateUsage]
+    if isinstance(first, _messages.ModelRequest) and all(
+        isinstance(message, _messages.ModelRequest) for message in messages[:holder]
+    ):
+        standing = _standing_prompt_count(messages[: holder + 1]) - _standing_prompt_count(messages[:holder])
+        marker[0] = dataclasses.replace(first, parts=first.parts[standing:])
     return marker
 
 

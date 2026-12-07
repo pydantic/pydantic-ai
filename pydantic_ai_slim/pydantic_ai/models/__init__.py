@@ -183,7 +183,6 @@ from ..messages import (
     UserPromptPart,
     VideoUrl,
     _compaction_part_is_wire_boundary,  # pyright: ignore[reportPrivateUsage]
-    _is_compaction_marker,  # pyright: ignore[reportPrivateUsage]
     _is_request_scoped,  # pyright: ignore[reportPrivateUsage]
     _is_tool_result_part,  # pyright: ignore[reportPrivateUsage]
     _post_compaction_window_start,  # pyright: ignore[reportPrivateUsage]
@@ -5074,18 +5073,14 @@ def _trim_messages_before_summary(messages: list[ModelMessage]) -> list[ModelMes
     it, which trim there themselves; other models get the history before it, from the previous summary on.
 
     The cut is at the summary itself, not the turn it's in: requests before it are what it summarized, like the result
-    of a tool call it also stands for, and a request the history merged it into keeps only the parts from it on. Only a
-    summary core inserted as a marker is cut at (see `_COMPACTION_MARKER_KEY`): one that replaced the history before
-    it, as a strategy compacting in its own hook writes it, is sent with what that strategy kept ahead of it, like the
-    first user message. Idempotent.
+    of a tool call it also stands for, and a request the history merged it into keeps only the parts from it on. The
+    part itself is the boundary: what a compaction kept as it was goes after it. Idempotent.
     """
     if (latest := _latest_summary(messages)) is None:
         return messages
     message_index, part_index = latest
     message = messages[message_index]
     assert isinstance(message, ModelRequest)
-    if not _is_compaction_marker(message):
-        return messages
     # A summary merged into the history's first request keeps the standing prompt that request opens with.
     standing = min(_standing_system_prompt_count(message), part_index) if message_index == 0 else 0
     if message_index == 0 and standing == part_index:
@@ -5097,7 +5092,11 @@ def _trim_messages_before_summary(messages: list[ModelMessage]) -> list[ModelMes
 
 
 def _latest_summary(messages: Sequence[ModelMessage]) -> tuple[int, int] | None:
-    """Where the latest `CompactionPart` in a `ModelRequest` is, as a message index and a part index, if any."""
+    """Where the latest `CompactionPart` in a `ModelRequest` is, as a message index and a part index, if any.
+
+    One in a request is a summary no provider produced, so every model can read it: a provider's part is in the
+    `ModelResponse` it arrived in.
+    """
     for message_index in range(len(messages) - 1, -1, -1):
         message = messages[message_index]
         if not isinstance(message, ModelRequest):
