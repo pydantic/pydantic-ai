@@ -116,8 +116,8 @@ def filter_ephemeral_native_tools(native_tools: list[_T], ephemeral_tools: Ephem
 
 
 def validate_ephemeral_tools(tools: EphemeralTools[Any]) -> None:
-    """Reject a bare string that is not one of the named ephemeral tool modes."""
-    if isinstance(tools, str) and tools not in ('none', 'all'):
+    """Reject `None` or a bare string that is not one of the named ephemeral tool modes."""
+    if tools is None or (isinstance(tools, str) and tools not in ('none', 'all')):
         raise UserError(
             f"Unknown `tools` mode {tools!r}. Expected `'none'`, `'all'`, "
             'a sequence of tool names, a metadata dict, or a selector callable.'

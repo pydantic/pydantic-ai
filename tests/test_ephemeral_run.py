@@ -671,6 +671,8 @@ async def test_ephemeral_validation_and_error_cases():
 
     with pytest.raises(UserError, match="Unknown `tools` mode 'readonly'"):
         await agent.run_ephemeral('q', tools='readonly')
+    with pytest.raises(UserError, match='Unknown `tools` mode None'):
+        await agent.run_ephemeral('q', tools=None)  # pyright: ignore[reportArgumentType]
 
     extra_ts: FunctionToolset[Any] = FunctionToolset()
 
