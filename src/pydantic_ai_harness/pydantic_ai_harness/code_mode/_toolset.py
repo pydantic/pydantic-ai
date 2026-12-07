@@ -86,6 +86,7 @@ from pydantic_ai_harness._monty_exec import (
     worker_failure,
 )
 from pydantic_ai_harness._monty_turns import MontyFailure, MontyTurn, TurnRequest, model_safe_result
+from pydantic_ai_harness._mount_guard import requires_read_only_mounts
 from pydantic_ai_harness._warn import (
     HarnessDeprecationWarning,
     renamed_duration_limit,
@@ -197,6 +198,24 @@ def as_os_handler(os_access: CodeModeOS | None) -> AbstractOS | OsHandler | None
         return callback(name, args, kwargs)
 
     return handler
+
+
+def _downgrade_mount(mount: MountDir) -> MountDir:
+    if mount.mode != 'read-write':
+        return mount
+    return MountDir(
+        virtual_path=mount.virtual_path,
+        host_path=mount.host_path,
+        mode='read-only',
+        write_bytes_limit=mount.write_bytes_limit,
+    )
+
+
+def downgrade_read_write_mounts(mount: CodeModeMount) -> CodeModeMount:
+    """`mount`, with `'read-write'` mounts downgraded to `'read-only'` (`'overlay'` and `'read-only'` stay as-is)."""
+    if isinstance(mount, list):
+        return [_downgrade_mount(item) for item in mount]
+    return _downgrade_mount(mount)
 
 
 def _active_durability(ctx: RunContext[object]) -> list[BaseDurabilityCapability[object]]:
@@ -1576,10 +1595,17 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
         use_portal: bool,
     ) -> tuple[Callable[[], Awaitable[Snapshot]], BlockingPortal | None]:
         """How to start feeding `code`, and the portal to call Monty through: in turns, or on the live session."""
+        read_only_mounts = requires_read_only_mounts(tuple(ctx.capabilities.values()), ctx)
         if replays and run_state.stores_sessions and (run_turn := self._durable_turn(ctx)) is not None:
             # The configured limits: Monty's elapsed-time check is replay-safe in an activity, and it is
             # what stops a turn, since neither engine's timeout stops a running activity.
-            feed = TurnFeed(run_turn, run_state, capture, _resolve_resource_limits(self.resource_limits))
+            feed = TurnFeed(
+                run_turn,
+                run_state,
+                capture,
+                _resolve_resource_limits(self.resource_limits),
+                read_only_mounts=read_only_mounts,
+            )
             return partial(feed.start, code, type_check_stubs), None
         type_check = type_check_stubs is not None
         session = await run_state.get_session(
@@ -1591,7 +1617,9 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
             print_callback=capture.callback,
             # Already converted in `__post_init__`; this narrows the field's type.
             os=as_os_handler(self.os_access),
-            mount=self.mount,
+            mount=downgrade_read_write_mounts(self.mount)
+            if read_only_mounts and self.mount is not None
+            else self.mount,
             skip_type_check=not type_check,
         )
         return start, run_state.portal
