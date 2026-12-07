@@ -48,6 +48,12 @@ together when it changed. Pinned in the `[playwright]` extra as
   `CRBrowserContext.initialize`). Source:
   <https://playwright.dev/python/docs/api/class-browsertype#browser-type-connect-over-cdp>.
   Re-check: `inspect.signature(BrowserType.connect_over_cdp)` lists `no_defaults`.
+- `Target.setAutoAttach` with `flatten: False` still attaches a page's child targets, and
+  `Target.sendMessageToTarget`, which CDP marks deprecated, still reaches them. Playwright's
+  `CDPSession` cannot address a flattened child session. Verified 2026-12-07 against
+  Chromium 159 with 1.65.2. Source:
+  <https://chromedevtools.github.io/devtools-protocol/tot/Target/#method-sendMessageToTarget>.
+  Re-check: run `test_a_frame_inside_an_embedded_frame_is_checked`.
 - `new_context` accepts downloads by default; `accept_downloads=False` refuses
   them, so a page cannot write attachments to the host's temporary storage.
   Verified 2026-08-18 (parameter documented as "Defaults to `true` where all the
@@ -137,6 +143,7 @@ together when it changed. Pinned in the `[playwright]` extra as
 from __future__ import annotations
 
 import asyncio
+import itertools
 import json
 import re
 import sys
@@ -1013,6 +1020,7 @@ class PlaywrightBrowserSession:
         self._browser: PlaywrightBrowserHandle | None = None
         self._browser_context_id: str | None = None
         self._frame_ids: set[str] = set()
+        self._message_ids = itertools.count(1)
         self._context: PlaywrightBrowserContext | None = None
         self._event_tasks: set[asyncio.Task[None]] = set()
         # Playwright hands a page error over without its page, so each tab gets a listener bound to it.
@@ -1309,9 +1317,10 @@ class PlaywrightBrowserSession:
                 raise BrowserUnavailableError(
                     f'The default CDP context has more than {_MAX_TABS} tabs. Close some first.'
                 )
-            await self._validate_default_context_pages(pages)
             if not pages:
                 pages = [await self._bounded(context.new_page())]
+            await self._check_every_request(pages)
+            await self._validate_default_context_pages(pages)
         else:
             # Blocked workers stay off the request path even with Playwright's worker routing
             # off; downloads have no tool-level contract.
@@ -1325,10 +1334,10 @@ class PlaywrightBrowserSession:
             self._context = context
             await self._install_guards(context)
             pages = [await self._bounded(context.new_page())]
+            await self._check_every_request(pages)
         for page in pages:
             self._wire_page(page)
             self.pages.append(page)
-        await self._track_pages(pages)
         self.page = pages[0]
 
     @staticmethod
@@ -1445,14 +1454,17 @@ class PlaywrightBrowserSession:
         # A network route never sees a WebSocket, so sockets get a guard of their own.
         await self._bounded(context.route_web_socket('**/*', self._websocket_guard))
         await self._bounded(context.add_init_script(script=_ENFORCED_POLICY_PAGE_SCRIPT))
-        await self._check_every_request()
 
-    async def _check_every_request(self) -> None:
+    async def _check_every_request(self, pages: Sequence[PlaywrightPage]) -> None:
         """Ask the policy about HTTP requests at the browser target, alongside the route guard.
 
         The route handler covers only what Playwright asks it about, while interception at the
-        browser target pauses each URL Chromium loads through it.
+        browser target pauses each URL Chromium loads through it. `pages` are tracked first, so the
+        session can tell which paused requests are its own from the first one.
         """
+        if not self.policy.enforced():
+            return
+        await self._track_pages(pages)
         assert self._browser is not None
         cdp = await self._open_cdp_session(self._browser.new_browser_cdp_session())
         cdp.on('Fetch.requestPaused', partial(self._on_paused_request, cdp))
@@ -1463,7 +1475,22 @@ class PlaywrightBrowserSession:
         await self._bounded(cdp.send('Fetch.enable', {'patterns': patterns}))
 
     def _on_paused_request(self, cdp: _CDPSession, event: dict[str, object]) -> None:
-        self._spawn(self._check_paused_request(cdp, event))
+        self._spawn(self._settle_paused_request(cdp, event))
+
+    async def _settle_paused_request(self, cdp: _CDPSession, event: dict[str, object]) -> None:
+        """Check a paused request, and fail it when the check raises, so none stays paused."""
+        try:
+            await self._check_paused_request(cdp, event)
+        except Exception as exc:
+            request = event['request']
+            assert is_str_keyed_dict(request)
+            url = str(request['url'])
+            # The URL is recorded only for a request known to be the session's.
+            owned = self._cdp_url is None or str(event.get('frameId')) in self._frame_ids
+            recorded = None if not owned else _url_origin(url) if self._cdp_context == 'default' else url
+            message = f'the egress policy check raised {type(exc).__name__}'
+            self.record(BrowserEvent(kind='request_blocked', level='error', message=message, url=recorded))
+            await cdp.send('Fetch.failRequest', {'requestId': event['requestId'], 'errorReason': 'Failed'})
 
     async def _open_cdp_session(self, opening: Awaitable[_CDPSession]) -> _CDPSession:
         """Narrow Playwright's untyped `CDPSession` to what the session uses, under `launch_timeout_ms`."""
@@ -1513,20 +1540,29 @@ class PlaywrightBrowserSession:
         elif method == 'Target.receivedMessageFromTarget':
             assert is_str_keyed_dict(params)
             self._on_child_message(cdp, path, params)
+        elif method == 'Page.frameAttached':
+            assert is_str_keyed_dict(params)
+            self._on_frame_attached(params)
+        elif is_str_keyed_dict(result := message.get('result')) and 'frameTree' in result:
+            self._add_frame_tree(result['frameTree'])
 
     async def _set_up_child_target(self, cdp: _CDPSession, path: tuple[str, ...], target_type: str) -> None:
         """Apply the context script and watch for further children, then let the target run."""
         if target_type == 'worker':
             await self._send_to_child(cdp, path, 'Runtime.evaluate', {'expression': _ENFORCED_POLICY_CHILD_SCRIPT})
+        elif target_type == 'iframe':
+            # A frame in the same process as its parent has no target, so its id is learned here.
+            await self._send_to_child(cdp, path, 'Page.enable', {})
+            await self._send_to_child(cdp, path, 'Page.getFrameTree', {})
         await self._send_to_child(cdp, path, 'Target.setAutoAttach', _AUTO_ATTACH)
         await self._send_to_child(cdp, path, 'Runtime.runIfWaitingForDebugger', {})
 
     async def _send_to_child(
         self, cdp: _CDPSession, path: tuple[str, ...], method: str, params: dict[str, object]
     ) -> None:
-        # No reply is awaited, so one id serves every message.
+        # Chromium rejects a message whose id is still in flight, so each gets its own.
         for session_id in reversed(path):
-            message = json.dumps({'id': 1, 'method': method, 'params': params})
+            message = json.dumps({'id': next(self._message_ids), 'method': method, 'params': params})
             method, params = 'Target.sendMessageToTarget', {'sessionId': session_id, 'message': message}
         await cdp.send(method, params)
 
@@ -1546,7 +1582,7 @@ class PlaywrightBrowserSession:
     def _owns_request(self, frame_id: str, target: dict[str, object] | None) -> bool:
         """Whether a paused request is the session's to decide."""
         # A launched browser holds nothing but the session's own context.
-        if self._cdp_url is None or self._browser_context_id is None:
+        if self._cdp_url is None:
             return True
         if target is None:
             return frame_id in self._frame_ids
@@ -1555,7 +1591,12 @@ class PlaywrightBrowserSession:
     async def _check_paused_request(self, cdp: _CDPSession, event: dict[str, object]) -> None:
         """Continue a paused request, or fail it when the policy refuses its URL."""
         if 'responseStatusCode' in event:
-            await self._continue_response(cdp, event)
+            frame_id = str(event['frameId'])
+            target = await self._target(cdp, frame_id) if self._cdp_url is not None else None
+            if self._owns_request(frame_id, target):
+                await self._continue_response(cdp, event)
+            else:
+                await cdp.send('Fetch.continueRequest', {'requestId': event['requestId']})
             return
         request = event['request']
         assert is_str_keyed_dict(request)

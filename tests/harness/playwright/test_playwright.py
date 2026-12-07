@@ -5981,6 +5981,82 @@ class TestBrowserWideRequestCheck:
 
         assert [event.url for event in session.events if event.kind == 'request_blocked'] == ['http://127.0.0.1']
 
+    async def test_another_contexts_response_is_passed_on(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        async with _cdp_browser(monkeypatch, cdp_url='http://cdp.example') as (_, browser):
+            response = {'responseStatusCode': 200, 'responseHeaders': [{'name': 'Speculation-Rules', 'value': '"/r"'}]}
+            await browser.cdp.emit(
+                'Fetch.requestPaused', {**_paused('https://example.com/', frame_id='unknown'), **response}
+            )
+
+        assert browser.cdp.sent[-1][0] == 'Fetch.continueRequest'
+
+    @pytest.mark.parametrize('cdp_context', ['new', 'default'])
+    async def test_the_context_is_known_before_requests_are_paused(
+        self, cdp_context: Literal['new', 'default'], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        methods: list[str] = []
+        send = _FakeCDPSession.send
+
+        async def recording(cdp: _FakeCDPSession, method: str, params: dict[str, object] | None = None) -> object:
+            methods.append(method)
+            return await send(cdp, method, params)
+
+        monkeypatch.setattr(_FakeCDPSession, 'send', recording)
+        async with _cdp_browser(monkeypatch, cdp_url='http://cdp.example', cdp_context=cdp_context):
+            pass
+
+        assert methods.index('Target.getTargetInfo') < methods.index('Fetch.enable')
+
+    @pytest.mark.parametrize(
+        ('frame_id', 'url'), [('frame', 'https://example.com/'), ('unknown', None)], ids=['own', 'unidentified']
+    )
+    async def test_a_request_is_failed_when_the_target_lookup_raises(
+        self, frame_id: str, url: str | None, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        async def failing(session: PlaywrightBrowserSession, cdp: object, frame_id: str) -> None:
+            raise RuntimeError('gone')
+
+        monkeypatch.setattr(PlaywrightBrowserSession, '_target', failing)
+        async with _cdp_browser(monkeypatch, cdp_url='http://cdp.example') as (session, browser):
+            event = _paused('https://example.com/', frame_id=frame_id)
+            for paused in (event, {**event, 'responseStatusCode': 200}):
+                await browser.cdp.emit('Fetch.requestPaused', paused)
+                assert browser.cdp.sent[-1][0] == 'Fetch.failRequest'
+
+        assert [e.url for e in session.events] == [url, url]
+
+    async def test_a_request_is_failed_when_the_decision_raises(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        async def failing(session: PlaywrightBrowserSession, request: object) -> None:
+            raise RuntimeError('broken policy')
+
+        monkeypatch.setattr(PlaywrightBrowserSession, 'decide', failing)
+        async with _cdp_browser(monkeypatch) as (session, browser):
+            await browser.cdp.emit('Fetch.requestPaused', _paused('https://example.com/'))
+            assert browser.cdp.sent[-1][0] == 'Fetch.failRequest'
+
+        assert [e.message for e in session.events] == ['the egress policy check raised RuntimeError']
+
+    @pytest.mark.parametrize(
+        'message',
+        [
+            {'method': 'Page.frameAttached', 'params': {'frameId': 'inner'}},
+            {'id': 2, 'result': {'frameTree': {'frame': {'id': 'inner'}}}},
+        ],
+        ids=['attached', 'listed'],
+    )
+    async def test_a_frame_reported_by_a_child_target_is_checked(
+        self, message: dict[str, object], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        async with _cdp_browser(monkeypatch, cdp_url='http://cdp.example') as (_, browser):
+            await (
+                browser.contexts[0]
+                .cdp_sessions[0]
+                .emit('Target.receivedMessageFromTarget', {'sessionId': 'child', 'message': json.dumps(message)})
+            )
+            await browser.cdp.emit('Fetch.requestPaused', _paused('http://127.0.0.1/', frame_id='inner'))
+
+        assert browser.cdp.sent[-1][0] == 'Fetch.failRequest'
+
     @pytest.mark.parametrize(
         ('headers', 'method'),
         [
@@ -6008,14 +6084,14 @@ class TestBrowserWideRequestCheck:
             cdp = browser.contexts[0].cdp_sessions[0]
             cdp.sent.clear()
             await cdp.emit('Target.attachedToTarget', {**attached, 'targetInfo': {'type': 'iframe'}})
-            assert len(cdp.sent) == 2
+            assert len(cdp.sent) == 4
             reply: dict[str, object] = {'id': 1, 'result': {}}
             for message in (nested, deeper, reply):
                 await cdp.emit(
                     'Target.receivedMessageFromTarget', {'sessionId': 'child', 'message': json.dumps(message)}
                 )
 
-        assert [method for method, _ in cdp.sent] == ['Target.sendMessageToTarget'] * 8
+        assert [method for method, _ in cdp.sent] == ['Target.sendMessageToTarget'] * 10
 
     async def test_later_tabs_are_tracked(self, monkeypatch: pytest.MonkeyPatch) -> None:
         async with _cdp_browser(monkeypatch) as (session, browser):

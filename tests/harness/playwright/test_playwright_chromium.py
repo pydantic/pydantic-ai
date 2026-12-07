@@ -11,8 +11,10 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import shutil
+import tempfile
 import threading
-from collections.abc import AsyncGenerator, Iterator
+from collections.abc import AsyncGenerator, Callable, Iterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -20,24 +22,45 @@ from typing import get_args
 from urllib.parse import parse_qs, quote, urlsplit
 
 import pytest
-from playwright.sync_api import sync_playwright
+from playwright.async_api import Browser, Error, async_playwright
 
 import pydantic_ai_harness.playwright._toolset as toolset_module
 from pydantic_ai_harness.playwright import (
+    CdpContextMode,
     EgressPolicy,
     EgressRequest,
     PlaywrightBrowserSession,
     PlaywrightBrowserToolset,
     RequestKind,
 )
+from tests._timeouts import READINESS_WAIT_TIMEOUT
+
+_installed: dict[str, bool] = {}
 
 
-def _chromium_installed() -> bool:
-    with sync_playwright() as driver:
-        return os.path.exists(driver.chromium.executable_path)
+@pytest.fixture(autouse=True)
+async def require_chromium() -> None:
+    # Asked when a test runs, once per process, so collecting this module starts no driver.
+    if not _installed:
+        async with async_playwright() as driver:
+            _installed['chromium'] = os.path.exists(driver.chromium.executable_path)
+    if not _installed['chromium']:  # pragma: no cover
+        pytest.skip('Chromium is not installed')
 
 
-pytestmark = pytest.mark.skipif(not _chromium_installed(), reason='Chromium is not installed')
+_RULES = {'source': 'list', 'eagerness': 'immediate'}
+
+
+def _rules(action: str, url: str) -> str:
+    return json.dumps({action: [{**_RULES, 'urls': [url]}]})
+
+
+# The `Speculation-Rules` header each page path sends, and the file each header names.
+_RULE_HEADERS = {f'/with-{action}-header': f'"/{action}-rules"' for action in ('prefetch', 'prerender')}
+_RULE_FILES: dict[str, Callable[[int], str]] = {
+    f'/{action}-rules': lambda port, action=action: _rules(action, f'http://127.0.0.1:{port}/refused')
+    for action in ('prefetch', 'prerender')
+}
 
 
 @dataclass
@@ -68,12 +91,12 @@ def server() -> Iterator[_Server]:
                 self.end_headers()
                 return
             self.send_response(200)
-            if 'rules' in query:
-                self.send_header('Speculation-Rules', f'"/rules?json={quote(query["rules"], safe="")}"')
-            if url.path == '/rules':
+            if url.path in _RULE_HEADERS:
+                self.send_header('Speculation-Rules', _RULE_HEADERS[url.path])
+            if url.path in _RULE_FILES:
                 self.send_header('Content-Type', 'application/speculationrules+json')
                 self.end_headers()
-                self.wfile.write(query['json'].encode())
+                self.wfile.write(_RULE_FILES[url.path](state.port).encode())
                 return
             self.send_header('Content-Type', 'text/javascript' if url.path.endswith('.js') else 'text/html')
             self.send_header('Access-Control-Allow-Origin', '*')
@@ -112,6 +135,8 @@ def policy(request: pytest.FixtureRequest) -> EgressPolicy:
 async def _browser(
     policy: EgressPolicy, monkeypatch: pytest.MonkeyPatch
 ) -> AsyncGenerator[PlaywrightBrowserToolset[None]]:
+    # `.test` names need a resolver rule inside Chromium, and the session takes no launch arguments,
+    # so the rule joins the switches it launches with.
     launch_args = toolset_module._ENFORCED_POLICY_LAUNCH_ARGS  # pyright: ignore[reportPrivateUsage]
     monkeypatch.setattr(
         toolset_module,
@@ -194,16 +219,13 @@ async def test_page_scripts_open_no_refused_socket(
     assert 'GET /refused' not in server.requests
 
 
-_RULES = {'source': 'list', 'eagerness': 'immediate'}
-
-
 @pytest.mark.parametrize('action', [pytest.param('prefetch', id='fetched'), pytest.param('prerender', id='rendered')])
 @pytest.mark.parametrize('placement', ['markup', 'script', pytest.param('shadow', id='component'), 'header'])
 async def test_page_content_loads_no_refused_url(
     action: str, placement: str, policy: EgressPolicy, server: _Server, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     origin, _ = _urls(server, 307)
-    rules = json.dumps({action: [{**_RULES, 'urls': [f'http://127.0.0.1:{server.port}/refused']}]})
+    rules = _rules(action, f'http://127.0.0.1:{server.port}/refused')
     add = (
         f"const s = document.createElement('script'); s.type = 'speculationrules'; s.textContent = {json.dumps(rules)};"
     )
@@ -213,9 +235,8 @@ async def test_page_content_loads_no_refused_url(
         'shadow': f"<body><div id=h></div><script>{add} h.attachShadow({{mode: 'closed'}}).append(s)</script>",
         'header': 'x',
     }[placement]
-    url = f'{origin}/page?body={quote(page, safe="")}'
-    if placement == 'header':
-        url += f'&rules={quote(rules, safe="")}'
+    path = f'with-{action}-header' if placement == 'header' else 'page'
+    url = f'{origin}/{path}?body={quote(page, safe="")}'
     async with _browser(policy, monkeypatch) as toolset:
         await toolset.navigate(url)
         # real-wait: Chromium gives no signal that it will not send a request
@@ -270,4 +291,92 @@ async def test_refuse_override_is_guarded(script: str, server: _Server, monkeypa
 
     assert recorded.count('refused by this policy') == 1
     assert 'GET /page' in server.requests
+    assert 'GET /refused' not in server.requests
+
+
+@asynccontextmanager
+async def _shared_browser(*switches: str) -> AsyncGenerator[tuple[str, Browser]]:
+    """A Chromium the session reaches over `cdp_url`, and a second client of it."""
+    profile = tempfile.mkdtemp()
+    async with async_playwright() as driver:
+        process = await asyncio.create_subprocess_exec(
+            driver.chromium.executable_path,
+            '--headless=new',
+            '--no-sandbox',
+            '--remote-debugging-port=0',
+            f'--user-data-dir={profile}',
+            *switches,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        assert process.stderr is not None
+        try:
+            # Chromium names the port it took once it is listening.
+            line = b''
+            while b'DevTools listening on' not in line:
+                line = await asyncio.wait_for(process.stderr.readline(), READINESS_WAIT_TIMEOUT)
+                assert line, 'Chromium exited before it was listening'
+            endpoint = line.split()[-1].decode()
+            yield endpoint, await driver.chromium.connect_over_cdp(endpoint)
+        finally:
+            process.terminate()
+            await process.communicate()
+            shutil.rmtree(profile, ignore_errors=True)
+
+
+async def test_another_contexts_document_is_passed_on_unchanged(server: _Server) -> None:
+    async with _shared_browser() as (endpoint, browser):
+        async with PlaywrightBrowserSession(cdp_url=endpoint) as session:
+            await PlaywrightBrowserToolset[None](session=session).navigate('about:blank')
+            other = await (await browser.new_context()).new_page()
+            await other.goto(f'http://localhost:{server.port}/with-prefetch-header')
+            # real-wait: Chromium gives no signal when it has finished loading the named URLs
+            await asyncio.sleep(1.5)
+
+    assert 'GET /prefetch-rules' in server.requests
+    assert 'GET /refused' in server.requests
+
+
+async def test_another_context_is_left_alone_while_the_session_starts(server: _Server) -> None:
+    failures: list[str] = []
+    async with _shared_browser() as (endpoint, browser):
+        other = await (await browser.new_context()).new_page()
+        starting = True
+
+        async def keep_navigating() -> None:
+            while starting:
+                try:
+                    await other.goto(f'http://127.0.0.1:{server.port}/theirs', timeout=2000)
+                except Error as exc:  # pragma: no cover
+                    failures.append(str(exc))
+
+        navigating = asyncio.create_task(keep_navigating())
+        async with PlaywrightBrowserSession(cdp_url=endpoint) as session:
+            toolset = PlaywrightBrowserToolset[None](session=session)
+            await toolset.navigate('about:blank')
+            recorded = await toolset.network_requests(errors_only=True)
+            starting = False
+            await navigating
+
+    assert failures == []
+    assert 'theirs' not in recorded
+
+
+@pytest.mark.parametrize('cdp_context', ['new', 'default'])
+async def test_a_frame_inside_an_embedded_frame_is_checked(cdp_context: CdpContextMode, server: _Server) -> None:
+    to = quote(f'http://127.0.0.1:{server.port}/refused', safe='')
+    inner = f"<body><script>fetch('/forward?status=307&to={to}')</script>"
+    add = f"const f = document.createElement('iframe'); f.src = '/inner?body={quote(inner, safe='')}';"
+    middle = f'<body><script>{add} document.body.append(f)</script>'
+    other = f'http://other.test:{server.port}/middle?body={quote(middle, safe="")}'
+    page = f'<iframe src="{other}"></iframe>'
+    async with _shared_browser('--site-per-process', '--host-resolver-rules=MAP *.test 127.0.0.1') as (endpoint, _):
+        async with PlaywrightBrowserSession(cdp_url=endpoint, cdp_context=cdp_context) as session:
+            await PlaywrightBrowserToolset[None](session=session).navigate(
+                f'http://origin.test:{server.port}/page?body={quote(page, safe="")}'
+            )
+            # real-wait: Chromium gives no signal that it will not send a request
+            await asyncio.sleep(1.5)
+
+    assert 'GET /forward' in server.requests
     assert 'GET /refused' not in server.requests
