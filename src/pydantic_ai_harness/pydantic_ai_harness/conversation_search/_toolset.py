@@ -284,23 +284,25 @@ def _inherited_counts(runs: list[list[tuple[str, str]]]) -> list[int]:
     record, so without this each inherited message would be indexed once per later run,
     crowding `max_matches` with copies. Runs arrive in `started_at` order, so only the leading
     messages an earlier run already holds are left out; everything from the first new message
-    on stays, repeats included. The hash ignores instruction changes, so an inherited request
-    that core gave a new one in this run counts as new, and is indexed whole: its other parts
-    repeat once. `seen` keeps each hash's latest copy, so a run that branches from before a
-    change, followed by one continuing past it, re-indexes from the changed request onward
-    once more.
+    on stays, repeats included, and a message counts as inherited only as many times as one
+    earlier run holds it. The hash ignores instruction changes, so an inherited request that
+    core gave a new one in this run counts as new, and is indexed whole: its other parts repeat
+    once. `seen` keeps each hash's latest copy, so a run that branches from before a change,
+    followed by one continuing past it, re-indexes from the changed request onward once more.
     """
     seen: dict[str, frozenset[str]] = {}
+    copies: Counter[str] = Counter()
     counts: list[int] = []
     for keys in runs:
+        used: Counter[str] = Counter()
         inherited = 0
-        while (
-            inherited < len(keys)
-            and keys[inherited][0] in seen
-            and frozenset(keys[inherited][1].split()) <= seen[keys[inherited][0]]
-        ):
+        for key, deltas in keys:
+            if used[key] == copies[key] or not frozenset(deltas.split()) <= seen[key]:
+                break
+            used[key] += 1
             inherited += 1
-        seen.update((message_hash, frozenset(deltas.split())) for message_hash, deltas in keys)
+        copies |= Counter(key for key, _ in keys)
+        seen.update((key, frozenset(deltas.split())) for key, deltas in keys)
         counts.append(inherited)
     return counts
 
@@ -403,6 +405,8 @@ class _IndexCorpus(_Corpus):
         return cls(reader, *_sections(runs, [keys[run.run_id] for run in runs], limit), params)
 
     def rank(self, terms: list[str]) -> list[tuple[int, int, float]]:
+        if not terms:
+            return []
         # FTS5 only finds the candidates. Scoring them here with the statistics of these
         # sections alone gives the scan's scores, and keeps other conversations out of them.
         spans = {section.run_id: section.first_index for section in self.sections}
@@ -635,7 +639,7 @@ class ConversationSearchToolset(FunctionToolset[AgentDepsT]):
             searched = f'the newest {scanned} of {corpus.total} persisted messages; older messages were not searched'
         echoed = _echo_query(query)
         query_terms = list(dict.fromkeys(tokenize(query)))
-        ranked = corpus.rank(query_terms) if query_terms else []
+        ranked = corpus.rank(query_terms)
         if not ranked:
             return f"No matches for '{echoed}' in {searched}."
 

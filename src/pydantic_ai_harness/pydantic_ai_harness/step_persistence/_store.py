@@ -1262,6 +1262,8 @@ class SqliteStepStore:
             resolved = media_store
         self._media_store: MediaStore | None = resolved
         self._media_threshold_bytes = media_threshold_bytes
+        self._text_in_database = media_store in ('auto', None)
+        """Whether restored message text already lives in this database, so `conversation_search` may index it here."""
 
     def _open(self) -> sqlite3.Connection:
         if self._connection is not None:

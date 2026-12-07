@@ -54,6 +54,9 @@ boundaries (combining marks and private-use characters stay inside its tokens). 
 an FTS5 string that FTS5 tokenizes as it tokenized the same word in a message, so the two match.
 """
 
+_SECURE_DELETE = "INSERT INTO conversation_search_fts (conversation_search_fts, rank) VALUES ('secure-delete', 1)"
+"""Have FTS5 overwrite a deleted message's terms instead of leaving them in its shadow tables."""
+
 _TRIGGERS = (
     'CREATE TRIGGER IF NOT EXISTS conversation_search_messages_insert '
     'AFTER INSERT ON conversation_search_messages BEGIN '
@@ -79,7 +82,7 @@ _SCHEMA_OBJECTS = (
 
 
 class Fts5Unavailable(Exception):
-    """The SQLite library Python links against was built without FTS5."""
+    """The SQLite library Python links against lacks FTS5, or its `secure-delete` option (SQLite 3.42+)."""
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -202,12 +205,15 @@ class SqliteSearchIndex:
 
         Exact types only: the index is shared by every search of the database, so a subclass
         that changes what `run_history` returns (to redact it, say) must not read, or fill,
-        rows that another source rendered.
+        rows that another source rendered. A store whose media backend keeps large text outside
+        the database scans too, so the index never copies that text into the file.
         """
         if type(source) is not SnapshotHistorySource:
             return None
         store = source._store  # pyright: ignore[reportPrivateUsage]
-        return SqliteSearchIndex(store) if type(store) is SqliteStepStore else None
+        if type(store) is not SqliteStepStore or not store._text_in_database:  # pyright: ignore[reportPrivateUsage]
+            return None
+        return SqliteSearchIndex(store)
 
     @contextmanager
     def _connect(self) -> Generator[sqlite3.Connection]:
@@ -216,12 +222,14 @@ class SqliteSearchIndex:
             yield conn
 
     def _prepare(self, conn: sqlite3.Connection) -> None:
-        """Create the index on first use; raise `Fts5Unavailable` when SQLite lacks FTS5."""
+        """Create the index on first use; raise `Fts5Unavailable` when SQLite lacks FTS5 or its `secure-delete`."""
         if self._ready:
             return
         (fts5,) = conn.execute("SELECT sqlite_compileoption_used('ENABLE_FTS5')").fetchone()
         if not fts5:
             raise Fts5Unavailable('the SQLite library was built without FTS5')
+        if sqlite3.sqlite_version_info < (3, 42, 0):
+            raise Fts5Unavailable(f'SQLite {sqlite3.sqlite_version} predates FTS5 secure-delete (3.42)')
         (present,) = conn.execute(
             'SELECT COUNT(*) FROM sqlite_master WHERE name IN (SELECT value FROM json_each(?))',
             (_ids(_SCHEMA_OBJECTS),),
@@ -229,7 +237,7 @@ class SqliteSearchIndex:
         # Checked first so a reader takes no write lock once the index exists.
         if present != len(_SCHEMA_OBJECTS):
             with _transaction(conn, 'BEGIN IMMEDIATE'):
-                for statement in (*_TABLES, _CREATE_FTS_TABLE, *_TRIGGERS):
+                for statement in (*_TABLES, _CREATE_FTS_TABLE, _SECURE_DELETE, *_TRIGGERS):
                     conn.execute(statement)
         # Inside a transaction the caller holds open, the schema exists only if they commit it.
         self._ready = not conn.in_transaction

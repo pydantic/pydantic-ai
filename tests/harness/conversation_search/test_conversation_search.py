@@ -1520,6 +1520,14 @@ Found 2 match(es) for 'ORCHID' in 4 persisted messages:
 [3] User: the ORCHID note\
 """)
 
+    async def test_an_inherited_message_covers_only_as_many_copies_as_earlier_runs_hold(self) -> None:
+        message = _user('the TAPIR note')
+        source = _StubSource({'r1': [message], 'r2': [message, message, _reply('noted')]})
+
+        rendered = await _search(source, 'TAPIR', context_lines=0)
+
+        assert '[score: 0.4 | run: r2]\n[1] User: the TAPIR note' in rendered
+
     async def test_a_run_holding_only_inherited_history_adds_no_section(self) -> None:
         message = _user('the LOTUS detail')
         source = _StubSource({'r1': [message], 'r2': [message]})

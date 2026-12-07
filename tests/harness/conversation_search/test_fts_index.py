@@ -36,6 +36,7 @@ from pydantic_ai.models.test import TestModel
 from pydantic_ai.tools import RunContext
 from pydantic_ai.usage import RunUsage
 from pydantic_ai_harness.conversation_search import ConversationSearchToolset, SearchScope, SnapshotHistorySource
+from pydantic_ai_harness.media import FileMediaStore
 from pydantic_ai_harness.step_persistence import ContinuableSnapshot, InMemoryStepStore, RunRecord, SqliteStepStore
 
 _LOGGER = 'pydantic_ai_harness.conversation_search._toolset'
@@ -472,6 +473,32 @@ class TestFullTextIndex:
             _rows(tmp_path / 'other.db', "SELECT name FROM sqlite_master WHERE name LIKE 'conversation_search%'") == []
         )
 
+    @pytest.mark.parametrize('media', ['file', None])
+    async def test_text_kept_outside_the_database_is_not_copied_in(self, tmp_path: Path, media: str | None) -> None:
+        """Large text a separate media backend holds stays out of the index; inline text is indexed."""
+        database = tmp_path / 'sessions.db'
+        media_store = FileMediaStore(tmp_path / 'media') if media else None
+        store = SqliteStepStore(database=database, media_store=media_store, media_threshold_bytes=16)
+        await _seed_run(store, 'r1', [_user('the GECKO note ' + 'x' * 64)], minute=1)
+
+        assert 'the GECKO note' in await _search(_toolset(store), 'gecko')
+        tables = _rows(database, "SELECT name FROM sqlite_master WHERE name = 'conversation_search_messages'")
+        assert tables == ([] if media else [('conversation_search_messages',)])
+
+    async def test_deleted_text_leaves_no_terms_in_the_fts_tables(self, tmp_path: Path) -> None:
+        database = tmp_path / 'sessions.db'
+        store = SqliteStepStore(database=database)
+        await _seed_run(store, 'keep', [_user('the PELICAN note')], minute=1)
+        await _seed_run(store, 'gone', [_user('the SECRETWORD note')], minute=2)
+        assert 'SECRETWORD' in await _search(_toolset(store), 'secretword')
+
+        await _write(database, "DELETE FROM runs WHERE run_id = 'gone'")
+
+        rows = _rows(database, 'SELECT block FROM conversation_search_fts_data')
+        blobs = b''.join(block for (block,) in rows if isinstance(block, bytes))
+        assert b'pelican' in blobs
+        assert b'secretword' not in blobs
+
 
 def _option_unused(_name: str) -> int:
     return 0
@@ -504,6 +531,24 @@ class TestIndexFallback:
         assert dict(span.attributes or {}) == {'conversation_search.fallback_reason': 'Fts5Unavailable'}
         assert conn.execute("SELECT name FROM sqlite_master WHERE name LIKE 'conversation_search%'").fetchall() == []
         conn.close()
+
+    async def test_sqlite_without_secure_delete_scans_instead(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        monkeypatch.setattr(sqlite3, 'sqlite_version_info', (3, 41, 2))
+        monkeypatch.setattr(sqlite3, 'sqlite_version', '3.41.2')
+        database = tmp_path / 'sessions.db'
+        store = SqliteStepStore(database=database)
+        await _seed_run(store, 'r1', [_user('the BADGER note')], minute=1)
+
+        with caplog.at_level(logging.WARNING, logger=_LOGGER):
+            assert 'the BADGER note' in await _search(_toolset(store), 'badger')
+
+        assert [record.getMessage() for record in caplog.records] == [
+            'Conversation search index unavailable, scanning persisted history instead: '
+            'SQLite 3.41.2 predates FTS5 secure-delete (3.42)'
+        ]
+        assert _rows(database, "SELECT name FROM sqlite_master WHERE name LIKE 'conversation_search%'") == []
 
     async def test_a_locked_database_scans_instead(self, tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
         database = tmp_path / 'sessions.db'
@@ -559,7 +604,9 @@ class TestIndexFallback:
         # Retried on each search, since the cause may pass; nothing half-written is left.
         assert len(caplog.records) == 2
         assert conn.in_transaction is open_transaction
-        assert conn.execute('SELECT COUNT(*) FROM conversation_search_messages').fetchone() == (0,)
+        assert (
+            conn.execute("SELECT name FROM sqlite_master WHERE name = 'conversation_search_messages'").fetchall() == []
+        )
         assert conn.execute('SELECT COUNT(*) FROM conversation_search_fts').fetchone() == (int(open_transaction),)
         conn.close()
 
