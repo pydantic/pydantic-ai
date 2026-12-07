@@ -6,6 +6,7 @@ import asyncio
 from collections.abc import AsyncIterator
 from datetime import timedelta
 
+import anyio
 import pytest
 
 try:
@@ -35,6 +36,7 @@ from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.toolsets.function import FunctionToolset
 from pydantic_ai_harness import BackgroundTools
 from pydantic_ai_harness.background_tools import BackgroundToolResultPart
+from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.harness._temporal import ignore_source_reads_left_open
 from tests.temporal_utils import temporal_dev_server_cache_dir
 
@@ -43,6 +45,8 @@ pytestmark = [pytest.mark.temporal, pytest.mark.xdist_group(name='harness-tempor
 TEMPORAL_PORT = 7253
 TASK_QUEUE = 'pydantic-ai-harness-background-tools'
 _tool_calls = 0
+_research_done = asyncio.Event()
+"""Set when `research` finishes: activities run on the worker's event loop, which waits on it."""
 
 
 def _model(messages: list[ModelRequest | ModelResponse], info: AgentInfo) -> ModelResponse:
@@ -75,6 +79,7 @@ async def research() -> str:
     global _tool_calls
     _tool_calls += 1
     await asyncio.sleep(0.05)
+    _research_done.set()
     return 'durable result'
 
 
@@ -143,6 +148,55 @@ class BackgroundToolsWorkflow:
     async def run(self, prompt: str) -> str:
         result = await _agent.run(prompt)
         return str(result.output)
+
+
+def _sibling_model(messages: list[ModelRequest | ModelResponse], info: AgentInfo) -> ModelResponse:
+    if any(
+        isinstance(part, BackgroundToolResultPart)
+        for message in messages
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+    ):
+        return ModelResponse(parts=[TextPart(content='done')])
+    return ModelResponse(
+        parts=[
+            ToolCallPart(tool_name='research', args={}, tool_call_id='research-call'),
+            ToolCallPart(tool_name='lookup', args={}, tool_call_id='lookup-call'),
+        ]
+    )
+
+
+async def lookup() -> str:
+    # Outlasts `research`, so the background result arrives while this foreground sibling is still running.
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        await _research_done.wait()
+    return 'looked up'
+
+
+_sibling_agent = Agent(
+    FunctionModel(_sibling_model),
+    name='background_tools_temporal_sibling_agent',
+    toolsets=[
+        FunctionToolset(tools=[research], id='background-tools', metadata={'background': True}),
+        FunctionToolset(tools=[lookup], id='foreground-tools'),
+    ],
+    capabilities=[
+        BackgroundTools(),
+        TemporalDurability(
+            activity_config=ActivityConfig(
+                start_to_close_timeout=timedelta(seconds=30), retry_policy=RetryPolicy(maximum_attempts=1)
+            )
+        ),
+    ],
+)
+
+
+@workflow.defn
+class BackgroundToolsSiblingWorkflow:
+    @workflow.run
+    async def run(self, prompt: str) -> list[list[str]]:
+        result = await _sibling_agent.run(prompt)
+        return [[type(part).__name__ for part in message.parts] for message in result.all_messages()]
 
 
 def _workflow_runner() -> SandboxedWorkflowRunner:
@@ -237,6 +291,54 @@ async def test_deferred_pause_waits_for_a_background_result_under_temporal(clien
     history = await client.get_workflow_handle(workflow_id).fetch_history()
     replay = await Replayer(
         workflows=[BackgroundToolsPauseWorkflow],
+        plugins=[PydanticAIPlugin()],
+        workflow_runner=_workflow_runner(),
+        debug_mode=True,
+    ).replay_workflow(history)
+
+    assert replay.replay_failure is None
+    assert _tool_calls == 1
+
+
+async def test_result_arriving_during_a_foreground_sibling_gets_its_own_request_under_temporal(client: Client) -> None:
+    """A background result that arrives while a foreground call of the same step still runs gets a request of its own.
+
+    The run makes two model requests, and the result follows the tool returns as a separate request. That is the
+    shape histories recorded before `BackgroundTools` moved onto `ctx.in_flight` have, so they replay the same model
+    activities.
+    """
+    global _tool_calls
+    _tool_calls = 0
+    _research_done.clear()
+    workflow_id = 'test_background_tools_temporal_sibling'
+    # `debug_mode=True` for the reason given in `test_background_result_survives_temporal_history_replay`.
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[BackgroundToolsSiblingWorkflow],
+        plugins=[AgentPlugin(_sibling_agent)],
+        workflow_runner=_workflow_runner(),
+        debug_mode=True,
+    ):
+        shape = await client.execute_workflow(
+            BackgroundToolsSiblingWorkflow.run,
+            args=['go'],
+            id=workflow_id,
+            task_queue=TASK_QUEUE,
+        )
+
+    assert shape == [
+        ['UserPromptPart'],
+        ['ToolCallPart', 'ToolCallPart'],
+        ['ToolReturnPart', 'ToolReturnPart'],
+        ['BackgroundToolResultPart'],
+        ['TextPart'],
+    ]
+    assert _tool_calls == 1
+
+    history = await client.get_workflow_handle(workflow_id).fetch_history()
+    replay = await Replayer(
+        workflows=[BackgroundToolsSiblingWorkflow],
         plugins=[PydanticAIPlugin()],
         workflow_runner=_workflow_runner(),
         debug_mode=True,
