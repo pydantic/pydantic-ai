@@ -72,7 +72,7 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
     """
 
     allow_keep_open: bool = False
-    """Let the model pass `keep_open=True` to a tool call, to reopen its tab's page in a plain window when the run ends.
+    """Let the model pass `keep_open=True` to a tool call, to reopen its page's site in a plain window when the run ends.
 
     A person can then use it, for example to sign in, and the next run on the same `user_data_dir` keeps the sign-in.
     The window has no DevTools port, so no run controls it. Needs `user_data_dir`. Without this, the tools' schemas

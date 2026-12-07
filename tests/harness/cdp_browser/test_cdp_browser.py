@@ -1601,8 +1601,10 @@ class TestCDPBrowserWindow:
         """The guarded Chrome closes as usual, and a window with no DevTools port reopens the run's page."""
         profile = tmp_path / 'profile'
         capability = CDPBrowser(user_data_dir=profile, allow_keep_open=True, chrome_sandbox=False)
+        # Only the origin it ends on is reopened, so no token in the path or query reaches the command line.
+        chrome.redirects['https://example.com/go'] = 'https://accounts.example.com/login?token=secret'
         calls: list[dict[str, object]] = [
-            {'method': 'Page.navigate', 'params': {'url': 'https://example.com/login'}},
+            {'method': 'Page.navigate', 'params': {'url': 'https://example.com/go'}},
             evaluate('1', keep_open=True),
         ]
         await Agent(calls_then_reply(*calls), capabilities=[capability]).run('sign in')
@@ -1614,7 +1616,7 @@ class TestCDPBrowserWindow:
                 f'--user-data-dir={profile}',
                 '--no-first-run',
                 '--no-default-browser-check',
-                'https://example.com/login',
+                'https://accounts.example.com',
             ]
         ]
 

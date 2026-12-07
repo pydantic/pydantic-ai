@@ -101,7 +101,7 @@ The tool allows three retries in a row, since CDP mistakes are common and the mo
 |---|---|---|
 | `headless` | `True` | Run Chrome without a window. A headed run shares the desktop's clipboard, and the model can paste from it. |
 | `allow_headless_override` | `False` | Let the model pass `headless` to a tool call to show or hide the window (see [Showing the window and keeping it open](#showing-the-window-and-keeping-it-open)). |
-| `allow_keep_open` | `False` | Let the model pass `keep_open=True` to reopen its page in a plain window when the run ends; needs `user_data_dir`. |
+| `allow_keep_open` | `False` | Let the model pass `keep_open=True` to reopen its page's site in a plain window when the run ends; needs `user_data_dir`. |
 | `chrome_path` | `None` | The Chrome or Chromium binary. `None` reads `CHROME_PATH`, then searches the usual install locations. |
 | `chrome_sandbox` | `True` | Run Chrome with its renderer sandbox. Turn it off only where the sandbox cannot start (see [Limitations](#limitations)). |
 | `user_data_dir` | `None` | A Chrome profile directory to use and keep across runs; `None` gives each run a throwaway one (see [Keeping a profile](#keeping-a-profile)). |
@@ -207,9 +207,9 @@ leave these arguments out, and a call that passes one anyway is a retry.
   to another run's Chrome cannot switch. A window shares the desktop's clipboard, so this flag also lets the model,
   and any page text that steers it, paste from the clipboard and read what it pasted.
 - `allow_keep_open=True` adds `keep_open` to both tools. Once a call passes `keep_open=True`, the run's Chrome closes
-  as usual when the run ends, and a plain Chrome window then opens the run's page on the same `user_data_dir`, so a
-  person can use it, for example to sign in, and the next run keeps what they did there. It needs `user_data_dir`,
-  and raises `UserError` without one.
+  as usual when the run ends, and a plain Chrome window then opens the site of the run's page on the same
+  `user_data_dir`, so a person can use it, for example to sign in, and the next run keeps what they did there. It
+  needs `user_data_dir`, and raises `UserError` without one.
 
 ```python
 from pydantic_ai_harness.cdp_browser import CDPBrowser
@@ -220,7 +220,8 @@ browser = CDPBrowser(
 ```
 
 That window is an ordinary Chrome for the person: it has no DevTools port, so no run can control or read it, and
-none of the run's guards apply to it. It opens the run's page only if the egress policy allows that URL, and
+none of the run's guards apply to it, nor to where the site sends it. It opens only the page's origin, since its URL
+goes on Chrome's command line, which other local users can read, and only if the egress policy allows that URL, and
 `about:blank` otherwise. While it is open it holds the profile, so a run on the same `user_data_dir` fails until the
 person closes it. A run that attached to another run's Chrome cannot keep it open.
 

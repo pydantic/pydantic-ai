@@ -303,7 +303,7 @@ class FakeChrome:
             if outcome == 'fail':
                 await self._reply(message, {'frameId': PAGE_TARGET_ID, 'errorText': 'net::ERR_BLOCKED_BY_CLIENT'})
             else:
-                self.tab_url = url
+                self.tab_url = self.redirects.get(url, url)
                 await self._reply(message, {'frameId': PAGE_TARGET_ID})
                 await self._event('Page.loadEventFired', {'timestamp': 1.0}, session_id)
         elif method == 'Target.getTargetInfo':

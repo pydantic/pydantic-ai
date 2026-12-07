@@ -180,8 +180,8 @@ hide it again; switching restarts the browser on a blank page.\
 
 KEEP_OPEN_INSTRUCTIONS = """
 
-Pass `keep_open=True` to a browser tool to leave the tab's page open in a browser window for the user when this run
-ends, for example to sign in. No run can control that window, and the next run needs the user to close it first.\
+Pass `keep_open=True` to a browser tool to open the tab's site in a browser window for the user when this run ends,
+for example to sign in. No run can control that window, and the next run needs the user to close it first.\
 """
 
 
@@ -298,7 +298,7 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
         self._running_headless = headless
         """Whether the running Chrome is headless, which `headless=` on a tool call can change from `headless`."""
         self._keep_open = False
-        """Set by `keep_open=True` on a tool call: reopen this run's page in a plain window when the run ends."""
+        """Set by `keep_open=True` on a tool call: reopen this run's site in a plain window when the run ends."""
         self._reopen_url: str | None = None
         """The URL the closing Chrome hands to a plain window, while `_close` hands it off."""
         self._in_shared_chrome = False
@@ -441,7 +441,7 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
         return None
 
     async def _close(self, *, hand_off: bool) -> None:
-        """Close this run's tab and the Chrome it launched; with `hand_off`, reopen the tab's page in a plain window."""
+        """Close this run's tab and the Chrome it launched; with `hand_off`, reopen the tab's site in a plain window."""
         if self._exit_stack is None:
             return
         stack, self._exit_stack = self._exit_stack, None
@@ -456,7 +456,10 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
             self._reopen_url = None
 
     async def _own_url(self) -> str:
-        """The page this run's tab shows if the egress policy allows it, as the window that reopens it is unguarded."""
+        """The origin of the page this run's tab shows, if the egress policy allows it.
+
+        Only the origin, since the URL goes on a command line other local users can read.
+        """
         # A kept profile always gets a tab of its own, and `keep_open` needs one.
         assert self._client is not None and self._own_target_id is not None
         url = None
@@ -467,7 +470,7 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
                 )
                 url = info.get('url') if is_str_keyed_dict(info) else None
         if isinstance(url, str) and await self._navigation_refusal(url) is None:
-            return url
+            return f'{urlparse(url).scheme}://{urlparse(url).netloc}'
         return 'about:blank'
 
     async def _close_own_tab(self) -> None:
