@@ -177,6 +177,7 @@ These are on from the start:
   which turns session and repo-history friction into proposed `AGENTS.md`, skill, hook, or plugin edits
 - `system_one`: with `/set run.decision_model system-one:NAME`, the `system_one` tool and `smart_search`, judged by that decision model
 - `detect_loops`: a nudge to change approach when the model repeats the same tool calls or responses
+- `plugin_loading`: `load_plugin`, so the model can write a drop-in plugin and use its tools in the same run (asks first outside `/permissions full`)
 - `persistence`: extra checkpoints so an interrupted session can recover
 - `mcp`: MCP servers, managed with `/mcp`
 - `notifications`: a desktop notification when a turn finishes

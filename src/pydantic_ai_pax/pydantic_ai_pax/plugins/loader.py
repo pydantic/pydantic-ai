@@ -10,7 +10,7 @@ from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Generic, Literal
+from typing import Generic, Literal, cast
 from uuid import uuid4
 
 from anyio import CancelScope, fail_after, to_thread
@@ -258,8 +258,8 @@ class SessionPlugins(Generic[DepsT]):
         # The capability Pax built from a `module:Class` declaration's settings, by plugin.
         self._from_settings: dict[str, AbstractCapability[DepsT]] = {}
         self._guards: dict[str, PluginGuard[DepsT]] = {}
-        # SPIKE (#14518): plugins the model loaded mid-conversation, whose instructions append rather than rewrite,
-        # with the wrapper built for each of their capabilities, so the snapshot a run binds keeps its identity.
+        # Plugins the model loaded mid-conversation, whose instructions append rather than rewrite, with the guarded
+        # wrapper built for each of their capabilities, so the snapshot a run binds keeps its identity.
         self._appending: dict[str, dict[int, tuple[AgentCapability[DepsT], AgentCapability[DepsT]]]] = {}
         # Plugins unloaded while a turn runs, with their `session_end` reasons; `None` between turns.
         self._retired: list[tuple[str, LoadedPlugin[DepsT], SessionEndReason]] | None = None
@@ -425,22 +425,28 @@ class SessionPlugins(Generic[DepsT]):
         ]
 
     def append_instructions(self, name: str) -> None:
-        """SPIKE (#14518): bind `name`'s capabilities so their instructions append to the conversation from now on."""
+        """Bind `name`'s capabilities guarded, with their instructions appended to the conversation from now on."""
         self._appending.setdefault(name, {})
 
-    def loaded_capabilities(self, name: str) -> tuple[AgentCapability[DepsT], ...]:
-        """SPIKE (#14518): the capabilities `name` contributes while it is loaded, else none."""
+    def loaded_capabilities(self, name: str) -> list[AbstractCapability[DepsT]]:
+        """The capability instances `name` contributes while it is loaded, else none."""
         loaded = self._loaded.get(name)
-        return () if loaded is None else loaded.capabilities
+        capabilities = () if loaded is None else loaded.capabilities
+        return [cast('AbstractCapability[DepsT]', c) for c in capabilities if isinstance(c, AbstractCapability)]
 
     def _appended(self, name: str, capability: AgentCapability[DepsT]) -> AgentCapability[DepsT]:
         wrappers = self._appending.get(name)
         if wrappers is None or not isinstance(capability, AbstractCapability):
             return capability
-        kept = wrappers.get(id(capability))
-        if kept is None or kept[0] is not capability:
-            kept = (capability, AppendedInstructions[DepsT](capability, key=f'plugin_{name}'))
-            wrappers[id(capability)] = kept
+        own = cast('AbstractCapability[DepsT]', capability)
+        kept = wrappers.get(id(own))
+        if kept is None or kept[0] is not own:
+            appended = AppendedInstructions[DepsT](own, key=f'plugin_{name}')
+            guard = PluginGuard[DepsT](appended, plugin=name)
+            guard.origin = own  # what `suspend` leaves out
+            # A policy hook stays unguarded, so whatever it raises still fails closed.
+            kept = (own, appended if binds(own, Hooks) else guard)
+            wrappers[id(own)] = kept
         return kept[1]
 
     def suspend(self, error: CapabilitySetupError) -> str:

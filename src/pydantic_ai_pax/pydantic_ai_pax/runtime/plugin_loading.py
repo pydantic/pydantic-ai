@@ -1,4 +1,4 @@
-"""SPIKE (#14518): let the model load a drop-in plugin it just wrote, and call its tools in the same run.
+"""Let the model load a drop-in plugin it just wrote, and call its tools in the same run.
 
 `LoadAuthoredPlugin` gives the model `load_plugin(name)`. It loads (or reloads) a plugin file in Pax's drop-in
 folder through `SessionPlugins.reload`, the path `/plugins reload NAME` takes, so a failure leaves the session as
@@ -82,8 +82,8 @@ class LoadAuthoredPlugin(AbstractCapability[DepsT]):
             raise ApprovalRequired()
         try:
             await self.plugins.reload(name)
-        except PluginError as error:
-            return f'{error}\nNothing was loaded; fix the file and call {LOAD_TOOL} again.'
+        except PluginError as exc:
+            return f'{exc}\nNothing was loaded; fix the file and call {LOAD_TOOL} again.'
         self.plugins.append_instructions(name)
         self._loaded_in_run.setdefault(ctx.run_id or '', []).append(name)
         tools = [
@@ -97,9 +97,7 @@ class LoadAuthoredPlugin(AbstractCapability[DepsT]):
         return [
             toolset
             for capability in self.plugins.loaded_capabilities(name)
-            if isinstance(capability, AbstractCapability)
-            and (toolset := capability.get_toolset()) is not None
-            and isinstance(toolset, AbstractToolset)
+            if (toolset := capability.get_toolset()) is not None and isinstance(toolset, AbstractToolset)
         ]
 
     async def _loaded_this_run(self, ctx: RunContext[DepsT]) -> AbstractToolset[DepsT] | None:

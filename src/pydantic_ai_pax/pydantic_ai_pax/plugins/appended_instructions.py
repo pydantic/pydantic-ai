@@ -1,6 +1,6 @@
 """Instructions of a plugin that joined the conversation late, delivered as changes appended to it.
 
-SPIKE (#14518): a plugin loaded mid-conversation adds instruction blocks the earlier requests were sent
+A plugin loaded mid-conversation adds instruction blocks the earlier requests were sent
 without. Bound as they are, core rewrites the instructions, which moves the cached prompt prefix. Wrapped
 in `AppendedInstructions`, each block is an addressable `on_change='append'` block, so core keeps the
 earlier requests' instructions as the prefix and appends the new block where it first applies.
