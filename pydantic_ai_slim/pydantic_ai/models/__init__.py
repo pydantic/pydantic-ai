@@ -6227,7 +6227,7 @@ def _sendable_request_parts(
 
 
 def sendable_request_parts(parts: Sequence[ModelRequestPart]) -> list[ModelRequestPart]:
-    """A request's parts as a model adapter maps them, for a [custom model](../models/overview.md#custom-models).
+    """A request's parts as a model adapter maps them, for a [custom model](../../models/overview.md#custom-models).
 
     After [`prepare_messages`][pydantic_ai.models.Model.prepare_messages], which `Agent` runs before every request, a
     request holds [`SystemPromptPart`][pydantic_ai.messages.SystemPromptPart]s,
