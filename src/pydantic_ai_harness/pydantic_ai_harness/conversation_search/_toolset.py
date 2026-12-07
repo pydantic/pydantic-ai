@@ -1,4 +1,4 @@
-"""The `search_conversation_history` toolset with dependency-free BM25 ranking.
+"""The `search_conversation_history` toolset: dependency-free BM25 ranking, or a source's own search.
 
 The rendering core is ported from VStorm's `pydantic-deepagents`
 (`pydantic_deep/features/history_archive/toolset.py`); ranking is `_history_bm25`, with BM25

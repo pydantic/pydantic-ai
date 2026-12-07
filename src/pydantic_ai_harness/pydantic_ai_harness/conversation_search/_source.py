@@ -92,7 +92,7 @@ class HistoryMatch:
     """The conversation the match was found in.
 
     Under `scope='conversation'` the search drops a match whose value is not the calling run's
-    conversation. A history shared by two conversations, such as a fork's, belongs to the one searched.
+    conversation. For history that two conversations share, such as a fork's, use the conversation being searched.
     """
 
     run_id: str | None = None

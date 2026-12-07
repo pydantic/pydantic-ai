@@ -245,7 +245,7 @@ Key parameters: `source` (required; a `HistorySource` or a `SearchableHistorySou
 To search a whole history without loading it, pass a `SearchableHistorySource`: an object whose async
 `search(query, *, conversation_id, run_id, limit, context_lines)` returns `HistoryMatch`es from your
 own index, best first. None ships. The source must enforce `conversation_id` and `run_id` itself, and
-`max_scanned_messages`, `bm25_k1` and `bm25_b` raise `UserError` with it. The gotchas below about
+a non-default `max_scanned_messages`, `bm25_k1` or `bm25_b` raises `UserError` with it. The gotchas below about
 scanning, ranking and tokenizing apply to a `HistorySource`.
 
 Gotchas:

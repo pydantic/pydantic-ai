@@ -125,14 +125,19 @@ Found 1 match(es) for 'q':
 User: first\
 """)
 
-    @pytest.mark.parametrize('scope', ['conversation', 'all'])
-    async def test_a_match_without_a_conversation_needs_all_scope(self, scope: SearchScope) -> None:
+    @pytest.mark.parametrize(
+        ('scope', 'requested', 'answer_start'),
+        [('conversation', 'chat-1', 'No matches'), ('all', None, 'Found 1')],
+    )
+    async def test_a_match_without_a_conversation_needs_all_scope(
+        self, scope: SearchScope, requested: str | None, answer_start: str
+    ) -> None:
         source = _IndexedSource([HistoryMatch(messages=[], conversation_id=None)])
 
         answer = await _search(ConversationSearch[None](source, scope=scope), {'query': 'q'})
 
-        assert [call.conversation_id for call in source.calls] == (['chat-1'] if scope == 'conversation' else [None])
-        assert answer.startswith('No matches' if scope == 'conversation' else 'Found 1')
+        assert [call.conversation_id for call in source.calls] == [requested]
+        assert answer.startswith(answer_start)
 
     async def test_the_tool_promises_no_ranking_method(self) -> None:
         model = TestModel(call_tools=[])
@@ -195,19 +200,19 @@ another tool or a compaction receipt referenced.\
         assert source.calls == []
 
     @pytest.mark.parametrize(
-        'capability',
+        ('capability', 'options'),
         [
-            ConversationSearch[None](_IndexedSource(), scope='all', max_scanned_messages=10),
-            ConversationSearch[None](_IndexedSource(), scope='all', bm25_k1=1.2, bm25_b=0.5),
+            (
+                ConversationSearch[None](_IndexedSource(), scope='all', max_scanned_messages=10),
+                '`max_scanned_messages`',
+            ),
+            (ConversationSearch[None](_IndexedSource(), scope='all', bm25_k1=1.2, bm25_b=0.5), '`bm25_k1`, `bm25_b`'),
         ],
     )
-    def test_scan_options_are_rejected(self, capability: ConversationSearch[None]) -> None:
+    def test_scan_options_are_rejected(self, capability: ConversationSearch[None], options: str) -> None:
         with pytest.raises(UserError) as exc_info:
             Agent(TestModel(), deps_type=type(None), capabilities=[capability])
 
-        assert str(exc_info.value) in snapshot(
-            [
-                '`max_scanned_messages` cannot be set with a `SearchableHistorySource`, which ranks its own matches.',
-                '`bm25_k1`, `bm25_b` cannot be set with a `SearchableHistorySource`, which ranks its own matches.',
-            ]
+        assert str(exc_info.value) == (
+            f'{options} cannot be set with a `SearchableHistorySource`, which ranks its own matches.'
         )

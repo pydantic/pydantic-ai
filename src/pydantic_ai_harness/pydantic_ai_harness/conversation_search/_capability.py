@@ -97,7 +97,7 @@ class ConversationSearch(AbstractCapability[AgentDepsT]):
     """Where search results come from. Use `SnapshotHistorySource` over the store a
     `StepPersistence` capability writes to, or a `SearchableHistorySource` that searches its own
     index. `max_scanned_messages`, `bm25_k1` and `bm25_b` apply only to a `HistorySource`;
-    setting one with a searchable source raises a `UserError`."""
+    setting one to a non-default value with a searchable source raises a `UserError`."""
 
     scope: SearchScope | None = None
     """How much of the store one search may reach.
