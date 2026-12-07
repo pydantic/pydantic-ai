@@ -198,6 +198,9 @@ class UIEventStream(ABC, Generic[RunInputT, EventT, AgentDepsT, OutputDataT]):
     _approval_tickets: ApprovalTickets | None = field(default=None, init=False)
     """What mints the ticket sent with each approval request; set by an adapter run with a `history_signer`."""
 
+    _approval_conversation_id: Callable[[], str | None] = field(default=lambda: None, init=False)
+    """The conversation a ticket binds, the one the adapter checks it against, read when it mints; `None` binds none."""
+
     _closeout_hid_tools: bool = field(default=False, init=False)
     """Whether the error path's closeout hid or redacted a tool result, so the warning goes out after the error."""
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import json
+import warnings
 from collections.abc import AsyncIterator, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -449,10 +450,81 @@ async def test_protocol_without_tickets_rejects_every_approval():
         agent.agent, run_input, history_signer=HMACHistorySigner({'k1': KEY_A}), conversation_scope='alice'
     )
 
-    with pytest.raises(UserError, match="The answer to tool call 'del-1' carries no approval ticket"):
+    with (
+        pytest.warns(UserWarning, match='`NoTicketsAdapter`, which carries no approval tickets'),
+        pytest.raises(UserError, match="The answer to tool call 'del-1' carries no approval ticket"),
+    ):
         async for _ in adapter.run_stream_native():
             pass
     assert agent.executed == []
+
+    # Once per adapter class: another request through it doesn't warn again.
+    again = NoTicketsAdapter(
+        agent.agent, run_input, history_signer=HMACHistorySigner({'k1': KEY_A}), conversation_scope='alice'
+    )
+    with warnings.catch_warnings():
+        warnings.simplefilter('error')
+        with pytest.raises(UserError, match='carries no approval ticket'):
+            async for _ in again.run_stream_native():
+                pass
+
+
+@requires_vercel
+async def test_an_adapter_without_a_conversation_id_binds_tickets_to_the_call_alone():
+    """With no `conversation_id` the ticket names no conversation, and still binds the call and its arguments."""
+
+    class NoConversation(VercelAIAdapter[None, str | DeferredToolRequests]):
+        @cached_property
+        def conversation_id(self) -> str | None:
+            return None
+
+    agent = DeleteAgent()
+    signer = HMACHistorySigner({'k1': KEY_A})
+
+    def adapter(run_input: SubmitMessage) -> NoConversation:
+        return NoConversation(agent.agent, run_input, sdk_version=6, history_signer=signer, conversation_scope='alice')
+
+    request = next(
+        chunk
+        for chunk in await _vercel_chunks(adapter(SubmitMessage(id='chat-1', messages=[_user()])))  # pyright: ignore[reportArgumentType]
+        if chunk['type'] == 'tool-approval-request'
+    )
+    ticket = ApprovalTickets(signer, 'alice', None).read(request['signature'])
+    assert ticket is not None and ticket.conversation_id is None
+
+    def responded(signature: str, path: str = 'a.txt') -> UIMessage:
+        return UIMessage(
+            id='a1',
+            role='assistant',
+            parts=[
+                DynamicToolApprovalRespondedPart(
+                    tool_name='delete_file',
+                    tool_call_id='del-1',
+                    input={'path': path},
+                    approval=ToolApprovalResponded(id='approval-1', approved=True, signature=signature),
+                )
+            ],
+        )
+
+    answer = adapter(SubmitMessage(id='chat-1', messages=[_user(), responded(request['signature'])]))
+    assert [c for c in await _vercel_chunks(answer) if c['type'] == 'error'] == []  # pyright: ignore[reportArgumentType]
+    assert agent.executed == [('a.txt', None)]
+
+
+@requires_vercel
+async def test_a_ticket_for_a_run_with_its_own_conversation_id_is_refused_in_another_conversation():
+    """A conversation id passed to the run is the one the ticket binds, and the one the answer is checked against."""
+    agent = DeleteAgent()
+    signer = HMACHistorySigner({'k1': KEY_A})
+    adapter = _vercel_adapter(agent, SubmitMessage(id='chat-1', messages=[_user()]), signer)
+    chunks = [
+        json.loads(encoded.removeprefix('data: '))
+        async for encoded in adapter.encode_stream(adapter.run_stream(conversation_id='run-conversation'))
+        if '[DONE]' not in encoded
+    ]
+    request = next(chunk for chunk in chunks if chunk['type'] == 'tool-approval-request')
+    ticket = ApprovalTickets(signer, 'alice', None).read(request['signature'])
+    assert ticket is not None and ticket.conversation_id == 'run-conversation'
 
 
 @requires_vercel

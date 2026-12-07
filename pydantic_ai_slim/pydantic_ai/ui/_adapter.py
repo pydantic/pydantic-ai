@@ -814,6 +814,18 @@ def _report_store_failure(action: str, error: Exception) -> None:
         pass
 
 
+_WARNED_WITHOUT_TICKETS: set[type] = set()
+"""The adapter classes already warned that they carry no approval tickets, so each warns once."""
+
+
+def _ticket_conversation(conversation_id: str | None) -> str | None:
+    """The conversation an approval ticket binds: the run's `conversation_id` as passed, `None` for none.
+
+    `'new'` starts a conversation no later request can name, so it binds none, like `None`.
+    """
+    return None if conversation_id == 'new' else conversation_id
+
+
 @dataclass
 class _ServerSystemPromptReinjector(ReinjectSystemPrompt[AgentDepsT]):
     """The reinjector `manage_system_prompt='server'` adds, which keeps the server's own system prompts in the history.
@@ -1101,7 +1113,8 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
 
     Each call a run asks to have approved is sent with a ticket: a Vercel AI approval's `signature`, or the
     AG-UI interrupt's `id`, with its `expiresAt`. The ticket binds the call's tool name and arguments, the
-    [`conversation_id`][pydantic_ai.ui.UIAdapter.conversation_id] and the
+    [`conversation_id`][pydantic_ai.ui.UIAdapter.conversation_id] the run is given (none, when it has none, and then the
+    ticket binds the call and its arguments only) and the
     [`conversation_scope`][pydantic_ai.ui.UIAdapter.conversation_scope]. An approval or denial from the client
     is then accepted only with its ticket. A request with one that is missing, wasn't issued by this signer
     for this scope, or was issued for another conversation or other arguments is rejected with a protocol
@@ -1206,6 +1219,8 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
     those protocols. Persist the ref server-side and pass an authorized `workspace=` instead.
     """
 
+    _approval_conversation: tuple[str | None] | None = field(default=None, init=False, repr=False)
+    """The conversation the last run bound its approval tickets to, as the one tuple element; `None` before a run."""
     _resubmitted_turn: _ServerHeldTurn | None = field(default=None, init=False, repr=False)
     """The turn the run's result replaces a stored one with, when the client resubmitted a message."""
 
@@ -1368,6 +1383,12 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
             return None
         return ApprovalTickets(self.history_signer, self.conversation_scope, self.ticket_ttl)
 
+    def _approval_conversation_id(self) -> str | None:
+        """The conversation approval tickets bind: the run's `conversation_id` as passed, or the adapter's before a run."""
+        if self._approval_conversation is not None:
+            return self._approval_conversation[0]
+        return _ticket_conversation(self.conversation_id)
+
     def _checked_deferred_tool_results(
         self, message_history: Sequence[ModelMessage] | None, conversation_id: str | None
     ) -> DeferredToolResults | None:
@@ -1385,7 +1406,9 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
             for part in message.parts
             if isinstance(part, ToolCallPart)
         }
-        return tickets.redeem(results, self._approval_tokens(), calls=calls, conversation_id=conversation_id)
+        return tickets.redeem(
+            results, self._approval_tokens(), calls=calls, conversation_id=_ticket_conversation(conversation_id)
+        )
 
     def sanitize_messages(
         self,
@@ -1678,6 +1701,8 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
         event_stream = self.build_event_stream()
         event_stream.default_ui_visibility = self.default_ui_visibility
         event_stream._approval_tickets = self._approval_tickets  # pyright: ignore[reportPrivateUsage]
+        # The conversation the request is checked against, so a ticket round-trips whatever the run resolves its own to.
+        event_stream._approval_conversation_id = self._approval_conversation_id  # pyright: ignore[reportPrivateUsage]
         # A run with a non-public default warns when it starts. Events this adapter didn't run, such as those of a
         # durable run in another process, are encoded like a stream used on its own: they don't warn.
         event_stream._warns_on_hidden_tools = (  # pyright: ignore[reportPrivateUsage]
@@ -1790,6 +1815,7 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
             conversation_id = self.conversation_id
         self._check_conversation_store_run(message_history, conversation_id, usage)
         self._warn_on_history_signer_setup()
+        self._approval_conversation = (_ticket_conversation(conversation_id),)
 
         # A `UserError` rejecting the request is handed back as a failing stream so it reaches
         # `transform_stream`'s error handling; the early return keeps the run setup below, like
@@ -1890,6 +1916,14 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
                 '`history_signer` without a `conversation_scope` binds approval tickets to the conversation '
                 'only, so anyone who can send requests for that conversation can use them. Pass the '
                 'authenticated user or tenant as `conversation_scope`.',
+                UserWarning,
+                stacklevel=3,
+            )
+        if type(self)._approval_tokens is UIAdapter._approval_tokens and type(self) not in _WARNED_WITHOUT_TICKETS:  # pyright: ignore[reportPrivateUsage]
+            _WARNED_WITHOUT_TICKETS.add(type(self))
+            warnings.warn(
+                f'`history_signer` is set on `{type(self).__name__}`, which carries no approval tickets: it does not '
+                'override `_approval_tokens`, so every approval or denial the client sends is rejected.',
                 UserWarning,
                 stacklevel=3,
             )

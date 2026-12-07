@@ -323,7 +323,7 @@ async def chat(request: Request) -> Response:
 The Vercel AI adapter sends the ticket as the approval request's `signature`, which AI SDK v6 and later send back with the answer. The AG-UI adapter makes it the interrupt's `id`, which the `resume` entry sends back, and sets the interrupt's `expiresAt`. A ticket binds:
 
 - **the call**: its ID, tool name and arguments, so an approval only counts for a call the server asked about, with the arguments the model proposed. The user can still edit them, with `editedArgs` on AG-UI or [`ToolApproved.override_args`][pydantic_ai.tools.ToolApproved.override_args].
-- **the conversation**: the Vercel AI chat `id` or AG-UI `threadId`, or the `conversation_id` you pass.
+- **the conversation**: the Vercel AI chat `id` or AG-UI `threadId`, or the `conversation_id` you pass to the run, which the answer is checked against as well. An adapter with no `conversation_id`, such as a custom one that doesn't set it, binds no conversation: its tickets still bind the call and its arguments, and any conversation the same user opens can use them.
 - **the user**: [`conversation_scope`][pydantic_ai.ui.UIAdapter.conversation_scope], which the signature covers without the ticket carrying it. Without a scope, a run warns, and tickets are bound to the conversation only.
 - **the time**: a ticket expires after [`ticket_ttl`][pydantic_ai.ui.UIAdapter.ticket_ttl], 24 hours by default.
 

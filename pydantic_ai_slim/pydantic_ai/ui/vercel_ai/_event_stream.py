@@ -199,7 +199,7 @@ class VercelAIEventStream(UIEventStream[RequestData, BaseChunk, AgentDepsT, Outp
             tickets, result = self._approval_tickets, event.result
             for tool_call in output.approvals:
                 ticket = (
-                    tickets.mint(tool_call, run_id=result.run_id, conversation_id=result.conversation_id)
+                    tickets.mint(tool_call, run_id=result.run_id, conversation_id=self._approval_conversation_id())
                     if tickets is not None
                     else None
                 )

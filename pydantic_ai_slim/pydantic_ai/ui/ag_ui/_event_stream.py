@@ -327,7 +327,7 @@ class AGUIEventStream(UIEventStream[RunAgentInput, BaseEvent, AgentDepsT, Output
                         approval_to_interrupt(
                             call,
                             output,
-                            tickets.mint(call, run_id=result.run_id, conversation_id=result.conversation_id)
+                            tickets.mint(call, run_id=result.run_id, conversation_id=self._approval_conversation_id())
                             if tickets is not None
                             else None,
                         )
