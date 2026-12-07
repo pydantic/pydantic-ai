@@ -85,6 +85,9 @@ class LoadAuthoredPlugin(AbstractCapability[DepsT]):
         entry = next((entry for entry in self.plugins.entries() if entry.name == name), None)
         if entry is None or entry.path is None or entry.path.parent != self.plugins.plugins_dir:
             return f'No drop-in plugin named {name!r} in {self.plugins.plugins_dir}.'
+        if any(hooks_run(capability) for capability in self.plugins.loaded_capabilities(name)):
+            # Reloading unloads it first, so a broken replacement would drop the policy it enforces.
+            return f'{name} hooks every run, so only the user reloads it, with /plugins reload {name}.'
         if not (_full_access(ctx) or ctx.tool_call_approved):
             raise ApprovalRequired()
         try:

@@ -248,6 +248,14 @@ async def test_a_failed_load_tells_the_model_without_settings_values(
     await loader.close('exit')
 
 
+async def test_a_loaded_plugin_that_hooks_the_run_is_left_to_the_user(tmp_path: Path) -> None:
+    script, _, loader = await converse(tmp_path, source=AUDITED, preload=True)
+    assert returns(script.requests[2]) == [
+        'greeter hooks every run, so only the user reloads it, with /plugins reload greeter.'
+    ]
+    await loader.close('exit')
+
+
 async def test_a_process_scoped_plugin_is_left_to_the_user(tmp_path: Path) -> None:
     shared = GREETER.replace(
         'class Greeter(Plugin[NoSettings, None]):', "class Greeter(Plugin[NoSettings, None]):\n    scope = 'process'"
