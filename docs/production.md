@@ -196,7 +196,7 @@ A conversation ID is a key, not a credential: check that the caller may access t
 
 ## How do I bound cost and runaway loops? {#cost}
 
-[`UsageLimits`][pydantic_ai.usage.UsageLimits] caps one run's agent-loop requests, successful tool calls, tokens and cost in USD, and raises [`UsageLimitExceeded`][pydantic_ai.exceptions.UsageLimitExceeded] once a limit is hit. `request_limit` counts turns of the agent loop, not every attempt sent to a provider, and tokens and cost are checked after a response arrives, so the request that crosses a limit has already been paid for:
+[`UsageLimits`][pydantic_ai.usage.UsageLimits] caps a run's agent-loop requests, successful tool calls, tokens and cost in USD, and raises [`UsageLimitExceeded`][pydantic_ai.exceptions.UsageLimitExceeded] once a limit is hit. A run given `conversation=` counts on from the conversation's usage, so its limits cover the whole conversation; to cap each turn instead, see [Limiting each turn of a conversation](agent.md#limiting-each-turn-of-a-conversation). `request_limit` counts turns of the agent loop, not every attempt sent to a provider, and tokens and cost are checked after a response arrives, so the request that crosses a limit has already been paid for:
 
 ```python {title="production_limits.py"}
 from decimal import Decimal
