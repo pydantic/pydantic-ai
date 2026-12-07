@@ -638,6 +638,8 @@ class DecisionModel(Model[InterfaceClient]):
     # Retry feedback is a step taken for the prompt, so it goes along as a `retry` entry: translated, a validation
     # error would become the user text judged as the request, and a `ModelRetry` message a system prompt.
     _renders_retry_feedback = True
+    # A summary is a `summary` entry, not user text the decision would judge as the request.
+    _renders_compaction_summary = True
 
     @cached_property
     def profile(self) -> ModelProfile:

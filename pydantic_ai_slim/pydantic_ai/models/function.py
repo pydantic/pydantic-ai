@@ -69,6 +69,8 @@ class FunctionModel(InMemoryBatchModel):
     # Nor is there a model to tell what the `<system>` tag means, and the announcement would show up in every
     # history a test inspects.
     _announces_lookalike_notes = False
+    # A test function receives a summary as the part it is, like a model request it inspects.
+    _renders_compaction_summary = True
 
     function: FunctionDef | None
     stream_function: StreamFunctionDef | None
