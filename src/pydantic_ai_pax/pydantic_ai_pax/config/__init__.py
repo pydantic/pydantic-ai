@@ -86,6 +86,61 @@ def _validate_worktree_remove_command(argv: list[str]) -> None:
         raise ValueError(f'Unknown worktree command placeholders: {", ".join(sorted(unknown))}')
 
 
+class AccountSettings(BaseModel):
+    """An account the settings list: `PROVIDER` or `PROVIDER@PROFILE`, as model names write it.
+
+    Keys a newer Pax adds, such as usage thresholds, are ignored.
+    """
+
+    model_config = ConfigDict(extra='ignore', frozen=True, strict=True)
+    account: str
+    label: str | None = Field(default=None, min_length=1)
+    settings: dict[str, JsonValue] = Field(default_factory=dict[str, JsonValue])
+    """`/model settings` for every model on this account, beneath each model's own."""
+
+    @field_validator('account')
+    @classmethod
+    def _one_account(cls, value: str) -> str:
+        from pydantic_ai_pax.models.profiles import ALL, DEFAULT, account, split_profile
+
+        provider, profile = split_profile(value)
+        if not provider or ':' in provider or profile == ALL:
+            raise ValueError(f'{value!r}: name one account, as PROVIDER or PROVIDER@PROFILE.')
+        return account(provider, None if profile == DEFAULT else profile)
+
+    @field_validator('settings')
+    @classmethod
+    def _model_settings(cls, value: dict[str, JsonValue]) -> dict[str, JsonValue]:
+        if value:
+            from pydantic_ai_pax.models.model_settings import ModelSettingsForm
+
+            ModelSettingsForm.model_validate(value)
+        return value
+
+    @property
+    def provider(self) -> str:
+        """The model prefix it runs."""
+        return self.account.partition('@')[0]
+
+    @property
+    def profile(self) -> str | None:
+        """`None` for the provider's default account."""
+        return self.account.partition('@')[2] or None
+
+
+def _validate_chains(chains: dict[str, list[str]]) -> dict[str, list[str]]:
+    from pydantic_ai_pax.models.profiles import check_name, parse_model
+
+    for name, models in chains.items():
+        check_name(name, kind='Chain name')
+        if len(models) < 2:
+            raise ValueError(f'chain:{name} needs at least two models.')
+        for model in models:
+            if model.startswith('chain:') or not parse_model(model).provider:
+                raise ValueError(f'chain:{name}: {model!r} must be a PROVIDER[@PROFILE]:MODEL, not a chain.')
+    return chains
+
+
 class Settings(BaseModel):
     """An immutable snapshot; storage contains only explicit overrides."""
 
@@ -132,6 +187,21 @@ class Settings(BaseModel):
         description=(
             'A model without @PROFILE runs on every signed-in account of its provider, in /accounts order, '
             'as @* does, instead of on the default account. PROVIDER@default:MODEL runs the default account alone.'
+        ),
+    )
+    accounts: list[AccountSettings] = Field(
+        default=[],
+        description=(
+            'JSON list of accounts, each {"account": "PROVIDER[@PROFILE]"} with an optional "label" and "settings" '
+            '(/model settings for every model on it). They come first in /accounts, in this order; a provider '
+            'listed here pools only its listed accounts in @* and accounts.pool.'
+        ),
+    )
+    chains: Annotated[dict[str, list[str]], AfterValidator(_validate_chains)] = Field(
+        default={},
+        description=(
+            'JSON object of fallback chains, each NAME to its PROVIDER[@PROFILE]:MODEL list in order, run as '
+            'chain:NAME. One here replaces a /model chains chain of the same name.'
         ),
     )
     code_mode: bool = Field(
@@ -276,6 +346,15 @@ class Settings(BaseModel):
         description='Confirmed removal on exit: absolute Git common directory -> argv.',
     )
 
+    @field_validator('accounts')
+    @classmethod
+    def validate_accounts(cls, value: list[AccountSettings]) -> list[AccountSettings]:
+        """Each account once, so its place and settings are unambiguous."""
+        names = [item.account for item in value]
+        if duplicates := sorted({name for name in names if names.count(name) > 1}):
+            raise ValueError(f'Accounts listed more than once: {", ".join(duplicates)}')
+        return value
+
     @field_validator('footer_fields')
     @classmethod
     def validate_footer_fields(cls, value: list[FooterField]) -> list[FooterField]:
@@ -342,6 +421,8 @@ SETTING_FIELDS = {
     'run.permissions': 'permissions',
     'run.instructions': 'instructions',
     'accounts.pool': 'pool_accounts',
+    'accounts.list': 'accounts',
+    'models.chains': 'chains',
     'sessions.naming': 'session_namer',
     'sessions.naming_model': 'session_namer_model',
     'sessions.import_external': 'session_import_external',

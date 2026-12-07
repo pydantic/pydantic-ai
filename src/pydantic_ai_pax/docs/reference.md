@@ -129,6 +129,8 @@ Change these with `/set KEY VALUE`, or open `/set` to browse them. See
 | `run.permissions` | `"auto"` | What runs without asking: full runs everything; auto asks before commands that delete, push, install, or reach the network; read-only asks before every file write and command. /permissions sets it. |
 | `run.instructions` | `""` | Your own instructions, sent after Pax's built-in, AGENTS.md, and plugin instructions. /system_prompt edits them. |
 | `accounts.pool` | `false` | A model without @PROFILE runs on every signed-in account of its provider, in /accounts order, as @* does, instead of on the default account. PROVIDER@default:MODEL runs the default account alone. |
+| `accounts.list` | `[]` | JSON list of accounts, each `{"account": "PROVIDER[@PROFILE]"}` with an optional `label` and `settings`. See [Accounts and chains in settings](#accounts-and-chains-in-settings). |
+| `models.chains` | `{}` | JSON object of fallback chains, each `NAME` to its models in order, run as `chain:NAME`. See [Accounts and chains in settings](#accounts-and-chains-in-settings). |
 | `sessions.naming` | `true` | Name saved sessions in the background using a model, at extra cost. By default only sessions held with the current model are named; once saved, even as true, every session from any workspace is. |
 | `sessions.naming_model` | `null` | Naming model override; null uses the current model. |
 | `sessions.import_external` | `true` | List Claude Code and Codex sessions in the /resume browser next to saved ones. Off, /resume claude and /resume codex still import them. |
@@ -598,7 +600,7 @@ Display settings (the `display.*` keys: `thinking`, `task_models`, `theme`, `spi
 `footer_fields`, `splash`, `full_screen`, `tool_calls`, `tool_output`, `shell_lines`, `grep_lines`, `tool_arg_chars`,
 `smooth_seconds`) apply as soon as Pax finds the file. Every other key asks you
 first, as project plugins do: `model`, `request_limit`, `tool_retries`, `code_mode`,
-`speculative_code_mode`, `permissions`, `instructions`, `pool_accounts`,
+`speculative_code_mode`, `permissions`, `instructions`, `pool_accounts`, `accounts`, `chains`,
 `session_namer`, and `session_namer_model`. The exception is a `permissions` value
 no wider than your own, which applies at once: the modes run from `full` through
 `auto` to `read-only`, so a repository can ask for more confirmation without
@@ -1324,6 +1326,37 @@ for its own family, such as the reasoning defaults for a GPT model. A chain cann
 instead of falling back, so a missing login is not hidden. Older Pax builds keep
 the rest of your settings, but cannot run a profile, `@*`, `@default`, or chain
 model, and run a model without an account on the default account only.
+
+#### Accounts and chains in settings
+
+The menus save accounts and chains for you alone. To share them, as a team checking in its setup or a CI
+machine, set `accounts.list` and `models.chains`, with `/set` or in [project settings](#project-settings)
+(which wait for `/project approve`):
+
+```json
+{
+  "accounts": [
+    {"account": "openai-codex@work", "label": "Work"},
+    {"account": "openai-codex", "settings": {"thinking": "high"}},
+    {"account": "openai@team", "settings": {"api_key": "OPENAI_TEAM_KEY"}}
+  ],
+  "chains": {"review": ["openai-codex@*:gpt-6-astra", "openai@team:gpt-5"]}
+}
+```
+
+- Each account is `PROVIDER` (its default account) or `PROVIDER@PROFILE`. Listed accounts come first in
+  `/accounts`, in this order, even before you sign in to them; Enter there signs in. `[` and `]` move only
+  the accounts the list leaves out.
+- Once a provider has listed accounts, `@*` and `accounts.pool` try those alone, in this order. Its other
+  accounts still run when a model names them.
+- `settings` takes the `/model settings` fields, for every model run on that account. A model's own
+  `/model settings` win over them. A pool or chain builds each model with its account's `base_url` and
+  `api_key`; its other settings come from its own row, as before.
+- A chain here runs as `chain:NAME`, is listed in `/model`, and replaces a saved chain of the same name.
+  Change or delete it in the setting, not the picker. Its models name accounts as any model does, so
+  `openai-codex@work:gpt-6-astra` and `openai-codex@*:gpt-6-astra` pick one account or the pool.
+- A sub-agent picks its account the same way: a **Delegate models** entry names a model on an account, a
+  pool, or a chain from either place ([Delegate models](#delegate-models-and-review-directory)).
 
 ### Long subscription retry waits
 
@@ -2903,7 +2936,7 @@ in `/plugins configure coder`. A configured mapping replaces the `/model` list. 
 }
 ```
 
-Choose your own menu keys and models. Create any referenced chain in `/model chains` first.
+Choose your own menu keys and models. Create any referenced chain in `/model chains` or the `models.chains` setting first.
 Account selection, pooling, and fallback follow the
 same rules as `/model`; saved settings for the selected model or chain apply, followed by the
 entry's explicit settings. The parent's per-run model settings are not copied to a different model.

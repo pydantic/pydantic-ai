@@ -18,6 +18,7 @@ from pydantic_ai.models import Model
 from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai_pax.auth import CodexAuth, login_command
+from pydantic_ai_pax.config import Settings
 from pydantic_ai_pax.config.credential_store import has_credentials, save_codex_credentials
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore, StoredAccount
@@ -223,7 +224,10 @@ def pooling_resolver(store: SettingsStore, pooled: Callable[[], bool]) -> ModelR
 
     providers = {'claude-code': ModelProvider(prefix='claude-code', resolve=resolve, resolve_profile=resolve_profile)}
     return ModelResolver(
-        console=Console(file=io.StringIO()), plugins=lambda: providers, store=store, pool_accounts=pooled
+        console=Console(file=io.StringIO()),
+        plugins=lambda: providers,
+        store=store,
+        settings=lambda: Settings(pool_accounts=pooled()),
     )
 
 

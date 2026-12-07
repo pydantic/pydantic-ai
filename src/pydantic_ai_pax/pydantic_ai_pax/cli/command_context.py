@@ -206,18 +206,35 @@ class CommandContext:
                 raise ValueError(terminal_text(str(exc), keep='')) from exc
         return value, settings
 
+    def chains(self) -> dict[str, list[str]]:
+        """Saved fallback chains, with the `chains` setting's replacing any of the same name."""
+        from pydantic_ai_pax.models.chains import chains
+
+        return chains(self.store, self.settings)
+
+    def models(self) -> list[str]:
+        """The saved `/model` list, then the `chains` setting's chains it does not hold."""
+        names = self.store.models()
+        return [*names, *(name for chain in self.settings.chains if (name := f'chain:{chain}') not in names)]
+
+    def saved_model_settings(self, model: str) -> dict[str, JsonValue]:
+        """`/model settings` saved for `model`, over those the `accounts` setting gives its account."""
+        from pydantic_ai_pax.models.accounts import account_settings
+
+        return {**account_settings(self.settings.accounts, model), **self.store.model_settings(model)}
+
     def model_settings(self, model: str) -> ModelSettings | None:
         """Family defaults plus saved overrides: what Pax applies to a run with `model`."""
         from pydantic_ai_pax.models.model_settings import model_settings_from_json
 
-        form = model_settings_from_json(self.store.model_settings(model), model=self.settings_model(model))
+        form = model_settings_from_json(self.saved_model_settings(model), model=self.settings_model(model))
         return form.to_model_settings()
 
     def model_overrides(self, model: str) -> ModelSettings | None:
         """The saved overrides alone, for `agent.run(model_settings=...)`, where they beat every other setting."""
         from pydantic_ai_pax.models.model_settings import model_settings_from_json
 
-        return model_settings_from_json(self.store.model_settings(model)).to_model_settings()
+        return model_settings_from_json(self.saved_model_settings(model)).to_model_settings()
 
     def live_model_overrides(self, model: str) -> Callable[[object], ModelSettings]:
         """`model_overrides(model)` for a run, read again before each model request.
@@ -245,7 +262,7 @@ class CommandContext:
         from pydantic_ai_pax.models.model_settings import default_model_settings
 
         def defaults(name: str) -> ModelSettings | None:
-            saved = self.store.model_settings(model)
+            saved = self.saved_model_settings(model)
             return default_model_settings(model=name, saved=saved if name == model else {}, selected=saved)
 
         return defaults

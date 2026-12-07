@@ -3,16 +3,20 @@
 The settings database keeps only the order, a label, and which plugin sign-in owns an account. Logins
 Pax keeps in its credential store are found from their files, so ones made before accounts existed
 appear too; a plugin keeps its own tokens, so its accounts are the ones signed in through `/login`.
+The `accounts` setting lists accounts first, in its order, with their labels and model settings.
 """
 
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from functools import cache
 
+from pydantic import JsonValue
+
+from pydantic_ai_pax.config import AccountSettings
 from pydantic_ai_pax.config.api_keys import forget_connection
 from pydantic_ai_pax.config.credential_store import has_credentials, profile_accounts
 from pydantic_ai_pax.config.settings_store import SettingsStore, StoredAccount
-from pydantic_ai_pax.models.profiles import DEFAULT, account, provider_of, with_profile
+from pydantic_ai_pax.models.profiles import ALL, DEFAULT, account, parse_model, provider_of, with_profile
 from pydantic_ai_pax.plugins import PluginLogin
 
 SUBSCRIPTIONS = ('openai-codex', 'github-copilot')
@@ -31,6 +35,8 @@ class Account:
     label: str | None
     plugin_login: str | None
     signed_in: bool
+    listed: bool = False
+    """Whether the `accounts` setting lists it."""
 
     @property
     def login(self) -> str:
@@ -51,20 +57,36 @@ class Account:
         return with_profile(f'{self.provider}:{name}', self.profile or DEFAULT)
 
 
-def accounts(store: SettingsStore) -> list[Account]:
-    """Every account, by provider in the saved order, after adding logins found in the credential store."""
+def accounts(store: SettingsStore, listed: Sequence[AccountSettings] = ()) -> list[Account]:
+    """Every account by provider, `listed` ones first in their order, then the rest in the saved order.
+
+    Logins found in the credential store are saved first, so they keep their place.
+    """
     for provider, profile in _found():
         store.add_account(StoredAccount(provider=provider, profile=profile))
-    return [
-        Account(
-            provider=row.provider,
-            profile=row.profile,
-            label=row.label,
-            plugin_login=row.plugin_login,
-            signed_in=row.plugin_login is not None or has_credentials(account=account(row.provider, row.profile)),
-        )
-        for row in store.accounts()
+    places = {(item.provider, item.profile): (index, item) for index, item in enumerate(listed)}
+    rows = store.accounts()
+    saved = {(row.provider, row.profile) for row in rows}
+    rows += [
+        StoredAccount(provider=item.provider, profile=item.profile)
+        for item in listed
+        if (item.provider, item.profile) not in saved
     ]
+    rows.sort(key=lambda row: (row.provider, places.get((row.provider, row.profile), (len(places),))[0]))
+    found: list[Account] = []
+    for row in rows:
+        place = places.get((row.provider, row.profile))
+        found.append(
+            Account(
+                provider=row.provider,
+                profile=row.profile,
+                label=(place and place[1].label) or row.label,
+                plugin_login=row.plugin_login,
+                signed_in=row.plugin_login is not None or has_credentials(account=account(row.provider, row.profile)),
+                listed=place is not None,
+            )
+        )
+    return found
 
 
 def _found() -> list[tuple[str, str | None]]:
@@ -77,9 +99,42 @@ def _found() -> list[tuple[str, str | None]]:
     return found
 
 
-def pool(store: SettingsStore, provider: str) -> list[Account]:
+def pool(store: SettingsStore, provider: str, listed: Sequence[AccountSettings] = ()) -> list[Account]:
     """The signed-in accounts `PROVIDER@*` tries, in order."""
-    return [item for item in accounts(store) if item.provider == provider and item.signed_in]
+    return pooled(accounts(store, listed), provider)
+
+
+def pooled(found: Iterable[Account], provider: str) -> list[Account]:
+    """The signed-in accounts of `provider` in `found`; only listed ones once the `accounts` setting lists any."""
+    mine = [item for item in found if item.provider == provider]
+    only_listed = any(item.listed for item in mine)
+    return [item for item in mine if item.signed_in and (item.listed or not only_listed)]
+
+
+def account_settings(listed: Sequence[AccountSettings], model: str) -> dict[str, JsonValue]:
+    """The `accounts` setting's model settings for the one account `model` runs on; none for a pool or chain."""
+    try:
+        ref = parse_model(model)
+    except ValueError:
+        return {}
+    if ref.profile == ALL:
+        return {}
+    name = account(ref.provider, None if ref.profile == DEFAULT else ref.profile)
+    return next((dict(item.settings) for item in listed if item.account == name), dict[str, JsonValue]())
+
+
+def plugin_provider(name: str, plugin: PluginLogin) -> str:
+    """The model prefix a plugin sign-in unlocks."""
+    return provider_of(plugin.models[0]) if plugin.models else name
+
+
+def login_target(item: Account, plugins: Mapping[str, PluginLogin]) -> str:
+    """What `/login` takes for `item`, including a plugin account the settings list before its first sign-in."""
+    if item.plugin_login is None:
+        for name, plugin in plugins.items():
+            if plugin_provider(name, plugin) == item.provider:
+                return account(name, item.profile)
+    return item.login
 
 
 def remember(store: SettingsStore, *, login: str, profile: str | None, plugin: PluginLogin | None = None) -> None:
@@ -87,8 +142,9 @@ def remember(store: SettingsStore, *, login: str, profile: str | None, plugin: P
     if plugin is None:
         store.add_account(StoredAccount(provider=login, profile=profile))
         return
-    provider = provider_of(plugin.models[0]) if plugin.models else plugin.name
-    store.add_account(StoredAccount(provider=provider, profile=profile, plugin_login=plugin.name))
+    store.add_account(
+        StoredAccount(provider=plugin_provider(plugin.name, plugin), profile=profile, plugin_login=plugin.name)
+    )
 
 
 def sign_out(store: SettingsStore, item: Account) -> str:
@@ -123,9 +179,13 @@ def login_choices(plugins: Mapping[str, PluginLogin]) -> list[LoginChoice]:
     """Sign-ins first, then connections, then providers that take an API key."""
     choices = [LoginChoice(login=name, provider=name, kind='subscription', profiles=True) for name in SUBSCRIPTIONS]
     for name, plugin in sorted(plugins.items()):
-        provider = provider_of(plugin.models[0]) if plugin.models else name
         choices.append(
-            LoginChoice(login=name, provider=provider, kind='plugin', profiles=plugin.profile_handler is not None)
+            LoginChoice(
+                login=name,
+                provider=plugin_provider(name, plugin),
+                kind='plugin',
+                profiles=plugin.profile_handler is not None,
+            )
         )
     choices += [LoginChoice(login=name, provider=name, kind='connection', profiles=True) for name in CONNECTIONS]
     taken = {choice.provider for choice in choices}
