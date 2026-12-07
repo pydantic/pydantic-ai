@@ -4554,11 +4554,12 @@ What it serves:
   the instruction files `repo_context` reads are that folder's, not the one `pax acp` started in.
   With `--stock`, Agent Skills in parent folders up to the repository root still come from the folder
   `pax acp` started in ([#15146](https://github.com/pydantic/pydantic-ai/issues/15146)).
-- **File writes and shell commands ask the client first**, as under `/permissions read-only`, and
-  the client shows each one as a permission request. An "always allow" answer covers the same call for
-  the rest of that session. Your saved `run.permissions` does not apply. Tools from loaded plugins
-  that are not file-write or shell tools (such as MCP tools, API tools, or tools that do not declare
-  a write `tool_kind`) run without the client's approval prompt, as they do in the shell.
+- **File writes, shell commands, and IPython code execution ask the client first**, as under
+  `/permissions read-only`, and the client shows each one as a permission request. An "always allow"
+  answer covers the same call for the rest of that session. Your saved `run.permissions` does not
+  apply. Tools from loaded plugins that are not file-write, shell, or `IPythonCodeMode` tools (such
+  as MCP tools, API tools, or tools that do not declare a write `tool_kind`) run without the client's
+  approval prompt, as they do in the shell.
 - **Folder trust is never asked**, as with `pax -p`: a session takes the decision you made for its
   folder in `pax`, and a folder you never decided about stays untrusted, which stderr says. See
   [Folder trust](#folder-trust).

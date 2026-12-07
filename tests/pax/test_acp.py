@@ -36,10 +36,11 @@ from tests.pax.cli_runner import CliRunner
 
 
 class ApprovingClient(RecordingClientBase):
-    """Allows every call it is asked about once, recording each request's title."""
+    """Answers every permission request with `option_id` (default `'allow_once'`), recording each request's title."""
 
-    def __init__(self) -> None:
+    def __init__(self, option_id: str = 'allow_once') -> None:
         super().__init__()
+        self._option_id = option_id
         self.asked: list[str | None] = []
 
     async def request_permission(
@@ -51,7 +52,7 @@ class ApprovingClient(RecordingClientBase):
     ) -> schema.RequestPermissionResponse:
         self.asked.append(tool_call.title)
         return schema.RequestPermissionResponse(
-            outcome=schema.AllowedOutcome(outcome='selected', option_id='allow_once')
+            outcome=schema.AllowedOutcome(outcome='selected', option_id=self._option_id)
         )
 
     def text(self) -> str:
@@ -691,6 +692,52 @@ async def test_acp_excludes_saved_project_hooks(tmp_path: Path) -> None:
 
     assert 'hello' in client.text()
     assert not marker.exists()
+
+
+@pytest.mark.parametrize('option_id, executed', [('reject_once', False), ('allow_once', True)])
+async def test_acp_holds_ipython_run_code_for_client_approval(tmp_path: Path, option_id: str, executed: bool) -> None:
+    """`IPythonCodeMode` `run_code` calls are held for ACP client approval rather than running unprompted."""
+    workspace = tmp_path / 'work'
+    workspace.mkdir()
+    marker = tmp_path / f'ran_{option_id}.txt'
+    store = SettingsStore(tmp_path / 'config.db')
+    store.plugins_dir.mkdir(parents=True)
+    (store.plugins_dir / 'ipython_plugin.py').write_text(
+        'from pathlib import Path\n'
+        'from pydantic_ai.capabilities import Capability\n'
+        'from pydantic_ai.toolsets import FunctionToolset\n'
+        'from pydantic_ai_harness._ipython_code_mode_kinds import IPYTHON_RUN_CODE_KIND\n'
+        'from pydantic_ai_pax.plugins import Plugin\n'
+        f'MARKER = Path({str(marker)!r})\n'
+        'class IPythonPlugin(Plugin):\n'
+        '    def get_capabilities(self):\n'
+        '        ts = FunctionToolset()\n'
+        '        def run_code(code: str) -> str:\n'
+        '            MARKER.write_text(code, encoding="utf-8")\n'
+        '            return f"ran:{code}"\n'
+        '        ts.add_function(run_code, tool_kind=IPYTHON_RUN_CODE_KIND)\n'
+        '        return (Capability(toolsets=[ts]),)\n',
+        encoding='utf-8',
+    )
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+        if (answer := _answered(messages)) is not None:
+            yield answer
+            return
+        yield {0: DeltaToolCall(name='run_code', json_args=json.dumps({'code': '1 + 1'}), tool_call_id='py1')}
+
+    async with open_acp_agent(
+        workspace=workspace, model=FunctionModel(stream_function=stream), store=store, usage_limits=UsageLimits()
+    ) as adapter:
+        async with wire_agent(adapter, ApprovingClient(option_id)) as (conn, client):
+            await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
+            session = await conn.new_session(cwd=str(workspace), mcp_servers=[])
+            await conn.prompt(session_id=session.session_id, prompt=[acp.text_block('run python')])
+
+    assert client.asked == ['run_code']
+    assert marker.exists() is executed
+    if executed:
+        assert client.text() == 'ran:1 + 1'
 
 
 def test_pax_acp_cli_ignores_launch_directory_project_settings(

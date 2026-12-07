@@ -29,8 +29,9 @@ from pydantic_ai.capabilities import (
 from pydantic_ai.models import Model
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.usage import UsageLimits
+from pydantic_ai_harness._ipython_code_mode_kinds import IPYTHON_RUN_CODE_KIND
 from pydantic_ai_harness.experimental.acp import ACPSession, ACPSessionConfig, PydanticAIACPAgent
-from pydantic_ai_harness.permissions import Permissions
+from pydantic_ai_harness.permissions import PermissionRule, Permissions
 from pydantic_ai_pax.builtin_plugins.repo_context import active_global_file_paths
 from pydantic_ai_pax.cli.install import agent_name, command_name
 from pydantic_ai_pax.cli.self_update import installed
@@ -77,6 +78,16 @@ _EXCLUDED_PLUGINS: dict[str, str] = {
     PROJECT_HOOKS: 'project `.pax/settings.json` does not apply',
 }
 """Plugins `pax acp` excludes before loading and rejects via `-x`/`--plugin`, with their error reasons."""
+
+
+_ACP_PERMISSION_RULES: tuple[PermissionRule[None], ...] = (
+    PermissionRule(
+        'ask',
+        tools=lambda _ctx, tool_def: tool_def.tool_kind == IPYTHON_RUN_CODE_KIND.id,
+        reason='Read-only mode asks before executing IPython code.',
+    ),
+)
+"""Extra `Permissions` rules for `pax acp`: hold unsandboxed `IPythonCodeMode` execution for client approval."""
 
 
 class _SessionAgent(WrapperAgent[None, str]):
@@ -297,7 +308,7 @@ async def _open_session_agent(
         settings_overrides=None if effective.acp_sub_agents else {'coder': {'sub_agents': False}},
     )
     models.plugins = loader.model_providers
-    permissions = Permissions[None]('read-only')
+    permissions = Permissions[None]('read-only', rules=_ACP_PERMISSION_RULES)
     stack = AsyncExitStack()
     try:
         await loader.load_all(exclude=tuple(_EXCLUDED_PLUGINS))
@@ -397,9 +408,9 @@ async def open_acp_agent(
     governed by the user-only `acp.sub_agents` setting (off by default while delegated approvals cannot reach
     an ACP client). Pass `stock=True` to opt out and serve `open_stock_agent` alone.
 
-    File writes and shell commands from tools that declare a write `tool_kind` or are recognized by
-    `shell_command()` are held for the client's approval; other tools from loaded plugins run without
-    prompting, as in the shell. `KeepDelegatesChecked` refuses any delegate that would run without
+    File writes, shell commands (tools declaring a write `tool_kind` or recognized by `shell_command()`), and
+    `IPythonCodeMode` `run_code` calls are held for the client's approval; other tools from loaded plugins run
+    without prompting, as in the shell. `KeepDelegatesChecked` refuses any delegate that would run without
     `Permissions('read-only')`.
     """
     # The agent's identity, which a distribution of Pax replaces; the command that opens it may differ.
