@@ -556,6 +556,79 @@ async def load_refunds(
 
 Register `hooks` on the agent alongside the `refunds` capability. The hook runs for every tool call, including the model's own `load_capability` calls, so check which tool it's handling.
 
+## Unloading a capability from code {#unloading-from-code}
+
+When the work a capability was loaded for is done, or your application decides the model shouldn't have it any more, call [`ctx.unload_capability()`][pydantic_ai.tools.RunContext.unload_capability], passing the capability's `id` or the capability instance. It mirrors [`ctx.load_capability()`](#loading-from-code) and works in the same places: from a tool or tool hook, from a `before_run` or `before_model_request` hook, and from `after_model_request` on a response with tool calls the run executes. It's a plain method, not a coroutine:
+
+```python {title="unload_capability_from_code.py"}
+from pydantic_ai import Agent, RunContext, ToolCallPart, ToolReturnPart
+from pydantic_ai.capabilities import Capability
+from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart
+from pydantic_ai.models.function import AgentInfo, FunctionModel
+
+refunds = Capability(
+    id='refunds',
+    description='Use for refund eligibility, refund status, or processing a refund.',
+    instructions='Always confirm the order ID before issuing a refund.',
+    defer_loading=True,
+)
+
+
+@refunds.tool_plain
+def refund_status(order_id: str) -> str:
+    """Look up the refund status for an order."""
+    return f'Order {order_id}: refund issued on 2026-05-01.'
+
+
+def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    # Stands in for an LLM: open the ticket, close it, then try the refund tool once more.
+    step = sum(isinstance(message, ModelResponse) for message in messages)
+    if step == 0:
+        return ModelResponse(parts=[ToolCallPart('open_ticket', {})])
+    if step == 1:
+        return ModelResponse(parts=[ToolCallPart('close_ticket', {})])
+    if step == 2:
+        return ModelResponse(parts=[ToolCallPart('refund_status', {'order_id': 'ABC-123'})])
+    last_part = messages[-1].parts[-1]
+    assert isinstance(last_part, ToolReturnPart)
+    return ModelResponse(parts=[TextPart(str(last_part.content))])
+
+
+agent = Agent(FunctionModel(model_fn), capabilities=[refunds])
+
+
+@agent.tool
+async def open_ticket(ctx: RunContext) -> str:
+    """Open the customer's support ticket, with the refund workflow."""
+    ctx.load_capability(refunds)
+    return 'Ticket opened.'
+
+
+@agent.tool
+async def close_ticket(ctx: RunContext) -> str:
+    """Close the customer's support ticket."""
+    ctx.unload_capability(refunds)
+    return 'Ticket closed.'
+
+
+result = agent.run_sync('Where is my refund?')
+print(result.output)
+"""
+Tool 'refund_status' is not available: its capability 'refunds' was unloaded, and its instructions no longer apply.
+"""
+```
+
+How an unload from code behaves:
+
+- **It takes effect on the model request that follows,** like a load: from a tool or tool hook, the request after the tool results; from `before_run`, the run's first request. Nothing already in history is edited, so the unload [survives resuming the conversation](#resumable-across-runs), and nothing it records is retroactive: the model's earlier requests were made with the capability.
+- **Its instructions are withdrawn,** not removed. The request records an [`InstructionDeltaPart`][pydantic_ai.messages.InstructionDeltaPart] with `content=None` for the capability's block, at the authority it was stated with, so the model keeps the record of what it was told and stops following it. The capability leaves the catalog of loadable capabilities too.
+- **Its tools are refused.** A call to one of the capability's tools gets a tool error saying the capability was unloaded. The tool definitions stay in what the model was offered, which keeps the [cached prefix](#cache-implications) intact; only calls are refused. Its hooks and model settings stop applying from the request the unload is recorded on.
+- **The model can't load it again,** because an unload is the application's decision: a `load_capability` call for it is refused. Your code can load it again with `ctx.load_capability()`, which states its instructions afresh.
+- **It's recorded in message history** as a [`CapabilityLoadDeltaPart`][pydantic_ai.messages.CapabilityLoadDeltaPart] naming the capability in `unloaded`, with `tools_kept=True` for the tools staying in what the model was offered, ahead of which comes the withdrawal. The model never sees it. A [`DynamicCapability`](#per-step) that stops returning a capability records the same part, without `tools_kept`, because its tools are gone.
+- **It never causes a model request,** and it returns `True` if it queued the unload. It returns `False`, queuing nothing, if the capability isn't loaded, if its unload is already queued, or if the model's own `load_capability` call in the response being handled is loading it. Unloading a capability whose load from code is still queued, because no request has recorded it yet, cancels the load, and so does loading one whose unload is still queued: nothing reaches history.
+
+Only on-demand capabilities can be unloaded. `ctx.unload_capability()` raises a [`UserError`][pydantic_ai.exceptions.UserError] if the capability isn't registered in the run, if it isn't deferred (an always-on capability stays active), if it's a member of a [deferred group](#deferring-several-capabilities-as-one) (unload the group instead), or if it's called where `ctx.load_capability()` can't be: where no model request follows, from an output tool, in a realtime session, or inside a durable execution activity, step, or task (see [durable execution](#loading-from-code-durable); unload from a tool hook such as `after_tool_execute` there).
+
 ## Loading skills from Markdown files
 
 If you already keep your skills as Markdown files with YAML frontmatter — the format used by [Anthropic Agent Skills](https://www.anthropic.com/engineering/equipping-agents-for-the-real-world-with-agent-skills) — you can wrap each one in a [`Capability`][pydantic_ai.capabilities.Capability] with a few lines of glue.

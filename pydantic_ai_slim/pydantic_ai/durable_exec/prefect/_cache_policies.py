@@ -248,9 +248,11 @@ def _excluded_fields(obj: object, *, is_framework: bool) -> frozenset[str]:
         # Left out while unset, so keys stay what they were before the field was added; a set stamp stays in the key,
         # since the model task's cached response carries it.
         excluded_fields |= {'ui_visibility'}
-    elif isinstance(obj, CapabilityLoadDeltaPart) and not obj.unloaded:
-        # Left out while empty, so a load's key stays what it was before the field was added.
-        excluded_fields |= {'unloaded'}
+    elif isinstance(obj, CapabilityLoadDeltaPart):
+        # Left out while empty or unset, so a load's key stays what it was before the fields were added.
+        excluded_fields |= {
+            name for name, unset in (('unloaded', not obj.unloaded), ('tools_kept', not obj.tools_kept)) if unset
+        }
     if isinstance(obj, ModelResponse) and obj.pricing_provider is None:
         # Left out while unset, for the same reason: keys stay what they were before the field was added.
         excluded_fields |= {'pricing_provider'}

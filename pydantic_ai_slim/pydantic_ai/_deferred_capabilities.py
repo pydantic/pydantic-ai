@@ -242,7 +242,7 @@ def unloaded_reveals(messages: Sequence[ModelMessage]) -> set[int]:
     `load_capability` call's ID, and after a load from code, the one right after its `CapabilityLoadDeltaPart`.
     A [`CapabilityLoadDeltaPart`][pydantic_ai.messages.CapabilityLoadDeltaPart] that unloads the capability ends
     the reveals of its loads before it, so its tools are no longer revealed or announced, and a later load
-    reveals them afresh.
+    reveals them afresh, unless it keeps the tools (`tools_kept`): they stay revealed, though calls to them are refused.
     """
     if not any(
         isinstance(part, CapabilityLoadDeltaPart) and part.unloaded for message in messages for part in message.parts
@@ -276,6 +276,8 @@ class _LoadReveals:
     def fold(self, part: ModelRequestPart | ModelResponsePart) -> None:
         """Fold in `part`: the reveals its unloads end, the reveal it is of a load, and the load it is."""
         for capability_id in self._exchanges.unloads(part):
+            if isinstance(part, CapabilityLoadDeltaPart) and part.tools_kept:
+                continue
             self.ended.update(self._by_capability.pop(capability_id, []))
         if isinstance(part, ToolAvailabilityDeltaPart):
             for capability_id in self._owners(part):
@@ -294,3 +296,23 @@ class _LoadReveals:
         if part.tool_call_id is not None and (owner := self._owner_by_call_id.pop(part.tool_call_id, None)):
             return [owner]
         return []
+
+
+def code_unloaded_capability_ids(messages: Sequence[ModelMessage]) -> set[str]:
+    """The capabilities [`RunContext.unload_capability`][pydantic_ai.tools.RunContext.unload_capability] unloaded in `messages`, and nothing has loaded again.
+
+    Their tools stay in what the model was given, so the cached prefix holds, and calls to them are refused until the
+    application loads the capability again. A capability a `DynamicCapability` stopped returning isn't one.
+    """
+    # Imported here for the reason `parse_loaded_capabilities` does.
+    from .messages import post_compaction_window
+
+    exchanges = LoadExchanges()
+    unloaded: set[str] = set()
+    for message in post_compaction_window(messages):
+        for part in message.parts:
+            ended = exchanges.unloads(part)
+            if isinstance(part, CapabilityLoadDeltaPart) and part.tools_kept:
+                unloaded.update(ended)
+            unloaded.difference_update(exchanges.loads(part))
+    return unloaded

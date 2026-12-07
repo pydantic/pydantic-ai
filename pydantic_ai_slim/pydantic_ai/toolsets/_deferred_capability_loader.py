@@ -13,6 +13,7 @@ from pydantic_ai._deferred_capabilities import (
     LoadCapabilityArgs,
     LoadCapabilityCallPart,
     LoadCapabilityReturn,
+    code_unloaded_capability_ids,
 )
 from pydantic_ai._enqueue import CapabilityLoadRecord, PendingMessage, PendingMessageQueue
 from pydantic_ai._instructions import resolve_sourced_instructions
@@ -56,6 +57,11 @@ LOAD_CAPABILITY_LOADED_MESSAGE_TEMPLATE = 'Capability {capability_id!r} loaded. 
 LOAD_CAPABILITY_DUPLICATE_CALL_MESSAGE_TEMPLATE = (
     f'Capability {{capability_id!r}} is already being loaded by an earlier `{LOAD_CAPABILITY_TOOL_NAME}` call in this '
     f'response; do not call `{LOAD_CAPABILITY_TOOL_NAME}` for it again.'
+)
+
+LOAD_CAPABILITY_UNLOADED_MESSAGE_TEMPLATE = (
+    "Capability {capability_id!r} was unloaded and can't be loaded again by you: do not call "
+    f'`{LOAD_CAPABILITY_TOOL_NAME}` for it again.'
 )
 
 _load_capability_args_ta = TypeAdapter(LoadCapabilityArgs)
@@ -137,6 +143,8 @@ class DeferredCapabilityLoaderToolset(WrapperToolset[AgentDepsT]):
         if capability.defer_loading is not True:
             # Inactive without being deferred itself, so it sits inside a deferred capability that isn't loaded yet.
             raise ModelRetry(_part_of_unloaded_group_message(ctx, capability_id))
+        if capability_id in code_unloaded_capability_ids(ctx.messages):
+            raise ModelRetry(LOAD_CAPABILITY_UNLOADED_MESSAGE_TEMPLATE.format(capability_id=capability_id))
         if _is_duplicate_load_in_response(ctx, capability_id):
             raise ModelRetry(LOAD_CAPABILITY_DUPLICATE_CALL_MESSAGE_TEMPLATE.format(capability_id=capability_id))
 
@@ -239,25 +247,14 @@ def capability_load_window(
 
 def load_capability(capability: str | AbstractCapability[AgentDepsT], ctx: RunContext[AgentDepsT]) -> bool:
     """Load a deferred capability from code; see [`RunContext.load_capability`][pydantic_ai.tools.RunContext.load_capability]."""
-    # Only where a model request follows that the load can ride along with: from `before_run`, ahead of the
-    # first request; from `before_model_request`, on the request being prepared; from `after_model_request` on a
-    # response whose tool calls the run executes, or while a tool call is handled, on the next request. After a
-    # final model response, it would have to force an extra model turn.
-    window = _load_window.get()
-    if window is not None and window.queue is not ctx.pending_messages:
-        window = None
-    in_tool_call = window is None and ctx.tool_call_id is not None
-    pending_messages = _queue_for_load(ctx, window, in_tool_call=in_tool_call)
-    capability_id = _registered_capability_id(capability, ctx)
+    window, in_tool_call, pending_messages, capability_id = _place_for_change(capability, ctx, 'load_capability')
 
-    # The model's own calls in the response being handled decide: the one being executed during a tool call, or the
-    # one `after_model_request` is handling. Before a request, the last response's calls have already run.
-    if in_tool_call:
-        model_loads = bool(_executing_load_calls(ctx, capability_id))
-    else:
-        assert window is not None
-        model_loads = window.response is not None and bool(_load_calls_in(window.response, capability_id))
-    if capability_id in ctx.active_capability_ids or model_loads:
+    # An unload queued for it that nothing has delivered yet is undone: it stays loaded, and nothing is recorded.
+    if pending_messages.cancel_capability_unload(capability_id):
+        return True
+    if capability_id in ctx.active_capability_ids or _model_loads(
+        ctx, window, capability_id, in_tool_call=in_tool_call
+    ):
         return False
     if ctx.capabilities[capability_id].defer_loading is not True:
         # Inactive without being deferred itself, so it sits inside a deferred capability that isn't loaded yet.
@@ -278,13 +275,58 @@ def load_capability(capability: str | AbstractCapability[AgentDepsT], ctx: RunCo
     return pending_messages.append_capability_load(capability_id, records)
 
 
+def unload_capability(capability: str | AbstractCapability[AgentDepsT], ctx: RunContext[AgentDepsT]) -> bool:
+    """Unload a deferred capability from code; see [`RunContext.unload_capability`][pydantic_ai.tools.RunContext.unload_capability]."""
+    window, in_tool_call, pending_messages, capability_id = _place_for_change(capability, ctx, 'unload_capability')
+    if ctx.capabilities[capability_id].defer_loading is not True:
+        raise UserError(_not_deferred_message(ctx, capability_id))
+    if _model_loads(ctx, window, capability_id, in_tool_call=in_tool_call):
+        # Only loaded once the model's call succeeds, at the end of the step.
+        return False
+    # Delivered with the request being prepared or the next one, like a load. A load of the capability that's still
+    # queued is cancelled instead.
+    return pending_messages.append_capability_unload(capability_id, loaded=capability_id in ctx.loaded_capability_ids)
+
+
+def _place_for_change(
+    capability: str | AbstractCapability[AgentDepsT], ctx: RunContext[AgentDepsT], method: str
+) -> tuple[_LoadWindow | None, bool, PendingMessageQueue, str]:
+    """Where `ctx.<method>()` records its change: the hook window it's in, whether a tool call, the queue, the id.
+
+    Only where a model request follows that the change can ride along with: from `before_run`, ahead of the
+    first request; from `before_model_request`, on the request being prepared; from `after_model_request` on a
+    response whose tool calls the run executes, or while a tool call is handled, on the next request. After a
+    final model response, it would have to force an extra model turn.
+    """
+    window = _load_window.get()
+    if window is not None and window.queue is not ctx.pending_messages:
+        window = None
+    in_tool_call = window is None and ctx.tool_call_id is not None
+    pending_messages = _queue_for_load(ctx, window, in_tool_call=in_tool_call, method=method)
+    return window, in_tool_call, pending_messages, _registered_capability_id(capability, ctx)
+
+
+def _model_loads(
+    ctx: RunContext[AgentDepsT], window: _LoadWindow | None, capability_id: str, *, in_tool_call: bool
+) -> bool:
+    """Whether the model's own `load_capability` calls in the response being handled load `capability_id`.
+
+    The one being executed during a tool call, or the one `after_model_request` is handling. Before a request, the
+    last response's calls have already run.
+    """
+    if in_tool_call:
+        return bool(_executing_load_calls(ctx, capability_id))
+    assert window is not None
+    return window.response is not None and bool(_load_calls_in(window.response, capability_id))
+
+
 def _queue_for_load(
-    ctx: RunContext[AgentDepsT], window: _LoadWindow | None, *, in_tool_call: bool
+    ctx: RunContext[AgentDepsT], window: _LoadWindow | None, *, in_tool_call: bool, method: str = 'load_capability'
 ) -> PendingMessageQueue:
-    """The run's queue a load from here is recorded on, or a `UserError` where `load_capability` can't load."""
+    """The run's queue a change from here is recorded on, or a `UserError` where `ctx.<method>()` can't change one."""
     if window is None and not in_tool_call:
         raise UserError(
-            '`ctx.load_capability()` can only be called where a model request follows: from a `before_run` or '
+            f'`ctx.{method}()` can only be called where a model request follows: from a `before_run` or '
             '`before_model_request` hook, from `after_model_request` on a response with tool calls the run executes, '
             'from a tool function, or from a tool hook such as `after_tool_execute`.'
         )
@@ -294,17 +336,17 @@ def _queue_for_load(
     # first: a Temporal activity's context raises on most other fields, including `ctx.realtime`'s.
     if (in_tool_call and tool_manager is None) or not isinstance(pending_messages, PendingMessageQueue):
         raise UserError(
-            '`ctx.load_capability()` is not supported inside a durable execution activity, step, or task, '
+            f'`ctx.{method}()` is not supported inside a durable execution activity, step, or task, '
             'whose recorded result is replayed without re-running your code. '
-            'Load the capability from a tool hook such as `after_tool_execute` instead.'
+            f'{method.split("_")[0].capitalize()} the capability from a tool hook such as `after_tool_execute` instead.'
         )
     if ctx.realtime:
-        raise UserError('`ctx.load_capability()` is not supported in a realtime session.')
+        raise UserError(f'`ctx.{method}()` is not supported in a realtime session.')
     if in_tool_call:
         assert tool_manager is not None
         tool_def = tool_manager.get_tool_def(ctx.tool_name) if ctx.tool_name is not None else None
         if tool_def is not None and tool_def.kind == 'output':
-            raise UserError('`ctx.load_capability()` cannot be called from an output tool, which ends the run.')
+            raise UserError(f'`ctx.{method}()` cannot be called from an output tool, which ends the run.')
     return pending_messages
 
 
@@ -341,6 +383,20 @@ def _part_of_unloaded_group_message(ctx: RunContext[Any], capability_id: str) ->
     return (
         f'Capability {capability_id!r} is part of deferred capability {names} and loads with it. Load {names} instead.'
     )
+
+
+def _not_deferred_message(ctx: RunContext[Any], capability_id: str) -> str:
+    """Say why `capability_id` can't be unloaded: it isn't deferred, or it's loaded with the deferred group it's part of."""
+    capability = ctx.capabilities[capability_id]
+    groups = [
+        group_id
+        for group_id, group in ctx.capabilities.items()
+        if group.defer_loading is True and any(inner is capability for inner in registered_beneath(group))
+    ]
+    if groups:
+        names = ' or '.join(repr(group_id) for group_id in groups)
+        return f'Capability {capability_id!r} is part of deferred capability {names} and unloads with it. Unload {names} instead.'
+    return f"Capability {capability_id!r} is not deferred, so it is always active and can't be unloaded."
 
 
 def _is_duplicate_load_in_response(ctx: RunContext[Any], capability_id: str) -> bool:

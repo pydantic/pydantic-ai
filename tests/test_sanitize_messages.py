@@ -1065,6 +1065,10 @@ POLICY: dict[type, Fields | Dropped] = {
             'unloaded': Keep(
                 'Unloads on-demand capabilities, which is less than a client could do by leaving out their loads.'
             ),
+            'tools_kept': Keep(
+                "Only decides whether an unload's tools stay in what the model was shown, as a client could equally do by "
+                'leaving out the reveals of the load it ends.'
+            ),
             'tool_call_id': _CONVERSATION,
             'part_kind': _KIND,
         }
@@ -1361,7 +1365,7 @@ _SURVIVAL_HISTORY: list[ModelMessage] = [
             RetryFeedbackPart('Fix it.', retry=RetryInfo('validation_error', attempt=2, max_retries=3), timestamp=_T),
             legacy_retry_prompt_part('Try again.', tool_name='look', tool_call_id='call-1', timestamp=_T),
             ToolAvailabilityDeltaPart(tools_added=['look'], tool_call_id='call-2'),
-            CapabilityLoadDeltaPart(loaded=['skills'], unloaded=['styles'], tool_call_id='call-3'),
+            CapabilityLoadDeltaPart(loaded=['skills'], unloaded=['styles'], tools_kept=True, tool_call_id='call-3'),
             ModelSettingsDeltaPart(settings={'thinking': 'high'}, top_level=True),
         ],
         timestamp=_T,

@@ -121,6 +121,7 @@ from ._context_size import (
 from ._conversation_marks import stored_boundary
 from ._deferred_capabilities import (
     _parse_loaded_capabilities,  # pyright: ignore[reportPrivateUsage]
+    code_unloaded_capability_ids,
     parse_loaded_capabilities,
     registered_loaded_capability_ids,
 )
@@ -129,6 +130,7 @@ from ._history_mirroring import HistoryMirroringMessages, MirroredHistory
 from ._instructions import (
     LoadedInstructionValues,
     instruction_window,
+    loaded_instruction_withdrawal,
     loaded_part_capability_id,
     lowered_block_id,
     recorded_prefix,
@@ -2438,7 +2440,9 @@ async def _prepare_request_parameters(
             run_context.discovered_tool_names,
             function_tools,
             deferred_capability_ids=deferred_capability_ids,
-            loaded_capability_ids=run_context.loaded_capability_ids,
+            # A capability unloaded from code keeps its tools in what the model was given: calls are refused instead.
+            loaded_capability_ids=run_context.loaded_capability_ids
+            | code_unloaded_capability_ids(ctx.state.message_history),
         ),
         output_mode=output_schema.mode,
         output_tools=output_tools,
@@ -4601,8 +4605,9 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         # Loads a `before_model_request` hook made from code go on this request, ahead of the instructions
         # resolved below, so the request states the capabilities' instructions as after any other load.
         if loads := _enqueue.run_queue(run_context).pop_capability_loads():
+            parts = _with_unload_withdrawals(messages, loads)
             for target in _history_recording_targets(ctx, messages):
-                target.parts = [*target.parts, *loads]
+                target.parts = [*target.parts, *parts]
             self._capability_load_records.extend(loads)
         self._emit_capability_load_records(ctx)
         # Diff the tools this request will actually carry — after the hooks, which may have changed them —
@@ -6641,8 +6646,28 @@ def _deliver_capability_loads(
     queue = ctx.state.pending_messages
     assert isinstance(queue, _enqueue.PendingMessageQueue)
     if loads := queue.pop_capability_loads():
-        request.parts = [*request.parts, *loads]
+        request.parts = [*request.parts, *_with_unload_withdrawals(ctx.state.message_history, loads)]
     return loads
+
+
+def _with_unload_withdrawals(
+    messages: Sequence[_messages.ModelMessage], records: Sequence[_enqueue.CapabilityLoadRecord]
+) -> list[_enqueue.CapabilityLoadRecord | _messages.InstructionDeltaPart]:
+    """`records`, with the withdrawal of the instructions an unload among them takes out of scope ahead of it.
+
+    As a capability a per-step `DynamicCapability` stops returning is, a capability unloaded from code is withdrawn,
+    so the model keeps the record of what it was told and stops following it. Read from `messages`, which states
+    the block if it was ever stated, a request that unloads a capability whose load it also records has nothing to
+    withdraw.
+    """
+    parts: list[_enqueue.CapabilityLoadRecord | _messages.InstructionDeltaPart] = []
+    for record in records:
+        if isinstance(record, _messages.CapabilityLoadDeltaPart):
+            for capability_id in record.unloaded:
+                if (withdrawal := loaded_instruction_withdrawal(messages, capability_id)) is not None:
+                    parts.append(withdrawal)
+        parts.append(record)
+    return parts
 
 
 def _record_capability_unloads(
@@ -6959,7 +6984,7 @@ def _with_outgoing_reveal_state(
             parse_discovered_tools(messages),
             parameters.function_tools,
             deferred_capability_ids=parameters.deferred_capability_ids,
-            loaded_capability_ids=parse_loaded_capabilities(messages),
+            loaded_capability_ids=parse_loaded_capabilities(messages) | code_unloaded_capability_ids(messages),
         ),
     )
 

@@ -456,6 +456,8 @@ def capability_load_delta_payload(part: CapabilityLoadDeltaPart) -> dict[str, An
     payload: dict[str, Any] = {'loaded': part.loaded, 'tool_call_id': part.tool_call_id}
     if part.unloaded:
         payload['unloaded'] = part.unloaded
+        if part.tools_kept:
+            payload['tools_kept'] = True
     return payload
 
 
@@ -472,6 +474,7 @@ def capability_load_delta_from_payload(payload: Mapping[str, Any]) -> Capability
             {
                 'loaded': payload.get('loaded'),
                 'unloaded': payload.get('unloaded') or [],
+                'tools_kept': payload.get('tools_kept') is True,
                 'tool_call_id': payload.get('tool_call_id'),
             }
         )

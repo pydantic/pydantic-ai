@@ -1514,6 +1514,40 @@ class RunContext(Generic[RunContextAgentDepsT]):
 
         return load_capability(capability, self)
 
+    def unload_capability(self, capability: str | AbstractCapability[RunContextAgentDepsT]) -> bool:
+        """Unload a loaded [on-demand capability](../capabilities/on-demand.md#unloading-from-code) on the model request that follows.
+
+        The mirror of [`load_capability`][pydantic_ai.tools.RunContext.load_capability], callable from the same places.
+        The unload is recorded in message history as a
+        [`CapabilityLoadDeltaPart`][pydantic_ai.messages.CapabilityLoadDeltaPart] naming the capability in `unloaded`,
+        preceded by an [`InstructionDeltaPart`][pydantic_ai.messages.InstructionDeltaPart] withdrawing the instructions
+        it stated, if any. It takes effect on the model request that follows: the capability's instructions are
+        withdrawn, its tools are refused with an error saying it was unloaded, and its model settings and hooks stop
+        applying. Nothing already in history is edited, so the unload survives
+        [resuming the conversation](../capabilities/on-demand.md#resumable-across-runs) and the cached prefix stays intact.
+
+        Only a deferred capability can be unloaded. The unload rides along with the model request and never causes one.
+
+        Args:
+            capability: The capability to unload: its `id` in this run, or the capability instance itself.
+
+        Returns:
+            `True` if the unload was queued, or `False` if there's nothing to unload: the capability isn't loaded,
+            or its unload is already queued. Unloading a capability whose load is still queued cancels the load
+            instead, and returns `True`.
+
+        Raises:
+            UserError: If the capability isn't registered in this run, if it isn't deferred (an always-on capability,
+                or a member of a deferred group, which unloads with the group), or if this context can't change
+                loaded capabilities: where no model request follows (such as `after_model_request` on a final
+                response, or `after_run`), from an output tool, in a realtime session, or inside a durable
+                execution activity, step, or task.
+        """
+        # Imported here: the loader module imports `RunContext`.
+        from .toolsets._deferred_capability_loader import unload_capability
+
+        return unload_capability(capability, self)
+
     def cancel(self) -> None:
         """Cancel the agent run this context belongs to.
 

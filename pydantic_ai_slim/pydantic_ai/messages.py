@@ -3864,6 +3864,9 @@ class CapabilityLoadDeltaPart:
     [`DynamicCapability(per_run_step=True)`][pydantic_ai.capabilities.DynamicCapability] stops returning is unloaded
     by one on the request of the step it left at, so if it's returned again later, it has to be loaded again.
 
+    [`RunContext.unload_capability`][pydantic_ai.tools.RunContext.unload_capability] records one with `unloaded`, after
+    an [`InstructionDeltaPart`][pydantic_ai.messages.InstructionDeltaPart] withdrawing the capability's instructions.
+
     [`RunContext.load_capability`][pydantic_ai.tools.RunContext.load_capability] records one on the request after the
     tool call that loaded the capability, followed by a
     [`ToolAvailabilityDeltaPart`][pydantic_ai.messages.ToolAvailabilityDeltaPart] revealing its tools, if it has any. A
@@ -3881,6 +3884,14 @@ class CapabilityLoadDeltaPart:
 
     unloaded: list[str] = field(default_factory=lambda: [])
     """IDs of the capabilities unloaded at this point in history, ahead of any in `loaded`."""
+
+    tools_kept: bool = False
+    """Whether the capabilities in `unloaded` keep their tools in what the model was given, refusing calls to them.
+
+    `False` for a capability a `DynamicCapability` stops returning, whose tools are gone: the reveals of its loads
+    end. `True` for [`RunContext.unload_capability`][pydantic_ai.tools.RunContext.unload_capability], which doesn't
+    change the tools the model was given, so the cached prefix holds.
+    """
 
     tool_call_id: str | None = None
     """The tool call being handled when the capabilities were loaded, if any."""

@@ -531,6 +531,51 @@ class PendingMessageQueue(list[PendingMessage]):
             self._capability_loads.extend(records)
             return True
 
+    def append_capability_unload(self, capability_id: str, *, loaded: bool) -> bool:
+        """Queue an unload of `capability_id`, delivered together with the next model request.
+
+        `loaded` is whether history already loads it. A capability it doesn't load can only have a load queued, which
+        the unload cancels: the queued records are dropped, so the load never reaches history. Returns `False`,
+        queueing nothing, if there's nothing to unload: it isn't loaded and has no load queued, or its unload is
+        already queued.
+        """
+        with self._lock:
+            if self._closed:
+                raise UserError('`ctx.unload_capability()` is not available because the agent run has ended.')
+            if self._queued_record(capability_id, unload=True) is not None:
+                return False
+            if (index := self._queued_record(capability_id, unload=False)) is not None:
+                # The load's reveal follows it, if it has one.
+                reveal = self._capability_loads[index + 1 : index + 2]
+                del self._capability_loads[
+                    index : index + 1 + sum(isinstance(r, ToolAvailabilityDeltaPart) for r in reveal)
+                ]
+                return True
+            if not loaded:
+                return False
+            self._capability_loads.append(CapabilityLoadDeltaPart(unloaded=[capability_id], tools_kept=True))
+            return True
+
+    def cancel_capability_unload(self, capability_id: str) -> bool:
+        """Drop the queued unload of `capability_id`, so a load of it that follows leaves it loaded, or return `False` if none is queued."""
+        with self._lock:
+            if (index := self._queued_record(capability_id, unload=True)) is None:
+                return False
+            del self._capability_loads[index]
+            return True
+
+    def _queued_record(self, capability_id: str, *, unload: bool) -> int | None:
+        """The index of the queued record that unloads (or else loads) `capability_id`. The caller holds the lock."""
+        return next(
+            (
+                index
+                for index, record in enumerate(self._capability_loads)
+                if isinstance(record, CapabilityLoadDeltaPart)
+                and capability_id in (record.unloaded if unload else record.loaded)
+            ),
+            None,
+        )
+
     def pop_capability_loads(self) -> list[CapabilityLoadRecord]:
         with self._lock:
             loads, self._capability_loads = self._capability_loads, []
