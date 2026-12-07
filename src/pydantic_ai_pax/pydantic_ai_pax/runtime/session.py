@@ -920,44 +920,71 @@ class Session(Generic[DepsT, OutputT]):
             await self.deleted(conversation_id, reason='reused')
         await self._publish()
 
-    async def _fork(self, conversation_id: str | None = None, *, notify: bool = True) -> str:
-        """Save a copy of this conversation under `conversation_id`, or a random ID, and continue in the copy.
+    async def fork(
+        self,
+        conversation_id: str | None = None,
+        *,
+        message_count: int | None = None,
+        title_suffix: str = '',
+        notify: bool = True,
+    ) -> ConversationSummary:
+        """Save a copy of this conversation under `conversation_id`, or a random ID, and switch to it.
 
-        The original is left as it was saved. Raises `ValueError` when a saved conversation already
-        uses `conversation_id`. This is `--fork-session`, named after Claude Code's flag: unlike
-        `/fork`, which runs a copy in the background, this session switches into the copy.
+        The original stays saved and unchanged. Raises `ValueError` when a saved conversation already
+        uses `conversation_id`, persistence is unconfigured, or `message_count` is out of range.
+
+        `--fork-session` keeps `title_suffix=''` to match Claude Code's flag; interactive `/fork`
+        passes `' (fork)'` so the new branch stands apart from the original in `/resume`. When
+        `message_count` truncates the history, the new session starts with a clean Monty REPL and
+        replays the kept history; a full-history fork copies the REPL state and keeps the live transcript.
         """
         if self._running:
             raise RuntimeError('Cannot fork a running conversation')
         if self.conversations is None:
             raise ValueError('Session persistence is not configured')
+        count = len(self._messages) if message_count is None else message_count
+        if not (0 <= count <= len(self._messages)):
+            raise ValueError(f'Fork point {count} is out of range for {len(self._messages)} messages.')
         self._running = True
         try:
             if conversation_id is not None:
                 await self._ensure_unused(conversation_id)
             await self._flush_unsaved_turn()
             source = self.summary
+            copied = list(self._messages[:count])
+            truncated = count < len(self._messages)
+            title = (
+                source.title
+                if not title_suffix or source.title.endswith(title_suffix)
+                else f'{source.title}{title_suffix}'
+            )
             copy = ConversationSummary(
                 id=conversation_id or str(uuid4()),
                 workspace=self.workspace,
-                title=source.title,
+                title=title,
                 subtitle=source.subtitle,
                 tags=source.tags,
                 title_source=source.title_source,
                 model=self.model,
             )
-            self.summary = await self.conversations.save(
-                summary=await self._with_checkout(copy), messages=self._messages
-            )
+            saved = await self.conversations.save(summary=await self._with_checkout(copy), messages=copied)
+            self.summary = saved
+            self._messages = copied
             self._auxiliary_usage.clear()
-            await self._copy_repl(source.id, self.summary.id)
-            telemetry.record('conversation forked', messages=len(self._messages))
+            if not truncated:
+                await self._copy_repl(source.id, self.summary.id)
+            elif self.repl_states is not None:
+                # Truncated forks start with a clean REPL; also clear any leftover file for an explicit ID.
+                await to_thread.run_sync(self.repl_states.delete, self.summary.id)
+            telemetry.record('conversation forked', messages=len(copied), truncated=truncated)
         finally:
             self._running = False
         if conversation_id is not None and notify:
             await self.deleted(conversation_id, reason='reused')
         await self._publish()
-        return f'Forked {source.title} ({source.id}) into {self.summary.id}.'
+        if truncated and self.on_resumed is not None:
+            await self.on_resumed()
+        return self.summary
 
     async def _copy_repl(self, source: str, target: str) -> None:
         """Give the fork `target` its own copy of the `run_code` REPL `source` saved."""

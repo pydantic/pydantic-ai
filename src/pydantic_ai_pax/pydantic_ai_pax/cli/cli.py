@@ -30,17 +30,32 @@ OutputFormat: TypeAlias = Literal['text', 'json']
 """How a headless run prints its answer; here rather than in the heavier `headless` module, which `--output-format` needs."""
 _SUBCOMMANDS = ('acp', 'config', 'plugins', 'sessions', 'update')
 """First positional arguments that name a subcommand; any other first positional starts a prompt."""
-_RELAUNCH_WORKTREE = 'CLAI_RELAUNCH_WORKTREE'
+_RELAUNCH_WORKTREE = 'PAX_RELAUNCH_WORKTREE'
+_LEGACY_RELAUNCH_WORKTREE = 'CLAI_RELAUNCH_WORKTREE'
 """Carries a removable checkout's launch `HEAD` across `/update`; an environment variable, so older builds ignore it."""
-_RELAUNCH_WORKSPACE = 'CLAI_RELAUNCH_WORKSPACE'
+_RELAUNCH_WORKSPACE = 'PAX_RELAUNCH_WORKSPACE'
+_LEGACY_RELAUNCH_WORKSPACE = 'CLAI_RELAUNCH_WORKSPACE'
 """Carries across `/update` the directory a terminal session moved to, so the new build's session starts there."""
-_RELAUNCH_ONLY = 'CLAI_RELAUNCH_ONLY'
+_RELAUNCH_ONLY = 'PAX_RELAUNCH_ONLY'
+_LEGACY_RELAUNCH_ONLY = 'CLAI_RELAUNCH_ONLY'
 """Carries across `/update` the plugins a `--minimal` or `--agent -x` launch may load, one per line, with those enabled since."""
-_RELAUNCH_WEB = 'CLAI_RELAUNCH_WEB'
+_RELAUNCH_WEB = 'PAX_RELAUNCH_WEB'
+_LEGACY_RELAUNCH_WEB = 'CLAI_RELAUNCH_WEB'
 """Carries the web UI's port and token across `/update`, so its open pages reconnect.
 
 In the environment, which only you can read, rather than on the command line `ps` shows every user.
 """
+
+
+def _env_model() -> str | None:
+    return os.getenv('PAX_MODEL') or os.getenv('CLAI_MODEL')
+
+
+def _pop_env(name: str, legacy: str) -> str | None:
+    """Pop `name` and its `legacy` fallback from `os.environ`, preferring `name`."""
+    value = os.environ.pop(name, None)
+    fallback = os.environ.pop(legacy, None)
+    return value if value is not None else fallback
 
 
 def _list_live_sessions() -> None:
@@ -235,10 +250,11 @@ def _launch(args: argparse.Namespace, parser: argparse.ArgumentParser, splash: S
             splash.stop()
     _resolve_paths(args)
     _held = hold_environment()  # Open until exit, so `/update` elsewhere does not replace the code this one runs.
-    relaunched = os.environ.pop(_RELAUNCH_WORKTREE, None)  # Popped so tools and later launches never see it.
-    served = _web_handoff(os.environ.pop(_RELAUNCH_WEB, None))  # Likewise, and the model never reads the token.
-    moved_to = os.environ.pop(_RELAUNCH_WORKSPACE, None)
-    handed_only = os.environ.pop(_RELAUNCH_ONLY, None)
+    # Popped so tools and later launches never see them, and the model never reads the web token.
+    relaunched = _pop_env(_RELAUNCH_WORKTREE, _LEGACY_RELAUNCH_WORKTREE)
+    served = _web_handoff(_pop_env(_RELAUNCH_WEB, _LEGACY_RELAUNCH_WEB))
+    moved_to = _pop_env(_RELAUNCH_WORKSPACE, _LEGACY_RELAUNCH_WORKSPACE)
+    handed_only = _pop_env(_RELAUNCH_ONLY, _LEGACY_RELAUNCH_ONLY)
     worktree = launched = None
     try:
         store = SettingsStore(args.database)
@@ -257,13 +273,13 @@ def _launch(args: argparse.Namespace, parser: argparse.ArgumentParser, splash: S
         worktree = _enter_launch_directory(args, store=store, moved_to=moved_to)
         project = load_project_settings(Path.cwd(), store=store)
         _continue_session(args, store)
-        model = args.model or os.getenv('CLAI_MODEL') or spec_model
+        model = args.model or _env_model() or spec_model
         settings_for = _settings_for(
             store,
             model=model,
             request_limit=args.request_limit,
             agent=agent is not None,
-            # Keep the agent's own model over saved, project, and default ones; only -m or CLAI_MODEL replaces it.
+            # Keep the agent's own model over saved, project, and default ones; only -m or PAX_MODEL replaces it.
             agent_model=agent is not None and agent.model is not None and not model,
         )
         settings = settings_for(project)
@@ -396,9 +412,9 @@ def _ran_without_a_session(args: argparse.Namespace, store: 'SettingsStore') -> 
 
 
 def _serve_acp(args: argparse.Namespace, store: 'SettingsStore') -> None:
-    """`pax acp`: serve the stock agent over ACP on stdio, on the model `-m`, `CLAI_MODEL`, or your settings name it.
+    """`pax acp`: serve the stock agent over ACP on stdio, on the model `-m`, `PAX_MODEL`, or your settings name it.
 
-    Like `open_stock_agent`, it reads no `.clai/settings.json`: each ACP session opens a folder of its own.
+    Like `open_stock_agent`, it reads no `.pax/settings.json`: each ACP session opens a folder of its own.
     """
     from pydantic_ai.usage import UsageLimits
     from pydantic_ai_pax.cli.acp import serve_acp
@@ -406,7 +422,7 @@ def _serve_acp(args: argparse.Namespace, store: 'SettingsStore') -> None:
     from pydantic_ai_pax.config.project_settings import ProjectSettings
     from pydantic_ai_pax.models.chains import chain_name
 
-    model = args.model or os.getenv('CLAI_MODEL')
+    model = args.model or _env_model()
     settings = _settings_for(store, model=model, request_limit=args.request_limit)(ProjectSettings())
     if settings.model is None:
         raise ValueError('Choose a model with -m PROVIDER:NAME')
@@ -452,10 +468,11 @@ def _relaunch(args: argparse.Namespace, relaunch: 'Relaunch', *, launched: 'Work
     )
     _remember_worktree(_hand_over_workspace(relaunch.workspace, launched))
     if relaunch.web is not None:
-        os.environ[_RELAUNCH_WEB] = f'{relaunch.web.port} {relaunch.web.token}'
+        # Written under the legacy name so downgrading via `/update` hands off cleanly without leaving an unpopped token.
+        os.environ[_LEGACY_RELAUNCH_WEB] = f'{relaunch.web.port} {relaunch.web.token}'
     if relaunch.only_plugins is not None:
         # Kept through `/update` as through `/reload`: a plugin enabled meanwhile, such as `web` for `/web`.
-        os.environ[_RELAUNCH_ONLY] = '\n'.join(sorted(relaunch.only_plugins))
+        os.environ[_LEGACY_RELAUNCH_ONLY] = '\n'.join(sorted(relaunch.only_plugins))
     sys.stdout.flush()
     os.execv(relaunch.executable, argv)
 
@@ -469,7 +486,7 @@ def _hand_over_workspace(workspace: str | None, launched: 'Worktree | None') -> 
     """
     if workspace is None or workspace == str(Path.cwd().resolve()):
         return launched
-    os.environ[_RELAUNCH_WORKSPACE] = workspace
+    os.environ[_LEGACY_RELAUNCH_WORKSPACE] = workspace
     if launched is not None and Path(workspace).is_relative_to(launched.path):
         return launched
     _report_kept_worktree(launched)
@@ -712,7 +729,7 @@ def _remember_worktree(worktree: 'Worktree | None') -> None:
         return
     head = worktree.head
     # An older build takes the first word as the commit of a checkout it created; `reopened` never matches, so it asks.
-    os.environ[_RELAUNCH_WORKTREE] = (
+    os.environ[_LEGACY_RELAUNCH_WORKTREE] = (
         f'{head} new-branch' if worktree.new_branch else head if worktree.created else f'reopened {head}'
     )
 
@@ -732,7 +749,7 @@ def relaunch_argv(
     `--token-file` names stays in its file. `launch_plugins` are the `-x` plugins the launch still loads,
     read from the process rather than `args.plugin`, so one disabled or removed meanwhile stays off.
     `relaunch_only` adds `--relaunch-only` when an `--agent -x` launch has no `-x` left but still keeps
-    its `only_plugins` restriction, so an ambient `CLAI_RELAUNCH_ONLY` cannot turn plugins on for bare `--agent`.
+    its `only_plugins` restriction, so an ambient `PAX_RELAUNCH_ONLY` cannot turn plugins on for bare `--agent`.
     """
     argv = [executable]
     if args.web:

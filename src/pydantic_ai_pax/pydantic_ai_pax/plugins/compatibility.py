@@ -12,7 +12,9 @@ from pydantic_ai_harness.compaction import (
     SummarizingCompaction,
     TieredCompaction,
 )
+from pydantic_ai_harness.require_verification import RequireVerification
 from pydantic_ai_harness.sub_agents import SubAgents
+from pydantic_ai_harness.warn_on_cache_busts import WarnOnCacheBusts
 from pydantic_ai_pax.plugins import DepsT
 
 Binds = type[object] | tuple[type[object], ...]
@@ -37,6 +39,10 @@ INCLUDED: Mapping[str, Mapping[str, Binds]] = {
     'pydantic_ai_pax.builtin_plugins.coder': {
         'pydantic_ai_pax.builtin_plugins.compaction': HISTORY_COMPACTION,
         'pydantic_ai_harness.sub_agents:SubAgents': SubAgents,
+        'pydantic_ai_harness.require_verification:RequireVerification': RequireVerification,
+        'pydantic_ai_harness:RequireVerification': RequireVerification,
+        'pydantic_ai_harness.warn_on_cache_busts:WarnOnCacheBusts': WarnOnCacheBusts,
+        'pydantic_ai_harness:WarnOnCacheBusts': WarnOnCacheBusts,
     },
     # `web` answers questions in the browser and the terminal at once while its `ask_user` setting is on.
     'pydantic_ai_pax.builtin_plugins.web': {'pydantic_ai_pax.builtin_plugins.ask_user_menu': AskUser},
@@ -44,11 +50,12 @@ INCLUDED: Mapping[str, Mapping[str, Binds]] = {
 """Factory of a plugin, to the factories of the plugins it already provides.
 
 Each included factory names the capability classes the plugin must bind for that to hold:
-`coder` binds `SubAgents` only with `sub_agents` on, so with it off a separate `SubAgents` stays
-available, and it binds no history compaction, so `compaction` runs alongside it. While a plugin
-includes another, the included one stays off and `/plugins` greys it out, so a second chain is
-never registered. Keyed by factory, not id, so a user's own id for the same plugin, or a row saved
-from the former harness catalog, matches too.
+`coder` binds `SubAgents` only with `sub_agents` on and `RequireVerification` only with
+`require_verification` on, so with either off a separate plugin stays available, and it binds no
+history compaction, so `compaction` runs alongside it. While a plugin includes another, the
+included one stays off and `/plugins` greys it out, so a second chain is never registered. Keyed
+by factory, not id, so a user's own id for the same plugin, or a row saved from the former harness
+catalog, matches too.
 """
 
 AGENT_INCLUDED: Mapping[str, Binds] = {

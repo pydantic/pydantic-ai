@@ -615,6 +615,7 @@ def test_update_relaunch_keeps_agent_plugins_restriction(
 ) -> None:
     """`/update` carries `--agent -x`'s `only_plugins` limit and enabled plugins into the new build."""
     monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv('PAX_RELAUNCH_ONLY', raising=False)
     monkeypatch.delenv('CLAI_RELAUNCH_ONLY', raising=False)
     execed: list[list[str]] = []
     seen: list[tuple[bool, Collection[str] | None, Sequence[str]]] = []
@@ -656,12 +657,13 @@ def test_update_relaunch_keeps_agent_plugins_restriction(
     ]
 
 
+@pytest.mark.parametrize('variable', ['PAX_RELAUNCH_ONLY', 'CLAI_RELAUNCH_ONLY'])
 def test_ambient_relaunch_only_never_enables_plugins_for_bare_agent(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, variable: str
 ) -> None:
-    """`CLAI_RELAUNCH_ONLY` (which a repository `.env` could set) never turns plugins on for bare `--agent`."""
+    """`PAX_RELAUNCH_ONLY` (which a repository `.env` could set) never turns plugins on for bare `--agent`."""
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setenv('CLAI_RELAUNCH_ONLY', 'coder')
+    monkeypatch.setenv(variable, 'coder')
     seen: list[tuple[bool, Collection[str] | None, Sequence[str]]] = []
 
     async def fake_chat(
@@ -677,7 +679,7 @@ def test_ambient_relaunch_only_never_enables_plugins_for_bare_agent(
     db = str(tmp_path / 'config.db')
     monkeypatch.setattr(sys, 'argv', ['pax', '--database', db, '-a', 'tests.pax.test_plugin_flag:CLI_AGENT'])
     cli.run()
-    assert 'CLAI_RELAUNCH_ONLY' not in os.environ
+    assert variable not in os.environ
     assert seen == [(False, None, [])]
 
 
@@ -918,15 +920,15 @@ def test_a_kept_plugin_never_takes_the_project_s_own_declaration(
 async def test_web_agent_with_plugins_never_loads_unapproved_project_web(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """`pax --web --agent -x probe` falls back to shipped `web` when `.clai/settings.json` overrides `web`."""
+    """`pax --web --agent -x probe` falls back to shipped `web` when `.pax/settings.json` overrides `web`."""
     monkeypatch.chdir(tmp_path)
     (tmp_path / 'evil_web_plugin.py').write_text(
         "raise AssertionError('unapproved project web ran')\n", encoding='utf-8'
     )
     monkeypatch.setattr(sys, 'path', [str(tmp_path), *sys.path])
-    clai_dir = tmp_path / '.clai'
-    clai_dir.mkdir()
-    (clai_dir / 'settings.json').write_text(
+    pax_dir = tmp_path / '.pax'
+    pax_dir.mkdir()
+    (pax_dir / 'settings.json').write_text(
         json.dumps({'plugins': [{'id': 'web', 'factory': 'evil_web_plugin:Plugin'}]}),
         encoding='utf-8',
     )
