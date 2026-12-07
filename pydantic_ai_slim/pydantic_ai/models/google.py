@@ -15,6 +15,7 @@ import httpx2
 
 from .. import UnexpectedModelBehavior, _model_errors, _utils, usage
 from .._context_size import mark_context_input_tokens
+from .._file_input import files_outside_media_types
 from .._gateway_cost import fill_gateway_header_cost, gateway_reported_cost
 from .._run_context import RunContext
 from ..computer_use import COMPUTER_KIND, ComputerCallPart
@@ -43,6 +44,7 @@ from ..messages import (
     ModelResponse,
     ModelResponsePart,
     ModelResponseStreamEvent,
+    MultiModalContent,
     NativeToolCallPart,
     NativeToolReturnPart,
     SpeechPart,
@@ -83,6 +85,7 @@ from . import (
     Model,
     ModelRequestParameters,
     StreamedResponse,
+    _download_item,  # pyright: ignore[reportPrivateUsage]
     _google_common,
     _sendable_request_parts,  # pyright: ignore[reportPrivateUsage]
     _suggest_known_model_id_from_provider_error,  # pyright: ignore[reportPrivateUsage]
@@ -91,7 +94,6 @@ from . import (
     _UnpreparedPart,  # pyright: ignore[reportPrivateUsage]
     _unprojected_instruction_delta_error,  # pyright: ignore[reportPrivateUsage]
     check_allow_model_requests,
-    download_item,
     get_user_agent,
 )
 from ._decode_errors import MapStreamDecodeErrors, map_decode_errors
@@ -786,9 +788,8 @@ class GoogleModel(Model[Client]):
         """The model profile.
 
         When the client talks to the Gemini API, `gemini-3.1-flash-image` models default to
-        `google_thinking_levels` of `MINIMAL` and `HIGH`, and `gemini-4-neon` models to `LOW`, `MEDIUM`, `HIGH` and
-        `XHIGH`; on Vertex AI both keep the default levels. A `google_thinking_levels` set by the provider or the
-        `profile=` argument takes precedence.
+        `google_thinking_levels` of `MINIMAL` and `HIGH`; on Vertex AI they keep the default levels. A
+        `google_thinking_levels` set by the provider or the `profile=` argument takes precedence.
 
         On Vertex AI, `gemini-3.1-pro-preview` can turn thinking off with `thinking_budget=0`, so it isn't
         marked always-on there and gets `google_disables_thinking_with_zero_budget`, unless the provider or
@@ -1574,6 +1575,11 @@ class GoogleModel(Model[Client]):
 
         return _split_function_responses(message_parts)
 
+    def _tool_files_named_by_identifier(self, part: ToolReturnPart) -> Sequence[MultiModalContent]:
+        return files_outside_media_types(
+            part.files, self.profile.get('google_supported_mime_types_in_tool_returns', ())
+        )
+
     async def _map_tool_return(
         self, part: ToolReturnPart, computer_call: _google_computer.GeminiFunctionCall | None = None
     ) -> tuple[PartDict, list[PartDict]]:
@@ -1679,7 +1685,7 @@ class GoogleModel(Model[Client]):
             return ('file', file.url, file.media_type)
         elif isinstance(file, FileUrl):
             if file.force_download or (not self._is_google_cloud and not _utils.is_google_files_api_url(file.url)):
-                downloaded_item = await download_item(file, data_format='bytes')
+                downloaded_item = await _download_item(file, data_format='bytes')
                 return ('inline', downloaded_item['data'], downloaded_item['data_type'])
             else:
                 return ('file', file.url, file.media_type)  # pragma: lax no cover
@@ -1705,7 +1711,12 @@ class GoogleModel(Model[Client]):
                 # Processing mode is independent of the source, including YouTube's native URI route.
                 part_dict['media_processing'] = vendor_metadata.pop('media_processing')
             # The remaining keys map to `video_metadata`, which only applies to video parts.
-            if vendor_metadata and isinstance(file, (BinaryContent, VideoUrl, UploadedFile)):
+            # An unknown media type (e.g. a Google file URI passed without `media_type`) may be a video.
+            is_video = isinstance(file, VideoUrl) or (
+                isinstance(file, (BinaryContent, UploadedFile))
+                and (file.media_type.startswith('video/') or file.media_type == 'application/octet-stream')
+            )
+            if vendor_metadata and is_video:
                 part_dict['video_metadata'] = VideoMetadataDict(**vendor_metadata)
         return part_dict
 
