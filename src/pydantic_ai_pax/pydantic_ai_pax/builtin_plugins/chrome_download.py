@@ -23,7 +23,7 @@ CFT_MANIFEST_URL = 'https://googlechromelabs.github.io/chrome-for-testing/last-k
 """Google's list of the current Chrome for Testing version on each channel, with a download per platform."""
 
 DOWNLOADS = 'https://storage.googleapis.com/chrome-for-testing-public/'
-"""Where Google serves Chrome for Testing archives; a download from anywhere else is refused."""
+"""Where Google serves Chrome for Testing archives; only the exact archive URL for the version and platform is used."""
 
 MAX_BYTES = 4 << 30
 """The most a download or its extracted install may take, far above Chrome's size, so a bad archive cannot fill the disk."""
@@ -158,7 +158,7 @@ async def download_chrome_for_testing(
         url = next((entry.url for entry in stable.downloads.chrome if entry.platform == plat), None) if stable else None
         if stable is None or url is None:
             raise RuntimeError(f'The Chrome for Testing list has no stable download for {plat}.')
-        if not VERSION.fullmatch(stable.version) or not url.startswith(DOWNLOADS):
+        if not VERSION.fullmatch(stable.version) or url != f'{DOWNLOADS}{stable.version}/{plat}/chrome-{plat}.zip':
             raise RuntimeError(f'Refusing Chrome for Testing {stable.version!r} from {url!r}.')
         install_dir = dest_root / stable.version
         await anyio.to_thread.run_sync(_private_dir, dest_root)

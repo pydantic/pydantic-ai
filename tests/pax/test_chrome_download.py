@@ -252,6 +252,7 @@ async def test_a_list_without_this_platform_or_unreachable_fails(tmp_path: Path)
         {'version': '../../escape'},
         {'url': 'http://storage.googleapis.com/chrome-for-testing-public/150.0.1/linux64/chrome-linux64.zip'},
         {'url': 'https://elsewhere.example/chrome-linux64.zip'},
+        {'url': 'https://storage.googleapis.com/chrome-for-testing-public/../other/150.0.1/linux64/chrome-linux64.zip'},
     ],
 )
 async def test_a_version_or_download_outside_googles_storage_is_refused(tmp_path: Path, listed: dict[str, str]) -> None:
