@@ -154,6 +154,10 @@ def map_api_errors(model_name: str, model_id_namespace: str = 'anthropic') -> Ge
         # off a stream mid-way surfaces as the raw `httpx2` error.
         timeout = isinstance(e, httpx2.TimeoutException)
         raise _model_errors.connection_error(model_name, transport_error_message(e), e, timeout=timeout) from e
+    except _model_errors.aws_credential_retrieval_errors() as e:
+        # `AsyncAnthropicBedrock` and `AsyncAnthropicBedrockMantle` sign requests with botocore, which refreshes expired
+        # temporary credentials as it signs and raises a failed refresh as it is.
+        raise _model_errors.bedrock_credential_error(model_name, e) from e
 
 
 def api_error(

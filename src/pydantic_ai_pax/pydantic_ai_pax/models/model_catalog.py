@@ -8,6 +8,7 @@ import re
 import sys
 from collections.abc import Iterable
 from dataclasses import dataclass
+from importlib import import_module
 from importlib.metadata import metadata
 
 from genai_prices.data_snapshot import get_snapshot
@@ -65,6 +66,9 @@ def check_installed(name: str) -> None:
     provider = provider_of(name)
     try:
         infer_provider_class(provider)
+        if provider == 'cloudflare':
+            # Core imports the chat model's OpenAI SDK only when it builds the model; `cloudflare-decisions:` needs none.
+            import_module('pydantic_ai.models.cloudflare')
     except ValueError:
         return  # Not a core provider, like Pax's own `vllm:`; the turn resolves or reports it.
     except ImportError as exc:
@@ -85,6 +89,7 @@ def check_installed(name: str) -> None:
 def genai_prices_models() -> list[CatalogModel]:
     """Current (not deprecated) models from genai-prices, for providers core can run."""
     providers = runnable_providers()
+    known_names = frozenset(known_model_names())
     found: list[CatalogModel] = []
     for provider in get_snapshot().providers:
         if provider.id not in providers:
@@ -92,16 +97,30 @@ def genai_prices_models() -> list[CatalogModel]:
         for model in provider.models:
             if model.deprecated or ':' in model.id:
                 continue
+            if (name := _catalog_name(provider.id, model.id, known_names)) is None:
+                continue
             found.append(
                 CatalogModel(
-                    name=f'{provider.id}:{model.id}',
-                    provider=provider.id,
+                    name=name,
+                    provider=provider_of(name),
                     label=model.name or model.id,
                     context_window=model.context_window,
                     prices=str(model.prices),
                 )
             )
     return found
+
+
+def _catalog_name(provider_id: str, model_id: str, known_names: frozenset[str]) -> str | None:
+    """The name to offer a genai-prices row under, or `None` to leave it out.
+
+    Cloudflare's pricing rows do not identify tasks, so only verified Agent model IDs are offered, Clef under its own
+    `cloudflare-decisions:` prefix.
+    """
+    name = f'{provider_id}:{model_id}'
+    if provider_id != 'cloudflare':
+        return name
+    return next((ref for ref in (f'cloudflare-decisions:{model_id}', name) if ref in known_names), None)
 
 
 async def github_copilot_models() -> list[CatalogModel]:

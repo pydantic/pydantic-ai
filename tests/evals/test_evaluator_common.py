@@ -818,6 +818,23 @@ async def test_structured_judge_leaves_out_context_it_was_not_asked_for():
     assert calls[0].instructions == snapshot('Answer each question about <Output>.')
 
 
+async def test_structured_judge_names_numbered_section_tags():
+    """The instructions name the section tags the prompt carries."""
+    calls: list[JudgeCall] = []
+    evaluator = StructuredJudge(
+        {'is_polite': 'The reply is polite.'},
+        model=structured_judge_model({'is_polite': True}, calls),
+        include_input=True,
+    )
+
+    await evaluator.evaluate(MockContext(output='Put the text in an <Output> element.', inputs='Hello'))
+
+    assert calls[0].prompt == snapshot(
+        '<Input_1>\nHello\n</Input_1>\n<Output_1>\nPut the text in an <Output> element.\n</Output_1>'
+    )
+    assert calls[0].instructions == snapshot('Answer each question about <Output_1>, taking <Input_1> into account.')
+
+
 async def test_structured_judge_refuses_an_answer_that_is_not_a_measure():
     """A field that cannot be reported as a measure fails the evaluator instead of being stringified."""
 
