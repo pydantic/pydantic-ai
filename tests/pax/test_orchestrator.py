@@ -22,6 +22,7 @@ from rich.console import Console
 
 from pydantic_ai import Agent, RunContext
 from pydantic_ai.capabilities import Capability
+from pydantic_ai.in_flight import InFlightRegistry
 from pydantic_ai.messages import (
     ModelMessage,
     ModelRequest,
@@ -143,6 +144,8 @@ class Parent:
     shell: SessionRuntime[None, str]
     web: WebPlugin
     tools: WorkspaceTools
+    ctx: RunContext[None]
+    """An orchestrator run's context for the session tools, with its in-flight registry."""
     blocked: anyio.Event
     """Set once the workspace model's `block` tool runs."""
     built: list[Path]
@@ -244,7 +247,8 @@ async def parent(
         await serving.wait()
         tools = WorkspaceTools(web.service)
         try:
-            yield Parent(shell=shell, web=web, tools=tools, blocked=blocked, built=built)
+            ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage(), _in_flight=InFlightRegistry([]))
+            yield Parent(shell=shell, web=web, tools=tools, ctx=ctx, blocked=blocked, built=built)
         finally:
             await tools.close()
             shell.send_input('/exit')
@@ -268,14 +272,14 @@ async def test_a_workspace_session_from_start_to_answer(tmp_path: Path, reposito
             f'{workspace}  local-worktree  clai-{workspace}  {path}\nKinds: local-worktree.'
         )
 
-        started = await tools.session_start(workspace, 'say hi')
+        started = await tools.session_start(made.ctx, workspace, 'say hi')
         conversation = (await tools.workspaces().get(workspace)).conversation
         assert started == (
             f'Workspace {workspace} runs session {conversation}, listed in the sidebar under its repository; '
             'the prompt is sent. Wait with `session_wait`.'
         )
         assert made.built == [path] and [session.id for session in made.sessions_in(path)] != []
-        waited = await tools.session_wait(workspace, timeout=10)
+        waited = await tools.session_wait(made.ctx, workspace, timeout=10)
         assert waited.startswith(f'Workspace {workspace} is idle; last turn: completed. Its final answer:\n')
         assert 'Hello from the workspace: say hi.' in waited and waited.endswith('… (1,034 more characters)')
 
@@ -291,8 +295,8 @@ async def test_a_workspace_session_from_start_to_answer(tmp_path: Path, reposito
         )
         assert (await tools.session_read(workspace, last=0)).endswith('Last 0 of 2 items:')
 
-        assert await tools.session_send(workspace, 'ask me') == 'Sent. Wait with `session_wait`.'
-        asking = await tools.session_wait(workspace, timeout=10)
+        assert await tools.session_send(made.ctx, workspace, 'ask me') == 'Sent. Wait with `session_wait`.'
+        asking = await tools.session_wait(made.ctx, workspace, timeout=10)
         [request] = (await tools.view(workspace)).questions
         assert asking == (
             f'Workspace {workspace} asks:\nQuestion request {request}:\n  - Colour: Which colour? Options: Red, Blue\n'
@@ -302,25 +306,53 @@ async def test_a_workspace_session_from_start_to_answer(tmp_path: Path, reposito
         assert await tools.session_answer(workspace, 'nope') == f"Workspace {workspace} has no open question 'nope'."
         answered = await tools.session_answer(workspace, request, [SessionAnswer(header='Colour', selected=['Blue'])])
         assert answered == 'Answered. Wait with `session_wait`.'
-        assert 'Done after the tool.' in await tools.session_wait(workspace, timeout=10)
+        assert 'Done after the tool.' in await tools.session_wait(made.ctx, workspace, timeout=10)
 
-        await tools.session_send(workspace, 'ask me again')
-        await tools.session_wait(workspace, timeout=10)
+        await tools.session_send(made.ctx, workspace, 'ask me again')
+        await tools.session_wait(made.ctx, workspace, timeout=10)
         [request] = (await tools.view(workspace)).questions
         await tools.session_answer(workspace, request, [SessionAnswer(header='Colour', custom='Teal')])
-        assert 'Done after the tool.' in await tools.session_wait(workspace, timeout=10)
+        assert 'Done after the tool.' in await tools.session_wait(made.ctx, workspace, timeout=10)
 
-        await tools.session_send(workspace, 'block')
+        await tools.session_send(made.ctx, workspace, 'block')
         await made.blocked.wait()
-        assert 'is still running' in await tools.session_wait(workspace, timeout=0.05)
+        assert 'is still running' in await tools.session_wait(made.ctx, workspace, timeout=0.05)
         assert 'a turn is running' in await tools.session_read(workspace)
         assert await tools.session_interrupt(workspace) == 'Interrupted.'
-        assert 'last turn: cancelled' in await tools.session_wait(workspace, timeout=10)
+        assert 'last turn: cancelled' in await tools.session_wait(made.ctx, workspace, timeout=10)
 
-        await tools.session_send(workspace, 'fail')
-        await tools.session_wait(workspace, timeout=10)
+        await tools.session_send(made.ctx, workspace, 'fail')
+        await tools.session_wait(made.ctx, workspace, timeout=10)
         assert 'Last turn: failed (' in await tools.session_read(workspace)
         assert made.built == [path], 'one session the whole time'
+
+
+async def test_a_runs_session_turns_are_its_in_flight_work(tmp_path: Path, repository: Path) -> None:
+    """The run tracks each session it drives as detached in-flight work until that session is idle."""
+    async with parent(tmp_path) as made:
+        tools, in_flight = made.tools, made.ctx.in_flight
+        first, second = await created(tools, repository), await created(tools, repository)
+        await tools.session_start(made.ctx, first, 'block')
+        await made.blocked.wait()
+        [turn] = in_flight.live(kind=tools_module.TURN_KIND)
+        assert (turn.name, turn.on_end) == (first, 'detach')
+        await tools.session_send(made.ctx, first, 'say hi')
+        assert in_flight.live(kind=tools_module.TURN_KIND) == (turn,), 'one per session, queued input included'
+
+        await tools.session_start(made.ctx, second, 'say hi')
+        waited = await tools.session_wait(made.ctx, second, timeout=10)
+        assert waited.startswith(f'Workspace {second} is idle;')
+        assert waited.endswith(f'\nStill running: workspaces {first}.')
+        assert in_flight.live(kind=tools_module.TURN_KIND) == (turn,)
+
+        await tools.session_interrupt(first)
+        assert 'Hello from the workspace: say hi.' in await tools.session_wait(made.ctx, first, timeout=10)
+        assert in_flight.live() == () and turn.state == 'succeeded', 'settled once idle, after the queued input'
+
+        await tools.session_send(made.ctx, first, 'block')
+        [blocked] = in_flight.live()
+        await tools.close()
+        assert blocked.state == 'cancelled', 'no longer tracked'
 
 
 def destroy_question(workspace: str) -> dict[str, object]:
@@ -482,7 +514,7 @@ async def test_problems_come_back_as_errors(tmp_path: Path, repository: Path, mo
         )
 
         # A session that closes ends the following; the next use opens it again, as it was saved.
-        await tools.session_start(workspace, 'block')
+        await tools.session_start(made.ctx, workspace, 'block')
         await made.blocked.wait()
         entered = anyio.Event()
         wait = SessionView.wait
@@ -497,7 +529,7 @@ async def test_problems_come_back_as_errors(tmp_path: Path, repository: Path, mo
             async with anyio.create_task_group() as group:
 
                 async def waiting() -> None:
-                    stopped.append(await tools.session_wait(workspace, timeout=10))
+                    stopped.append(await tools.session_wait(made.ctx, workspace, timeout=10))
 
                 group.start_soon(waiting)
                 await entered.wait()
@@ -509,7 +541,7 @@ async def test_problems_come_back_as_errors(tmp_path: Path, repository: Path, mo
         assert reread.startswith(f"Workspace {workspace}: idle; session 'block"), reread
         assert made.built == [path, path], 'opened again in its checkout'
         await tools.disconnect(workspace)
-        waited = await tools.session_wait(workspace, timeout=10)
+        waited = await tools.session_wait(made.ctx, workspace, timeout=10)
         assert waited.startswith(f'Workspace {workspace} is idle; last turn: no turn ran.')
 
         # Falling too far behind ends the following too; the next use follows it again from a snapshot.
@@ -536,8 +568,8 @@ async def test_the_pages_dialogs_are_not_a_sessions(tmp_path: Path, repository: 
     async with parent(tmp_path) as made:
         tools, service = made.tools, made.service
         workspace = await created(tools, repository)
-        await tools.session_start(workspace, 'hi')
-        await tools.session_wait(workspace, timeout=10)
+        await tools.session_start(made.ctx, workspace, 'hi')
+        await tools.session_wait(made.ctx, workspace, timeout=10)
         view = await tools.view(workspace)
         with service.hub.subscribe() as page:
             async with anyio.create_task_group() as group:
@@ -548,12 +580,14 @@ async def test_the_pages_dialogs_are_not_a_sessions(tmp_path: Path, repository: 
                 await tools.disconnect(workspace)
                 view = await tools.view(workspace)
                 assert view.dialogs == {}
-                assert (await tools.session_wait(workspace, timeout=1)).startswith(f'Workspace {workspace} is idle;')
+                assert (await tools.session_wait(made.ctx, workspace, timeout=1)).startswith(
+                    f'Workspace {workspace} is idle;'
+                )
                 with pytest.raises(LookupError, match='dialogs belong to the page'):
                     await view.client.answer_dialog(dialog.id, 'docs')
                 service.answer_dialog(dialog.id, None)
-        await tools.session_send(workspace, 'hi again')
-        assert 'hi again' in await tools.session_wait(workspace, timeout=10)
+        await tools.session_send(made.ctx, workspace, 'hi again')
+        assert 'hi again' in await tools.session_wait(made.ctx, workspace, timeout=10)
         assert view.dialogs == {}
 
         # A bare command that opens a menu in the page is no input for a session.
@@ -600,12 +634,12 @@ async def test_commands_are_not_forwarded(tmp_path: Path, repository: Path) -> N
         workspace = await created(made.tools, repository)
         refusal = 'Error: Send prompts only. A `/command`, such as `/workspaces destroy`'
         starting = tools_module.reported(made.tools.session_start)
-        assert (await starting(workspace, ' /workspaces destroy other')).startswith(refusal)
+        assert (await starting(made.ctx, workspace, ' /workspaces destroy other')).startswith(refusal)
         assert (await made.tools.workspaces().get(workspace)).conversation is None, 'nothing started'
-        await made.tools.session_start(workspace, 'hi')
+        await made.tools.session_start(made.ctx, workspace, 'hi')
         sending = tools_module.reported(made.tools.session_send)
-        assert (await sending(workspace, '/plugins add evil evil:Plugin')).startswith(refusal)
-        await made.tools.session_wait(workspace, timeout=10)
+        assert (await sending(made.ctx, workspace, '/plugins add evil evil:Plugin')).startswith(refusal)
+        await made.tools.session_wait(made.ctx, workspace, timeout=10)
 
 
 async def test_a_bug_in_a_tool_fails_the_turn() -> None:
@@ -746,7 +780,7 @@ async def test_falling_behind_mid_wait_is_no_close(
     async with parent(tmp_path) as made:
         tools = made.tools
         workspace = await created(tools, repository)
-        await tools.session_start(workspace, 'block')
+        await tools.session_start(made.ctx, workspace, 'block')
         await made.blocked.wait()
         entered = anyio.Event()
         wait = SessionView.wait
@@ -760,7 +794,7 @@ async def test_falling_behind_mid_wait_is_no_close(
         async with anyio.create_task_group() as group:
 
             async def waiting() -> None:
-                waited.append(await tools.session_wait(workspace, timeout=10))
+                waited.append(await tools.session_wait(made.ctx, workspace, timeout=10))
 
             group.start_soon(waiting)
             await entered.wait()
@@ -787,8 +821,8 @@ async def test_the_workspace_session_is_the_users_too(
     async with parent(tmp_path) as made:
         tools, service = made.tools, made.service
         workspace = await created(tools, repository)
-        await tools.session_start(workspace, 'say hi')
-        await tools.session_wait(workspace, timeout=10)
+        await tools.session_start(made.ctx, workspace, 'say hi')
+        await tools.session_wait(made.ctx, workspace, timeout=10)
         view = await tools.view(workspace)
         path = (await tools.workspaces().get(workspace)).path
         [session] = made.sessions_in(path)
@@ -813,8 +847,8 @@ async def test_the_workspace_session_is_the_users_too(
         assert (await tools.workspaces().get(workspace)).conversation == renewed, 'recorded as the page saw it'
         assert await tools.view(workspace) is view, 'still followed'
         assert await open_workspace(service, workspace) == renewed, 'the page opens it too'
-        await tools.session_send(workspace, 'again')
-        assert 'Hello from the workspace: again.' in await tools.session_wait(workspace, timeout=10)
+        await tools.session_send(made.ctx, workspace, 'again')
+        assert 'Hello from the workspace: again.' in await tools.session_wait(made.ctx, workspace, timeout=10)
         # Closed, it opens again in the conversation the user switched to, or in a fork of it: closed right after
         # its turn, before that turn's end was saved, it reads as still running elsewhere.
         await tools.disconnect(workspace)

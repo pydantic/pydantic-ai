@@ -8,6 +8,7 @@ other. Only the orchestrator's own agent gets these tools (`web.orchestrator`), 
 
 import asyncio
 import functools
+import math
 from collections import defaultdict
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
@@ -17,9 +18,10 @@ import anyio
 from pydantic import BaseModel, TypeAdapter, ValidationError
 
 from pydantic_ai import RunContext
+from pydantic_ai.in_flight import InFlightWork
 from pydantic_ai.messages import ModelMessage, ModelRequest, ModelRequestPart, ToolReturnPart
 from pydantic_ai_harness.ask_user import AskUserAnswer
-from pydantic_ai_pax.builtin_plugins.web.client import SessionView
+from pydantic_ai_pax.builtin_plugins.web.client import SessionView, WaitOutcome
 from pydantic_ai_pax.builtin_plugins.web.local_client import LocalClient, live_session
 from pydantic_ai_pax.builtin_plugins.web.protocol import Item, SessionsChanged
 from pydantic_ai_pax.builtin_plugins.web.workspaces import required_workspaces, workspace_session
@@ -34,6 +36,8 @@ CONNECT_TIMEOUT = 15.0
 MAX_WAIT = 3600.0
 ITEM_CHARS = 600
 ANSWER_CHARS = 4000
+TURN_KIND = 'pax_session_turn'
+"""The `ctx.in_flight` kind of a workspace session's work an orchestrator run started, settled once the session is idle."""
 
 
 class SessionAnswer(BaseModel):
@@ -139,6 +143,8 @@ class WorkspaceTools:
         self.links: dict[str, _Link] = {}
         self._locks: defaultdict[str, anyio.Lock] = defaultdict(anyio.Lock)
         """One per workspace, so tool calls the model makes at once follow its session once, not once each."""
+        self._turns: set[InFlightWork[None]] = set()
+        """The sessions' turns runs track, until they settle."""
 
     def workspaces(self) -> Workspaces:
         """The registry with the kinds the `workspaces` plugin is configured with; `RuntimeError` while it is off."""
@@ -182,9 +188,33 @@ class WorkspaceTools:
             await asyncio.gather(link.task, return_exceptions=True)
 
     async def close(self) -> None:
-        """Stop following every workspace's session."""
+        """Stop following every workspace's session, and tracking its turn."""
+        for work in list(self._turns):
+            work.cancel()
         for workspace_id in list(self.links):
             await self.disconnect(workspace_id)
+
+    def _track(self, ctx: RunContext[None], workspace_id: str) -> None:
+        """Track the workspace session's work in the run's `in_flight` as detached work, settled once the session is idle."""
+        registry = ctx.in_flight
+        if any(work.name == workspace_id for work in registry.live(kind=TURN_KIND)):
+            return
+        live_id = self.links[workspace_id].live_id
+
+        def untrack() -> None:
+            unsubscribe()
+            self._turns.discard(work)
+
+        def settle() -> None:
+            session = live_session(self.service, live_id)
+            if session is None or not session.busy:
+                untrack()
+                registry.settle(work)
+
+        work = registry.register(kind=TURN_KIND, name=workspace_id, id=f'{TURN_KIND}:{workspace_id}', cancel=untrack)
+        self._turns.add(work)
+        unsubscribe = self.service.live.subscribe(settle)
+        settle()
 
     def tools(self) -> list[Callable[..., Awaitable[str]]]:
         """Every tool, `reported`, for an agent."""
@@ -239,21 +269,23 @@ class WorkspaceTools:
         kept = 'removed' if destroyed.teardown == 'remove' else 'kept'
         return f'Destroyed workspace {destroyed.id}; its checkout at {destroyed.path} was {kept}, its branch kept.'
 
-    async def session_start(self, workspace: str, prompt: str) -> str:
+    async def session_start(self, ctx: RunContext[None], workspace: str, prompt: str) -> str:
         """Start a session in the workspace, unless it has one, and send it `prompt`; then `session_wait`."""
         _prompt_only(prompt)
         view = await self.view(workspace, start=True)
         await view.send(prompt)
+        self._track(ctx, workspace)
         assert view.session is not None, 'a followed view has its snapshot'
         return (
             f'Workspace {workspace} runs session {view.session.id}, listed in the sidebar under its repository; '
             'the prompt is sent. Wait with `session_wait`.'
         )
 
-    async def session_send(self, workspace: str, text: str) -> str:
+    async def session_send(self, ctx: RunContext[None], workspace: str, text: str) -> str:
         """Send another prompt to the workspace's session; it queues behind a running turn."""
         _prompt_only(text)
         await (await self.view(workspace)).send(text)
+        self._track(ctx, workspace)
         return 'Sent. Wait with `session_wait`.'
 
     async def session_read(self, workspace: str, last: int = 5) -> str:
@@ -275,10 +307,23 @@ class WorkspaceTools:
         lines += [summarize(item) for item in shown]
         return '\n'.join(lines)
 
-    async def session_wait(self, workspace: str, timeout: float = 300) -> str:
+    async def session_wait(self, ctx: RunContext[None], workspace: str, timeout: float = 300) -> str:
         """Wait up to `timeout` seconds until the turn ends or the session asks something; then its final answer."""
         view = await self.view(workspace)
-        outcome = await view.wait(timeout=min(max(timeout, 0), MAX_WAIT))
+        turns = ctx.in_flight.live(kind=TURN_KIND)
+        turn = next((work for work in turns if work.name == workspace), None)
+        outcome: WaitOutcome = 'timeout'
+        with anyio.move_on_after(min(max(timeout, 0), MAX_WAIT)):
+            waited = await view.wait(timeout=math.inf)
+            if waited == 'idle' and turn is not None:
+                await turn.wait()  # The session goes idle just after its page hears the turn end.
+            outcome = waited
+        running = [work.name for work in ctx.in_flight.live(kind=TURN_KIND) if work.name != workspace]
+        return await self._waited(workspace, view, outcome) + (
+            f'\nStill running: workspaces {", ".join(running)}.' if running else ''
+        )
+
+    async def _waited(self, workspace: str, view: SessionView, outcome: WaitOutcome) -> str:
         if outcome == 'asking':
             return f'Workspace {workspace} asks:\n{_asked(view)}\nAnswer with `session_answer`.'
         if outcome == 'timeout':
