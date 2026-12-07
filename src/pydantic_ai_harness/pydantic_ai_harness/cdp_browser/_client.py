@@ -337,26 +337,35 @@ def reset_site_state(profile: Path) -> None:
         prefs_files = [sub_profile / name for name in ('Preferences', 'Secure Preferences')]
         for path in (sub_profile, *prefs_files):
             refuse_link(path, profile)
-        for name in STARTUP_STATE:
-            for state in sub_profile.glob(f'{name}*'):
-                refuse_link(state.parent, profile)
-                if state.is_dir() and not state.is_symlink():
-                    shutil.rmtree(state)
-                else:
-                    state.unlink()
+        for state in [state for name in STARTUP_STATE for state in sub_profile.glob(f'{name}*')]:
+            refuse_link(state.parent, profile)
+            remove(state)
         for path in prefs_files:
-            try:
-                prefs: object = json.loads(path.read_text(encoding='utf-8'))
-            except FileNotFoundError:
-                continue
-            except ValueError:
-                raise RuntimeError(
-                    f'{path} is not valid JSON, so CDPBrowser cannot reset its site settings: remove it, or use '
-                    'another user_data_dir.'
-                ) from None
-            dropped = [dict_at(prefs, *keys[:-1]).pop(keys[-1], None) for keys in SITE_STATE]
-            if any(value is not None for value in dropped):
-                write_replacing(path, json.dumps(prefs))
+            reset_prefs(path)
+
+
+def remove(path: Path) -> None:
+    """Remove a file, link or directory tree."""
+    if path.is_dir() and not path.is_symlink():
+        shutil.rmtree(path)
+    else:
+        path.unlink()
+
+
+def reset_prefs(path: Path) -> None:
+    """Drop `SITE_STATE` from a preferences file, if there is one."""
+    try:
+        prefs: object = json.loads(path.read_text(encoding='utf-8'))
+    except FileNotFoundError:
+        return
+    except ValueError:
+        raise RuntimeError(
+            f'{path} is not valid JSON, so CDPBrowser cannot reset its site settings: remove it, or use another '
+            'user_data_dir.'
+        ) from None
+    dropped = [dict_at(prefs, *keys[:-1]).pop(keys[-1], None) for keys in SITE_STATE]
+    if any(value is not None for value in dropped):
+        write_replacing(path, json.dumps(prefs))
 
 
 def refuse_link(path: Path, profile: Path) -> None:
