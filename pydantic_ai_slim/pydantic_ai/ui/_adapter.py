@@ -21,7 +21,7 @@ from urllib.parse import urlparse
 from pydantic import BaseModel, ValidationError
 from typing_extensions import Self, TypeVar, assert_never
 
-from pydantic_ai import DeferredToolRequests, DeferredToolResults, _instructions
+from pydantic_ai import DeferredToolRequests, DeferredToolResults, _instructions, _utils
 from pydantic_ai.agent import AbstractAgent
 from pydantic_ai.agent.abstract import AgentMetadata
 from pydantic_ai.capabilities import AbstractCapability, ReinjectSystemPrompt
@@ -220,6 +220,11 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
     [`FileUrl`][pydantic_ai.messages.FileUrl] parts. This applies both to uploaded files in
     user content and to those nested in tool return parts.
 
+    The same goes for a `FileUrl` that names a file some model passes on for its provider to resolve
+    with the application's credentials rather than fetching publicly: Gemini Files API URLs in any
+    form, including a bare `files/<id>` name, Cloud Storage URLs on `storage.googleapis.com`, and
+    any URL without a scheme. Ordinary public `http(s)` URLs are kept.
+
     Like a non-HTTP `FileUrl`, an `UploadedFile` references an object that the model provider
     fetches using the server-side IAM role or service account, so a client that can supply
     arbitrary file references can read anything that identity can reach. Uploaded files should
@@ -353,6 +358,13 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
           provider fetches using the server-side IAM role, so it should only be accepted
           from trusted frontends. This applies both to uploaded files in user content and
           to those nested in tool return parts.
+        - [`FileUrl`][pydantic_ai.messages.FileUrl] parts that name a file some model passes on
+          for its provider to resolve with the application's credentials, unless
+          [`preserve_file_data`][pydantic_ai.ui.UIAdapter.preserve_file_data] is `True`, just like
+          an `UploadedFile`: Gemini Files API URLs in any form, including a bare `files/<id>` name,
+          Cloud Storage URLs on `storage.googleapis.com`, and any URL without a scheme. Ordinary
+          public `http(s)` URLs are kept. A non-HTTP scheme added to `allowed_file_url_schemes`
+          stays the application's opt-in for those references.
         - [`ToolCallPart`][pydantic_ai.messages.ToolCallPart] and
           [`NativeToolCallPart`][pydantic_ai.messages.NativeToolCallPart] entries at
           the end of the history that don't have a matching entry in
@@ -373,6 +385,7 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
         disallowed_url_schemes: set[str] = set()
         reset_force_download_values: set[ForceDownloadMode] = set()
         dropped_uploaded_file_providers: set[str] = set()
+        dropped_provider_file_urls: list[FileUrl] = []
         dangling_tool_call_names: list[str] = []
 
         sanitized: list[ModelMessage] = []
@@ -384,6 +397,7 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
                     disallowed_schemes=disallowed_url_schemes,
                     reset_force_download_values=reset_force_download_values,
                     dropped_uploaded_file_providers=dropped_uploaded_file_providers,
+                    dropped_provider_file_urls=dropped_provider_file_urls,
                 )
                 stripped_system_prompt = stripped_system_prompt or request_stripped_system_prompt
                 if new_request_parts:
@@ -396,6 +410,7 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
                     disallowed_schemes=disallowed_url_schemes,
                     reset_force_download_values=reset_force_download_values,
                     dropped_uploaded_file_providers=dropped_uploaded_file_providers,
+                    dropped_provider_file_urls=dropped_provider_file_urls,
                 )
                 if new_response_parts:
                     sanitized.append(replace(message, parts=new_response_parts))
@@ -452,6 +467,18 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
                 stacklevel=2,
             )
 
+        if dropped_provider_file_urls:
+            warnings.warn(
+                f'{len(dropped_provider_file_urls)} client-submitted file URL(s) naming a file the model provider '
+                f"resolves with the application's credentials, such as a Gemini Files API or Cloud Storage URL, or a "
+                f'URL without a scheme, were dropped because `preserve_file_data` is `False` (the default). Like an '
+                f'uploaded file, such a reference should only be accepted from trusted frontends. To keep them, set '
+                f'`preserve_file_data=True` on the adapter, or pass them on `message_history` directly to '
+                f'`Agent.run` instead.',
+                UserWarning,
+                stacklevel=2,
+            )
+
         if dangling_tool_call_names:
             warnings.warn(
                 f'Client-submitted history ended with unresolved tool call(s) '
@@ -474,6 +501,7 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
         disallowed_schemes: set[str],
         reset_force_download_values: set[ForceDownloadMode],
         dropped_uploaded_file_providers: set[str],
+        dropped_provider_file_urls: list[FileUrl],
     ) -> tuple[list[ModelRequestPart], bool]:
         """Sanitize the parts of a client-submitted [`ModelRequest`][pydantic_ai.messages.ModelRequest].
 
@@ -491,7 +519,11 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
                 continue
             if isinstance(part, UserPromptPart) and not isinstance(part.content, str):
                 filtered_content = self._filter_user_content(
-                    part.content, disallowed_schemes, reset_force_download_values, dropped_uploaded_file_providers
+                    part.content,
+                    disallowed_schemes,
+                    reset_force_download_values,
+                    dropped_uploaded_file_providers,
+                    dropped_provider_file_urls,
                 )
                 new_parts.append(replace(part, content=filtered_content))
             elif isinstance(part, BaseToolReturnPart) and part.tool_kind is None:
@@ -499,7 +531,11 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
                 # `TypedDict` with required fields, and stripping a `FileUrl`-bearing key
                 # during sanitization would leave it schema-invalid.
                 keep_content, sanitized_content = self._sanitize_tool_return_content(
-                    part.content, disallowed_schemes, reset_force_download_values, dropped_uploaded_file_providers
+                    part.content,
+                    disallowed_schemes,
+                    reset_force_download_values,
+                    dropped_uploaded_file_providers,
+                    dropped_provider_file_urls,
                 )
                 new_parts.append(
                     replace(
@@ -517,6 +553,7 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
         disallowed_schemes: set[str],
         reset_force_download_values: set[ForceDownloadMode],
         dropped_uploaded_file_providers: set[str],
+        dropped_provider_file_urls: list[FileUrl],
     ) -> list[UserContent]:
         """Sanitize client-submitted file references (file URLs and uploaded files) in user content.
 
@@ -533,9 +570,7 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
         filtered: list[UserContent] = []
         for item in content:
             if isinstance(item, FileUrl):
-                scheme = urlparse(item.url).scheme.lower()
-                if scheme and scheme not in self.allowed_file_url_schemes:
-                    disallowed_schemes.add(scheme)
+                if not self._keeps_file_url(item, disallowed_schemes, dropped_provider_file_urls):
                     continue
                 item = self._sanitize_file_url(item, reset_force_download_values)
             elif isinstance(item, UploadedFile) and not self.preserve_file_data:
@@ -543,6 +578,31 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
                 continue
             filtered.append(item)
         return filtered
+
+    def _keeps_file_url(
+        self,
+        item: FileUrl,
+        disallowed_schemes: set[str],
+        dropped_provider_file_urls: list[FileUrl],
+    ) -> bool:
+        """Whether a client-submitted [`FileUrl`][pydantic_ai.messages.FileUrl] may be kept.
+
+        One whose scheme isn't in [`allowed_file_url_schemes`][pydantic_ai.ui.UIAdapter.allowed_file_url_schemes] is
+        dropped and its scheme added to `disallowed_schemes`. Unless
+        [`preserve_file_data`][pydantic_ai.ui.UIAdapter.preserve_file_data] is set, one some model passes on for its
+        provider to resolve with the application's credentials, such as a Gemini Files API URL or a bare `files/<id>`
+        name, is dropped like an [`UploadedFile`][pydantic_ai.messages.UploadedFile] and added to
+        `dropped_provider_file_urls`. A non-HTTP scheme that `allowed_file_url_schemes` lists is the application's own
+        opt-in for those references, so it is kept.
+        """
+        scheme = urlparse(item.url).scheme.lower()
+        if scheme and scheme not in self.allowed_file_url_schemes:
+            disallowed_schemes.add(scheme)
+            return False
+        if not self.preserve_file_data and scheme in ('', 'http', 'https') and _utils.is_provider_file_url(item.url):
+            dropped_provider_file_urls.append(item)
+            return False
+        return True
 
     def _sanitize_file_url(
         self,
@@ -564,6 +624,7 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
         disallowed_schemes: set[str],
         reset_force_download_values: set[ForceDownloadMode],
         dropped_uploaded_file_providers: set[str],
+        dropped_provider_file_urls: list[FileUrl],
     ) -> tuple[bool, ToolReturnContent]:
         """Recursively sanitize file references (file URLs and uploaded files) nested in tool return content.
 
@@ -578,9 +639,7 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
         file providers encountered.
         """
         if isinstance(content, FileUrl):
-            scheme = urlparse(content.url).scheme.lower()
-            if scheme and scheme not in self.allowed_file_url_schemes:
-                disallowed_schemes.add(scheme)
+            if not self._keeps_file_url(content, disallowed_schemes, dropped_provider_file_urls):
                 return False, content
             return True, self._sanitize_file_url(content, reset_force_download_values)
         if isinstance(content, UploadedFile):
@@ -595,7 +654,11 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
             sanitized_mapping: dict[str, ToolReturnContent] = {}
             for key, value in mapping.items():
                 keep, sanitized_value = self._sanitize_tool_return_content(
-                    value, disallowed_schemes, reset_force_download_values, dropped_uploaded_file_providers
+                    value,
+                    disallowed_schemes,
+                    reset_force_download_values,
+                    dropped_uploaded_file_providers,
+                    dropped_provider_file_urls,
                 )
                 if keep:
                     sanitized_mapping[key] = sanitized_value
@@ -605,7 +668,11 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
             sanitized_sequence: list[ToolReturnContent] = []
             for item in sequence:
                 keep, sanitized_item = self._sanitize_tool_return_content(
-                    item, disallowed_schemes, reset_force_download_values, dropped_uploaded_file_providers
+                    item,
+                    disallowed_schemes,
+                    reset_force_download_values,
+                    dropped_uploaded_file_providers,
+                    dropped_provider_file_urls,
                 )
                 if keep:
                     sanitized_sequence.append(sanitized_item)
@@ -649,6 +716,7 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
         disallowed_schemes: set[str],
         reset_force_download_values: set[ForceDownloadMode],
         dropped_uploaded_file_providers: set[str],
+        dropped_provider_file_urls: list[FileUrl],
     ) -> list[ModelResponsePart]:
         """Sanitize the parts of a client-submitted [`ModelResponse`][pydantic_ai.messages.ModelResponse].
 
@@ -666,7 +734,11 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
                 # `TypedDict` with required fields, and stripping a `FileUrl`-bearing key
                 # during sanitization would leave it schema-invalid.
                 keep_content, sanitized_content = self._sanitize_tool_return_content(
-                    part.content, disallowed_schemes, reset_force_download_values, dropped_uploaded_file_providers
+                    part.content,
+                    disallowed_schemes,
+                    reset_force_download_values,
+                    dropped_uploaded_file_providers,
+                    dropped_provider_file_urls,
                 )
                 new_parts.append(
                     replace(
