@@ -86,6 +86,91 @@ class DurabilityEngineSpec:
     tool_config_key: str | None = None
     """Tool metadata key containing engine-specific durable configuration, if supported."""
 
+    cancellation_error_types: tuple[type[BaseException], ...] = ()
+    """Exceptions the engine aborts a run with when the durable container is cancelled, if not `asyncio.CancelledError`.
+
+    The run attaches its state to them as it does to an external `CancelledError`, so
+    [`RunCancelled.from_cancellation()`][pydantic_ai.exceptions.RunCancelled.from_cancellation] can recover it.
+    """
+
+    control_flow_error_types: tuple[type[BaseException], ...] = ()
+    """Exceptions an engine raises for control flow, such as suspending, that core must let through rather than treat as a failure.
+
+    For example, the error the capability's `durable_sleep` raises to suspend the durable container until its timer
+    fires, for an engine that waits by ending the container's current attempt and running it again once the wait is over,
+    replaying its journal up to the wait. When one of them ends a wait between polls of a model's server-side job, the
+    job is left running for the replayed run to continue, rather than cancelled as on another error.
+    """
+
+    nondeterminism_error_types: tuple[type[BaseException], ...] = ()
+    """Exceptions the engine raises in the durable container to fail a replay that diverged from its history.
+
+    Code that turns a tool's error into something the model sees, such as Code Mode's sandbox,
+    re-raises these instead, so they fail the run as they do for a direct tool call.
+    """
+
+    accepts_cancellation_token: bool = False
+    """Whether a run inside the durable container may take a [`CancellationToken`][pydantic_ai.CancellationToken].
+
+    A token is a same-process handle, and firing it out of band would cancel the run at a point the
+    engine didn't record, breaking replay. Opt in only when the container's code runs on a
+    deterministic event loop that the engine's own message handlers (e.g. a Temporal signal) also run
+    on, so a token created in the container and fired from such a handler cancels the run at the same
+    point on replay. That loop must also reject delivery from any other thread or loop: its
+    `call_soon_threadsafe()` must raise `NotImplementedError`, as Temporal's workflow loop does, so a
+    token fired out of band raises a [`UserError`][pydantic_ai.exceptions.UserError] instead of
+    cancelling the run at an unrecorded point. An ordinary asyncio loop doesn't qualify. Such a loop can't be
+    woken from another thread, so an engine that sets this also sets
+    [`thread_wakeable_loop`][pydantic_ai.durable_exec.DurabilityEngineSpec.thread_wakeable_loop] to `False`.
+    """
+
+    replays_orchestrator_code: bool = False
+    """Whether the engine replays durable-container code and needs each replay to take the recorded path.
+
+    This tells a capability that runs its own code in the durable container whether that code must not
+    branch on elapsed wall-clock time: a wall-clock limit that fires on one execution but not on its
+    replay would make them diverge. Temporal, Azure Durable Task, DBOS, Hatchet, AWS Lambda, Absurd,
+    and pgtask set it: each re-runs the container's code on recovery and matches its durable units to
+    the recorded ones by position, or for Absurd by name and occurrence count. Prefect keeps the
+    default because it caches task results by input rather than by position, and Render because a
+    retried run starts over with no recorded progress.
+    """
+
+    thread_wakeable_loop: bool = True
+    """Whether the event loop running durable-container code can be woken from another thread.
+
+    Set this to `False` when the container's loop doesn't run callbacks scheduled from other threads
+    with `call_soon_threadsafe()`, as with Temporal's workflow loop and the loop Azure Durable Task
+    orchestrators run on. This tells a capability whose async work completes on a thread of its own
+    whether to call that work through a blocking portal instead: a helper thread with an ordinary loop,
+    while the container's thread waits for each call. An engine that sets
+    [`accepts_cancellation_token`][pydantic_ai.durable_exec.DurabilityEngineSpec.accepts_cancellation_token]
+    has such a loop, so it sets this to `False`. This isn't checked: an engine spec written before this
+    field existed keeps its default of `True`.
+    """
+
+    bounds_blocking_orchestrator_code: bool = False
+    """Whether the engine stops durable-container code that blocks without yielding to its event loop.
+
+    Set this when the engine fails a durable container whose code holds the worker thread for too
+    long, so a runaway synchronous computation can't hold the worker forever. Temporal sets it: its
+    deadlock detector fails the workflow task when workflow code doesn't yield for 2 seconds. This
+    tells a capability that runs code in the durable container whether it can rely on the engine to
+    bound that code. It matters only where
+    [`replays_orchestrator_code`][pydantic_ai.durable_exec.DurabilityEngineSpec.replays_orchestrator_code]
+    is `True`, since only there must that code run without a wall-clock limit of its own.
+    """
+
+    _steps_identified_by_start_order: bool = False
+    """Private: whether the engine identifies each recorded unit by the order units start in, and a replay returns
+    recorded units without reproducing when they completed.
+
+    Work running alongside such a run, through [`ctx.in_flight`][pydantic_ai.tools.RunContext.in_flight], could then
+    start its units in a different order on recovery than the run's own, and read their recorded results, so
+    `ctx.in_flight` refuses it (#14500). Set on DBOS, AWS Lambda, Absurd and pgtask. The last three also suspend a
+    run by ending it, which would stop such work too (#14493).
+    """
+
     def __post_init__(self) -> None:
         errors: list[str] = []
         if not self.durable_unit_noun:

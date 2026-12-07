@@ -1,8 +1,8 @@
 """Keep the README honest about what ships.
 
 Every capability package must document itself with a `README.md` and be linked
-from the top-level `README.md`. A capability cannot land without showing up in
-the docs, so the "what's available today" tables cannot silently fall behind the
+from `src/pydantic_ai_harness/README.md`. A capability cannot land without showing up in
+the docs, so the capability tables cannot silently fall behind the
 code. This is the mechanical half of docs parity; the semantic half (does the
 prose match the code as written) is a review-time concern, not a unit test.
 """
@@ -13,6 +13,8 @@ import re
 from pathlib import Path
 
 import pytest
+
+from tests.docs_model_aliases import resolve_model_aliases
 
 _ROOT = Path(__file__).parents[2] / 'src' / 'pydantic_ai_harness'
 _PACKAGE = _ROOT / 'pydantic_ai_harness'
@@ -34,8 +36,9 @@ def _is_deprecation_shim(package: Path) -> bool:
 # Packages that are supporting infrastructure rather than capabilities, kept out of the README
 # capability tables per review. `media` exports the content-addressed stores Step Persistence
 # uses; its docs page and README are framed as Step Persistence supporting infrastructure, not
-# as a capability (https://github.com/pydantic/pydantic-ai-harness/issues/625).
-_NOT_A_CAPABILITY = frozenset({'media'})
+# as a capability (https://github.com/pydantic/pydantic-ai-harness/issues/625). `conversation_store` exports
+# backends of core's `ConversationStore`, documented the same way.
+_NOT_A_CAPABILITY = frozenset({'conversation_store', 'media'})
 
 
 def _capability_packages() -> list[Path]:
@@ -80,30 +83,34 @@ def test_capability_linked_from_top_readme(package: Path) -> None:
     # anywhere (prose or an unrelated URL would otherwise satisfy the check).
     linked = any(t.startswith(link_target) for t in _markdown_link_targets(top_readme))
     assert linked, (
-        f'{package.relative_to(_ROOT)} is not linked from the top-level README.md. '
-        f'Add a row for it (linking `{link_target}`) to the "What\'s available today" or "Roadmap" tables '
+        f'{package.relative_to(_ROOT)} is not linked from src/pydantic_ai_harness/README.md. '
+        f'Add a row for it (linking `{link_target}`) to the matching category table under "Capabilities" '
         'so the README stays in step with the code.'
     )
 
 
-# --- Unified-docs page checks (docs/*.md) -----------------------------------
+# --- Unified-docs page checks (docs/harness/*.md) ---------------------------
 #
-# The flat pages under `docs/` render on the unified site. These mechanical
+# The flat pages under `docs/harness/` render on the unified site. These mechanical
 # checks encode the capability-authoring rules agreed in the 2026-07-10 team
 # sync: purpose-first leads, a source link on every page, names that match the
 # capability, and no leftover "experimental" framing on graduated capabilities.
 # ACP is the one page that stays experimental.
 
 _DOCS_DIR = _ROOT / '../../docs/harness'
-# `media.md` documents Step Persistence's storage plumbing (see `_NOT_A_CAPABILITY` above),
-# `gh-aw.md` walks through the gh-aw engine definition under `gh-aw/`, and `durable-execution.md` is a
-# guide across capabilities, so the capability-page checks do not apply to them.
+# `media.md` and `conversation-store.md` document storage plumbing (see `_NOT_A_CAPABILITY` above),
+# `gh-aw.md` walks through the gh-aw engine definition under `gh-aw/`, and `integrations.md` is the overview of the
+# integration capabilities, so the capability-page checks do not apply
+# to them. `AGENTS.md` (and its `CLAUDE.md` link) holds the directory's agent instructions.
 _NON_CAPABILITY_PAGES = {
-    'clai2.md',
-    'durable-execution.md',
+    'AGENTS.md',
+    'CLAUDE.md',
+    'conversation-store.md',
+    'pax.md',
     'examples.md',
     'gh-aw.md',
     'index.md',
+    'integrations.md',
     'media.md',
     'mutation-testing.md',
 }
@@ -115,7 +122,17 @@ _EXPERIMENTAL_MARKERS = ('HarnessExperimentalWarning', 'removed in any release',
 # Lifecycle hook names must not lead a page -- mechanism goes below the purpose.
 _LEAD_HOOK_NAMES = ('before_model_request', 'after_model_request', 'before_tool_execute', 'after_tool_execute')
 # ClassName-style headings are a smell, except where the class name IS the name.
-_ALLOWED_CLASSNAME_HEADINGS = {'FileSystem', 'GitHub', 'Linear', 'LocalStack', 'Notion', 'PostHog', 'StackOne'}
+_ALLOWED_CLASSNAME_HEADINGS = {
+    'BoxLite',
+    'FileSystem',
+    'GitHub',
+    'Linear',
+    'LocalStack',
+    'Notion',
+    'OpenSandbox',
+    'PostHog',
+    'StackOne',
+}
 _FORBIDDEN_HEADINGS = {'overflow', 'authoring', 'overflow capability', 'compaction capabilities'}
 
 
@@ -132,45 +149,88 @@ _CAPABILITY_DOC_PAGES = _capability_doc_pages()
 _CAPABILITY_PAGE_META = {
     'advisor.md': ('advisor', 'Advisor'),
     'ask-user.md': ('ask_user', 'Ask User'),
+    'deny-unanswered.md': ('deny_unanswered', 'Deny Unanswered'),
     'aws-lambda.md': ('aws_lambda', 'AWS Lambda Durability'),
+    'absurd.md': ('absurd', 'Absurd Durability'),
+    'pgtask.md': ('pgtask', 'pgtask Durability'),
+    'azure-durable-task.md': ('azure_durable_task', 'Azure Durable Task'),
     'background-tools.md': ('background_tools', 'Background Tools'),
     'code-mode.md': ('code_mode', 'Code Mode'),
+    'ipython-code-mode.md': ('ipython_code_mode', 'IPython Code Mode'),
     'coder.md': ('coder', 'Coder'),
     'skills.md': ('skills', 'Skills'),
-    'filesystem.md': ('filesystem', 'FileSystem'),
+    'filesystem.md': ('file_system', 'FileSystem'),
     'shell.md': ('shell', 'Shell'),
+    'announce-working-directory.md': ('announce_working_directory', 'Announce Working Directory'),
+    'smart-search.md': ('smart_search', 'Smart Search'),
     'managed-prompt.md': ('logfire', 'Managed Prompt'),
     'memory.md': ('memory', 'Memory'),
+    'pixeltable.md': ('pixeltable', 'Pixeltable'),
     'modal-sandbox.md': ('modal_sandbox', 'Modal Sandbox'),
+    'docker-container.md': ('docker_container', 'Docker Container'),
+    'opensandbox-sandbox.md': ('opensandbox_sandbox', 'OpenSandbox'),
     'e2b-sandbox.md': ('e2b_sandbox', 'E2B Sandbox'),
+    'kubernetes-sandbox.md': ('kubernetes_sandbox', 'Kubernetes Sandbox'),
+    'render-sandbox.md': ('render_sandbox', 'Render Sandbox'),
     'sprites-sandbox.md': ('sprites_sandbox', 'Sprites Sandbox'),
+    'model-router.md': ('model_router', 'Model Router'),
+    'daytona-sandbox.md': ('daytona_sandbox', 'Daytona Sandbox'),
+    'boxd-sandbox.md': ('boxd_sandbox', 'boxd Sandbox'),
+    'smol-sandbox.md': ('smol_sandbox', 'Smol Sandbox'),
+    'boxlite-sandbox.md': ('boxlite_sandbox', 'BoxLite Sandbox'),
     'ssh-workspace.md': ('ssh_workspace', 'SSH Workspace'),
-    'bubblewrap-sandbox.md': ('bubblewrap_sandbox', 'Bubblewrap Sandbox'),
+    'bubblewrap-sandbox.md': ('bubblewrap_sandbox', 'Bubblewrapped Workspace'),
     'repo-context.md': ('repo_context', 'Repo Context'),
+    'report-stale-files.md': ('report_stale_files', 'Report Stale Files'),
     'repair-tool-arguments.md': ('repair_tool_arguments', 'Repair Tool Arguments'),
+    'convert-files.md': ('convert_files', 'Convert Files'),
+    'render-workflows.md': ('render', 'Render Workflows'),
     'researcher.md': ('researcher', 'Researcher'),
     'pydantic-ai-docs.md': ('pydantic_ai_docs', 'Pydantic AI Docs'),
     'exa-search.md': ('exa', 'Exa Search'),
     'playwright.md': ('playwright', 'Playwright Browser'),
+    'computer-use.md': ('computer_use', 'Computer Use'),
     'youdotcom.md': ('youdotcom', 'You.com'),
+    'keenable-search.md': ('keenable', 'Keenable Search'),
     'macroscope.md': ('macroscope', 'Macroscope'),
     'browser-use.md': ('browser_use', 'Browser Use'),
+    'cdp-browser.md': ('cdp_browser', 'CDP Browser'),
     'compaction.md': ('compaction', 'Compaction'),
     'tool-output-limits.md': ('tool_output_limits', 'Tool Output Limits'),
+    'tool-bridge.md': ('tool_bridge', 'Tool Bridge'),
+    'tool-call-judge.md': ('tool_call_judge', 'Tool Call Judge'),
+    'approval-reviewer.md': ('approval_reviewer', 'Approval Reviewer'),
+    'permissions.md': ('permissions', 'Permissions'),
     'warn-on-cache-busts.md': ('warn_on_cache_busts', 'Warn On Cache Busts'),
+    'label-cross-model-history.md': ('label_cross_model_history', 'Label Cross Model History'),
     'step-persistence.md': ('step_persistence', 'Step Persistence'),
     'conversation-search.md': ('conversation_search', 'Conversation Search'),
-    'subagents.md': ('subagents', 'Subagents'),
+    'work-log.md': ('work_log', 'Work Log'),
+    'announce-current-time.md': ('announce_current_time', 'Announce Current Time'),
+    'subagents.md': ('sub_agents', 'Subagents'),
+    'peers.md': ('peers', 'Peers'),
+    'timers.md': ('timers', 'Timers'),
     'dynamic-workflow.md': ('dynamic_workflow', 'Dynamic Workflow'),
     'planning.md': ('planning', 'Planning'),
+    'plan-mode.md': ('plan_mode', 'Plan Mode'),
     'system-reminders.md': ('system_reminders', 'System Reminders'),
+    'detect-loops.md': ('detect_loops', 'Detect Loops'),
+    'tool-budgets.md': ('tool_budgets', 'Tool Budgets'),
+    'report-remaining-budget.md': ('report_remaining_budget', 'Report Remaining Budget'),
+    'report-tool-errors.md': ('report_tool_errors', 'Report Tool Errors'),
     'trajectory-judge.md': ('trajectory_judge', 'Trajectory Judge'),
+    'refine-output.md': ('refine_output', 'Refine Output'),
+    'require-verification.md': ('require_verification', 'Require Verification'),
+    'wrap-up-at-limits.md': ('wrap_up_at_limits', 'Wrap Up At Limits'),
     'capability-creation.md': ('capability_creation', 'Runtime Capability Creation'),
+    'dynamic-output.md': ('dynamic_output', 'Dynamic Output'),
     'guardrails.md': ('guardrails', 'Input, Output & Tool Guardrails'),
+    'goal.md': ('goal', 'Goal'),
     'github.md': ('github', 'GitHub'),
     'google-workspace.md': ('google_workspace', 'Google Workspace'),
     'prompt-injection-defender.md': ('prompt_injection_defender', 'Prompt Injection Defender'),
-    'spend.md': ('spend', 'Spend'),
+    'artifact-scanning.md': ('artifact_scanning', 'Artifact Scanning'),
+    'spend.md': ('spend_limits', 'Spend'),
     'localstack.md': ('localstack', 'LocalStack'),
     'logfire-mcp.md': ('logfire_mcp', 'Logfire MCP'),
     'linear.md': ('linear', 'Linear'),
@@ -345,6 +405,18 @@ def test_graduated_doc_page_has_no_experimental_framing(page: Path) -> None:
     )
 
 
+_MERMAID_FENCE = re.compile(r'^```mermaid\n(.*?)^```', flags=re.DOTALL | re.MULTILINE)
+
+
+@pytest.mark.parametrize('page', _CAPABILITY_DOC_PAGES, ids=lambda p: p.name)
+def test_doc_page_diagrams_match_readme(page: Path) -> None:
+    module, _ = _CAPABILITY_PAGE_META[page.name]
+    readme = _PACKAGE / module / 'README.md'
+    assert _MERMAID_FENCE.findall(readme.read_text(encoding='utf-8')) == _MERMAID_FENCE.findall(
+        page.read_text(encoding='utf-8')
+    ), f'{page.name} and {readme.relative_to(_ROOT)} must carry the same Mermaid diagrams.'
+
+
 @pytest.mark.parametrize('package', _CAPABILITY_PACKAGES, ids=lambda p: str(p.relative_to(_ROOT)))
 def test_capability_readme_heading_matches_capability(package: Path) -> None:
     problem = _heading_problem(_h1((package / 'README.md').read_text(encoding='utf-8')))
@@ -362,9 +434,17 @@ def test_capability_readme_links_source(package: Path) -> None:
     )
 
 
+@pytest.mark.parametrize('package', _CAPABILITY_PACKAGES, ids=lambda p: str(p.relative_to(_ROOT)))
+def test_capability_readme_names_models_not_aliases(package: Path) -> None:
+    """GitHub and PyPI render READMEs as-is, so the docs site's `{{ provider:size }}` model aliases stay literal there."""
+    readme = (package / 'README.md').read_text(encoding='utf-8')
+    assert not re.findall(r'\{\{\s*[\w-]+:[\w.-]+\s*\}\}', readme)
+
+
 # The Coder blown-out example is repeated on four markdown surfaces (plus, parameterized,
-# in examples/coding_agent.py). They must stay byte-identical so no page drifts from what
-# `coder_agent` actually is; see agent_docs/docs-conventions.md.
+# in src/pydantic_ai_harness/examples/coding_agent.py). They must stay byte-identical so no
+# page drifts from what `coder_agent` actually is; see
+# src/pydantic_ai_harness/agent_docs/docs-conventions.md.
 _BLOWN_OUT_MARKER = '<!-- Keep this blown-out example in sync across'
 _BLOWN_OUT_SURFACES = (
     '../../docs/harness/coder.md',
@@ -375,7 +455,8 @@ _BLOWN_OUT_SURFACES = (
 
 
 def _blown_out_block(path: Path) -> str:
-    text = path.read_text(encoding='utf-8')
+    # Docs pages name models by alias; the READMEs, which GitHub renders, name the models themselves.
+    text = resolve_model_aliases(path.read_text(encoding='utf-8'))
     assert _BLOWN_OUT_MARKER in text, f'{path.relative_to(_ROOT)} lost its blown-out keep-in-sync marker'
     after = text.split(_BLOWN_OUT_MARKER, 1)[1]
     match = re.search(r'```python[^\n]*\n(.*?)```', after, flags=re.DOTALL)
@@ -407,3 +488,133 @@ def test_coder_entry_page_describes_current_tools(surface: str) -> None:
     assert 'allowlisted shell' not in introduction
     assert 'explorer sub-agent' not in introduction
     assert 'no default instructions' not in introduction
+
+
+# Removed MCP server classes: the per-transport `MCPServer*` classes and
+# `FastMCPToolset` were replaced by `pydantic_ai.mcp.MCPToolset` (the MCP row in
+# docs/migration.md). Harness docs pages and capability READMEs must reference the
+# current API; the migration table's V1 column is the one place that keeps the
+# old names, as the historical mapping. `MCPServerTool` and
+# `TemporalMCPServer` contain `MCPServer` but are current symbols, so only the
+# exact removed names are matched here.
+_REMOVED_MCP_SYMBOLS = (
+    'MCPServerStdio',
+    'MCPServerSSE',
+    'MCPServerStreamableHTTP',
+    'MCPServerHTTP',
+    'FastMCPToolset',
+)
+# docs/migration.md keeps the old names in the migration table's V1 column.
+_REMOVED_MCP_SYMBOL_ALLOWLIST = frozenset({_ROOT / '../../docs/migration.md'})
+
+
+def test_harness_docs_reference_no_removed_mcp_server_classes() -> None:
+    repo_root = _ROOT.parent.parent
+    scanned = sorted(_DOCS_DIR.glob('*.md'))
+    scanned += [package / 'README.md' for package in _CAPABILITY_PACKAGES]
+    scanned += sorted(_REMOVED_MCP_SYMBOL_ALLOWLIST)
+    offenders: list[str] = []
+    for path in scanned:
+        if path in _REMOVED_MCP_SYMBOL_ALLOWLIST:
+            continue
+        text = path.read_text(encoding='utf-8')
+        offenders += [
+            f'{path.relative_to(repo_root)} references {symbol}' for symbol in _REMOVED_MCP_SYMBOLS if symbol in text
+        ]
+    assert not offenders, (
+        'Removed MCP classes reappeared in harness docs; reference `pydantic_ai.mcp.MCPToolset` instead '
+        '(docs/migration.md keeps the old names as the historical mapping):\n' + '\n'.join(offenders)
+    )
+
+
+_PROBLEM_TO_CAPABILITY_HEADING = '## From problem to capability'
+# Both surfaces of the one capability index carry the problem-first table.
+_PROBLEM_TO_CAPABILITY_SURFACES = ('../../docs/harness/index.md', 'README.md')
+# (a phrase identifying one curated `## From problem to capability` row,
+# the phrase in the packaged skill's Task Routing Table that routes the same need)
+_PROBLEM_TO_SKILL_ROUTE = (
+    ('retried or blocked', 'Add guardrails'),
+    ('flooding the context window', 'limit large tool outputs'),
+    ('specific directory', 'work in a specific directory'),
+    ('spend ceiling', 'spend limits'),
+    ('without making progress', 'loop detection'),
+    ('malformed JSON', 'repair malformed tool arguments'),
+    ('the whole run ends', 'report tool exceptions to the model'),
+)
+
+
+def _section(surface: str, heading: str) -> str:
+    """The text of the section under `heading` on one surface, up to the next `##` heading."""
+    text = (_ROOT / surface).read_text(encoding='utf-8')
+    return text.split(f'\n{heading}\n', 1)[1].split('\n## ', 1)[0]
+
+
+def _section_table_rows(surface: str, heading: str) -> list[str]:
+    """The table rows, header included, of the section under `heading` on one surface."""
+    return [line for line in _section(surface, heading).splitlines() if line.startswith('| ')]
+
+
+def _without_link_targets(rows: list[str]) -> list[str]:
+    return [re.sub(r'\]\([^)\s]+\)', ']', row) for row in rows]
+
+
+def _problem_to_capability_rows(surface: str) -> list[str]:
+    """The data rows of the curated problem-first table on one capability index surface."""
+    lines = _section_table_rows(surface, _PROBLEM_TO_CAPABILITY_HEADING)
+    return [line for line in lines if not line.startswith('| If your problem')]
+
+
+@pytest.mark.parametrize('surface', _PROBLEM_TO_CAPABILITY_SURFACES)
+def test_problem_to_capability_links_resolve(surface: str) -> None:
+    """Every relative link in the problem-first table resolves on disk."""
+    targets = _markdown_link_targets('\n'.join(_problem_to_capability_rows(surface)))
+    assert targets, f'{surface} problem-to-capability table has no links'
+    relative = [target.split('#', 1)[0] for target in targets if not target.startswith('https://')]
+    unresolvable = [target for target in relative if not ((_ROOT / surface).parent / target).exists()]
+    assert not unresolvable, f'{surface} problem-to-capability table links to missing paths: {unresolvable}'
+
+
+def test_problem_to_capability_rows_match_across_surfaces() -> None:
+    """The README and the docs index carry the same problem-first rows; only link targets differ."""
+    docs, readme = (_without_link_targets(_problem_to_capability_rows(s)) for s in _PROBLEM_TO_CAPABILITY_SURFACES)
+    assert readme == docs
+
+
+_PACKAGES_HEADING = '## Pydantic AI, the harness SDK, `Coder`, and Pax'
+_PACKAGES_SURFACES = ('../../docs/harness/index.md', 'README.md', '../pydantic_ai_pax/README.md')
+
+
+@pytest.mark.parametrize('surface', _PACKAGES_SURFACES[1:])
+def test_package_comparison_matches_across_surfaces(surface: str) -> None:
+    """The Harness docs index and the Harness and Pax READMEs draw the same four-way distinction."""
+    canonical = _without_link_targets(_section_table_rows(_PACKAGES_SURFACES[0], _PACKAGES_HEADING))
+    assert [row.split(' | ', 1)[0] for row in canonical[1:]] == [
+        '| [Pydantic AI] (`pydantic-ai`)',
+        '| [Pydantic AI Harness] (`pydantic-ai-harness`)',
+        '| [`Coder`]',
+        '| [Pax] (`pydantic-ai-pax`)',
+    ]
+    assert _without_link_targets(_section_table_rows(surface, _PACKAGES_HEADING)) == canonical
+
+
+_VERSION_POLICY_HEADING = '## Version policy'
+
+
+def test_version_policy_matches_across_surfaces() -> None:
+    """The README and the docs index state the same version policy, including what stays stable after 1.0."""
+    docs, readme = (
+        _without_link_targets(_section(surface, _VERSION_POLICY_HEADING).splitlines())
+        for surface in ('../../docs/harness/index.md', 'README.md')
+    )
+    assert readme == docs
+    assert '### After 1.0' in docs
+
+
+def test_packaged_skill_routes_problem_index_needs() -> None:
+    """Each curated problem in the docs index is routed by the packaged skill's Task Routing Table."""
+    skill = (_PACKAGE / '.agents' / 'skills' / 'pydantic-ai-harness' / 'SKILL.md').read_text(encoding='utf-8')
+    routing = skill.split('## Task Routing Table', 1)[1].split('\n## ', 1)[0]
+    rows = '\n'.join(_problem_to_capability_rows(_PROBLEM_TO_CAPABILITY_SURFACES[0]))
+    for index_phrase, route_phrase in _PROBLEM_TO_SKILL_ROUTE:
+        assert index_phrase in rows, f'problem-to-capability table lost the row matching "{index_phrase}"'
+        assert route_phrase in routing, f'packaged skill no longer routes "{route_phrase}"'

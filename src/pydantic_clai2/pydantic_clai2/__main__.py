@@ -1,44 +1,19 @@
-"""Import-light entry point: animate before loading the agent/UI dependencies."""
+"""`clai2` and `pydantic-clai2`: the deprecated names of `pax`."""
 
-import json
-import os
-import sqlite3
 import sys
-import warnings
-from pathlib import Path
 
-from .splash import Splash
+from pydantic_ai_pax.__main__ import main as pax_main
+
+DEPRECATION = (
+    '`clai2` is now `pax`: install it with `uv tool install pydantic-ai-pax`. '
+    'The `clai2` and `pydantic-clai2` commands will be removed in a future release.'
+)
 
 
 def main() -> None:
-    """Cover heavyweight startup imports with the CLAI splash."""
-    os.environ['PYDANTIC_AI_NO_BANNER'] = '1'
-    enabled = len(sys.argv) == 1 and not os.getenv('CLAI_NO_SPLASH')
-    database = Path(os.getenv('XDG_CONFIG_HOME', str(Path.home() / '.config'))) / 'pydantic-clai2/config.db'
-    if enabled and database.exists():
-        try:
-            connection = sqlite3.connect(f'{database.as_uri()}?mode=ro', uri=True)
-            try:
-                row = connection.execute("SELECT value_json FROM settings WHERE key = 'display.splash'").fetchone()
-                enabled = row is None or json.loads(row[0]) is True
-            finally:
-                connection.close()
-        except (sqlite3.Error, ValueError):
-            enabled = False
-    splash = Splash(enabled=bool(enabled))
-    splash.start()
-    try:
-        from ._cli import run
-
-        with warnings.catch_warnings():
-            if not sys.warnoptions:
-                # Library `UserWarning`s are advice for the developer who wired the agent, not the person
-                # at the prompt, and stderr output tears through the live display. `-W` or
-                # `PYTHONWARNINGS` restores them.
-                warnings.simplefilter('ignore', UserWarning)
-            run(splash=splash)
-    finally:
-        splash.stop()
+    """Run `pax` after pointing at its new name on stderr."""
+    print(DEPRECATION, file=sys.stderr)
+    pax_main()
 
 
 if __name__ == '__main__':

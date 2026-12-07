@@ -3,8 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-
-from typing_extensions import Never
+from typing import Never
 
 from .protocol import WorkspaceCommand, WorkspaceReadOnlyError
 from .workspace import WrapperWorkspace
@@ -44,5 +43,6 @@ class ReadOnlyWorkspace(WrapperWorkspace):
         shell: bool = False,
         env: Mapping[str, str] | None = None,
         timeout: float | None = None,
+        cwd: str | None = None,
     ) -> Never:
         raise WorkspaceReadOnlyError(_READ_ONLY_REASON)

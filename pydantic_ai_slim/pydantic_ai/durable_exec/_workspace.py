@@ -16,12 +16,11 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Literal, TypeAlias, cast
+from typing import TYPE_CHECKING, Any, Literal, Never, TypeAlias, assert_never, cast
 
 import anyio
 from pydantic import ConfigDict
 from pydantic.dataclasses import dataclass as pydantic_dataclass
-from typing_extensions import Never, assert_never
 
 from pydantic_ai._run_context import get_current_run_context
 from pydantic_ai.capabilities.abstract import AbstractCapability, CapabilityOrdering, WrapRunHandler, select_workspace
@@ -43,11 +42,12 @@ from pydantic_ai.workspaces import (
     WrapperWorkspace,
 )
 
+from .._run_context import in_durable_unit
 from ._operation import CacheIdentity, CapabilityOperationId
-from ._operation_backend import in_durable_unit
 
 if TYPE_CHECKING:
     from ._base import BaseDurabilityCapability
+    from ._spec import DurabilityEngineSpec
 
 __all__ = ('DurableWorkspace',)
 
@@ -106,6 +106,7 @@ class WorkspaceCall:
     shell: bool = False
     env: dict[str, str] | None = None
     timeout: float | None = None
+    cwd: str | None = None
 
     async def execute(self, workspace: Workspace) -> WorkspaceCallResult:
         match self.method:
@@ -122,7 +123,9 @@ class WorkspaceCall:
                 return WorkspaceCallResult(text=working_dir, ref=workspace.ref)
             case 'run':
                 return WorkspaceCallResult(
-                    command=await workspace.run(self.command, shell=self.shell, env=self.env, timeout=self.timeout)
+                    command=await workspace.run(
+                        self.command, shell=self.shell, env=self.env, timeout=self.timeout, cwd=self.cwd
+                    )
                 )
             case 'read_bytes':
                 return WorkspaceCallResult(data=await workspace.read_bytes(self.path))
@@ -157,7 +160,9 @@ class WorkspaceCallParams:
 
 class WorkspaceCallCacheIdentity(CacheIdentity[WorkspaceCallParams]):
     def project(self, params: WorkspaceCallParams) -> tuple[object, ...]:
-        return (params.call, params.ref)
+        # Keep run_id last: PrefectOperationBackend reads the tail for its per-run counter.
+        # _bind_workspace_operation binds this projection with the WORKSPACE_OPERATION_ID singleton.
+        return (params.call, params.ref, params.run_context.run_id)
 
 
 _EXPECTED_ERRORS: tuple[type[Exception], ...] = (
@@ -297,11 +302,12 @@ class DurableWorkspace(WrapperWorkspace):
         shell: bool = False,
         env: Mapping[str, str] | None = None,
         timeout: float | None = None,
+        cwd: str | None = None,
     ) -> CommandResult:
         if not self._in_container():
-            return await self.wrapped.run(command, shell=shell, env=env, timeout=timeout)
+            return await self.wrapped.run(command, shell=shell, env=env, timeout=timeout, cwd=cwd)
         call = WorkspaceCall(
-            method='run', command=command, shell=shell, env=dict(env) if env else None, timeout=timeout
+            method='run', command=command, shell=shell, env=dict(env) if env else None, timeout=timeout, cwd=cwd
         )
         result = (await self._call(call)).command
         assert result is not None
@@ -418,18 +424,25 @@ class WorkspaceEnsurer(AbstractCapability[AgentDepsT]):
 
 
 class RejectWorkspaceInContainer(AbstractCapability[AgentDepsT]):
-    """Refuse a workspace inside the container for the deprecated wrapper agents, which cannot make it durable."""
+    """Refuse a workspace inside the container for the deprecated wrapper agents, which cannot make it durable.
+
+    Added to every run inside the container, it also gives the run its engine's spec, so the run refuses a
+    capability that can't run durably as it does under the durability capability.
+    """
 
     _safe_at_runtime = True
 
-    def __init__(self, *, engine: str, container_noun: str, capability: str) -> None:
-        self._engine = engine
-        self._container_noun = container_noun
+    def __init__(self, *, spec: DurabilityEngineSpec, capability: str) -> None:
+        self._spec = spec
         self._capability = capability
 
+    def _durable_container_spec(self) -> DurabilityEngineSpec:
+        return self._spec
+
     def _prepare_workspace(self, ctx: RunContext[AgentDepsT], workspace: Workspace, *, explicit: bool) -> Workspace:
+        spec = self._spec
         raise UserError(
-            f'Workspaces are not supported inside a {self._engine} {self._container_noun} through the deprecated '
+            f'Workspaces are not supported inside a {spec.engine_name} {spec.durable_container_noun} through the deprecated '
             f'wrapper agent. Use `Agent(..., capabilities=[{self._capability}()])`, which runs every workspace '
             f'operation as a durable unit, and attach the workspace through a capability such as `LocalWorkspace`.'
         )

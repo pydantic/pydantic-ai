@@ -4,6 +4,8 @@ description: "Unit test Pydantic AI agents with pytest by swapping in TestModel 
 
 # Unit testing
 
+Before you deploy an agent, and on every change after, unit tests check your own code around the model: tools, dependencies, output validation and failure handling, with no model requests and the same result every run. They don't tell you whether the model's answers are good; that is what [evals](evals.md) are for.
+
 Writing unit tests for Pydantic AI code is just like unit tests for any other Python code.
 
 Because for the most part they're nothing new, we have pretty well established tools and patterns for writing and running these kinds of tests.
@@ -28,6 +30,7 @@ The simplest and fastest way to exercise most of your application code is using 
     There's no ML or AI in `TestModel`, it's just plain old procedural Python code that tries to generate data that satisfies the JSON schema of a tool.
 
     The resulting data won't look pretty or relevant, but it should pass Pydantic's validation in most cases.
+    It doesn't generate strings that match a `pattern`, or values that avoid what a `not` rejects, so such a field can get a value its schema rejects. A string `format` it doesn't know gets an ordinary string.
     If you want something more sophisticated, use [`FunctionModel`][pydantic_ai.models.function.FunctionModel] and write your own data generation logic.
 
 !!! note "Testing agents with native tools"
@@ -48,7 +51,7 @@ from fake_database import DatabaseConn  # (1)!
 from weather_service import WeatherService  # (2)!
 
 weather_agent = Agent(
-    'openai:gpt-5.2',
+    '{{ openai:medium }}',
     deps_type=WeatherService,
     instructions='Providing a weather forecast at the locations the user provides.',
 )
@@ -92,7 +95,7 @@ Here we have a function that takes a list of `#!python (user_prompt, user_id)` t
 Here's how we would write tests using [`TestModel`][pydantic_ai.models.test.TestModel]:
 
 ```python {title="test_weather_app.py" call_name="test_forecast" requires="weather_app.py" typecheck="skip - dirty-equals matchers stand in for timestamps and IDs"}
-from datetime import timezone
+from datetime import UTC
 import pytest
 
 from dirty_equals import IsNow, IsStr
@@ -131,11 +134,11 @@ async def test_forecast():
             parts=[
                 UserPromptPart(
                     content='What will the weather be like in London on 2024-11-28?',
-                    timestamp=IsNow(tz=timezone.utc),  # (7)!
+                    timestamp=IsNow(tz=UTC),  # (7)!
                 ),
             ],
             instructions='Providing a weather forecast at the locations the user provides.',
-            timestamp=IsNow(tz=timezone.utc),
+            timestamp=IsNow(tz=UTC),
             run_id=IsStr(),
             conversation_id=IsStr(),
         ),
@@ -155,7 +158,8 @@ async def test_forecast():
                 output_tokens=7,
             ),
             model_name='test',
-            timestamp=IsNow(tz=timezone.utc),
+            model_id='test:test',
+            timestamp=IsNow(tz=UTC),
             provider_name='test',
             run_id=IsStr(),
             conversation_id=IsStr(),
@@ -166,11 +170,11 @@ async def test_forecast():
                     tool_name='weather_forecast',
                     content='Sunny with a chance of rain',
                     tool_call_id=IsStr(),
-                    timestamp=IsNow(tz=timezone.utc),
+                    timestamp=IsNow(tz=UTC),
                 ),
             ],
             instructions='Providing a weather forecast at the locations the user provides.',
-            timestamp=IsNow(tz=timezone.utc),
+            timestamp=IsNow(tz=UTC),
             run_id=IsStr(),
             conversation_id=IsStr(),
         ),
@@ -185,7 +189,8 @@ async def test_forecast():
                 output_tokens=16,
             ),
             model_name='test',
-            timestamp=IsNow(tz=timezone.utc),
+            model_id='test:test',
+            timestamp=IsNow(tz=UTC),
             provider_name='test',
             run_id=IsStr(),
             conversation_id=IsStr(),
@@ -267,6 +272,27 @@ async def test_forecast_future():
 3. We use [`FunctionModel`][pydantic_ai.models.function.FunctionModel] to replace the agent's model with our custom function.
 
 If your replacement model needs to carry state between requests, `FunctionModel` also accepts a callable instance with an `async def __call__` in place of a function; see the [`FunctionModel` API docs](api/models/function.md) for an example.
+
+A `FunctionModel` built with only a `function` answers only non-streamed requests. A run streams every model request whenever something consumes its events, even when you call `agent.run()` or `agent.run_sync()`: an event listener registered with [`@agent.on_event`](hooks.md#listening-without-a-hooks-capability), an `event_stream_handler`, or a capability that listens through [`on_event`][pydantic_ai.capabilities.AbstractCapability.on_event] or [`wrap_run_event_stream`][pydantic_ai.capabilities.AbstractCapability.wrap_run_event_stream], such as the harness's [`Coder`](harness/coder.md) and [`RepoContext`](harness/repo-context.md). So do runs started with `agent.run_stream()`, `agent.run_stream_sync()` or `agent.run_stream_events()`, and `agent.iter()` runs whose nodes you stream. To test those, pass a [`stream_function`][pydantic_ai.models.function.StreamFunctionDef] too, or instead: an async generator taking the same arguments that yields text as a `str`, and tool calls as a [`DeltaToolCalls`][pydantic_ai.models.function.DeltaToolCalls] dict.
+
+### Testing batch processing
+
+`TestModel` and `FunctionModel` implement the [batch API](batch.md) in memory: a batch's requests run as soon as it's created, and it ends straight away. To test an agent that uses [`BatchModelRequests`][pydantic_ai.capabilities.BatchModelRequests], replace its model with one of them, and set short intervals so the test doesn't wait:
+
+```python {title="test_batch_agent.py" call_name="test_batch_agent"}
+from datetime import timedelta
+
+from pydantic_ai import Agent
+from pydantic_ai.capabilities import BatchModelRequests
+from pydantic_ai.models.test import TestModel
+
+
+async def test_batch_agent():
+    batching = BatchModelRequests(max_wait=timedelta(milliseconds=1), poll_interval=timedelta(milliseconds=1))
+    agent = Agent(TestModel(custom_output_text='Paris'), capabilities=[batching])
+    result = await agent.run('What is the capital of France?')
+    assert result.output == 'Paris'
+```
 
 ### Overriding model via pytest fixtures
 

@@ -62,18 +62,22 @@ def test_coder_explains_sandbox_creation_timing() -> None:
         'docs/harness/index.md',
     ):
         text = (_ROOT / path).read_text(encoding='utf-8')
-        assert 'Coder(repo_context=False)' in text
-        assert 'sandbox' in text.lower()
+        assert "creates the sandbox before the model's first request" in text
 
 
-def test_durable_guidance_lives_on_one_page() -> None:
-    durable = (_ROOT / 'docs/harness/durable-execution.md').read_text()
-    assert 'FileChangeRequestEvent' in durable
-    assert '.pydantic-ai-harness/shell/run-state/' in durable
-    for name in ('coder', 'filesystem', 'shell'):
+def test_durable_guidance_lives_in_the_workspace_guide() -> None:
+    guide = (_ROOT / 'docs/workspace.md').read_text()
+    assert 'FileChangeRequestedEvent' in guide
+    assert '.pydantic-ai-harness/shell/run-state/' in guide
+    temporal = (_ROOT / 'docs/durable_execution/temporal.md').read_text()
+    assert 'agent_folders=None' in temporal and 'start_to_close_timeout=timedelta(minutes=30)' in temporal
+    for name, module in (('coder', 'coder'), ('filesystem', 'file_system'), ('shell', 'shell')):
         for page, link in (
-            (f'docs/harness/{name}.md', '(durable-execution.md)'),
-            (f'src/pydantic_ai_harness/pydantic_ai_harness/{name}/README.md', '/harness/durable-execution/)'),
+            (f'docs/harness/{name}.md', '(../workspace.md#durable-execution)'),
+            (
+                f'src/pydantic_ai_harness/pydantic_ai_harness/{module}/README.md',
+                '/core-concepts/workspace/#durable-execution)',
+            ),
         ):
             text = (_ROOT / page).read_text()
             section = text.split('## Durable execution\n', 1)[1].split('\n## ', 1)[0]
@@ -83,8 +87,8 @@ def test_durable_guidance_lives_on_one_page() -> None:
 
 
 def test_remote_search_and_shell_output_guidance() -> None:
-    for name in ('coder', 'filesystem'):
-        for page in (f'docs/harness/{name}.md', f'src/pydantic_ai_harness/pydantic_ai_harness/{name}/README.md'):
+    for name, module in (('coder', 'coder'), ('filesystem', 'file_system')):
+        for page in (f'docs/harness/{name}.md', f'src/pydantic_ai_harness/pydantic_ai_harness/{module}/README.md'):
             text = (_ROOT / page).read_text()
             assert 'cat' in text and 'rg' in text and 'filesystem-only' in text
     for page in ('docs/harness/shell.md', 'src/pydantic_ai_harness/pydantic_ai_harness/shell/README.md'):
@@ -203,7 +207,7 @@ def _undefined_names(example: CodeExample) -> list[str]:
             '--select',
             'F821',
             '--target-version',
-            'py310',
+            'py311',
             '--output-format',
             'concise',
             '-',

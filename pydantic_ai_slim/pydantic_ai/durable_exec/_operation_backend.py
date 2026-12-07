@@ -1,16 +1,17 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from collections.abc import Awaitable, Callable, Generator, Sequence
-from contextlib import contextmanager
-from contextvars import ContextVar
+from collections.abc import Awaitable, Callable, Sequence
 from typing import Generic, Literal, Protocol, TypeVar, cast
 
+# Re-exported from here, where `durable_exec` has always exposed them.
+from .._run_context import durable_unit_scope as durable_unit_scope, in_durable_unit as in_durable_unit
 from ._operation import (
     DurableOperation,
     DurableOperationConfig,
     DurableOperationId,
     OperationConfigRole,
+    ParameterTransports,
     resolve_tool_operation_config,
 )
 from ._operation_names import DurableOperationNamer, JournalOperationNamer
@@ -23,28 +24,14 @@ ParamsT_bound = TypeVar('ParamsT_bound')
 WireT_bound = TypeVar('WireT_bound')
 ResultT_bound = TypeVar('ResultT_bound')
 
-_IN_DURABLE_UNIT: ContextVar[bool] = ContextVar('pydantic_ai.durable_exec.in_durable_unit', default=False)
-
-
-def in_durable_unit() -> bool:
-    """Whether the current task is running a durable unit's body, set by `CallableOperationBackend`.
-
-    In-process engines need it where their own container check stays true inside a unit (Prefect's
-    `FlowRunContext` is set inside a task), so a `DurableWorkspace` call from a tool goes direct.
-    """
-    return _IN_DURABLE_UNIT.get()
-
-
-@contextmanager
-def durable_unit_scope() -> Generator[None]:
-    token = _IN_DURABLE_UNIT.set(True)
-    try:
-        yield
-    finally:
-        _IN_DURABLE_UNIT.reset(token)
-
 
 class BoundDurableOperation(Generic[ParamsT_bound, WireT_bound, ResultT_bound], Protocol):
+    """The caller a backend returns for one bound [`DurableOperation`][pydantic_ai.durable_exec.DurableOperation].
+
+    Calling it runs the operation in a durable unit when the run is inside the engine's durable
+    container, passing per-call `config` (such as a per-tool override) when there is one.
+    """
+
     @property
     @abstractmethod
     def operation(self) -> DurableOperation[ParamsT_bound, WireT_bound, ResultT_bound]: ...
@@ -64,6 +51,9 @@ class DurableOperationBackend(ABC, Generic[ConfigT]):
     [durable backend guide](https://pydantic.dev/docs/ai/capabilities/durable_execution/backends/).
     """
 
+    parameter_transports: ParameterTransports = ParameterTransports()
+    """How each operation's parameters cross into a durable unit; unchanged unless the engine overrides it."""
+
     @abstractmethod
     def bind(
         self, operation: DurableOperation[ParamsT, WireT, ResultT]
@@ -80,6 +70,16 @@ class DurableOperationBackend(ABC, Generic[ConfigT]):
 
     @abstractmethod
     def registrations(self) -> Sequence[Callable[..., object]]: ...
+
+    def execution_attempt(self) -> int:
+        """Which execution of the durable unit running now this is, starting at `1`, called from inside the unit.
+
+        It goes up when the engine runs the unit again after a failure. A model unit's stream events record it
+        as their origin's [`execution_attempt`][pydantic_ai.messages.ModelResponseOrigin.execution_attempt], so a
+        consumer can drop the events of an earlier execution. Override it when the engine reports it; the default
+        is `1`.
+        """
+        return 1
 
 
 class _CallableBoundOperation(BoundDurableOperation[ParamsT, WireT, ResultT], Generic[ParamsT, WireT, ResultT]):
@@ -235,10 +235,18 @@ class RegisteredOperationBackend(DurableOperationBackend[ConfigT]):
     [durable backend guide](https://pydantic.dev/docs/ai/capabilities/durable_execution/backends/).
     """
 
-    def __init__(self, *, namer: DurableOperationNamer, config: DurableOperationConfig[ConfigT]) -> None:
+    def __init__(
+        self,
+        *,
+        namer: DurableOperationNamer,
+        config: DurableOperationConfig[ConfigT],
+        parameter_transports: ParameterTransports | None = None,
+    ) -> None:
         self._namer = namer
         self._config = config
         self._registrations: list[Callable[..., object]] = []
+        if parameter_transports is not None:
+            self.parameter_transports = parameter_transports
 
     def bind(
         self, operation: DurableOperation[ParamsT, WireT, ResultT]

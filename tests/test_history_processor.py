@@ -3,7 +3,8 @@ import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from copy import deepcopy
 from dataclasses import replace
-from typing import Any
+from datetime import UTC, datetime
+from typing import Any, Literal
 
 import pytest
 
@@ -20,13 +21,15 @@ from pydantic_ai import (
     UserPromptPart,
     capture_run_messages,
 )
-from pydantic_ai.capabilities import HistoryProcessor, ProcessHistory, ReinjectSystemPrompt
+from pydantic_ai.capabilities import HistoryProcessor, Hooks, ProcessHistory, ReinjectSystemPrompt
 from pydantic_ai.exceptions import UserError
+from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.tools import RunContext
 from pydantic_ai.usage import RequestUsage
 
 from ._inline_snapshot import snapshot
+from .append_only import inject_clock
 from .conftest import IsDatetime, IsInstance, IsStr
 
 
@@ -111,6 +114,7 @@ async def test_history_processor_no_op(function_model: FunctionModel, received_m
                 parts=[TextPart(content='Provider response')],
                 usage=RequestUsage(input_tokens=54, output_tokens=4),
                 model_name='function:capture_model_function:capture_model_stream_function',
+                model_id='function:function:capture_model_function:capture_model_stream_function',
                 timestamp=IsDatetime(),
                 run_id=IsStr(),
                 conversation_id=IsStr(),
@@ -177,6 +181,7 @@ async def test_history_processor_run_replaces_message_history(
                 parts=[TextPart(content='Provider response')],
                 usage=RequestUsage(input_tokens=54, output_tokens=2),
                 model_name='function:capture_model_function:capture_model_stream_function',
+                model_id='function:function:capture_model_function:capture_model_stream_function',
                 timestamp=IsDatetime(),
                 run_id=IsStr(),
                 conversation_id=IsStr(),
@@ -245,6 +250,7 @@ async def test_history_processor_streaming_replaces_message_history(
                 parts=[TextPart(content='hello')],
                 usage=RequestUsage(input_tokens=50, output_tokens=1),
                 model_name='function:capture_model_function:capture_model_stream_function',
+                model_id='function:function:capture_model_function:capture_model_stream_function',
                 timestamp=IsDatetime(),
                 run_id=IsStr(),
                 conversation_id=IsStr(),
@@ -304,6 +310,7 @@ async def test_history_processor_messages_sent_to_provider(
                 parts=[TextPart(content='Provider response')],
                 usage=RequestUsage(input_tokens=54, output_tokens=2),
                 model_name='function:capture_model_function:capture_model_stream_function',
+                model_id='function:function:capture_model_function:capture_model_stream_function',
                 timestamp=IsDatetime(),
                 run_id=IsStr(),
                 conversation_id=IsStr(),
@@ -395,6 +402,7 @@ async def test_multiple_history_processors(function_model: FunctionModel, receiv
                 parts=[TextPart(content='Provider response')],
                 usage=RequestUsage(input_tokens=57, output_tokens=3),
                 model_name='function:capture_model_function:capture_model_stream_function',
+                model_id='function:function:capture_model_function:capture_model_stream_function',
                 timestamp=IsDatetime(),
                 run_id=IsStr(),
                 conversation_id=IsStr(),
@@ -462,6 +470,7 @@ async def test_async_history_processor(function_model: FunctionModel, received_m
                 parts=[TextPart(content='Provider response')],
                 usage=RequestUsage(input_tokens=54, output_tokens=2),
                 model_name='function:capture_model_function:capture_model_stream_function',
+                model_id='function:function:capture_model_function:capture_model_stream_function',
                 timestamp=IsDatetime(),
                 run_id=IsStr(),
                 conversation_id=IsStr(),
@@ -530,6 +539,7 @@ async def test_sync_history_processor_returning_coroutine(
                 parts=[TextPart(content='Provider response')],
                 usage=RequestUsage(input_tokens=54, output_tokens=2),
                 model_name='function:capture_model_function:capture_model_stream_function',
+                model_id='function:function:capture_model_function:capture_model_stream_function',
                 timestamp=IsDatetime(),
                 run_id=IsStr(),
                 conversation_id=IsStr(),
@@ -605,6 +615,7 @@ async def test_sync_history_processor_with_context_returning_coroutine(
                 parts=[TextPart(content='Provider response')],
                 usage=RequestUsage(input_tokens=52, output_tokens=2),
                 model_name='function:capture_model_function:capture_model_stream_function',
+                model_id='function:function:capture_model_function:capture_model_stream_function',
                 timestamp=IsDatetime(),
                 run_id=IsStr(),
                 conversation_id=IsStr(),
@@ -679,6 +690,7 @@ async def test_history_processor_on_streamed_run(function_model: FunctionModel, 
                 parts=[TextPart(content='hello')],
                 usage=RequestUsage(input_tokens=50, output_tokens=1),
                 model_name='function:capture_model_function:capture_model_stream_function',
+                model_id='function:function:capture_model_function:capture_model_stream_function',
                 timestamp=IsDatetime(),
                 run_id=IsStr(),
                 conversation_id=IsStr(),
@@ -745,6 +757,7 @@ async def test_history_processor_with_context(function_model: FunctionModel, rec
                 parts=[TextPart(content='Provider response')],
                 usage=RequestUsage(input_tokens=52, output_tokens=2),
                 model_name='function:capture_model_function:capture_model_stream_function',
+                model_id='function:function:capture_model_function:capture_model_stream_function',
                 timestamp=IsDatetime(),
                 run_id=IsStr(),
                 conversation_id=IsStr(),
@@ -806,6 +819,7 @@ async def test_history_processor_with_context_async(
                 parts=[TextPart(content='Provider response')],
                 usage=RequestUsage(input_tokens=52, output_tokens=2),
                 model_name='function:capture_model_function:capture_model_stream_function',
+                model_id='function:function:capture_model_function:capture_model_stream_function',
                 timestamp=IsDatetime(),
                 run_id=IsStr(),
                 conversation_id=IsStr(),
@@ -900,6 +914,7 @@ async def test_history_processor_mixed_signatures(function_model: FunctionModel,
                 parts=[TextPart(content='Provider response')],
                 usage=RequestUsage(input_tokens=56, output_tokens=2),
                 model_name='function:capture_model_function:capture_model_stream_function',
+                model_id='function:function:capture_model_function:capture_model_stream_function',
                 timestamp=IsDatetime(),
                 run_id=IsStr(),
                 conversation_id=IsStr(),
@@ -959,6 +974,7 @@ async def test_history_processor_replace_messages(function_model: FunctionModel,
                 parts=[TextPart(content='Provider response')],
                 usage=RequestUsage(input_tokens=52, output_tokens=2),
                 model_name='function:capture_model_function:capture_model_stream_function',
+                model_id='function:function:capture_model_function:capture_model_stream_function',
                 timestamp=IsDatetime(),
                 run_id=IsStr(),
                 conversation_id=IsStr(),
@@ -1034,6 +1050,7 @@ async def test_callable_class_history_processor_no_op(
                 parts=[TextPart(content='Provider response')],
                 usage=RequestUsage(input_tokens=54, output_tokens=4),
                 model_name='function:capture_model_function:capture_model_stream_function',
+                model_id='function:function:capture_model_function:capture_model_stream_function',
                 timestamp=IsDatetime(),
                 run_id=IsStr(),
                 conversation_id=IsStr(),
@@ -1087,6 +1104,7 @@ async def test_callable_class_history_processor_with_ctx_no_op(
                 parts=[TextPart(content='Provider response')],
                 usage=RequestUsage(input_tokens=54, output_tokens=4),
                 model_name='function:capture_model_function:capture_model_stream_function',
+                model_id='function:function:capture_model_function:capture_model_stream_function',
                 timestamp=IsDatetime(),
                 run_id=IsStr(),
                 conversation_id=IsStr(),
@@ -1138,6 +1156,7 @@ async def test_new_messages_index_during_iter_with_pruning():
                 parts=[ToolCallPart(tool_name='my_tool', args={}, tool_call_id=IsStr())],
                 usage=RequestUsage(input_tokens=51, output_tokens=2),
                 model_name='test',
+                model_id='function:test',
                 timestamp=IsDatetime(),
                 run_id=IsStr(),
                 conversation_id=IsStr(),
@@ -1159,6 +1178,7 @@ async def test_new_messages_index_during_iter_with_pruning():
                 parts=[TextPart(content='done')],
                 usage=RequestUsage(input_tokens=52, output_tokens=3),
                 model_name='test',
+                model_id='function:test',
                 timestamp=IsDatetime(),
                 run_id=IsStr(),
                 conversation_id=IsStr(),
@@ -1216,6 +1236,7 @@ async def test_new_messages_index_during_iter_with_pruning_and_history():
                 parts=[ToolCallPart(tool_name='my_tool', args={}, tool_call_id=IsStr())],
                 usage=RequestUsage(input_tokens=51, output_tokens=5),
                 model_name='test',
+                model_id='function:test',
                 timestamp=IsDatetime(),
                 run_id=IsStr(),
                 conversation_id=IsStr(),
@@ -1237,6 +1258,7 @@ async def test_new_messages_index_during_iter_with_pruning_and_history():
                 parts=[TextPart(content='done')],
                 usage=RequestUsage(input_tokens=52, output_tokens=3),
                 model_name='test',
+                model_id='function:test',
                 timestamp=IsDatetime(),
                 run_id=IsStr(),
                 conversation_id=IsStr(),
@@ -1300,6 +1322,7 @@ async def test_history_processor_reorder_old_new(function_model: FunctionModel, 
                 parts=[TextPart(content='Provider response')],
                 usage=RequestUsage(input_tokens=54, output_tokens=2),
                 model_name='function:capture_model_function:capture_model_stream_function',
+                model_id='function:function:capture_model_function:capture_model_stream_function',
                 timestamp=IsDatetime(),
                 run_id=IsStr(),
                 conversation_id=IsStr(),
@@ -1372,6 +1395,7 @@ async def test_history_processor_injects_into_new_stream(
                 parts=[TextPart(content='Provider response')],
                 usage=RequestUsage(input_tokens=54, output_tokens=2),
                 model_name='function:capture_model_function:capture_model_stream_function',
+                model_id='function:function:capture_model_function:capture_model_stream_function',
                 timestamp=IsDatetime(),
                 run_id=IsStr(),
                 conversation_id=IsStr(),
@@ -1440,6 +1464,7 @@ async def test_history_processor_injects_without_run_id_before_current_run(
                 parts=[TextPart(content='Provider response')],
                 usage=RequestUsage(input_tokens=54, output_tokens=2),
                 model_name='function:capture_model_function:capture_model_stream_function',
+                model_id='function:function:capture_model_function:capture_model_stream_function',
                 timestamp=IsDatetime(),
                 run_id=IsStr(),
                 conversation_id=IsStr(),
@@ -1490,6 +1515,7 @@ async def test_history_processor_overrides_run_id_uses_response_as_new_messages(
                 parts=[TextPart(content='Provider response')],
                 usage=RequestUsage(input_tokens=53, output_tokens=2),
                 model_name='function:capture_model_function:capture_model_stream_function',
+                model_id='function:function:capture_model_function:capture_model_stream_function',
                 timestamp=IsDatetime(),
                 run_id=IsStr(),
                 conversation_id=IsStr(),
@@ -1564,6 +1590,7 @@ async def test_history_processor_resuming_without_prompt(
                 parts=[TextPart(content='Provider response')],
                 usage=RequestUsage(input_tokens=54, output_tokens=2),
                 model_name='function:capture_model_function:capture_model_stream_function',
+                model_id='function:function:capture_model_function:capture_model_stream_function',
                 timestamp=IsDatetime(),
                 run_id=IsStr(),
                 conversation_id=IsStr(),
@@ -1613,6 +1640,7 @@ async def test_resuming_without_prompt_with_tool_calls_excludes_resumed_request(
                 parts=[ToolCallPart(tool_name='my_tool', args={}, tool_call_id='tool_call_1')],
                 usage=RequestUsage(input_tokens=52, output_tokens=2),
                 model_name='test',
+                model_id='function:test',
                 timestamp=IsDatetime(),
                 run_id=IsStr(),
                 conversation_id=IsStr(),
@@ -1634,6 +1662,7 @@ async def test_resuming_without_prompt_with_tool_calls_excludes_resumed_request(
                 parts=[TextPart(content='done')],
                 usage=RequestUsage(input_tokens=54, output_tokens=3),
                 model_name='test',
+                model_id='function:test',
                 timestamp=IsDatetime(),
                 run_id=IsStr(),
                 conversation_id=IsStr(),
@@ -1696,6 +1725,7 @@ async def test_resuming_without_prompt_excludes_request_with_different_run_id(
                 parts=[TextPart(content='Provider response')],
                 usage=RequestUsage(input_tokens=55, output_tokens=4),
                 model_name='function:capture_model_function:capture_model_stream_function',
+                model_id='function:function:capture_model_function:capture_model_stream_function',
                 timestamp=IsDatetime(),
                 run_id=IsStr(),
                 conversation_id=IsStr(),
@@ -1747,6 +1777,7 @@ async def test_history_processor_deepcopy_resuming_without_prompt(
                 parts=[TextPart(content='Provider response')],
                 usage=RequestUsage(input_tokens=52, output_tokens=2),
                 model_name='function:capture_model_function:capture_model_stream_function',
+                model_id='function:function:capture_model_function:capture_model_stream_function',
                 timestamp=IsDatetime(),
                 run_id=IsStr(),
                 conversation_id=IsStr(),
@@ -1824,6 +1855,7 @@ async def test_history_processor_rebuild_resuming_without_prompt(
                 parts=[TextPart(content='Provider response')],
                 usage=RequestUsage(input_tokens=54, output_tokens=4),
                 model_name='function:capture_model_function:capture_model_stream_function',
+                model_id='function:function:capture_model_function:capture_model_stream_function',
                 timestamp=IsDatetime(),
                 run_id=IsStr(),
                 conversation_id=IsStr(),
@@ -1901,6 +1933,7 @@ async def test_history_processor_replace_resumed_request_excludes_resumed_reques
                 parts=[TextPart(content='Provider response')],
                 usage=RequestUsage(input_tokens=54, output_tokens=4),
                 model_name='function:capture_model_function:capture_model_stream_function',
+                model_id='function:function:capture_model_function:capture_model_stream_function',
                 timestamp=IsDatetime(),
                 run_id=IsStr(),
                 conversation_id=IsStr(),
@@ -2036,6 +2069,117 @@ async def test_reinject_system_prompt_resumed_tool_loop_excludes_resumed_request
     assert not _user_request_present(result.new_messages())
 
 
+@pytest.mark.parametrize('tool_calls', [0, 1])
+@pytest.mark.parametrize('replace_existing', [False, True])
+async def test_reinject_system_prompt_resumed_run_keeps_messages_a_hook_enqueues(
+    replace_existing: bool, tool_calls: int
+):
+    """
+    A `before_model_request` hook's `'asap'` content is appended after the request being prepared, on every
+    step. With system-prompt reinjection rebuilding the resumed request, the boundary falls back to its
+    position, which must not count those appended messages as ones before the resumed request.
+    """
+
+    call_count = 0
+
+    def model_function(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+        nonlocal call_count
+        call_count += 1
+        if call_count <= tool_calls:
+            return ModelResponse(
+                parts=[ToolCallPart(tool_name='my_tool', args={}, tool_call_id=f'tool_call_{call_count}')]
+            )
+        return ModelResponse(parts=[TextPart(content='done')])
+
+    async def remind(ctx: RunContext, request_context: ModelRequestContext) -> ModelRequestContext:
+        ctx.enqueue('Reminder: be brief.')
+        return request_context
+
+    agent = Agent(
+        model=FunctionModel(model_function, model_name='test'),
+        system_prompt='Server prompt',
+        capabilities=[ReinjectSystemPrompt(replace_existing=replace_existing), Hooks(before_model_request=remind)],
+    )
+
+    @agent.tool
+    async def my_tool(_ctx: RunContext) -> str:
+        return 'tool executed'
+
+    result = await agent.run(message_history=[ModelRequest(parts=[UserPromptPart(content='Original prompt')])])
+
+    assert result.new_messages() == result.all_messages()[1:]
+    # Keyed by `tool_calls` only: `replace_existing` changes the resumed request, which isn't new.
+    expected_new_messages: dict[int, list[ModelMessage]] = {
+        0: snapshot(
+            [
+                ModelRequest(
+                    parts=[UserPromptPart(content='Reminder: be brief.', timestamp=IsDatetime())],
+                    timestamp=IsDatetime(),
+                    run_id=IsStr(),
+                    conversation_id=IsStr(),
+                ),
+                ModelResponse(
+                    parts=[TextPart(content='done')],
+                    usage=RequestUsage(input_tokens=58, output_tokens=1),
+                    model_name='test',
+                    model_id='function:test',
+                    timestamp=IsDatetime(),
+                    run_id=IsStr(),
+                    conversation_id=IsStr(),
+                ),
+            ]
+        ),
+        1: snapshot(
+            [
+                ModelRequest(
+                    parts=[UserPromptPart(content='Reminder: be brief.', timestamp=IsDatetime())],
+                    timestamp=IsDatetime(),
+                    run_id=IsStr(),
+                    conversation_id=IsStr(),
+                ),
+                ModelResponse(
+                    parts=[ToolCallPart(tool_name='my_tool', args={}, tool_call_id='tool_call_1')],
+                    usage=RequestUsage(input_tokens=58, output_tokens=2),
+                    model_name='test',
+                    model_id='function:test',
+                    timestamp=IsDatetime(),
+                    run_id=IsStr(),
+                    conversation_id=IsStr(),
+                ),
+                ModelRequest(
+                    parts=[
+                        ToolReturnPart(
+                            tool_name='my_tool',
+                            content='tool executed',
+                            tool_call_id='tool_call_1',
+                            timestamp=IsDatetime(),
+                        )
+                    ],
+                    timestamp=IsDatetime(),
+                    run_id=IsStr(),
+                    conversation_id=IsStr(),
+                ),
+                ModelRequest(
+                    parts=[UserPromptPart(content='Reminder: be brief.', timestamp=IsDatetime())],
+                    timestamp=IsDatetime(),
+                    run_id=IsStr(),
+                    conversation_id=IsStr(),
+                ),
+                ModelResponse(
+                    parts=[TextPart(content='done')],
+                    usage=RequestUsage(input_tokens=64, output_tokens=3),
+                    model_name='test',
+                    model_id='function:test',
+                    timestamp=IsDatetime(),
+                    run_id=IsStr(),
+                    conversation_id=IsStr(),
+                ),
+            ]
+        ),
+    }
+    assert result.new_messages() == expected_new_messages[tool_calls]
+
+
 async def test_history_processor_truncation_during_resumed_tool_loop_keeps_run_messages():
     """
     A "keep last N" history processor can drop the resumed request partway through a
@@ -2123,6 +2267,443 @@ async def test_history_processor_removes_message_after_resumed_request_excludes_
     # matching; only the messages after it are new.
     assert result.new_messages() == result.all_messages()[1:]
     assert not _user_request_present(result.new_messages())
+
+
+# Keyed by `change` alone: the new messages don't depend on reinjection, which only changes the usage, since the usage
+# counts the reinjected system prompt.
+RESUMED_TOOL_LOOP_NEW_MESSAGES: dict[str | None, list[ModelMessage]] = {
+    None: snapshot(
+        [
+            ModelResponse(
+                parts=[ToolCallPart(tool_name='my_tool', args={}, tool_call_id='tool_call_1')],
+                usage=IsInstance(RequestUsage),
+                model_name='test',
+                model_id='function:test',
+                timestamp=IsDatetime(),
+                run_id=IsStr(),
+                conversation_id=IsStr(),
+            ),
+            ModelRequest(
+                parts=[
+                    ToolReturnPart(
+                        tool_name='my_tool', content='tool result', tool_call_id='tool_call_1', timestamp=IsDatetime()
+                    )
+                ],
+                timestamp=IsDatetime(),
+                run_id=IsStr(),
+                conversation_id=IsStr(),
+            ),
+            ModelResponse(
+                parts=[TextPart(content='done')],
+                usage=IsInstance(RequestUsage),
+                model_name='test',
+                model_id='function:test',
+                timestamp=IsDatetime(),
+                run_id=IsStr(),
+                conversation_id=IsStr(),
+            ),
+        ]
+    ),
+    'remove_after': snapshot(
+        [
+            ModelRequest(
+                parts=[
+                    ToolReturnPart(
+                        tool_name='my_tool', content='tool result', tool_call_id='tool_call_1', timestamp=IsDatetime()
+                    )
+                ],
+                timestamp=IsDatetime(),
+                run_id=IsStr(),
+                conversation_id=IsStr(),
+            ),
+            ModelResponse(
+                parts=[TextPart(content='done')],
+                usage=IsInstance(RequestUsage),
+                model_name='test',
+                model_id='function:test',
+                timestamp=IsDatetime(),
+                run_id=IsStr(),
+                conversation_id=IsStr(),
+            ),
+        ]
+    ),
+    'remove_ahead': snapshot(
+        [
+            ModelResponse(
+                parts=[ToolCallPart(tool_name='my_tool', args={}, tool_call_id='tool_call_1')],
+                usage=IsInstance(RequestUsage),
+                model_name='test',
+                model_id='function:test',
+                timestamp=IsDatetime(),
+                run_id=IsStr(),
+                conversation_id=IsStr(),
+            ),
+            ModelRequest(
+                parts=[
+                    ToolReturnPart(
+                        tool_name='my_tool', content='tool result', tool_call_id='tool_call_1', timestamp=IsDatetime()
+                    )
+                ],
+                timestamp=IsDatetime(),
+                run_id=IsStr(),
+                conversation_id=IsStr(),
+            ),
+            ModelResponse(
+                parts=[TextPart(content='done')],
+                usage=IsInstance(RequestUsage),
+                model_name='test',
+                model_id='function:test',
+                timestamp=IsDatetime(),
+                run_id=IsStr(),
+                conversation_id=IsStr(),
+            ),
+        ]
+    ),
+    'append_on_first_step': snapshot(
+        [
+            ModelRequest(
+                parts=[UserPromptPart(content='Note', timestamp=IsDatetime())],
+                timestamp=IsDatetime(),
+                run_id=IsStr(),
+                conversation_id=IsStr(),
+            ),
+            ModelResponse(
+                parts=[ToolCallPart(tool_name='my_tool', args={}, tool_call_id='tool_call_1')],
+                usage=IsInstance(RequestUsage),
+                model_name='test',
+                model_id='function:test',
+                timestamp=IsDatetime(),
+                run_id=IsStr(),
+                conversation_id=IsStr(),
+            ),
+            ModelRequest(
+                parts=[
+                    ToolReturnPart(
+                        tool_name='my_tool', content='tool result', tool_call_id='tool_call_1', timestamp=IsDatetime()
+                    )
+                ],
+                timestamp=IsDatetime(),
+                run_id=IsStr(),
+                conversation_id=IsStr(),
+            ),
+            ModelResponse(
+                parts=[TextPart(content='done')],
+                usage=IsInstance(RequestUsage),
+                model_name='test',
+                model_id='function:test',
+                timestamp=IsDatetime(),
+                run_id=IsStr(),
+                conversation_id=IsStr(),
+            ),
+        ]
+    ),
+    'insert_after': snapshot(
+        [
+            ModelRequest(parts=[UserPromptPart(content='Note', timestamp=IsDatetime())]),
+            ModelResponse(
+                parts=[ToolCallPart(tool_name='my_tool', args={}, tool_call_id='tool_call_1')],
+                usage=IsInstance(RequestUsage),
+                model_name='test',
+                model_id='function:test',
+                timestamp=IsDatetime(),
+                run_id=IsStr(),
+                conversation_id=IsStr(),
+            ),
+            ModelRequest(
+                parts=[
+                    ToolReturnPart(
+                        tool_name='my_tool', content='tool result', tool_call_id='tool_call_1', timestamp=IsDatetime()
+                    )
+                ],
+                timestamp=IsDatetime(),
+                run_id=IsStr(),
+                conversation_id=IsStr(),
+            ),
+            ModelResponse(
+                parts=[TextPart(content='done')],
+                usage=IsInstance(RequestUsage),
+                model_name='test',
+                model_id='function:test',
+                timestamp=IsDatetime(),
+                run_id=IsStr(),
+                conversation_id=IsStr(),
+            ),
+        ]
+    ),
+}
+
+
+@pytest.mark.parametrize(
+    ('replace_existing', 'change'),
+    [
+        pytest.param(replace_existing, change, id=f'{label}-{change}')
+        for replace_existing, label in [(None, 'no_reinject'), (False, 'reinject'), (True, 'reinject_replace')]
+        for change in ['remove_after', 'remove_ahead', 'insert_after', 'append_on_first_step', None]
+    ],
+)
+async def test_resumed_tool_loop_excludes_resumed_request_when_a_processor_removes_or_inserts_a_message(
+    replace_existing: bool | None,
+    change: Literal['remove_after', 'remove_ahead', 'insert_after', 'append_on_first_step'] | None,
+):
+    """
+    On the step after a tool call, a history processor removes the message after the resumed request (the
+    tool-call response), removes the one ahead of it, inserts one after it, or changes nothing; or, on the first
+    step, it appends a message after the resumed request. System-prompt reinjection rebuilds the resumed request on
+    the first step, so it's no longer the object the run resumed from: the boundary has to follow the rebuilt
+    request through a change on either side of it, on the step that rebuilds it or a later one.
+    Regression test for https://github.com/pydantic/pydantic-ai/issues/15039 and
+    https://github.com/pydantic/pydantic-ai/issues/15205.
+
+    Not a VCR test: `new_messages()` depends only on how the run changes the history between model requests, which
+    no provider response affects.
+    """
+
+    call_count = 0
+
+    def model_function(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+        nonlocal call_count
+        call_count += 1
+        if call_count == 1:
+            return ModelResponse(parts=[ToolCallPart(tool_name='my_tool', args={}, tool_call_id='tool_call_1')])
+        return ModelResponse(parts=[TextPart(content='done')])
+
+    def change_history(messages: list[ModelMessage]) -> list[ModelMessage]:
+        if change == 'append_on_first_step':
+            # On the first step, the history is the greeting and the resumed request.
+            return [*messages, ModelRequest(parts=[UserPromptPart(content='Note')])] if len(messages) == 2 else messages
+        # Once the tool result is back, the history is the greeting, the resumed request, the tool-call
+        # response and the tool result.
+        if len(messages) != 4:
+            return messages
+        if change == 'remove_after':
+            return [*messages[:2], *messages[3:]]
+        if change == 'remove_ahead':
+            return messages[1:]
+        if change == 'insert_after':
+            return [*messages[:2], ModelRequest(parts=[UserPromptPart(content='Note')]), *messages[2:]]
+        return messages
+
+    capabilities = [ProcessHistory(change_history)]
+    if replace_existing is not None:
+        capabilities = [ReinjectSystemPrompt(replace_existing=replace_existing), *capabilities]
+    agent = Agent(
+        model=FunctionModel(model_function, model_name='test'), system_prompt='Server prompt', capabilities=capabilities
+    )
+
+    @agent.tool
+    async def my_tool(_ctx: RunContext) -> str:
+        return 'tool result'
+
+    message_history: list[ModelMessage] = [
+        ModelResponse(parts=[TextPart(content='Hello!')]),
+        ModelRequest(parts=[UserPromptPart(content='Original prompt')]),
+    ]
+    result = await agent.run(message_history=message_history)
+
+    # Only the messages after the resumed request are new, an inserted one included.
+    new_messages = result.new_messages()
+    assert new_messages == RESUMED_TOOL_LOOP_NEW_MESSAGES[change]
+    resumed_request = result.all_messages()[-len(new_messages) - 1]
+    assert resumed_request.parts[-1] == UserPromptPart(content='Original prompt', timestamp=IsDatetime())
+
+
+@pytest.mark.parametrize('prompt_changes', [False, True])
+async def test_reinject_system_prompt_replace_keeps_an_unchanged_prompt_in_place(prompt_changes: bool):
+    """
+    With `replace_existing=True`, the system prompt the capability put at the head on the first step stays as it is
+    on later steps while it renders the same, so the persisted first request is the same object, with the same
+    timestamp, on every step. A prompt that renders differently is replaced.
+
+    Not a VCR test: which object the history holds depends only on how the run changes it between model requests,
+    which no provider response affects.
+    """
+
+    call_count = 0
+
+    def model_function(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+        nonlocal call_count
+        call_count += 1
+        if call_count == 1:
+            return ModelResponse(parts=[ToolCallPart(tool_name='my_tool', args={}, tool_call_id='tool_call_1')])
+        return ModelResponse(parts=[TextPart(content='done')])
+
+    first_requests: list[ModelMessage] = []
+
+    async def record_first_request(ctx: RunContext, request_context: ModelRequestContext) -> ModelRequestContext:
+        first_requests.append(ctx.messages[0])
+        return request_context
+
+    agent = Agent(
+        FunctionModel(model_function, model_name='test'),
+        capabilities=[ReinjectSystemPrompt(replace_existing=True), Hooks(before_model_request=record_first_request)],
+    )
+    renders = 0
+
+    @agent.system_prompt(dynamic=True)
+    def server_prompt() -> str:
+        nonlocal renders
+        renders += 1
+        return f'Server prompt {renders}' if prompt_changes else 'Server prompt'
+
+    @agent.tool_plain
+    def my_tool() -> str:
+        return 'tool result'
+
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[SystemPromptPart(content='Client prompt'), UserPromptPart(content='Hi')]),
+        ModelResponse(parts=[TextPart(content='Hello')]),
+    ]
+    result = await agent.run('Go', message_history=history)
+
+    first, second = first_requests
+    assert isinstance(first, ModelRequest) and isinstance(second, ModelRequest)
+    assert result.all_messages()[0] is second
+    if prompt_changes:
+        assert second is not first
+        assert [first.parts[0], second.parts[0]] == snapshot(
+            [
+                SystemPromptPart(
+                    content='Server prompt 1', timestamp=IsDatetime(), dynamic_ref=server_prompt.__qualname__
+                ),
+                SystemPromptPart(
+                    content='Server prompt 2', timestamp=IsDatetime(), dynamic_ref=server_prompt.__qualname__
+                ),
+            ]
+        )
+    else:
+        assert second is first
+        assert second.parts == snapshot(
+            [
+                SystemPromptPart(
+                    content='Server prompt', timestamp=IsDatetime(), dynamic_ref=server_prompt.__qualname__
+                ),
+                UserPromptPart(content='Hi', timestamp=IsDatetime()),
+            ]
+        )
+
+
+async def test_resumed_run_tagging_the_resumed_request_ignores_an_earlier_look_alike(monkeypatch: pytest.MonkeyPatch):
+    """
+    On the step that resumes from history, a history processor rebuilds the resumed request with a new `metadata`.
+    The history also holds an earlier run's request that differs from the resumed one only in its system prompt, at
+    the same timestamp (here a frozen clock). The boundary follows the rebuilt request, not the look-alike.
+
+    Not a VCR test: `new_messages()` depends only on how the run changes the history between model requests, which
+    no provider response affects.
+    """
+    inject_clock(monkeypatch)
+    model = FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart(content='done')]))
+
+    def tag_resumed_request(ctx: RunContext, messages: list[ModelMessage]) -> list[ModelMessage]:
+        return [*messages[:-1], replace(messages[-1], metadata={'tag': 'x'})] if ctx.run_step == 1 else messages
+
+    first = await Agent(model, system_prompt='Server prompt').run('Q')
+    agent = Agent(model, system_prompt='Server prompt', capabilities=[ProcessHistory(tag_resumed_request)])
+    result = await agent.run(message_history=[*first.all_messages(), ModelRequest(parts=[UserPromptPart(content='Q')])])
+
+    assert result.new_messages() == result.all_messages()[3:]
+
+
+async def test_resumed_tool_loop_tagging_the_resumed_request_ignores_an_earlier_look_alike():
+    """
+    On the step after a tool call, a history processor rebuilds the resumed request with a new `metadata`. The
+    history comes from a store that truncates timestamps and keeps no run IDs, and holds an earlier request that
+    differs from the resumed one only in its system prompt. The boundary follows the rebuilt request, not the
+    look-alike.
+
+    Not a VCR test: `new_messages()` depends only on how the run changes the history between model requests, which
+    no provider response affects.
+    """
+    call_count = 0
+
+    def model_function(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+        nonlocal call_count
+        call_count += 1
+        if call_count == 1:
+            return ModelResponse(parts=[ToolCallPart(tool_name='lookup', args={}, tool_call_id='tool_call_1')])
+        return ModelResponse(parts=[TextPart(content='done')])
+
+    def tag_resumed_request(ctx: RunContext, messages: list[ModelMessage]) -> list[ModelMessage]:
+        if ctx.run_step != 2:
+            return messages
+        return [*messages[:2], replace(messages[2], metadata={'tag': 'x'}), *messages[3:]]
+
+    agent = Agent(FunctionModel(model_function), capabilities=[ProcessHistory(tag_resumed_request)])
+
+    @agent.tool_plain
+    def lookup() -> str:
+        return 'value'
+
+    truncated = datetime(2026, 1, 1, tzinfo=UTC)
+    history: list[ModelMessage] = [
+        ModelRequest(
+            parts=[SystemPromptPart(content='Old'), UserPromptPart(content='Q', timestamp=truncated)],
+            timestamp=truncated,
+        ),
+        ModelResponse(parts=[TextPart(content='answer')]),
+        ModelRequest(parts=[UserPromptPart(content='Q', timestamp=truncated)], timestamp=truncated),
+        ModelResponse(parts=[TextPart(content='partial')], state='suspended'),
+    ]
+    result = await agent.run(message_history=history)
+
+    assert result.new_messages() == result.all_messages()[3:]
+
+
+async def test_reinject_system_prompt_replace_resumed_run_keeps_a_follow_up_repeating_the_prompt(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """
+    With `ReinjectSystemPrompt(replace_existing=True)`, a `'when_idle'` follow-up repeats the resumed request's
+    prompt at the same timestamp (here a frozen clock). The follow-up is new, and the resumed request isn't.
+
+    Not a VCR test: `new_messages()` depends only on how the run changes the history between model requests, which
+    no provider response affects.
+    """
+    inject_clock(monkeypatch)
+    agent = Agent(
+        FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart(content='answer')])),
+        system_prompt='Server prompt',
+        capabilities=[ReinjectSystemPrompt(replace_existing=True)],
+    )
+
+    async with agent.iter(message_history=[ModelRequest(parts=[UserPromptPart(content='Q')])]) as run:
+        run.enqueue('Q', priority='when_idle')
+        async for _ in run:
+            pass
+    assert run.result is not None
+
+    assert run.result.new_messages() == run.result.all_messages()[1:]
+    assert len(run.result.new_messages()) == 3
+
+
+@pytest.mark.parametrize('history_end', ['empty', 'response'])
+async def test_resumed_run_whose_hook_takes_the_resumed_request_out_of_history(history_end: str):
+    """
+    A `before_model_request` hook can take the resumed request out of the persistent history while the request
+    is still sent: here it leaves the history empty, or ending with the response ahead of the request. The
+    boundary then can't be located at a request, and every message the run adds is new.
+
+    Not a VCR test: `new_messages()` depends only on how the run changes the history between model requests, which
+    no provider response affects.
+    """
+
+    async def drop_from_history(ctx: RunContext, request_context: ModelRequestContext) -> ModelRequestContext:
+        request_context.messages = list(request_context.messages)
+        ctx.messages[:] = [] if history_end == 'empty' else ctx.messages[:-1]
+        return request_context
+
+    agent = Agent(
+        FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart(content='done')])),
+        capabilities=[Hooks(before_model_request=drop_from_history)],
+    )
+    message_history: list[ModelMessage] = [
+        ModelResponse(parts=[TextPart(content='Hello!')]),
+        ModelRequest(parts=[UserPromptPart(content='Original prompt')]),
+    ]
+    result = await agent.run(message_history=message_history)
+
+    assert not _user_request_present(result.all_messages())
+    assert result.new_messages() == result.all_messages()[-1:]
 
 
 async def test_history_processor_insert_and_replace_resumed_request_excludes_resumed_request(

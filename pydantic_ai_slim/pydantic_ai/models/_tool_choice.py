@@ -1,9 +1,7 @@
 import warnings
-from typing import Literal
+from typing import Literal, assert_never
 
-from typing_extensions import assert_never
-
-from pydantic_ai.exceptions import UserError
+from pydantic_ai.exceptions import ModelFeatureUnsupportedError, UserError
 from pydantic_ai.models import ModelRequestParameters
 from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.settings import ModelSettings, ToolOrOutput
@@ -19,8 +17,8 @@ def resolve_tool_choice(  # noqa: C901
 
     Pydantic AI distinguishes between function tools (e.g. user-registered via @agent.tool)
     and output tools (framework-internal for structured output). The user-facing
-    `tool_choice` setting controls function tools only - this function resolves that
-    into a canonical form that providers can use, incorporating output tools as needed.
+    `tool_choice` setting controls which tools the model may call, and this function resolves
+    that into a canonical form that providers can use.
 
     Args:
         model_settings: Optional settings containing the tool_choice value.
@@ -32,7 +30,8 @@ def resolve_tool_choice(  # noqa: C901
         - `'none'` / `[]`: Disables function tools. If output tools exist, returns them with
             appropriate mode. Otherwise returns `'none'`.
         - `'required'`: Requires function tool use. Raises if no function tools are defined.
-        - `list[str]`: Restricts to specified tools with `'required'` mode. Validates tool names.
+        - `list[str]`: Restricts to the specified function and/or output tools with `'required'` mode,
+            so the model must call one of them. Validates tool names against all known tools.
         - `ToolOrOutput`: Combines specified function tools with all output tools.
             Returns `'auto'` mode if direct output is allowed, otherwise `'required'`.
 
@@ -62,8 +61,10 @@ def resolve_tool_choice(  # noqa: C901
         # Named for the `ToolVisibility` literal it filters on rather than the looser "hidden":
         # only `'withheld'` names are absent from the wire. A `'deferred'` declaration sits in the
         # `tools` collection and a `'via_history'` definition travels on the tool-addition channel,
-        # and OpenAI honors `tool_choice` forcing for both, so neither is withheld here — though
-        # prose elsewhere would call all three "hidden from the model".
+        # so neither is withheld here — though prose elsewhere would call all three "hidden from the
+        # model". Making a chosen name acceptable to the provider is the adapter's job: one whose
+        # provider rejects a `tool_choice` naming a tool-addition definition redeclares it, as
+        # `OpenAIResponsesModel._build_responses_request_params` does.
         withheld_tool_names = {
             tool.name
             for tool in model_request_parameters.function_tools
@@ -214,9 +215,10 @@ def support_tool_forcing(
     """Whether to send a forced tool choice, given why it can't be sent (if it can't).
 
     A forced choice Pydantic AI resolved itself (such as an output tool's) falls back to an unforced one;
-    an explicit forcing `tool_choice` raises a `UserError` with the reason instead. Where forcing would stop
-    the request from thinking (`disables_thinking`), a resolved forced choice falls back too, while an explicit
-    one is still sent.
+    an explicit forcing `tool_choice` raises a `ModelFeatureUnsupportedError` with the reason instead, before
+    the request is sent, so `ModelFallback` and `FallbackModel` fall back on it to a model that can force tool
+    use. Where forcing would stop the request from thinking (`disables_thinking`), a resolved forced choice
+    falls back too, while an explicit one is still sent.
     """
     explicit_choice = (model_settings or {}).get('tool_choice')
     # `ToolOrOutput` and `[]` only resolve to a forced choice when the output type rules out direct output, so like
@@ -224,8 +226,7 @@ def support_tool_forcing(
     explicit_forcing = explicit_choice == 'required' or (isinstance(explicit_choice, list) and bool(explicit_choice))
     if unavailable_reason is not None:
         if explicit_forcing:
-            raise UserError(
-                f'tool_choice={explicit_choice!r} is not supported by model {model_name!r}. {unavailable_reason}'
-            )
+            message = f'tool_choice={explicit_choice!r} is not supported by model {model_name!r}. {unavailable_reason}'
+            raise ModelFeatureUnsupportedError(model_name, 'tool_choice', message)
         return False
     return explicit_forcing or not disables_thinking

@@ -8,15 +8,14 @@ from typing import TYPE_CHECKING, Any, overload
 from opentelemetry.trace import NoOpTracer
 
 from pydantic_ai.messages import ModelMessage
-from pydantic_ai.tools import RunContext
+from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.usage import RunUsage
 from pydantic_ai_harness.compaction._shared import SupportsFocus, compact_with_span
 
 if TYPE_CHECKING:
     from opentelemetry.trace import Tracer
 
-    from pydantic_ai._run_context import AgentDepsT
-    from pydantic_ai.models import Model
+    from pydantic_ai.models import KnownModelName, Model
     from pydantic_ai_harness.compaction._shared import CompactionStrategy
 
 
@@ -25,7 +24,7 @@ async def compact_now(
     strategy: CompactionStrategy[None],
     messages: list[ModelMessage],
     *,
-    model: Model | str,
+    model: Model | KnownModelName | str,
     focus: str | None = None,
     usage: RunUsage | None = None,
     conversation_id: str | None = None,
@@ -39,7 +38,7 @@ async def compact_now(
     strategy: CompactionStrategy[AgentDepsT],
     messages: list[ModelMessage],
     *,
-    model: Model | str,
+    model: Model | KnownModelName | str,
     deps: AgentDepsT,
     focus: str | None = None,
     usage: RunUsage | None = None,
@@ -53,7 +52,7 @@ async def compact_now(
     strategy: CompactionStrategy[Any],
     messages: list[ModelMessage],
     *,
-    model: Model | str,
+    model: Model | KnownModelName | str,
     focus: str | None = None,
     deps: Any = None,
     usage: RunUsage | None = None,
@@ -97,7 +96,7 @@ async def compact_now(
         tracer: Tracer the `compact_messages` span is started on. Defaults to a no-op tracer,
             which records nothing.
         tokenizer: Tokenizer the span's before/after counts are measured with. Pass the one the
-            strategy was configured with, or the span reports the 4-characters heuristic for a
+            strategy was configured with, or the span reports the built-in text estimate for a
             run the in-run path measured differently. `CompactionStrategy` does not promise a
             `tokenizer` attribute, so it cannot be read off `strategy`.
 

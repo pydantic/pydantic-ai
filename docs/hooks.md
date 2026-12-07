@@ -9,6 +9,16 @@ Hooks let you intercept and modify agent behavior at every stage of a run — mo
 
 The [`Hooks`][pydantic_ai.capabilities.Hooks] capability is the recommended way to add [lifecycle hooks](capabilities/custom.md#hooking-into-the-lifecycle) for application-level concerns like logging, metrics, and lightweight validation. For reusable capabilities that combine hooks with tools, instructions, or model settings, subclass [`AbstractCapability`][pydantic_ai.capabilities.AbstractCapability] instead — see [Building custom capabilities](capabilities/custom.md).
 
+## Hook lifecycle
+
+Every stage of a run (the run itself, each node, model request, tool call, and output) has the same hook lifecycle:
+
+```text
+wrap_* enter → before_* → operation (on_*_error if it fails) → after_* → wrap_* exit
+```
+
+A `wrap_*` hook that returns without calling its handler skips everything inside it. [`run_stream()` handles node hooks differently](#node-hooks), and [Hook ordering](#hook-ordering) covers how several hooks and capabilities combine.
+
 ## Quick start
 
 Create a [`Hooks`][pydantic_ai.capabilities.Hooks] instance, register hooks via `@hooks.on.*` decorators, and pass it to your agent:
@@ -103,7 +113,7 @@ async def log_request(
     return request_context
 
 
-agent = Agent('openai-responses:gpt-5.4', capabilities=[request_logging_hooks])
+agent = Agent('openai-responses:{{ openai:medium.name }}', capabilities=[request_logging_hooks])
 ```
 
 Pydantic AI skips hooks owned by a deferred `Hooks` instance until its capability is loaded.
@@ -121,9 +131,11 @@ Use on-demand hooks for optional behavior that only applies after the capability
 | `run` | `run=` | `wrap_run` |
 | `run_error` | `run_error=` | `on_run_error` |
 
-Run hooks fire once per agent run. `wrap_run` (registered via `hooks.on.run`) wraps the entire run and supports error recovery.
+The run lifecycle is dispatched once per agent run. `wrap_run` (registered via `hooks.on.run`) runs once and encloses `before_run`, graph iteration with `on_run_error` recovery, and `after_run`; a wrapper that does not call its handler skips those inner hooks.
 
 A [realtime session](realtime/capabilities.md) is a run: the same four hooks fire once around the session, with `wrap_run` recovery and `after_run` result transformation applied when the session closes.
+
+So is [`compact_history()`][pydantic_ai.agent.AbstractAgent.compact_history], which ends after its compaction step without a model response: `wrap_run`, `after_run` and the final `AgentRunResultEvent` get a result whose `output` is `None`, whatever the agent's `output_type`. A hook that reads `result.output`, say to log, validate or store the answer, should allow for `None` there. Its one model request step compacts inside the `wrap_model_request` chain and then ends without sending the request, by raising a `BaseException` that isn't an `Exception` out of `handler()`: let it propagate, as `except Exception` does.
 
 ### Node hooks
 
@@ -139,25 +151,71 @@ Node hooks fire for each graph step ([`UserPromptNode`][pydantic_ai.agent.UserPr
 Node hooks fire no matter how the run is driven: [`agent.run()`][pydantic_ai.agent.AbstractAgent.run], [`agent_run.next()`][pydantic_ai.run.AgentRun.next], and `async for node in agent_run:` over [`agent.iter()`][pydantic_ai.agent.Agent.iter] all advance the run the same way.
 
 !!! note
-    [`agent.run_stream()`][pydantic_ai.agent.AbstractAgent.run_stream] is the exception: it hands you the result as soon as the final output is found mid-stream, so the model request that produced it gets `before_node_run` but not `wrap_node_run` or `after_node_run`. The hooks fire in full for every other node, including the one that ends the run.
+    [`agent.run_stream()`][pydantic_ai.agent.AbstractAgent.run_stream] splits the node lifecycle around streaming: `before_node_run` fires before the stream opens. For non-final streamed nodes, `wrap_node_run` encloses only graph advancement; `on_node_run_error` and `after_node_run` run outside it. The final streamed `ModelRequestNode` skips `wrap_node_run` and `after_node_run` because `run_stream()` returns as soon as it finds final output mid-stream.
 
 ### Model request hooks
 
 | `hooks.on.` | Constructor kwarg | `AbstractCapability` method |
 |---|---|---|
+| `process_history` | `process_history=` | `process_history` |
 | `before_model_request` | `before_model_request=` | `before_model_request` |
+| `prepare_model_request` | `prepare_model_request=` | `prepare_model_request` |
 | `after_model_request` | `after_model_request=` | `after_model_request` |
 | `model_request` | `model_request=` | `wrap_model_request` |
 | `model_request_error` | `model_request_error=` | `on_model_request_error` |
 
-Model request hooks fire around each LLM call. [`ModelRequestContext`][pydantic_ai.models.ModelRequestContext] bundles `model`, `messages`, `model_settings`, and `model_request_parameters`. To swap the model for a given request, set `request_context.model` to a different [`Model`][pydantic_ai.models.Model] instance.
+Model request hooks fire around each model request step, which usually makes one LLM call, and more when a hook asks for another attempt. [`ModelRequestContext`][pydantic_ai.models.ModelRequestContext] bundles `model`, `messages`, `model_settings`, and `model_request_parameters`. To swap the model for a given request, set `request_context.model` to a different [`Model`][pydantic_ai.models.Model] instance.
+
+`before_model_request` and `model_request` (wrap) use the same message-persistence rules. Each receives two top-level views of the messages:
+
+- Mutating or assigning `request_context.messages` changes only the current model request (except for the deprecated appends below).
+- Mutating the `ctx.messages` list changes persistent history returned by `all_messages()` and used by later requests, but not the current model request.
+- To change both, update both explicitly.
+
+!!! note "Deprecated: adding to `request_context.messages` in place in `before_model_request`"
+    For backward compatibility, messages that `before_model_request` appends to `request_context.messages` with `append`, `extend` or `+=` are still also added to the end of `ctx.messages`, with a [`PydanticAIDeprecationWarning`][pydantic_ai.exceptions.PydanticAIDeprecationWarning]. To keep a message in both places without the warning, assign a new list to `request_context.messages` and add the message to `ctx.messages`.
+
+[`ProcessHistory`][pydantic_ai.capabilities.ProcessHistory] and compaction deliberately update both, preserving their existing history-rewriting contract. Because a history processor transforms the current request view and makes its whole result persistent, its position relative to other message hooks remains significant.
+
+A history processor is a [`process_history`][pydantic_ai.capabilities.AbstractCapability.process_history] hook. [Which hook to use for the history](#which-hook-when) compares it with compaction and request-only changes.
+
+!!! warning "Message objects may still be shared"
+    [`ModelRequestContext.messages`][pydantic_ai.models.ModelRequestContext.messages] is an independent shallow top-level list, not an independent object graph. Apart from the deprecated appends above, changing that outer list only affects the current request. Retained messages and their nested parts may be the same objects as those in `ctx.messages`, so mutating a contained message or part in place can also change persistent history and later requests. For an isolated change below the list level, construct replacement messages and parts down to the level being changed, for example with [`dataclasses.replace`](https://docs.python.org/3/library/dataclasses.html#dataclasses.replace).
 
 To skip the model call entirely, raise [`SkipModelRequest(response)`][pydantic_ai.exceptions.SkipModelRequest] from `before_model_request` or `model_request` (wrap).
 
+`before_model_request` runs once per request step. `prepare_model_request` runs before every *attempt* at the request, with `request_context.model` set to the model about to serve it, which differs from the step's model when a hook moves the request to another model by raising [`RetryModelRequest`][pydantic_ai.exceptions.RetryModelRequest]. Use it for preparation that depends on the model; see [Retrying and falling back](capabilities/custom.md#model-request-attempts).
+
 !!! note
-    These hooks fire **once per model turn**, even when a provider pauses mid-turn (Anthropic `pause_turn`) or returns a background response (OpenAI background mode) and the agent transparently continues it. `before_model_request` runs before the turn starts, `wrap_model_request` wraps the whole turn including any continuations, and `after_model_request` receives the single completed [`ModelResponse`][pydantic_ai.messages.ModelResponse].
+    `before_model_request` and `wrap_model_request` run **once per model turn**, even when a provider pauses mid-turn (Anthropic `pause_turn`) or returns a background response (OpenAI background mode), or waits for a [batch](batch.md) result, and the agent transparently continues it. `wrap_model_request` is the outermost layer: its handler runs `before_model_request` and then each attempt at the turn. `prepare_model_request`, `on_model_request_error` and `after_model_request` run once per *attempt*: a turn usually makes one, and `after_model_request` receives its completed [`ModelResponse`][pydantic_ai.messages.ModelResponse], including any continuations. When a hook raises [`RetryModelRequest`][pydantic_ai.exceptions.RetryModelRequest], as [`ModelFallback`](capabilities/model-fallback.md) does, they run again for the next attempt, so `after_model_request` can see a response that is then rejected. See [Retrying and falling back](capabilities/custom.md#model-request-attempts). When the run's output type includes [`PendingModelResponse`](batch.md#ending-a-run-while-it-waits) and the turn ends while the provider is still working on it, `after_model_request` receives that pending response, with `state='suspended'`, instead.
 
     When a run resumes a suspended turn from [`message_history`](message-history.md), `before_model_request` and `wrap_model_request` see that suspended [`ModelResponse`][pydantic_ai.messages.ModelResponse] as the last entry in `request_context.messages`: it's the continuation seed that will be echoed back to the provider, mirroring what actually goes over the wire.
+
+!!! note "Context variables in streamed model requests"
+    In [`run_stream()`][pydantic_ai.agent.AbstractAgent.run_stream], context-variable values set by an async `before_model_request` hook are available to later tool, output, and run hooks, as in a non-streamed run. Values set later in that model request (for example, after a wrapper's handler returns) may not be. Use mutable [dependencies](dependencies.md) for state that must be shared throughout the run.
+
+#### Which hook to use for the history {#which-hook-when}
+
+In short:
+
+- To replace older messages with a summary, or anything else that calls a model or does I/O, use compaction ([`compact_history`][pydantic_ai.capabilities.AbstractCapability.compact_history]).
+- For a deterministic change that should stick in the run's history (filter, redact, trim, deduplicate), use [`process_history`][pydantic_ai.capabilities.AbstractCapability.process_history].
+- To change only what one request sends, use `before_model_request`, or `prepare_model_request` when the change depends on the model serving the attempt.
+
+Three kinds of hook change the messages a model is sent. They differ in when they run and in whether what they change stays in the run's history:
+
+| | Compacting history (summaries) | Other history changes (filter, redact, trim) | Request-only changes |
+| --- | --- | --- | --- |
+| **Use** | [`compact_history`][pydantic_ai.capabilities.AbstractCapability.compact_history], or a compaction strategy built on it ([`NativeCompaction`][pydantic_ai.capabilities.NativeCompaction], [Pydantic AI Harness](capabilities/compaction.md#pydantic-ai-harness) `SummarizingCompaction`) | [`process_history`][pydantic_ai.capabilities.AbstractCapability.process_history] ([`ProcessHistory`][pydantic_ai.capabilities.ProcessHistory]) | `before_model_request`; `prepare_model_request` when the change depends on the model serving the attempt |
+| **Runs** | Only when compaction is [asked for](capabilities/compaction.md#requesting-compaction) (`request_compaction()`, `compact=`) or after a context overflow, once per attempt | Once per request step, before compaction | `before_model_request` once per request step; `prepare_model_request` once per attempt |
+| **Stored history or only what's sent** | Both: once the attempt's response is accepted, the compacted history replaces the run's history, with the persistent originals of the messages it kept | Both: its result is what's sent and is written back to the run's history (`all_messages()`, later requests) | Only what's sent: assigning `request_context.messages` changes the current request. Changing stored history means mutating `ctx.messages` explicitly |
+| **`ModelFallback` and retries** | Per attempt, for the model serving it. A compaction for an attempt that then fails is discarded, and its usage counts like a failed attempt's. On a context overflow it compacts and sends to the same model once more. `NativeCompaction` doesn't compact for a [`FallbackModel`][pydantic_ai.models.fallback.FallbackModel], since which of its models answers isn't known in advance | Per step, so every fallback candidate, and every retry of the step (`RetryModelRequest`), sees the same processed history. A later step (a tool round, an output retry) processes the history again, as it now stands | `before_model_request`: per step, every candidate sees its change. `prepare_model_request`: again for each attempt, with that attempt's model |
+| **Durable execution** | Runs in workflow code. A request through `request.conversation_request.model` is a durable model operation; other I/O belongs in a [`durable_operation`][pydantic_ai.capabilities.durable_operation]. `request_compaction()` raises inside a durable unit | Runs in workflow code, where `before_model_request` runs, so it's re-run on replay and has to be deterministic. For I/O (such as an LLM summarizer), decorate the hook itself with `durable_operation`, which makes it one durable unit per step, or call one from it; or do the summarizing in compaction instead | Runs in workflow code, with the same rule: deterministic, I/O in a `durable_operation` |
+| **Realtime sessions** | Doesn't run: sessions don't compact | Doesn't run yet. Opening a session warns about it | Doesn't run: sessions make no model requests. Opening a session warns about these hooks |
+
+Within one request step, the order is: `process_history`, then `before_model_request`, for each capability in turn; then, for each attempt, `prepare_model_request`, `compact_history` (if compaction was asked for), the model's own message preparation, and the request. So compaction always compacts the processed history, and a call to `request_compaction()` from a processor is served by the step's first attempt.
+
+Compaction keeps the standing system prompt that the history it's given opens with ahead of its summary, and the run raises a [`UserError`][pydantic_ai.exceptions.UserError] for a compaction that doesn't. That history is the processed one, so a processor that drops or reorders the leading system prompt changes what every later compaction has to keep.
 
 ### Tool validation hooks
 
@@ -175,7 +233,11 @@ Validation hooks fire when the model's JSON arguments are parsed and validated. 
 
 To skip validation, raise [`SkipToolValidation(args)`][pydantic_ai.exceptions.SkipToolValidation] from `before_tool_validate` or `tool_validate` (wrap).
 
-A tool call can only be [deferred](deferred-tools.md) once its arguments have been validated, since whoever resolves the deferral is shown those arguments. So [`ApprovalRequired`][pydantic_ai.exceptions.ApprovalRequired] and [`CallDeferred`][pydantic_ai.exceptions.CallDeferred] can be raised from `after_tool_validate` (and from `tool_validate` after its `handler()` has returned), but raising them from `before_tool_validate`, from `tool_validate` before it calls `handler()`, or from `tool_validate_error` is a [`UserError`][pydantic_ai.exceptions.UserError]. To decide per tool rather than per capability, use the tool's [`args_validator`](tools-advanced.md#args-validator).
+A tool call can only be [deferred](deferred-tools.md) once its arguments have been validated, so a call with invalid arguments is retried instead of reaching whoever resolves the deferral. So [`ApprovalRequired`][pydantic_ai.exceptions.ApprovalRequired] and [`CallDeferred`][pydantic_ai.exceptions.CallDeferred] can be raised from `after_tool_validate` (and from `tool_validate` after its `handler()` has returned), but raising them from `before_tool_validate`, from `tool_validate` before it calls `handler()`, or from `tool_validate_error` is a [`UserError`][pydantic_ai.exceptions.UserError]. A deferral from a tool's [`args_validator`](tools-advanced.md#args-validator) is held until `after_tool_validate` has checked the validated arguments; a deferral raised by `tool_validate` after its handler returns happens after that gate has already run.
+
+An [external tool](deferred-tools.md#external-tool-execution) is executed outside the run, which therefore can't approve its calls, so raising `ApprovalRequired` while validating one is a [`UserError`][pydantic_ai.exceptions.UserError]. Raise `CallDeferred` instead, with any `metadata` the code that executes the call needs to approve it.
+
+Whoever resolves the deferral can see the arguments as these hooks rewrote them in [`validated_args`][pydantic_ai.tools.DeferredToolRequests.validated_args], while the deferred `ToolCallPart` keeps the model's. If they approve the call, the hooks run again on the model's arguments. [Human-in-the-Loop Tool Approval](deferred-tools.md#human-in-the-loop-tool-approval) covers a hook whose rewrite can differ the second time.
 
 ### Tool execution hooks
 
@@ -271,7 +333,7 @@ For pure application-level handler registration without other hooks, the dedicat
 
 `run_event_stream` wraps the full event stream as an async generator. `event` observes individual events at the same dispatch point as capability [`on_event`][pydantic_ai.capabilities.on_event] listeners. Callbacks can be synchronous or asynchronous and return `None`.
 
-Tool and model events flow through this stream, along with framework events such as [`EnqueuedMessagesEvent`][pydantic_ai.messages.EnqueuedMessagesEvent] when messages [injected mid-run](message-history.md#injecting-messages-mid-run) with [`ctx.enqueue()`][pydantic_ai.tools.RunContext.enqueue] enter run history, application [custom events](agent.md#custom-events), and the [capability events](capabilities/overview.md#capability-events) published by capabilities. Because an `event` callback belongs to the application rather than to a capability, it is also a place to [emit](agent.md#custom-events) a [`CustomEvent`][pydantic_ai.messages.CustomEvent] of your own, which is how you [republish a capability's internal event](capabilities/overview.md#capability-events) to a frontend. An `event` callback also participates in [immediately dispatched](capabilities/overview.md#reacting-to-events) capability decision events, so application code can set decision fields before the emitter continues. During a [realtime session](realtime/capabilities.md), both hooks fire, and realtime-only [`RealtimeEvent`][pydantic_ai.realtime.RealtimeEvent] members flow through the same stream.
+Tool and model events flow through this stream, along with framework events such as [`EnqueuedMessagesEvent`][pydantic_ai.messages.EnqueuedMessagesEvent] when messages [injected mid-run](message-history.md#injecting-messages-mid-run) with [`ctx.enqueue()`][pydantic_ai.tools.RunContext.enqueue] enter run history, application [custom events](agent.md#custom-events), and the [capability events](capabilities/overview.md#capability-events) published by capabilities. Because an `event` callback belongs to the application rather than to a capability, it is also a place to [emit](agent.md#custom-events) a [`CustomEvent`][pydantic_ai.messages.CustomEvent] of your own, which is how you [republish a capability's internal event](capabilities/overview.md#capability-events) to a frontend. An `event` callback also participates in [immediately dispatched](capabilities/overview.md#reacting-to-events) capability decision events, so application code can set decision fields before the emitter continues. During a [realtime session](realtime/capabilities.md), both hooks fire, and realtime-only [`RealtimeSessionEvent`][pydantic_ai.messages.RealtimeSessionEvent] members flow through the same stream.
 
 Pass event classes to filter the callback:
 
@@ -411,7 +473,11 @@ Timeouts are set via the decorator parameter (`@hooks.on.before_model_request(ti
 
 ## Wrap hooks
 
-Wrap hooks let you surround an operation with setup/teardown logic. In the `hooks.on` namespace, wrap hooks drop the `wrap_` prefix — `hooks.on.model_request` corresponds to `wrap_model_request`:
+Wrap hooks are the outermost layer of a stage, so they can surround the complete lifecycle with setup and teardown logic. Calling the supplied `handler` runs the `before_*` chain, the core operation with `on_*_error` recovery, and the `after_*` chain. Returning without calling the handler skips that inner lifecycle.
+
+A short-circuiting wrapper also skips policy hooks in `before_*`. Put mandatory authorization in an outer wrapper or outside any short-circuitable cache.
+
+In the `hooks.on` namespace, wrap hooks drop the `wrap_` prefix — `hooks.on.model_request` corresponds to `wrap_model_request`:
 
 ```python {title="hooks_wrap.py"}
 from pydantic_ai import Agent, ModelRequestContext, RunContext
@@ -440,9 +506,11 @@ print(wrap_log)
 
 ## Hook ordering
 
-Within a single [`Hooks`][pydantic_ai.capabilities.Hooks] instance, `before_*`, `after_*`, and `on_*_error` fire in **registration order** (the order they were defined or passed to the constructor). `wrap_*` nests as middleware, with the first-registered wrapper as the outermost layer.
+For every stage, the `wrap_*` hooks enclose the rest of the [hook lifecycle](#hook-lifecycle).
 
-Across multiple capabilities, the [composition rules](capabilities/custom.md#composition-and-middleware-semantics) apply: `before_*` fires in capability order, `after_*` fires in reverse capability order, and `wrap_*` nests as middleware with the first capability outermost.
+Within a single [`Hooks`][pydantic_ai.capabilities.Hooks] instance, `before_*`, `after_*`, and `on_*_error` functions fire in **registration order** (the order they were defined or passed to the constructor). Registered `wrap_*` functions nest as middleware, with the first registered wrapper outermost.
+
+Across multiple capabilities, the [composition rules](capabilities/custom.md#composition-and-middleware-semantics) apply: `before_*` fires in capability order, `after_*` and `on_*_error` fire in reverse capability order, and `wrap_*` nests with the first capability outermost. These families do not interleave capability by capability: all wrappers are entered before any `before_*` hook, so even the innermost capability's wrapper runs before the outermost capability's `before_*` hook.
 
 Hook timing also affects what is populated on [`RunContext`][pydantic_ai.tools.RunContext]. Early run and node hooks can fire before the current step's tool manager and model request parameters have been assembled. At that point `ctx.available_tool_names` can still include tool-search discoveries reconstructed from history, but `ctx.tools` and current request parameters may be empty or reflect the previous step. `before_model_request` and later model-request hooks see the request about to be sent, including the current function tools, native tools, and model settings. Tool and output hooks see the state for the call or output currently being processed.
 
@@ -456,31 +524,38 @@ Error hooks (`*_error` in the `hooks.on` namespace, `on_*_error` on `AbstractCap
 - **Raise a different exception** — transforms the error
 - **Return a result** — suppresses the error
 
+They run around failures from the core operation, inside the wrapped handler. Recovery therefore happens before control returns through the `wrap_*` chain: wrappers see the recovered result, and only unrecovered failures propagate out through them. Exceptions from `before_*`, `after_*`, or `wrap_*` are outside the corresponding error hook's scope.
+
 See [Error hooks](capabilities/custom.md#error-hooks) for the full pattern and recovery types.
 
 ## Triggering retries with `ModelRetry` and failures with `ToolFailed` {#triggering-retries-with-modelretry}
 
-Hooks can raise [`ModelRetry`][pydantic_ai.exceptions.ModelRetry] to ask the model to try again with a custom message — the same exception used in [tool functions](tools-advanced.md#tool-retries) and output validators.
+Hooks can raise [`ModelRetry`][pydantic_ai.exceptions.ModelRetry] to ask the model to try again with a custom message — the same exception used in [tool functions](tools-advanced.md#tool-retries) and output validators. `ModelRetry` always means "ask the model again": to abort the run from a hook instead, raise any other exception and it propagates to the caller.
 
-**Model request hooks** (`after_model_request`, `wrap_model_request`, `on_model_request_error`):
+**Model request hooks** (`before_model_request`, `after_model_request`, `wrap_model_request`, `on_model_request_error`):
 
-- The retry message is sent back to the model as a [`RetryPromptPart`][pydantic_ai.messages.RetryPromptPart]
+- The retry message is sent back to the model as a [`RetryFeedbackPart`][pydantic_ai.messages.RetryFeedbackPart], rendered in Pydantic AI's own voice rather than the user's — see [Feedback that belongs to no tool call](retries.md#feedback-that-belongs-to-no-tool-call)
+- `before_model_request`: no response is saved, since the model wasn't called. The next request adds the retry message to the existing history, and `before_model_request` hooks run again for it, so a hook that always raises uses up the retry budget
 - `after_model_request`: the original response is preserved in message history so the model can see what it said
 - `wrap_model_request`: the response is preserved only if the handler was called
 - Retries count against the output side of the agent's retry budget
+- [`run_stream()`][pydantic_ai.agent.AbstractAgent.run_stream] can't retry a response it has already streamed as final output, so a `ModelRetry` rejecting it raises [`UnexpectedModelBehavior`][pydantic_ai.exceptions.UnexpectedModelBehavior] when the `async with` block exits. [`run_stream_events()`][pydantic_ai.agent.AbstractAgent.run_stream_events] and [`iter()`][pydantic_ai.agent.Agent.iter] retry it
+- On a streamed request, `after_model_request` runs once the model stream ends, before the stream the consumer reads ends, so a [`ModelResponseRejectedEvent`][pydantic_ai.messages.ModelResponseRejectedEvent] reporting its `ModelRetry` comes [right after the rejected response's events](agent.md#rejected-responses). The run counts the response's usage at that point too, rather than when the consumer leaves the stream, as it does without such a hook
 
-**Tool hooks** (`before/after_tool_validate`, `before/after_tool_execute`, `wrap_tool_execute`, `on_tool_execute_error`):
+**Tool hooks** (`before/after_tool_validate`, `wrap_tool_validate`, `on_tool_validate_error`, `before/after_tool_execute`, `wrap_tool_execute`, `on_tool_execute_error`):
 
-- Converted to tool retry prompts, same as when a tool function raises `ModelRetry`
+- Converted to retried tool results, same as when a tool function raises `ModelRetry`
 - Retries count against the tool's `max_retries` limit
 
-**Output hooks** (`before/after_output_validate`, `before/after_output_process`, `wrap_output_process`, `on_output_process_error`):
+**Output hooks** (`before/after_output_validate`, `wrap_output_validate`, `on_output_validate_error`, `before/after_output_process`, `wrap_output_process`, `on_output_process_error`):
 
-- Converted to retry prompts, same as when an output function raises `ModelRetry`
+- Converted to retries, same as when an output function raises `ModelRetry`
 - For tool output, retries count against the tool's `max_retries` limit
 - For text output, retries count against the output side of the agent's retry budget
 
-[`ModelRetry`][pydantic_ai.exceptions.ModelRetry] from `wrap_model_request`, `wrap_tool_execute`, or `wrap_output_process` is control flow and bypasses the corresponding `on_*_error` hook. [`ToolFailed`][pydantic_ai.exceptions.ToolFailed] is control flow only at the tool boundary, so it bypasses `on_tool_execute_error`. From model-request and output-process hooks, `ToolFailed` is an ordinary exception and is passed to `on_model_request_error` or `on_output_process_error`.
+An `on_*_error` hook only covers its stage's core operation. [`ModelRetry`][pydantic_ai.exceptions.ModelRetry] raised by a `before_*`, `after_*`, or `wrap_*` hook therefore bypasses it. From a core operation, `ModelRetry` is passed to `on_tool_validate_error` and `on_output_validate_error`, but bypasses `on_model_request_error`, `on_tool_execute_error`, and `on_output_process_error` as control flow.
+
+[`ToolFailed`][pydantic_ai.exceptions.ToolFailed] bypasses the tool-validation and tool-execution error hooks. From the core model call or core output processing it is an ordinary exception passed to `on_model_request_error` or `on_output_process_error`; when raised by a `before_*`, `after_*`, or `wrap_*` hook, it is outside the corresponding error hook's scope.
 
 Tool validation and execution hooks can also raise [`ToolFailed`][pydantic_ai.exceptions.ToolFailed] to report a failed tool result without consuming the tool's retry budget. This has the same model-visible outcome and retry-budget behavior as raising `ToolFailed` from the tool function itself, and is useful when an error hook converts a third-party exception into a failure the model can see.
 

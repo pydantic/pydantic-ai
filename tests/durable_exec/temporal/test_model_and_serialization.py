@@ -1,18 +1,23 @@
 from __future__ import annotations
 
+import asyncio
+import json
 import re
 import sys
 import uuid
 import warnings
-from collections.abc import AsyncGenerator, AsyncIterable, Callable, Sequence
+from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Callable, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from datetime import timedelta
-from typing import Annotated, Any, Literal
-from unittest.mock import Mock, patch
+from datetime import UTC, datetime, timedelta
+from typing import Annotated, Any, Literal, cast
+from unittest.mock import AsyncMock, Mock, patch
 
+import anyio
+import httpx2
 import pytest
 from pydantic import BaseModel, TypeAdapter
+from pydantic_core import to_jsonable_python
 
 from pydantic_ai import (
     Agent,
@@ -20,8 +25,12 @@ from pydantic_ai import (
     BinaryContent,
     BinaryImage,
     CodeExecutionTool,
+    DeprecatedModelWarning,
     DocumentUrl,
     FilePart,
+    FunctionToolset,
+    ImageUrl,
+    ModelDeprecation,
     ModelMessage,
     ModelRequest,
     ModelResponse,
@@ -40,19 +49,63 @@ from pydantic_ai import (
     WebSearchTool,
     WebSearchUserLocation,
 )
+from pydantic_ai._enqueue import recording_unit_side_effects
+from pydantic_ai._framing import lookalike_note_announcement
+from pydantic_ai._instrumentation import model_request_parameters_attributes
+from pydantic_ai._model_request_attempts import AttemptTiming, attempt_timing, mark_attempt_timing
+from pydantic_ai._run_context import with_tool_name_layer
+from pydantic_ai._unsupported_settings import raise_warnings, warn_unsupported_settings
 from pydantic_ai._warnings import PydanticAIDeprecationWarning
 from pydantic_ai.capabilities import (
+    Capability,
+    DynamicCapability,
     Instrumentation,
+    ModelFallback,
     NativeTool,
 )
+from pydantic_ai.capabilities.mcp import MCP
 from pydantic_ai.direct import model_request_stream
+from pydantic_ai.durable_exec._utils import (
+    mark_resolved_output_mode,
+    mark_streamed_before_failing,
+    resolved_output_mode,
+    streamed_before_failing,
+)
 from pydantic_ai.exceptions import (
+    FallbackExceptionGroup,
+    ModelAPIError,
+    ModelAuthenticationError,
+    ModelConnectionError,
+    ModelContextWindowExceededError,
+    ModelEmptyResponseError,
+    ModelFeatureUnsupportedError,
+    ModelHTTPError,
+    ModelInvalidResponseError,
+    ModelNotFoundError,
+    ModelRateLimitError,
+    ModelRequestRejectedError,
+    ModelServerError,
+    ModelTimeoutError,
+    RetryModelRequest,
+    UnsupportedSettingWarning,
     UserError,
 )
 from pydantic_ai.messages import (
     CUSTOM_EVENT_TYPES,
+    AgentInstructionSource,
     CapabilityEvent,
+    CapabilityInstructionSource,
+    CompactionEndEvent,
+    CompactionPart,
+    CompactionRecord,
     CustomEvent,
+    InstructionDeltaPart,
+    InstructionId,
+    InstructionPart,
+    ModelRequestAttempt,
+    RunInstructionSource,
+    ThinkingPart,
+    ToolsetInstructionSource,
     UnknownCustomEvent,
     UploadedFile,
 )
@@ -62,11 +115,14 @@ from pydantic_ai.models import (
     infer_model,
     infer_model_profile,
 )
+from pydantic_ai.models.decision import DecisionHandOff, UnsureRoute
 from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.models.test import TestModel
-from pydantic_ai.profiles import DEFAULT_PROFILE, ModelProfile
+from pydantic_ai.native_tools import AbstractNativeTool, MCPServerTool
+from pydantic_ai.output import StructuredOutputMode
+from pydantic_ai.profiles import DEFAULT_PROFILE, ModelProfile, merge_profile
 from pydantic_ai.tools import ToolDefinition
 
 from ..._inline_snapshot import snapshot
@@ -76,7 +132,7 @@ try:
     import temporalio.api.common.v1
     from temporalio import workflow
     from temporalio.activity import _Definition as ActivityDefinition  # pyright: ignore[reportPrivateUsage]
-    from temporalio.client import Client
+    from temporalio.client import Client, WorkflowFailureError
     from temporalio.contrib.opentelemetry import TracingInterceptor
     from temporalio.contrib.pydantic import PydanticPayloadConverter, pydantic_data_converter
     from temporalio.converter import (
@@ -86,12 +142,16 @@ try:
         PayloadCodec,
         StorageDriver,
     )
+    from temporalio.exceptions import ActivityError, ApplicationError
     from temporalio.testing import ActivityEnvironment
     from temporalio.worker import Replayer, UnsandboxedWorkflowRunner, Worker
     from temporalio.worker.workflow_sandbox import SandboxedWorkflowRunner
     from temporalio.workflow import ActivityConfig
 
-    from pydantic_ai.durable_exec._toolset import CallToolResult
+    from pydantic_ai.durable_exec._toolset import (
+        CallToolResult,
+        _ToolReturn,  # pyright: ignore[reportPrivateUsage]
+    )
     from pydantic_ai.durable_exec.temporal import (
         AgentPlugin,
         LogfirePlugin,
@@ -111,7 +171,24 @@ try:
         TemporalModel,
         _CancelParams as _ModelCancelParams,  # pyright: ignore[reportPrivateUsage]
     )
-    from pydantic_ai.durable_exec.temporal._run_context import TemporalRunContext
+    from pydantic_ai.durable_exec.temporal._model_errors import (
+        _retry_policy_type,  # pyright: ignore[reportPrivateUsage]
+        model_errors_as_application_errors,
+        rebuilt_model_errors,
+        rebuilt_retry_requests,
+        retry_requests_as_application_errors,
+    )
+    from pydantic_ai.durable_exec.temporal._replay_safe_tracer_provider import ReplaySafeSDKTracerProvider
+    from pydantic_ai.durable_exec.temporal._run_context import TemporalRunContext, deserialize_run_context
+    from pydantic_ai.durable_exec.temporal._toolset import (
+        non_retryable_subclasses_as_application_errors,
+        with_non_retryable_errors,
+    )
+    from pydantic_ai.durable_exec.temporal._transports import (
+        _CompactMessagesParams,  # pyright: ignore[reportPrivateUsage]
+        _CompactMessagesTransport,
+        _ModelRequestTransport,
+    )
 
     from .sandbox_workflow import PydanticAIPluginSandboxWorkflow
 except ImportError:  # pragma: lax no cover
@@ -133,6 +210,11 @@ try:
     from logfire import Logfire
     from logfire._internal.config import LogfireConfig
     from logfire._internal.tracer import _ProxyTracer  # pyright: ignore[reportPrivateUsage]
+    from logfire.testing import CaptureLogfire
+    from opentelemetry.sdk.trace import SpanLimits, TracerProvider as SDKTracerProvider
+    from opentelemetry.sdk.trace.export import BatchSpanProcessor, SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+    from opentelemetry.sdk.trace.id_generator import RandomIdGenerator
     from opentelemetry.trace import ProxyTracer
 except ImportError:  # pragma: lax no cover
     pytest.skip('logfire not installed', allow_module_level=True)
@@ -159,9 +241,12 @@ with workflow.unsafe.imports_passed_through():
     # https://github.com/temporalio/sdk-python/blob/3244f8bffebee05e0e7efefb1240a75039903dda/tests/test_client.py#L112C1-L113C1
 
     from ..._inline_snapshot import snapshot
+    from ...append_only import drain_events
 
     # Loads `vcr`, which Temporal doesn't like without passing through the import
     from ...conftest import IsDatetime, IsStr, try_import
+    from ...unbuildable_event import UNBUILDABLE_EVENT_WARNING, unbuildable_event_registered
+    from ..responses_websocket import responses_reply, websocket_model
 
     # `_shared` loads the same sandbox-sensitive modules, so import it passed-through as well.
     from ._shared import (
@@ -186,10 +271,18 @@ with workflow.unsafe.imports_passed_through():
     )
 
 with try_import() as anthropic_imports_successful:
-    import anthropic
-
     from pydantic_ai.models.anthropic import AnthropicModel, AnthropicModelSettings
     from pydantic_ai.providers.anthropic import AnthropicProvider
+
+    class _NoInlineSystemAnthropicProvider(AnthropicProvider):
+        """A runtime provider whose profile has no inline system messages, unlike the one inferred from the model string."""
+
+        @staticmethod
+        def model_profile(model_name: str) -> ModelProfile | None:
+            return merge_profile(
+                AnthropicProvider.model_profile(model_name), ModelProfile(supports_inline_system_prompts=False)
+            )
+
 
 # `TemporalAgent` is deprecated in favor of `capabilities=[TemporalDurability(...)]`.
 # These tests exercise the wrapper-agent path on purpose; suppress the warning here
@@ -400,10 +493,14 @@ async def test_logfire_plugin(client: Client):
     assert isinstance(interceptor, TracingInterceptor)
     if isinstance(interceptor.tracer, ProxyTracer):
         assert interceptor.tracer._instrumenting_module_name == 'temporalio'  # pyright: ignore[reportPrivateUsage] # pragma: lax no cover
-    elif isinstance(interceptor.tracer, _ProxyTracer):
+    elif isinstance(interceptor.tracer, _ProxyTracer):  # pragma: lax no cover
         assert interceptor.tracer.instrumenting_module_name == 'temporalio'  # pragma: lax no cover
     else:
         assert False, f'Unexpected tracer type: {type(interceptor.tracer)}'  # pragma: no cover
+
+    worker_config = plugin.configure_worker({'client': client})
+    assert 'interceptors' in worker_config
+    assert worker_config['interceptors'][0] is interceptor
 
     with patch.object(
         temporal_logfire, 'OpenTelemetryConfig', wraps=temporal_logfire.OpenTelemetryConfig
@@ -442,7 +539,8 @@ async def test_logfire_plugin_default_setup(client: Client, monkeypatch: pytest.
     `logfire.configure()` is a reset rather than an additive call: it re-derives every unspecified
     argument from the environment and shuts down the existing tracer provider. Calling it on every
     `Client.connect()` silently discarded a host's own scrubbing patterns, additional span processors,
-    console settings, and service name. Pydantic AI is instrumented either way.
+    console settings, and service name. Pydantic AI is instrumented either way, through a replay-safe tracer provider that shares the
+    configured Logfire provider's resource, sampler, and span processor.
 
     `logfire.DEFAULT_LOGFIRE_INSTANCE` is swapped for a stand-in so the assertions don't depend on
     (or disturb) whatever configuration the rest of the test session has installed globally.
@@ -450,66 +548,381 @@ async def test_logfire_plugin_default_setup(client: Client, monkeypatch: pytest.
     instance = (
         logfire.configure(local=True, send_to_logfire=False) if already_configured else Logfire(config=LogfireConfig())
     )
+    configured_instance = instance if already_configured else logfire.configure(local=True, send_to_logfire=False)
     assert instance.config._initialized is already_configured  # pyright: ignore[reportPrivateUsage]
     monkeypatch.setattr(logfire, 'DEFAULT_LOGFIRE_INSTANCE', instance)
+    logfire_provider = configured_instance.config.get_tracer_provider().provider
+    assert isinstance(logfire_provider, SDKTracerProvider)
 
     configure_calls: list[dict[str, Any]] = []
-    instrumented: list[Logfire] = []
+    instrumented: list[tuple[Logfire, dict[str, Any]]] = []
 
+    # Like the real calls, the stand-ins leave Logfire configured and Pydantic AI instrumented, so the plugin
+    # (which sets up at every client, connect and worker hook) configures and instruments only once.
     def configure(**kwargs: Any) -> Logfire:
         configure_calls.append(kwargs)
-        return instance
+        monkeypatch.setattr(logfire, 'DEFAULT_LOGFIRE_INSTANCE', configured_instance)
+        return configured_instance
 
     def instrument_pydantic_ai(self: Logfire, *args: Any, **kwargs: Any) -> None:
-        instrumented.append(self)
+        instrumented.append((self, kwargs))
+        monkeypatch.setattr(Agent, '_instrument_default', True)
 
     monkeypatch.setattr(logfire, 'configure', configure)
     monkeypatch.setattr(Logfire, 'instrument_pydantic_ai', instrument_pydantic_ai)
+    monkeypatch.setattr(Agent, '_instrument_default', False)
 
-    await Client.connect(client.service_client.config.target_host, plugins=[LogfirePlugin()])
+    plugin = LogfirePlugin()
+    await Client.connect(client.service_client.config.target_host, plugins=[plugin])
+    worker_config = plugin.configure_worker({'client': client})
+    assert 'interceptors' in worker_config
+    assert isinstance(worker_config['interceptors'][0], TracingInterceptor)
 
     assert configure_calls == ([] if already_configured else [{}])
-    assert instrumented == [instance]
+    # Pydantic AI is instrumented through Logfire's own proxy, whose provider is now replay-safe and shares
+    # the configured provider's resource, sampler and span processor.
+    assert instrumented == [(configured_instance, {})]
+    replay_safe_provider = configured_instance.config.get_tracer_provider().provider
+    assert isinstance(replay_safe_provider, ReplaySafeSDKTracerProvider)
+    assert replay_safe_provider.resource is logfire_provider.resource
+    assert replay_safe_provider.sampler is logfire_provider.sampler
+    assert (
+        replay_safe_provider._active_span_processor  # pyright: ignore[reportPrivateUsage]
+        is logfire_provider._active_span_processor  # pyright: ignore[reportPrivateUsage]
+    )
 
 
-@pytest.mark.parametrize('already_instrumented', [True, False])
-def test_logfire_plugin_default_setup_preserves_instrumentation(
-    monkeypatch: pytest.MonkeyPatch, already_instrumented: bool
+@pytest.fixture
+def configured_logfire(monkeypatch: pytest.MonkeyPatch) -> Logfire:
+    instance = logfire.configure(local=True, send_to_logfire=False)
+    monkeypatch.setattr(logfire, 'DEFAULT_LOGFIRE_INSTANCE', instance)
+    return instance
+
+
+def _is_replay_safe(tracer: Any) -> bool:
+    """Whether a tracer handed out by Logfire's proxy currently resolves to a replay-safe tracer."""
+    provider = logfire.DEFAULT_LOGFIRE_INSTANCE.config.get_tracer_provider().provider
+    return isinstance(provider, ReplaySafeSDKTracerProvider) and type(tracer.tracer) is type(provider.get_tracer('x'))
+
+
+def test_replay_safe_logfire_preserves_instrumentation_settings(
+    monkeypatch: pytest.MonkeyPatch, configured_logfire: Logfire
 ):
-    """The default setup leaves a host's own Pydantic AI instrumentation settings alone.
+    """A host's own Pydantic AI instrumentation settings survive and become replay-safe in place.
 
     `instrument_pydantic_ai()` replaces rather than merges `Agent._instrument_default`, so calling it
-    unconditionally turned a deliberate `include_content=False` back on, putting prompts, completions
-    and tool call results on exported spans. A host that hasn't instrumented is still instrumented.
-
-    As in `test_logfire_plugin_default_setup` above, `logfire.DEFAULT_LOGFIRE_INSTANCE`, `configure`
-    and `instrument_pydantic_ai` are swapped for stand-ins so the assertions neither depend on nor
-    disturb whatever configuration the rest of the test session has installed globally.
+    unconditionally would turn a deliberate `include_content=False` back on, putting prompts,
+    completions and tool call results on exported spans.
     """
-    instance = Logfire(config=LogfireConfig())
-    monkeypatch.setattr(logfire, 'DEFAULT_LOGFIRE_INSTANCE', instance)
+    host_settings = InstrumentationSettings(
+        tracer_provider=configured_logfire.config.get_tracer_provider(),
+        include_content=False,
+        include_binary_content=False,
+    )
+    monkeypatch.setattr(Agent, '_instrument_default', host_settings)
+    assert not _is_replay_safe(host_settings.tracer)
 
-    instrumented: list[Logfire] = []
+    LogfirePlugin()._setup_replay_safe_instrumentation()  # pyright: ignore[reportPrivateUsage]
 
-    def configure(**kwargs: Any) -> Logfire:
+    assert Agent._instrument_default is host_settings  # pyright: ignore[reportPrivateUsage]
+    assert host_settings.include_content is False
+    assert host_settings.include_binary_content is False
+    assert _is_replay_safe(host_settings.tracer)
+
+
+def test_replay_safe_logfire_instruments_uninstrumented_host(
+    monkeypatch: pytest.MonkeyPatch, configured_logfire: Logfire
+):
+    monkeypatch.setattr(Agent, '_instrument_default', False)
+
+    LogfirePlugin()._setup_replay_safe_instrumentation()  # pyright: ignore[reportPrivateUsage]
+
+    settings = Agent._instrument_default  # pyright: ignore[reportPrivateUsage]
+    assert isinstance(settings, InstrumentationSettings)
+    assert _is_replay_safe(settings.tracer)
+
+
+def test_replay_safe_logfire_honors_suppressed_scopes(monkeypatch: pytest.MonkeyPatch, capfire: CaptureLogfire):
+    """`logfire.suppress_scopes('pydantic-ai')` keeps prompts off exported spans under replay-safe tracing too.
+
+    Logfire enforces suppression in its tracer proxy, so the replay-safe provider has to sit behind the proxy
+    rather than hand out tracers directly.
+    """
+    config = logfire.DEFAULT_LOGFIRE_INSTANCE.config
+    # `suppress_scopes()` is process-wide and suppresses the scope on the tracer, meter and logger providers;
+    # start each from an empty set that `monkeypatch` restores afterwards, or later tests on this worker
+    # record `pydantic-ai` metrics into a no-op meter.
+    for provider in (config.get_tracer_provider(), config.get_meter_provider(), config.get_logger_provider()):
+        monkeypatch.setattr(provider, 'suppressed_scopes', set[str]())
+    monkeypatch.setattr(Agent, '_instrument_default', False)
+    LogfirePlugin()._setup_replay_safe_instrumentation()  # pyright: ignore[reportPrivateUsage]
+    logfire.suppress_scopes('pydantic-ai')
+
+    Agent(TestModel()).run_sync('A prompt the host does not want exported')
+
+    assert capfire.exporter.exported_spans_as_dict() == []
+
+
+def test_replay_safe_sdk_tracer_provider_forwards_flush_to_shared_processor():
+    """Logfire only forwards `force_flush()` to an SDK provider, so the replay-safe provider must be one."""
+    exporter = InMemorySpanExporter()
+    provider = SDKTracerProvider(shutdown_on_exit=False)
+    provider.add_span_processor(BatchSpanProcessor(exporter, schedule_delay_millis=60_000))
+    replay_safe_provider = ReplaySafeSDKTracerProvider(provider)
+    assert isinstance(replay_safe_provider, SDKTracerProvider)
+
+    with replay_safe_provider.get_tracer('test').start_as_current_span('batched'):
+        pass
+    assert exporter.get_finished_spans() == ()
+
+    assert replay_safe_provider.force_flush()
+    assert [span.name for span in exporter.get_finished_spans()] == ['batched']
+    replay_safe_provider.shutdown()
+
+
+def test_replay_safe_sdk_tracer_provider_keeps_host_provider_settings():
+    """Outside a workflow, spans keep the host provider's ID generator and span limits."""
+
+    class FixedIdGenerator(RandomIdGenerator):
+        def generate_span_id(self) -> int:
+            return 0x1234
+
+    exporter = InMemorySpanExporter()
+    provider = SDKTracerProvider(
+        id_generator=FixedIdGenerator(), span_limits=SpanLimits(max_attributes=1), shutdown_on_exit=False
+    )
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+
+    with ReplaySafeSDKTracerProvider(provider).get_tracer('test').start_as_current_span('span') as span:
+        span.set_attributes({'first': 1, 'second': 2})
+
+    [exported] = exporter.get_finished_spans()
+    assert exported.context is not None
+    assert exported.context.span_id == 0x1234
+    assert exported.attributes is not None
+    assert len(exported.attributes) == 1
+    provider.shutdown()
+
+
+def test_logfire_plugin_restores_replay_safety_after_reconfigure(
+    client: Client, monkeypatch: pytest.MonkeyPatch, capfire: CaptureLogfire
+):
+    """`logfire.configure()` swaps a fresh provider into Logfire's proxy; the next worker reinstalls replay-safety."""
+    monkeypatch.setattr(Agent, '_instrument_default', False)
+    proxy = logfire.DEFAULT_LOGFIRE_INSTANCE.config.get_tracer_provider()
+    plugin = LogfirePlugin()
+    worker_config = plugin.configure_worker({'client': client})
+    assert 'interceptors' in worker_config
+    interceptor = worker_config['interceptors'][0]
+    assert isinstance(interceptor, TracingInterceptor)
+    replay_safe_provider = proxy.provider
+    assert isinstance(replay_safe_provider, ReplaySafeSDKTracerProvider)
+    assert _is_replay_safe(interceptor.tracer)
+
+    # Setting up again without a reconfigure keeps the installed provider rather than wrapping it twice.
+    plugin.configure_worker({'client': client})
+    assert proxy.provider is replay_safe_provider
+
+    logfire.configure(send_to_logfire=False, console=False)
+    assert not _is_replay_safe(interceptor.tracer)
+
+    worker_config = plugin.configure_worker({'client': client})
+    assert 'interceptors' in worker_config
+    assert worker_config['interceptors'][0] is interceptor
+    assert _is_replay_safe(interceptor.tracer)
+
+
+def test_logfire_plugin_makes_custom_setup_replay_safe(
+    client: Client, monkeypatch: pytest.MonkeyPatch, configured_logfire: Logfire
+):
+    """A custom `setup_logfire` callback configures Logfire; the plugin still makes its instance replay-safe.
+
+    The callback is called once even though setup runs at every client, worker and replayer hook, since a callback
+    that calls `logfire.configure()` would otherwise reset Logfire each time. It owns Pydantic AI instrumentation,
+    so the plugin doesn't instrument for it.
+    """
+    monkeypatch.setattr(Agent, '_instrument_default', False)
+    calls: list[Logfire] = []
+
+    def setup_logfire() -> Logfire:
+        calls.append(configured_logfire)
+        return configured_logfire
+
+    plugin = LogfirePlugin(setup_logfire)
+    config = client.config()
+    config['plugins'] = [plugin]
+    Client(**config)
+    worker_config = plugin.configure_worker({'client': client})
+    plugin.configure_replayer({})
+
+    assert calls == [configured_logfire]
+    assert isinstance(configured_logfire.config.get_tracer_provider().provider, ReplaySafeSDKTracerProvider)
+    assert 'interceptors' in worker_config
+    interceptor = worker_config['interceptors'][0]
+    assert isinstance(interceptor, TracingInterceptor)
+    assert _is_replay_safe(interceptor.tracer)
+    assert Agent._instrument_default is False  # pyright: ignore[reportPrivateUsage]
+
+
+async def test_logfire_plugin_replay_safe_false(
+    client: Client, monkeypatch: pytest.MonkeyPatch, configured_logfire: Logfire
+):
+    """`replay_safe=False` leaves Logfire's provider alone and traces Temporal through the global tracer provider.
+
+    A custom `setup_logfire` callback then keeps its previous behavior of running on every connect.
+    """
+    monkeypatch.setattr(Agent, '_instrument_default', False)
+    plugin = LogfirePlugin(replay_safe=False)
+
+    worker_config = plugin.configure_worker({'client': client})
+    plugin.configure_replayer({})
+
+    assert not isinstance(configured_logfire.config.get_tracer_provider().provider, ReplaySafeSDKTracerProvider)
+    assert 'interceptors' in worker_config
+    interceptor = worker_config['interceptors'][0]
+    assert isinstance(interceptor, TracingInterceptor)
+    assert not _is_replay_safe(interceptor.tracer)
+
+    calls: list[Logfire] = []
+
+    def setup_logfire() -> Logfire:
+        calls.append(configured_logfire)
+        return configured_logfire
+
+    plugin = LogfirePlugin(setup_logfire, replay_safe=False)
+    await Client.connect(client.service_client.config.target_host, plugins=[plugin])
+    await Client.connect(client.service_client.config.target_host, plugins=[plugin])
+
+    assert calls == [configured_logfire, configured_logfire]
+    assert not isinstance(configured_logfire.config.get_tracer_provider().provider, ReplaySafeSDKTracerProvider)
+
+
+replay_safe_logfire_agent = Agent(
+    TestModel(custom_output_text='replay-safe'),
+    name='replay_safe_logfire_agent',
+    capabilities=[TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG)],
+)
+
+
+@workflow.defn
+class ReplaySafeLogfireWorkflow:
+    @workflow.run
+    async def run(self, prompt: str) -> str:
+        return (await replay_safe_logfire_agent.run(prompt)).output
+
+
+async def test_logfire_plugin_does_not_emit_spans_during_replay(
+    client_with_logfire: Client, capfire: CaptureLogfire
+) -> None:
+    workflow_id = f'{ReplaySafeLogfireWorkflow.__name__}-{uuid.uuid4()}'
+    async with Worker(
+        client_with_logfire,
+        task_queue=TASK_QUEUE,
+        workflows=[ReplaySafeLogfireWorkflow],
+        plugins=[AgentPlugin(replay_safe_logfire_agent)],
+        workflow_runner=UnsandboxedWorkflowRunner(),
+    ):
+        output = await client_with_logfire.execute_workflow(
+            ReplaySafeLogfireWorkflow.run,
+            args=['hello'],
+            id=workflow_id,
+            task_queue=TASK_QUEUE,
+        )
+        history = await client_with_logfire.get_workflow_handle(workflow_id).fetch_history()
+
+    assert output == 'replay-safe'
+    initial_spans = capfire.exporter.exported_spans_as_dict()
+    span_count = len(initial_spans)
+    initial_start_activity_count = sum(span['name'].startswith('StartActivity:') for span in initial_spans)
+    assert span_count > 0
+    assert initial_start_activity_count > 0
+
+    await Replayer(
+        workflows=[ReplaySafeLogfireWorkflow],
+        workflow_runner=UnsandboxedWorkflowRunner(),
+        data_converter=pydantic_data_converter,
+        plugins=[LogfirePlugin()],
+    ).replay_workflow(history)
+
+    replayed_spans = capfire.exporter.exported_spans_as_dict()
+    assert len(replayed_spans) == span_count
+    assert sum(span['name'].startswith('StartActivity:') for span in replayed_spans) == initial_start_activity_count
+
+    # The replay-safe provider is installed in Logfire's process-wide proxy, so put Logfire's plain provider back
+    # before each of the remaining replays: otherwise they'd inherit replay-safety from the one above.
+    proxy = logfire.DEFAULT_LOGFIRE_INSTANCE.config.get_tracer_provider()
+    replay_safe_provider = proxy.provider
+    assert isinstance(replay_safe_provider, ReplaySafeSDKTracerProvider)
+
+    def use_plain_provider() -> None:
+        proxy.set_provider(SDKTracerProvider(active_span_processor=replay_safe_provider._active_span_processor))  # pyright: ignore[reportPrivateUsage]
+
+    # A custom `setup_logfire` callback gets replay-safe tracing too.
+    use_plain_provider()
+    await Replayer(
+        workflows=[ReplaySafeLogfireWorkflow],
+        workflow_runner=UnsandboxedWorkflowRunner(),
+        data_converter=pydantic_data_converter,
+        plugins=[LogfirePlugin(lambda: logfire.DEFAULT_LOGFIRE_INSTANCE)],
+    ).replay_workflow(history)
+    assert len(capfire.exporter.exported_spans_as_dict()) == span_count
+
+    # Control: with `replay_safe=False`, the same replay does emit duplicate spans.
+    use_plain_provider()
+
+    def setup_logfire() -> Logfire:
+        instance = logfire.DEFAULT_LOGFIRE_INSTANCE
+        instance.instrument_pydantic_ai()
         return instance
 
-    def instrument_pydantic_ai(self: Logfire, *args: Any, **kwargs: Any) -> None:
-        instrumented.append(self)
+    # `Replayer` does not connect a service client, so invoke the opt-out callback as a real client would.
+    setup_logfire()
+    await Replayer(
+        workflows=[ReplaySafeLogfireWorkflow],
+        workflow_runner=UnsandboxedWorkflowRunner(),
+        data_converter=pydantic_data_converter,
+        plugins=[LogfirePlugin(setup_logfire, replay_safe=False)],
+    ).replay_workflow(history)
+    assert len(capfire.exporter.exported_spans_as_dict()) > span_count
 
-    monkeypatch.setattr(logfire, 'configure', configure)
-    monkeypatch.setattr(Logfire, 'instrument_pydantic_ai', instrument_pydantic_ai)
 
-    settings = InstrumentationSettings(include_content=False, include_binary_content=False)
-    monkeypatch.setattr(Agent, '_instrument_default', settings if already_instrumented else False)
+def _recorded_metric_names(capfire: CaptureLogfire) -> set[str]:
+    """Names of the metrics recorded since the last collection."""
+    data = capfire.metrics_reader.get_metrics_data()
+    if data is None:
+        return set()
+    return {
+        metric.name
+        for resource_metrics in data.resource_metrics
+        for scope_metrics in resource_metrics.scope_metrics
+        for metric in scope_metrics.metrics
+    }
 
-    temporal_logfire._default_setup_logfire()  # pyright: ignore[reportPrivateUsage]
 
-    # With a stand-in in place, whether the plugin instruments at all is the observable: the stand-in
-    # deliberately doesn't assign `_instrument_default`, so asserting on it here would prove nothing.
-    assert instrumented == ([] if already_instrumented else [instance])
-    if already_instrumented:
-        assert Agent._instrument_default is settings  # pyright: ignore[reportPrivateUsage]
+async def test_replay_records_no_model_request_metrics(client_with_logfire: Client, capfire: CaptureLogfire) -> None:
+    """Replaying history re-runs workflow code, but the model requests it replays were metered when they ran."""
+    workflow_id = f'{ReplaySafeLogfireWorkflow.__name__}-metrics-{uuid.uuid4()}'
+    async with Worker(
+        client_with_logfire,
+        task_queue=TASK_QUEUE,
+        workflows=[ReplaySafeLogfireWorkflow],
+        plugins=[AgentPlugin(replay_safe_logfire_agent)],
+        workflow_runner=UnsandboxedWorkflowRunner(),
+    ):
+        await client_with_logfire.execute_workflow(
+            ReplaySafeLogfireWorkflow.run, args=['hello'], id=workflow_id, task_queue=TASK_QUEUE
+        )
+        history = await client_with_logfire.get_workflow_handle(workflow_id).fetch_history()
+    assert 'gen_ai.client.token.usage' in _recorded_metric_names(capfire)
+
+    await Replayer(
+        workflows=[ReplaySafeLogfireWorkflow],
+        workflow_runner=UnsandboxedWorkflowRunner(),
+        data_converter=pydantic_data_converter,
+        plugins=[LogfirePlugin()],
+    ).replay_workflow(history)
+
+    assert 'gen_ai.client.token.usage' not in _recorded_metric_names(capfire)
 
 
 image_agent = Agent(model, name='image_agent', output_type=BinaryImage)
@@ -589,10 +1002,11 @@ async def test_oversized_model_response_payload(client: Client):
         workflows=[OversizedModelResponseWorkflow],
         plugins=[AgentPlugin(oversized_model_response_agent)],
     ):
-        with workflow_raises(
-            UserError,
-            f"The response from model 'function:oversized-response-model' is too large for Temporal. {payload_limit_detail(2134191)}. Binary content like an image is base64-encoded into the activity payload, so if that is the cause, the raw-byte budget is about three quarters of the limit — roughly 1.5MB at the 2MB default. A generated image is the usual cause, so ask the model for a smaller one through the model settings; a streamed segment can also overflow on its buffered events alone. To keep large payloads out of the workflow history without changing what your tools or models return, configure Temporal external storage (or a claim-check `payload_codec`) on your `DataConverter` — `PydanticAIPlugin` preserves it, and it covers every payload in both directions. See https://pydantic.dev/docs/ai/capabilities/durable_execution/temporal/#large-payloads",
-        ):
+        message = f"The response from model 'function:oversized-response-model' is too large for Temporal. {payload_limit_detail(0)}. Binary content like an image is base64-encoded into the activity payload, so if that is the cause, the raw-byte budget is about three quarters of the limit — roughly 1.5MB at the 2MB default. A generated image is the usual cause, so ask the model for a smaller one through the model settings. To keep large payloads out of the workflow history without changing what your tools or models return, configure Temporal external storage (or a claim-check `payload_codec`) on your `DataConverter` — `PydanticAIPlugin` preserves it, and it covers every payload in both directions. See https://pydantic.dev/docs/ai/capabilities/durable_execution/temporal/#large-payloads"
+        # The payload carries the response's measured `request_timestamp` and `duration`, whose encoded length varies
+        # by a few bytes between runs, so the size an older `temporalio` reports isn't pinned.
+        pattern = re.escape(message).replace(re.escape('Size: 0 bytes'), r'Size: \d+ bytes')
+        with pytest.raises(WorkflowFailureError) as exc_info:
             await client.execute_workflow(
                 OversizedModelResponseWorkflow.run,
                 args=['Draw me something.'],
@@ -600,6 +1014,59 @@ async def test_oversized_model_response_payload(client: Client):
                 task_queue=TASK_QUEUE,
                 execution_timeout=timedelta(seconds=30),
             )
+        cause = exc_info.value.__cause__
+        assert isinstance(cause, ApplicationError)
+        assert cause.type == UserError.__name__
+        assert re.fullmatch(pattern, cause.message)
+
+
+async def _answer_ok(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    return ModelResponse(parts=[TextPart('ok')])
+
+
+deprecated_model_agent = Agent(
+    FunctionModel(
+        _answer_ok,
+        model_name='retiring-model',
+        profile={'deprecation': ModelDeprecation(source_url='https://example.com/retiring-model')},
+    ),
+    name='deprecated_model_agent',
+    deps_type=type(None),
+    capabilities=[TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG)],
+)
+
+
+@workflow.defn
+class DeprecatedModelWorkflow:
+    @workflow.run
+    async def run(self, prompt: str) -> str:
+        result = await deprecated_model_agent.run(prompt)
+        return result.output
+
+
+async def test_deprecated_model_warns_once_from_its_activity(client: Client):
+    """A deprecated model warns once per request, from the activity that sends it.
+
+    The workflow prepares the request too, to resolve the output mode and describe it on the span, and a warning
+    there would repeat on every replay.
+    """
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[DeprecatedModelWorkflow],
+        plugins=[AgentPlugin(deprecated_model_agent)],
+    ):
+        with pytest.warns(DeprecatedModelWarning) as record:
+            output = await client.execute_workflow(
+                DeprecatedModelWorkflow.run,
+                args=['hello'],
+                id=DeprecatedModelWorkflow.__name__,
+                task_queue=TASK_QUEUE,
+            )
+    assert output == 'ok'
+    assert [str(w.message) for w in record if w.category is DeprecatedModelWarning] == snapshot(
+        ["Model 'function:retiring-model' is deprecated by its provider. See https://example.com/retiring-model"]
+    )
 
 
 # ============================================================================
@@ -759,22 +1226,30 @@ def test_temporal_run_context_serialization_is_exhaustive():
         'capabilities',  # live capability objects (toolsets/hooks/callables), not serializable
         'root_capability',  # live capability chain, not serializable; reattached from the bound agent by deserialize_run_context
         'pending_messages',  # live run queue, meaningless outside the running agent; replaced by an EnqueueGuard
+        '_compaction_requests',  # live run state; `request_compaction` raises inside an activity
         'messages',  # full history would be duplicated into every activity payload, against Temporal's 2MB limit
         'prompt',  # multi-modal BinaryContent would ride in every payload, against Temporal's 2MB limit; text-only subclasses can opt in
         'validation_context',  # arbitrary user object with no serialization contract
         'model_settings',  # only set for model requests, which receive it as their own typed activity param
         '_mcp_tool_defs_cache',  # run-local cache read/written in workflow code; never needed inside an activity
+        '_appended_messages',  # run-local record of the history appended to in workflow code; never needed inside an activity
         '_event_stream_buffer',  # live run event buffer, unreachable from an activity (`emit` raises there)
         '_pending_immediate_dispatches',  # live workflow-side event deduplication state
         '_event_stream_replacements',  # live workflow-side legacy-replacement state applied at stream position
         '_capability',  # live capability instance used only while dispatching workflow-side hooks
         'realtime_session',  # live RealtimeSession, not serializable; realtime sessions don't run inside Temporal activities
         '_cancellation',  # runtime-only controller holding a live asyncio task reference; cannot cross the activity boundary
+        '_in_flight',  # runtime-only registry holding live tasks; `ctx.in_flight` raises inside an activity
         '_durable_operations',  # workflow-side callables cannot cross the activity boundary; worker dispatch is pre-registered
         '_run_capabilities_by_id',  # live per-run capability instances are recovered from the worker agent instead
+        '_output_submitter',  # live view of the workflow's graph state; output can only be submitted from workflow code
         'workspace',  # live facade cannot cross the activity boundary; only a concrete ref is optionally carried
         # Live toolsets the run holds entered; an activity may run in another process, so it enters its own
         '_run_held_toolsets',
+        '_dispatched_tool_name',  # names a tool in the workflow-side `tool_manager`, which an activity doesn't have
+    }
+    carried_only_when_set = {
+        '_tool_name_path',  # set while a name-changing wrapper lists a toolset; defaults to `()` otherwise
     }
     ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage())
     serialized = set(TemporalRunContext.serialize_run_context(ctx))
@@ -783,11 +1258,50 @@ def test_temporal_run_context_serialization_is_exhaustive():
     overlap = serialized & intentionally_unserialized
     assert not overlap, f'Fields both serialized and excluded: {overlap}'
 
-    uncategorized = all_fields - (serialized | intentionally_unserialized)
+    uncategorized = all_fields - (serialized | intentionally_unserialized | carried_only_when_set)
     assert not uncategorized, (
         f'Uncategorized `RunContext` fields: {uncategorized}. Add each to '
         '`TemporalRunContext.serialize_run_context` or to `intentionally_unserialized` (with a reason).'
     )
+
+
+async def test_temporal_run_context_carries_tool_name_path():
+    """A toolset listed in an activity under a wrapper reads its tool's count by the wrapper's names.
+
+    The path crosses as JSON and comes back in the shape the toolsets read. A payload without it, from a worker that
+    predates it or a custom `serialize_run_context` that omits it, still loads and lists the tool by the name its
+    toolset holds it under, as before the path existed.
+
+    A unit test, not a workflow or recorded test: a workflow run shows only the count the toolset reads, not the
+    payload that crossed the activity boundary or whether an older payload still loads.
+
+    See https://github.com/pydantic/pydantic-ai/issues/9741.
+    """
+    seen: list[int] = []
+    toolset = FunctionToolset[None]()
+
+    async def record(ctx: RunContext[None], tool_def: ToolDefinition) -> ToolDefinition:
+        seen.append(ctx.retry)
+        return tool_def
+
+    @toolset.tool(prepare=record)
+    async def fail(ctx: RunContext[None]) -> str:
+        return 'ok'  # pragma: no cover
+
+    ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage(), retries={'outer_x': 1})
+    wire = to_jsonable_python(
+        TemporalRunContext.serialize_run_context(
+            with_tool_name_layer(with_tool_name_layer(ctx, 'outer'), {'fail': 'x'})
+        )
+    )
+    assert wire['_tool_name_path'] == ['outer', {'fail': 'x'}]
+    older_wire: dict[str, object] = {key: value for key, value in wire.items() if key != '_tool_name_path'}
+
+    for payload in (wire, older_wire):
+        await toolset.get_tools(TemporalRunContext.deserialize_run_context(payload, deps=None))
+
+    assert seen == [1, 0]
+    assert '_tool_name_path' not in TemporalRunContext.serialize_run_context(ctx)
 
 
 @dataclass
@@ -801,28 +1315,41 @@ class TemporalCapabilityProgressEvent(CapabilityEvent, namespace='temporal_test'
 
 
 async def test_temporal_run_context_rejects_emit_event():
-    """Emitting a custom event from a tool (inside an activity) raises a clear error.
+    """Emitting a custom event inside an activity whose result doesn't carry it raises a clear error.
 
-    Tools run inside activities where the run context is rebuilt without the run's event stream, so
-    `emit` can't reach it and must fail loudly rather than silently drop the event.
+    Activities rebuild the run context without the run's event stream. A tool call's activity records the
+    event in its result for the workflow to emit; any other activity, such as an event stream handler's,
+    must fail loudly rather than silently drop the event.
     """
-    ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage(), run_id='run-123')
+    ctx = RunContext(
+        deps=None, model=TestModel(), usage=RunUsage(), run_id='run-123', tool_call_id='call-1', tool_name='sync'
+    )
     serialized = TemporalRunContext.serialize_run_context(ctx)
-    reconstructed = TemporalRunContext.deserialize_run_context(serialized, deps=None)
+    reconstructed = deserialize_run_context(TemporalRunContext, serialized, deps=None, agent=None)
 
     with pytest.raises(
-        UserError, match='Emitting events from a tool or event stream handler is not supported under Temporal yet'
+        UserError, match='Emitting events inside a Temporal activity is only supported from a tool call or a capability'
     ):
         await reconstructed.emit(TemporalProgressEvent())
 
+    with recording_unit_side_effects() as effects:
+        event = await reconstructed.emit(TemporalProgressEvent())
+    assert effects.emitted == [event]
+    assert (event.tool_call_id, event.tool_name) == ('call-1', 'sync')
+
 
 async def test_temporal_run_context_rejects_emit_capability_event():
-    """A capability's own tool runs in an activity too, so its `CapabilityEvent` is rejected as well."""
+    """A capability's own tool runs in an activity too, so its `CapabilityEvent` is only carried by a recording result."""
     ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage(), run_id='run-123')
-    reconstructed = TemporalRunContext.deserialize_run_context(TemporalRunContext.serialize_run_context(ctx), deps=None)
+    serialized = TemporalRunContext.serialize_run_context(ctx)
+    reconstructed = deserialize_run_context(TemporalRunContext, serialized, deps=None, agent=None)
 
-    with pytest.raises(UserError, match='includes a capability emitting a `CapabilityEvent` from one of its own tools'):
+    with pytest.raises(UserError, match='Emitting events inside a Temporal activity is only supported'):
         await reconstructed.emit(TemporalCapabilityProgressEvent())
+
+    with recording_unit_side_effects() as effects:
+        event = await reconstructed.emit(TemporalCapabilityProgressEvent())
+    assert effects.emitted == [event]
 
 
 async def test_payload_converter_rebuilds_adapter_when_an_event_class_registers_late() -> None:
@@ -848,6 +1375,90 @@ async def test_payload_converter_rebuilds_adapter_when_an_event_class_registers_
         assert decoded.done == 1
     finally:
         CUSTOM_EVENT_TYPES.pop('temporal_late_registration', None)
+
+
+_INSTRUCTION_IDS = [
+    InstructionId(AgentInstructionSource()),
+    InstructionId(AgentInstructionSource(), name='persona'),
+    InstructionId(RunInstructionSource(), name='task'),
+    InstructionId(ToolsetInstructionSource('memory')),
+    InstructionId(ToolsetInstructionSource('memory'), name='usage'),
+    InstructionId(CapabilityInstructionSource('memory')),
+    InstructionId(CapabilityInstructionSource('memory'), name='usage'),
+]
+
+
+def test_payload_converter_round_trips_instruction_ids() -> None:
+    """Every instruction source keeps its type through the payload converter (#14492).
+
+    The converter writes an id as an object rather than its string, so the source's `kind` is what tells a
+    capability from a toolset with the same `id`, and a run from the agent.
+    """
+    converter = PydanticAIPayloadConverter()
+    request = ModelRequest(parts=[InstructionDeltaPart(id=id, content='x') for id in _INSTRUCTION_IDS])
+
+    [decoded] = converter.from_payloads(converter.to_payloads([request]), [ModelRequest])
+
+    assert [part.id for part in decoded.parts] == _INSTRUCTION_IDS
+    assert [str(part.id) for part in decoded.parts] == snapshot(
+        [
+            'agent',
+            'agent:persona',
+            'run:task',
+            'toolset:memory',
+            'toolset:memory:usage',
+            'capability:memory',
+            'capability:memory:usage',
+        ]
+    )
+
+
+def test_payload_converter_decodes_instruction_ids_without_kind() -> None:
+    """A payload written before instruction sources carried a `kind` decodes as it always has.
+
+    Those payloads can be in recorded workflow histories, and replay has to rebuild the values the workflow
+    first ran with. The source's fields alone can't tell a capability from a toolset or a run from the agent,
+    so an id-bearing source reads as a toolset and an empty one as the agent.
+    """
+    payload = temporalio.api.common.v1.Payload(
+        metadata={'encoding': b'json/plain'},
+        data=(
+            b'{"parts":['
+            b'{"id":{"source":{},"name":null},"content":"x","part_kind":"instruction-delta"},'
+            b'{"id":{"source":{},"name":"task"},"content":"x","part_kind":"instruction-delta"},'
+            b'{"id":{"source":{"id":"memory"},"name":null},"content":"x","part_kind":"instruction-delta"},'
+            b'{"id":{"source":{"id":"memory"},"name":"usage"},"content":"x","part_kind":"instruction-delta"},'
+            b'{"id":"capability:memory","content":"x","part_kind":"instruction-delta"}'
+            b'],"kind":"request"}'
+        ),
+    )
+
+    [decoded] = PydanticAIPayloadConverter().from_payloads([payload], [ModelRequest])
+
+    assert [part.id for part in decoded.parts] == [
+        InstructionId(AgentInstructionSource()),
+        InstructionId(AgentInstructionSource(), name='task'),
+        InstructionId(ToolsetInstructionSource('memory')),
+        InstructionId(ToolsetInstructionSource('memory'), name='usage'),
+        InstructionId(CapabilityInstructionSource('memory')),
+    ]
+
+
+def test_payload_converter_reads_an_unknown_instruction_source_kind_as_unaddressable() -> None:
+    """A source `kind` from a newer version leaves the id unaddressable, as an unknown string namespace does."""
+    payload = temporalio.api.common.v1.Payload(
+        metadata={'encoding': b'json/plain'},
+        data=(
+            b'{"parts":['
+            b'{"id":{"source":{"id":"x","kind":"workspace"},"name":null},"content":"x","part_kind":"instruction-delta"},'
+            b'{"id":{"source":{"id":"memory","kind":"capability"},"name":null},"content":"x","part_kind":"instruction-delta"}'
+            b'],"kind":"request"}'
+        ),
+    )
+
+    [decoded] = PydanticAIPayloadConverter().from_payloads([payload], [ModelRequest])
+
+    assert [part.id for part in decoded.parts] == [None, InstructionId(CapabilityInstructionSource('memory'))]
 
 
 async def test_unknown_custom_event_recovers_across_workers() -> None:
@@ -880,6 +1491,53 @@ async def test_unknown_custom_event_recovers_across_workers() -> None:
         assert recovered.step == 'one'
     finally:
         CUSTOM_EVENT_TYPES.pop('temporal_cross_worker', None)
+
+
+unbuildable_event_agent = Agent(
+    TestModel(),
+    name='unbuildable_event_agent',
+    deps_type=type(None),
+    capabilities=[TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG)],
+)
+
+
+@unbuildable_event_agent.tool_plain
+def charge() -> str:
+    return 'charged'
+
+
+@workflow.defn
+class UnbuildableEventWorkflow:
+    @workflow.run
+    async def run(self, prompt: str) -> str:
+        result = await unbuildable_event_agent.run(prompt)
+        return result.output
+
+
+# The workflow builds its adapters in the worker, outside the test's `pytest.warns`.
+@pytest.mark.filterwarnings(f'ignore:{UNBUILDABLE_EVENT_WARNING}:UserWarning')
+async def test_unbuildable_event_class_does_not_fail_the_workflow(client: Client) -> None:
+    """A registered event class whose schema can't be built doesn't fail decoding activity results (#16264).
+
+    Every tool activity's result carries the event family union, and the workflow decodes it in the sandbox. Before
+    the class was left out of that union, the decode failed the workflow task, which Temporal retries until the
+    `execution_timeout` fails the test.
+    """
+    with unbuildable_event_registered():
+        async with Worker(
+            client,
+            task_queue=TASK_QUEUE,
+            workflows=[UnbuildableEventWorkflow],
+            plugins=[AgentPlugin(unbuildable_event_agent)],
+        ):
+            output = await client.execute_workflow(
+                UnbuildableEventWorkflow.run,
+                args=['Charge it'],
+                id=UnbuildableEventWorkflow.__name__,
+                task_queue=TASK_QUEUE,
+                execution_timeout=timedelta(seconds=30),
+            )
+    assert output == snapshot('{"charge":"charged"}')
 
 
 # Multi-Model Support Tests
@@ -1299,6 +1957,82 @@ def test_temporal_model_profile_for_raw_strings():
         assert temporal_model_with_registry.profile == alt_model.profile
 
 
+class _CanonicalSystemTestModel(TestModel):
+    @property
+    def canonical_system(self) -> str:
+        return 'anthropic'
+
+    @property
+    def compatible_systems(self) -> frozenset[str]:
+        return frozenset({'bedrock'})
+
+
+def test_temporal_model_canonical_system_follows_active_model():
+    """Which history data a model sends back is decided by the active model, like its identity.
+
+    A raw model string has no model to ask, so its provider name stands in, as it does for `system`.
+    """
+    default_model = TestModel(model_name='default-model')
+    alt_model = _CanonicalSystemTestModel(model_name='alt-model')
+    temporal_model = TemporalModel(
+        default_model,
+        activity_name_prefix='test__canonical_system',
+        activity_config={'start_to_close_timeout': timedelta(seconds=60)},
+        deps_type=type(None),
+        models={'alt': alt_model},
+    )
+    anthropic_response = ModelResponse(
+        parts=[ThinkingPart(content='thought', signature='sig', provider_name='anthropic')], provider_name='anthropic'
+    )
+
+    assert (temporal_model.canonical_system, temporal_model.compatible_systems) == ('test', frozenset())
+    assert not temporal_model.accepts_stateless_artifacts(anthropic_response, anthropic_response.parts[0])
+    assert not temporal_model.accepts_server_state(anthropic_response)
+    assert temporal_model._model_for_response(anthropic_response) is default_model  # pyright: ignore[reportPrivateUsage]
+
+    with temporal_model.using_model('alt'):
+        assert (temporal_model.canonical_system, temporal_model.compatible_systems) == (
+            'anthropic',
+            frozenset({'bedrock'}),
+        )
+        assert temporal_model.accepts_stateless_artifacts(anthropic_response, anthropic_response.parts[0])
+        assert temporal_model._model_for_response(anthropic_response) is alt_model  # pyright: ignore[reportPrivateUsage]
+
+    with temporal_model.using_model('anthropic:claude-sonnet-4-5'):
+        assert (temporal_model.canonical_system, temporal_model.compatible_systems) == ('anthropic', frozenset())
+        assert temporal_model.accepts_stateless_artifacts(anthropic_response, anthropic_response.parts[0])
+        assert temporal_model.accepts_server_state(anthropic_response)
+        assert temporal_model._model_for_response(anthropic_response) is temporal_model  # pyright: ignore[reportPrivateUsage]
+
+
+class _NoRestrictionsTestModel(TestModel):
+    def unsupported_native_tool_settings(self, native_tool: AbstractNativeTool) -> frozenset[str]:
+        return native_tool.restricting_settings
+
+
+def test_temporal_model_unsupported_native_tool_settings_follow_active_model():
+    """The native tool settings check asks the active model, so a swapped-in model's limits are the ones applied.
+
+    A raw model string has no model class to ask, so it reports none; the activity's concrete model decides.
+    """
+    temporal_model = TemporalModel(
+        TestModel(model_name='default-model'),
+        activity_name_prefix='test__unsupported_native_tool_settings',
+        activity_config={'start_to_close_timeout': timedelta(seconds=60)},
+        deps_type=type(None),
+        models={'alt': _NoRestrictionsTestModel(model_name='alt-model')},
+    )
+    web_search = WebSearchTool(allowed_domains=['pydantic.dev'])
+
+    assert temporal_model.unsupported_native_tool_settings(web_search) == frozenset()
+
+    with temporal_model.using_model('alt'):
+        assert temporal_model.unsupported_native_tool_settings(web_search) == frozenset({'allowed_domains'})
+
+    with temporal_model.using_model('google-gla:gemini-2.5-flash'):
+        assert temporal_model.unsupported_native_tool_settings(web_search) == frozenset()
+
+
 class DefaultHostModel(TestModel):
     @property
     def base_url(self) -> str:
@@ -1357,6 +2091,35 @@ def test_temporal_model_context_window_follows_active_model():
         # An unregistered model ID resolves through profile inference, not the wrapped default's window.
         assert temporal_model.context_window == infer_model_profile('openai:gpt-5').get('context_window')
         assert temporal_model.context_window not in (None, 100)
+
+
+class _OutsidePrefixTestModel(TestModel):
+    @property
+    def _rewrite_instructions_outside_prefix(self) -> bool:
+        return True
+
+
+def test_temporal_model_rewrite_instructions_outside_prefix_follows_active_model():
+    """The instruction window rule comes from the active model, so a run moved off a default that reads dynamic
+    instructions outside the cached prefix keeps the shared rule.
+
+    A raw model string has no model to ask, so it keeps the shared rule, as `Model` does.
+    """
+    temporal_model = TemporalModel(
+        _OutsidePrefixTestModel(model_name='default-model'),
+        activity_name_prefix='test__rewrite_instructions_outside_prefix',
+        activity_config={'start_to_close_timeout': timedelta(seconds=60)},
+        deps_type=type(None),
+        models={'alt': TestModel(model_name='alt-model')},
+    )
+
+    assert temporal_model._rewrite_instructions_outside_prefix  # pyright: ignore[reportPrivateUsage]
+
+    with temporal_model.using_model('alt'):
+        assert not temporal_model._rewrite_instructions_outside_prefix  # pyright: ignore[reportPrivateUsage]
+
+    with temporal_model.using_model('openai-responses:gpt-6.2-sol'):
+        assert not temporal_model._rewrite_instructions_outside_prefix  # pyright: ignore[reportPrivateUsage]
 
 
 def test_temporal_model_model_id_follows_active_model():
@@ -1484,6 +2247,375 @@ async def test_temporal_activities_manage_inferred_model_lifecycle(monkeypatch: 
         'cancel',
         'exit',
     ]
+
+
+async def test_temporal_model_activities_use_http_for_responses_websocket(
+    allow_model_requests: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An activity without an external model owner uses HTTP instead of opening a socket for one request."""
+    pytest.importorskip('websockets')
+    connect = AsyncMock()
+    monkeypatch.setattr('openai.lib._websocket._WebSocketConnect', connect)
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(responses_reply)) as client:
+        responses_model = websocket_model(client)
+        temporal_model = TemporalModel(
+            responses_model,
+            activity_name_prefix='test__responses_websocket',
+            activity_config={'start_to_close_timeout': timedelta(seconds=60)},
+            deps_type=type(None),
+            event_stream_handler=drain_events,
+        )
+        ctx = RunContext[None](deps=None, model=responses_model, usage=RunUsage(), run_id='responses-websocket')
+        params = _RequestParams(
+            messages=[ModelRequest.user_text_prompt('hello')],
+            model_settings=None,
+            model_request_parameters=ModelRequestParameters(),
+            serialized_run_context=TemporalRunContext.serialize_run_context(ctx),
+            model_id=None,
+        )
+        response = await ActivityEnvironment().run(temporal_model.request_activity, params, None)
+        stream_response = await ActivityEnvironment().run(
+            temporal_model.request_stream_activity,
+            params,
+            None,  # pyright: ignore[reportArgumentType]
+        )
+    assert response.text == stream_response.text == 'from HTTP'
+    connect.assert_not_called()
+
+
+@pytest.mark.parametrize('legacy_payload', [True, False])
+@pytest.mark.parametrize('streaming', [True, False])
+async def test_temporal_activity_restores_request_telemetry_ids(legacy_payload: bool, streaming: bool) -> None:
+    identity = 'mcp.example.test'
+    capability = MCP('https://mcp.example.test/private/SENTINEL-path-token', native=True, local=False)
+    assert capability.id == identity
+    observed_ids: list[set[str]] = []
+
+    def check_parameters(info: AgentInfo) -> None:
+        parameters = info.model_request_parameters
+        assert parameters._telemetry_mcp_url_ids is not None  # pyright: ignore[reportPrivateUsage]
+        observed_ids.append(parameters._telemetry_mcp_url_ids)  # pyright: ignore[reportPrivateUsage]
+        attributes = model_request_parameters_attributes(parameters)
+        serialized = attributes['model_request_parameters']
+        assert isinstance(serialized, str)
+        assert json.loads(serialized)['function_tools'][0]['capability_id'] == '[REDACTED]'
+
+    def respond(_messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        check_parameters(info)
+        return ModelResponse(parts=[TextPart('ok')])
+
+    async def respond_stream(_messages: list[ModelMessage], info: AgentInfo) -> AsyncGenerator[str, None]:
+        check_parameters(info)
+        yield 'ok'
+
+    async def handle_stream(_ctx: RunContext[object], _stream: AsyncIterable[AgentStreamEvent]) -> None:
+        pass
+
+    model = FunctionModel(respond, stream_function=respond_stream)
+    agent = Agent(model, capabilities=[capability])
+    temporal_model = TemporalModel(
+        model,
+        activity_name_prefix='test__request_telemetry_ids',
+        activity_config={'start_to_close_timeout': timedelta(seconds=60)},
+        deps_type=object,
+        event_stream_handler=handle_stream,
+        agent=agent,
+    )
+    deps = object()
+    ctx = RunContext[object](deps=deps, model=model, usage=RunUsage())
+    params = _RequestParams(
+        messages=[ModelRequest.user_text_prompt('hello')],
+        model_settings=None,
+        model_request_parameters=ModelRequestParameters(
+            function_tools=[
+                ToolDefinition(
+                    name='ping',
+                    toolset_id=identity,
+                    capability_id=identity,
+                    unless_native=f'mcp_server:{identity}',
+                )
+            ],
+            instruction_parts=[
+                InstructionPart(
+                    'server guidance', id=InstructionId(ToolsetInstructionSource(identity), name='instructions')
+                )
+            ],
+            deferred_capability_ids={identity},
+            _telemetry_mcp_url_ids={identity},
+        ),
+        telemetry_mcp_url_ids={identity},
+        serialized_run_context=TemporalRunContext.serialize_run_context(ctx),
+    )
+    wire = TypeAdapter(_RequestParams).dump_python(params, mode='json')
+    if legacy_payload:
+        wire.pop('telemetry_mcp_url_ids')
+    decoded = TypeAdapter(_RequestParams).validate_python(wire)
+    if streaming:
+        await ActivityEnvironment().run(
+            temporal_model.request_stream_activity,
+            decoded,
+            deps,  # pyright: ignore[reportArgumentType]  # Temporal's activity wrapper erases the deps generic.
+        )
+    else:
+        await ActivityEnvironment().run(temporal_model.request_activity, decoded, deps)
+
+    assert observed_ids == [{identity}]
+
+
+async def test_temporal_direct_activity_recovers_url_derived_native_mcp_id() -> None:
+    capability = MCP('https://mcp.example.test/private/SENTINEL-path', native=True, local=False)
+    assert capability.id is not None
+    tool = next(iter(capability.get_native_tools()))
+    assert isinstance(tool, MCPServerTool)
+
+    def respond(_messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        serialized = model_request_parameters_attributes(info.model_request_parameters)['model_request_parameters']
+        assert isinstance(serialized, str)
+        assert json.loads(serialized)['native_tools'][0]['id'] == '[REDACTED]'
+        return ModelResponse(parts=[TextPart('ok')])
+
+    model = FunctionModel(respond)
+    temporal_model = TemporalModel(
+        model,
+        activity_name_prefix='test__direct_request_telemetry_ids',
+        activity_config={'start_to_close_timeout': timedelta(seconds=60)},
+        deps_type=object,
+    )
+    deps = object()
+    ctx = RunContext[object](deps=deps, model=model, usage=RunUsage())
+    payload = _RequestParams(
+        messages=[ModelRequest.user_text_prompt('hello')],
+        model_settings=None,
+        model_request_parameters=ModelRequestParameters(native_tools=[tool]),
+        serialized_run_context=TemporalRunContext.serialize_run_context(ctx),
+    )
+    wire = TypeAdapter(_RequestParams).dump_python(payload, mode='json')
+    await ActivityEnvironment().run(
+        temporal_model.request_activity, TypeAdapter(_RequestParams).validate_python(wire), deps
+    )
+
+
+@pytest.mark.parametrize('legacy_payload', [True, False])
+@pytest.mark.parametrize('compact', [True, False])
+def test_temporal_transport_restores_request_telemetry_ids(compact: bool, legacy_payload: bool) -> None:
+    identity = 'mcp.example.test'
+    capability = MCP('https://mcp.example.test/private/SENTINEL-path-token', native=True, local=False)
+    assert capability.id == identity
+    model = TestModel()
+    ctx = RunContext[object](deps=None, model=model, usage=RunUsage())
+    parameters = ModelRequestParameters(
+        function_tools=[ToolDefinition(name='ping', capability_id=identity)], _telemetry_mcp_url_ids={identity}
+    )
+    common: dict[str, Any] = {
+        'messages': [ModelRequest.user_text_prompt('hello')],
+        'model_settings': None,
+        'model_request_parameters': parameters,
+        'serialized_run_context': TemporalRunContext.serialize_run_context(ctx),
+    }
+    agent = Agent(model, name='telemetry_recovery', capabilities=[capability])
+    bound_durability = TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG).for_agent(agent)
+    assert isinstance(bound_durability, TemporalDurability)
+    assert bound_durability.agent is agent
+    if compact:
+        payload = _CompactMessagesParams(
+            **common,
+            telemetry_mcp_url_ids={identity},
+            telemetry_mcp_url_toolset_ids={identity},
+            telemetry_mcp_url_tool_names={'ping'},
+            streaming=False,
+            instructions=None,
+        )
+        wire = TypeAdapter(_CompactMessagesParams).dump_python(payload, mode='json')
+        if legacy_payload:
+            wire.pop('telemetry_mcp_url_ids')
+            wire.pop('telemetry_mcp_url_toolset_ids')
+            wire.pop('telemetry_mcp_url_tool_names')
+        decoded = TypeAdapter(_CompactMessagesParams).validate_python(wire)
+        loaded = _CompactMessagesTransport(bound_durability).load((decoded, None), runtime=object())
+        restored = loaded.request_context.model_request_parameters
+    else:
+        payload = _RequestParams(
+            **common,
+            telemetry_mcp_url_ids={identity},
+            telemetry_mcp_url_toolset_ids={identity},
+            telemetry_mcp_url_tool_names={'ping'},
+        )
+        wire = TypeAdapter(_RequestParams).dump_python(payload, mode='json')
+        if legacy_payload:
+            wire.pop('telemetry_mcp_url_ids')
+            wire.pop('telemetry_mcp_url_toolset_ids')
+            wire.pop('telemetry_mcp_url_tool_names')
+        decoded = TypeAdapter(_RequestParams).validate_python(wire)
+        loaded = _ModelRequestTransport(bound_durability, result_type=ModelResponse).load(
+            (decoded, None), runtime=object()
+        )
+        restored = loaded.model_request_parameters
+
+    assert restored._telemetry_mcp_url_ids == {identity}  # pyright: ignore[reportPrivateUsage]
+    assert restored._telemetry_mcp_url_toolset_ids == (set() if legacy_payload else {identity})  # pyright: ignore[reportPrivateUsage]
+    assert restored._telemetry_mcp_url_tool_names == (None if legacy_payload else {'ping'})  # pyright: ignore[reportPrivateUsage]
+    assert identity not in str(model_request_parameters_attributes(restored))
+
+
+@pytest.mark.parametrize('derived_id', [True, False])
+def test_temporal_legacy_payload_recovers_dynamic_native_mcp_id(derived_id: bool) -> None:
+    url = 'https://mcp.example.test/private/SENTINEL-path-token'
+    identity = 'mcp.example.test' if derived_id else 'chosen-id'
+    model = TestModel()
+    agent = Agent(
+        model,
+        name='telemetry_recovery',
+        capabilities=[DynamicCapability(lambda _ctx: MCP(url, native=True, local=False), id='dynamic-mcp')],
+    )
+    bound_durability = TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG).for_agent(agent)
+    assert isinstance(bound_durability, TemporalDurability)
+    ctx = RunContext[object](deps=None, model=model, usage=RunUsage())
+    payload = _RequestParams(
+        messages=[ModelRequest.user_text_prompt('hello')],
+        model_settings=None,
+        model_request_parameters=ModelRequestParameters(native_tools=[MCPServerTool(id=identity, url=url)]),
+        serialized_run_context=TemporalRunContext.serialize_run_context(ctx),
+    )
+    decoded = TypeAdapter(_RequestParams).validate_python(TypeAdapter(_RequestParams).dump_python(payload, mode='json'))
+    loaded = _ModelRequestTransport(bound_durability, result_type=ModelResponse).load((decoded, None), runtime=object())
+    parameters = loaded.model_request_parameters
+
+    assert parameters._telemetry_mcp_url_ids == ({identity} if derived_id else set())  # pyright: ignore[reportPrivateUsage]
+    serialized = model_request_parameters_attributes(parameters)['model_request_parameters']
+    assert isinstance(serialized, str)
+    assert 'SENTINEL-path-token' not in serialized
+    assert json.loads(serialized)['native_tools'][0]['id'] == ('[REDACTED]' if derived_id else identity)
+
+
+@pytest.mark.parametrize('derived_id', [True, False])
+def test_temporal_legacy_payload_recovers_dynamic_local_mcp_capability_id(derived_id: bool) -> None:
+    url = 'https://mcp.example.test/private/SENTINEL-path-token'
+    capability = MCP(url, native=False, local=True, id=None if derived_id else 'chosen-id')
+    assert capability.id is not None
+    model = TestModel()
+    agent = Agent(
+        model,
+        name='telemetry_recovery',
+        capabilities=[DynamicCapability(lambda _ctx: capability, id='dynamic-mcp')],
+    )
+    bound_durability = TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG).for_agent(agent)
+    assert isinstance(bound_durability, TemporalDurability)
+    ctx = RunContext[object](deps=None, model=model, usage=RunUsage())
+    payload = _RequestParams(
+        messages=[ModelRequest.user_text_prompt('hello')],
+        model_settings=None,
+        model_request_parameters=ModelRequestParameters(
+            function_tools=[
+                ToolDefinition(
+                    name='ping',
+                    toolset_id=capability.id,
+                    capability_id=capability.id,
+                    metadata={'meta': None, 'annotations': None, 'task': False},
+                )
+            ]
+        ),
+        serialized_run_context=TemporalRunContext.serialize_run_context(ctx),
+    )
+    wire = TypeAdapter(_RequestParams).dump_python(payload, mode='json')
+    decoded = TypeAdapter(_RequestParams).validate_python(wire)
+    loaded = _ModelRequestTransport(bound_durability, result_type=ModelResponse).load((decoded, None), runtime=object())
+    serialized = model_request_parameters_attributes(loaded.model_request_parameters)['model_request_parameters']
+
+    assert isinstance(serialized, str)
+    assert 'SENTINEL-path-token' not in serialized
+    assert json.loads(serialized)['function_tools'][0]['capability_id'] == '[REDACTED]'
+    assert json.loads(serialized)['function_tools'][0]['toolset_id'] == '[REDACTED]'
+
+
+def test_temporal_legacy_payload_preserves_non_mcp_dynamic_id() -> None:
+    model = TestModel()
+    agent = Agent(
+        model,
+        name='telemetry_recovery',
+        capabilities=[DynamicCapability(lambda _ctx: Capability(id='chosen-id'), id='dynamic-capability')],
+    )
+    bound_durability = TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG).for_agent(agent)
+    assert isinstance(bound_durability, TemporalDurability)
+    ctx = RunContext[object](deps=None, model=model, usage=RunUsage())
+    payload = _RequestParams(
+        messages=[ModelRequest.user_text_prompt('hello')],
+        model_settings=None,
+        model_request_parameters=ModelRequestParameters(
+            function_tools=[ToolDefinition(name='ping', toolset_id='chosen-id', capability_id='chosen-id')]
+        ),
+        serialized_run_context=TemporalRunContext.serialize_run_context(ctx),
+    )
+    wire = TypeAdapter(_RequestParams).dump_python(payload, mode='json')
+    decoded = TypeAdapter(_RequestParams).validate_python(wire)
+    loaded = _ModelRequestTransport(bound_durability, result_type=ModelResponse).load((decoded, None), runtime=object())
+    serialized = model_request_parameters_attributes(loaded.model_request_parameters)['model_request_parameters']
+
+    assert isinstance(serialized, str)
+    assert json.loads(serialized)['function_tools'][0]['capability_id'] == 'chosen-id'
+    assert json.loads(serialized)['function_tools'][0]['toolset_id'] == 'chosen-id'
+
+
+@pytest.mark.parametrize('strategy', ['generated_native', 'provided_native', 'factory_native', 'local_only'])
+def test_temporal_legacy_payload_classifies_static_explicit_mcp_id_matching_url(strategy: str) -> None:
+    url = 'https://mcp.example.test/private/SENTINEL-path-token'
+    identity = 'mcp.example.test'
+    model = TestModel()
+    if strategy == 'provided_native':
+        capability = MCP(native=MCPServerTool(id=identity, url=url), local=False)
+    elif strategy == 'generated_native':
+        capability = MCP(url, native=True, local=False, id=identity)
+    elif strategy == 'factory_native':
+        capability = MCP(url, native=lambda _ctx: MCPServerTool(id=identity, url=url), local=False, id=identity)
+    else:
+        capability = MCP(url, native=False, local=True, id=identity)
+    agent = Agent(model, name='telemetry_recovery', capabilities=[capability])
+    bound_durability = TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG).for_agent(agent)
+    assert isinstance(bound_durability, TemporalDurability)
+    ctx = RunContext[object](deps=None, model=model, usage=RunUsage())
+    payload = _RequestParams(
+        messages=[ModelRequest.user_text_prompt('hello')],
+        model_settings=None,
+        model_request_parameters=ModelRequestParameters(native_tools=[MCPServerTool(id=identity, url=url)]),
+        serialized_run_context=TemporalRunContext.serialize_run_context(ctx),
+    )
+    decoded = TypeAdapter(_RequestParams).validate_python(TypeAdapter(_RequestParams).dump_python(payload, mode='json'))
+    loaded = _ModelRequestTransport(bound_durability, result_type=ModelResponse).load((decoded, None), runtime=object())
+    parameters = loaded.model_request_parameters
+
+    assert parameters._telemetry_mcp_url_ids == ({identity} if strategy == 'local_only' else set())  # pyright: ignore[reportPrivateUsage]
+    serialized = model_request_parameters_attributes(parameters)['model_request_parameters']
+    assert isinstance(serialized, str)
+    assert 'SENTINEL-path-token' not in json.loads(serialized)['native_tools'][0]['url']
+    assert json.loads(serialized)['native_tools'][0]['id'] == ('[REDACTED]' if strategy == 'local_only' else identity)
+
+
+def test_temporal_legacy_payload_recovers_run_override_native_mcp_id() -> None:
+    url = 'https://mcp.example.test/private/SENTINEL-path-token'
+    capability = MCP(url, native=True, local=False)
+    assert capability.id is not None
+    tool = next(iter(capability.get_native_tools()))
+    assert isinstance(tool, MCPServerTool)
+    model = TestModel()
+    agent = Agent(model, name='telemetry_recovery')
+    bound_durability = TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG).for_agent(agent)
+    assert isinstance(bound_durability, TemporalDurability)
+    ctx = RunContext[object](deps=None, model=model, usage=RunUsage())
+    payload = _RequestParams(
+        messages=[ModelRequest.user_text_prompt('hello')],
+        model_settings=None,
+        model_request_parameters=ModelRequestParameters(native_tools=[tool]),
+        serialized_run_context=TemporalRunContext.serialize_run_context(ctx),
+    )
+    wire = TypeAdapter(_RequestParams).dump_python(payload, mode='json')
+    assert '_telemetry_url_derived_id' not in str(wire)
+    decoded = TypeAdapter(_RequestParams).validate_python(wire)
+    loaded = _ModelRequestTransport(bound_durability, result_type=ModelResponse).load((decoded, None), runtime=object())
+    parameters = loaded.model_request_parameters
+
+    assert parameters._telemetry_mcp_url_ids == {capability.id}  # pyright: ignore[reportPrivateUsage]
+    serialized = model_request_parameters_attributes(parameters)['model_request_parameters']
+    assert isinstance(serialized, str)
+    assert json.loads(serialized)['native_tools'][0]['id'] == '[REDACTED]'
 
 
 async def test_temporal_activity_does_not_manage_registered_models() -> None:
@@ -2269,14 +3401,10 @@ async def test_temporal_model_runtime_provider_prepares_messages_once(
 async def test_temporal_model_runtime_provider_reprepares_messages(
     monkeypatch: pytest.MonkeyPatch, stream: bool
 ) -> None:
-    """The activity applies the concrete transport profile before sending serialized history."""
-    foundry_client = anthropic.AsyncAnthropicFoundry(
-        resource='test-resource',
-        api_key='test-api-key',
-    )
+    """The activity applies the concrete provider's profile before sending serialized history."""
 
     def provider_factory(_ctx: RunContext[object], _provider_name: str) -> AnthropicProvider:
-        return AnthropicProvider(anthropic_client=foundry_client)
+        return _NoInlineSystemAnthropicProvider(api_key='test-api-key')
 
     async def event_stream_handler(
         _ctx: RunContext[object], _streamed_response: AsyncIterable[AgentStreamEvent]
@@ -2354,10 +3482,12 @@ async def test_temporal_model_runtime_provider_reprepares_messages(
     else:
         await ActivityEnvironment().run(temporal_model.request_activity, params, deps)
 
+    # The provider's profile has no mid-conversation system messages, so the system prompt also says what `<system>`
+    # means.
     assert rendered_requests == snapshot(
         [
             {
-                'system': 'leading',
+                'system': f'{lookalike_note_announcement(system_role=False)}\n\nleading',
                 'messages': [
                     {'role': 'user', 'content': [{'text': 'first', 'type': 'text'}]},
                     {'role': 'assistant', 'content': [{'text': 'answer', 'type': 'text'}]},
@@ -2372,6 +3502,110 @@ async def test_temporal_model_runtime_provider_reprepares_messages(
             }
         ]
     )
+
+
+@pytest.mark.parametrize(
+    'setting, standing_prompt',
+    [
+        # Both put the announcement ahead of the standing prompt: `'when_needed'` here because of the mid-conversation
+        # prompt, `'always'` because there is a standing prompt.
+        pytest.param(None, ['<announcement>', 'leading'], id='default'),
+        pytest.param('always', ['<announcement>', 'leading'], id='always'),
+        pytest.param('never', ['leading'], id='never'),
+    ],
+)
+def test_temporal_model_reprepare_applies_the_framing_announcement_setting(
+    setting: str | None, standing_prompt: list[str]
+) -> None:
+    """The activity's re-prepare restores `framing_announcement` from the request's settings.
+
+    The private parameter field that carries it to `prepare_messages` isn't serialized, so without that the activity
+    would prepare with the profile's default, `'when_needed'`, whatever the run asked for.
+    """
+
+    class AnnouncingFunctionModel(FunctionModel):
+        _announces_lookalike_notes = True
+
+    concrete = AnnouncingFunctionModel(
+        lambda _messages, _info: ModelResponse(parts=[TextPart('ok')]),
+        profile=ModelProfile(supports_inline_system_prompts=False),
+    )
+    temporal_model = TemporalModel(
+        TestModel(),
+        activity_name_prefix='test__reprepare_framing_announcement',
+        activity_config={'start_to_close_timeout': timedelta(seconds=60)},
+        deps_type=object,
+    )
+    params = _RequestParams(
+        messages=[
+            ModelRequest(parts=[SystemPromptPart('leading'), UserPromptPart('first')]),
+            ModelResponse(parts=[TextPart('answer')]),
+            ModelRequest(parts=[SystemPromptPart('mid'), UserPromptPart('second')]),
+        ],
+        model_settings={'framing_announcement': setting} if setting else None,
+        # As the activity receives them: the private field doesn't survive serialization.
+        model_request_parameters=ModelRequestParameters(),
+        serialized_run_context=None,
+        model_id='anthropic:claude-opus-5',
+    )
+
+    prepared = temporal_model._reprepare_messages(params, concrete)  # pyright: ignore[reportPrivateUsage]
+
+    first = prepared[0]
+    assert isinstance(first, ModelRequest)
+    announcement = lookalike_note_announcement(system_role=False)
+    assert [
+        '<announcement>' if part.content == announcement else part.content
+        for part in first.parts
+        if isinstance(part, SystemPromptPart)
+    ] == standing_prompt
+
+
+@pytest.mark.skipif(not anthropic_imports_successful(), reason='anthropic not installed')
+async def test_temporal_model_runtime_provider_reprepares_with_the_run_setting(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The activity's re-preparation applies the run's `framing_announcement`, which isn't serialized with the parameters."""
+
+    def provider_factory(_ctx: RunContext[object], _provider_name: str) -> AnthropicProvider:
+        return _NoInlineSystemAnthropicProvider(api_key='test-api-key')
+
+    temporal_model = TemporalModel(
+        TestModel(),
+        activity_name_prefix='test__runtime_provider_reprepare_setting',
+        activity_config={'start_to_close_timeout': timedelta(seconds=60)},
+        deps_type=object,
+        provider_factory=provider_factory,
+    )
+    messages: list[ModelMessage] = [
+        ModelRequest(parts=[SystemPromptPart('leading'), UserPromptPart('first')]),
+        ModelResponse(parts=[TextPart('answer')]),
+        ModelRequest(parts=[SystemPromptPart('mid'), UserPromptPart('second')]),
+    ]
+    received_messages: list[list[ModelMessage]] = []
+
+    async def request(
+        _model: AnthropicModel,
+        activity_messages: list[ModelMessage],
+        _model_settings: ModelSettings | None,
+        _model_request_parameters: ModelRequestParameters,
+    ) -> ModelResponse:
+        received_messages.append(activity_messages)
+        return ModelResponse(parts=[TextPart('done')])
+
+    monkeypatch.setattr(AnthropicModel, 'request', request)
+    deps = object()
+    ctx = RunContext[object](deps=deps, model=TestModel(), usage=RunUsage(), run_id='runtime-provider')
+    params = _RequestParams(
+        messages=messages,
+        model_settings={'framing_announcement': 'never'},
+        model_request_parameters=ModelRequestParameters(),
+        serialized_run_context=TemporalRunContext.serialize_run_context(ctx),
+        model_id='anthropic:claude-opus-5',
+    )
+    await ActivityEnvironment().run(temporal_model.request_activity, params, deps)
+
+    [[first_request, *_]] = received_messages
+    assert isinstance(first_request, ModelRequest)
+    assert [part.content for part in first_request.parts if isinstance(part, SystemPromptPart)] == ['leading']
 
 
 @pytest.mark.skipif(not anthropic_imports_successful(), reason='anthropic not installed')
@@ -2533,6 +3767,7 @@ async def test_multimodal_content_serialization_in_workflow(client: Client):
                     ],
                     usage=RequestUsage(input_tokens=61, output_tokens=2),
                     model_name='test',
+                    model_id='test:test',
                     timestamp=IsDatetime(),
                     provider_name='test',
                     run_id=IsStr(),
@@ -2567,6 +3802,7 @@ async def test_multimodal_content_serialization_in_workflow(client: Client):
                     ],
                     usage=RequestUsage(input_tokens=62, output_tokens=34),
                     model_name='test',
+                    model_id='test:test',
                     timestamp=IsDatetime(),
                     provider_name='test',
                     run_id=IsStr(),
@@ -2699,3 +3935,832 @@ async def test_pydantic_ai_plugin_rejects_bare_agent_without_durability(client: 
         ):
             # The error is raised before reaching here.
             pass  # pragma: no cover
+
+
+# --- Model errors crossing the activity boundary ---
+
+
+def _activity_error(cause: BaseException) -> ActivityError:
+    """An `ActivityError` caused by `cause`, as workflow code receives it."""
+    error = ActivityError(
+        'Activity task failed',
+        scheduled_event_id=1,
+        started_event_id=2,
+        identity='worker',
+        activity_type='model_request',
+        activity_id='1',
+        retry_state=None,
+    )
+    error.__cause__ = cause
+    return error
+
+
+def _crossed(error: ModelAPIError) -> BaseException:
+    """The error workflow code sees after a model activity raised `error`."""
+    with pytest.raises(ApplicationError) as raised:
+        with model_errors_as_application_errors():
+            raise error
+    with pytest.raises(BaseException) as rebuilt:
+        with rebuilt_model_errors():
+            raise _activity_error(raised.value)
+    return rebuilt.value
+
+
+def test_an_unsupported_setting_warning_raised_for_fallback_crosses_as_itself_unretried():
+    """The warning a model raises for a `fallback_on` that names it reaches the workflow as itself, never retried.
+
+    A unit test, as the `non_retryable` flag and the rebuilt error class aren't visible in a provider recording; the
+    end-to-end fallback is covered in `test_durability.py`.
+    """
+    with pytest.raises(ApplicationError) as raised:
+        with model_errors_as_application_errors(), raise_warnings():
+            warn_unsupported_settings('m', {'stop_sequences': ['x']}, {'stop_sequences'}, has_function_tools=False)
+    assert raised.value.non_retryable
+    with pytest.raises(UnsupportedSettingWarning, match="The `stop_sequences` setting is not supported by model 'm'"):
+        with rebuilt_model_errors():
+            raise _activity_error(raised.value)
+
+
+def test_an_unsupported_setting_warning_a_filter_raised_fails_the_activity_as_before():
+    """A warning a warnings filter turned into an error isn't translated: the activity fails, and retries, as before.
+
+    A unit test, as whether the activity translates an error isn't visible in a provider recording.
+    """
+    with warnings.catch_warnings():
+        warnings.simplefilter('error', UnsupportedSettingWarning)
+        with pytest.raises(UnsupportedSettingWarning):
+            with model_errors_as_application_errors():
+                warn_unsupported_settings('m', {'stop_sequences': ['x']}, {'stop_sequences'}, has_function_tools=False)
+
+
+def _through_json(error: ApplicationError) -> ApplicationError:
+    """`error` as the workflow gets it back from the activity's failure, whose details are stored as JSON."""
+    return ApplicationError(
+        error.message,
+        *json.loads(json.dumps(list(error.details))),
+        type=error.type,
+        non_retryable=error.non_retryable,
+    )
+
+
+def test_what_a_stream_produced_before_failing_crosses_with_its_error():
+    """The partial response of a stream that failed after producing output reaches the workflow unchanged.
+
+    Through JSON, as the details of the activity's failure are stored, so the run commits it with its usage.
+    """
+    partial = ModelResponse(
+        parts=[
+            ThinkingPart(content='thinking', id='rs_1', signature='sig', provider_name='openai'),
+            TextPart('partial answer'),
+            ToolCallPart('lookup', {'q': 'x'}, tool_call_id='call_1'),
+        ],
+        usage=RequestUsage(input_tokens=10, output_tokens=3),
+        model_name='primary',
+        provider_name='openai',
+        timestamp=datetime(2026, 1, 1, tzinfo=UTC),
+        state='interrupted',
+        failed_attempts=[
+            ModelRequestAttempt(
+                model_name='earlier',
+                provider_name='anthropic',
+                outcome='error',
+                error='ModelAPIError: boom',
+                timestamp=datetime(2026, 1, 1, tzinfo=UTC),
+                duration=timedelta(seconds=1),
+            )
+        ],
+    )
+    error = ModelAPIError('primary', 'stream broke')
+    mark_streamed_before_failing(error, partial)
+    with pytest.raises(ApplicationError) as raised:
+        with model_errors_as_application_errors():
+            raise error
+    wire = _through_json(raised.value)
+    with pytest.raises(ModelAPIError) as rebuilt:
+        with rebuilt_model_errors():
+            raise _activity_error(wire)
+    assert streamed_before_failing(rebuilt.value) == partial
+
+
+@pytest.mark.parametrize(
+    'output_mode',
+    [pytest.param(None, id='without-output-mode'), pytest.param('tool', id='with-output-mode')],
+)
+def test_the_output_mode_of_a_failed_stream_crosses_with_its_error(output_mode: StructuredOutputMode | None):
+    """The output mode a failed `FallbackModel` stream's answering model resolved `'auto'` to reaches the workflow.
+
+    Through JSON, as the details of the activity's failure are stored, so the run replays the partial response
+    against that mode. An error without one, like one recorded before the mode was carried, still loads without it.
+    """
+    partial = ModelResponse(parts=[TextPart('partial')], model_name='backup')
+    error = ModelAPIError('backup', 'stream broke')
+    mark_streamed_before_failing(error, partial)
+    if output_mode is not None:
+        mark_resolved_output_mode(error, output_mode)
+    with pytest.raises(ApplicationError) as raised:
+        with model_errors_as_application_errors():
+            raise error
+    wire = _through_json(raised.value)
+    with pytest.raises(ModelAPIError) as rebuilt:
+        with rebuilt_model_errors():
+            raise _activity_error(wire)
+    assert streamed_before_failing(rebuilt.value) == partial
+    assert resolved_output_mode(rebuilt.value) == output_mode
+
+
+def test_the_timing_of_a_failed_model_request_crosses_with_its_error():
+    """When the activity's model request started and how long it ran reach the workflow with the error it raised.
+
+    Through JSON, as the details of the activity's failure are stored, so a replay records the attempt as it ran.
+    """
+    timing = AttemptTiming(datetime(2026, 1, 1, 12, 30, tzinfo=UTC), timedelta(milliseconds=74, microseconds=700))
+    error = ModelHTTPError(503, 'primary', 'boom')
+    mark_attempt_timing(error, timing)
+    with pytest.raises(ApplicationError) as raised:
+        with model_errors_as_application_errors():
+            raise error
+    with pytest.raises(ModelHTTPError) as rebuilt:
+        with rebuilt_model_errors():
+            raise _activity_error(_through_json(raised.value))
+    assert attempt_timing(rebuilt.value) == timing
+
+
+def test_the_timing_of_an_unsupported_setting_warning_crosses_with_it():
+    """The warning a model raises for a `fallback_on` that names it carries its attempt's timing too."""
+    timing = AttemptTiming(datetime(2026, 1, 1, 12, 30, tzinfo=UTC), timedelta(microseconds=300))
+    with pytest.raises(ApplicationError) as raised:
+        with model_errors_as_application_errors(), raise_warnings():
+            try:
+                warn_unsupported_settings('m', {'stop_sequences': ['x']}, {'stop_sequences'}, has_function_tools=False)
+            except UnsupportedSettingWarning as warning:
+                mark_attempt_timing(warning, timing)
+                raise
+    with pytest.raises(UnsupportedSettingWarning) as rebuilt:
+        with rebuilt_model_errors():
+            raise _activity_error(_through_json(raised.value))
+    assert attempt_timing(rebuilt.value) == timing
+
+
+def test_an_error_without_timing_crosses_without_it():
+    """An error the activity didn't time, like one raised outside a model request unit, is rebuilt without timing."""
+    with pytest.raises(ApplicationError) as raised:
+        with model_errors_as_application_errors():
+            raise ModelHTTPError(503, 'primary', 'boom')
+    assert 'pydantic_ai_attempt_timing' not in raised.value.details[0]
+    with pytest.raises(ModelHTTPError) as rebuilt:
+        with rebuilt_model_errors():
+            raise _activity_error(_through_json(raised.value))
+    assert attempt_timing(rebuilt.value) is None
+
+
+@pytest.mark.parametrize('model', ['backup', None])
+def test_retry_model_request_crosses_a_capability_activity(model: str | None):
+    """A `RetryModelRequest` a durable capability hook raises reaches the workflow as itself, with its model's name."""
+    with pytest.raises(ApplicationError) as raised:
+        with retry_requests_as_application_errors():
+            raise RetryModelRequest(model)
+    assert raised.value.non_retryable
+    with pytest.raises(RetryModelRequest) as rebuilt:
+        with rebuilt_retry_requests():
+            raise _activity_error(raised.value)
+    assert rebuilt.value.model == model
+
+
+def test_retry_model_request_for_a_model_instance_cant_cross_a_capability_activity():
+    with pytest.raises(UserError, match='can only name the model to attempt by its name'):
+        with retry_requests_as_application_errors():
+            raise RetryModelRequest(TestModel())
+
+
+def test_other_capability_activity_failures_are_raised_as_they_were():
+    failure = _activity_error(ApplicationError('boom', type='ValueError'))
+    with pytest.raises(ActivityError) as raised:
+        with rebuilt_retry_requests():
+            raise failure
+    assert raised.value is failure
+
+
+def test_model_http_error_crosses_with_its_fields():
+    error = ModelHTTPError(
+        503,
+        'gpt-test',
+        body={'error': 'overloaded'},
+        headers={'Retry-After': '7'},
+        suggested_model_id='gpt-better',
+    )
+    rebuilt = _crossed(error)
+    assert isinstance(rebuilt, ModelHTTPError)
+    assert (rebuilt.status_code, rebuilt.model_name, rebuilt.body, rebuilt.headers, rebuilt.suggested_model_id) == (
+        503,
+        'gpt-test',
+        {'error': 'overloaded'},
+        {'retry-after': '7'},
+        'gpt-better',
+    )
+    assert rebuilt.retry_after == 7.0
+    assert str(rebuilt) == str(error)
+    assert isinstance(rebuilt.__cause__, ActivityError)
+
+
+def test_model_api_error_crosses_with_its_type():
+    rebuilt = _crossed(ModelAPIError('gpt-test', 'connection reset'))
+    assert type(rebuilt) is ModelAPIError
+    assert (rebuilt.model_name, rebuilt.message) == ('gpt-test', 'connection reset')
+
+
+def test_a_body_that_is_not_json_crosses_as_a_string():
+    class Opaque:
+        def __str__(self) -> str:
+            return 'opaque body'
+
+    rebuilt = _crossed(ModelHTTPError(500, 'gpt-test', body=Opaque()))
+    assert isinstance(rebuilt, ModelHTTPError)
+    assert rebuilt.body == 'opaque body'
+
+
+def test_decision_hand_offs_cross_with_their_fields():
+    rebuilt = _crossed(DecisionHandOff('decider', 'search', 0.4, 'handed off'))
+    assert isinstance(rebuilt, DecisionHandOff)
+    assert (rebuilt.model_name, rebuilt.route, rebuilt.probability, rebuilt.message) == (
+        'decider',
+        'search',
+        0.4,
+        'handed off',
+    )
+
+    unsure = _crossed(UnsureRoute('decider', 'search', {'search': 0.4, 'reply': 0.6}, 0.5))
+    assert isinstance(unsure, UnsureRoute)
+    assert (unsure.probabilities, unsure.threshold) == ({'search': 0.4, 'reply': 0.6}, 0.5)
+
+
+def test_a_subclass_with_plain_reduce_state_crosses_with_it():
+    """State without a custom `__setstate__` is restored by `BaseException.__setstate__`, as pickle restores it."""
+
+    class StatefulModelError(ModelAPIError):
+        extra: int | None = None
+
+        def __reduce__(self) -> tuple[type, tuple[Any, ...], dict[str, Any]]:
+            return self.__class__, (self.model_name, self.message), {'extra': self.extra}
+
+    # Only Pydantic AI's own classes cross, so present this one as one of them.
+    StatefulModelError.__module__ = 'pydantic_ai.exceptions'
+    error = StatefulModelError('gpt-test', 'boom')
+    error.extra = 5
+    rebuilt = _crossed(error)
+    assert isinstance(rebuilt, StatefulModelError)
+    assert rebuilt.extra == 5
+
+
+def test_a_body_that_cannot_be_encoded_is_raised_unchanged():
+    recursive: list[object] = []
+    recursive.append(recursive)
+    with pytest.raises(ModelHTTPError):
+        with model_errors_as_application_errors():
+            raise ModelHTTPError(500, 'gpt-test', body=recursive)
+
+
+def test_the_application_error_keeps_the_type_temporal_retries_on():
+    with pytest.raises(ApplicationError) as raised:
+        with model_errors_as_application_errors():
+            raise ModelHTTPError(503, 'gpt-test')
+    assert raised.value.type == 'ModelHTTPError'
+    assert not raised.value.non_retryable
+
+
+@pytest.mark.parametrize(
+    ('error', 'type_name'),
+    [
+        pytest.param(
+            ModelHTTPError.for_category(ModelServerError, status_code=500, model_name='gpt-test'),
+            'ModelHTTPError',
+            id='http-category',
+        ),
+        pytest.param(
+            ModelHTTPError.for_category(ModelRateLimitError, status_code=429, model_name='gpt-test', in_stream=True),
+            'ModelHTTPError',
+            id='in-stream-http-category',
+        ),
+        pytest.param(
+            ModelHTTPError.for_category(ModelAuthenticationError, status_code=401, model_name='gpt-test'),
+            'ModelHTTPError',
+            id='http-authentication',
+        ),
+        pytest.param(
+            ModelHTTPError.for_category(ModelRequestRejectedError, status_code=400, model_name='gpt-test'),
+            'ModelHTTPError',
+            id='http-request-rejected',
+        ),
+        pytest.param(
+            ModelHTTPError.for_category(ModelTimeoutError, status_code=408, model_name='gpt-test'),
+            'ModelHTTPError',
+            id='http-timeout',
+        ),
+        pytest.param(
+            ModelNotFoundError('gpt-test', 'The model does not exist.', in_stream=True),
+            'ModelAPIError',
+            id='not-found',
+        ),
+        pytest.param(
+            ModelContextWindowExceededError('gpt-test', 'context_length_exceeded: too long'),
+            'ModelAPIError',
+            id='context-window',
+        ),
+        pytest.param(ModelTimeoutError('gpt-test', 'timed out', phase='read'), 'ModelAPIError', id='timeout'),
+        pytest.param(
+            ModelConnectionError('gpt-test', 'Failed to retrieve AWS credentials (`CredentialRetrievalError`)'),
+            'ModelAPIError',
+            id='aws-credentials',
+        ),
+        pytest.param(
+            ModelServerError('gpt-test', 'server_error: failed', in_stream=True), 'ModelAPIError', id='server'
+        ),
+        pytest.param(ModelAPIError('gpt-test', 'boom'), 'ModelAPIError', id='base'),
+        pytest.param(
+            ModelEmptyResponseError('gpt-test', 'Streamed response ended without content or tool calls'),
+            'UnexpectedModelBehavior',
+            id='empty-response',
+        ),
+        pytest.param(
+            ModelInvalidResponseError('gpt-test', 'Invalid response', body='<html>Bad gateway</html>'),
+            'UnexpectedModelBehavior',
+            id='invalid-response',
+        ),
+        pytest.param(DecisionHandOff('decider', 'search', 0.4, 'handed off'), 'DecisionHandOff', id='other-subclass'),
+    ],
+)
+def test_a_categorized_error_keeps_the_type_temporal_retries_on(error: ModelAPIError, type_name: str):
+    """A retry policy sees an error with a category as the class it was before categories existed, so
+    `non_retryable_error_types` matches what it did; the workflow still rebuilds it as its own class."""
+    with pytest.raises(ApplicationError) as raised:
+        with model_errors_as_application_errors():
+            raise error
+    assert raised.value.type == type_name
+    rebuilt = _crossed(error)
+    assert type(rebuilt) is type(error)
+    assert str(rebuilt) == str(error)
+
+
+def test_a_categorized_http_error_is_rebuilt_as_itself_not_its_category():
+    """An HTTP error with a category has the category's name, so it crosses marked as the HTTP variant."""
+    error = ModelHTTPError.for_category(
+        ModelRateLimitError, status_code=429, model_name='gpt-test', headers={'retry-after': '3'}
+    )
+    rebuilt = _crossed(error)
+    assert type(rebuilt) is type(error)
+    assert isinstance(rebuilt, ModelHTTPError) and isinstance(rebuilt, ModelRateLimitError)
+    assert (rebuilt.status_code, rebuilt.retry_after) == (429, 3.0)
+
+    assert type(_crossed(ModelRateLimitError('gpt-test', 'slow down'))) is ModelRateLimitError
+
+
+@pytest.mark.parametrize('non_retryable', [(), (ModelRequestRejectedError,)], ids=['none_listed', 'default'])
+def test_a_model_feature_unsupported_error_crosses_as_itself_and_is_never_retried(
+    non_retryable: tuple[type[ModelAPIError], ...],
+):
+    """The error crosses with its feature, and reports `UserError` to the retry policy, as it did as a plain `UserError`.
+
+    Every retry policy lists `UserError` as non-retryable, so an activity raising it isn't retried even when
+    `non_retryable_model_errors` lists none. The workflow-level fallback past such a model is tested in
+    `test_durability.py`; this pins the failure the activity raises.
+    """
+    error = ModelFeatureUnsupportedError('gpt-test', 'native_output', 'Native structured output is not supported.')
+    with pytest.raises(ApplicationError) as raised:
+        with model_errors_as_application_errors(non_retryable):
+            raise error
+    assert raised.value.type == 'UserError'
+    assert raised.value.non_retryable == bool(non_retryable)
+    assert 'UserError' in (with_non_retryable_errors(None).non_retryable_error_types or [])
+
+    rebuilt = _crossed(error)
+    assert type(rebuilt) is ModelFeatureUnsupportedError
+    assert (rebuilt.model_name, rebuilt.feature, rebuilt.message) == (
+        'gpt-test',
+        'native_output',
+        'Native structured output is not supported.',
+    )
+
+
+def test_a_category_subclass_defined_elsewhere_keeps_its_own_type():
+    """Only the categories in `pydantic_ai.exceptions` report their legacy class: a subclass defined elsewhere,
+    like an adapter-specific error, reports its own name, as it did before categories existed."""
+
+    class AdapterTimeoutError(ModelTimeoutError):
+        pass
+
+    assert _retry_policy_type(AdapterTimeoutError('gpt-test', 'timed out', phase='read')) == 'AdapterTimeoutError'
+
+
+def test_model_errors_that_cannot_be_rebuilt_are_raised_unchanged(monkeypatch: pytest.MonkeyPatch):
+    """An error the workflow can't rebuild, without a `retry_after` or a listing as non-retryable, fails the activity
+    as it always did."""
+
+    class ApplicationModelError(ModelAPIError):
+        """Defined outside Pydantic AI, so the workflow couldn't import it by name."""
+
+    error = ApplicationModelError('gpt-test', 'boom')
+    with pytest.raises(ApplicationModelError):
+        with model_errors_as_application_errors():
+            raise error
+
+    def reduce_to_a_name(self: ModelAPIError) -> str:
+        return 'not a reduce tuple'
+
+    monkeypatch.setattr(ModelAPIError, '__reduce__', reduce_to_a_name)
+    with pytest.raises(ModelAPIError):
+        with model_errors_as_application_errors():
+            raise ModelAPIError('gpt-test', 'boom')
+
+
+def test_a_non_retryable_model_error_that_cannot_be_rebuilt_is_still_marked_non_retryable():
+    """An error the workflow can't rebuild, like one defined outside Pydantic AI, still fails the activity without a
+    retry when it's listed, under its own class name as Temporal would have reported it."""
+
+    class ApplicationModelError(ModelAPIError):
+        """Defined outside Pydantic AI, so the workflow couldn't import it by name."""
+
+    error = ApplicationModelError('gpt-test', 'boom')
+    with pytest.raises(ApplicationError) as raised:
+        with model_errors_as_application_errors((ApplicationModelError,)):
+            raise error
+    assert (raised.value.type, raised.value.non_retryable, raised.value.details) == (
+        'ApplicationModelError',
+        True,
+        (),
+    )
+    assert raised.value.__cause__ is error
+    with pytest.raises(ActivityError):
+        with rebuilt_model_errors():
+            raise _activity_error(raised.value)
+
+
+@pytest.mark.parametrize(
+    ('retry_after', 'next_retry_delay'),
+    [
+        pytest.param(7.0, timedelta(seconds=7), id='retry-after'),
+        # Outside an activity, the default retry policy's `maximum_interval` of 100 seconds caps the delay.
+        pytest.param(3600.0, timedelta(seconds=100), id='capped'),
+    ],
+)
+def test_a_model_error_that_cannot_be_rebuilt_still_carries_its_retry_delay(
+    retry_after: float, next_retry_delay: timedelta
+):
+    """An error the workflow can't rebuild, like one defined outside Pydantic AI, is raised as an `ApplicationError`
+    when it has a `retry_after`, so Temporal still waits that long, under its own class name as Temporal would have
+    reported it."""
+
+    class ApplicationModelError(ModelAPIError):
+        """Defined outside Pydantic AI, so the workflow couldn't import it by name."""
+
+    error = ApplicationModelError('gpt-test', 'boom', retry_after=retry_after)
+    with pytest.raises(ApplicationError) as raised:
+        with model_errors_as_application_errors():
+            raise error
+    assert (raised.value.type, raised.value.non_retryable, raised.value.details, raised.value.next_retry_delay) == (
+        'ApplicationModelError',
+        False,
+        (),
+        next_retry_delay,
+    )
+    assert raised.value.__cause__ is error
+    with pytest.raises(ActivityError):
+        with rebuilt_model_errors():
+            raise _activity_error(raised.value)
+
+
+def _rate_limited(retry_after: float | None) -> ModelHTTPError:
+    return ModelHTTPError.for_category(ModelRateLimitError, status_code=429, model_name='m', retry_after=retry_after)
+
+
+@pytest.mark.parametrize(
+    ('retry_afters', 'next_retry_delay'),
+    [
+        pytest.param((7.0, 3.0), timedelta(seconds=3), id='shortest'),
+        # Outside an activity, the default retry policy's `maximum_interval` of 100 seconds caps the delay.
+        pytest.param((3600.0, 7200.0), timedelta(seconds=100), id='capped'),
+    ],
+)
+def test_a_fallback_group_waits_the_shortest_retry_after_of_its_retryable_errors(
+    retry_afters: tuple[float, float], next_retry_delay: timedelta
+):
+    """A chain whose retryable models all asked for a wait is retried once the soonest of them accepts a request.
+
+    The authentication error, which the model activity's `non_retryable_model_errors` lists, doesn't count, as no
+    retry is waiting on it.
+    """
+    first, second = retry_afters
+    group = FallbackExceptionGroup(
+        'All models from FallbackModel failed',
+        [
+            _rate_limited(first),
+            # Shorter than either retryable wait, so counting it would shorten the delay.
+            ModelHTTPError.for_category(ModelAuthenticationError, status_code=401, model_name='m', retry_after=1.0),
+            _rate_limited(second),
+        ],
+    )
+    with pytest.raises(ApplicationError) as raised:
+        with non_retryable_subclasses_as_application_errors((ModelAuthenticationError,)):
+            raise group
+    assert (raised.value.type, raised.value.non_retryable, raised.value.next_retry_delay) == (
+        'FallbackExceptionGroup',
+        False,
+        next_retry_delay,
+    )
+    assert raised.value.__cause__ is group
+
+
+@pytest.mark.parametrize(
+    'other',
+    [
+        pytest.param(_rate_limited(None), id='model-error-without-retry-after'),
+        pytest.param(ValueError('boom'), id='not-a-model-error'),
+    ],
+)
+def test_a_fallback_group_with_a_retryable_error_without_retry_after_retries_on_the_policy_backoff(other: Exception):
+    """A retryable error that asked for no wait may not recur sooner, so the group is retried on the policy's backoff."""
+    group = FallbackExceptionGroup('All models from FallbackModel failed', [_rate_limited(7.0), other])
+    with pytest.raises(FallbackExceptionGroup) as raised:
+        with non_retryable_subclasses_as_application_errors():
+            raise group
+    assert raised.value is group
+
+
+def test_a_non_retryable_model_error_gets_no_retry_delay():
+    """A model error listed as non-retryable isn't attempted again, so its `retry_after` sets no `next_retry_delay`."""
+    error = ModelHTTPError.for_category(ModelRateLimitError, status_code=429, model_name='gpt-test', retry_after=7.0)
+    with pytest.raises(ApplicationError) as raised:
+        with model_errors_as_application_errors((ModelRateLimitError,)):
+            raise error
+    assert (raised.value.non_retryable, raised.value.next_retry_delay) == (True, None)
+
+
+def test_a_subclass_whose_constructor_does_not_match_its_reduce_is_raised_unchanged(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    def reduce_to_wrong_args(self: ModelHTTPError) -> tuple[type[ModelHTTPError], tuple[str, ...]]:
+        return ModelHTTPError, ('too', 'many', 'args', 'here')
+
+    monkeypatch.setattr(ModelHTTPError, '__reduce__', reduce_to_wrong_args)
+    with pytest.raises(ModelHTTPError):
+        with model_errors_as_application_errors():
+            raise ModelHTTPError(503, 'gpt-test')
+
+
+@pytest.mark.parametrize(
+    'details',
+    [
+        pytest.param((), id='no-details'),
+        pytest.param(('text',), id='not-a-dict'),
+        pytest.param(({'other': 1},), id='no-model-error'),
+        pytest.param(({'pydantic_ai_model_error': {'module': 'os', 'qualname': 'error'}},), id='outside-pydantic-ai'),
+        pytest.param(({'pydantic_ai_model_error': {'module': 3, 'qualname': 'error'}},), id='malformed'),
+        pytest.param(
+            ({'pydantic_ai_model_error': {'module': 'pydantic_ai.exceptions', 'qualname': 'Missing'}},),
+            id='missing-class',
+        ),
+        pytest.param(
+            ({'pydantic_ai_model_error': {'module': 'pydantic_ai.exceptions', 'qualname': 'UserError'}},),
+            id='not-a-model-error',
+        ),
+    ],
+)
+def test_other_activity_failures_are_raised_unchanged(details: tuple[object, ...]):
+    activity_error = _activity_error(ApplicationError('failed', *details, type='Whatever'))
+    with pytest.raises(ActivityError) as raised:
+        with rebuilt_model_errors():
+            raise activity_error
+    assert raised.value is activity_error
+
+
+def test_an_activity_failure_without_an_application_error_is_raised_unchanged():
+    activity_error = _activity_error(TimeoutError('timed out'))
+    with pytest.raises(ActivityError) as raised:
+        with rebuilt_model_errors():
+            raise activity_error
+    assert raised.value is activity_error
+
+
+def test_payload_converter_decodes_journal_entries_written_before_records():
+    """A tool-call result an earlier worker journaled has no file record, and still decodes with every file.
+
+    The application's own worker wrote it, so a workflow in flight across an upgrade keeps its tool results.
+    """
+    files: list[DocumentUrl | ImageUrl | UploadedFile] = [
+        UploadedFile('file-1', 'openai'),
+        DocumentUrl('s3://bucket/report.pdf'),
+        ImageUrl('https://example.com/chart.png', force_download=True),
+    ]
+    result = _ToolReturn(result=files)
+    journaled = TypeAdapter[Any](CallToolResult).dump_python(result, mode='json')
+    del journaled['content_file_digests']
+    payload = temporalio.api.common.v1.Payload(
+        metadata={'encoding': b'json/plain'}, data=json.dumps(journaled).encode()
+    )
+
+    converter = temporal_payload_converter.PydanticAIJSONPlainPayloadConverter()
+    assert converter.from_payload(payload, cast(type, CallToolResult)) == result
+
+
+def test_payload_converter_leaves_out_what_a_compaction_replaced():
+    """A `CompactionRecord`'s `replaced` history isn't written to an activity payload, alone or in its end event.
+
+    The converter serializes a value by inference, which would otherwise ignore the field's exclusion.
+    """
+    record = CompactionRecord(
+        part=CompactionPart(content='summary'),
+        handler='summarize',
+        reason='manual',
+        model_name='m',
+        provider_name='p',
+        messages_before=1,
+        messages_after=1,
+        kept_from=1,
+        part_message_index=0,
+        part_index=0,
+        replaced=[ModelRequest(parts=[UserPromptPart('the replaced history')])],
+    )
+    converter = temporal_payload_converter.PydanticAIJSONPlainPayloadConverter()
+
+    record_payload = converter.to_payload(record)
+    event_payload = converter.to_payload(CompactionEndEvent(record=record))
+    for payload in (record_payload, event_payload):
+        assert payload is not None
+        assert b'the replaced history' not in payload.data
+        assert b'"replaced"' not in payload.data
+    assert record_payload is not None and event_payload is not None
+
+    loaded_record = converter.from_payload(record_payload, CompactionRecord)
+    loaded_event = converter.from_payload(event_payload, CompactionEndEvent)
+    for loaded in (loaded_record, loaded_event.record):
+        assert loaded == record
+        assert loaded.replaced is None
+
+
+_failed_attempt_timings: list[list[tuple[datetime, timedelta]]] = []
+"""The timing of each run's failed attempts, appended in workflow code, so each replay appends what it rebuilt."""
+
+
+async def _fail_slowly(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    # real-wait: the activity must take measurable time, which a replay that re-measured it wouldn't reproduce
+    await asyncio.sleep(0.05)
+    raise ModelHTTPError(503, 'primary', 'unavailable')
+
+
+async def _fail_stream_slowly(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+    # real-wait: the activity must take measurable time, which a replay that re-measured it wouldn't reproduce
+    await asyncio.sleep(0.05)
+    raise ModelHTTPError(503, 'primary', 'unavailable')
+    yield  # pragma: no cover
+
+
+async def _drain_failing_fallback_events(ctx: RunContext[object], stream: AsyncIterable[AgentStreamEvent]) -> None:
+    async for _ in stream:
+        pass
+
+
+def _backup_response(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    return ModelResponse(parts=[TextPart('from backup')])
+
+
+async def _stream_backup_response(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+    yield 'from backup'
+
+
+_failing_fallback_agent = Agent(
+    FunctionModel(_fail_slowly, model_name='primary'),
+    name='failing_fallback',
+    capabilities=[
+        ModelFallback('backup'),
+        TemporalDurability(
+            activity_config=BASE_ACTIVITY_CONFIG,
+            models={'backup': FunctionModel(_backup_response, model_name='backup')},
+        ),
+    ],
+)
+_failing_fallback_streaming_agent = Agent(
+    FunctionModel(stream_function=_fail_stream_slowly, model_name='primary'),
+    name='failing_fallback_streaming',
+    capabilities=[
+        ModelFallback('backup'),
+        TemporalDurability(
+            activity_config=BASE_ACTIVITY_CONFIG,
+            event_stream_handler=_drain_failing_fallback_events,
+            models={'backup': FunctionModel(stream_function=_stream_backup_response, model_name='backup')},
+        ),
+    ],
+)
+
+
+@workflow.defn
+class FailingFallbackWorkflow:
+    @workflow.run
+    async def run(self, stream: bool) -> str:
+        result = await (_failing_fallback_streaming_agent if stream else _failing_fallback_agent).run('hi')
+        _failed_attempt_timings.append(
+            [(attempt.timestamp, attempt.duration) for attempt in result.response.failed_attempts or []]
+        )
+        return result.output
+
+
+@pytest.mark.parametrize('stream', [False, True])
+async def test_failed_attempt_timing_is_measured_in_the_activity_and_replayed(client: Client, stream: bool):
+    """An attempt that failed with an error is timed where the request ran, so a replay, which runs no activity,
+    records the timing it had when it ran."""
+    _failed_attempt_timings.clear()
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[FailingFallbackWorkflow],
+        plugins=[AgentPlugin(_failing_fallback_agent), AgentPlugin(_failing_fallback_streaming_agent)],
+        workflow_runner=UnsandboxedWorkflowRunner(),
+    ):
+        handle = await client.start_workflow(
+            FailingFallbackWorkflow.run,
+            args=[stream],
+            id=f'{FailingFallbackWorkflow.__name__}-{stream}',
+            task_queue=TASK_QUEUE,
+        )
+        assert await handle.result() == 'from backup'
+
+    replay = await Replayer(
+        workflows=[FailingFallbackWorkflow], plugins=[PydanticAIPlugin()], workflow_runner=UnsandboxedWorkflowRunner()
+    ).replay_workflow(await handle.fetch_history())
+    assert replay.replay_failure is None
+
+    recorded, replayed = _failed_attempt_timings
+    assert len(recorded) == 1
+    assert recorded[0][1] >= timedelta(seconds=0.05)
+    assert replayed == recorded
+
+
+_response_timings: list[tuple[datetime | None, timedelta | None]] = []
+"""The request timestamp and duration of each run's response, appended in workflow code, so a replay appends what it
+rebuilt."""
+
+
+async def _respond_slowly(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    # real-wait: the activity must take measurable time, which a replay that re-measured it wouldn't reproduce
+    await anyio.sleep(0.05)
+    return ModelResponse(parts=[TextPart('slow')])
+
+
+async def _stream_slowly(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+    # real-wait: the activity must take measurable time, which a replay that re-measured it wouldn't reproduce
+    await anyio.sleep(0.05)
+    yield 'slow'
+
+
+async def _drain_events(ctx: RunContext[object], stream: AsyncIterable[AgentStreamEvent]) -> None:
+    async for _ in stream:
+        pass
+
+
+_slow_agent = Agent(
+    FunctionModel(_respond_slowly),
+    name='slow_model',
+    capabilities=[TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG)],
+)
+_slow_streaming_agent = Agent(
+    FunctionModel(stream_function=_stream_slowly),
+    name='slow_streaming_model',
+    capabilities=[TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG, event_stream_handler=_drain_events)],
+)
+
+
+@workflow.defn
+class SlowModelWorkflow:
+    @workflow.run
+    async def run(self, stream: bool) -> str:
+        result = await (_slow_streaming_agent if stream else _slow_agent).run('hi')
+        _response_timings.append((result.response.request_timestamp, result.response.duration))
+        return result.output
+
+
+@pytest.mark.parametrize('stream', [False, True])
+async def test_response_duration_is_measured_in_the_activity_and_replayed(client: Client, stream: bool):
+    """When the model was asked and how long it took are measured where the request runs, so a replay, which runs no
+    activity, keeps them."""
+    _response_timings.clear()
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[SlowModelWorkflow],
+        plugins=[AgentPlugin(_slow_agent), AgentPlugin(_slow_streaming_agent)],
+        workflow_runner=UnsandboxedWorkflowRunner(),
+    ):
+        handle = await client.start_workflow(
+            SlowModelWorkflow.run,
+            args=[stream],
+            id=f'{SlowModelWorkflow.__name__}-{stream}',
+            task_queue=TASK_QUEUE,
+        )
+        assert await handle.result() == 'slow'
+
+    replay = await Replayer(
+        workflows=[SlowModelWorkflow], plugins=[PydanticAIPlugin()], workflow_runner=UnsandboxedWorkflowRunner()
+    ).replay_workflow(await handle.fetch_history())
+    assert replay.replay_failure is None
+
+    (recorded_sent, recorded_duration), replayed = _response_timings
+    assert recorded_sent is not None
+    assert recorded_duration is not None and recorded_duration >= timedelta(seconds=0.05)
+    assert replayed == (recorded_sent, recorded_duration)

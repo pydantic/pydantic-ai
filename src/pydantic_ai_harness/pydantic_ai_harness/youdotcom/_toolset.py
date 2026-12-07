@@ -6,6 +6,7 @@ import functools
 import os
 import re
 from collections.abc import Awaitable, Callable, Mapping, Sequence
+from dataclasses import dataclass
 from datetime import datetime
 from typing import Concatenate, Literal, ParamSpec, Protocol, TypeVar
 
@@ -16,19 +17,25 @@ from pydantic_ai.exceptions import ModelRetry, UserError
 from pydantic_ai.messages import ToolReturn
 from pydantic_ai.tools import AgentDepsT
 from pydantic_ai.toolsets import FunctionToolset
+from pydantic_ai_harness._durable import ToolOperation, raise_retry
 from pydantic_ai_harness._output import truncate_head
+from pydantic_ai_harness._version import HARNESS_DISTRIBUTION, harness_version
+from pydantic_ai_harness._warn import warn_argument_renamed
+from pydantic_ai_harness._web_search import defer_to_native_web_search
 
 try:
     from youdotcom import You, models
     from youdotcom.errors import NoResponseError, YouError
-except ImportError as _import_error:  # pragma: no cover
+except ImportError as _import_error:
     raise ImportError(
         'youdotcom is required for the You.com capabilities. '
         'Install it with: pip install "pydantic-ai-harness[youdotcom]"'
     ) from _import_error
 
 YOU_MAX_NUM_RESULTS = 20
-"""Largest `num_results` requested per `web_search` call."""
+"""Largest `max_results` requested per `web_search` call."""
+YOU_DEFAULT_MAX_RESULTS = 10
+"""Number of results `web_search` returns per query unless configured."""
 
 DEFAULT_SEARCH_TIMEOUT_MS = 60_000
 """Default per-request timeout for the search and contents endpoints, in milliseconds.
@@ -166,16 +173,6 @@ class YouClient(Protocol):
         ...  # pragma: no cover
 
 
-def _harness_version() -> str:
-    """Resolve the installed `pydantic-ai-harness` version for the attribution header."""
-    from importlib.metadata import version as _pkg_version
-
-    try:
-        return _pkg_version('pydantic-ai-harness')
-    except Exception:  # pragma: no cover
-        return 'unknown'
-
-
 def default_client(timeout_ms: int) -> YouClient:
     """Build a `youdotcom.You` client from the `YDC_API_KEY` environment variable.
 
@@ -190,15 +187,15 @@ def default_client(timeout_ms: int) -> YouClient:
     return You(
         api_key_auth=None,
         timeout_ms=timeout_ms,
-        app_name='pydantic-ai-harness',
-        app_version=_harness_version(),
+        app_name=HARNESS_DISTRIBUTION,
+        app_version=harness_version(),
         app_title='Pydantic AI Harness',
-        app_url='https://github.com/pydantic/pydantic-ai-harness',
+        app_url='https://github.com/pydantic/pydantic-ai',
     )
 
 
 def recoverable(
-    fn: Callable[Concatenate[_SelfT, _P], Awaitable[_R]],
+    func: Callable[Concatenate[_SelfT, _P], Awaitable[_R]],
 ) -> Callable[Concatenate[_SelfT, _P], Awaitable[_R]]:
     """Convert transient You.com API failures into `ModelRetry`.
 
@@ -211,10 +208,10 @@ def recoverable(
     whether they surface as a `YouError` or a raw `httpx.HTTPStatusError`.
     """
 
-    @functools.wraps(fn)
+    @functools.wraps(func)
     async def wrapper(self: _SelfT, *args: _P.args, **kwargs: _P.kwargs) -> _R:
         try:
-            return await fn(self, *args, **kwargs)
+            return await func(self, *args, **kwargs)
         except httpx.HTTPStatusError as error:
             # A response-bearing status error may carry an auth/billing/authorization status,
             # so inspect it before the broad `httpx.HTTPError` handler wraps it as a retry.
@@ -262,6 +259,14 @@ def _web_result_body(result: models.WebResult, max_text_chars: int, extraction_m
     return result.description or None
 
 
+@dataclass(frozen=True)
+class YouSearchOperations:
+    """The durable operations a `YouSearch` capability runs its toolset's You.com requests through."""
+
+    web_search: ToolOperation
+    get_page: ToolOperation
+
+
 class YouSearchToolset(FunctionToolset[AgentDepsT]):
     """Gives an agent web research tools backed by the You.com Search and Contents APIs.
 
@@ -277,13 +282,20 @@ class YouSearchToolset(FunctionToolset[AgentDepsT]):
 
     `get_page` and full-page `web_search` text are capped at `max_text_chars`
     characters. Bounds are validated by `YouSearch` at construction.
+
+    With `defer_to_native=True`, `web_search` is the local fallback for the
+    model's native web search, as `YouSearch(native=True)` sets up.
+
+    `YouSearch` passes `operations` so that each tool's You.com request runs as
+    one of its durable operations, whose result durable execution records
+    instead of making the request again on recovery.
     """
 
     def __init__(
         self,
         *,
         client: YouClient | None,
-        num_results: int,
+        max_results: int = YOU_DEFAULT_MAX_RESULTS,
         extraction_mode: ExtractionModeName,
         max_text_chars: int,
         include_domains: list[str] | None = None,
@@ -292,10 +304,20 @@ class YouSearchToolset(FunctionToolset[AgentDepsT]):
         freshness: str | None = None,
         country: str | None = None,
         timeout_ms: int = DEFAULT_SEARCH_TIMEOUT_MS,
+        defer_to_native: bool = False,
+        id: str | None = None,
+        operations: YouSearchOperations | None = None,
+        num_results: int | None = None,
     ) -> None:
-        super().__init__()
+        super().__init__(id=id)
         self._client = client if client is not None else default_client(timeout_ms)
-        self._num_results = num_results
+        self._operations = operations
+        if num_results is not None:
+            if max_results != YOU_DEFAULT_MAX_RESULTS:
+                raise TypeError('Pass `max_results` only: `num_results` is its deprecated name.')
+            warn_argument_renamed('YouSearchToolset', 'num_results', 'max_results')
+            max_results = num_results
+        self._max_results = max_results
         self._extraction_mode: ExtractionModeName = extraction_mode
         self._max_text_chars = max_text_chars
         self._include_domains = list(include_domains) if include_domains else None
@@ -303,7 +325,9 @@ class YouSearchToolset(FunctionToolset[AgentDepsT]):
         self._boost_domains = list(boost_domains) if boost_domains else None
         self._freshness = freshness
         self._country = country
-        self.add_function(self.web_search, name='web_search')
+        self.add_function(
+            self.web_search, name='web_search', prepare=defer_to_native_web_search if defer_to_native else None
+        )
         self.add_function(self.get_page, name='get_page')
 
     def _extraction(self) -> models.Extraction:
@@ -326,9 +350,11 @@ class YouSearchToolset(FunctionToolset[AgentDepsT]):
         Returns:
             The matching pages, each with title, URL, and excerpts.
         """
+        if self._operations is not None:
+            return raise_retry(await self._operations.web_search(query))
         response = await self._client.search_async(
             query=query,
-            count=self._num_results,
+            count=self._max_results,
             freshness=self._freshness,
             country=self._country,
             extraction=self._extraction(),
@@ -343,7 +369,7 @@ class YouSearchToolset(FunctionToolset[AgentDepsT]):
                 continue
             body = _web_result_body(result, self._max_text_chars, self._extraction_mode)
             rows.append((result.url, result.title, result.page_age, body))
-            if len(rows) >= self._num_results:
+            if len(rows) >= self._max_results:
                 break
         metadata = self._search_metadata(response)
         if not rows:
@@ -376,6 +402,8 @@ class YouSearchToolset(FunctionToolset[AgentDepsT]):
         Returns:
             The page's title, URL, and markdown content.
         """
+        if self._operations is not None:
+            return raise_retry(await self._operations.get_page(url))
         responses = await self._client.contents_async(
             urls=[url],
             formats=[models.ContentsFormats.MARKDOWN, models.ContentsFormats.METADATA],

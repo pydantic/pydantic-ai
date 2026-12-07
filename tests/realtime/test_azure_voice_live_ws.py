@@ -10,6 +10,7 @@ import pytest
 from inline_snapshot import snapshot
 
 from pydantic_ai import Agent, RunUsage
+from pydantic_ai.capabilities import Capability
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
     BinaryContent,
@@ -17,13 +18,18 @@ from pydantic_ai.messages import (
     FunctionToolResultEvent,
     ModelRequest,
     ModelResponse,
+    PartDeltaEvent,
     SpeechPart,
+    SpeechPartDelta,
+    SpeechTimestamp,
     TextPart,
     ToolCallPart,
     ToolReturnPart,
     UserPromptPart,
 )
 from pydantic_ai.realtime import RealtimeModelProfile, RealtimeSessionErrorEvent, RealtimeTurnCompleteEvent
+from pydantic_ai.toolsets import FunctionToolset
+from tests._timeouts import READINESS_WAIT_TIMEOUT
 
 from ..conftest import IsDatetime, IsStr, try_import
 from .ws_cassettes import CassetteMessage, RealtimeCassette
@@ -33,7 +39,13 @@ with try_import() as imports_successful:
     from pydantic_ai.models import ModelRequestParameters
     from pydantic_ai.providers.azure import AzureProvider
     from pydantic_ai.realtime import WebRTCSession
-    from pydantic_ai.realtime.azure import AzureRealtimeModel, AzureRealtimeModelSettings, SemanticVAD
+    from pydantic_ai.realtime.azure import (
+        AzureEndOfUtteranceDetection,
+        AzureRealtimeModel,
+        AzureRealtimeModelSettings,
+        AzureSemanticVAD,
+        SemanticVAD,
+    )
 
 pytestmark = [pytest.mark.skipif(not imports_successful(), reason='websockets not installed')]
 
@@ -138,7 +150,7 @@ async def test_text_in_audio_out_turn(
     part = response.parts[0]
     assert isinstance(part, SpeechPart)
     assert part.speaker == 'assistant'
-    assert part.transcript == snapshot('Hola, ¿qué tal?')
+    assert part.transcript == snapshot('Hello there!')
     assert isinstance(part.audio, BinaryContent)
     assert part.audio.media_type == 'audio/wav'
     assert len(part.audio.data) > 0
@@ -147,15 +159,15 @@ async def test_text_in_audio_out_turn(
     # as different, so it can't just be left out. Snapshot the detail keys, state the counts here.
     assert session.usage == RunUsage(
         input_tokens=16,
-        output_tokens=45,
-        output_audio_tokens=31,
+        output_tokens=32,
+        output_audio_tokens=23,
         output_reasoning_tokens=0,
         details=snapshot(
             {
                 'input_text_tokens': 16,
                 'input_image_tokens': 0,
-                'output_text_tokens': 14,
-                'audio_tokens': 31,
+                'output_text_tokens': 9,
+                'audio_tokens': 23,
                 'reasoning_tokens': 0,
             }
         ),
@@ -181,8 +193,10 @@ async def test_audio_in_server_vad_turn(
         supports_interruption=True,
         supports_output_truncation=True,
         supports_session_seeding=True,
+        supports_system_messages=True,
         supports_seeding_images=True,
         supports_seeding_audio=True,
+        supports_appending_voice_instructions=False,
         # Voice Live negotiates WebRTC over its own control channel, not the GA signaling endpoints.
         supports_webrtc=False,
         # Inherited from the OpenAI realtime profile, which Azure delegates to wholesale: Voice Live
@@ -192,7 +206,9 @@ async def test_audio_in_server_vad_turn(
         # Voice Live's session config takes `modalities: ['text']`, so text output is supported.
         supports_text_output=True,
         supports_tool_return_schema=False,  # no native surface; opted-in schemas go into descriptions
+        supports_tool_updates=True,
         emits_input_speech_events=True,
+        output_speech_timestamp_granularity='word',
         synthesizes_turn_boundary=False,
         responses_are_requests=True,
         response_usage_covers_context=True,
@@ -229,16 +245,16 @@ async def test_audio_in_server_vad_turn(
     # See the note on the text-turn test: an extension attribute can't survive a whole-object snapshot.
     assert session.usage == RunUsage(
         input_tokens=44,
-        output_tokens=99,
+        output_tokens=93,
         input_audio_tokens=30,
-        output_audio_tokens=72,
+        output_audio_tokens=66,
         output_reasoning_tokens=0,
         details=snapshot(
             {
                 'input_text_tokens': 14,
                 'input_image_tokens': 0,
                 'output_text_tokens': 27,
-                'audio_tokens': 72,
+                'audio_tokens': 66,
                 'reasoning_tokens': 0,
             }
         ),
@@ -254,7 +270,7 @@ async def test_tool_call_round(
     model = AzureRealtimeModel(
         'gpt-realtime',
         provider=provider,
-        settings=AzureRealtimeModelSettings(azure_voice_live=True, output_modality='text'),
+        settings=AzureRealtimeModelSettings(azure_voice_live=True, output_modality='text', parallel_tool_calls=False),
     )
     agent = Agent(instructions='Use the get_weather tool for any weather question, then answer in one short sentence.')
 
@@ -301,10 +317,20 @@ async def test_tool_call_round(
                             'description': 'Look up the weather for a city.',
                         }
                     ],
+                    'parallel_tool_calls': False,
                 },
             }
         ]
     )
+    # The server applies it rather than dropping it.
+    [updated] = [
+        message.data
+        for message in cassette.interactions
+        if isinstance(message, CassetteMessage)
+        and message.direction == 'received'
+        and message.data.get('type') == 'session.updated'
+    ]
+    assert updated['session']['parallel_tool_calls'] is False
     call_events = [event for event in events if isinstance(event, FunctionToolCallEvent)]
     result_events = [event for event in events if isinstance(event, FunctionToolResultEvent)]
     assert len(call_events) == 1
@@ -343,6 +369,59 @@ async def test_tool_call_round(
     assert isinstance(final_part, TextPart)
     assert 'fog' in final_part.content.lower()
     assert session.usage.requests == 2
+
+
+async def test_deferred_capability_tools_are_revealed_mid_session(
+    azure_voice_live_ws_cassette: tuple[AzureProvider, RealtimeCassette],
+) -> None:
+    """Voice Live takes new tools mid-session, so loading a deferred capability gives the model its tools.
+
+    The update carries only the tools: Voice Live's beta configuration has no `type` to send with them.
+    """
+    provider, cassette = azure_voice_live_ws_cassette
+    model = AzureRealtimeModel(
+        'gpt-realtime',
+        provider=provider,
+        settings=AzureRealtimeModelSettings(azure_voice_live=True, output_modality='text'),
+    )
+    assert model.profile.get('supports_tool_updates') is True
+    forecasts = FunctionToolset[None]()
+
+    @forecasts.tool_plain
+    async def get_forecast(city: str) -> str:
+        """Look up tomorrow's weather forecast for a city."""
+        return f'It will be sunny and 24 degrees in {city} tomorrow.'
+
+    agent: Agent[None, str] = Agent(
+        deps_type=type(None),
+        instructions='Answer in one short sentence. When the tool you need is in a capability, load it first.',
+        capabilities=[
+            Capability(id='weather', description='Weather forecasts.', toolsets=[forecasts], defer_loading=True)
+        ],
+    )
+    results: list[ToolReturnPart] = []
+    async with agent.realtime(model).session() as session:
+        await session.send('What will the weather be in Paris tomorrow?')
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            # Breaks on the recorded terminal event.
+            async for event in session:  # pragma: no branch
+                if isinstance(event, FunctionToolResultEvent):
+                    results.append(event.part)
+                elif isinstance(event, RealtimeTurnCompleteEvent) and len(results) == 2:
+                    break
+
+    assert [(part.tool_name, part.outcome) for part in results] == [
+        ('load_capability', 'success'),
+        ('get_forecast', 'success'),
+    ]
+    (update,) = [
+        frame for frame in sent_frames_containing(cassette, 'get_forecast') if frame['type'] == 'session.update'
+    ]
+    assert list(update['session']) == ['tools']
+    assert [tool['name'] for tool in update['session']['tools']] == ['load_capability', 'get_forecast']
+    answer = session.all_messages()[-1].parts[-1]
+    assert isinstance(answer, TextPart)
+    assert 'sunny' in answer.content.lower()
 
 
 async def test_message_history_seeding(
@@ -445,7 +524,7 @@ async def test_cascade_reasoning_model_settings_are_adapted(
     assert session_update['session']['turn_detection']['type'] == 'azure_semantic_vad'
     assert 'temperature' not in session_update['session']
     assert [event for event in events if isinstance(event, RealtimeSessionErrorEvent)] == []
-    assert session.usage.details['reasoning_tokens'] == snapshot(320)
+    assert session.usage.details['reasoning_tokens'] == snapshot(256)
     response = session.all_messages()[-1]
     assert isinstance(response, ModelResponse)
     part = response.parts[0]
@@ -545,6 +624,54 @@ async def test_cascade_model_speaks_with_azure_voice(
     assert part.transcript == snapshot('Hello there!')
 
 
+async def test_speech_timestamps_time_each_word(
+    azure_voice_live_ws_cassette: tuple[AzureProvider, RealtimeCassette],
+) -> None:
+    """With `output_speech_timestamps`, Voice Live times each word of an Azure voice's speech.
+
+    The words stream as they arrive, ahead of their audio, and the same list is recorded on the part.
+    """
+    provider, cassette = azure_voice_live_ws_cassette
+    model = AzureRealtimeModel(
+        'gpt-realtime',
+        provider=provider,
+        settings=AzureRealtimeModelSettings(
+            azure_voice_live=True, azure_voice_live_voice='en-US-AvaNeural', output_speech_timestamps=True
+        ),
+    )
+    agent = Agent(instructions='Answer in one short sentence.')
+
+    streamed: list[SpeechTimestamp] = []
+    async with agent.realtime(model).session() as session:
+        await session.send('Say hello there, nice weather today.')
+        with anyio.fail_after(30):
+            async for event in session:  # pragma: no branch - breaks on the recorded terminal event
+                if isinstance(event, PartDeltaEvent) and isinstance(event.delta, SpeechPartDelta):
+                    streamed.extend(event.delta.timestamps or ())
+                if isinstance(event, RealtimeTurnCompleteEvent):
+                    break
+
+    [session_update] = sent_frames_containing(cassette, 'Answer in one short sentence.')
+    assert session_update['session']['output_audio_timestamp_types'] == ['word']
+    response = session.all_messages()[-1]
+    assert isinstance(response, ModelResponse)
+    [part] = response.parts
+    assert isinstance(part, SpeechPart)
+    assert part.transcript == snapshot('Hello there, nice weather today!')
+    assert part.timestamps == streamed
+    assert part.timestamps == snapshot(
+        [
+            SpeechTimestamp(text='Hello', start_ms=50, duration_ms=400),
+            SpeechTimestamp(text='there', start_ms=462, duration_ms=275),
+            SpeechTimestamp(text=',', start_ms=837, duration_ms=62),
+            SpeechTimestamp(text='nice', start_ms=912, duration_ms=237),
+            SpeechTimestamp(text='weather', start_ms=1162, duration_ms=262),
+            SpeechTimestamp(text='today', start_ms=1437, duration_ms=425),
+            SpeechTimestamp(text='!', start_ms=1875, duration_ms=100),
+        ]
+    )
+
+
 async def test_gpt_realtime_2_is_served_by_voice_live(
     azure_voice_live_ws_cassette: tuple[AzureProvider, RealtimeCassette],
 ) -> None:
@@ -576,7 +703,102 @@ async def test_gpt_realtime_2_is_served_by_voice_live(
     assert response.model_name == snapshot('gpt-realtime-2-global-standard')
     part = response.parts[0]
     assert isinstance(part, TextPart)
-    assert part.content == snapshot('Hey there!')
+    assert part.content == snapshot('Hello there!')
+
+
+async def test_image_input(
+    azure_voice_live_ws_cassette: tuple[AzureProvider, RealtimeCassette], assets_path: Path
+) -> None:
+    """An image reaches the model as an `input_image` content part and it answers about it."""
+    provider, cassette = azure_voice_live_ws_cassette
+    model = AzureRealtimeModel(
+        'gpt-realtime',
+        provider=provider,
+        settings=AzureRealtimeModelSettings(azure_voice_live=True, output_modality='text'),
+    )
+    agent = Agent(instructions='Answer in a few words.')
+    image = BinaryContent(data=assets_path.joinpath('kiwi.jpg').read_bytes(), media_type='image/jpeg')
+
+    events: list[Any] = []
+    async with agent.realtime(model).session() as session:
+        await session.send(image)
+        await session.send('What fruit is in the image?')
+        with anyio.fail_after(30):
+            async for event in session:  # pragma: no branch - breaks on the recorded terminal event
+                events.append(event)
+                if isinstance(event, RealtimeTurnCompleteEvent):
+                    break
+
+    assert [event for event in events if isinstance(event, RealtimeSessionErrorEvent)] == []
+    [image_item] = sent_frames_containing(cassette, 'input_image')
+    assert [part['type'] for part in image_item['item']['content']] == ['input_image']
+    # The field Voice Live 2026-07-15 renamed from `url`.
+    assert image_item['item']['content'][0]['image_url'].startswith('data:image/jpeg;base64,')
+    response = session.all_messages()[-1]
+    assert isinstance(response, ModelResponse)
+    part = response.parts[0]
+    assert isinstance(part, TextPart)
+    assert 'kiwi' in part.content.lower()
+
+
+@pytest.mark.usefixtures('no_genai_prices_context_window')
+async def test_cascade_spoken_turn_with_azure_audio_processing(
+    azure_voice_live_ws_cassette: tuple[AzureProvider, RealtimeCassette], assets_path: Path
+) -> None:
+    """A cascade model takes a spoken turn with Voice Live's semantic VAD, end-of-utterance detection, noise
+    suppression, and echo cancellation, all applied by the server."""
+    provider, cassette = azure_voice_live_ws_cassette
+    model = AzureRealtimeModel(
+        'gpt-4.1',
+        provider=provider,
+        settings=AzureRealtimeModelSettings(
+            azure_voice_live_turn_detection=AzureSemanticVAD(
+                type='azure_semantic_vad_multilingual',
+                languages=['en', 'fr'],
+                end_of_utterance_detection=AzureEndOfUtteranceDetection(
+                    model='semantic_detection_v1_multilingual', timeout_ms=800
+                ),
+            ),
+            # OpenAI's near-field suppression is for the native-audio models; a cascade gets Azure's own.
+            openai_input_noise_reduction='near_field',
+            azure_voice_live_echo_cancellation=True,
+        ),
+    )
+    agent = Agent(instructions='Reply in a few words.')
+    pcm = assets_path.joinpath('marcelo_24khz.pcm').read_bytes()
+
+    events: list[Any] = []
+    async with agent.realtime(model).session() as session:
+        for start in range(0, len(pcm), 4800):
+            await session.send_audio(pcm[start : start + 4800])
+        with anyio.fail_after(45):
+            async for event in session:  # pragma: no branch - breaks on the recorded terminal event
+                events.append(event)
+                if isinstance(event, RealtimeTurnCompleteEvent):
+                    break
+
+    assert [event for event in events if isinstance(event, RealtimeSessionErrorEvent)] == []
+    [updated] = [
+        message.data
+        for message in cassette.interactions
+        if isinstance(message, CassetteMessage)
+        and message.direction == 'received'
+        and message.data.get('type') == 'session.updated'
+    ]
+    applied = updated['session']
+    assert applied['turn_detection']['type'] == 'azure_semantic_vad_multilingual'
+    assert applied['turn_detection']['end_of_utterance_detection']['model'] == 'semantic_detection_v1_multilingual'
+    assert applied['input_audio_noise_reduction'] == {'type': 'azure_deep_noise_suppression'}
+    assert applied['input_audio_echo_cancellation']['type'] == 'server_echo_cancellation'
+    messages = session.all_messages()
+    user_turn = messages[0]
+    assert isinstance(user_turn, ModelRequest)
+    user_part = user_turn.parts[0]
+    assert isinstance(user_part, SpeechPart)
+    assert user_part.transcript == snapshot('Hello, my name is Marcelo.')
+    reply = messages[-1]
+    assert isinstance(reply, ModelResponse)
+    assert isinstance(reply.parts[0], SpeechPart)
 
 
 async def test_voice_live_rejects_webrtc_signaling() -> None:

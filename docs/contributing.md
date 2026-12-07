@@ -73,12 +73,15 @@ Please don't spend effort chasing green CI, addressing every automated review co
 
 Do not force-push updates to an open PR. Rewriting its commits invalidates previous reviews; push follow-up commits instead. We will squash them when merging.
 
-### Automated review is advisory, not a gate
+### Automated review
 
-PRs are automatically reviewed by Devin and our own tooling. These reviews are advisory:
+PRs also receive automated reviews. They add to a maintainer's review; they don't replace it:
 
-- A bot approval does not mean your PR is ready to merge. Only a human maintainer's review counts.
-- A bot finding does not mean you must act on it. If you disagree, say so.
+- When a maintainer requests it, douwebot checks a PR against the repository's guidelines and looks for bugs it can find by reading the code. It doesn't run your code. A PR labeled `size: M` or larger needs a douwebot approval with no findings on its latest commit before it can merge.
+- pydanty runs code to review a PR, when a maintainer requests it.
+- Other bots' comments are advisory.
+- A bot approval does not mean your PR is ready to merge. A maintainer still reviews it.
+- A bot finding is not the final word. If you disagree, reply on its thread, and a maintainer will decide.
 - If automated review is generating noise on your PR, tell us. We use that feedback to retune the tooling.
 
 ### Priority
@@ -146,7 +149,11 @@ everything that transitively imports them, but its fallbacks below can check nea
 prefer targeted runs while iterating. It records what passed under your git directory, so the record
 is per-worktree and never committed. CI runs the same target, and there it checks everything:
 GitHub Actions always sets `CI`, and on seeing it `make typecheck-changed` narrows nothing and hands
-the whole project to `make typecheck-pyright`.
+the whole project to `make typecheck-pyright`. On a pull request, CI first runs that target with
+[pyright-rs](https://github.com/dsfaccini/pyright-rs), a Rust port of Pyright's command-line check,
+and runs Pyright whenever pyright-rs fails, cannot be installed, or ports a Pyright version other
+than the one `uv.lock` pins. The `PYRIGHT` variable names the command the target runs, so
+`make typecheck-pyright PYRIGHT=path/to/pyright-rs` repeats that check locally.
 
 Locally it follows the imports Pyright resolves statically, and never checks a file under `tests/`
 that did not itself change since the run it recorded. Tests are two thirds of the project's lines
@@ -164,8 +171,10 @@ Only three things hand the whole project to `make typecheck-pyright`: `CI`, an i
 than Python 3.11, which is what it needs to read `pyproject.toml`, and a Pyright configuration it
 cannot reproduce.
 
-A full run is single-process unless `PYRIGHT_THREADS` says otherwise, and CI sets it to `auto`.
-The variable turns on Pyright's parallel check phase, which reaches the same diagnostics in less
+A full run is single-process unless `PYRIGHT_THREADS` or `PYRIGHT_PARTS` says otherwise. CI sets
+`PYRIGHT_PARTS` to `2` on merge groups and pushes to `main`, and `PYRIGHT_THREADS` to `3` on pull
+requests.
+`PYRIGHT_THREADS` turns on Pyright's parallel check phase, which reaches the same diagnostics in less
 wall time: `auto` is up to one worker per logical core, and a positive integer caps them. Only
 `make typecheck-pyright` reads it, so `make typecheck-changed` picks it up only on a run that hands
 the whole project over: `CI`, an interpreter older than Python 3.11, or a Pyright configuration it
@@ -181,20 +190,39 @@ already near its limit swaps and comes out slower than the default. Unset the va
 `1` to go back to a single process: anything Pyright cannot read as a positive integer, `0` and
 `off` included, means `auto`.
 
+`PYRIGHT_PARTS` checks the root project in that many runs, one after the other, each over a
+consecutive slice of Pyright's file list, so no single process holds every file's types. Each run is
+single-process unless `PYRIGHT_THREADS` is set too. Only `make typecheck-pyright` reads it, as with
+`PYRIGHT_THREADS`.
+
+A process whose heap nears Node's limit, which defaults to about 4 GB on CI's runners, empties its
+whole type cache and re-evaluates what it still needs, which `--verbose` reports as `Emptying type
+cache`. It can do that in the middle of a file, and then reports a used `import a.b` as unused or a
+type as unknown ([#15632](https://github.com/pydantic/pydantic-ai/issues/15632)). CI raises the limit
+with `NODE_OPTIONS`: 6 GB for each of a pull request's three workers, and 12 GB for each of the two
+parts on merge groups and `main`. On CI's runners, one process over the whole project with a 12 GB
+limit still emptied its cache 46 to 51 times, two workers with 6 GB each did 11 to 44 times, and
+neither of the two parts ever did: the larger one peaked at 8.4 GB.
+
 ## Documentation Changes
 
 [`docs/navigation.yml`](https://github.com/pydantic/pydantic-ai/blob/main/docs/navigation.yml)
 owns the sidebar, public routes, and redirects for
 [Pydantic AI's documentation](https://pydantic.dev/docs/ai/). Update it when adding, removing,
-or moving a page.
+or moving a page. `tests/test_docs_navigation.py` fails when a page under `docs/` has no entry; a
+page that stays unpublished on purpose goes in its `UNPUBLISHED_PAGES`, with the reason.
 
 All routes in `docs/navigation.yml` are relative to the Pydantic AI documentation root. Give each
 page its complete canonical route in `slug`; use `aliases` only for redirect sources. Do not prefix
 either value with `/ai` or a leading slash.
 
-To validate navigation changes, ask a maintainer to add the `trigger:docs` label to the pull request.
-This checks the navigation manifest, referenced Markdown files, routes, aliases, and redirects in
-`pydantic/unified-docs` and posts the result on the PR. It does not build a rendered preview.
+When you need to check navigation, visuals, links, or other rendered behavior, ask a maintainer to add
+the `trigger:docs-preview` label to the pull request. This checks the navigation manifest, referenced
+Markdown files, routes, aliases, and redirects in `pydantic/unified-docs`. Same-repository PRs also get
+a rendered preview; fork PRs receive navigation validation only. `pydantic-docs[bot]` posts separate
+navigation and preview results on the PR. Check that the reported SHA matches the head you want to
+inspect, and use the preview's **this commit** link for that source head. The stable **latest** link
+points to the latest deployed preview; re-add the label after source changes to request a new preview.
 
 CI checks that every link between doc pages resolves, anchor included, and fails on `Cannot find
 fragment`. A heading's anchor is generated from its text, so renaming one silently breaks every link

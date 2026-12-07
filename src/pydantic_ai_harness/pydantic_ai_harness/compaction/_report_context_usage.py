@@ -4,20 +4,20 @@ from __future__ import annotations
 
 import warnings
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import KW_ONLY, dataclass
 from typing import TYPE_CHECKING
 
-from pydantic_ai._run_context import AgentDepsT
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.messages import ModelMessage
-from pydantic_ai.tools import RunContext
-from pydantic_ai_harness._warn import HarnessDeprecationWarning
-from pydantic_ai_harness.compaction._context_usage_events import ContextUsageEvent
+from pydantic_ai.tools import AgentDepsT, RunContext
+from pydantic_ai_harness._warn import HarnessDeprecationWarning, positional_args_deprecated
 from pydantic_ai_harness.compaction._context_window import DEFAULT_CONTEXT_WINDOW, resolve_context_window
+from pydantic_ai_harness.compaction._events import ContextUsageMeasuredEvent
 from pydantic_ai_harness.compaction._shared import (
     estimate_context_tokens,
     get_compaction_reclaim,
     has_context_usage_anchor,
+    reset_compaction_reclaim,
 )
 
 if TYPE_CHECKING:
@@ -54,6 +54,7 @@ class ContextUsage:
         return self.used_tokens / self.window_tokens
 
 
+@positional_args_deprecated('on_usage', 'context_window', 'fallback_context_window', 'tokenizer')
 @dataclass
 class ReportContextUsage(AbstractCapability[AgentDepsT]):
     """Report context usage to the application before each model request.
@@ -85,10 +86,11 @@ class ReportContextUsage(AbstractCapability[AgentDepsT]):
         ```
     """
 
+    _: KW_ONLY
     on_usage: Callable[[ContextUsage], None | Awaitable[None]] | None = None
     """Deprecated callback with a fresh reading before every model request.
 
-    Subscribe to `ContextUsageEvent` instead. A coroutine function is awaited and an exception
+    Subscribe to `ContextUsageMeasuredEvent` instead. A coroutine function is awaited and an exception
     raised here propagates and fails the run.
     """
 
@@ -104,7 +106,7 @@ class ReportContextUsage(AbstractCapability[AgentDepsT]):
     def __post_init__(self) -> None:
         if self.on_usage is not None:
             warnings.warn(
-                '`ReportContextUsage.on_usage` is deprecated; subscribe to `ContextUsageEvent` with '
+                '`ReportContextUsage.on_usage` is deprecated; subscribe to `ContextUsageMeasuredEvent` with '
                 '`@agent.on_event` instead, or with `@on_event` on a capability of your own.',
                 HarnessDeprecationWarning,
                 stacklevel=2,
@@ -114,7 +116,11 @@ class ReportContextUsage(AbstractCapability[AgentDepsT]):
         if self.fallback_context_window < 1:
             raise ValueError('fallback_context_window must be positive.')
 
-    def _measure(self, request_context: ModelRequestContext) -> ContextUsage:
+    async def before_run(self, ctx: RunContext[AgentDepsT]) -> None:
+        """Reset the request correction even when the caller reuses a run ID."""
+        reset_compaction_reclaim()
+
+    def _measure(self, ctx: RunContext[AgentDepsT], request_context: ModelRequestContext) -> ContextUsage:
         """Build a reading for the request as it stands."""
         messages: list[ModelMessage] = list(request_context.messages)
         used = estimate_context_tokens(
@@ -123,7 +129,7 @@ class ReportContextUsage(AbstractCapability[AgentDepsT]):
             model_request_parameters=request_context.model_request_parameters,
         )
         if has_context_usage_anchor(messages):
-            used = max(used - get_compaction_reclaim(request_context), 0)
+            used = max(used - get_compaction_reclaim(ctx), 0)
         if self.context_window is not None:
             return ContextUsage(used_tokens=used, window_tokens=self.context_window, resolved=True)
         # Resolved from the request's model rather than the run's: a capability may replace
@@ -141,9 +147,9 @@ class ReportContextUsage(AbstractCapability[AgentDepsT]):
         request_context: ModelRequestContext,
     ) -> ModelRequestContext:
         """Measure the pending history, emit it, and invoke the compatibility callback."""
-        reading = self._measure(request_context)
+        reading = self._measure(ctx, request_context)
         await ctx.emit(
-            ContextUsageEvent(
+            ContextUsageMeasuredEvent(
                 used_tokens=reading.used_tokens,
                 window_tokens=reading.window_tokens,
                 resolved=reading.resolved,

@@ -20,6 +20,7 @@ from httpx import AsyncClient
 from pydantic import BaseModel
 
 from pydantic_ai import Agent, RunContext
+from pydantic_ai.capabilities import Caching
 
 # 'if-token-present' means nothing will be sent (and the example will work) if you don't have logfire configured
 logfire.configure(send_to_logfire='if-token-present')
@@ -32,12 +33,13 @@ class Deps:
 
 
 weather_agent = Agent(
-    'openai:gpt-5-mini',
+    'openai:gpt-6.1-terra',
     # 'Be concise, reply with one sentence.' is enough for some models (like openai) to use
     # the below tools appropriately, but others like anthropic and gemini require a bit more direction.
     instructions='Be concise, reply with one sentence.',
     deps_type=Deps,
     retries=2,
+    capabilities=[Caching()],
 )
 
 

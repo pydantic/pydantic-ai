@@ -23,9 +23,15 @@
 - Give each maintained fact one canonical home and link to it elsewhere. Link changing provider inventories, feature lists, and setup details to their authoritative source instead of copying them.
 - When a section needs a stable explicit anchor, add `{#custom-id}` to its heading and link to that ID. Use generated fragments only when they are clear and stable.
 - Put user-facing features where users naturally look for them, not only in API reference docstrings.
-- Use current frontier models in reader-facing examples. Verify the latest supported identifiers instead of copying static examples from this guidance.
+- Use current frontier models in reader-facing examples. Verify the latest supported identifiers instead of copying static examples from this guidance. Under `docs/`, always use the model aliases from `docs/model_aliases/aliases.json` instead of model IDs; see the "Model names" section of `docs/AGENTS.md`.
 - Use Markdown headings for real document sections. Register new published pages in `docs/navigation.yml`.
-- Link to rendered Pydantic AI Harness documentation when it exists. Use the Harness repository only when no published page covers the capability.
+- Link to the Pydantic AI Harness page under `docs/harness/` when one exists. Link to the source under `src/pydantic_ai_harness/` only when no page covers the capability.
+
+## Security claims
+
+- **Do not describe a mechanism as containment unless the page or docstring that defines it says so.** Authority, approvals, allowlists, read-only modes and sandboxes each do something specific and narrower than "safe". Name the exact mechanism and link what defines it.
+- Words that promise more than the mechanism does: "and nothing else" or "only" about an allowlist, "trust" where the mechanism is `authority`, "sandbox" or "isolated" for something whose own page does not call it one, "provisioned" or "set up for you" about a capability only some providers give.
+- **Everything, every, all, always, never**: check the definition before writing one. A ceiling usually covers less than everything it touches.
 
 ## Docstrings
 

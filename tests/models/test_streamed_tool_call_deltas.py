@@ -21,8 +21,7 @@ from __future__ import annotations as _annotations
 
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from datetime import datetime, timezone
-from decimal import Decimal
+from datetime import UTC, datetime
 from typing import Literal
 
 import pytest
@@ -297,15 +296,19 @@ CASES = [
                             tool_name='final_result',
                             args='{"first": "One", "second": "Two"}',
                             tool_call_id=IsStr(),
+                            tool_kind='output',
                         )
                     ],
                     usage=RequestUsage(output_tokens=10, input_tokens=20),
                     model_name='gpt-4o-123',
+                    model_id='openai:gpt-4o',
                     timestamp=IsDatetime(),
                     provider_name='openai',
                     provider_url='https://api.openai.com/v1',
+                    canonical_system='openai',
                     provider_details={'timestamp': IsDatetime()},
                     provider_response_id='123',
+                    finish_reason='stop',
                     run_id=IsStr(),
                     conversation_id=IsStr(),
                 ),
@@ -315,6 +318,7 @@ CASES = [
                             tool_name='final_result',
                             content='Final result processed.',
                             tool_call_id=IsStr(),
+                            tool_kind='output',
                             timestamp=IsDatetime(),
                         )
                     ],
@@ -330,7 +334,7 @@ CASES = [
     Case(
         id='groq',
         build_model=_groq_model,
-        usage=snapshot(RunUsage(requests=1, cost=Decimal('0.00'))),
+        usage=snapshot(RunUsage(requests=1, unmeasured_requests=1)),
         messages=snapshot(
             [
                 ModelRequest(
@@ -345,14 +349,16 @@ CASES = [
                             tool_name='final_result',
                             args='{"first": "One", "second": "Two"}',
                             tool_call_id=IsStr(),
+                            tool_kind='output',
                         )
                     ],
-                    usage=RequestUsage(cost=Decimal('0.00')),
+                    usage=RequestUsage(unmeasured_requests=1),
                     model_name='llama-3.3-70b-versatile',
+                    model_id='groq:llama-3.3-70b-versatile',
                     timestamp=IsDatetime(),
                     provider_name='groq',
                     provider_url='https://api.groq.com',
-                    provider_details={'timestamp': datetime(2024, 1, 1, 0, 0, tzinfo=timezone.utc)},
+                    provider_details={'timestamp': datetime(2024, 1, 1, 0, 0, tzinfo=UTC)},
                     provider_response_id='x',
                     run_id=IsStr(),
                     conversation_id=IsStr(),
@@ -363,6 +369,7 @@ CASES = [
                             tool_name='final_result',
                             content='Final result processed.',
                             tool_call_id=IsStr(),
+                            tool_kind='output',
                             timestamp=IsDatetime(),
                         )
                     ],
@@ -392,11 +399,15 @@ CASES = [
                         # Hugging Face is the one SDK whose entries carry an id, so the part keeps it
                         # instead of the generated one the other two get.
                         ToolCallPart(
-                            tool_name='final_result', args='{"first": "One", "second": "Two"}', tool_call_id='0'
+                            tool_name='final_result',
+                            args='{"first": "One", "second": "Two"}',
+                            tool_call_id='0',
+                            tool_kind='output',
                         )
                     ],
                     usage=RequestUsage(output_tokens=10, input_tokens=20),
                     model_name='hf-model',
+                    model_id='huggingface:hf-model',
                     timestamp=IsDatetime(),
                     provider_name='huggingface',
                     provider_url='https://api-inference.huggingface.co',
@@ -411,6 +422,7 @@ CASES = [
                             tool_name='final_result',
                             content='Final result processed.',
                             tool_call_id='0',
+                            tool_kind='output',
                             timestamp=IsDatetime(),
                         )
                     ],

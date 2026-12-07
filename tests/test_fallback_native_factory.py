@@ -1,15 +1,16 @@
-"""Fallback subagent resolution of dynamic `native=` factories.
+"""The `XSearch` and `ImageGeneration` fallback subagents: dynamic `native=` factory resolution, and usage accounting.
 
 These are unit tests rather than VCR tests because what they assert —
-`info.model_request_parameters.native_tools`, the native-tool objects the subagent hands its model —
-is internal to the request build and never reaches the wire, so a cassette could not pin it. The
-end-to-end wire proof for this feature is
+`info.model_request_parameters.native_tools`, the native-tool objects the subagent hands its model,
+and the run's `RunUsage` and `UsageLimits` bookkeeping — is internal to the run and never reaches
+the wire, so a cassette could not pin it. The end-to-end wire proof for the native-tool resolution is
 `tests/test_capability_image_generation.py::TestImageGenerationCapability::test_image_generation_local_fallback`,
 which records a real OpenAI image-generation call and snapshots the outgoing `tools` payload.
 """
 
 from __future__ import annotations
 
+import dataclasses
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 
@@ -17,10 +18,11 @@ import pytest
 from inline_snapshot import snapshot
 
 from pydantic_ai import Agent, BinaryImage
+from pydantic_ai._warnings import suppress_provider_field_warnings
 from pydantic_ai.capabilities import ImageGeneration, NativeOrLocalTool, XSearch
 from pydantic_ai.common_tools.image_generation import ImageGenerationSubagentTool
 from pydantic_ai.common_tools.x_search import XSearchSubagentTool
-from pydantic_ai.exceptions import UserError
+from pydantic_ai.exceptions import UsageLimitExceeded, UserError
 from pydantic_ai.messages import (
     FilePart,
     ModelMessage,
@@ -30,11 +32,14 @@ from pydantic_ai.messages import (
     ToolCallPart,
     ToolReturnPart,
 )
-from pydantic_ai.models import Model
+from pydantic_ai.models import Model, ModelRequestParameters
 from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai.models.wrapper import WrapperModel
 from pydantic_ai.native_tools import AbstractNativeTool, ImageGenerationTool, XSearchTool
 from pydantic_ai.profiles import ModelProfile
+from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import RunContext
+from pydantic_ai.usage import RequestUsage, RunUsage, UsageLimits
 
 from .capability_models import build_run_context
 
@@ -56,10 +61,17 @@ def _xsearch_pass_through(ctx: RunContext[str]) -> XSearchTool:
 
 
 async def _image_generation_from_deps(ctx: RunContext[str]) -> ImageGenerationTool:
-    return ImageGenerationTool(model=ctx.deps, quality='high')
+    return ImageGenerationTool(provider_settings={'openai': {'model': ctx.deps, 'quality': 'high'}})
 
 
-_IMAGE_GENERATION_PASS_THROUGH = ImageGenerationTool(quality='high')
+# The capability's `quality` replaces the nested one and keeps `moderation`. Overrides are applied to the tool's
+# own fields, so the expected tool sets the deprecated `quality` field too.
+with suppress_provider_field_warnings():
+    _IMAGE_GENERATION_INSTANCE_WITH_OVERRIDES = ImageGenerationTool(
+        quality='low', provider_settings={'openai': {'moderation': 'low'}}, size='1024x1024', output_format='jpeg'
+    )
+
+_IMAGE_GENERATION_PASS_THROUGH = ImageGenerationTool(provider_settings={'openai': {'quality': 'high'}})
 
 
 def _image_generation_pass_through(ctx: RunContext[str]) -> ImageGenerationTool:
@@ -101,6 +113,8 @@ class Case:
     """The native tool this capability configures, for building an outer model that supports it."""
     subagent: Callable[[RunContext[str], str], Awaitable[object]]
     """The capability's subagent tool, built directly with a `None`-returning factory."""
+    expected_usage: RunUsage
+    """The outer run's usage: its own two requests plus the subagent's one."""
     subagent_input: str = 'a query'
 
 
@@ -142,6 +156,7 @@ XSEARCH_CASE = Case(
         model='xai:grok-4-1-fast-non-reasoning',
         native_tool=_none_native_factory,  # pyright: ignore[reportArgumentType]
     ),
+    expected_usage=snapshot(RunUsage(output_tokens=17, input_tokens=166, requests=3, tool_calls=1)),
 )
 
 IMAGE_GENERATION_CASE = Case(
@@ -158,7 +173,11 @@ IMAGE_GENERATION_CASE = Case(
         native=_image_generation_from_deps, fallback_subagent_model=fallback_subagent_model, output_format='jpeg'
     ),
     expected_fallback_native_tools=snapshot(
-        [ImageGenerationTool(model='gpt-image-2', quality='high', output_format='jpeg')]
+        [
+            ImageGenerationTool(
+                provider_settings={'openai': {'model': 'gpt-image-2', 'quality': 'high'}}, output_format='jpeg'
+            )
+        ]
     ),
     with_pass_through_factory=lambda fallback_subagent_model: ImageGeneration[str](
         native=_image_generation_pass_through, fallback_subagent_model=fallback_subagent_model
@@ -172,13 +191,14 @@ IMAGE_GENERATION_CASE = Case(
     ),
     expected_override_only_native_tools=snapshot([ImageGenerationTool(output_format='jpeg')]),
     with_instance_and_overrides=lambda fallback_subagent_model: ImageGeneration[str](
-        native=ImageGenerationTool(quality='high', size='1024x1024'),
+        native=ImageGenerationTool(
+            provider_settings={'openai': {'quality': 'high', 'moderation': 'low'}}, size='1024x1024'
+        ),
         fallback_subagent_model=fallback_subagent_model,
         output_format='jpeg',
+        quality='low',
     ),
-    expected_instance_native_tools=snapshot(
-        [ImageGenerationTool(quality='high', size='1024x1024', output_format='jpeg')]
-    ),
+    expected_instance_native_tools=[_IMAGE_GENERATION_INSTANCE_WITH_OVERRIDES],
     native_tool_type=ImageGenerationTool,
     # The narrowed `native_tool` type rejects a `None`-returning factory; this case exists to
     # prove the runtime `UserError` still fires for callers who bypass the type checker.
@@ -186,6 +206,7 @@ IMAGE_GENERATION_CASE = Case(
         model='openai-responses:gpt-5.4',
         native_tool=_none_native_factory,  # pyright: ignore[reportArgumentType]
     ),
+    expected_usage=snapshot(RunUsage(output_tokens=14, input_tokens=157, requests=3, tool_calls=1)),
 )
 
 CASES = [XSEARCH_CASE, IMAGE_GENERATION_CASE]
@@ -198,13 +219,19 @@ def _outer_model(
     *,
     supported_native_tools: frozenset[type[AbstractNativeTool]] = frozenset(),
     seen_function_tools: list[list[str]] | None = None,
+    seen_native_tools: list[list[AbstractNativeTool]] | None = None,
 ) -> FunctionModel:
-    """A model that calls the capability's local fallback tool once, then answers."""
+    """A model that calls the capability's local fallback tool once if it is offered, then answers."""
 
     def outer_model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        function_tool_names = [t.name for t in info.function_tools]
         if seen_function_tools is not None:
-            seen_function_tools.append([t.name for t in info.function_tools])
-        if any(isinstance(p, ToolReturnPart) for m in messages if isinstance(m, ModelRequest) for p in m.parts):
+            seen_function_tools.append(function_tool_names)
+        if seen_native_tools is not None:
+            seen_native_tools.append(list(info.model_request_parameters.native_tools))
+        if case.tool_name not in function_tool_names or any(
+            isinstance(p, ToolReturnPart) for m in messages if isinstance(m, ModelRequest) for p in m.parts
+        ):
             return ModelResponse(parts=[TextPart(content='done')])
         return ModelResponse(parts=[ToolCallPart(tool_name=case.tool_name, args=case.tool_args)])
 
@@ -219,6 +246,58 @@ def _recording_subagent_model(case: Case, seen_native_tools: list[AbstractNative
         return case.make_fallback_response()
 
     return FunctionModel(subagent_model_fn, profile=case.fallback_profile)
+
+
+@case_param
+async def test_fallback_usage_counts_in_parent_run(case: Case, allow_model_requests: None):
+    """The subagent's requests and tokens are added to the outer run's usage."""
+    capability = case.with_deps_factory(_recording_subagent_model(case, []))
+    agent = Agent[str, str](_outer_model(case), deps_type=str, capabilities=[capability])
+
+    result = await agent.run(case.prompt, deps=case.deps)
+
+    assert result.usage == case.expected_usage
+
+
+@case_param
+async def test_fallback_request_is_covered_by_parent_usage_limits(case: Case, allow_model_requests: None):
+    """The outer run's `request_limit` stops the subagent before its request, once the outer model spent it."""
+    seen_native_tools: list[AbstractNativeTool] = []
+    capability = case.with_deps_factory(_recording_subagent_model(case, seen_native_tools))
+    agent = Agent[str, str](_outer_model(case), deps_type=str, capabilities=[capability])
+
+    with pytest.raises(UsageLimitExceeded, match='The next request would exceed the request_limit of 1'):
+        await agent.run(case.prompt, deps=case.deps, usage_limits=UsageLimits(request_limit=1))
+
+    assert seen_native_tools == []
+
+
+@case_param
+async def test_fallback_subagent_without_count_tokens_under_count_tokens_before_request(
+    case: Case, allow_model_requests: None
+):
+    """An outer run that counts tokens ahead of each request still runs a subagent whose model cannot."""
+
+    class TokenCountingModel(WrapperModel):
+        """Counts one input token ahead of each request, so `count_tokens_before_request=True` works on it."""
+
+        async def count_tokens(
+            self,
+            messages: list[ModelMessage],
+            model_settings: ModelSettings | None,
+            model_request_parameters: ModelRequestParameters,
+        ) -> RequestUsage:
+            return RequestUsage(input_tokens=1)
+
+    seen_native_tools: list[AbstractNativeTool] = []
+    capability = case.with_deps_factory(_recording_subagent_model(case, seen_native_tools))
+    agent = Agent[str, str](TokenCountingModel(_outer_model(case)), deps_type=str, capabilities=[capability])
+
+    result = await agent.run(case.prompt, deps=case.deps, usage_limits=UsageLimits(count_tokens_before_request=True))
+
+    assert result.output == 'done'
+    assert seen_native_tools == case.expected_fallback_native_tools
+    assert result.usage == case.expected_usage
 
 
 @case_param
@@ -286,6 +365,58 @@ async def test_instance_native_config_is_merged_for_fallback(case: Case, allow_m
 
     assert result.output == 'done'
     assert seen_native_tools == case.expected_instance_native_tools
+
+
+@case_param
+async def test_native_capable_outer_model_skips_the_fallback_subagent(case: Case, allow_model_requests: None):
+    """An outer model that supports the native tool is handed it, and the subagent tool is withheld.
+
+    The subagent tool is derived per toolset request and marked `unless_native`, so a model that
+    runs the native tool itself never sees it and the subagent's model is never called.
+    """
+    seen_function_tools: list[list[str]] = []
+    outer_native_tools: list[list[AbstractNativeTool]] = []
+    subagent_native_tools: list[AbstractNativeTool] = []
+    capability = case.with_instance_and_overrides(_recording_subagent_model(case, subagent_native_tools))
+    agent = Agent[str, str](
+        _outer_model(
+            case,
+            supported_native_tools=frozenset({case.native_tool_type}),
+            seen_function_tools=seen_function_tools,
+            seen_native_tools=outer_native_tools,
+        ),
+        deps_type=str,
+        capabilities=[capability],
+    )
+
+    result = await agent.run(case.prompt, deps=case.deps)
+
+    assert result.output == 'done'
+    assert seen_function_tools == [[]]
+    assert [[type(tool) for tool in tools] for tools in outer_native_tools] == [[case.native_tool_type]]
+    assert subagent_native_tools == []
+
+
+@case_param
+async def test_fallback_subagent_model_survives_dataclass_replace(case: Case, allow_model_requests: None):
+    """`dataclasses.replace` rebuilds through `__init__`, and the copy runs the subagent it now names.
+
+    The subagent tool is derived when the toolset is requested, so `local` still holds what the
+    caller declared and the fallback-versus-`local` check sees a single fallback.
+    """
+    original_native_tools: list[AbstractNativeTool] = []
+    seen_native_tools: list[AbstractNativeTool] = []
+    original = case.with_instance_and_overrides(_recording_subagent_model(case, original_native_tools))
+    capability = dataclasses.replace(
+        original, fallback_subagent_model=_recording_subagent_model(case, seen_native_tools)
+    )
+    agent = Agent[str, str](_outer_model(case), deps_type=str, capabilities=[capability])
+
+    result = await agent.run(case.prompt, deps=case.deps)
+
+    assert result.output == 'done'
+    assert seen_native_tools == case.expected_instance_native_tools
+    assert original_native_tools == []
 
 
 @case_param

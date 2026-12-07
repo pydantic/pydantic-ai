@@ -8,42 +8,40 @@ complete `BetaMessage`. This replays each recorded stream through both.
 from __future__ import annotations as _annotations
 
 import dataclasses
-from pathlib import Path
+import itertools
+import json
 from typing import Any
 
 import httpx2
 import pytest
-import yaml
 
 from pydantic_ai import _utils
 from pydantic_ai.messages import BaseToolCallPart, ModelResponse, ModelResponsePart
 from pydantic_ai.models import ModelRequestParameters
 
+from ...cassette_utils import recorded_interactions
 from ...conftest import try_import
 
 with try_import() as imports_successful:
     from anthropic import NOT_GIVEN, AsyncAnthropic, AsyncStream
     from anthropic.lib.streaming import BetaAsyncMessageStream
-    from anthropic.types.beta import BetaRawMessageStreamEvent, BetaServerToolUseBlock
+    from anthropic.types.beta import BetaRawMessageStreamEvent, BetaServerToolUseBlock, BetaUsage
 
     from pydantic_ai.models.anthropic import AnthropicModel
     from pydantic_ai.providers.anthropic import AnthropicProvider
 
 pytestmark = pytest.mark.skipif(not imports_successful(), reason='anthropic not installed')
 
-_TESTS_DIR = Path(__file__).parents[2]
 
-
-def _recorded_streams() -> dict[str, dict[str, Any]]:
+@pytest.fixture(scope='module')
+def recorded_streams() -> dict[str, dict[str, Any]]:
     streams: dict[str, dict[str, Any]] = {}
-    for path in sorted(_TESTS_DIR.rglob('*.yaml')):
-        text = path.read_text()
-        if 'event: message_start' not in text:
-            continue
-        for index, interaction in enumerate(yaml.safe_load(text)['interactions']):
-            content = interaction['response']['body'].get('content')
-            if isinstance(content, str) and 'event: message_start' in content:
-                streams[f'{path.relative_to(_TESTS_DIR)}#{index}'] = interaction
+    for name, interaction in recorded_interactions('event: message_start'):
+        content = interaction['response']['body'].get('content')
+        if isinstance(content, str) and 'event: message_start' in content:
+            streams[name] = interaction
+    # Guards against a cassette format change silently leaving nothing to compare.
+    assert len(streams) > 200
     return streams
 
 
@@ -83,6 +81,20 @@ async def _streamed_and_complete(
         return await client.beta.messages.create(model=model_name, max_tokens=1, messages=[], stream=True)
 
     message = await BetaAsyncMessageStream(await open_stream(), output_format=NOT_GIVEN).get_final_message()
+    # The SDK's accumulator copies only the usage fields it knows from `message_delta`, so it drops the cost that
+    # Pydantic AI Gateway reports there. The streamed response reads it, as `_process_response` does on a complete
+    # message from the gateway, so the reference gets it back from the final `message_delta`.
+    delta_usages: list[dict[str, object]] = [
+        json.loads(line.removeprefix('data: '))['usage']
+        for line in interaction['response']['body']['content'].splitlines()
+        if line.startswith('data: ') and '"type":"message_delta"' in line.replace(' ', '')
+    ]
+    if gateway_usage := {
+        key: value
+        for key, value in (delta_usages[-1] if delta_usages else {}).items()
+        if key in ('logfire_ai_gateway', 'pydantic_ai_gateway')
+    }:
+        message.usage = BetaUsage.model_validate({**message.usage.model_dump(), **gateway_usage})
     # Both drop a server tool call whose tool the request didn't enable, which depends on request parameters the
     # recording doesn't keep, so every server tool in the response counts as enabled.
     server_tool_names = frozenset(block.name for block in message.content if isinstance(block, BetaServerToolUseBlock))
@@ -101,13 +113,18 @@ async def _streamed_and_complete(
     return _comparable(streamed.get()), _comparable(complete)
 
 
-async def test_recorded_streams_match_the_complete_message(monkeypatch: pytest.MonkeyPatch) -> None:
-    streams = _recorded_streams()
-    # Guards against a cassette format change silently leaving nothing to compare.
-    assert len(streams) > 200
+# Splits the replays across tests so that no single test carries all of them against the per-test budget.
+_STRIDE = 8
 
+
+# One worker runs every offset, so the cassettes are scanned once.
+@pytest.mark.xdist_group(name='anthropic_stream_parity')
+@pytest.mark.parametrize('offset', range(_STRIDE))
+async def test_recorded_streams_match_the_complete_message(
+    offset: int, recorded_streams: dict[str, dict[str, Any]], monkeypatch: pytest.MonkeyPatch
+) -> None:
     streamed: dict[str, dict[str, Any]] = {}
     complete: dict[str, dict[str, Any]] = {}
-    for name, interaction in streams.items():
+    for name, interaction in itertools.islice(recorded_streams.items(), offset, None, _STRIDE):
         streamed[name], complete[name] = await _streamed_and_complete(interaction, monkeypatch)
     assert streamed == complete

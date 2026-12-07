@@ -26,36 +26,36 @@ Each capability package should normally have:
 - `_capability.py` for the public capability class
 - `_toolset.py` only if the capability needs toolset behavior
 - `README.md` with focused usage docs (serves GitHub and PyPI)
-- a unified-docs page at `docs/<capability>.md` (the `docs/` folder is flat --
+- a unified-docs page at `docs/harness/<capability>.md` (the `docs/harness/` folder is flat --
   no `capabilities/` or `experimental/` subdirectories). It mirrors the README
   for the docs site, drops badges, links other harness pages and Pydantic AI
   docs with relative `.md` links (`../toolsets.md`), links its
   source module, and -- where the capability exposes a public class -- may end
   with a `::: pydantic_ai_harness.<Class>` autodoc block. The README and this
-  page are kept in sync (see `review-checklist.md` "Docs").
+  page are kept in sync (see [Semantic Parity](docs-conventions.md#semantic-parity)).
 - an entry in the `pydantic-ai-harness` agent skill
-  (`pydantic_ai_harness/.agents/skills/pydantic-ai-harness/`): a row in the
+  (`src/pydantic_ai_harness/pydantic_ai_harness/.agents/skills/pydantic-ai-harness/`): a row in the
   `SKILL.md` routing tables and a section in the matching `references/` file
-- mirrored tests under `tests/<capability>/`
+- mirrored tests under `tests/harness/<capability>/`
 
-The root `pydantic_ai_harness/__init__.py` should re-export stable public
+The root `src/pydantic_ai_harness/pydantic_ai_harness/__init__.py` should re-export stable public
 capabilities. Keep implementation helpers private unless users need them.
 
 ### Capability Submodules And Exports
 
 The `experimental` tier is retired. ACP is the sole remaining experimental
-capability (`pydantic_ai_harness/experimental/acp/`); do not add new capabilities
+capability (`src/pydantic_ai_harness/pydantic_ai_harness/experimental/acp/`); do not add new capabilities
 there.
 
-New capabilities land as a top-level submodule `pydantic_ai_harness/<name>/`
-AND are re-exported **lazily** from the root `pydantic_ai_harness/__init__.py` —
+New capabilities land as a top-level submodule `src/pydantic_ai_harness/pydantic_ai_harness/<name>/`
+AND are re-exported **lazily** from the root `src/pydantic_ai_harness/pydantic_ai_harness/__init__.py` —
 top-level importability is the norm (ruled 8/13): every public capability class
 (and public constants like `DEFAULT_ALLOWED_COMMANDS`) is added to `__all__`,
 to the `TYPE_CHECKING` import block, and to the `__getattr__` dispatch. The lazy
 `__getattr__` pattern is what makes this safe with optional dependencies:
 importing the root package pulls in nothing, and accessing an extra-gated name
 without its extra installed raises the standard install-hint `ImportError`.
-`tests/test_placeholder.py::test_all_exports_are_importable` enforces the
+`tests/harness/test_placeholder.py::test_all_exports_are_importable` enforces the
 contract — a new-capability PR that skips the root export fails it. The sole
 exception is `experimental` (ACP), which stays submodule-only. Docs and examples
 prefer the top-level import (`from pydantic_ai_harness import <Name>`).
@@ -105,16 +105,39 @@ tool) rather than guessing -- a name is a public commitment once shipped.
 When a class or module is renamed, keep the old name working for at least one
 release: a renamed module keeps a shim package at its old path, and a renamed
 class keeps a module-level `__getattr__` alias, both emitting
-`HarnessDeprecationWarning` via the helpers in `pydantic_ai_harness/_warn.py`.
+`HarnessDeprecationWarning` via the helpers in `src/pydantic_ai_harness/pydantic_ai_harness/_warn.py`.
 
-Top-level re-exports in `pydantic_ai_harness/__init__.py` (`CodeMode`,
-`FileSystem`, `Shell`, `ManagedPrompt`) are the exception, not the rule. Once an
-export has shipped in a published release it is a backward-compatibility
-commitment: do not move, rename, or break it. Do not add new top-level
-re-exports.
+A root export shipped in a published release is a backward-compatibility commitment: do not move, rename, or break it.
 
 APIs are subject to change between releases; breaking changes ship deprecation
 warnings where practical.
+
+### Naming Capability Events
+
+A `CapabilityEvent` subclass has three names: its class, its namespace, and its kind.
+
+- **Class**: `<Subject><PastParticiple>Event` (`FileReadEvent`, `PlanCreatedEvent`,
+  `FileChangeRequestedEvent`). A start/stop pair is `*StartedEvent` and `*FinishedEvent`
+  (`CommandStartedEvent`, `CommandFinishedEvent`), not the `Start`/`End` of core's part events. A
+  streamed chunk of data is a noun (`CommandOutputEvent`).
+- **Namespace**: the snake_case of the emitting capability's class, exported from the capability's
+  package as `<NAMESPACE>_EVENTS` (`SUB_AGENTS_EVENTS = 'sub_agents'`).
+- **Kind**: `<namespace>.<name>`, the discriminator that persisted and streamed events are
+  serialized with. Core has no kind aliases, so a payload written under a kind that was later
+  changed loads as an `UnknownCapabilityEvent`. Keep the kind of a shipped event.
+
+The `<name>` segment follows one of two rules, chosen per namespace:
+
+1. **Derived**, the default (`file_system`, `shell`, `sub_agents`, `code_mode`,
+   `step_persistence`): core's default, the snake_case of the class name without `Event`
+   (`file_system.file_read`). Do not pass a `name=` equal to that default.
+2. **Subject-stripped**, only when the subject of every event is the thing the namespace already
+   names (`planning`, `ask_user`, `spend_limits`, `system_reminders`, `report_context_usage`): pass
+   the snake_case of the class name without that subject and `Event` as `name=`
+   (`planning.created`, `planning.status_changed`, `ask_user.requested`).
+
+A renamed event class keeps its alias like any renamed class, and passes its old segment as `name=`
+so the kind does not change: `DelegationStartedEvent` is still `sub_agents.delegation_start`.
 
 ## API Design
 
@@ -129,7 +152,23 @@ warnings where practical.
   `max_output_chars` (shell) and `max_read_lines` (filesystem) predate this
   convention and stay for compatibility.
 - Line offsets in model-facing file tools are 1-indexed, matching `grep -n`,
-  editors, and stack traces (`filesystem` is 0-based pending migration).
+  editors, and stack traces.
+
+### A Listener Stops An Immediate Event With `cancel()` Or `veto()`
+
+An immediately dispatched event that a listener can stop carries a flag, a
+reason and a method. The harness spells them two ways, on purpose:
+
+- `cancelled` / `cancel_reason` / `cancel()` is the default, as on
+  `FileChangeRequestedEvent` and in core's `CapabilityEvent` example.
+- `vetoed` / `veto_reason` / `veto()` is for an event family where "cancel"
+  already names something else. The sub-agent events (`ParentMessageEvent`,
+  `AgentCreatedEvent`) sit beside task cancellation (`TaskCancelRequestedEvent`,
+  `TaskCancelledEvent`), where `event.cancel()` on a `TaskCancelRequestedEvent`
+  would read as cancelling the task when it stops the cancellation.
+
+Pick by that test for a new event, and keep one spelling within a family. Do
+not add a third.
 
 ### Internal Agents Carry The Capability's Name
 
@@ -146,7 +185,7 @@ the capability name lets a reader trace spend straight back to the
 capability without knowing its internals.
 
 Test it through `instrument_all_agents` + `agent_run_names(capfire)` from
-`tests/conftest.py`; per-agent `instrument=` on the outer agent does not reach
+`tests/harness/conftest.py`; per-agent `instrument=` on the outer agent does not reach
 the inner one.
 
 ### Policy Lives In The Pluggable Component
@@ -174,6 +213,9 @@ dependency's operational policy.
 Before treating a capability as done, check how it composes with:
 
 - other capabilities in the same `Agent(..., capabilities=[...])`
+- another instance with the same `id`, and other capabilities that set the
+  same thing: [capabilities/AGENTS.md](../../../pydantic_ai_slim/pydantic_ai/capabilities/AGENTS.md)
+  says when to merge, raise, or stay silent
 - toolsets and wrapper toolsets
 - `ToolSearch`
 - deferred tools and approval flows
@@ -188,6 +230,17 @@ Before treating a capability as done, check how it composes with:
 `CodeMode` is a useful reference for wrapper-toolset composition, tool
 selection, `ToolSearch` interaction, public docs, and test depth.
 
+### Identify Tools By Kind, Not Name
+
+A capability that needs to recognize another capability's tool (the tool search
+tool, `load_capability`, a file reader) matches it by what it is: `isinstance`
+on its typed part (`ToolSearchCallPart`, `LoadCapabilityReturnPart`, ...) or
+`ToolDefinition.tool_kind`. Never compare `tool_name` against a hard-coded
+name: tools can be renamed or prefixed (`PrefixTools`, MCP prefixes), and the
+check then silently stops matching. When text names such a tool, use the name
+it actually has in the run. If a tool you need to recognize has no kind yet,
+propose one in core rather than matching its name.
+
 ### Deciding What Two Of It Mean
 
 Every capability answers "what if an agent has two of me?", and the answer is
@@ -200,16 +253,18 @@ budget that should take the *smaller* of two values.
 
 Pick by asking what the capability's toolset registers:
 
-- **Fixed tool names** (`read_file`, `run_command`, `write_memory`) --
+- **Fixed tool names** (`read_file`, `run_command`, `write_plan`) --
   declare a default `id`, *unless* the capability's configuration is an access
   boundary. Two of them could never coexist anyway; they collided on the tool
   name. Declaring the id turns that late, confusing toolset error into a merge,
   which is what lets two packaged harnesses that each carry the capability
   compose.
 - **Fixed tool names, but the configuration is an access boundary**
-  (`FileSystem` allow/deny patterns, `Shell` command lists) -- the default merge
-  is the wrong answer, because unioning two allow-lists *widens* what the agent
-  can reach, and neither author asked for the other's paths. Either leave the
+  (`FileSystem` allow/deny patterns, `Shell` command lists, `Memory`'s store
+  and namespace) -- the default merge is the wrong answer, because unioning two
+  allow-lists *widens* what the agent can reach, and neither author asked for the
+  other's paths; merging two `Memory` scopes keeps one tenant's notebook and
+  drops the other. Either leave the
   capability anonymous, so two of it keep colliding on the tool name and the
   user has to choose, or declare a default `id` **and** write a `combine` that
   narrows rather than unions. Do not take the default and hope.
@@ -217,8 +272,14 @@ Pick by asking what the capability's toolset registers:
   way `StackOne` uses `stackone-{account_id}` and Pydantic AI's `MCP` uses its
   URL. Two resources stay two capabilities; two of one resource collide, which
   is the right answer for a mistake.
-- **Neither: hooks, guards, observers** -- no default `id`. Several per agent
-  is the normal shape, and `CombinedCapability` chains them.
+- **Hooks that apply one run-wide policy** (a wrap-up, a budget, a run-level
+  setting) -- declare a default `id`: this is the "single fixed concern" of
+  [Building Custom Capabilities](../../../docs/capabilities/custom.md), and a
+  second instance can only repeat or contradict the first. Override `combine` when the field-by-field merge picks
+  the wrong value, such as a margin that should take the larger of two.
+- **Hooks, guards, observers that compose** (several validators, several
+  observers) -- no default `id`. Several per agent is the normal shape, and
+  `CombinedCapability` chains them.
 
 ### An `id` Is Not A Namespace
 
@@ -257,11 +318,17 @@ agent = Agent(
 The model then sees `hr_bamboohr_list_employees` and
 `crm_bamboohr_list_employees`, and each routes to its own account.
 
-Record the choice in `tests/test_capability_combine.py`;
-`test_every_capability_declares_a_combine_policy` fails until you do. Write the
+Record the choice as the `combine` of the capability's entry in `tests/harness/capability_cases.py`;
+`test_every_capability_has_a_case` fails until you do. Write the
 reason from what the capability actually does, not from what would be
 convenient: a reason like "one per rooted directory" is wrong if the toolset's
 fixed tool names make two unreachable.
+
+The same entry is what the conformance contracts run: a capability whose
+toolset or tool hooks run when a tool is called also declares `calls`, and
+each area in
+[Capability Conformance](../../../agent_docs/capability-conformance.md) says
+what else the entry must pass.
 
 ## Telemetry
 
@@ -315,26 +382,32 @@ When a capability needs machinery of that weight:
 
 - Keep its runtime dependency behind the capability's own extra, so importing the
   root package never pulls it in (see "Capability Submodules And Exports").
-- Scope its expensive CI job to the capability. A `changes` job
-  compares the event's base and head commits against the capability's paths,
-  and the heavy job runs only when a PR or branch push touched them. Run the
-  heavy job unconditionally on tags so releases still exercise the live path:
-  `if: always() && (github.ref_type == 'tag' || needs.changes.outputs.<name> == 'true')`.
+- Scope its expensive CI job to the capability. The `detect` step of the
+  `harness-integration-changes` job runs `git diff` over each heavy job's paths,
+  between the commit a change was built on and the commit CI runs (for a PR, its
+  merge commit's first parent and the merge commit), and the heavy job runs only
+  when a PR, merge group or branch push touched them. Run the heavy job
+  unconditionally on tags so releases still exercise the live path:
+  `if: always() && (github.ref_type == 'tag' || needs.harness-integration-changes.outputs.<name> == 'true')`.
+- List on the job's `detect` line every path whose change can change what the
+  suite tests: each harness package and `tests/` helper the suite imports, and
+  each harness module that the suite's store or backend imports, such as
+  `_history.py` for the step stores.
+  `.github/scripts/test_harness_integration_paths.py` fails when the suite
+  imports a harness package or `tests/` helper that the line misses. It does not
+  read the store's or backend's own imports, so add those by hand.
 - Keep the aggregate `check` job green when the heavy job is skipped but red when
   it runs and fails. `re-actors/alls-green` with
-  `allowed-skips: changes, <heavy-job>` does both: a skip does not block, a real
-  failure still votes.
-- Grant the `changes` job `pull-requests: read`. Without a checkout, paths-filter
-  lists PR files through the GitHub API, which needs that scope. A public repo
-  allows it under `contents: read`, but it fails on a private repo or under
-  tightened default token scopes.
+  `allowed-skips: harness-integration-changes, <heavy-job>` does both: a skip does
+  not block, a real failure still votes.
 - Scope any secret to the step that needs it (not the job `env`) and bind the job
   to a CI `environment` that holds the secret, so checkout and setup steps never
   see it.
 
-The `localstack` capability's `localstack-integration` job is the reference for
-this shape. Whether the heavy job blocks merges (listed in `check`'s `needs`) or
-only signals is the capability owner's call; state which in the PR.
+The `harness-integration-changes` and `harness-mongodb-integration` jobs in
+`.github/workflows/ci.yml` show the path scoping and the `check` wiring. Whether
+the heavy job blocks merges (listed in `check`'s `needs`) or only signals is the
+capability owner's call; state which in the PR.
 
 ## External-Service Assumptions And Refresh
 

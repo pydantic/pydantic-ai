@@ -20,13 +20,12 @@ import pytest
 import yaml
 from cassetter import Cassette
 from inline_snapshot import snapshot
-from pydantic import BaseModel
+from pydantic import BaseModel, JsonValue
 from pytest_mock import MockerFixture
 from typing_extensions import TypedDict
 
 import pydantic_ai.agent as agent_module
-from pydantic_ai import Agent, FunctionToolset, ToolCallPart
-from pydantic_ai._agent_graph import _clean_message_history  # pyright: ignore[reportPrivateUsage]
+from pydantic_ai import Agent, FunctionToolset, Tool, ToolCallPart
 from pydantic_ai._deferred_capabilities import parse_loaded_capabilities
 from pydantic_ai._run_context import RunContext
 from pydantic_ai._tool_search import (
@@ -42,27 +41,31 @@ from pydantic_ai.exceptions import ModelAPIError, ModelRetry, ToolRetryError, Un
 from pydantic_ai.messages import (
     AgentStreamEvent,
     CompactionPart,
+    InstructionBaselinePart,
+    InstructionDeltaPart,
     LoadCapabilityCallPart,
     LoadCapabilityReturnPart,
     ModelMessage,
     ModelMessagesTypeAdapter,
     ModelRequest,
     ModelResponse,
+    ModelResponsePart,
     NativeToolCallPart,
     NativeToolReturnPart,
     NativeToolSearchCallPart,
     NativeToolSearchReturnPart,
     PartStartEvent,
-    RetryPromptPart,
-    SystemPromptPart,
     TextPart,
+    ThinkingPart,
     ToolAvailabilityDeltaPart,
+    ToolKind,
     ToolPartKind,
     ToolReturnPart,
     ToolSearchCallPart,
     ToolSearchReturnContent,
     ToolSearchReturnPart,
     UserPromptPart,
+    _clean_message_history,  # pyright: ignore[reportPrivateUsage]
     _model_request_part_discriminator,  # pyright: ignore[reportPrivateUsage]
     _model_response_part_discriminator,  # pyright: ignore[reportPrivateUsage]
 )
@@ -82,14 +85,16 @@ from pydantic_ai.toolsets import AbstractToolset
 from pydantic_ai.toolsets._deferred_capability_loader import LOAD_CAPABILITY_TOOL_NAME
 from pydantic_ai.toolsets._tool_search import (
     ToolSearchToolset,
-    keywords_search_fn,
+    keywords_search,
     parse_discovered_tools,
 )
 from pydantic_ai.ui.vercel_ai import VercelAIAdapter
 from pydantic_ai.usage import RequestUsage, RunUsage
 
 from .cassette_utils import request_json
-from .conftest import iter_message_parts, message, message_part, try_import
+from .conftest import RequestCapture, iter_message_parts, message, message_part, try_import
+from .function_model_prefix import TOOLS_CHANGE_MID_RUN
+from .models.conftest import content_blocks
 
 _SEARCH_TOOLS_NAME = ToolSearch.function_tool_name
 
@@ -127,6 +132,12 @@ def ag_ui_preserves_tool_kind() -> bool:
 
 with try_import() as anthropic_available:
     import anthropic  # pyright: ignore[reportUnusedImport]  # noqa: F401
+    from anthropic import (
+        AsyncAnthropicBedrock,
+        AsyncAnthropicBedrockMantle,
+        AsyncAnthropicFoundry,
+        AsyncAnthropicVertex,
+    )
     from anthropic.types.beta import (
         BetaServerToolUseBlock,
         BetaTextBlock,
@@ -139,11 +150,13 @@ with try_import() as anthropic_available:
     from pydantic_ai.models.anthropic import (
         AnthropicModel,
         AnthropicModelSettings,
-        _build_custom_tool_search_replay_blocks,  # pyright: ignore[reportPrivateUsage]
-        _build_tool_search_replay_block,  # pyright: ignore[reportPrivateUsage]
-        _finalize_streamed_tool_search_call_part,  # pyright: ignore[reportPrivateUsage]
-        _map_server_tool_use_block,  # pyright: ignore[reportPrivateUsage]
-        _map_tool_search_tool_result_block,  # pyright: ignore[reportPrivateUsage]
+    )
+    from pydantic_ai.models.anthropic._native_tools import (
+        build_custom_tool_search_replay_blocks,
+        build_tool_search_replay_block,
+        finalize_streamed_tool_search_call_part,
+        map_server_tool_use_block,
+        map_tool_search_tool_result_block,
     )
     from pydantic_ai.providers.anthropic import AnthropicProvider
 
@@ -159,18 +172,25 @@ with try_import() as openai_available:
         ResponseToolSearchCall,
         ResponseToolSearchOutputItem,
     )
+    from openai.types.responses.custom_tool import CustomTool
     from openai.types.responses.file_search_tool import FileSearchTool
+    from openai.types.responses.namespace_tool import NamespaceTool, ToolFunction
 
     from pydantic_ai.models.openai import (
+        OpenAIChatModel,
         OpenAIResponsesModel,
         OpenAIResponsesModelSettings,
-        _build_tool_search_return_part,  # pyright: ignore[reportPrivateUsage]
-        _map_client_tool_search_call,  # pyright: ignore[reportPrivateUsage]
-        _map_tool_search_call,  # pyright: ignore[reportPrivateUsage]
-        _normalize_tool_search_args,  # pyright: ignore[reportPrivateUsage]
-        _tool_search_namespace_for_synthesis,  # pyright: ignore[reportPrivateUsage]
+    )
+    from pydantic_ai.models.openai._tool_search import (
+        build_tool_search_return_part,
+        map_client_tool_search_call,
+        map_tool_search_call,
+        normalize_tool_search_args,
+        tool_search_namespace_for_synthesis,
     )
     from pydantic_ai.profiles.openai import OpenAIModelProfile, openai_model_profile
+    from pydantic_ai.providers.gateway import gateway_provider
+    from pydantic_ai.providers.ollama import OllamaProvider
     from pydantic_ai.providers.openai import OpenAIProvider
 
     from .models.mock_openai import MockOpenAIResponses, get_mock_responses_kwargs, response_message
@@ -454,18 +474,18 @@ _CASES = [
         ),
     ),
     ModelCase(
-        model_name='anthropic:claude-sonnet-4-5',
+        model_name='anthropic:claude-sonnet-5-5',
         marks=[
             pytest.mark.skipif(not anthropic_available(), reason='anthropic not installed'),
         ],
         scenario_summary=snapshot(
             {
                 'exchange_rate': {
-                    'keywords': "['exchange rate', 'currency conversion', 'USD EUR', 'forex']",
+                    'keywords': "['exchange rate', 'currency conversion', 'USD EUR forex']",
                     'tool_calls': ['search_tools', 'get_exchange_rate'],
                 },
                 'stock_price': {
-                    'keywords': "['stock price', 'AAPL', 'market data', 'ticker', 'equity price']",
+                    'keywords': "['stock price', 'stock quote', 'ticker']",
                     'tool_calls': ['search_tools', 'stock_lookup'],
                 },
                 'translation': {
@@ -473,7 +493,7 @@ _CASES = [
                     'tool_calls': [],
                 },
                 'no_matching_tool': {
-                    'keywords': "['book flight', 'flight booking', 'airline reservation', 'travel booking']",
+                    'keywords': "['book flight', 'flight booking', 'airline reservation', 'search flights']",
                     'tool_calls': ['search_tools'],
                 },
             }
@@ -556,7 +576,6 @@ def _build_run_context(
     messages: list[ModelMessage] | None = None,
     capabilities: dict[str, AbstractCapability[T]] | None = None,
     discovered_tool_names: set[str] | None = None,
-    max_retries: int = 0,
 ) -> RunContext[T]:
     """Build a `RunContext` for unit tests using `TestModel`."""
     return RunContext(
@@ -568,7 +587,6 @@ def _build_run_context(
         run_step=run_step,
         capabilities=capabilities or {},
         discovered_tool_names=discovered_tool_names or set(),
-        max_retries=max_retries,
     )
 
 
@@ -680,23 +698,6 @@ async def test_search_tools_inherits_agent_tool_retries(tool_retries: int):
         await agent.run('find me a weather tool')
 
     assert calls == tool_retries + 1
-
-
-async def test_tool_search_toolset_max_retries_overrides_agent_budget():
-    """An explicit `max_retries` on the toolset wins over the agent's tool retry budget.
-
-    Asserted at `get_tools` rather than through an agent run: the capability that owns tool
-    search is auto-injected, so a hand-constructed `ToolSearchToolset` can't be handed to an
-    `Agent` without the outer wrapper tripping the reserved-`search_tools` guard.
-    """
-    toolset = _create_function_toolset()
-    ctx = _build_run_context(None, max_retries=5)
-
-    inheriting = await ToolSearchToolset(wrapped=toolset).get_tools(ctx)
-    overriding = await ToolSearchToolset(wrapped=toolset, max_retries=2).get_tools(ctx)
-
-    assert inheriting[_SEARCH_TOOLS_NAME].max_retries == 5
-    assert overriding[_SEARCH_TOOLS_NAME].max_retries == 2
 
 
 async def test_tool_search_toolset_search_returns_matching_tools():
@@ -1797,7 +1798,7 @@ async def test_anthropic_native_tool_search_round_trip(
     """
     pytest.importorskip('anthropic')
 
-    model = AnthropicModel('claude-sonnet-4-5', provider=AnthropicProvider(api_key=anthropic_api_key))
+    model = AnthropicModel('claude-sonnet-5-5', provider=AnthropicProvider(api_key=anthropic_api_key))
     agent = Agent(model=model)
 
     @agent.tool_plain(defer_loading=True)
@@ -1878,7 +1879,7 @@ async def test_anthropic_custom_callable_round_trip(
         # replay doesn't depend on the exact keywords the model picks.
         return ['get_exchange_rate']
 
-    model = AnthropicModel('claude-sonnet-4-5', provider=AnthropicProvider(api_key=anthropic_api_key))
+    model = AnthropicModel('claude-sonnet-5-5', provider=AnthropicProvider(api_key=anthropic_api_key))
     agent = Agent(
         model=model,
         capabilities=[ToolSearch(strategy=match_exchange_rate)],
@@ -1959,7 +1960,7 @@ async def test_anthropic_promotes_local_search_history_round_trip(
     """
     pytest.importorskip('anthropic')
 
-    model = AnthropicModel('claude-sonnet-4-5', provider=AnthropicProvider(api_key=anthropic_api_key))
+    model = AnthropicModel('claude-sonnet-5-5', provider=AnthropicProvider(api_key=anthropic_api_key))
     agent = Agent(model=model, capabilities=[ToolSearch()])
 
     @agent.tool_plain(defer_loading=True)
@@ -2120,7 +2121,7 @@ async def test_anthropic_native_tool_search_regex_strategy(
     """
     pytest.importorskip('anthropic')
 
-    model = AnthropicModel('claude-sonnet-4-5', provider=AnthropicProvider(api_key=anthropic_api_key))
+    model = AnthropicModel('claude-sonnet-5-5', provider=AnthropicProvider(api_key=anthropic_api_key))
     agent = Agent(model=model, capabilities=[ToolSearch(strategy='regex')])
 
     @agent.tool_plain(defer_loading=True)
@@ -2159,7 +2160,7 @@ async def test_anthropic_regex_strategy_replay_preserves_variant(allow_model_req
         type='server_tool_use',
         caller=BetaDirectCaller(type='direct'),
     )
-    call_part = _map_server_tool_use_block(regex_block, 'anthropic')
+    call_part = map_server_tool_use_block(regex_block, 'anthropic')
     assert isinstance(call_part, NativeToolCallPart)
     assert call_part.provider_details == {'strategy': 'regex'}
     # Cross-provider canonical shape collects the regex into the `queries` slot.
@@ -2318,7 +2319,7 @@ async def test_openai_client_tool_search_maps_to_local_search_call():
         status='completed',
         type='tool_search_call',
     )
-    part = _map_client_tool_search_call(call, 'azure')
+    part = map_client_tool_search_call(call, 'azure')
     assert part.tool_name == _SEARCH_TOOLS_NAME
     # Provider name flows through from the model — important for OpenAI-compatible
     # providers (Azure, gateways) where `self.system` differs from `'openai'`.
@@ -2915,10 +2916,44 @@ async def test_openai_deferred_capability_runs_on_model_without_native_tool_sear
     assert [p.content for p in bar_returns] == [1]
 
 
-def _cross_provider_tool_search_agent(model: AnthropicModel | OpenAIResponsesModel) -> Agent[None, str]:
+@pytest.mark.vcr
+async def test_openai_gpt_5_4_nano_deferred_tool_uses_local_search(
+    allow_model_requests: None, openai_api_key: str, request_capture: RequestCapture
+) -> None:
+    """`gpt-5.4-nano` rejects native `tool_search` with a 400, unlike the rest of the gpt-5.4 family,
+    so a deferred tool is discovered through local `search_tools` and the run completes.
+    """
+    provider = OpenAIProvider(api_key=openai_api_key, http_client=request_capture.client)
+    agent = Agent(OpenAIResponsesModel('gpt-5.4-nano', provider=provider))
+
+    @agent.tool_plain(defer_loading=True)
+    def get_weather(city: str) -> str:
+        """Get the current weather for a city."""
+        return f'Sunny in {city}'
+
+    result = await agent.run('What is the weather in Paris? Find a tool for it.')
+
+    messages = result.all_messages()
+    assert list(iter_message_parts(messages, ModelResponse, ToolSearchCallPart))
+    assert not list(iter_message_parts(messages, ModelResponse, NativeToolSearchCallPart))
+    weather_returns = [
+        p for p in iter_message_parts(messages, ModelRequest, ToolReturnPart) if p.tool_name == 'get_weather'
+    ]
+    assert [p.content for p in weather_returns] == ['Sunny in Paris']
+    first_request_tools = request_capture.body('/responses')['tools']
+    assert isinstance(first_request_tools, list)
+    assert [(tool.get('type'), tool.get('name')) for tool in first_request_tools if isinstance(tool, dict)] == [
+        ('function', 'search_tools')
+    ]
+
+
+def _cross_provider_tool_search_agent(
+    model: AnthropicModel | OpenAIResponsesModel, *, client_executed_search: bool = False
+) -> Agent[None, str]:
     agent: Agent[None, str] = Agent(
         model,
         instructions='Always use get_exchange_rate to answer exchange-rate questions.',
+        capabilities=[ToolSearch(strategy='keywords')] if client_executed_search else None,
     )
 
     @agent.tool_plain(defer_loading=True)
@@ -2974,7 +3009,7 @@ async def test_live_tool_search_handoff_anthropic_to_openai(
 ) -> None:
     """A real Anthropic native search remains callable after replay on OpenAI."""
     first_agent = _cross_provider_tool_search_agent(
-        AnthropicModel('claude-sonnet-4-6', provider=AnthropicProvider(api_key=anthropic_api_key))
+        AnthropicModel('claude-sonnet-5-5', provider=AnthropicProvider(api_key=anthropic_api_key))
     )
     first = await first_agent.run('What is the USD/EUR exchange rate?')
     assert any(isinstance(part, NativeToolSearchCallPart) for message in first.all_messages() for part in message.parts)
@@ -3009,7 +3044,7 @@ async def test_live_tool_search_handoff_openai_to_anthropic(
     assert any(isinstance(part, NativeToolSearchCallPart) for message in first.all_messages() for part in message.parts)
 
     second_agent = _cross_provider_tool_search_agent(
-        AnthropicModel('claude-sonnet-4-6', provider=AnthropicProvider(api_key=anthropic_api_key))
+        AnthropicModel('claude-sonnet-5-5', provider=AnthropicProvider(api_key=anthropic_api_key))
     )
     second = await second_agent.run(
         'Now call get_exchange_rate for GBP/USD without searching again.',
@@ -3032,7 +3067,7 @@ async def test_live_tool_search_handoff_anthropic_openai_anthropic(
 ) -> None:
     """Twice-travelled real history remains accepted and callable on its origin vendor."""
     first_agent = _cross_provider_tool_search_agent(
-        AnthropicModel('claude-sonnet-4-6', provider=AnthropicProvider(api_key=anthropic_api_key))
+        AnthropicModel('claude-sonnet-5-5', provider=AnthropicProvider(api_key=anthropic_api_key))
     )
     first = await first_agent.run('What is the USD/EUR exchange rate?')
     assert any(isinstance(part, NativeToolSearchCallPart) for message in first.all_messages() for part in message.parts)
@@ -3047,7 +3082,7 @@ async def test_live_tool_search_handoff_anthropic_openai_anthropic(
     _assert_exchange_rate_called(second.new_messages(), 'GBP/USD')
 
     third_agent = _cross_provider_tool_search_agent(
-        AnthropicModel('claude-sonnet-4-6', provider=AnthropicProvider(api_key=anthropic_api_key))
+        AnthropicModel('claude-sonnet-5-5', provider=AnthropicProvider(api_key=anthropic_api_key))
     )
     third = await third_agent.run(
         'Now call get_exchange_rate for CAD/USD without searching again.',
@@ -3059,6 +3094,93 @@ async def test_live_tool_search_handoff_anthropic_openai_anthropic(
     anthropic_bodies = _recorded_request_bodies(vcr, 'anthropic')
     _assert_openai_native_search_replay(openai_bodies[0])
     _assert_anthropic_native_search_replay(anthropic_bodies[-1], 'tool_search_tool_result')
+
+
+@pytest.mark.vcr
+@pytest.mark.moves_cache_prefix(reason='native tool search replays the local search_tools call as tool_search_call')
+@pytest.mark.skipif(not openai_available(), reason='openai not installed')
+async def test_live_local_tool_search_replays_on_native_tool_search_model(
+    allow_model_requests: None, openai_api_key: str, request_capture: RequestCapture
+) -> None:
+    """A `search_tools` call made on a model without native tool search replays on one with it.
+
+    The local call carries a function-call (`fc_*`) item ID, which the Responses API rejects on the
+    `tool_search_call` item it is replayed as, so the item ID is omitted there.
+    """
+    first_agent = _cross_provider_tool_search_agent(
+        OpenAIResponsesModel('gpt-5', provider=OpenAIProvider(api_key=openai_api_key))
+    )
+    first = await first_agent.run('What is the USD/EUR exchange rate?')
+    search_calls = list(iter_message_parts(first.all_messages(), ModelResponse, ToolSearchCallPart))
+    assert search_calls and all(call.id and call.id.startswith('fc_') for call in search_calls)
+
+    second_agent = _cross_provider_tool_search_agent(
+        OpenAIResponsesModel(
+            'gpt-5.4', provider=OpenAIProvider(api_key=openai_api_key, http_client=request_capture.client)
+        )
+    )
+    second = await second_agent.run(
+        'Now call get_exchange_rate for GBP/USD without searching again.',
+        message_history=first.all_messages(),
+    )
+
+    _assert_exchange_rate_called(second.new_messages(), 'GBP/USD')
+    replayed_input = request_capture.body('/responses')['input']
+    assert isinstance(replayed_input, list)
+    assert [
+        (item.get('type'), 'id' in item)
+        for item in replayed_input
+        if isinstance(item, dict) and item.get('type') in ('reasoning', 'tool_search_call')
+    ] == snapshot([('reasoning', True), ('tool_search_call', False), ('reasoning', True)])
+
+
+@pytest.mark.vcr
+@pytest.mark.moves_cache_prefix(reason='a model without native tool search replays tool_search_call as function_call')
+@pytest.mark.skipif(not openai_available(), reason='openai not installed')
+async def test_live_client_tool_search_replays_on_model_without_native_tool_search(
+    allow_model_requests: None, openai_api_key: str, request_capture: RequestCapture
+) -> None:
+    """A client-executed search made on a model with native tool search replays on one without it.
+
+    The stored call carries a `tool_search_call` (`tsc_*`) item ID, which the Responses API rejects
+    on the `function_call` item it is replayed as, so the item ID is omitted there. The reasoning
+    item before the call keeps its own ID and is accepted.
+    """
+    # `gpt-5.4` defaults to no reasoning, and the reasoning item is what this replay must keep valid.
+    model_settings = OpenAIResponsesModelSettings(openai_reasoning_effort='low', openai_reasoning_summary='auto')
+    first_agent = _cross_provider_tool_search_agent(
+        OpenAIResponsesModel('gpt-5.4', provider=OpenAIProvider(api_key=openai_api_key)),
+        client_executed_search=True,
+    )
+    first = await first_agent.run('What is the USD/EUR exchange rate?', model_settings=model_settings)
+    search_calls = list(iter_message_parts(first.all_messages(), ModelResponse, ToolSearchCallPart))
+    assert search_calls and all(call.id and call.id.startswith('tsc_') for call in search_calls)
+    search_call_ids = {call.tool_call_id for call in search_calls}
+
+    second_agent = _cross_provider_tool_search_agent(
+        OpenAIResponsesModel(
+            'gpt-5.2', provider=OpenAIProvider(api_key=openai_api_key, http_client=request_capture.client)
+        ),
+        client_executed_search=True,
+    )
+    second = await second_agent.run(
+        'Now call get_exchange_rate for GBP/USD without searching again.',
+        message_history=first.all_messages(),
+        model_settings=model_settings,
+    )
+
+    _assert_exchange_rate_called(second.new_messages(), 'GBP/USD')
+    replayed_input = request_capture.body('/responses')['input']
+    assert isinstance(replayed_input, list)
+    assert [
+        (item.get('type'), 'id' in item)
+        for item in replayed_input
+        if isinstance(item, dict)
+        and (
+            item.get('type') == 'reasoning'
+            or (item.get('type') == 'function_call' and item.get('call_id') in search_call_ids)
+        )
+    ] == snapshot([('reasoning', True), ('function_call', False)])
 
 
 def _trace_capability_messages(messages: list[ModelMessage]) -> list[tuple[str, list[dict[str, Any]]]]:
@@ -3073,6 +3195,9 @@ def _trace_capability_messages(messages: list[ModelMessage]) -> list[tuple[str, 
     for msg in messages:
         part_trace: list[dict[str, Any]] = []
         for part in msg.parts:
+            if isinstance(part, InstructionBaselinePart | ThinkingPart):
+                # The instructions the request was sent, or the model's reasoning: neither is a step of the story.
+                continue
             if isinstance(part, UserPromptPart):
                 part_info: dict[str, Any] = {'type': 'user', 'content': part.content}
             elif isinstance(part, LoadCapabilityCallPart):
@@ -3081,6 +3206,8 @@ def _trace_capability_messages(messages: list[ModelMessage]) -> list[tuple[str, 
                 part_info = {'type': 'load_capability_return', 'instructions': part.instructions}
             elif isinstance(part, ToolAvailabilityDeltaPart):
                 part_info = {'type': 'tool_availability_delta', 'added': part.tools_added}
+            elif isinstance(part, InstructionDeltaPart):
+                part_info = {'type': 'instruction_delta', 'id': str(part.id), 'content': part.content}
             elif isinstance(part, ToolCallPart):
                 # Normalize args from JSON string to dict so per-row snapshots don't
                 # pin on provider-specific whitespace or key ordering.
@@ -3110,7 +3237,7 @@ def _trace_capability_messages(messages: list[ModelMessage]) -> list[tuple[str, 
 _TraceShape = list[tuple[str, list[dict[str, Any]]]]
 
 _FIRST_TURN_EXPECTED: dict[tuple[str, str], _TraceShape] = {
-    ('anthropic:claude-sonnet-4-5', 'openai-responses:gpt-5.4'): snapshot(
+    ('anthropic:claude-sonnet-5-5', 'openai-responses:gpt-5.4'): snapshot(
         [
             ('request', [{'type': 'user', 'content': 'Can I get a refund on order-123?'}]),
             ('response', [{'type': 'load_capability_call', 'id': 'refunds'}]),
@@ -3119,9 +3246,14 @@ _FIRST_TURN_EXPECTED: dict[tuple[str, str], _TraceShape] = {
                 [
                     {
                         'type': 'load_capability_return',
-                        'instructions': 'Use the refund policy tool before answering refund questions.',
+                        'instructions': None,
                     },
                     {'type': 'tool_availability_delta', 'added': ['lookup_refund_policy']},
+                    {
+                        'type': 'instruction_delta',
+                        'id': 'capability:refunds',
+                        'content': 'Use the refund policy tool before answering refund questions.',
+                    },
                 ],
             ),
             (
@@ -3141,7 +3273,7 @@ _FIRST_TURN_EXPECTED: dict[tuple[str, str], _TraceShape] = {
             ('response', [{'type': 'text'}]),
         ]
     ),
-    ('openai-responses:gpt-5.4', 'anthropic:claude-sonnet-4-5'): snapshot(
+    ('openai-responses:gpt-5.4', 'anthropic:claude-sonnet-5-5'): snapshot(
         [
             ('request', [{'type': 'user', 'content': 'Can I get a refund on order-123?'}]),
             ('response', [{'type': 'load_capability_call', 'id': 'refunds'}]),
@@ -3150,9 +3282,14 @@ _FIRST_TURN_EXPECTED: dict[tuple[str, str], _TraceShape] = {
                 [
                     {
                         'type': 'load_capability_return',
-                        'instructions': 'Use the refund policy tool before answering refund questions.',
+                        'instructions': None,
                     },
                     {'type': 'tool_availability_delta', 'added': ['lookup_refund_policy']},
+                    {
+                        'type': 'instruction_delta',
+                        'id': 'capability:refunds',
+                        'content': 'Use the refund policy tool before answering refund questions.',
+                    },
                 ],
             ),
             (
@@ -3181,9 +3318,14 @@ _FIRST_TURN_EXPECTED: dict[tuple[str, str], _TraceShape] = {
                 [
                     {
                         'type': 'load_capability_return',
-                        'instructions': 'Use the refund policy tool before answering refund questions.',
+                        'instructions': None,
                     },
                     {'type': 'tool_availability_delta', 'added': ['lookup_refund_policy']},
+                    {
+                        'type': 'instruction_delta',
+                        'id': 'capability:refunds',
+                        'content': 'Use the refund policy tool before answering refund questions.',
+                    },
                 ],
             ),
             (
@@ -3212,9 +3354,14 @@ _FIRST_TURN_EXPECTED: dict[tuple[str, str], _TraceShape] = {
                 [
                     {
                         'type': 'load_capability_return',
-                        'instructions': 'Use the refund policy tool before answering refund questions.',
+                        'instructions': None,
                     },
                     {'type': 'tool_availability_delta', 'added': ['lookup_refund_policy']},
+                    {
+                        'type': 'instruction_delta',
+                        'id': 'capability:refunds',
+                        'content': 'Use the refund policy tool before answering refund questions.',
+                    },
                 ],
             ),
             (
@@ -3234,7 +3381,7 @@ _FIRST_TURN_EXPECTED: dict[tuple[str, str], _TraceShape] = {
             ('response', [{'type': 'text'}]),
         ]
     ),
-    ('google:gemini-3-flash-preview', 'anthropic:claude-sonnet-4-5'): snapshot(
+    ('google:gemini-3-flash-preview', 'anthropic:claude-sonnet-5-5'): snapshot(
         [
             ('request', [{'type': 'user', 'content': 'Can I get a refund on order-123?'}]),
             ('response', [{'type': 'load_capability_call', 'id': 'refunds'}]),
@@ -3243,9 +3390,14 @@ _FIRST_TURN_EXPECTED: dict[tuple[str, str], _TraceShape] = {
                 [
                     {
                         'type': 'load_capability_return',
-                        'instructions': 'Use the refund policy tool before answering refund questions.',
+                        'instructions': None,
                     },
                     {'type': 'tool_availability_delta', 'added': ['lookup_refund_policy']},
+                    {
+                        'type': 'instruction_delta',
+                        'id': 'capability:refunds',
+                        'content': 'Use the refund policy tool before answering refund questions.',
+                    },
                 ],
             ),
             (
@@ -3271,7 +3423,7 @@ _FIRST_TURN_EXPECTED: dict[tuple[str, str], _TraceShape] = {
 # Resume-turn structure also varies per provider — some prepend a text part before the
 # tool_call. Keyed like `_FIRST_TURN_EXPECTED` so each row's record stays distinct.
 _RESUME_TURN_EXPECTED: dict[tuple[str, str], _TraceShape] = {
-    ('anthropic:claude-sonnet-4-5', 'openai-responses:gpt-5.4'): snapshot(
+    ('anthropic:claude-sonnet-5-5', 'openai-responses:gpt-5.4'): snapshot(
         [
             ('request', [{'type': 'user', 'content': 'And what about order-456?'}]),
             (
@@ -3291,7 +3443,7 @@ _RESUME_TURN_EXPECTED: dict[tuple[str, str], _TraceShape] = {
             ('response', [{'type': 'text'}]),
         ]
     ),
-    ('openai-responses:gpt-5.4', 'anthropic:claude-sonnet-4-5'): snapshot(
+    ('openai-responses:gpt-5.4', 'anthropic:claude-sonnet-5-5'): snapshot(
         [
             ('request', [{'type': 'user', 'content': 'And what about order-456?'}]),
             (
@@ -3351,7 +3503,7 @@ _RESUME_TURN_EXPECTED: dict[tuple[str, str], _TraceShape] = {
             ('response', [{'type': 'text'}]),
         ]
     ),
-    ('google:gemini-3-flash-preview', 'anthropic:claude-sonnet-4-5'): snapshot(
+    ('google:gemini-3-flash-preview', 'anthropic:claude-sonnet-5-5'): snapshot(
         [
             ('request', [{'type': 'user', 'content': 'And what about order-456?'}]),
             (
@@ -3466,6 +3618,8 @@ async def test_anthropic_to_google_deferred_capability_history_replay(
         for msg in messages:
             part_trace: list[dict[str, Any]] = []
             for part in msg.parts:
+                if isinstance(part, InstructionBaselinePart | ThinkingPart):
+                    continue
                 if isinstance(part, UserPromptPart):
                     part_info: dict[str, Any] = {'type': 'user', 'content': part.content}
                 elif isinstance(part, LoadCapabilityCallPart):
@@ -3477,6 +3631,8 @@ async def test_anthropic_to_google_deferred_capability_history_replay(
                 # the whole point of the part. If one ever shows up here again the `else` below names it.
                 elif isinstance(part, ToolAvailabilityDeltaPart):
                     part_info = {'type': 'tool_availability_delta', 'added': part.tools_added}
+                elif isinstance(part, InstructionDeltaPart):
+                    part_info = {'type': 'instruction_delta', 'id': str(part.id), 'content': part.content}
                 elif isinstance(part, ToolCallPart):
                     part_info = {'type': 'tool_call', 'tool_name': part.tool_name, 'args': part.args}
                 elif isinstance(part, ToolReturnPart):
@@ -3492,7 +3648,7 @@ async def test_anthropic_to_google_deferred_capability_history_replay(
         return trace
 
     anthropic_agent: Agent[None, str] = Agent(
-        model='anthropic:claude-sonnet-4-5',
+        model='anthropic:claude-sonnet-5-5',
         capabilities=[make_refunds_cap()],
         model_settings=AnthropicModelSettings(anthropic_cache=True),
     )
@@ -3513,9 +3669,14 @@ async def test_anthropic_to_google_deferred_capability_history_replay(
                 [
                     {
                         'type': 'load_capability_return',
-                        'instructions': 'Use the refund policy tool before answering refund questions.',
+                        'instructions': None,
                     },
                     {'type': 'tool_availability_delta', 'added': ['lookup_refund_policy']},
+                    {
+                        'type': 'instruction_delta',
+                        'id': 'capability:refunds',
+                        'content': 'Use the refund policy tool before answering refund questions.',
+                    },
                 ],
             ),
             (
@@ -3580,11 +3741,9 @@ async def test_anthropic_to_google_deferred_capability_history_replay(
             ('ModelResponse', [{'type': 'text'}]),
         ]
     )
-    assert google_result.output == snapshot("""\
-For order-456, the policy is the same: a refund is allowed for 30 days after the purchase date.
-
-Would you like to proceed with a refund for either of these orders?\
-""")
+    assert google_result.output == snapshot(
+        'Order-456 also qualifies for a refund within a 30-day window from the date of purchase.'
+    )
 
 
 class _TransientlyFailingModel(WrapperModel):
@@ -3636,7 +3795,7 @@ async def test_live_fallback_failover_capability_load_and_recovery(
         return f'{order_id}: refund allowed for 30 days'
 
     primary = _TransientlyFailingModel(
-        AnthropicModel('claude-opus-4-8', provider=AnthropicProvider(api_key=anthropic_api_key)), failures=1
+        AnthropicModel('claude-opus-5-5', provider=AnthropicProvider(api_key=anthropic_api_key)), failures=1
     )
     fallback = OpenAIResponsesModel('gpt-5.6', provider=OpenAIProvider(api_key=openai_api_key))
     agent: Agent[None, str] = Agent(
@@ -3705,7 +3864,7 @@ def test_anthropic_tool_search_result_error_block_mapping():
             type='tool_search_tool_result_error',
         ),
     )
-    part = _map_tool_search_tool_result_block(error_block, 'anthropic')
+    part = map_tool_search_tool_result_block(error_block, 'anthropic')
     assert part.tool_name == 'tool_search'
     assert part.metadata is None
 
@@ -3718,7 +3877,7 @@ def test_anthropic_custom_replay_blocks_malformed_content():
     pytest.importorskip('anthropic')
 
     malformed = ToolReturnPart(tool_name='search_tools', content='not a typed return', tool_call_id='c1')
-    refs, message = _build_custom_tool_search_replay_blocks(
+    refs, message = build_custom_tool_search_replay_blocks(
         malformed, deferred_tools_active=True, declared_tool_names=set()
     )
     assert refs is None and message is None
@@ -3743,7 +3902,7 @@ def test_anthropic_build_tool_search_replay_block_error_branch():
         content={'discovered_tools': []},
         provider_details={'error_code': 'unavailable', 'error_message': 'temporary outage'},
     )
-    block = _build_tool_search_replay_block(return_part, 'srv_err', declared_tool_names=set())
+    block = build_tool_search_replay_block(return_part, 'srv_err', declared_tool_names=set())
     assert block == {
         'tool_use_id': 'srv_err',
         'type': 'tool_search_tool_result',
@@ -3755,11 +3914,14 @@ def test_anthropic_build_tool_search_replay_block_error_branch():
 
 
 def test_openai_map_tool_search_call_unit():
-    """Unit-level: `_map_tool_search_call` and `_build_tool_search_return_part` produce
+    """Unit-level: `map_tool_search_call` and `build_tool_search_return_part` produce
     populated metadata for various output shapes — useful as a fast deterministic
     gate without burning a live API call. The end-to-end live cassette in
     `test_openai_native_tool_search_round_trip` exercises the same functions with
-    real provider responses."""
+    real provider responses.
+
+    The namespace-wrapped and mixed shapes are synthetic: the SDK types allow them,
+    but no model returned them in live probes, so there is no recording to replay."""
 
     call = ResponseToolSearchCall(
         id='ts_1',
@@ -3779,8 +3941,8 @@ def test_openai_map_tool_search_call_unit():
         ],
         type='tool_search_output',
     )
-    call_part = _map_tool_search_call(call, 'openai')
-    return_part = _build_tool_search_return_part('call_1', output, 'openai')
+    call_part = map_tool_search_call(call, 'openai')
+    return_part = build_tool_search_return_part('call_1', output, 'openai')
     assert isinstance(call_part, NativeToolSearchCallPart)
     assert call_part.tool_name == 'tool_search'
     # OpenAI server-executed `tool_search.arguments` carries `paths`; the adapter
@@ -3809,8 +3971,33 @@ def test_openai_map_tool_search_call_unit():
         ],
         type='tool_search_output',
     )
-    mixed = _build_tool_search_return_part('call_mix', mixed_output, 'openai')
+    mixed = build_tool_search_return_part('call_mix', mixed_output, 'openai')
     assert mixed.content == {'discovered_tools': [{'name': 'real'}]}
+
+    # A deferred match can arrive as a namespace wrapping its function; the inner
+    # function names are the discovered tools.
+    namespaced_output = ResponseToolSearchOutputItem(
+        id='tso_ns',
+        call_id='call_ns',
+        execution='server',
+        status='completed',
+        tools=[
+            NamespaceTool(
+                type='namespace',
+                name='get_exchange_rate',
+                description='',
+                tools=[
+                    ToolFunction(type='function', name='get_exchange_rate', parameters={}, defer_loading=True),
+                    # Pydantic AI never sends custom tools, so a custom tool can't be a match.
+                    CustomTool(type='custom', name='freeform'),
+                ],
+            ),
+            FunctionTool(name='note', description='', parameters={}, strict=False, type='function'),
+        ],
+        type='tool_search_output',
+    )
+    namespaced = build_tool_search_return_part('call_ns', namespaced_output, 'openai')
+    assert namespaced.content == {'discovered_tools': [{'name': 'get_exchange_rate'}, {'name': 'note'}]}
 
 
 @pytest.mark.parametrize('call_id', [None, 'call_1'], ids=['null-id', 'explicit-id'])
@@ -4771,7 +4958,7 @@ async def test_anthropic_native_tool_search_streaming(allow_model_requests: None
     deferred tool by its plain name, and the agent loop runs to a final text response."""
     pytest.importorskip('anthropic')
 
-    model = AnthropicModel('claude-sonnet-4-6', provider=AnthropicProvider(api_key=anthropic_api_key))
+    model = AnthropicModel('claude-sonnet-5-5', provider=AnthropicProvider(api_key=anthropic_api_key))
     agent = Agent(model=model)
 
     @agent.tool_plain(defer_loading=True)
@@ -5151,14 +5338,27 @@ async def test_tool_search_capability_named_strategy_wraps_with_tool_search_tool
 
 async def test_tool_search_named_strategy_raises_on_unsupported_model():
     """Named native strategies error on models that don't support `ToolSearchTool`
-    — there's no legal fallback for `strategy='bm25'` on e.g. GPT-4."""
+    — there's no legal fallback for `strategy='bm25'` on e.g. GPT-4.
+
+    The supported tools come from a `frozenset` of classes, whose iteration order changes per process,
+    so the exact message pins their sorted order."""
 
     m = TestModel()
-    with pytest.raises(UserError, match='not supported by this model'):
+    with pytest.raises(UserError) as exc_info:
         m.prepare_request(
             None,
             ModelRequestParameters(function_tools=[], native_tools=[ToolSearchTool(strategy='bm25')]),
         )
+    assert str(exc_info.value) == snapshot(
+        "Native tool(s) ['ToolSearchTool'] not supported by this model. "
+        "Supported: ['AdvisorTool', 'CodeExecutionTool', 'ComputerTool', 'FileSearchTool', 'ImageGenerationTool', "
+        "'MCPServerTool', 'MemoryTool', 'WebFetchTool', 'WebSearchTool', 'XSearchTool']. "
+        'To use these tools with this model, provide a local fallback via NativeOrLocalTool(native=..., local=...) '
+        "or the `local` parameter of the capability (e.g. WebSearch(local='duckduckgo'), WebFetch(local=True), "
+        'MCP(local=True), ImageGeneration(local=my_func)). '
+        'Some capabilities require an optional install group for the local fallback '
+        '(e.g. `pip install "pydantic-ai-slim[mcp]"` for MCP).'
+    )
 
 
 @pytest.mark.parametrize('strategy', ['bm25', 'regex'])
@@ -5319,6 +5519,25 @@ def test_optional_builtin_dropped_with_empty_corpus():
         ModelRequestParameters(function_tools=[], native_tools=[ToolSearchTool(optional=True)]),
     )
     assert prepared.native_tools == []
+
+
+async def test_named_strategy_builtin_kept_in_agent_request_with_empty_corpus():
+    """A named strategy's `ToolSearchTool` is not optional, so an agent run keeps it in the request even when no
+    deferred tool gives it a corpus."""
+    native_tools_seen: list[list[AbstractNativeTool]] = []
+
+    def model_function(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        native_tools_seen.append(list(info.model_request_parameters.native_tools))
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent = Agent(FunctionModel(model_function), capabilities=[ToolSearch(strategy='bm25')])
+
+    @agent.tool_plain
+    def get_weather(city: str) -> str:  # pragma: no cover
+        return f'Weather in {city}'
+
+    await agent.run('hello')
+    assert native_tools_seen == [[ToolSearchTool(strategy='bm25')]]
 
 
 def test_narrow_type_promotes_builtin_call_to_tool_search() -> None:
@@ -5581,7 +5800,7 @@ async def test_local_tool_search_dispatch_produces_typed_parts() -> None:
     agent = Agent(FunctionModel(model_function), toolsets=[toolset], capabilities=[ToolSearch()])
     result = await agent.run('find a mortgage tool')
 
-    # The framework-promoted call part is typed (via `_narrow_tool_call_parts` post-hook).
+    # The framework-promoted call part is typed (via `_apply_tool_defs_to_call_parts` post-hook).
     search_calls = [
         part
         for part in iter_message_parts(result.all_messages(), ModelResponse, ToolCallPart)
@@ -5711,6 +5930,20 @@ def test_synthesize_local_promotes_base_tool_return_with_tool_kind_in_request() 
     translated = synthesize_local_tool_search_messages(history)
     part = message_part(translated, ToolSearchReturnPart, message_index=1)
     assert part.content == {'discovered_tools': [{'name': 'foo'}]}
+
+
+def test_synthesize_local_leaves_a_failed_tool_search_return_a_base_part() -> None:
+    """A tool-search return that isn't a success keeps its `tool_kind` but its content is an error,
+    so the request-side promotion leaves it a base `ToolReturnPart` unchanged."""
+    failed = ToolReturnPart(
+        tool_name='search_tools', content='search failed', tool_call_id='c1', tool_kind='tool-search', outcome='failed'
+    )
+    history: list[ModelMessage] = [
+        ModelResponse(parts=[ToolCallPart(tool_name='search_tools', args={'queries': ['a']}, tool_call_id='c1')]),
+        ModelRequest(parts=[failed]),
+    ]
+    translated = synthesize_local_tool_search_messages(history)
+    assert translated[1].parts == [failed]
 
 
 async def test_tool_search_toolset_uses_custom_parameter_description() -> None:
@@ -6194,6 +6427,627 @@ def test_prepare_messages_then_clean_history_merges_consecutive_requests() -> No
     assert isinstance(last.parts[1], UserPromptPart)
 
 
+_DISCOVERED_METRICS: ToolSearchReturnContent = {'discovered_tools': [{'name': 'get_metrics'}]}
+# How OpenAI records a server-executed tool search, which carries no `call_id` of its own.
+_OPENAI_SERVER_SEARCH: dict[str, str | None] = {'call_id': None, 'execution': 'server', 'status': 'completed'}
+
+
+def _openai_search_call(call_id: str, *, query: str | None = None) -> NativeToolSearchCallPart:
+    return NativeToolSearchCallPart(
+        provider_name='openai',
+        args={'queries': [query or call_id]},
+        tool_call_id=call_id,
+        id=call_id,
+        provider_details=_OPENAI_SERVER_SEARCH,
+    )
+
+
+def _openai_search_output(tool_call_id: str) -> NativeToolSearchReturnPart:
+    return NativeToolSearchReturnPart(
+        provider_name='openai',
+        content=_DISCOVERED_METRICS,
+        tool_call_id=tool_call_id,
+        provider_details={**_OPENAI_SERVER_SEARCH, 'id': tool_call_id.replace('tsc_', 'tso_')},
+    )
+
+
+def _anthropic_search_call(call_id: str) -> NativeToolSearchCallPart:
+    return NativeToolSearchCallPart(provider_name='anthropic', args={'queries': ['metrics']}, tool_call_id=call_id)
+
+
+def _anthropic_search_return(call_id: str) -> NativeToolSearchReturnPart:
+    return NativeToolSearchReturnPart(provider_name='anthropic', content=_DISCOVERED_METRICS, tool_call_id=call_id)
+
+
+def _tool_exchange(messages: Sequence[ModelMessage]) -> list[tuple[str, str]]:
+    """The tool calls and returns in `messages`, in order, as a kind and a call ID.
+
+    Flat, so it reads the same whether or not an agent run merged the requests.
+    """
+    exchange: list[tuple[str, str]] = []
+    for part in (part for msg in messages for part in msg.parts):
+        if isinstance(part, ToolCallPart):
+            exchange.append(('call', part.tool_call_id))
+        elif isinstance(part, ToolReturnPart):
+            exchange.append((part.outcome, part.tool_call_id))
+    return exchange
+
+
+@dataclass(frozen=True)
+class PairingCase:
+    id: str
+    parts: list[ModelResponsePart]
+    expected: list[tuple[str, str]]
+
+
+PAIRING_CASES = [
+    PairingCase(
+        id='output-ids-interleaved',
+        parts=[
+            _openai_search_call('tsc_1'),
+            _openai_search_output('tso_1'),
+            _openai_search_call('tsc_2'),
+            _openai_search_output('tso_2'),
+        ],
+        expected=snapshot([('call', 'tsc_1'), ('success', 'tsc_1'), ('call', 'tsc_2'), ('success', 'tsc_2')]),
+    ),
+    PairingCase(
+        id='output-ids-after-their-calls',
+        parts=[
+            _openai_search_call('tsc_1'),
+            _openai_search_call('tsc_2'),
+            _openai_search_output('tso_1'),
+            _openai_search_output('tso_2'),
+        ],
+        expected=snapshot([('call', 'tsc_1'), ('call', 'tsc_2'), ('success', 'tsc_1'), ('success', 'tsc_2')]),
+    ),
+    PairingCase(
+        id='more-calls-than-outputs',
+        parts=[
+            _openai_search_call('tsc_1'),
+            _openai_search_output('tso_1'),
+            _openai_search_call('tsc_2'),
+        ],
+        expected=snapshot([('call', 'tsc_1'), ('success', 'tsc_1'), ('call', 'tsc_2')]),
+    ),
+    PairingCase(
+        id='output-id-with-no-call-to-take',
+        parts=[_openai_search_call('tsc_1'), _openai_search_output('tsc_1'), _openai_search_output('tso_2')],
+        expected=snapshot([('call', 'tsc_1'), ('success', 'tsc_1'), ('success', 'tso_2')]),
+    ),
+    PairingCase(
+        id='paired',
+        parts=[
+            _openai_search_call('tsc_1'),
+            _openai_search_output('tsc_1'),
+            _openai_search_call('tsc_2'),
+            _openai_search_output('tsc_2'),
+        ],
+        expected=snapshot([('call', 'tsc_1'), ('success', 'tsc_1'), ('call', 'tsc_2'), ('success', 'tsc_2')]),
+    ),
+]
+
+
+@pytest.mark.parametrize('case', [pytest.param(case, id=case.id) for case in PAIRING_CASES])
+def test_synthesize_messages_pairs_returns_that_name_no_call(case: PairingCase) -> None:
+    """A translated return naming no earlier call takes the ID of the oldest call in its response still unanswered.
+
+    History that OpenAI wrote before https://github.com/pydantic/pydantic-ai/pull/8313 gives each anonymous
+    server search output the output item's ID (`tso_…`), which Anthropic rejects as naming no `tool_use`
+    (https://github.com/pydantic/pydantic-ai/issues/13404). Only that ID-level translation is pinned here; the
+    agent-level tests below show it reaching a request.
+    """
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart(content='show metrics')]),
+        ModelResponse(parts=case.parts, provider_name='openai'),
+    ]
+    assert _tool_exchange(synthesize_local_tool_search_messages(history, pair_returns=True)) == case.expected
+
+
+def test_synthesize_messages_keeps_a_late_result_on_its_call() -> None:
+    """A return naming a call from an earlier response keeps its ID, even when its own response has an unanswered call.
+
+    Anthropic can deliver a search result in the response after its call. Re-pairing the result with the
+    unanswered call next to it would answer the wrong call and leave the first one without a result.
+    """
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart(content='show metrics')]),
+        ModelResponse(
+            parts=[
+                _anthropic_search_call('srvtoolu_1'),
+                ToolCallPart('send_status', {'message': 'searching'}, tool_call_id='toolu_1'),
+            ],
+            provider_name='anthropic',
+        ),
+        ModelRequest(parts=[ToolReturnPart('send_status', 'sent', tool_call_id='toolu_1')]),
+        ModelResponse(
+            parts=[_anthropic_search_call('srvtoolu_2'), _anthropic_search_return('srvtoolu_1')],
+            provider_name='anthropic',
+        ),
+    ]
+    assert _tool_exchange(synthesize_local_tool_search_messages(history, pair_returns=True)) == snapshot(
+        [
+            ('call', 'srvtoolu_1'),
+            ('call', 'toolu_1'),
+            ('success', 'toolu_1'),
+            ('call', 'srvtoolu_2'),
+            ('success', 'srvtoolu_1'),
+        ]
+    )
+
+
+def _send_status(message: str) -> str:
+    """Send a status update to the user."""
+    return 'sent'
+
+
+def _get_metrics() -> str:  # pragma: no cover
+    """Get this quarter's revenue metrics."""
+    return 'Revenue: 1.2M'
+
+
+_METRICS_TOOLSET = FunctionToolset(
+    [Tool(_send_status, name='send_status'), Tool(_get_metrics, name='get_metrics', defer_loading=True)]
+)
+
+# Two OpenAI server searches as history recorded before https://github.com/pydantic/pydantic-ai/pull/8313:
+# each return carries its output item's ID rather than its call's.
+_OPENAI_OUTPUT_ID_HISTORY: list[ModelMessage] = [
+    ModelRequest(parts=[UserPromptPart(content='show metrics')]),
+    ModelResponse(
+        parts=[
+            _openai_search_call('tsc_1'),
+            _openai_search_output('tso_1'),
+            _openai_search_call('tsc_2'),
+            _openai_search_output('tso_2'),
+            TextPart('Here are the metrics.'),
+        ],
+        provider_name='openai',
+    ),
+]
+
+# An Anthropic search run alongside a client tool call, whose result Anthropic would deliver in its next response.
+_ANTHROPIC_UNANSWERED_SEARCH_HISTORY: list[ModelMessage] = [
+    ModelRequest(parts=[UserPromptPart(content='show metrics')]),
+    ModelResponse(
+        parts=[
+            _anthropic_search_call('srvtoolu_1'),
+            ToolCallPart('send_status', {'message': 'searching'}, tool_call_id='toolu_1'),
+        ],
+        provider_name='anthropic',
+    ),
+    ModelRequest(parts=[ToolReturnPart('send_status', 'sent', tool_call_id='toolu_1')]),
+    ModelResponse(parts=[TextPart('Here are the metrics.')], provider_name='anthropic'),
+]
+
+
+@dataclass(frozen=True)
+class TranslatedHistoryCase:
+    id: str
+    history: list[ModelMessage]
+    expected: list[tuple[str, str]]
+    prompt: str | None = 'and for Q3?'
+
+
+TRANSLATED_HISTORY_CASES = [
+    TranslatedHistoryCase(
+        id='openai-output-ids',
+        history=_OPENAI_OUTPUT_ID_HISTORY,
+        expected=snapshot([('call', 'tsc_1'), ('success', 'tsc_1'), ('call', 'tsc_2'), ('success', 'tsc_2')]),
+    ),
+    TranslatedHistoryCase(
+        id='anthropic-unanswered-search',
+        history=_ANTHROPIC_UNANSWERED_SEARCH_HISTORY,
+        expected=snapshot(
+            [('call', 'srvtoolu_1'), ('call', 'toolu_1'), ('success', 'toolu_1'), ('interrupted', 'srvtoolu_1')]
+        ),
+    ),
+    TranslatedHistoryCase(
+        id='anthropic-search-in-flight',
+        history=_ANTHROPIC_UNANSWERED_SEARCH_HISTORY[:2],
+        prompt=None,
+        expected=snapshot(
+            [('call', 'srvtoolu_1'), ('call', 'toolu_1'), ('success', 'toolu_1'), ('interrupted', 'srvtoolu_1')]
+        ),
+    ),
+    TranslatedHistoryCase(
+        id='openai-paired',
+        history=[
+            ModelRequest(parts=[UserPromptPart(content='show metrics')]),
+            ModelResponse(
+                parts=[
+                    _openai_search_call('tsc_1'),
+                    _openai_search_output('tsc_1'),
+                    _openai_search_call('tsc_2'),
+                    _openai_search_output('tsc_2'),
+                    TextPart('Here are the metrics.'),
+                ],
+                provider_name='openai',
+            ),
+        ],
+        expected=snapshot([('call', 'tsc_1'), ('success', 'tsc_1'), ('call', 'tsc_2'), ('success', 'tsc_2')]),
+    ),
+    TranslatedHistoryCase(
+        id='anthropic-late-result',
+        history=[
+            *_ANTHROPIC_UNANSWERED_SEARCH_HISTORY[:3],
+            ModelResponse(
+                parts=[_anthropic_search_return('srvtoolu_1'), TextPart('Here are the metrics.')],
+                provider_name='anthropic',
+            ),
+        ],
+        expected=snapshot(
+            [('call', 'srvtoolu_1'), ('call', 'toolu_1'), ('success', 'toolu_1'), ('success', 'srvtoolu_1')]
+        ),
+    ),
+]
+
+
+# What the OpenAI provider and the Claude API's own Anthropic client set, given to a `FunctionModel`.
+_REJECTS_UNPAIRED_TOOL_CALLS: ModelProfile = {'rejects_unpaired_tool_calls': True}
+
+
+@pytest.mark.parametrize('fallback', [False, True], ids=['agent', 'fallback'])
+@pytest.mark.parametrize('case', [pytest.param(case, id=case.id) for case in TRANSLATED_HISTORY_CASES])
+async def test_translated_tool_search_history_pairs_every_call(case: TranslatedHistoryCase, fallback: bool) -> None:
+    """Another provider's tool-search history reaches the model with every call answered, through any agent.
+
+    `FallbackModel` sends each model the messages that model prepared, without the repair an agent run
+    makes after preparing them, so an unpaired translated call or return reached the provider there and
+    failed the request (https://github.com/pydantic/pydantic-ai/issues/13404). Each case has the same
+    expectation with and without `FallbackModel`. A call whose result never arrived gets an interrupted
+    return after the request's other returns, where an agent run's repair already put it, so the request
+    an agent run sends is unchanged; already-paired histories are unchanged on both paths. `FunctionModel`
+    receives the prepared messages directly, which a recorded request wouldn't show.
+    """
+    received: list[ModelMessage] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        received[:] = messages
+        return ModelResponse(parts=[TextPart('done')])
+
+    function_model = FunctionModel(respond, profile=_REJECTS_UNPAIRED_TOOL_CALLS)
+    agent = Agent(FallbackModel(function_model) if fallback else function_model, toolsets=[_METRICS_TOOLSET])
+
+    await agent.run(case.prompt, message_history=case.history)
+
+    assert _tool_exchange(received) == case.expected
+
+
+@dataclass(frozen=True)
+class AcceptedHistoryCase:
+    id: str
+    history: list[ModelMessage]
+    fallback: bool
+    expected: list[tuple[str, str]]
+
+
+ACCEPTED_HISTORY_CASES = [
+    AcceptedHistoryCase(
+        id='openai-output-ids-agent',
+        history=_OPENAI_OUTPUT_ID_HISTORY,
+        fallback=False,
+        expected=snapshot([('call', 'tsc_1'), ('interrupted', 'tsc_1'), ('call', 'tsc_2'), ('interrupted', 'tsc_2')]),
+    ),
+    AcceptedHistoryCase(
+        id='openai-output-ids-fallback',
+        history=_OPENAI_OUTPUT_ID_HISTORY,
+        fallback=True,
+        expected=snapshot([('call', 'tsc_1'), ('success', 'tso_1'), ('call', 'tsc_2'), ('success', 'tso_2')]),
+    ),
+    AcceptedHistoryCase(
+        id='anthropic-unanswered-search-agent',
+        history=_ANTHROPIC_UNANSWERED_SEARCH_HISTORY,
+        fallback=False,
+        expected=snapshot(
+            [('call', 'srvtoolu_1'), ('call', 'toolu_1'), ('success', 'toolu_1'), ('interrupted', 'srvtoolu_1')]
+        ),
+    ),
+    AcceptedHistoryCase(
+        id='anthropic-unanswered-search-fallback',
+        history=_ANTHROPIC_UNANSWERED_SEARCH_HISTORY,
+        fallback=True,
+        expected=snapshot([('call', 'srvtoolu_1'), ('call', 'toolu_1'), ('success', 'toolu_1')]),
+    ),
+]
+
+
+@pytest.mark.parametrize('case', [pytest.param(case, id=case.id) for case in ACCEPTED_HISTORY_CASES])
+async def test_translated_tool_search_history_is_sent_as_translated_where_the_api_accepts_it(
+    case: AcceptedHistoryCase,
+) -> None:
+    """A model whose API takes an unpaired tool call or result gets the translated history as before.
+
+    Gemini, for one, accepted both shapes of https://github.com/pydantic/pydantic-ai/issues/13404, so its requests
+    stay as they were: under `FallbackModel` the returns keep their IDs and the call stays unanswered, and a plain
+    agent run still applies its own repair to the prepared messages.
+    """
+    received: list[ModelMessage] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        received[:] = messages
+        return ModelResponse(parts=[TextPart('done')])
+
+    function_model = FunctionModel(respond)
+    agent = Agent(FallbackModel(function_model) if case.fallback else function_model, toolsets=[_METRICS_TOOLSET])
+
+    await agent.run('and for Q3?', message_history=case.history)
+
+    assert _tool_exchange(received) == case.expected
+
+
+def test_prepare_messages_answers_only_translated_calls_before_the_frontier() -> None:
+    """Only translated calls get an interrupted return, and a trailing response is left for a resumed run to continue.
+
+    An agent run repairs every other unanswered call before `prepare_messages`, and resumes a suspended
+    response without repairing it, so neither shape reaches the model through a run started here.
+    """
+    model = FunctionModel(lambda messages, info: ModelResponse(parts=[]), profile=_REJECTS_UNPAIRED_TOOL_CALLS)
+    local_call = ToolSearchCallPart(args={'queries': ['metrics']}, tool_call_id='local_1')
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart(content='show metrics')]),
+        ModelResponse(parts=[_anthropic_search_call('srvtoolu_1'), local_call], provider_name='anthropic'),
+        ModelRequest(parts=[UserPromptPart(content='and for Q3?')]),
+        ModelResponse(parts=[_anthropic_search_call('srvtoolu_2')], provider_name='anthropic'),
+    ]
+    assert _tool_exchange(model.prepare_messages(history)) == snapshot(
+        [('call', 'srvtoolu_1'), ('call', 'local_1'), ('interrupted', 'srvtoolu_1'), ('call', 'srvtoolu_2')]
+    )
+
+
+_GATEWAY_BASE_URL = 'https://gateway.example.com/proxy'
+
+
+@pytest.mark.skipif(not anthropic_available(), reason='anthropic not installed')
+@pytest.mark.skipif(not openai_available(), reason='openai not installed')
+@pytest.mark.parametrize(
+    'build,rejects',
+    [
+        pytest.param(lambda: OpenAIResponsesModel('gpt-5.4', provider=OpenAIProvider(api_key='x')), True, id='openai'),
+        pytest.param(lambda: OpenAIChatModel('gpt-5.4', provider=OpenAIProvider(api_key='x')), True, id='openai-chat'),
+        pytest.param(
+            lambda: AnthropicModel('claude-sonnet-5-5', provider=AnthropicProvider(api_key='x')), True, id='anthropic'
+        ),
+        pytest.param(
+            lambda: OpenAIResponsesModel(
+                'gpt-5.4', provider=gateway_provider('openai', api_key='x', base_url=_GATEWAY_BASE_URL)
+            ),
+            True,
+            id='gateway-openai',
+        ),
+        pytest.param(
+            lambda: AnthropicModel(
+                'claude-sonnet-5-5', provider=gateway_provider('anthropic', api_key='x', base_url=_GATEWAY_BASE_URL)
+            ),
+            True,
+            id='gateway-anthropic',
+        ),
+        pytest.param(
+            lambda: AnthropicModel(
+                'claude-sonnet-5-5',
+                provider=AnthropicProvider(anthropic_client=AsyncAnthropicBedrock(api_key='x', aws_region='us-east-1')),
+            ),
+            False,
+            id='bedrock',
+        ),
+        pytest.param(
+            lambda: AnthropicModel(
+                'claude-sonnet-5-5',
+                provider=AnthropicProvider(
+                    anthropic_client=AsyncAnthropicBedrockMantle(api_key='x', aws_region='us-east-1')
+                ),
+            ),
+            False,
+            id='mantle',
+        ),
+        pytest.param(
+            lambda: AnthropicModel(
+                'claude-sonnet-5-5',
+                provider=AnthropicProvider(
+                    anthropic_client=AsyncAnthropicVertex(project_id='p', region='us-east5', access_token='x')
+                ),
+            ),
+            False,
+            id='vertex',
+        ),
+        pytest.param(
+            lambda: AnthropicModel(
+                'claude-sonnet-5-5',
+                provider=AnthropicProvider(
+                    anthropic_client=AsyncAnthropicFoundry(api_key='x', base_url='https://example.com/anthropic')
+                ),
+            ),
+            False,
+            id='foundry',
+        ),
+        pytest.param(
+            lambda: OpenAIChatModel('llama3.2', provider=OllamaProvider(base_url='http://localhost:11434/v1')),
+            False,
+            id='ollama',
+        ),
+        pytest.param(
+            lambda: OpenAIChatModel(
+                'llama3.2',
+                provider=OllamaProvider(base_url='http://localhost:11434/v1'),
+                profile=_REJECTS_UNPAIRED_TOOL_CALLS,
+            ),
+            True,
+            id='ollama-profile-on',
+        ),
+    ],
+)
+def test_rejects_unpaired_tool_calls_by_endpoint(build: Callable[[], Model], rejects: bool) -> None:
+    """`rejects_unpaired_tool_calls` is on only for the endpoints where an unpaired tool call fails the request.
+
+    First-party OpenAI and the Claude API's own client, directly or through the Pydantic AI Gateway, failed the
+    histories of https://github.com/pydantic/pydantic-ai/issues/13404. Other endpoints, unverified, keep the
+    history as translated unless the user's `profile=` opts in. Checked on the resolved profile: the tests above
+    pin what each value sends.
+    """
+    assert build().profile.get('rejects_unpaired_tool_calls', False) is rejects
+
+
+@pytest.mark.skipif(not anthropic_available(), reason='anthropic not installed')
+def test_rejects_unpaired_tool_calls_provider_profile_wins() -> None:
+    """A provider's own `model_profile()` value wins over the default `AnthropicModel` sets by client class."""
+
+    class AcceptsUnpairedProvider(AnthropicProvider):
+        @staticmethod
+        def model_profile(model_name: str) -> ModelProfile | None:
+            return {'rejects_unpaired_tool_calls': False}
+
+    model = AnthropicModel('claude-sonnet-5-5', provider=AcceptsUnpairedProvider(api_key='x'))
+    assert model.profile.get('rejects_unpaired_tool_calls') is False
+
+
+# `_OPENAI_OUTPUT_ID_HISTORY` as a conversation a user could have had. Anthropic's content filter refused a live
+# request with the placeholder queries and a canned reply (`reasoning_extraction`).
+_LIVE_OPENAI_OUTPUT_ID_HISTORY: list[ModelMessage] = [
+    ModelRequest(parts=[UserPromptPart(content='Which tool can report our revenue numbers?')]),
+    ModelResponse(
+        parts=[
+            _openai_search_call('tsc_1', query='revenue report'),
+            _openai_search_output('tso_1'),
+            _openai_search_call('tsc_2', query='quarterly metrics'),
+            _openai_search_output('tso_2'),
+            TextPart("`get_metrics` reports this quarter's revenue metrics."),
+        ],
+        provider_name='openai',
+    ),
+]
+
+
+@pytest.mark.vcr
+@pytest.mark.skipif(not anthropic_available(), reason='anthropic not installed')
+async def test_live_fallback_sends_openai_output_ids_to_anthropic_paired(
+    allow_model_requests: None, anthropic_api_key: str, request_capture: RequestCapture
+) -> None:
+    """Anthropic accepts old OpenAI search history under `FallbackModel`, with each result on its call.
+
+    Anthropic rejected the translated `tool_result` blocks, which named the output items `tso_1` and
+    `tso_2` rather than a `tool_use` (https://github.com/pydantic/pydantic-ai/issues/13404). The cassette
+    matches a request without its body, so the blocks the request carries are pinned from the wire.
+    """
+    provider = AnthropicProvider(api_key=anthropic_api_key, http_client=request_capture.client)
+    agent = Agent(FallbackModel(AnthropicModel('claude-sonnet-5-5', provider=provider)), toolsets=[_METRICS_TOOLSET])
+
+    result = await agent.run("Thanks, that's all I needed.", message_history=_LIVE_OPENAI_OUTPUT_ID_HISTORY)
+
+    body = request_capture.body('/v1/messages')
+    assert {kind: content_blocks(body, kind) for kind in ('tool_use', 'tool_result')} == snapshot(
+        {
+            'tool_use': [
+                {'id': 'tsc_1', 'type': 'tool_use', 'name': 'search_tools', 'input': {'queries': ['revenue report']}},
+                {
+                    'id': 'tsc_2',
+                    'type': 'tool_use',
+                    'name': 'search_tools',
+                    'input': {'queries': ['quarterly metrics']},
+                },
+            ],
+            'tool_result': [
+                {
+                    'tool_use_id': 'tsc_1',
+                    'type': 'tool_result',
+                    'content': [{'tool_name': 'get_metrics', 'type': 'tool_reference'}],
+                    'is_error': False,
+                },
+                {
+                    'tool_use_id': 'tsc_2',
+                    'type': 'tool_result',
+                    'content': [{'tool_name': 'get_metrics', 'type': 'tool_reference'}],
+                    'is_error': False,
+                },
+            ],
+        }
+    )
+    assert result.output == snapshot("You're welcome! If you want the numbers, I can pull them with `get_metrics`.")
+
+
+def _wire_tool_exchange(body: dict[str, JsonValue]) -> list[tuple[str, str]]:
+    """The tool calls and results an OpenAI Responses or Chat Completions request carries, as wire type and call ID."""
+    items = body.get('input', body.get('messages'))
+    assert isinstance(items, list)
+    exchange: list[tuple[str, str]] = []
+    for item in items:
+        assert isinstance(item, dict)
+        if isinstance(call_id := item.get('call_id'), str):
+            exchange.append((str(item['type']), call_id))
+        elif isinstance(tool_call_id := item.get('tool_call_id'), str):
+            exchange.append(('tool', tool_call_id))
+        elif isinstance(tool_calls := item.get('tool_calls'), list):
+            for tool_call in tool_calls:
+                assert isinstance(tool_call, dict)
+                exchange.append(('tool_call', str(tool_call['id'])))
+    return exchange
+
+
+@dataclass(frozen=True)
+class LiveFallbackCase:
+    id: str
+    api: Literal['responses', 'chat']
+    history: list[ModelMessage]
+    expected: list[tuple[str, str]]
+
+
+LIVE_FALLBACK_CASES = [
+    LiveFallbackCase(
+        id='responses-anthropic-unanswered-search',
+        api='responses',
+        history=_ANTHROPIC_UNANSWERED_SEARCH_HISTORY,
+        expected=snapshot(
+            [
+                ('tool_search_call', 'srvtoolu_1'),
+                ('function_call', 'toolu_1'),
+                ('function_call_output', 'toolu_1'),
+                ('function_call_output', 'srvtoolu_1'),
+            ]
+        ),
+    ),
+    LiveFallbackCase(
+        id='chat-anthropic-unanswered-search',
+        api='chat',
+        history=_ANTHROPIC_UNANSWERED_SEARCH_HISTORY,
+        expected=snapshot(
+            [('tool_call', 'srvtoolu_1'), ('tool_call', 'toolu_1'), ('tool', 'toolu_1'), ('tool', 'srvtoolu_1')]
+        ),
+    ),
+    LiveFallbackCase(
+        id='chat-openai-output-ids',
+        api='chat',
+        history=_OPENAI_OUTPUT_ID_HISTORY,
+        expected=snapshot([('tool_call', 'tsc_1'), ('tool', 'tsc_1'), ('tool_call', 'tsc_2'), ('tool', 'tsc_2')]),
+    ),
+]
+
+
+@pytest.mark.vcr
+@pytest.mark.skipif(not openai_available(), reason='openai not installed')
+@pytest.mark.parametrize('case', [pytest.param(case, id=case.id) for case in LIVE_FALLBACK_CASES])
+async def test_live_fallback_sends_unpaired_tool_search_history_to_openai(
+    allow_model_requests: None, openai_api_key: str, request_capture: RequestCapture, case: LiveFallbackCase
+) -> None:
+    """OpenAI accepts another provider's unpaired tool-search history under `FallbackModel`.
+
+    Each case failed with a 400 before: Responses with `No tool output found for tool search call`, Chat
+    Completions because a tool call had no tool message or a tool message named no call
+    (https://github.com/pydantic/pydantic-ai/issues/13404). The cassette matches a request without its
+    body, so the request each case sends is pinned from the wire.
+    """
+    provider = OpenAIProvider(api_key=openai_api_key, http_client=request_capture.client)
+    model = (
+        OpenAIResponsesModel('gpt-5.4', provider=provider)
+        if case.api == 'responses'
+        else OpenAIChatModel('gpt-5.4', provider=provider)
+    )
+    agent = Agent(FallbackModel(model), toolsets=[_METRICS_TOOLSET])
+
+    result = await agent.run('Reply with just OK.', message_history=case.history)
+
+    assert result.output == snapshot('OK')
+    assert _wire_tool_exchange(request_capture.body()) == case.expected
+
+
 def test_narrow_type_local_return_passthrough_when_already_narrowed() -> None:
     """Narrowing an already-typed `ToolSearchReturnPart` returns the input instance."""
     part = ToolSearchReturnPart(content={'discovered_tools': []}, tool_call_id='c1')
@@ -6297,10 +7151,8 @@ def test_discriminator_unknown_tool_kind_falls_through_to_part_kind() -> None:
     doesn't contain `(part_kind, 'unknown-kind')`, so the discriminator returns the bare
     `part_kind` rather than a typed-subclass tag.
 
-    Calls the discriminator directly because constructing a valid ModelMessage with
-    `tool_kind='unknown-kind'` would fail Pydantic's `ToolPartKind` Literal validation
-    upstream — the registry-miss branch is internal logic, not a deserialization path
-    that any well-formed input would take.
+    Calls the discriminator directly; the deserialization path for unregistered kinds is
+    covered in `tests/test_typed_tool_parts.py`.
     """
 
     return_raw = {
@@ -6422,9 +7274,7 @@ def test_anthropic_custom_replay_blocks_returns_message_on_empty_discovered() ->
         content={'discovered_tools': [], 'message': 'No matches; try other keywords.'},
         tool_call_id='c1',
     )
-    refs, message = _build_custom_tool_search_replay_blocks(
-        empty, deferred_tools_active=True, declared_tool_names=set()
-    )
+    refs, message = build_custom_tool_search_replay_blocks(empty, deferred_tools_active=True, declared_tool_names=set())
     assert refs == []
     assert message == 'No matches; try other keywords.'
 
@@ -6440,7 +7290,7 @@ def test_anthropic_custom_replay_blocks_skips_non_typed_returns() -> None:
         content={'discovered_tools': [{'name': 'foo'}]},
         tool_call_id='c1',
     )
-    refs, message = _build_custom_tool_search_replay_blocks(
+    refs, message = build_custom_tool_search_replay_blocks(
         base_part, deferred_tools_active=True, declared_tool_names={'foo'}
     )
     assert refs is None and message is None
@@ -6461,7 +7311,7 @@ def test_anthropic_replay_filters_stale_tool_references() -> None:
     content: ToolSearchReturnContent = {'discovered_tools': discovered}
 
     custom_part = ToolSearchReturnPart(content=content, tool_call_id='c1')
-    refs, _ = _build_custom_tool_search_replay_blocks(
+    refs, _ = build_custom_tool_search_replay_blocks(
         custom_part, deferred_tools_active=True, declared_tool_names={'still_here'}
     )
     assert refs == [{'tool_name': 'still_here', 'type': 'tool_reference'}]
@@ -6471,7 +7321,7 @@ def test_anthropic_replay_filters_stale_tool_references() -> None:
         tool_call_id='srv_ok',
         content=content,
     )
-    block = _build_tool_search_replay_block(native_part, 'srv_ok', declared_tool_names={'still_here'})
+    block = build_tool_search_replay_block(native_part, 'srv_ok', declared_tool_names={'still_here'})
     assert block == {
         'tool_use_id': 'srv_ok',
         'type': 'tool_search_tool_result',
@@ -6493,7 +7343,7 @@ def test_anthropic_finalize_streamed_tool_search_call_part_with_canonical_dict_a
         provider_name='anthropic',
         provider_details={'strategy': 'bm25'},
     )
-    result = _finalize_streamed_tool_search_call_part(part)
+    result = finalize_streamed_tool_search_call_part(part)
     assert result.args == {'queries': ['mortgage']}
 
 
@@ -6502,7 +7352,7 @@ def test_anthropic_finalize_streamed_tool_search_call_part_with_none_args() -> N
     pytest.importorskip('anthropic')
 
     part = NativeToolSearchCallPart(args=None, tool_call_id='c1', provider_name='anthropic')
-    result = _finalize_streamed_tool_search_call_part(part)
+    result = finalize_streamed_tool_search_call_part(part)
     assert isinstance(result.args, dict) and 'queries' in result.args
 
 
@@ -6614,7 +7464,7 @@ def test_openai_normalize_tool_search_args_empty_dict_returns_empty_queries() ->
     to `{'queries': []}` — that's "not yet populated", not "unrecognized"."""
     pytest.importorskip('openai')
 
-    assert _normalize_tool_search_args({}) == {'queries': []}
+    assert normalize_tool_search_args({}) == {'queries': []}
 
 
 def test_openai_normalize_tool_search_args_raises_on_unrecognized_shape() -> None:
@@ -6626,15 +7476,15 @@ def test_openai_normalize_tool_search_args_raises_on_unrecognized_shape() -> Non
     # Non-dict input shouldn't happen given the SDK types arguments as a dict, but if it
     # ever does we want a loud failure rather than a silent fallback.
     with pytest.raises(UnexpectedModelBehavior, match='Unrecognized tool_search arguments shape'):
-        _normalize_tool_search_args(None)
+        normalize_tool_search_args(None)
     with pytest.raises(UnexpectedModelBehavior, match='Unrecognized tool_search arguments shape'):
-        _normalize_tool_search_args('')
+        normalize_tool_search_args('')
     # Dict missing both recognized keys.
     with pytest.raises(UnexpectedModelBehavior, match='Unrecognized tool_search arguments shape'):
-        _normalize_tool_search_args({'something_else': 'x'})
+        normalize_tool_search_args({'something_else': 'x'})
     # Dict with `paths` present but of a non-list type.
     with pytest.raises(UnexpectedModelBehavior, match='Unrecognized tool_search arguments shape'):
-        _normalize_tool_search_args({'paths': 'not a list'})
+        normalize_tool_search_args({'paths': 'not a list'})
 
 
 # --- Cross-provider local→native promotion ---
@@ -7142,17 +7992,17 @@ async def test_openai_promotes_mixed_native_and_local_history_a_b_c_chain() -> N
     )
 
 
-def test_keywords_search_fn_returns_empty_for_no_tokens() -> None:
+def test_keywords_search_returns_empty_for_no_tokens() -> None:
     """The shared keyword algorithm returns `[]` when the queries tokenize to nothing
     (whitespace / punctuation only), instead of raising. Callers (`_run_search_fn`
     in the toolset) translate that into the empty-discoveries `_empty_return` shape.
     """
 
     ctx = _build_run_context(None)
-    assert keywords_search_fn(ctx, ['   '], []) == []
+    assert keywords_search(ctx, ['   '], []) == []
     # Punctuation-only queries also produce no tokens — `_SEARCH_TOKEN_RE` matches
-    # `[a-z0-9]+` only.
-    assert keywords_search_fn(ctx, ['!!!'], []) == []
+    # Unicode word characters but not punctuation.
+    assert keywords_search(ctx, ['!!!'], []) == []
 
 
 async def test_tool_search_strategy_keywords_runs_keyword_algorithm_via_search_fn() -> None:
@@ -7458,7 +8308,7 @@ def test_tool_search_namespace_synthesis_returns_tool_name_for_revealed_tool(too
         revealed_tool_names={'lookup_refund_policy'},
     )
     params = replace(params, tool_visibility={tool_def.name: 'via_history'})
-    assert _tool_search_namespace_for_synthesis('lookup_refund_policy', params) == 'lookup_refund_policy'
+    assert tool_search_namespace_for_synthesis('lookup_refund_policy', params) == 'lookup_refund_policy'
 
 
 def test_tool_search_namespace_synthesis_returns_none_for_unrelated_function_tool() -> None:
@@ -7468,7 +8318,7 @@ def test_tool_search_namespace_synthesis_returns_none_for_unrelated_function_too
 
     regular_tool = ToolDefinition(name='get_weather', parameters_json_schema={'type': 'object', 'properties': {}})
     params = ModelRequestParameters(function_tools=[regular_tool])
-    assert _tool_search_namespace_for_synthesis('get_weather', params) is None
+    assert tool_search_namespace_for_synthesis('get_weather', params) is None
 
 
 def test_tool_availability_delta_accumulates_onto_earlier_search_returns():
@@ -7626,8 +8476,10 @@ async def _call_capability_tool_directly(
         return 'refunded'  # pragma: no cover
 
     def model_fn(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
-        for part in iter_message_parts(messages, ModelRequest, RetryPromptPart):
-            refusals.append(part.content if isinstance(part.content, str) else str(part.content))
+        for part in iter_message_parts(messages, ModelRequest, ToolReturnPart):
+            if part.outcome != 'retried':
+                continue
+            refusals.append(str(part.content))
             return ModelResponse(parts=[TextPart('done')])
         return ModelResponse(parts=[ToolCallPart(tool_name='issue_refund', args={})])
 
@@ -7744,8 +8596,10 @@ async def test_pre_compaction_tool_is_refused_until_rediscovered() -> None:
     refusals: list[str] = []
 
     def model_fn(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
-        for part in iter_message_parts(messages, ModelRequest, RetryPromptPart):
-            refusals.append(part.content if isinstance(part.content, str) else str(part.content))
+        for part in iter_message_parts(messages, ModelRequest, ToolReturnPart):
+            if part.outcome != 'retried':
+                continue
+            refusals.append(str(part.content))
             return ModelResponse(parts=[TextPart('done')])
         return ModelResponse(parts=[ToolCallPart(tool_name='issue_refund', args={})])
 
@@ -7756,6 +8610,50 @@ async def test_pre_compaction_tool_is_refused_until_rediscovered() -> None:
 
     assert executed == []
     assert refusals and 'search for it first' in refusals[0]
+
+
+async def test_a_summary_beside_a_search_result_keeps_the_discovery_through_normalization() -> None:
+    """Normalizing history merges the summary's request with the next and hoists the search result ahead of
+    the summary, as providers require. The window opens at the request turn, so that reordering leaves the
+    discovery, and the deferred tool stays advertised and callable."""
+    toolset = FunctionToolset()
+    executed: list[str] = []
+
+    @toolset.tool_plain(defer_loading=True)
+    def issue_refund() -> str:
+        executed.append('issue_refund')
+        return 'refunded'
+
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart(content='discover tools')]),
+        ModelResponse(parts=[ToolCallPart(tool_name='search_tools', args={'queries': ['refund']}, tool_call_id='s1')]),
+        ModelRequest(
+            parts=[
+                CompactionPart(content='Summary: the user wants a refund.'),
+                ToolSearchReturnPart(content={'discovered_tools': [{'name': 'issue_refund'}]}, tool_call_id='s1'),
+            ]
+        ),
+        ModelRequest(parts=[UserPromptPart(content='refund now')]),
+    ]
+    normalized = _clean_message_history(history)
+    assert [type(part) for part in normalized[-1].parts] == [ToolSearchReturnPart, CompactionPart, UserPromptPart]
+    assert parse_discovered_tools(normalized) == parse_discovered_tools(history) == {'issue_refund'}
+
+    advertised: list[list[str]] = []
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        advertised.append([tool.name for tool in info.function_tools])
+        if executed:
+            return ModelResponse(parts=[TextPart('done')])
+        return ModelResponse(parts=[ToolCallPart(tool_name='issue_refund', args={})])
+
+    agent: Agent[None, str] = Agent(
+        NoNativeToolSearchModel(model_fn), toolsets=[toolset], capabilities=[ToolSearch()], deps_type=type(None)
+    )
+    await agent.run(message_history=history)
+
+    assert 'issue_refund' in advertised[0]
+    assert executed == ['issue_refund']
 
 
 async def test_delta_in_history_does_not_reveal_a_capability_tool_without_a_load(allow_model_requests: None):
@@ -7798,7 +8696,8 @@ def test_tool_availability_delta_falls_back_to_a_system_instruction():
 
     The part is replaced where it stands, so the message count doesn't change — which is the point:
     the fabricated `search_tools` call this replaced had to be spliced in as a separate
-    `ModelResponse` ahead of the rebuilt request.
+    `ModelResponse` ahead of the rebuilt request. `TestModel` takes no mid-conversation system
+    message, so the announcement arrives `<system>`-wrapped; it is never the standing prompt (#7899).
     """
     model = TestModel()
     tool = ToolDefinition(name='new_tool', parameters_json_schema={'type': 'object'}, defer_loading=True)
@@ -7811,8 +8710,8 @@ def test_tool_availability_delta_falls_back_to_a_system_instruction():
     request = prepared[0]
     assert isinstance(request, ModelRequest)
     [part] = request.parts
-    assert isinstance(part, SystemPromptPart)
-    assert part.content == snapshot('The following tool(s) are now available: `new_tool`')
+    assert isinstance(part, UserPromptPart)
+    assert part.content == snapshot('<system>The following tool(s) are now available: `new_tool`</system>')
 
 
 def test_tool_availability_delta_does_not_announce_unknown_tool():
@@ -7886,7 +8785,7 @@ def test_tool_availability_delta_keeps_its_place_among_other_parts():
     )
     announcement = request.parts[1]
     assert isinstance(announcement, UserPromptPart)
-    assert announcement.content == '<system>The following tool(s) are now available: `new_tool`</system>'
+    assert announcement.content == ('<system>The following tool(s) are now available: `new_tool`</system>')
 
 
 def test_tool_availability_delta_adding_nothing_leaves_no_empty_request():
@@ -8093,3 +8992,472 @@ def test_tool_availability_delta_synthesis_deconflicts_duplicate_client_ids():
         if isinstance(part, ToolSearchCallPart)
     ]
     assert len(call_ids) == len(set(call_ids)) == 2
+
+
+async def _keyword_search_results(
+    corpora: Sequence[Sequence[tuple[str, str | None]]], queries: Sequence[Sequence[str]], *, max_results: int = 10
+) -> list[ToolSearchReturnContent]:
+    """Run sequential local keyword searches, serving `corpora[i]` to the `i`-th search."""
+
+    async def lookup() -> str:  # pragma: no cover
+        return 'unused'
+
+    shared_schema = Tool(lookup).function_schema
+
+    def completed(messages: Sequence[ModelMessage]) -> list[ToolSearchReturnPart]:
+        return [
+            part
+            for message in messages
+            if isinstance(message, ModelRequest)
+            for part in message.parts
+            if isinstance(part, ToolSearchReturnPart)
+        ]
+
+    async def catalog(ctx: RunContext[None]) -> FunctionToolset[None]:
+        corpus = corpora[min(len(completed(ctx.messages)), len(corpora) - 1)]
+        return FunctionToolset(
+            tools=[
+                Tool(lookup, name=name, description=description, defer_loading=True, function_schema=shared_schema)
+                for name, description in corpus
+            ]
+        )
+
+    async def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        done = len(completed(messages))
+        if done < len(queries):
+            return ModelResponse(
+                parts=[ToolCallPart('search_tools', {'queries': queries[done]}, tool_call_id=f's{done}')]
+            )
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent = Agent(
+        FunctionModel(respond, profile=ModelProfile(supported_native_tools=frozenset())),
+        deps_type=type(None),
+        toolsets=[catalog],
+        capabilities=[ToolSearch(max_results=max_results)],
+    )
+    result = await agent.run('search')
+    return [part.content for part in completed(result.all_messages())]
+
+
+@pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
+@pytest.mark.parametrize(
+    'second,expected',
+    [
+        pytest.param([('one', 'beta'), ('two', 'alpha')], 'two', id='description'),
+        pytest.param([('alpha_two', None), ('one', 'beta')], 'alpha_two', id='name'),
+        pytest.param([('two', 'alpha')], 'two', id='membership'),
+    ],
+)
+async def test_keyword_search_sees_corpus_changes_within_a_run(
+    second: list[tuple[str, str | None]], expected: str
+) -> None:
+    """A corpus that changes between searches in one run is searched as it is at each call."""
+    first = [('one', 'alpha'), ('two', 'beta')]
+    results = await _keyword_search_results([first, second], [['alpha'], ['alpha']])
+    assert results == [{'discovered_tools': [{'name': 'one'}]}, {'discovered_tools': [{'name': expected}]}]
+
+
+@pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
+async def test_keyword_search_ties_follow_current_corpus_order() -> None:
+    first = [('a', 'alpha'), ('b', 'alpha'), ('c', 'alpha')]
+    results = await _keyword_search_results([first, first[::-1]], [['alpha'], ['alpha']], max_results=1)
+    assert results == [{'discovered_tools': [{'name': 'a'}]}, {'discovered_tools': [{'name': 'c'}]}]
+
+
+@pytest.mark.parametrize('max_results,expected', [(-1, ['z', 'b']), (0, []), (2, ['z', 'b']), (10, ['z', 'b', 'a'])])
+async def test_keyword_search_max_results_slicing(max_results: int, expected: list[str]) -> None:
+    corpus = [('z', 'alpha beta'), ('a', 'alpha'), ('b', 'alpha beta'), ('k', 'unmatched')]
+    results = await _keyword_search_results([corpus], [['alpha', 'beta']], max_results=max_results)
+    assert results == [{'discovered_tools': [{'name': name} for name in expected]}]
+
+
+_KeywordSearchPath = Literal['toolset', 'keywords_search']
+_KEYWORD_SEARCH_PATHS: list[_KeywordSearchPath] = ['toolset', 'keywords_search']
+
+
+async def _keyword_matches(
+    path: _KeywordSearchPath, corpus: Sequence[tuple[str, str | None]], queries: Sequence[str]
+) -> list[str]:
+    """Names one local keyword search finds, through the agent's `search_tools` or through `keywords_search`."""
+    if path == 'keywords_search':
+        tool_defs = [ToolDefinition(name=name, description=description) for name, description in corpus]
+        return keywords_search(_build_run_context(None), queries, tool_defs)
+    [result] = await _keyword_search_results([corpus], [queries])
+    return [match['name'] for match in result['discovered_tools']]
+
+
+_FORECAST_RU = ('forecast', 'Получить прогноз погоды для города.')
+_METEO_CORPUS: list[tuple[str, str | None]] = [('meteo', 'La météo du jour.'), ('pogoda', 'Получить прогноз погоды.')]
+
+
+@pytest.mark.parametrize('path', _KEYWORD_SEARCH_PATHS)
+@pytest.mark.parametrize(
+    'corpus,query,expected',
+    [
+        pytest.param([_FORECAST_RU], 'прогноз погоды', ['forecast'], id='cyrillic'),
+        pytest.param([_FORECAST_RU], 'ПРОГНОЗ', ['forecast'], id='cyrillic-uppercase'),
+        pytest.param(
+            [('forecast', 'Λήψη πρόγνωσης καιρού για μια πόλη.')], 'πρόγνωση καιρού', ['forecast'], id='greek'
+        ),
+        pytest.param([('forecast', 'احصل على حالة الطقس في المدينة.')], 'الطقس', ['forecast'], id='arabic'),
+        pytest.param([('forecast', 'मौसम का पूर्वानुमान')], 'मौसम', ['forecast'], id='hindi'),
+        pytest.param(_METEO_CORPUS, 'météo', ['meteo'], id='accented-latin'),
+        pytest.param(_METEO_CORPUS, 'été', [], id='accented-latin-no-letter-match'),
+        pytest.param([('address', 'Straße und Hausnummer')], 'strasse', ['address'], id='casefold'),
+        pytest.param(
+            [('english_forecast', 'Get weather information'), ('chinese_forecast', '天气预报')],
+            'weather 天气预报',
+            ['english_forecast', 'chinese_forecast'],
+            id='mixed-english-chinese',
+        ),
+        pytest.param(
+            [('forecast', '天气预报1'), ('unrelated', 'Return schema version 1')],
+            '天气预报1',
+            ['forecast', 'unrelated'],
+            id='chinese-with-digit',
+        ),
+    ],
+)
+async def test_keyword_search_matches_non_ascii_words(
+    path: _KeywordSearchPath, corpus: list[tuple[str, str | None]], query: str, expected: list[str]
+) -> None:
+    """A non-ASCII query finds the tools whose text holds its words, and never spends a retry.
+
+    `hindi` matches only because the query and the description split at the same combining marks (#16005).
+    `chinese-with-digit` also finds `unrelated`: digits go with Latin words, so `1` stays an ASCII token of its
+    own. Unit test, not VCR: keyword search runs locally and sends no model request.
+    """
+    assert await _keyword_matches(path, corpus, [query]) == expected
+
+
+@pytest.mark.parametrize('path', _KEYWORD_SEARCH_PATHS)
+@pytest.mark.parametrize(
+    'query,description',
+    [
+        pytest.param('github', '调用GitHub接口创建issue', id='chinese'),
+        pytest.param('slack', 'Slackにメッセージを送信する', id='japanese'),
+        pytest.param('slack', 'Slack으로 메시지 보내기', id='korean'),
+        pytest.param('api', '获取天气API', id='chinese-before'),
+        pytest.param('2024', '2024年的销售报告', id='digits'),
+        pytest.param('api', 'APIключ для сервиса', id='cyrillic'),
+        pytest.param('km', 'Area in km² of a region', id='superscript'),
+        pytest.param('2024', '销售报告2024', id='digits-after-chinese'),
+        pytest.param('1', '天气预报1', id='digit-after-chinese'),
+        pytest.param('3', 'Slack第3步', id='digit-between-chinese'),
+        pytest.param('2', 'версия2 API', id='digit-after-cyrillic'),
+        pytest.param('10', 'Windowsの10', id='digits-after-japanese'),
+    ],
+)
+async def test_keyword_search_latin_word_next_to_another_script(
+    path: _KeywordSearchPath, query: str, description: str
+) -> None:
+    """A Latin word or number written against another script with no space between still matches on its own.
+
+    Unit test, not VCR: keyword search runs locally and sends no model request.
+    """
+    assert await _keyword_matches(path, [('tool', description)], [query]) == ['tool']
+
+
+@pytest.mark.parametrize('path', _KEYWORD_SEARCH_PATHS)
+async def test_keyword_search_does_not_match_a_piece_of_a_word(path: _KeywordSearchPath) -> None:
+    """A query that is only the start of the word `café` finds nothing: matching is by whole word, as with `cafe`.
+
+    Unit test, not VCR: keyword search runs locally and sends no model request.
+    """
+    corpus: list[tuple[str, str | None]] = [('accented', 'Order a café latte.'), ('plain', 'Order a cafe latte.')]
+    assert await _keyword_matches(path, corpus, ['caf']) == []
+
+
+_ASCII_CORPUS: list[tuple[str, str | None]] = [
+    ('github_get_me', 'Get the authenticated GitHub user profile.'),
+    ('github_create_comment', 'Create a comment on an issue or pull request.'),
+    ('get_weather', 'Get the current weather for a city.'),
+    ('getWeatherV2', 'Weather API v2: hourly forecast, 7-day outlook.'),
+    ('send_email', 'Send an e-mail via SMTP.'),
+    ('two_factor', "Generate a 2FA code; don't share it."),
+    ('http_fetch', 'Fetch a URL over HTTP/HTTPS.'),
+    ('calc_v2_total', 'Compute totals (v2) for invoice #42.'),
+    ('no_description', None),
+]
+_ASCII_QUERIES: list[list[str]] = [
+    ['github profile'],
+    ['get me'],
+    ['me'],
+    ['WEATHER'],
+    ['weather forecast'],
+    ['e-mail'],
+    ['email'],
+    ['2fa'],
+    ["don't"],
+    ['http'],
+    ['v2'],
+    ['42'],
+    ['getweatherv2'],
+    ['description'],
+    ['github', 'comment', 'get'],
+    ['nothing matches'],
+]
+
+
+async def test_keyword_search_ascii_ranking_control() -> None:
+    """ASCII-only searches keep their exact matches and order, on both keyword search paths.
+
+    Unit test, not VCR: keyword search runs locally and sends no model request.
+    """
+    results = {
+        path: [await _keyword_matches(path, _ASCII_CORPUS, queries) for queries in _ASCII_QUERIES]
+        for path in _KEYWORD_SEARCH_PATHS
+    }
+    assert results == snapshot(
+        {
+            'toolset': [
+                ['github_get_me', 'github_create_comment'],
+                ['github_get_me', 'get_weather'],
+                ['github_get_me'],
+                ['get_weather', 'getWeatherV2'],
+                ['getWeatherV2', 'get_weather'],
+                ['send_email'],
+                ['send_email'],
+                ['two_factor'],
+                ['two_factor'],
+                ['http_fetch'],
+                ['getWeatherV2', 'calc_v2_total'],
+                ['calc_v2_total'],
+                ['getWeatherV2'],
+                ['no_description'],
+                ['github_get_me', 'github_create_comment', 'get_weather'],
+                [],
+            ],
+            'keywords_search': [
+                ['github_get_me', 'github_create_comment'],
+                ['github_get_me', 'get_weather'],
+                ['github_get_me'],
+                ['get_weather', 'getWeatherV2'],
+                ['getWeatherV2', 'get_weather'],
+                ['send_email'],
+                ['send_email'],
+                ['two_factor'],
+                ['two_factor'],
+                ['http_fetch'],
+                ['getWeatherV2', 'calc_v2_total'],
+                ['calc_v2_total'],
+                ['getWeatherV2'],
+                ['no_description'],
+                ['github_get_me', 'github_create_comment', 'get_weather'],
+                [],
+            ],
+        }
+    )
+
+
+async def test_anthropic_replays_search_whose_matches_are_no_longer_declared(allow_model_requests: None):
+    """A `search_tools` return whose matches are all missing from this request's `tools` names them.
+
+    Anthropic rejects a `tool_reference` to a tool the request doesn't declare, so the replay filters
+    the references against the declared tools. When that removes every match (here the toolset that
+    provided `slack_send` didn't produce it on this run), the search still found something: replaying
+    the toolset's no-matches text would tell the model it found nothing and send it searching again.
+
+    Regression test for https://github.com/pydantic/pydantic-ai/issues/10518
+    """
+    pytest.importorskip('anthropic')
+
+    response = completion_message([BetaTextBlock(text='done', type='text')], BetaUsage(input_tokens=5, output_tokens=5))
+    mock_client = MockAnthropic.create_mock(response)
+    model = AnthropicModel('claude-sonnet-4-5', provider=AnthropicProvider(anthropic_client=mock_client))
+    agent = Agent(model=model, capabilities=[ToolSearch()])
+
+    @agent.tool_plain(defer_loading=True)
+    def gmail_search(query: str) -> str:  # pragma: no cover
+        return query
+
+    history: list[ModelMessage] = [
+        ModelRequest.user_text_prompt('Send a Slack message'),
+        ModelResponse(parts=[ToolSearchCallPart(args={'queries': ['slack']}, tool_call_id='search-1')]),
+        ModelRequest(
+            parts=[
+                ToolSearchReturnPart(content={'discovered_tools': [{'name': 'slack_send'}]}, tool_call_id='search-1')
+            ]
+        ),
+        ModelResponse(parts=[TextPart(content='Which channel?')]),
+    ]
+    await agent.run('#general', message_history=history)
+
+    [kwargs] = get_mock_chat_completion_kwargs(mock_client)
+    tool_results = [
+        block
+        for msg in kwargs['messages']
+        for block in cast('list[dict[str, Any]]', msg['content'])
+        if block.get('type') == 'tool_result'
+    ]
+    assert tool_results == snapshot(
+        [
+            {
+                'tool_use_id': 'search-1',
+                'type': 'tool_result',
+                'content': [
+                    {
+                        'text': 'Discovered tools: slack_send. None is declared as a top-level tool in this request.',
+                        'type': 'text',
+                    }
+                ],
+                'is_error': False,
+            }
+        ]
+    )
+
+
+class _SelectorOutput(BaseModel):
+    answer: str
+
+
+_SELECTOR_LOOKUP_KIND = ToolKind('test_tool_search_selector', 'lookup')
+
+
+def _selector_toolset() -> FunctionToolset:
+    toolset = FunctionToolset()
+
+    # The model in these tests never calls these tools; only which ones it's shown matters.
+    @toolset.tool_plain
+    def crm_lookup() -> str:  # pragma: no cover
+        return 'lookup'
+
+    @toolset.tool_plain(metadata={'searchable': True})
+    def crm_update() -> str:  # pragma: no cover
+        return 'update'
+
+    @toolset.tool_plain
+    def get_time() -> str:  # pragma: no cover
+        return 'now'
+
+    @toolset.tool_plain(tool_kind=_SELECTOR_LOOKUP_KIND)
+    def inventory_lookup() -> str:  # pragma: no cover
+        return 'inventory'
+
+    return toolset
+
+
+async def _first_request_tools(capability: ToolSearch[Any]) -> tuple[list[str], list[str]]:
+    """Run an agent with `capability` and return the function and output tools of its first request."""
+    seen: list[tuple[list[str], list[str]]] = []
+
+    def model_fn(_messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        seen.append((sorted(t.name for t in info.function_tools), sorted(t.name for t in info.output_tools)))
+        return ModelResponse(
+            parts=[ToolCallPart(tool_name=info.output_tools[0].name, args={'answer': 'done'}, tool_call_id='out')]
+        )
+
+    agent = Agent(
+        NoNativeToolSearchModel(model_fn),
+        output_type=_SelectorOutput,
+        toolsets=[_selector_toolset()],
+        capabilities=[capability],
+    )
+    result = await agent.run('hi')
+    assert result.output == _SelectorOutput(answer='done')
+    return seen[0]
+
+
+def _select_crm(ctx: RunContext[None], tool_def: ToolDefinition) -> bool:
+    return tool_def.name.startswith('crm_')
+
+
+async def _select_crm_async(ctx: RunContext[None], tool_def: ToolDefinition) -> bool:
+    return tool_def.name.startswith('crm_')
+
+
+@pytest.mark.anyio
+async def test_tool_search_tools_all_defers_every_regular_tool():
+    function_tools, output_tools = await _first_request_tools(ToolSearch(tools='all'))
+    assert function_tools == snapshot(['search_tools'])
+    assert output_tools == snapshot(['final_result'])
+
+
+@pytest.mark.parametrize(
+    'selector',
+    [
+        pytest.param(['crm_lookup', 'crm_update'], id='names'),
+        pytest.param(_select_crm, id='callable'),
+        pytest.param(_select_crm_async, id='async-callable'),
+    ],
+)
+@pytest.mark.anyio
+async def test_tool_search_tools_selector_defers_selected_tools(selector: Any):
+    function_tools, output_tools = await _first_request_tools(ToolSearch(tools=selector))
+    assert function_tools == snapshot(['get_time', 'inventory_lookup', 'search_tools'])
+    assert output_tools == snapshot(['final_result'])
+
+
+@pytest.mark.anyio
+async def test_tool_search_tools_metadata_selector():
+    function_tools, _ = await _first_request_tools(ToolSearch(tools={'searchable': True}))
+    assert function_tools == snapshot(['crm_lookup', 'get_time', 'inventory_lookup', 'search_tools'])
+
+
+@pytest.mark.anyio
+async def test_tool_search_tools_selects_tools_with_a_custom_tool_kind():
+    """A user tool with its own `tool_kind` is selectable; only the framework's kinds are excluded."""
+    function_tools, _ = await _first_request_tools(ToolSearch(tools=['inventory_lookup']))
+    assert function_tools == snapshot(['crm_lookup', 'crm_update', 'get_time', 'search_tools'])
+
+
+@pytest.mark.anyio
+async def test_tool_search_tools_none_defers_nothing():
+    function_tools, output_tools = await _first_request_tools(ToolSearch())
+    assert function_tools == snapshot(['crm_lookup', 'crm_update', 'get_time', 'inventory_lookup'])
+    assert output_tools == snapshot(['final_result'])
+
+
+@pytest.mark.anyio
+async def test_tool_search_tools_selected_tool_is_discovered_and_called():
+    """Selected tools join the corpus alongside per-tool and toolset deferral, and `load_capability` stays visible."""
+    user_toolset = FunctionToolset()
+
+    @user_toolset.tool_plain
+    def weather_report() -> str:
+        return 'sunny'
+
+    @user_toolset.tool_plain
+    def archive_export() -> str:  # pragma: no cover
+        return 'archive'
+
+    capability_toolset = FunctionToolset()
+
+    @capability_toolset.tool_plain
+    def capability_tool() -> str:  # pragma: no cover
+        return 'capability'
+
+    capability = Capability(
+        id='example', description='Example capability.', defer_loading=True, toolsets=[capability_toolset]
+    )
+    seen: list[list[str]] = []
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        seen.append(sorted(t.name for t in info.function_tools))
+        if len(seen) == 1:
+            return ModelResponse(
+                parts=[ToolCallPart(tool_name='search_tools', args={'queries': ['weather']}, tool_call_id='s')]
+            )
+        if len(seen) == 2:
+            return ModelResponse(parts=[ToolCallPart(tool_name='weather_report', args={}, tool_call_id='c')])
+        return ModelResponse(
+            parts=[ToolCallPart(tool_name=info.output_tools[0].name, args={'answer': 'done'}, tool_call_id='o')]
+        )
+
+    agent = Agent(
+        NoNativeToolSearchModel(model_fn),
+        output_type=_SelectorOutput,
+        toolsets=[user_toolset.defer_loading(['archive_export'])],
+        capabilities=[ToolSearch(tools='all'), capability],
+    )
+    result = await agent.run('find and use the selected tool')
+
+    assert result.output == _SelectorOutput(answer='done')
+    assert seen == snapshot(
+        [
+            ['load_capability', 'search_tools'],
+            ['load_capability', 'search_tools', 'weather_report'],
+            ['load_capability', 'search_tools', 'weather_report'],
+        ]
+    )

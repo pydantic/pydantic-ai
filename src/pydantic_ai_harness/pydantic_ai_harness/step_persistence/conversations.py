@@ -11,9 +11,9 @@ import sys
 from collections.abc import Generator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
-from datetime import datetime, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path, PureWindowsPath
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 from uuid import uuid4
 
 from anyio.to_thread import run_sync
@@ -23,25 +23,59 @@ from pydantic_ai.messages import (
     ModelMessage,
     ModelMessagesTypeAdapter,
     ModelResponse,
-    TextContent,
     TextPart,
     UserPromptPart,
 )
+from pydantic_ai_harness._history import STORED_HISTORY_CONTEXT
+from pydantic_ai_harness._message_text import user_prompt_texts
+from pydantic_ai_harness._warn import warn_class_renamed
 from pydantic_ai_harness.media import SqliteMediaStore, externalize_media, restore_media
+from pydantic_ai_harness.step_persistence._helpers import ensure_private_file
+from pydantic_ai_harness.step_persistence._store import _BUSY_TIMEOUT_SECONDS  # pyright: ignore[reportPrivateUsage]
 
 
-class ConversationConflict(ValueError):
-    """Another writer changed or deleted this conversation. Reload before writing."""
+class SessionConflict(ValueError):
+    """Another writer changed or deleted this session, or another process is using it. Reload before writing.
+
+    Called `ConversationConflict` before `pydantic_ai.conversation_store.ConversationConflict`
+    took that name.
+    """
+
+
+@dataclass(frozen=True, kw_only=True)
+class GitCheckout:
+    """The Git checkout a conversation's workspace was in, so a browser can group it after the folder is gone."""
+
+    repository: str
+    """The repository's common Git directory, the same for each of its worktrees."""
+    name: str
+    """The repository's display name."""
+    root: str
+    """The checkout's top-level folder."""
+    branch: str = ''
+    """The checked-out branch, or a label for a detached checkout."""
+
+
+ConversationOrder = Literal['updated_at', 'created_at']
+"""How `SqliteSessionStore.listing` orders conversations: by last activity, or by creation."""
 
 
 @dataclass(frozen=True, kw_only=True)
 class ConversationSummary:
-    """Browser metadata. Naming edits do not change activity or content revision."""
+    """Browser metadata. Naming and archiving do not change activity or content revision."""
 
     schema_version: Literal[1] = 1
     id: str = field(default_factory=lambda: str(uuid4()))
     workspace: str
-    updated_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
+    checkout: GitCheckout | None = None
+    """The Git checkout `workspace` was in when saved; `None` outside Git or when the application records none."""
+    updated_at: datetime = field(default_factory=lambda: datetime.now(UTC))
+    created_at: datetime | None = None
+    """When the conversation was first saved, which saving more content keeps; `None` until then.
+
+    A conversation saved before this field existed reads `None` until its next save, which sets it to the
+    conversation's previous `updated_at`.
+    """
     revision: int = 0
     title: str = 'New session'
     subtitle: str = ''
@@ -56,44 +90,106 @@ class ConversationSummary:
     message_count: int = 0
     total_tokens: int = 0
     naming_tokens: int = 0
+    archived_at: datetime | None = None
+    """When the conversation was archived, which `listing(archived=False)` leaves out; `None` when it is not.
+
+    A content save of an existing conversation clears it.
+    """
+    forked_from: str | None = None
+    """The `id` of the saved conversation this one was copied from; `None` when the application recorded none.
+
+    It names the whole source conversation, not a message in it. The store only saves it; the application
+    decides which copies record it, and `listing(forked_from=...)` finds those.
+    """
+
+
+_CLOCK_SLACK = timedelta(seconds=2)
+"""How much later than a save its own process may seem to start: Linux times processes in whole seconds and ticks."""
 
 
 def ensure_inactive(summary: ConversationSummary) -> None:
     """Local SQLite sessions cannot be resumed while their recorded process is running.
 
-    PID reuse is conservatively treated as busy. This is not a distributed lease;
-    do not share this database between hosts.
+    The check is `process_running`'s, with the conversation's last save as the time its process ran it.
     """
     if summary.outcome != 'running' or summary.owner_pid is None:
         return
+    if process_running(summary.owner_pid, since=summary.updated_at):
+        raise SessionConflict(f'Session is busy in process {summary.owner_pid}.')
+
+
+def process_running(pid: int, *, since: datetime) -> bool:
+    """Whether process `pid` may still be the process that was running something at `since`.
+
+    On Linux, a process that started after `since` reuses the PID, so the one that ran it has gone; elsewhere PID
+    reuse is conservatively treated as running. Linux times a start from the current wall clock, so a forward clock
+    jump larger than the owner's age at `since` makes a running process read as gone. This is not a distributed
+    lease; do not share the state it guards between hosts. A naive `since` is taken as UTC, as the store's own
+    times are.
+    """
     if sys.platform == 'win32':
         system_root = PureWindowsPath(os.environ['SystemRoot'])
         if not system_root.is_absolute():
             raise ValueError('SystemRoot must be an absolute Windows path')
         result = subprocess.run(
-            [str(system_root / 'System32' / 'tasklist.exe'), '/FI', f'PID eq {summary.owner_pid}', '/FO', 'CSV', '/NH'],
+            [str(system_root / 'System32' / 'tasklist.exe'), '/FI', f'PID eq {pid}', '/FO', 'CSV', '/NH'],
             capture_output=True,
             text=True,
             check=True,
             timeout=10,
         )
-        if not any(len(row) > 1 and row[1] == str(summary.owner_pid) for row in csv.reader(result.stdout.splitlines())):
-            return
-    else:
-        ensure_posix_inactive(pid=summary.owner_pid)
-        return
-    raise ConversationConflict(f'Session is busy in process {summary.owner_pid}.')
+        return any(len(row) > 1 and row[1] == str(pid) for row in csv.reader(result.stdout.splitlines()))
+    started = _process_started(pid)
+    saved = since if since.tzinfo else since.replace(tzinfo=UTC)
+    if started is not None and started > saved + _CLOCK_SLACK:
+        return False
+    return _posix_process_exists(pid)
+
+
+_CREATED = "coalesce(json_extract(metadata, '$.created_at'), json_extract(metadata, '$.updated_at'))"
+"""A conversation's creation time, or its last activity when saved before `created_at` existed.
+
+Both come from the metadata, so both are in its one timestamp format and compare as text.
+"""
+
+_ORDERS: dict[ConversationOrder, str] = {'updated_at': 'updated_at', 'created_at': _CREATED}
+"""The SQL each `listing(order_by=...)` sorts by."""
+
+
+def _process_started(pid: int) -> datetime | None:
+    """When process `pid` started, from Linux's `/proc`; `None` elsewhere or when it cannot be read."""
+    if sys.platform != 'linux':  # pragma: no cover
+        return None
+    try:
+        stat = Path(f'/proc/{pid}/stat').read_text(encoding='utf-8', errors='replace')
+        boot = next(
+            int(line.split()[1])
+            for line in Path('/proc/stat').read_text(encoding='utf-8').splitlines()
+            if line.startswith('btime ')
+        )
+    except (OSError, StopIteration):
+        return None
+    # The command name, in parentheses, may hold spaces and parentheses of its own, so the fields after it start at
+    # the last `)`; `starttime` is the 22nd field, the 20th after it.
+    ticks = int(stat.rpartition(')')[2].split()[19])
+    return datetime.fromtimestamp(boot + ticks / os.sysconf('SC_CLK_TCK'), UTC)
 
 
 def ensure_posix_inactive(*, pid: int) -> None:
     """Signal zero probes existence without delivering a signal on POSIX."""
+    if _posix_process_exists(pid):
+        raise SessionConflict(f'Session is busy in process {pid}.')
+
+
+def _posix_process_exists(pid: int) -> bool:
+    """Whether a process `pid` exists, probed with signal zero, which delivers no signal; one we may not signal exists."""
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
-        return
+        return False
     except PermissionError:
         pass
-    raise ConversationConflict(f'Session is busy in process {pid}.')
+    return True
 
 
 @dataclass(kw_only=True)
@@ -112,19 +208,11 @@ def conversation_text(messages: Sequence[ModelMessage]) -> str:
             if isinstance(part, TextPart):
                 lines.append(f'assistant: {part.content}')
             elif isinstance(part, UserPromptPart):
-                content = part.content
-                if isinstance(content, str):
-                    lines.append(f'user: {content}')
-                else:
-                    for item in content:
-                        if isinstance(item, str):
-                            lines.append(f'user: {item}')
-                        elif isinstance(item, TextContent):
-                            lines.append(f'user: {item.content}')
+                lines.extend(f'user: {text}' for text in user_prompt_texts(part))
     return '\n'.join(lines)
 
 
-class SqliteConversationStore:
+class SqliteSessionStore:
     """Local conversation heads with atomic compare-and-swap writes.
 
     Messages share the step store's media format. Deletion removes associated top-level run records and checkpoints but leaves shared blobs; only explicitly catalogued conversations are browsable.
@@ -139,14 +227,9 @@ class SqliteConversationStore:
 
     @contextmanager
     def _connection(self) -> Generator[sqlite3.Connection, None, None]:
-        self.database.parent.mkdir(parents=True, exist_ok=True)
-        try:
-            descriptor = os.open(self.database, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-        except FileExistsError:
-            pass
-        else:
-            os.close(descriptor)
-        conn = sqlite3.connect(self.database, timeout=10)
+        ensure_private_file(self.database)
+        # As long as the step store waits, so several agents sharing one database rarely see it locked.
+        conn = sqlite3.connect(self.database, timeout=_BUSY_TIMEOUT_SECONDS)
         try:
             conn.create_function('casefold', 1, str.casefold, deterministic=True)
             conn.execute('PRAGMA journal_mode=WAL')
@@ -155,6 +238,10 @@ class SqliteConversationStore:
                 'id TEXT PRIMARY KEY, revision INTEGER NOT NULL, metadata TEXT NOT NULL, '
                 'messages TEXT NOT NULL, search_text TEXT NOT NULL, updated_at TEXT NOT NULL)'
             )
+            # `updated_at` is stored after the transcript, so ordering by it without an index reads every transcript.
+            conn.execute('CREATE INDEX IF NOT EXISTS conversations_updated_at ON conversations (updated_at DESC, id)')
+            # As `listing(order_by='created_at')` sorts, so it reads no more of the table than the default order does.
+            conn.execute(f'CREATE INDEX IF NOT EXISTS conversations_created_at ON conversations ({_CREATED} DESC, id)')
             with conn:
                 yield conn
         finally:
@@ -169,7 +256,7 @@ class SqliteConversationStore:
         updated = replace(
             summary,
             revision=summary.revision + 1,
-            updated_at=datetime.now(timezone.utc),
+            updated_at=datetime.now(UTC),
             message_count=len(messages),
             total_tokens=sum(m.usage.total_tokens for m in messages if isinstance(m, ModelResponse)),
         )
@@ -187,7 +274,8 @@ class SqliteConversationStore:
             row = conn.execute('SELECT metadata FROM conversations WHERE id = ?', (summary.id,)).fetchone()
             if row is None:
                 if expected != 0:
-                    raise ConversationConflict('Session was deleted. Start a new session before saving.')
+                    raise SessionConflict('Session was deleted. Start a new session before saving.')
+                summary = replace(summary, created_at=summary.created_at or summary.updated_at)
                 conn.execute(
                     'INSERT INTO conversations VALUES (?, ?, ?, ?, ?, ?)',
                     (
@@ -202,8 +290,9 @@ class SqliteConversationStore:
                 return summary
             prior = self._summary.validate_json(row[0])
             if prior.revision != expected:
-                raise ConversationConflict('Session changed in another process. Resume it again before continuing.')
-            # Preserve a background naming commit which raced with this content save.
+                raise SessionConflict('Session changed in another process. Resume it again before continuing.')
+            # Preserve a background naming commit which raced with this content save. New content is activity,
+            # so it lists an archived conversation again.
             summary = replace(
                 summary,
                 title=prior.title,
@@ -213,6 +302,8 @@ class SqliteConversationStore:
                 naming_version=prior.naming_version,
                 named_revision=prior.named_revision,
                 naming_tokens=prior.naming_tokens,
+                archived_at=None,
+                created_at=prior.created_at or prior.updated_at,
             )
             conn.execute(
                 'UPDATE conversations SET revision=?, metadata=?, messages=?, search_text=?, updated_at=? WHERE id=?',
@@ -231,7 +322,9 @@ class SqliteConversationStore:
         """Load exactly one ID, rejecting missing or malformed data."""
         summary, payload = await run_sync(self._get, conversation_id)
         restored = await restore_media(json.loads(payload), media_store=self.media)
-        return SavedConversation(summary=summary, messages=ModelMessagesTypeAdapter.validate_python(restored))
+        return SavedConversation(
+            summary=summary, messages=ModelMessagesTypeAdapter.validate_python(restored, context=STORED_HISTORY_CONTEXT)
+        )
 
     def _get(self, conversation_id: str) -> tuple[ConversationSummary, str]:
         with self._connection() as conn:
@@ -240,18 +333,52 @@ class SqliteConversationStore:
                 raise LookupError(f'No saved session: {conversation_id}')
             return self._summary.validate_json(row[0]), str(row[1])
 
-    async def listing(self, *, query: str = '', limit: int = 200, offset: int = 0) -> list[ConversationSummary]:
-        """Page summaries without loading transcripts. Search includes title, tags and conversation text."""
+    async def listing(
+        self,
+        *,
+        query: str = '',
+        limit: int = 200,
+        offset: int = 0,
+        archived: bool | None = None,
+        forked_from: str | None = None,
+        order_by: ConversationOrder = 'updated_at',
+    ) -> list[ConversationSummary]:
+        """Page summaries without loading transcripts. Search includes title, tags and conversation text.
+
+        `archived=False` leaves archived conversations out, `True` lists only those, and `None` lists both.
+        `forked_from` lists only conversations whose `forked_from` is that ID. Pages are newest first by last
+        activity, or with `order_by='created_at'` by creation, so a page holds the same conversations however
+        recently each was active; one saved before `created_at` existed sorts by its last activity.
+        """
         if limit < 1 or offset < 0:
             raise ValueError('limit must be positive and offset nonnegative')
-        return await run_sync(self._listing, query, limit, offset)
+        return await run_sync(self._listing, query, limit, offset, archived, forked_from, order_by)
 
-    def _listing(self, query: str, limit: int, offset: int) -> list[ConversationSummary]:
+    def _listing(
+        self,
+        query: str,
+        limit: int,
+        offset: int,
+        archived: bool | None,
+        forked_from: str | None,
+        order_by: ConversationOrder,
+    ) -> list[ConversationSummary]:
+        # Every row matches an empty query, and searching reads each transcript, so only a real query searches.
+        search = 'instr(casefold(search_text || metadata), casefold(?)) > 0 AND ' if query else ''
+        fork = "json_extract(metadata, '$.forked_from') = ? AND " if forked_from is not None else ''
         with self._connection() as conn:
             rows = conn.execute(
-                'SELECT metadata FROM conversations WHERE instr(casefold(search_text || metadata), casefold(?)) > 0 '
-                'ORDER BY updated_at DESC, id LIMIT ? OFFSET ?',
-                (query, limit, offset),
+                f'SELECT metadata FROM conversations WHERE {search}{fork}'
+                "(? IS NULL OR (json_extract(metadata, '$.archived_at') IS NOT NULL) = ?) "
+                f'ORDER BY {_ORDERS[order_by]} DESC, id LIMIT ? OFFSET ?',
+                (
+                    *([query] if query else []),
+                    *([forked_from] if forked_from is not None else []),
+                    archived,
+                    archived,
+                    limit,
+                    offset,
+                ),
             ).fetchall()
         return [self._summary.validate_json(row[0]) for row in rows]
 
@@ -302,6 +429,29 @@ class SqliteConversationStore:
             )
             return True
 
+    async def set_archived(self, *, conversation_id: str, archived: bool) -> ConversationSummary:
+        """Archive or unarchive a conversation, keeping its messages, revision, and activity time; return its summary.
+
+        Archiving one already archived keeps the first time. Raises `LookupError` for an unknown ID.
+        """
+        return await run_sync(self._set_archived, conversation_id, archived)
+
+    def _set_archived(self, conversation_id: str, archived: bool) -> ConversationSummary:
+        with self._connection() as conn:
+            conn.execute('BEGIN IMMEDIATE')
+            row = conn.execute('SELECT metadata FROM conversations WHERE id=?', (conversation_id,)).fetchone()
+            if row is None:
+                raise LookupError(f'No saved session: {conversation_id}')
+            current = self._summary.validate_json(row[0])
+            if archived == (current.archived_at is not None):
+                return current
+            updated = replace(current, archived_at=datetime.now(UTC) if archived else None)
+            conn.execute(
+                'UPDATE conversations SET metadata=? WHERE id=?',
+                (self._summary.dump_json(updated).decode(), current.id),
+            )
+            return updated
+
     async def delete(self, *, source: ConversationSummary) -> None:
         """Delete the expected content revision; concurrent writers cannot be silently erased."""
         await run_sync(self._delete, source)
@@ -311,7 +461,7 @@ class SqliteConversationStore:
         with self._connection() as conn:
             deleted = conn.execute('DELETE FROM conversations WHERE id=? AND revision=?', (source.id, source.revision))
             if deleted.rowcount != 1:
-                raise ConversationConflict('Session changed or was deleted. Refresh the browser.')
+                raise SessionConflict('Session changed or was deleted. Refresh the browser.')
             tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
             if 'runs' in tables:
                 for table in ('events', 'snapshots', 'snapshot_idempotency_keys', 'tool_effects'):
@@ -323,3 +473,19 @@ class SqliteConversationStore:
                             (source.id,),
                         )
                 conn.execute('DELETE FROM runs WHERE conversation_id=?', (source.id,))
+
+
+if TYPE_CHECKING:
+    # Deprecated aliases, resolved by `__getattr__` at runtime with a warning.
+    SqliteConversationStore = SqliteSessionStore
+    ConversationConflict = SessionConflict
+
+
+def __getattr__(name: str) -> object:
+    if name == 'SqliteConversationStore':
+        warn_class_renamed(name, 'SqliteSessionStore', __name__)
+        return SqliteSessionStore
+    if name == 'ConversationConflict':
+        warn_class_renamed(name, 'SessionConflict', __name__)
+        return SessionConflict
+    raise AttributeError(f'module {__name__!r} has no attribute {name!r}')

@@ -1,55 +1,64 @@
 from __future__ import annotations as _annotations
 
 import asyncio
+import copy
+import json
 import warnings
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import Any, Literal, NotRequired, Self
 
 import pytest
 from dirty_equals import IsJson, IsList
 
 # `StatusCode` lives in `opentelemetry-api`, a core dependency, so it needs no guard.
+from opentelemetry import baggage as otel_baggage, context as otel_context
 from opentelemetry.trace import StatusCode
-from pydantic import BaseModel, TypeAdapter, ValidationError
-from typing_extensions import NotRequired, Self, TypedDict
+from pydantic import BaseModel, TypeAdapter, ValidationError, model_serializer
+from typing_extensions import TypedDict
 
 from pydantic_ai import (
     Agent,
+    AgentRunResult,
     MessageHistoryMutatedWarning,
     ModelMessage,
     ModelRequest,
     ModelResponse,
-    RetryPromptPart,
+    SystemPromptPart,
     TextPart,
     ToolCallPart,
+    ToolReturnPart,
     UserPromptPart,
 )
 from pydantic_ai._utils import get_traceparent
 from pydantic_ai._warnings import PydanticAIDeprecationWarning
-from pydantic_ai.capabilities import AbstractCapability
+from pydantic_ai.capabilities import AbstractCapability, Hooks, ProcessHistory, WrapModelRequestHandler
 from pydantic_ai.capabilities.instrumentation import Instrumentation
+from pydantic_ai.conversation import Conversation
 from pydantic_ai.exceptions import (
     ApprovalRequired,
     CallDeferred,
     ModelHTTPError,
     ModelRetry,
+    SkipToolExecution,
     ToolFailed,
     UnexpectedModelBehavior,
 )
+from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.models.test import TestModel
-from pydantic_ai.output import PromptedOutput, TextOutput
-from pydantic_ai.run import AgentRunResult
-from pydantic_ai.tools import DeferredToolRequests, RunContext
+from pydantic_ai.output import OutputContext, PromptedOutput, TextOutput
+from pydantic_ai.tools import DeferredToolRequests, RunContext, ToolDefinition
 from pydantic_ai.toolsets.abstract import ToolsetTool
 from pydantic_ai.toolsets.function import FunctionToolset
 from pydantic_ai.toolsets.wrapper import WrapperToolset
 from pydantic_ai.usage import RequestUsage
+from tests.function_model_prefix import HOOK_REWRITES_REQUEST, INSTRUCTIONS_CHANGE_MID_RUN
 
 from ._inline_snapshot import snapshot
 from .conftest import IsDatetime, IsInt, IsStr, strip_logfire_metrics, try_import
+from .continuation_utils import ScriptedContinuationModel, StreamSegment
 
 with try_import():
     # `opentelemetry-sdk` arrives with the `logfire` extra, so it is not importable in the
@@ -464,11 +473,15 @@ def test_logfire(
                                 'sequential': False,
                                 'kind': 'function',
                                 'metadata': None,
+                                'annotations': None,
                                 'timeout': None,
+                                'durable': None,
+                                'ui_visibility': None,
                                 'defer_loading': False,
                                 'toolset_id': None,
                                 'unless_native': None,
                                 'with_native': None,
+                                'unless_tool_kind': None,
                                 'tool_kind': None,
                                 'return_schema': None,
                                 'include_return_schema': None,
@@ -478,7 +491,9 @@ def test_logfire(
                         'native_tools': [],
                         'tool_visibility': {'my_ret': 'visible'},
                         'revealed_tool_names': [],
+                        'introduced_tool_names': [],
                         'deferred_capability_ids': [],
+                        'deferred_capabilities': [],
                         'output_mode': 'text',
                         'output_tools': [],
                         'output_object': None,
@@ -486,7 +501,9 @@ def test_logfire(
                         'allow_text_output': True,
                         'allow_image_output': False,
                         'instruction_parts': None,
+                        'instruction_visibility': None,
                         'thinking': None,
+                        'cache': None,
                     }
                 )
             ),
@@ -566,8 +583,9 @@ def test_logfire_metadata_override(get_logfire_summary: Callable[[], LogfireSumm
 
 @pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
 async def test_logfire_streaming_records_time_to_first_chunk(capfire: CaptureLogfire) -> None:
-    """A streaming agent run records `gen_ai.client.operation.time_to_first_chunk` on the
-    model-request span and as a histogram metric (value is non-deterministic, so assert shape)."""
+    """A streaming agent run records `gen_ai.response.time_to_first_chunk` (and the deprecated
+    `gen_ai.client.operation.time_to_first_chunk`) on the model-request span, and
+    `gen_ai.client.operation.time_to_first_chunk` as a histogram metric (value is non-deterministic, so assert shape)."""
     agent = Agent(
         model=TestModel(),
         capabilities=[Instrumentation(settings=InstrumentationSettings())],
@@ -581,8 +599,9 @@ async def test_logfire_streaming_records_time_to_first_chunk(capfire: CaptureLog
     ]
     assert chat_spans
     for span in chat_spans:
-        ttft = span['attributes'].get('gen_ai.client.operation.time_to_first_chunk')
+        ttft = span['attributes'].get('gen_ai.response.time_to_first_chunk')
         assert isinstance(ttft, float)
+        assert span['attributes'].get('gen_ai.client.operation.time_to_first_chunk') == ttft
 
     # Pin the histogram emission through the agent-flow path (capability handler -> req_ctx ->
     # finish), not just the metric name, so a regression that drops the value between the handler
@@ -845,6 +864,246 @@ def test_prompted_output_schema_instructions_do_not_set_variable_instructions(
 
 
 @pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
+@pytest.mark.anyio
+@pytest.mark.parametrize('streaming', [False, True])
+async def test_chat_span_captures_request_before_wrapper_restores_it(capfire: CaptureLogfire, streaming: bool) -> None:
+    sent_messages: list[ModelMessage] = []
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        sent_messages.extend(messages)
+        return ModelResponse(parts=[TextPart('done')])
+
+    async def stream_fn(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        sent_messages.extend(messages)
+        yield 'done'
+
+    class EphemeralRequestContext(AbstractCapability[Any]):
+        async def wrap_model_request(
+            self,
+            ctx: RunContext[Any],
+            *,
+            request_context: ModelRequestContext,
+            handler: WrapModelRequestHandler,
+        ) -> ModelResponse:
+            original_messages = request_context.messages
+            request_context.messages = [
+                *original_messages,
+                ModelRequest(parts=[UserPromptPart('temporary reminder')]),
+            ]
+            try:
+                return await handler(request_context)
+            finally:
+                request_context.messages = original_messages
+
+    agent = Agent(
+        FunctionModel(model_fn, stream_function=stream_fn),
+        capabilities=[Instrumentation(settings=InstrumentationSettings()), EphemeralRequestContext()],
+    )
+
+    if streaming:
+        async with agent.run_stream('hello') as stream:
+            assert await stream.get_output() == 'done'
+    else:
+        assert (await agent.run('hello')).output == 'done'
+    assert any(
+        isinstance(part, UserPromptPart) and part.content == 'temporary reminder'
+        for message in sent_messages
+        for part in message.parts
+    )
+    chat_span = next(span for span in _get_spans(capfire) if span['name'].startswith('chat '))
+    assert chat_span['attributes']['gen_ai.input.messages'] == snapshot(
+        [
+            {
+                'role': 'user',
+                'parts': [
+                    {'type': 'text', 'content': 'hello'},
+                    {'type': 'text', 'content': 'temporary reminder'},
+                ],
+            }
+        ]
+    )
+
+
+@pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
+@pytest.mark.anyio
+async def test_chat_span_records_response_rejected_by_after_hook(capfire: CaptureLogfire) -> None:
+    call_count = 0
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        nonlocal call_count
+        call_count += 1
+        return ModelResponse(
+            parts=[TextPart(f'response {call_count}')],
+            usage=RequestUsage(input_tokens=call_count * 10, output_tokens=call_count),
+        )
+
+    @dataclass
+    class RetryFirstResponse(AbstractCapability[Any]):
+        retried: bool = False
+
+        async def after_model_request(
+            self,
+            ctx: RunContext[Any],
+            *,
+            request_context: ModelRequestContext,
+            response: ModelResponse,
+        ) -> ModelResponse:
+            if not self.retried:
+                self.retried = True
+                raise ModelRetry('try again')
+            return response
+
+    agent = Agent(
+        FunctionModel(model_fn),
+        capabilities=[Instrumentation(settings=InstrumentationSettings()), RetryFirstResponse()],
+    )
+
+    assert (await agent.run('hello')).output == 'response 2'
+    chat_spans = [span for span in _get_spans(capfire) if span['name'].startswith('chat ')]
+    assert len(chat_spans) == 2
+    rejected_span = chat_spans[0]
+    _assert_span_recorded_exception(rejected_span, 'pydantic_ai.exceptions.ModelRetry', 'try again', escaped=False)
+    assert rejected_span['attributes']['gen_ai.output.messages'] == snapshot(
+        [{'role': 'assistant', 'parts': [{'type': 'text', 'content': 'response 1'}]}]
+    )
+    assert rejected_span['attributes']['gen_ai.usage.input_tokens'] == 10
+    assert rejected_span['attributes']['gen_ai.usage.output_tokens'] == 1
+
+
+@pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
+async def test_chat_span_records_a_stream_the_consumer_stopped(capfire: CaptureLogfire) -> None:
+    model = ScriptedContinuationModel(
+        segments=[
+            StreamSegment(texts=['A', 'B'], state='complete', provider_response_id='a', input_tokens=7, output_tokens=3)
+        ]
+    )
+    agent = Agent(model, capabilities=[Instrumentation(settings=InstrumentationSettings())])
+
+    async with agent.iter('hello') as run:
+        with pytest.raises(RuntimeError, match='stop'):
+            async for node in run:  # pragma: no branch
+                if Agent.is_model_request_node(node):
+                    async with node.stream(run.ctx) as stream:
+                        async for text in stream.stream_text(debounce_by=None):  # pragma: no branch
+                            if 'A' in text:
+                                raise RuntimeError('stop')
+
+    [chat_span] = [span for span in _get_spans(capfire) if span['name'].startswith('chat ')]
+    assert chat_span['attributes']['gen_ai.output.messages'] == snapshot(
+        [{'role': 'assistant', 'parts': [{'type': 'text', 'content': 'A'}]}]
+    )
+    assert chat_span['attributes']['gen_ai.usage.input_tokens'] == 7
+    assert chat_span['attributes']['gen_ai.usage.output_tokens'] == 3
+
+
+@pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
+@pytest.mark.anyio
+async def test_nested_instrumentation_capabilities_capture_request_and_response(capfire: CaptureLogfire) -> None:
+    settings = InstrumentationSettings()
+    agent = Agent(
+        TestModel(),
+        capabilities=[Instrumentation(id='outer', settings=settings), Instrumentation(id='inner', settings=settings)],
+    )
+
+    await agent.run('hello')
+
+    chat_spans = [span for span in _get_spans(capfire) if span['name'].startswith('chat ')]
+    assert len(chat_spans) == 2
+    for span in chat_spans:
+        assert 'gen_ai.input.messages' in span['attributes']
+        assert 'gen_ai.output.messages' in span['attributes']
+
+
+@pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
+@pytest.mark.anyio
+async def test_nested_uninstrumented_agent_does_not_fill_outer_failed_chat_span(capfire: CaptureLogfire) -> None:
+    inner = Agent(TestModel())
+
+    class RunNestedThenFail(AbstractCapability[Any]):
+        async def before_model_request(
+            self, ctx: RunContext[Any], request_context: ModelRequestContext
+        ) -> ModelRequestContext:
+            await inner.run('inner secret')
+            raise RuntimeError('outer request never reached its model')
+
+    outer = Agent(
+        TestModel(),
+        capabilities=[Instrumentation(settings=InstrumentationSettings()), RunNestedThenFail()],
+    )
+
+    with pytest.raises(RuntimeError, match='outer request never reached'):
+        await outer.run('outer secret')
+
+    chat_spans = [span for span in _get_spans(capfire) if span['name'].startswith('chat ')]
+    assert len(chat_spans) == 1
+    assert 'gen_ai.input.messages' not in chat_spans[0]['attributes']
+    assert 'gen_ai.output.messages' not in chat_spans[0]['attributes']
+
+
+@pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
+@pytest.mark.anyio
+async def test_streaming_ttft_does_not_leak_to_nested_non_streaming_request(capfire: CaptureLogfire) -> None:
+    inner = Agent(TestModel(), capabilities=[Instrumentation(settings=InstrumentationSettings())])
+
+    class RunNestedAfterStream(AbstractCapability[Any]):
+        async def wrap_model_request(
+            self,
+            ctx: RunContext[Any],
+            *,
+            request_context: ModelRequestContext,
+            handler: WrapModelRequestHandler,
+        ) -> ModelResponse:
+            response = await handler(request_context)
+            await inner.run('inner')
+            return response
+
+    outer = Agent(
+        TestModel(),
+        capabilities=[Instrumentation(settings=InstrumentationSettings()), RunNestedAfterStream()],
+    )
+    async with outer.run_stream('outer') as stream:
+        await stream.get_output()
+
+    chat_spans = [span for span in _get_spans(capfire) if span['name'].startswith('chat ')]
+    assert len(chat_spans) == 2
+    ttfts = [span['attributes'].get('gen_ai.response.time_to_first_chunk') for span in chat_spans]
+    assert sum(isinstance(value, float) for value in ttfts) == 1
+
+
+@pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
+@pytest.mark.anyio
+@pytest.mark.parametrize('streaming', [False, True])
+async def test_instrumented_model_request_short_circuit_has_no_model_attributes(
+    capfire: CaptureLogfire, streaming: bool
+) -> None:
+    class ShortCircuit(AbstractCapability[Any]):
+        async def wrap_model_request(
+            self,
+            ctx: RunContext[Any],
+            *,
+            request_context: ModelRequestContext,
+            handler: WrapModelRequestHandler,
+        ) -> ModelResponse:
+            return ModelResponse(parts=[TextPart('cached')])
+
+    agent = Agent(
+        TestModel(),
+        capabilities=[Instrumentation(settings=InstrumentationSettings()), ShortCircuit()],
+    )
+
+    if streaming:
+        async with agent.run_stream('hello') as stream:
+            assert await stream.get_output() == 'cached'
+    else:
+        assert (await agent.run('hello')).output == 'cached'
+
+    chat_span = next(span for span in _get_spans(capfire) if span['name'].startswith('chat '))
+    assert 'gen_ai.input.messages' not in chat_span['attributes']
+    assert 'gen_ai.output.messages' not in chat_span['attributes']
+    assert 'gen_ai.usage.input_tokens' not in chat_span['attributes']
+
+
+@pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
 @pytest.mark.parametrize(
     'settings',
     [deprecated_instrumentation_settings(version=2), deprecated_instrumentation_settings(version=3)],
@@ -884,6 +1143,7 @@ def test_stable_instructions_across_tool_calls_do_not_set_variable_instructions(
     'settings',
     [deprecated_instrumentation_settings(version=2), deprecated_instrumentation_settings(version=3)],
 )
+@pytest.mark.moves_cache_prefix(reason=INSTRUCTIONS_CHANGE_MID_RUN)
 def test_dynamic_instructions_toggling_from_none_sets_variable_instructions(
     get_logfire_summary: Callable[[], LogfireSummary],
     settings: InstrumentationSettings,
@@ -1030,7 +1290,9 @@ def test_instructions_with_structured_output_exclude_content_v2_v3(
                         'native_tools': [],
                         'tool_visibility': {},
                         'revealed_tool_names': [],
+                        'introduced_tool_names': [],
                         'deferred_capability_ids': [],
+                        'deferred_capabilities': [],
                         'output_mode': 'tool',
                         'output_object': None,
                         'output_tools': [
@@ -1048,11 +1310,15 @@ def test_instructions_with_structured_output_exclude_content_v2_v3(
                                 'sequential': False,
                                 'kind': 'output',
                                 'metadata': None,
+                                'annotations': None,
                                 'timeout': None,
+                                'durable': None,
+                                'ui_visibility': None,
                                 'defer_loading': False,
                                 'toolset_id': '<output>',
                                 'unless_native': None,
                                 'with_native': None,
+                                'unless_tool_kind': None,
                                 'tool_kind': None,
                                 'return_schema': None,
                                 'include_return_schema': None,
@@ -1065,12 +1331,15 @@ def test_instructions_with_structured_output_exclude_content_v2_v3(
                         'instruction_parts': [
                             {
                                 'dynamic': False,
+                                'on_change': 'rewrite',
                                 'name': None,
                                 'id': 'agent',
                                 'part_kind': 'instruction',
                             }
                         ],
+                        'instruction_visibility': None,
                         'thinking': None,
+                        'cache': None,
                     }
                 )
             ),
@@ -1339,7 +1608,9 @@ async def test_feedback(capfire: CaptureLogfire) -> None:
                         'native_tools': [],
                         'tool_visibility': {},
                         'revealed_tool_names': [],
+                        'introduced_tool_names': [],
                         'deferred_capability_ids': [],
+                        'deferred_capabilities': [],
                         'output_mode': 'text',
                         'output_object': None,
                         'output_tools': [],
@@ -1347,12 +1618,14 @@ async def test_feedback(capfire: CaptureLogfire) -> None:
                         'allow_text_output': True,
                         'allow_image_output': False,
                         'instruction_parts': None,
+                        'instruction_visibility': None,
                         'thinking': None,
+                        'cache': None,
                     },
                     'logfire.span_type': 'span',
                     'logfire.msg': 'chat test',
                     'gen_ai.conversation.id': IsStr(),
-                    'gen_ai.agent.name': 'agent',
+                    'gen_ai.agent.name': 'my_agent',
                     'gen_ai.agent.call.id': IsStr(),
                     'gen_ai.usage.input_tokens': 51,
                     'gen_ai.usage.output_tokens': 4,
@@ -1385,19 +1658,19 @@ async def test_feedback(capfire: CaptureLogfire) -> None:
                 },
             },
             {
-                'name': 'invoke_agent agent',
+                'name': 'invoke_agent my_agent',
                 'context': {'trace_id': 1, 'span_id': 1, 'is_remote': False},
                 'parent': None,
                 'start_time': 1000000000,
                 'end_time': 4000000000,
                 'attributes': {
                     'model_name': 'test',
-                    'agent_name': 'agent',
-                    'gen_ai.agent.name': 'agent',
+                    'agent_name': 'my_agent',
+                    'gen_ai.agent.name': 'my_agent',
                     'gen_ai.agent.call.id': IsStr(),
                     'gen_ai.conversation.id': IsStr(),
                     'gen_ai.operation.name': 'invoke_agent',
-                    'logfire.msg': 'agent run',
+                    'logfire.msg': 'my_agent run',
                     'logfire.span_type': 'span',
                     'final_result': 'success (no tool calls)',
                     'gen_ai.aggregated_usage.input_tokens': 51,
@@ -1507,11 +1780,10 @@ def test_include_tool_args_span_attributes(
                     'gen_ai.conversation.id': IsStr(),
                     'logfire.span_type': 'span',
                     'gen_ai.agent.name': 'my_agent',
-                    'gen_ai.tool.call.result': """\
-Tool error
-
-Fix the errors and try again.\
-""",
+                    'gen_ai.tool.call.result': 'Tool error',
+                    'pydantic_ai.tool.retry.cause': 'model_retry',
+                    'pydantic_ai.tool.retry.attempt': 1,
+                    'pydantic_ai.tool.retry.max_retries': 1,
                     'gen_ai.agent.call.id': IsStr(),
                     'logfire.level_num': 17,
                 }
@@ -1567,6 +1839,9 @@ Fix the errors and try again.\
                     'logfire.span_type': 'span',
                     'gen_ai.agent.name': 'my_agent',
                     'gen_ai.agent.call.id': IsStr(),
+                    'pydantic_ai.tool.retry.cause': 'model_retry',
+                    'pydantic_ai.tool.retry.attempt': 1,
+                    'pydantic_ai.tool.retry.max_retries': 1,
                     'logfire.level_num': 17,
                 }
             )
@@ -1645,6 +1920,13 @@ def test_tool_argument_validation_failure_emits_span(
     assert tool_spans[0]['logfire.level_num'] == 17
     assert tool_spans[0]['logfire.msg'] == 'invalid tool call: double'
     assert tool_spans[0]['pydantic_ai.tool.failure_stage'] == 'validation'
+    # Recorded whether or not content is captured.
+    assert {key: value for key, value in tool_spans[0].items() if '.retry.' in key} == {
+        'pydantic_ai.tool.retry.cause': 'validation_error' if failure_source == 'schema' else 'model_retry',
+        'pydantic_ai.tool.retry.attempt': 1,
+        'pydantic_ai.tool.retry.max_retries': 1,
+    }
+    assert not [key for key in tool_spans[1] if '.retry.' in key]
     assert 'logfire.level_num' not in tool_spans[1]
     assert tool_spans[1]['logfire.msg'] == 'running tool: double'
     assert 'pydantic_ai.tool.failure_stage' not in tool_spans[1]
@@ -1655,6 +1937,44 @@ def test_tool_argument_validation_failure_emits_span(
     else:
         assert all('gen_ai.tool.call.result' not in span for span in tool_spans)
         assert 'private-invalid-value' not in str(capfire.exporter.exported_spans_as_dict())
+
+
+@pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
+@pytest.mark.parametrize('failure_source', ['schema', 'validator'])
+def test_tool_argument_validation_failure_past_the_budget_records_its_cause_alone(
+    get_logfire_summary: Callable[[], LogfireSummary],
+    failure_source: Literal['schema', 'validator'],
+) -> None:
+    """A validation failure with no retry left ends the run, so its span claims no attempt."""
+
+    def call_tool(messages: list[ModelMessage], _: AgentInfo) -> ModelResponse:
+        x: Any = 'not a number' if failure_source == 'schema' else 2
+        return ModelResponse(parts=[ToolCallPart('double', {'x': x})])
+
+    def validate_args(ctx: RunContext[Any], x: int) -> None:
+        raise ModelRetry(f'reject {x}')
+
+    agent = Agent(
+        FunctionModel(call_tool),
+        retries={'tools': 0},
+        capabilities=[Instrumentation(settings=InstrumentationSettings(include_content=False))],
+    )
+
+    @agent.tool_plain(args_validator=validate_args)
+    def double(x: int) -> int:
+        return x * 2  # pragma: no cover
+
+    with pytest.raises(UnexpectedModelBehavior, match='exceeded max retries'):
+        agent.run_sync('Use the tool')
+
+    [tool_span] = [
+        attributes
+        for attributes in get_logfire_summary().attributes.values()
+        if attributes.get('gen_ai.operation.name') == 'execute_tool'
+    ]
+    assert {key: value for key, value in tool_span.items() if '.retry.' in key} == {
+        'pydantic_ai.tool.retry.cause': 'validation_error' if failure_source == 'schema' else 'model_retry'
+    }
 
 
 @pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
@@ -1703,9 +2023,9 @@ def test_raw_mode_validation_failure_emits_span(
 ) -> None:
     """Sandboxed dispatch (`handle_call(wrap_validation_errors=False)`) still emits the failure span.
 
-    The raw exception surfaces to the dispatching code rather than the model: no
-    `RetryPromptPart` enters message history, so the span's recorded retry prompt is a
-    rendered description of the failure, not a message the model received.
+    The raw exception surfaces to the dispatching code rather than the model: no retry enters
+    message history at all, so the span's recorded retry prompt is a rendered description of the
+    failure, not a message the model received.
     """
 
     def call_tool(messages: list[ModelMessage], _: AgentInfo) -> ModelResponse:
@@ -1741,7 +2061,11 @@ def test_raw_mode_validation_failure_emits_span(
     assert len(failure_spans) == 1
     assert failure_spans[0]['logfire.level_num'] == 17
     assert failure_spans[0]['logfire.msg'] == 'invalid tool call: double'
-    assert not any(isinstance(part, RetryPromptPart) for message in result.all_messages() for part in message.parts)
+    assert not any(
+        isinstance(part, ToolReturnPart) and part.outcome == 'retried'
+        for message in result.all_messages()
+        for part in message.parts
+    )
 
 
 @pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
@@ -2133,6 +2457,9 @@ def test_output_type_function_with_retry_logfire_attributes(
                     'gen_ai.tool.call.arguments': '"New York City"',
                     'logfire.json_schema': '{"type":"object","properties":{"gen_ai.tool.call.arguments":{"type":"object"},"gen_ai.tool.call.result":{"type":"object"},"gen_ai.tool.name":{},"gen_ai.tool.call.id":{}}}',
                     'logfire.span_type': 'span',
+                    'pydantic_ai.tool.retry.cause': 'model_retry',
+                    'pydantic_ai.tool.retry.attempt': 1,
+                    'pydantic_ai.tool.retry.max_retries': 1,
                     'logfire.level_num': 17,
                 },
                 {
@@ -2163,6 +2490,9 @@ def test_output_type_function_with_retry_logfire_attributes(
                     'gen_ai.tool.call.id': IsStr(),
                     'logfire.json_schema': '{"type":"object","properties":{"gen_ai.tool.name":{},"gen_ai.tool.call.id":{}}}',
                     'logfire.span_type': 'span',
+                    'pydantic_ai.tool.retry.cause': 'model_retry',
+                    'pydantic_ai.tool.retry.attempt': 1,
+                    'pydantic_ai.tool.retry.max_retries': 1,
                     'logfire.level_num': 17,
                 },
                 {
@@ -2708,6 +3038,9 @@ def test_output_type_text_output_function_with_retry_logfire_attributes(
                     'gen_ai.tool.call.arguments': '"New York City"',
                     'logfire.json_schema': '{"type":"object","properties":{"gen_ai.tool.call.arguments":{"type":"object"},"gen_ai.tool.call.result":{"type":"object"},"gen_ai.tool.name":{}}}',
                     'logfire.span_type': 'span',
+                    'pydantic_ai.output.retry.cause': 'model_retry',
+                    'pydantic_ai.output.retry.attempt': 1,
+                    'pydantic_ai.output.retry.max_retries': 1,
                     'logfire.level_num': 17,
                 },
                 {
@@ -2736,6 +3069,9 @@ def test_output_type_text_output_function_with_retry_logfire_attributes(
                     'logfire.msg': 'running output function: get_weather_with_retry',
                     'logfire.json_schema': '{"type":"object","properties":{"gen_ai.tool.name":{}}}',
                     'logfire.span_type': 'span',
+                    'pydantic_ai.output.retry.cause': 'model_retry',
+                    'pydantic_ai.output.retry.attempt': 1,
+                    'pydantic_ai.output.retry.max_retries': 1,
                     'logfire.level_num': 17,
                 },
                 {
@@ -2879,20 +3215,20 @@ def test_static_function_instructions_in_agent_run_span(
 
 
 @pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
-def test_instructions_from_history_when_model_request_fails_before_instrumentation(
+def test_run_span_records_history_instructions_when_before_run_fails(
     get_logfire_summary: Callable[[], LogfireSummary],
 ) -> None:
-    class FailBeforeModelRequest(AbstractCapability[Any]):
-        async def before_model_request(self, ctx: RunContext[Any], request_context: Any) -> Any:
+    class FailBeforeRun(AbstractCapability[Any]):
+        async def before_run(self, ctx: RunContext[Any]) -> None:
             raise RuntimeError('boom')
 
-    my_agent = Agent(
+    agent = Agent(
         model=TestModel(),
-        capabilities=[Instrumentation(settings=InstrumentationSettings()), FailBeforeModelRequest()],
+        capabilities=[Instrumentation(settings=InstrumentationSettings()), FailBeforeRun()],
     )
 
     with pytest.raises(RuntimeError, match='boom'):
-        my_agent.run_sync(
+        agent.run_sync(
             'Hello',
             message_history=[
                 ModelRequest(
@@ -2905,6 +3241,7 @@ def test_instructions_from_history_when_model_request_fails_before_instrumentati
         )
 
     summary = get_logfire_summary()
+    assert summary.traces == snapshot([{'id': 0, 'name': 'invoke_agent agent', 'message': 'agent run'}])
     assert summary.attributes[0]['gen_ai.system_instructions'] == snapshot(
         '[{"type":"text","content":"Instructions from history"}]'
     )
@@ -2915,6 +3252,7 @@ def test_instructions_from_history_when_model_request_fails_before_instrumentati
     'instrument',
     [deprecated_instrumentation_settings(version=2), deprecated_instrumentation_settings(version=3)],
 )
+@pytest.mark.moves_cache_prefix(reason=INSTRUCTIONS_CHANGE_MID_RUN)
 def test_dynamic_function_instructions_in_agent_run_span(
     get_logfire_summary: Callable[[], LogfireSummary], instrument: InstrumentationSettings
 ) -> None:
@@ -3384,6 +3722,509 @@ def _get_tool_span(capfire: CaptureLogfire) -> dict[str, Any]:
         s for s in spans if s['attributes'].get('logfire.span_type') == 'span' and 'tool' in s['name'].lower()
     )
     return tool_span
+
+
+def _get_spans(capfire: CaptureLogfire) -> list[dict[str, Any]]:
+    return strip_logfire_metrics(capfire.exporter.exported_spans_as_dict(parse_json_attributes=True))
+
+
+def _assert_span_ok_without_exception(span: dict[str, Any]) -> None:
+    assert 'logfire.level_num' not in span['attributes']
+    assert 'events' not in span
+
+
+def _assert_span_recorded_exception(
+    span: dict[str, Any], exception_type: str, message: str, *, escaped: bool = True
+) -> None:
+    assert span['attributes']['logfire.level_num'] == 17
+    [event] = span['events']
+    assert event['name'] == 'exception'
+    assert event['attributes']['exception.type'] == exception_type
+    assert event['attributes']['exception.message'] == message
+    assert event['attributes']['exception.escaped'] == str(escaped)
+
+
+@pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
+def test_tool_span_records_after_hook_transformed_result(capfire: CaptureLogfire) -> None:
+    class TransformToolResult(AbstractCapability[Any]):
+        async def after_tool_execute(
+            self,
+            ctx: RunContext[Any],
+            *,
+            call: ToolCallPart,
+            tool_def: ToolDefinition,
+            args: dict[str, Any],
+            result: Any,
+        ) -> Any:
+            return {'transformed': result}
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        for message in messages:
+            for part in message.parts:
+                if isinstance(part, ToolReturnPart):
+                    assert part.content == {'transformed': 2}
+                    return ModelResponse(parts=[TextPart('done')])
+        return ModelResponse(parts=[ToolCallPart('my_tool', {'x': 1}, tool_call_id='call-1')])
+
+    agent = Agent(
+        FunctionModel(model_fn),
+        capabilities=[Instrumentation(settings=InstrumentationSettings()), TransformToolResult()],
+    )
+
+    @agent.tool_plain
+    def my_tool(x: int) -> int:
+        return x + 1
+
+    assert agent.run_sync('Hello').output == 'done'
+    tool_span = _get_tool_span(capfire)
+    assert tool_span['attributes']['gen_ai.tool.call.result'] == {'transformed': 2}
+    _assert_span_ok_without_exception(tool_span)
+
+
+@pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
+def test_tool_span_ok_when_on_tool_execute_error_recovers(capfire: CaptureLogfire) -> None:
+    class RecoverToolError(AbstractCapability[Any]):
+        async def on_tool_execute_error(
+            self,
+            ctx: RunContext[Any],
+            *,
+            call: ToolCallPart,
+            tool_def: ToolDefinition,
+            args: dict[str, Any],
+            error: Exception,
+        ) -> Any:
+            return {'recovered': str(error)}
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        for message in messages:
+            for part in message.parts:
+                if isinstance(part, ToolReturnPart):
+                    assert part.content == {'recovered': 'tool failed'}
+                    return ModelResponse(parts=[TextPart('done')])
+        return ModelResponse(parts=[ToolCallPart('my_tool', {}, tool_call_id='call-1')])
+
+    agent = Agent(
+        FunctionModel(model_fn),
+        capabilities=[Instrumentation(settings=InstrumentationSettings()), RecoverToolError()],
+    )
+
+    @agent.tool_plain
+    def my_tool() -> str:
+        raise RuntimeError('tool failed')
+
+    assert agent.run_sync('Hello').output == 'done'
+    tool_span = _get_tool_span(capfire)
+    assert tool_span['attributes']['gen_ai.tool.call.result'] == {'recovered': 'tool failed'}
+    _assert_span_ok_without_exception(tool_span)
+
+
+@pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
+def test_tool_span_error_when_after_tool_execute_raises_model_retry(capfire: CaptureLogfire) -> None:
+    @dataclass
+    class RetryToolResult(AbstractCapability[Any]):
+        retried: bool = False
+
+        async def after_tool_execute(
+            self,
+            ctx: RunContext[Any],
+            *,
+            call: ToolCallPart,
+            tool_def: ToolDefinition,
+            args: dict[str, Any],
+            result: Any,
+        ) -> Any:
+            if not self.retried:
+                self.retried = True
+                raise ModelRetry('reject tool result')
+            return result
+
+    call_count = 0
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        nonlocal call_count
+        call_count += 1
+        if call_count <= 2:
+            return ModelResponse(parts=[ToolCallPart('my_tool', {}, tool_call_id=f'call-{call_count}')])
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent = Agent(
+        FunctionModel(model_fn),
+        capabilities=[Instrumentation(settings=InstrumentationSettings()), RetryToolResult()],
+    )
+
+    @agent.tool_plain
+    def my_tool() -> str:
+        return 'tool result'
+
+    assert agent.run_sync('Hello').output == 'done'
+    tool_spans = [span for span in _get_spans(capfire) if span['name'].startswith('execute_tool my_tool')]
+    assert len(tool_spans) == 2
+    assert 'gen_ai.tool.call.result' not in tool_spans[0]['attributes']
+    _assert_span_recorded_exception(tool_spans[0], 'pydantic_ai.exceptions.ModelRetry', 'reject tool result')
+
+
+@pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
+def test_tool_span_error_when_before_tool_execute_raises(capfire: CaptureLogfire) -> None:
+    class FailBeforeTool(AbstractCapability[Any]):
+        async def before_tool_execute(
+            self,
+            ctx: RunContext[Any],
+            *,
+            call: ToolCallPart,
+            tool_def: ToolDefinition,
+            args: dict[str, Any],
+        ) -> dict[str, Any]:
+            raise RuntimeError('before tool failed')
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[ToolCallPart('my_tool', {}, tool_call_id='call-1')])
+
+    agent = Agent(
+        FunctionModel(model_fn),
+        capabilities=[Instrumentation(settings=InstrumentationSettings()), FailBeforeTool()],
+    )
+
+    @agent.tool_plain
+    def my_tool() -> str:  # pragma: no cover
+        return 'tool result'
+
+    with pytest.raises(RuntimeError, match='before tool failed'):
+        agent.run_sync('Hello')
+    tool_span = _get_tool_span(capfire)
+    assert 'gen_ai.tool.call.result' not in tool_span['attributes']
+    _assert_span_recorded_exception(tool_span, 'RuntimeError', 'before tool failed')
+
+
+@pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
+def test_chat_span_ok_when_on_model_request_error_recovers(capfire: CaptureLogfire) -> None:
+    class RecoverModelError(AbstractCapability[Any]):
+        async def on_model_request_error(
+            self,
+            ctx: RunContext[Any],
+            *,
+            request_context: ModelRequestContext,
+            error: Exception,
+        ) -> ModelResponse:
+            return ModelResponse(parts=[TextPart(f'recovered: {error}')], model_name=request_context.model.model_name)
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        raise RuntimeError('provider failed')
+
+    agent = Agent(
+        FunctionModel(model_fn),
+        capabilities=[Instrumentation(settings=InstrumentationSettings()), RecoverModelError()],
+    )
+    assert agent.run_sync('Hello').output == 'recovered: provider failed'
+
+    [chat_span] = [span for span in _get_spans(capfire) if span['name'].startswith('chat ')]
+    assert chat_span['attributes']['gen_ai.output.messages'] == [
+        {'role': 'assistant', 'parts': [{'type': 'text', 'content': 'recovered: provider failed'}]}
+    ]
+    _assert_span_ok_without_exception(chat_span)
+
+
+class _PassModelRequestErrorOn(AbstractCapability[Any]):
+    async def on_model_request_error(
+        self, ctx: RunContext[Any], *, request_context: ModelRequestContext, error: Exception
+    ) -> ModelResponse:
+        raise error
+
+
+async def _stream_fails_as_it_opens(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+    raise ModelHTTPError(503, 'model', body='overloaded')
+    yield  # pragma: no cover
+
+
+async def _stream_fails_after_first_chunk(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+    yield 'partial '
+    raise ModelHTTPError(503, 'model', body='overloaded')
+
+
+@pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
+@pytest.mark.parametrize('stream_function', [_stream_fails_as_it_opens, _stream_fails_after_first_chunk])
+@pytest.mark.parametrize('error_hook', [False, True])
+async def test_chat_span_records_streamed_model_error(
+    capfire: CaptureLogfire,
+    stream_function: Callable[[list[ModelMessage], AgentInfo], AsyncIterator[str]],
+    error_hook: bool,
+) -> None:
+    """A streamed request whose model stream fails marks its `chat` span as a request that isn't streamed does.
+
+    The stream's error surfaces in the task consuming it, which then cancels the task holding the span. Without an
+    `on_model_request_error` hook the stream is opened by its first pull, so a failure to open it surfaces there too;
+    with one, the stream is opened before it's handed over, and a failure to open it reaches the span directly.
+
+    This is not a VCR test: a provider can't be made to fail a stream on cue, as it opens or after its first chunk,
+    and what the spans record of the failure doesn't depend on which provider failed.
+    """
+    capabilities: list[AbstractCapability[Any]] = [Instrumentation(settings=InstrumentationSettings())]
+    if error_hook:
+        capabilities.append(_PassModelRequestErrorOn())
+    agent = Agent(FunctionModel(stream_function=stream_function), capabilities=capabilities)
+
+    with pytest.raises(ModelHTTPError, match='overloaded'):
+        async with agent.run_stream('Hello') as result:
+            async for _ in result.stream_text(debounce_by=None):
+                pass
+
+    spans = _get_spans(capfire)
+    [chat_span] = [span for span in spans if span['name'].startswith('chat ')]
+    [run_span] = [span for span in spans if span['name'].startswith('invoke_agent ')]
+    message = 'status_code: 503, model_name: model, body: overloaded'
+    _assert_span_recorded_exception(chat_span, 'pydantic_ai.exceptions.ModelHTTPError', message, escaped=False)
+    _assert_span_recorded_exception(run_span, 'pydantic_ai.exceptions.ModelHTTPError', message, escaped=False)
+
+
+@pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
+@pytest.mark.parametrize('recovered', [False, True])
+async def test_chat_span_ok_when_stream_consumer_raises(capfire: CaptureLogfire, recovered: bool) -> None:
+    """An error the code consuming a healthy stream raises is the run's, not the model request's.
+
+    `recovered` streams a response an `on_model_request_error` hook recovered, replayed in place of the model's stream.
+
+    This is not a VCR test: the error is the consumer's, which a recorded provider response wouldn't change.
+    """
+
+    class RecoverModelError(AbstractCapability[Any]):
+        async def on_model_request_error(
+            self, ctx: RunContext[Any], *, request_context: ModelRequestContext, error: Exception
+        ) -> ModelResponse:
+            return ModelResponse(parts=[TextPart('recovered')])
+
+    async def stream_function(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        if recovered:
+            raise ModelHTTPError(503, 'model', body='overloaded')
+        yield 'partial '
+        yield 'rest'  # pragma: no cover
+
+    capabilities: list[AbstractCapability[Any]] = [Instrumentation(settings=InstrumentationSettings())]
+    if recovered:
+        capabilities.append(RecoverModelError())
+    agent = Agent(FunctionModel(stream_function=stream_function), capabilities=capabilities)
+
+    with pytest.raises(RuntimeError, match='consumer failed'):
+        async with agent.run_stream('Hello') as result:
+            async for _ in result.stream_text(debounce_by=None):
+                raise RuntimeError('consumer failed')
+
+    spans = _get_spans(capfire)
+    [chat_span] = [span for span in spans if span['name'].startswith('chat ')]
+    [run_span] = [span for span in spans if span['name'].startswith('invoke_agent ')]
+    _assert_span_ok_without_exception(chat_span)
+    _assert_span_recorded_exception(run_span, 'RuntimeError', 'consumer failed', escaped=False)
+
+
+@pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
+async def test_chat_span_records_streamed_model_error_the_consumer_replaced(capfire: CaptureLogfire) -> None:
+    """The `chat` span records the model stream's error even when the consumer raises another one in its place.
+
+    This is not a VCR test: a provider can't be made to fail a stream on cue after its first chunk.
+    """
+    agent = Agent(
+        FunctionModel(stream_function=_stream_fails_after_first_chunk),
+        capabilities=[Instrumentation(settings=InstrumentationSettings())],
+    )
+
+    with pytest.raises(RuntimeError, match='consumer failed'):
+        async with agent.run_stream('Hello') as result:
+            try:
+                async for _ in result.stream_text(debounce_by=None):
+                    pass
+            except ModelHTTPError as e:
+                raise RuntimeError('consumer failed') from e
+
+    spans = _get_spans(capfire)
+    [chat_span] = [span for span in spans if span['name'].startswith('chat ')]
+    [run_span] = [span for span in spans if span['name'].startswith('invoke_agent ')]
+    _assert_span_recorded_exception(
+        chat_span,
+        'pydantic_ai.exceptions.ModelHTTPError',
+        'status_code: 503, model_name: model, body: overloaded',
+        escaped=False,
+    )
+    _assert_span_recorded_exception(run_span, 'RuntimeError', 'consumer failed', escaped=False)
+
+
+@pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
+def test_chat_span_usage_comes_from_provider_response_before_after_hook_replacement(
+    capfire: CaptureLogfire,
+) -> None:
+    class ReplaceResponse(AbstractCapability[Any]):
+        async def after_model_request(
+            self,
+            ctx: RunContext[Any],
+            *,
+            request_context: ModelRequestContext,
+            response: ModelResponse,
+        ) -> ModelResponse:
+            return ModelResponse(parts=[TextPart('replacement')], usage=RequestUsage())
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[TextPart('provider output')], usage=RequestUsage(input_tokens=7, output_tokens=3))
+
+    result = Agent(
+        FunctionModel(model_fn),
+        capabilities=[Instrumentation(settings=InstrumentationSettings()), ReplaceResponse()],
+    ).run_sync('Hello')
+
+    assert result.output == 'replacement'
+    [chat_span] = [span for span in _get_spans(capfire) if span['name'].startswith('chat ')]
+    assert chat_span['attributes']['gen_ai.usage.input_tokens'] == 7
+    assert chat_span['attributes']['gen_ai.usage.output_tokens'] == 3
+
+
+@pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
+def test_output_function_span_ok_when_on_output_process_error_recovers(capfire: CaptureLogfire) -> None:
+    class RecoverOutputError(AbstractCapability[Any]):
+        async def on_output_process_error(
+            self,
+            ctx: RunContext[Any],
+            *,
+            output_context: OutputContext,
+            output: Any,
+            error: Exception,
+        ) -> Any:
+            return {'recovered': str(error)}
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[TextPart('model output')])
+
+    def output_function(value: str) -> str:
+        raise RuntimeError(f'cannot process {value}')
+
+    agent = Agent(
+        FunctionModel(model_fn),
+        output_type=TextOutput(output_function),
+        capabilities=[Instrumentation(settings=InstrumentationSettings()), RecoverOutputError()],
+    )
+    assert agent.run_sync('Hello').output == {'recovered': 'cannot process model output'}
+
+    output_span = _get_tool_span(capfire)
+    assert output_span['attributes']['gen_ai.tool.call.result'] == {'recovered': 'cannot process model output'}
+    _assert_span_ok_without_exception(output_span)
+
+
+@pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
+def test_output_function_span_error_when_after_output_process_raises_model_retry(
+    capfire: CaptureLogfire,
+) -> None:
+    @dataclass
+    class RetryOutputResult(AbstractCapability[Any]):
+        retried: bool = False
+
+        async def after_output_process(
+            self, ctx: RunContext[Any], *, output_context: OutputContext, output: Any
+        ) -> Any:
+            if not self.retried:
+                self.retried = True
+                raise ModelRetry('reject output result')
+            return output
+
+    call_count = 0
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        nonlocal call_count
+        call_count += 1
+        return ModelResponse(parts=[TextPart(f'model output {call_count}')])
+
+    def output_function(value: str) -> str:
+        return value.upper()
+
+    agent = Agent(
+        FunctionModel(model_fn),
+        output_type=TextOutput(output_function),
+        capabilities=[Instrumentation(settings=InstrumentationSettings()), RetryOutputResult()],
+    )
+    assert agent.run_sync('Hello').output == 'MODEL OUTPUT 2'
+
+    output_spans = [span for span in _get_spans(capfire) if span['name'].startswith('execute_tool output_function')]
+    assert len(output_spans) == 2
+    assert 'gen_ai.tool.call.result' not in output_spans[0]['attributes']
+    _assert_span_recorded_exception(output_spans[0], 'pydantic_ai.exceptions.ModelRetry', 'reject output result')
+
+
+@pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
+def test_run_span_ok_when_on_run_error_recovers(capfire: CaptureLogfire) -> None:
+    class RecoverRunError(AbstractCapability[Any]):
+        async def on_run_error(self, ctx: RunContext[Any], *, error: BaseException) -> AgentRunResult[Any]:
+            return AgentRunResult(output=f'recovered: {error}')
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        raise RuntimeError('graph iteration failed')
+
+    agent = Agent(
+        FunctionModel(model_fn),
+        capabilities=[Instrumentation(settings=InstrumentationSettings()), RecoverRunError()],
+    )
+    assert agent.run_sync('Hello').output == 'recovered: graph iteration failed'
+
+    run_span = next(span for span in _get_spans(capfire) if span['name'] == 'invoke_agent agent')
+    assert run_span['attributes']['final_result'] == 'recovered: graph iteration failed'
+    _assert_span_ok_without_exception(run_span)
+
+
+@pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
+def test_run_span_error_when_after_run_raises(capfire: CaptureLogfire) -> None:
+    """An `after_run` failure is inside the run span and marks it as an error."""
+
+    class FailAfterRun(AbstractCapability[Any]):
+        async def after_run(self, ctx: RunContext[Any], *, result: AgentRunResult[Any]) -> AgentRunResult[Any]:
+            raise RuntimeError('after run failed')
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[TextPart('model output')])
+
+    agent = Agent(
+        FunctionModel(model_fn),
+        capabilities=[Instrumentation(settings=InstrumentationSettings()), FailAfterRun()],
+    )
+    with pytest.raises(RuntimeError, match='after run failed'):
+        agent.run_sync('Hello')
+
+    run_span = next(span for span in _get_spans(capfire) if span['name'] == 'invoke_agent agent')
+    assert 'final_result' not in run_span['attributes']
+    _assert_span_recorded_exception(run_span, 'RuntimeError', 'after run failed', escaped=False)
+
+
+@pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
+@pytest.mark.parametrize('include_content', [True, False])
+def test_skip_tool_execution_records_replacement_result_without_error(
+    capfire: CaptureLogfire, include_content: bool
+) -> None:
+    @dataclass
+    class SkipExecutionCap(AbstractCapability[Any]):
+        async def before_tool_execute(
+            self, ctx: RunContext[Any], *, call: ToolCallPart, tool_def: ToolDefinition, args: dict[str, Any]
+        ) -> dict[str, Any]:
+            raise SkipToolExecution({'skipped': True})
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts):
+            return ModelResponse(parts=[TextPart('done')])
+        return ModelResponse(parts=[ToolCallPart('my_tool', {'x': 1}, tool_call_id='call-1')])
+
+    agent = Agent(
+        FunctionModel(model_fn),
+        capabilities=[
+            Instrumentation(settings=InstrumentationSettings(version=5, include_content=include_content)),
+            SkipExecutionCap(),
+        ],
+    )
+
+    @agent.tool_plain
+    def my_tool(x: int) -> int:  # pragma: no cover
+        return x
+
+    result = agent.run_sync('Hello')
+    assert result.output == 'done'
+
+    tool_span = _get_tool_span(capfire)
+    if include_content:
+        assert tool_span['attributes']['gen_ai.tool.call.result'] == {'skipped': True}
+    else:
+        assert 'gen_ai.tool.call.result' not in tool_span['attributes']
+    assert 'logfire.level_num' not in tool_span['attributes']
+    assert 'events' not in tool_span
 
 
 @pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
@@ -4116,6 +4957,27 @@ async def test_instrumentation_capability_with_noop_tracer() -> None:
 
 
 @pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
+async def test_instrumentation_error_path_with_noop_tracer() -> None:
+    """A deferred model-request error under a no-op tracer skips input attribute population."""
+    from opentelemetry.trace import NoOpTracerProvider
+
+    class FailBeforeModelRequest(AbstractCapability[Any]):
+        async def before_model_request(self, ctx: RunContext[Any], request_context: Any) -> Any:
+            raise RuntimeError('boom')
+
+    agent = Agent(
+        model=TestModel(),
+        capabilities=[
+            Instrumentation(settings=InstrumentationSettings(tracer_provider=NoOpTracerProvider())),
+            FailBeforeModelRequest(),
+        ],
+    )
+
+    with pytest.raises(RuntimeError, match='boom'):
+        await agent.run('hello')
+
+
+@pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
 async def test_instrument_combines_with_outermost_and_innermost_capabilities() -> None:
     """Auto-prepending `Instrumentation` must not wrap a `CombinedCapability` that
     already contains both an outermost and innermost cap — the wrap would force
@@ -4487,25 +5349,141 @@ async def test_nested_delegation_spans_sum_to_the_runs_total(capfire: CaptureLog
 
 
 @pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
+async def test_sub_agent_cost_rolls_up_to_the_root_conversation(capfire: CaptureLogfire) -> None:
+    """Adding up chat-span tokens by top-level conversation counts every sub-agent's tokens in the chat.
+
+    The middle run gets its own `conversation_id`, as `SubAgents` gives each child, so adding up by
+    `gen_ai.conversation.id` alone leaves its tokens out of the chat. Its spans also carry
+    `pydantic_ai.root_conversation_id`. The leaf, started from the middle run, reuses the chat's
+    `conversation_id`, so like the top-level run its spans don't carry the attribute, and the sum
+    uses `gen_ai.conversation.id` for them, as the docs say to.
+
+    This is not a VCR test: it checks which attributes the spans carry, which a recorded provider
+    response wouldn't change, and fixed token counts keep the sums easy to check.
+    """
+
+    def leaf_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[TextPart('leaf')], usage=RequestUsage(input_tokens=1))
+
+    leaf = Agent(FunctionModel(leaf_fn), name='leaf', capabilities=[Instrumentation()])
+
+    def delegating_fn(tool_name: str, tokens: int):
+        def fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            usage = RequestUsage(input_tokens=tokens)
+            if len(messages) == 1:
+                return ModelResponse(parts=[ToolCallPart(tool_name, {})], usage=usage)
+            return ModelResponse(parts=[TextPart('done')], usage=usage)
+
+        return fn
+
+    middle = Agent(FunctionModel(delegating_fn('ask_leaf', 10)), name='middle', capabilities=[Instrumentation()])
+
+    @middle.tool_plain
+    async def ask_leaf() -> str:
+        return (await leaf.run('x', conversation_id='chat')).output
+
+    top = Agent(FunctionModel(delegating_fn('ask_middle', 100)), name='top', capabilities=[Instrumentation()])
+
+    @top.tool_plain
+    async def ask_middle() -> str:
+        return (await middle.run('x', conversation_id='middle-conversation')).output
+
+    await top.run('go', conversation_id='chat')
+
+    cost_by_chat: dict[str, int] = {}
+    for span in capfire.exporter.exported_spans_as_dict():
+        attributes = span['attributes']
+        if attributes.get('gen_ai.operation.name') == 'chat':
+            chat = attributes.get('pydantic_ai.root_conversation_id', attributes['gen_ai.conversation.id'])
+            cost_by_chat[chat] = cost_by_chat.get(chat, 0) + attributes['gen_ai.usage.input_tokens']
+    assert cost_by_chat == snapshot({'chat': 221})
+
+    root_by_run = {
+        span['attributes']['gen_ai.agent.name']: span['attributes'].get('pydantic_ai.root_conversation_id')
+        for span in capfire.exporter.exported_spans_as_dict()
+        if span['attributes'].get('gen_ai.operation.name') == 'invoke_agent'
+    }
+    assert root_by_run == snapshot({'leaf': None, 'middle': 'chat', 'top': None})
+    leaf_chat_roots = {
+        span['attributes'].get('pydantic_ai.root_conversation_id')
+        for span in capfire.exporter.exported_spans_as_dict()
+        if span['attributes'].get('gen_ai.operation.name') == 'chat'
+        and span['attributes']['gen_ai.agent.name'] == 'leaf'
+    }
+    assert leaf_chat_roots == snapshot({None})
+    root_by_tool = {
+        span['attributes']['gen_ai.tool.name']: span['attributes'].get('pydantic_ai.root_conversation_id')
+        for span in capfire.exporter.exported_spans_as_dict()
+        if span['attributes'].get('gen_ai.operation.name') == 'execute_tool'
+    }
+    assert root_by_tool == snapshot({'ask_middle': None, 'ask_leaf': 'chat'})
+
+
+@pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
+async def test_root_conversation_id_ignores_incoming_baggage(capfire: CaptureLogfire) -> None:
+    """A top-level conversation ID sent in a request's baggage header doesn't reach the run's spans.
+
+    A web app's OTel setup fills baggage from the `baggage` header of each request, and Logfire
+    copies every baggage key onto each span it starts. Without the agent run removing the key, a
+    client could make a top-level run's cost count under a conversation it picked. The baggage is
+    attached by hand here, as an OTel HTTP integration would.
+
+    This is not a VCR test: it checks which attributes the spans carry, which a recorded provider
+    response wouldn't change.
+    """
+    agent = Agent(TestModel(), name='top', capabilities=[Instrumentation()])
+
+    token = otel_context.attach(otel_baggage.set_baggage('pydantic_ai.root_conversation_id', 'someone-elses-chat'))
+    try:
+        await agent.run('hi', conversation_id='chat')
+    finally:
+        otel_context.detach(token)
+
+    spans = capfire.exporter.exported_spans_as_dict()
+    assert [
+        (
+            span['name'],
+            span['attributes'].get('gen_ai.conversation.id'),
+            span['attributes'].get('pydantic_ai.root_conversation_id'),
+        )
+        for span in spans
+    ] == snapshot([('chat test', 'chat', None), ('invoke_agent top', 'chat', None)])
+
+
+@pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
+@pytest.mark.parametrize('stream', [False, True])
 @pytest.mark.parametrize('include_content', [True, False])
-def test_model_request_exception_events_honor_include_content(capfire: CaptureLogfire, include_content: bool) -> None:
+async def test_model_request_exception_events_honor_include_content(
+    capfire: CaptureLogfire, include_content: bool, stream: bool
+) -> None:
     """The model request span follows the same rule as the tool and agent run spans.
 
     A provider error carries the response body in its message -- providers echo request content
     into those, moderation and invalid-content responses in particular -- so the exception event
     and the status description on the `chat` span have to follow the setting like the rest.
+
+    This is not a VCR test: it checks what the spans keep of an error, which a recorded provider response wouldn't
+    change.
     """
 
     def fail(messages: list[ModelMessage], _: AgentInfo) -> ModelResponse:
         raise ModelHTTPError(status_code=400, model_name='fn', body='invalid content: prompt-secret')
 
+    async def fail_stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        fail(messages, info)
+        yield ''  # pragma: no cover
+
     agent = Agent(
-        FunctionModel(fail),
+        FunctionModel(fail, stream_function=fail_stream),
         capabilities=[Instrumentation(settings=InstrumentationSettings(include_content=include_content))],
     )
 
     with pytest.raises(ModelHTTPError):
-        agent.run_sync('Hello')
+        if stream:
+            async with agent.run_stream('Hello') as result:
+                await result.get_output()
+        else:
+            await agent.run('Hello')
 
     spans = capfire.exporter.exported_spans_as_dict()
     events = [
@@ -4515,7 +5493,7 @@ def test_model_request_exception_events_honor_include_content(capfire: CaptureLo
         if event['name'] == 'exception'
     ]
     assert [(name, attributes['exception.type'], attributes['exception.escaped']) for name, attributes in events] == [
-        ('chat function:fail:', 'pydantic_ai.exceptions.ModelHTTPError', 'False'),
+        ('chat function:fail:fail_stream', 'pydantic_ai.exceptions.ModelHTTPError', 'False'),
         ('invoke_agent agent', 'pydantic_ai.exceptions.ModelHTTPError', 'False'),
     ]
     descriptions = [span.status.description for span in capfire.exporter.exported_spans if span.status.description]
@@ -4591,3 +5569,500 @@ def test_exception_recording_skipped_when_span_is_not_recording() -> None:
     )
     with pytest.raises(Unformattable):
         agent.run_sync('hello')
+
+
+@pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
+def test_model_request_attributes_are_not_serialized_when_span_is_not_recording() -> None:
+    """A sampled-out request span drops its attributes, so the request isn't serialized for it."""
+    serializations: list[str] = []
+
+    class Tracked(BaseModel):
+        @model_serializer
+        def serialize(self) -> str:
+            serializations.append('tracked')
+            return 'tracked'
+
+    agent = Agent(
+        TestModel(call_tools=[]),
+        capabilities=[
+            Instrumentation(settings=InstrumentationSettings(tracer_provider=TracerProvider(sampler=ALWAYS_OFF)))
+        ],
+    )
+
+    @agent.tool_plain(metadata={'tracked': Tracked()})
+    def get_weather(city: str) -> str:
+        return city  # pragma: no cover
+
+    assert agent.run_sync('hello').output == 'success (no tool calls)'
+    assert serializations == []
+
+
+@pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
+def test_run_span_reports_the_runs_own_usage_when_a_conversation_carries_the_total(
+    capfire: CaptureLogfire,
+) -> None:
+    """`conversation=` is the other way a run is handed a non-zero starting usage.
+
+    A `Conversation` carries the running total so `UsageLimits` can budget the whole conversation,
+    which means the second run starts from the first run's tokens exactly as `usage=` does. The
+    span has to report what this run added either way, or a conversation's spend stops being the
+    sum of its runs.
+    """
+    agent = Agent(TestModel(custom_output_text='hi'), capabilities=[Instrumentation()])
+
+    first = agent.run_sync('one', conversation=Conversation())
+    second = agent.run_sync('two', conversation=first.conversation)
+
+    reported = [
+        span['attributes']['gen_ai.aggregated_usage.input_tokens']
+        for span in capfire.exporter.exported_spans_as_dict()
+        if 'gen_ai.aggregated_usage.input_tokens' in span['attributes']
+    ]
+    assert reported == snapshot([51, 52])
+    assert second.conversation.usage.input_tokens == snapshot(103)
+
+
+@pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
+def test_retried_tool_and_output_spans_carry_the_retry_attributes(
+    get_logfire_summary: Callable[[], LogfireSummary],
+) -> None:
+    """A span whose call or output has to be made again says why and which attempt that is.
+
+    A tool's own `ModelRetry` reaches the span already wrapped as the retry; one a hook raises, and one
+    an output function raises, is turned into the retry outside the span, so its attempt is the next on
+    the counter the span's `RunContext` reports.
+    """
+    hook_calls = 0
+
+    def respond(messages: list[ModelMessage], _: AgentInfo) -> ModelResponse:
+        step = len([m for m in messages if isinstance(m, ModelResponse)])
+        if step == 0:
+            return ModelResponse(parts=[ToolCallPart('flaky', {}, tool_call_id='c1')])
+        if step == 1:
+            return ModelResponse(parts=[ToolCallPart('hooked', {}, tool_call_id='c2')])
+        return ModelResponse(parts=[TextPart('bad' if step == 2 else 'good')])
+
+    def shout(text: str) -> str:
+        if text == 'bad':
+            raise ModelRetry('the answer has to be good')
+        return text.upper()
+
+    hooks = Hooks()
+
+    @hooks.on.after_tool_execute
+    async def reject_once(
+        ctx: RunContext[None], *, call: ToolCallPart, tool_def: ToolDefinition, args: Any, result: Any
+    ):
+        nonlocal hook_calls
+        if call.tool_name == 'hooked':
+            hook_calls += 1
+            if hook_calls == 1:
+                raise ModelRetry('hook says no')
+        return result
+
+    agent = Agent(
+        FunctionModel(respond),
+        output_type=TextOutput(shout),
+        retries={'tools': 2, 'output': 3},
+        capabilities=[Instrumentation(settings=InstrumentationSettings()), hooks],
+    )
+    flaky_calls = 0
+
+    @agent.tool_plain
+    def flaky() -> str:
+        nonlocal flaky_calls
+        flaky_calls += 1
+        if flaky_calls == 1:
+            raise ModelRetry('try again')
+        return 'ok'  # pragma: no cover
+
+    @agent.tool_plain
+    def hooked() -> str:
+        return 'ok'
+
+    assert agent.run_sync('go').output == 'GOOD'
+
+    retry_attributes = [
+        {key: value for key, value in attributes.items() if '.retry.' in key}
+        for attributes in get_logfire_summary().attributes.values()
+        if attributes.get('gen_ai.operation.name') == 'execute_tool'
+    ]
+    assert [attributes for attributes in retry_attributes if attributes] == snapshot(
+        [
+            {
+                'pydantic_ai.tool.retry.cause': 'model_retry',
+                'pydantic_ai.tool.retry.attempt': 1,
+                'pydantic_ai.tool.retry.max_retries': 2,
+            },
+            {
+                'pydantic_ai.tool.retry.cause': 'model_retry',
+                'pydantic_ai.tool.retry.attempt': 1,
+                'pydantic_ai.tool.retry.max_retries': 2,
+            },
+            {
+                'pydantic_ai.output.retry.cause': 'model_retry',
+                'pydantic_ai.output.retry.attempt': 1,
+                'pydantic_ai.output.retry.max_retries': 3,
+            },
+        ]
+    )
+
+
+@pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
+def test_a_retry_past_the_budget_records_its_cause_alone(
+    get_logfire_summary: Callable[[], LogfireSummary],
+) -> None:
+    """A failure past the budget ends the run instead of retrying, so its span claims no attempt."""
+
+    def respond(messages: list[ModelMessage], _: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[ToolCallPart('hooked', {}, tool_call_id='c1')])
+
+    hooks = Hooks()
+
+    @hooks.on.after_tool_execute
+    async def reject(ctx: RunContext[None], *, call: ToolCallPart, tool_def: ToolDefinition, args: Any, result: Any):
+        raise ModelRetry('hook says no')
+
+    agent = Agent(
+        FunctionModel(respond),
+        retries={'tools': 0},
+        capabilities=[Instrumentation(settings=InstrumentationSettings()), hooks],
+    )
+
+    @agent.tool_plain
+    def hooked() -> str:
+        return 'ok'
+
+    with pytest.raises(UnexpectedModelBehavior, match='exceeded max retries'):
+        agent.run_sync('go')
+
+    [tool_span] = [
+        attributes
+        for attributes in get_logfire_summary().attributes.values()
+        if attributes.get('gen_ai.operation.name') == 'execute_tool'
+    ]
+    assert {key: value for key, value in tool_span.items() if '.retry.' in key} == {
+        'pydantic_ai.tool.retry.cause': 'model_retry'
+    }
+
+
+def _sends(messages: list[ModelMessage], prompt: str) -> bool:
+    """Whether the request being sent carries `prompt`, as a user prompt or as what a tool returned."""
+    return any(
+        isinstance(part, UserPromptPart | ToolReturnPart) and part.content == prompt for part in messages[-1].parts
+    )
+
+
+def _answer(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    # A provider rejects an empty request, as when the history repair drops every part of one.
+    if _sends(messages, 'fail') or not messages[-1].parts:
+        raise RuntimeError('the model failed')
+    if _sends(messages, 'call a tool'):
+        return ModelResponse(parts=[ToolCallPart('a_tool')])
+    if _sends(messages, 'call a tool, then fail'):
+        return ModelResponse(parts=[ToolCallPart('returns_fail')])
+    if info.output_tools:
+        return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, {'response': 1})])
+    return ModelResponse(parts=[TextPart('an answer')])
+
+
+def a_tool() -> str:
+    return 'done'
+
+
+def returns_fail() -> str:
+    return 'fail'
+
+
+def copy_messages(messages: list[ModelMessage]) -> list[ModelMessage]:
+    return copy.deepcopy(messages)
+
+
+fails_before_run = Hooks()
+
+
+@fails_before_run.on.before_run
+async def _fail_before_run(ctx: RunContext[None]) -> None:
+    if ctx.prompt == 'fail':
+        raise RuntimeError('before_run failed')
+
+
+@dataclass(frozen=True)
+class RunSpanIndexCase:
+    id: str
+    prompts: tuple[str | None, ...]
+    """One run per prompt, each given the previous run's messages; the span checked is the last run's."""
+    expected_index: int | None
+    """`None` when the span leaves `pydantic_ai.new_message_index` out, which reads as 0."""
+    failed_run_tail: list[object] | None = None
+    """`pydantic_ai.all_messages` from the index on, for a last run that fails.
+
+    A last run that succeeds is checked against its `new_messages()` instead.
+    """
+    history: tuple[ModelMessage, ...] = ()
+    system_prompt: str | tuple[str, ...] = ()
+    output_type: type[str] | type[int] = str
+    capabilities: tuple[AbstractCapability[object], ...] = ()
+    marks: tuple[pytest.MarkDecorator, ...] = ()
+
+
+RUN_SPAN_INDEX_CASES = [
+    RunSpanIndexCase(
+        # The system prompt and the user prompt of the first request make two `all_messages` entries.
+        id='system-prompt-second-run',
+        prompts=('question 1', 'question 2'),
+        system_prompt='Be brief.',
+        expected_index=3,
+    ),
+    RunSpanIndexCase(
+        # Each run's prompt merges into the request that returned the previous run's output.
+        id='structured-output-third-run',
+        prompts=('question 1', 'question 2', 'question 3'),
+        output_type=int,
+        expected_index=5,
+    ),
+    RunSpanIndexCase(
+        # The processor drops the earlier run, so every message recorded is this run's.
+        id='history-processor-trims-earlier-runs',
+        prompts=('question 1', 'question 2'),
+        capabilities=(ProcessHistory(lambda messages: messages[-1:]),),
+        expected_index=None,
+        marks=(pytest.mark.moves_cache_prefix(reason=HOOK_REWRITES_REQUEST),),
+    ),
+    RunSpanIndexCase(
+        id='resumed-without-prompt',
+        prompts=(None,),
+        history=(
+            ModelRequest(parts=[UserPromptPart('question 1')]),
+            ModelResponse(parts=[TextPart('an answer')]),
+            ModelRequest(parts=[UserPromptPart('question 2')]),
+        ),
+        expected_index=3,
+    ),
+    # A failed run records the last request it sent, so the index is where the run's own messages start
+    # in that request.
+    RunSpanIndexCase(
+        # The resumed request is the history the run was given, so the run added nothing.
+        id='resumed-without-prompt-model-fails',
+        prompts=(None,),
+        history=(
+            ModelRequest(parts=[UserPromptPart('question 1')]),
+            ModelResponse(parts=[TextPart('an answer')]),
+            ModelRequest(parts=[UserPromptPart('fail')]),
+        ),
+        expected_index=3,
+        failed_run_tail=[],
+    ),
+    RunSpanIndexCase(
+        # The processor drops the tool call this run added, the history repair then drops its orphaned
+        # tool return, and the model fails on the empty request: nothing the run added is recorded.
+        id='history-processor-drops-the-runs-tool-call-model-fails',
+        prompts=('call a tool',),
+        history=(
+            ModelRequest(parts=[UserPromptPart('question 1')]),
+            ModelResponse(parts=[TextPart('an answer')]),
+        ),
+        capabilities=(ProcessHistory(lambda messages: [*messages[:2], *messages[2:][-1:]]),),
+        expected_index=2,
+        failed_run_tail=[],
+        marks=(pytest.mark.moves_cache_prefix(reason=HOOK_REWRITES_REQUEST),),
+    ),
+    RunSpanIndexCase(
+        # The earlier run's system prompt and user prompt make two entries.
+        id='system-prompt-second-run-model-fails',
+        prompts=('question 1', 'fail'),
+        system_prompt='Be brief.',
+        expected_index=3,
+        failed_run_tail=[{'role': 'user', 'parts': [{'type': 'text', 'content': 'fail'}]}],
+    ),
+    RunSpanIndexCase(
+        # The request merges this run's prompt into the one that returned the earlier run's output.
+        id='structured-output-second-run-model-fails',
+        prompts=('question 1', 'fail'),
+        output_type=int,
+        expected_index=2,
+        failed_run_tail=[
+            {
+                'role': 'user',
+                'parts': [
+                    {
+                        'type': 'tool_call_response',
+                        'id': IsStr(),
+                        'name': 'final_result',
+                        'result': 'Final result processed.',
+                    },
+                    {'type': 'text', 'content': 'fail'},
+                ],
+            }
+        ],
+    ),
+    RunSpanIndexCase(
+        # The processor drops the earlier run, so every message recorded is this run's.
+        id='history-processor-trims-earlier-runs-model-fails',
+        prompts=('question 1', 'fail'),
+        capabilities=(ProcessHistory(lambda messages: messages[-1:]),),
+        expected_index=None,
+        failed_run_tail=[{'role': 'user', 'parts': [{'type': 'text', 'content': 'fail'}]}],
+        marks=(pytest.mark.moves_cache_prefix(reason=HOOK_REWRITES_REQUEST),),
+    ),
+    RunSpanIndexCase(
+        # The resumed request is history the run was given, after a request that makes two entries.
+        id='resumed-without-prompt-system-prompt-model-fails',
+        prompts=(None,),
+        history=(
+            ModelRequest(parts=[SystemPromptPart('Be brief.'), UserPromptPart('question 1')]),
+            ModelResponse(parts=[TextPart('an answer')]),
+            ModelRequest(parts=[UserPromptPart('fail')]),
+        ),
+        system_prompt='Be brief.',
+        expected_index=4,
+        failed_run_tail=[],
+    ),
+    RunSpanIndexCase(
+        # The request holds copies of the run's parts, which still carry its `run_id`.
+        id='history-processor-copies-messages-model-fails',
+        prompts=('question 1', 'fail'),
+        capabilities=(ProcessHistory(copy_messages),),
+        expected_index=2,
+        failed_run_tail=[{'role': 'user', 'parts': [{'type': 'text', 'content': 'fail'}]}],
+    ),
+    RunSpanIndexCase(
+        # The copied resumed request carries this run's `run_id`, but the run was given it.
+        id='resumed-without-prompt-history-processor-copies-messages-model-fails',
+        prompts=(None,),
+        history=(
+            ModelRequest(parts=[UserPromptPart('question 1')]),
+            ModelResponse(parts=[TextPart('an answer')]),
+            ModelRequest(parts=[UserPromptPart('fail')]),
+        ),
+        capabilities=(ProcessHistory(copy_messages),),
+        expected_index=3,
+        failed_run_tail=[],
+    ),
+    RunSpanIndexCase(
+        # The processor rebuilds every message without its `run_id` or the run's parts, so the run's messages
+        # start where the run started.
+        id='history-processor-rebuilds-messages-tool-then-model-fails',
+        prompts=('call a tool, then fail',),
+        history=(
+            ModelRequest(parts=[UserPromptPart('question 1')]),
+            ModelResponse(parts=[TextPart('an answer')]),
+        ),
+        capabilities=(
+            ProcessHistory(
+                lambda messages: [
+                    ModelRequest(parts=copy.deepcopy(message.parts))
+                    if isinstance(message, ModelRequest)
+                    else ModelResponse(parts=copy.deepcopy(message.parts))
+                    for message in messages
+                ]
+            ),
+        ),
+        expected_index=2,
+        failed_run_tail=[
+            {'role': 'user', 'parts': [{'type': 'text', 'content': 'call a tool, then fail'}]},
+            {'role': 'assistant', 'parts': [{'type': 'tool_call', 'id': IsStr(), 'name': 'returns_fail'}]},
+            {
+                'role': 'user',
+                'parts': [{'type': 'tool_call_response', 'id': IsStr(), 'name': 'returns_fail', 'result': 'fail'}],
+            },
+        ],
+    ),
+    RunSpanIndexCase(
+        # The processor rebuilds the requests that hold a user prompt, so the run's first request carries neither its
+        # `run_id` nor its parts, while the response after it still holds the run's parts.
+        id='history-processor-rebuilds-prompt-requests-tool-then-model-fails',
+        prompts=('call a tool, then fail',),
+        history=(
+            ModelRequest(parts=[UserPromptPart('question 1')]),
+            ModelResponse(parts=[TextPart('an answer')]),
+        ),
+        capabilities=(
+            ProcessHistory(
+                lambda messages: [
+                    ModelRequest(parts=copy.deepcopy(message.parts))
+                    if isinstance(message, ModelRequest)
+                    and any(isinstance(part, UserPromptPart) for part in message.parts)
+                    else message
+                    for message in messages
+                ]
+            ),
+        ),
+        expected_index=2,
+        failed_run_tail=[
+            {'role': 'user', 'parts': [{'type': 'text', 'content': 'call a tool, then fail'}]},
+            {'role': 'assistant', 'parts': [{'type': 'tool_call', 'id': IsStr(), 'name': 'returns_fail'}]},
+            {
+                'role': 'user',
+                'parts': [{'type': 'tool_call_response', 'id': IsStr(), 'name': 'returns_fail', 'result': 'fail'}],
+            },
+        ],
+    ),
+    RunSpanIndexCase(
+        # The processor puts two messages ahead of the history, so the run's messages start after four.
+        id='history-processor-prepends-messages-model-fails',
+        prompts=('fail',),
+        history=(
+            ModelRequest(parts=[UserPromptPart('question 1')]),
+            ModelResponse(parts=[TextPart('an answer')]),
+        ),
+        capabilities=(
+            ProcessHistory(
+                lambda messages: [
+                    ModelRequest(parts=[UserPromptPart('background')]),
+                    ModelResponse(parts=[TextPart('noted')]),
+                    *messages[:],
+                ]
+            ),
+        ),
+        expected_index=4,
+        failed_run_tail=[{'role': 'user', 'parts': [{'type': 'text', 'content': 'fail'}]}],
+    ),
+    RunSpanIndexCase(
+        # The run fails before its first request, so only the history it was given is recorded.
+        id='system-prompt-second-run-fails-before-first-request',
+        prompts=('question 1', 'fail'),
+        system_prompt='Be brief.',
+        capabilities=(fails_before_run,),
+        expected_index=3,
+        failed_run_tail=[],
+    ),
+]
+
+
+@pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
+@pytest.mark.parametrize('case', [pytest.param(case, id=case.id, marks=case.marks) for case in RUN_SPAN_INDEX_CASES])
+def test_run_span_new_message_index(
+    case: RunSpanIndexCase, capfire: CaptureLogfire, get_logfire_summary: Callable[[], LogfireSummary]
+) -> None:
+    """`pydantic_ai.new_message_index` is where the run's own messages start in `pydantic_ai.all_messages`.
+
+    This is not a VCR test: it checks which attributes the run span carries, which a recorded provider
+    response wouldn't change.
+    """
+    settings = InstrumentationSettings()
+    agent = Agent(
+        FunctionModel(_answer),
+        system_prompt=case.system_prompt,
+        output_type=case.output_type,
+        tools=[a_tool, returns_fail],
+        capabilities=[*case.capabilities, Instrumentation(settings=settings)],
+    )
+    history = list(case.history)
+    *earlier_prompts, prompt = case.prompts
+    for earlier_prompt in earlier_prompts:
+        history = agent.run_sync(earlier_prompt, message_history=history).all_messages()
+    capfire.exporter.clear()
+
+    if case.failed_run_tail is None:
+        result = agent.run_sync(prompt, message_history=history)
+        expected_tail = settings.messages_to_otel_messages(result.new_messages())
+    else:
+        with pytest.raises(RuntimeError):
+            agent.run_sync(prompt, message_history=history)
+        expected_tail = case.failed_run_tail
+
+    run_span = get_logfire_summary().attributes[0]
+    index = run_span.get('pydantic_ai.new_message_index')
+    assert index == case.expected_index
+    assert json.loads(run_span['pydantic_ai.all_messages'])[index or 0 :] == expected_tail

@@ -8,8 +8,8 @@ helpers.
 - Import `TestModel` from `pydantic_ai.models.test` for model behavior.
 - Keep real provider calls out of tests.
 - Prefer `Agent(..., capabilities=[...])` tests for public behavior.
-- Mirror source packages under `tests/<capability>/`.
-- Use `pytest-anyio` for async capability/toolset behavior.
+- Mirror source packages under `tests/harness/<capability>/`.
+- Use anyio's pytest plugin for async capability/toolset behavior.
 
 ## Lower-Level Tests
 
@@ -24,6 +24,25 @@ Direct toolset tests are appropriate when you need to inspect:
 
 Use the `CodeMode` tests as the current reference for direct `RunContext` and
 `ToolManager` setup.
+
+## State Pydantic AI Produces
+
+Don't hand-build state that Pydantic AI is supposed to produce: post-discovery
+or post-load tool definitions, `ToolSearchReturnPart` contents, `RunContext`
+fields such as `discovered_tool_names` or `loaded_capability_ids`, or
+`ModelRequestParameters` reveal sets. A fixture like that encodes an
+assumption about Pydantic AI's behavior, and it keeps passing after that
+behavior changes, because the test never calls the code that changed.
+
+- Prefer driving the real flow: an `Agent` with a `FunctionModel` that calls
+  `search_tools` or `load_capability`, then assert on what the next request
+  carries.
+- Where the real flow is impractical, such as native tool-search parts that
+  only a provider returns, keep the fixture and add a companion contract test
+  that asserts Pydantic AI still produces or reads the state the fixture
+  encodes, and reference that test from the fixture.
+
+Hand-built state is fine for unit tests of harness-internal logic.
 
 ## Boundary Reproductions
 
@@ -64,8 +83,8 @@ Run Ruff across the repository. Run pytest and Pyright for the changed paths:
 ```bash
 uv run --no-sync ruff format --check .
 uv run --no-sync ruff check .
-uv run --no-sync pytest -p no:cacheprovider tests/<capability>
-PYRIGHT_PYTHON_IGNORE_WARNINGS=1 uv run --no-sync pyright pydantic_ai_harness/<module>.py tests/<module>.py
+uv run --no-sync pytest -p no:cacheprovider tests/harness/<capability>
+PYRIGHT_PYTHON_IGNORE_WARNINGS=1 uv run --no-sync pyright src/pydantic_ai_harness/pydantic_ai_harness/<capability>/ tests/harness/<capability>/
 ```
 
 CI runs the repository-wide typecheck, test, and combined coverage gates.

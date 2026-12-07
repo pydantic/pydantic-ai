@@ -7,21 +7,46 @@ import gc
 import re
 import threading
 import time
-from collections.abc import AsyncGenerator, Callable
-from contextlib import asynccontextmanager
-from typing import Any
+from collections.abc import AsyncGenerator, AsyncIterator, Callable, Mapping
+from contextlib import asynccontextmanager, suppress
+from typing import Any, assert_type
 
 import pytest
-from aws_durable_execution_sdk_python import durable_execution  # pyright: ignore[reportUnknownVariableType]
-from aws_durable_execution_sdk_python.config import StepConfig, StepSemantics
-from aws_durable_execution_sdk_python.exceptions import ExecutionError
-from aws_durable_execution_sdk_python.retries import RetryPresets
+from aws_durable_execution_sdk_python import (
+    DurableContext,
+    durable_execution,  # pyright: ignore[reportUnknownVariableType]
+)
+from aws_durable_execution_sdk_python.config import Duration, StepConfig, StepSemantics
+from aws_durable_execution_sdk_python.exceptions import (
+    ExecutionError,
+    NonDeterministicExecutionError,
+    SerDesError,
+    SuspendExecution,
+)
+from aws_durable_execution_sdk_python.retries import RetryDecision, RetryPresets
 from aws_durable_execution_sdk_python.serdes import DEFAULT_JSON_SERDES
+from inline_snapshot import snapshot
+from logfire.testing import CaptureLogfire
+from opentelemetry.sdk.metrics.export import ExponentialHistogramDataPoint, HistogramDataPoint
 
-from pydantic_ai import Agent, RunContext
+from pydantic_ai import Agent, RunContext, RunUsage
 from pydantic_ai._run_context import get_current_run_context
-from pydantic_ai.capabilities import AbstractCapability, durable_operation
-from pydantic_ai.exceptions import ApprovalRequired, CallDeferred, ModelRetry, UserError
+from pydantic_ai.capabilities import (
+    AbstractCapability,
+    BatchModelRequests,
+    Instrumentation,
+    ModelFallback,
+    durable_operation,
+)
+from pydantic_ai.exceptions import (
+    ApprovalRequired,
+    CallDeferred,
+    ModelAPIError,
+    ModelHTTPError,
+    ModelRateLimitError,
+    ModelRetry,
+    UserError,
+)
 from pydantic_ai.messages import (
     AgentStreamEvent,
     BinaryContent,
@@ -31,6 +56,7 @@ from pydantic_ai.messages import (
     TextPart,
     ToolCallPart,
     ToolReturn,
+    UserPromptPart,
 )
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
@@ -38,6 +64,7 @@ from pydantic_ai.tools import DeferredToolRequests, ToolDefinition
 from pydantic_ai.toolsets import FunctionToolset
 from pydantic_ai.toolsets._dynamic import DynamicToolset
 from pydantic_ai.toolsets.external import ExternalToolset
+from pydantic_ai_harness import CodeMode
 from pydantic_ai_harness.aws_lambda import (
     AWSLambdaDurability,
     _bridge,  # pyright: ignore[reportPrivateUsage]
@@ -45,11 +72,12 @@ from pydantic_ai_harness.aws_lambda import (
     durable_agent_handler,
     run_durable,
 )
+from tests._timeouts import READINESS_WAIT_TIMEOUT
 
+from ...batch_utils import FAST_BATCH_SETTINGS, SlowBatchTestModel
+from .._background_job import BackgroundJobModel
 from .conftest import FakeDurableContext
 from .test_aws_lambda_mcp import FakeMCPToolset
-
-_READINESS_WAIT_TIMEOUT = 5.0
 
 
 def tool_then_text(tool_name: str = 'act', args: dict[str, Any] | None = None) -> FunctionModel:
@@ -69,6 +97,16 @@ def build_agent(tool: Any, *, output_type: Any = None, **kwargs: Any) -> Agent[A
     tool.__name__ = 'act'
     agent.tool_plain(tool)
     return agent
+
+
+def user_prompts(messages: list[ModelMessage]) -> list[str]:
+    """The text of every user prompt in `messages`, in order."""
+    return [
+        part.content
+        for message in messages
+        for part in message.parts
+        if isinstance(part, UserPromptPart) and isinstance(part.content, str)
+    ]
 
 
 class TestDurableRun:
@@ -134,6 +172,26 @@ class TestDurableRun:
 
         assert [op.status for op in ctx.failed] == ['failed']
 
+    def test_in_flight_is_refused_in_handler_level_code(self) -> None:
+        """Lambda identifies each step by the order it starts in, so no work can run alongside the run."""
+        errors: list[str] = []
+
+        class StartsWork(AbstractCapability[None]):
+            async def before_run(self, ctx: RunContext[None]) -> None:
+                with pytest.raises(UserError) as exc_info:
+                    _ = ctx.in_flight
+                errors.append(str(exc_info.value))
+
+        agent = Agent(TestModel(), name='a', deps_type=type(None), capabilities=[StartsWork(), AWSLambdaDurability()])
+
+        run_durable(lambda: agent.run('go'), context=FakeDurableContext())
+
+        assert errors == snapshot(
+            [
+                '`ctx.in_flight` is not supported in AWS Lambda runs yet: AWS Lambda identifies each recorded step by the order it starts in, so on recovery work running alongside the run could start its steps in a different order and read the recorded result of another step (https://github.com/pydantic/pydantic-ai/issues/14500). Run the work in the tool call itself instead.'
+            ]
+        )
+
 
 class TestDurableAgentHandler:
     def test_runs_async_handler(self) -> None:
@@ -147,6 +205,21 @@ class TestDurableAgentHandler:
 
         assert handler({'prompt': 'go'}, ctx) == 'done'
         assert ctx.step_names == ['a__model.request']
+
+    def test_keeps_the_handler_context_type(self) -> None:
+        """The documented handler annotates `context: DurableContext`, which a decorator typed for the
+        structural `DurableStepContext` alone would reject under a type checker."""
+
+        @durable_agent_handler
+        async def handler(event: dict[str, Any], context: DurableContext) -> str:
+            raise NotImplementedError
+
+        @durable_agent_handler(cancel_timeout=30)
+        async def parameterized(event: dict[str, Any], context: DurableContext) -> str:
+            raise NotImplementedError
+
+        assert_type(handler, Callable[[Any, DurableContext], str])
+        assert_type(parameterized, Callable[[Any, DurableContext], str])
 
     def test_parameterized_form_passes_cancel_timeout(self, monkeypatch: pytest.MonkeyPatch) -> None:
         received: list[float] = []
@@ -220,6 +293,44 @@ class TestCapabilityOperation:
         run_durable(lambda: agent.run('go'), context=first)
 
         assert first.step_names[0] == 'a__capability__contributor.record'
+        assert contributor.calls == 1
+
+        resumed = FakeDurableContext(journal=first.operations)
+        result = run_durable(lambda: agent.run('go'), context=resumed)
+
+        assert result.output == 'done'
+        assert resumed.invoked == []
+        assert contributor.calls == 1
+
+    def test_operation_called_from_a_tool_runs_inside_the_tool_step(self) -> None:
+        class Contributor(AbstractCapability[Any]):
+            id = 'contributor'
+
+            def __init__(self) -> None:
+                self.calls = 0
+
+            @durable_operation('fetch')
+            async def fetch(self, ctx: RunContext[Any]) -> str:
+                self.calls += 1
+                return 'fetched'
+
+            def get_toolset(self) -> FunctionToolset[Any]:
+                toolset = FunctionToolset[Any](id=self.id)
+
+                @toolset.tool
+                async def act(ctx: RunContext[Any]) -> str:
+                    return await self.fetch(ctx)
+
+                return toolset
+
+        contributor = Contributor()
+        agent = Agent(tool_then_text(), name='a', capabilities=[contributor, AWSLambdaDurability()])
+
+        first = FakeDurableContext()
+        result = run_durable(lambda: agent.run('go'), context=first)
+
+        assert result.output == 'done'
+        assert not [name for name in first.step_names if name is not None and '__capability__' in name]
         assert contributor.calls == 1
 
         resumed = FakeDurableContext(journal=first.operations)
@@ -336,7 +447,10 @@ class TestToolResultSerialization:
     def test_fake_records_result_serialization_failure(self) -> None:
         ctx = FakeDurableContext()
 
-        with pytest.raises(ExecutionError, match='Serialization failed for id: operation'):
+        # SDK 1.x wraps the failure in `ExecutionError`; SDK 2.0+ raises `SerDesError`.
+        with pytest.raises(
+            (ExecutionError, SerDesError), match=r'Serialization failed for id: operation|Unsupported type'
+        ):
             ctx.step(lambda _: object(), name='non-serializable')
 
         assert len(ctx.failed) == 1
@@ -344,6 +458,30 @@ class TestToolResultSerialization:
 
 
 class TestCrashMidRunRetry:
+    def test_run_identity_is_stable_across_resume(self) -> None:
+        seen: list[tuple[str | None, str | None]] = []
+        agent = Agent(tool_then_text(), name='a', capabilities=[AWSLambdaDurability()])
+
+        @agent.tool
+        def act(ctx: RunContext[object]) -> str:
+            seen.append((ctx.run_id, ctx.conversation_id))
+            return 'sunny'
+
+        def invoke(context: FakeDurableContext) -> list[tuple[str, str]]:
+            # Two `run_durable` calls in one invocation, as a synchronous handler makes them.
+            results = [run_durable(lambda: agent.run('go'), context=context) for _ in range(2)]
+            return [(result.run_id, result.conversation_id) for result in results]
+
+        first = FakeDurableContext()
+        before = invoke(first)
+        # Resume after the first run's tool step: it replays, so only the steps after it run again.
+        resumed = FakeDurableContext(journal=first.operations[:2])
+        after = invoke(resumed)
+
+        assert after == before
+        assert seen == [before[0], before[1], after[1]]
+        assert before[0] != before[1]
+
     def test_completed_model_step_is_reused_while_the_failed_tool_reruns(self) -> None:
         tool_calls: list[int] = []
 
@@ -487,6 +625,100 @@ class TestStepConfig:
         with pytest.raises(UserError, match=r'expected a dict .* or `False`, got str'):
             run_durable(lambda: agent.run('go'), context=ctx)
 
+    def test_non_string_per_tool_config_key_is_rejected(self) -> None:
+        """A pydantic `ValidationError` from a tool call is treated as invalid arguments and sent to
+        the model, so a malformed config must surface as a `UserError` instead."""
+        toolset = FunctionToolset[object](id='tools')
+        toolset.add_function(act, metadata={'aws_lambda': {1: 2}})
+
+        agent = Agent(tool_then_text(), name='a', toolsets=[toolset], capabilities=[AWSLambdaDurability()])
+        ctx = FakeDurableContext()
+
+        with pytest.raises(
+            UserError, match="Tool 'act' has invalid 'aws_lambda' metadata: step config keys must be strings"
+        ):
+            run_durable(lambda: agent.run('go'), context=ctx)
+
+
+def _rate_limited(retry_after: float | None) -> ModelHTTPError:
+    return ModelHTTPError.for_category(
+        ModelRateLimitError, status_code=429, model_name='test-model', retry_after=retry_after
+    )
+
+
+def _failed_model_step(
+    error: Exception, *, step_config: Mapping[str, object] | None = None
+) -> tuple[Callable[[Exception, int], RetryDecision], Exception]:
+    """The retry strategy the model step that failed with `error` was given, and the error the SDK hands it."""
+
+    def fail(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        raise error
+
+    agent = Agent(FunctionModel(fail), name='a', capabilities=[AWSLambdaDurability(step_config=step_config)])
+    ctx = FakeDurableContext()
+    with pytest.raises(ModelAPIError):
+        run_durable(lambda: agent.run('go'), context=ctx)
+    [operation] = ctx.failed
+    assert operation.name == 'a__model.request'
+    assert operation.config is not None and operation.config.retry_strategy is not None
+    assert isinstance(operation.error, Exception)
+    return operation.config.retry_strategy, operation.error
+
+
+class TestRetryAfter:
+    """A model step's retry waits the `retry_after` a model error asked for, as the SDK's timed suspension."""
+
+    @pytest.mark.parametrize(
+        ('retry_after', 'step_config', 'delay'),
+        [
+            pytest.param(30.0, None, 30, id='retry-after'),
+            pytest.param(0.5, None, 1, id='rounded-up-to-whole-seconds'),
+            # A wait that asks for none still waits the SDK's minimum of a second.
+            pytest.param(0.0, None, 1, id='at-least-a-second'),
+            # The SDK's default strategy waits at most a minute, so the wait is capped at a minute.
+            pytest.param(1000.0, None, 60, id='capped-at-a-minute'),
+            # A strategy that waits longer than a minute raises the cap to its own delay.
+            pytest.param(
+                1000.0,
+                {'retry_strategy': RetryPresets.fixed(Duration.from_minutes(2))},
+                120,
+                id='capped-at-the-strategys-delay',
+            ),
+        ],
+    )
+    def test_retry_waits_the_model_errors_retry_after(
+        self, retry_after: float, step_config: Mapping[str, object] | None, delay: int
+    ) -> None:
+        strategy, error = _failed_model_step(_rate_limited(retry_after), step_config=step_config)
+
+        assert strategy(error, 1) == RetryDecision.retry(Duration(seconds=delay))
+
+    def test_strategy_still_decides_whether_to_retry(self) -> None:
+        strategy, error = _failed_model_step(_rate_limited(30.0), step_config={'retry_strategy': RetryPresets.none()})
+
+        assert strategy(error, 1) == RetryDecision.no_retry()
+
+    def test_error_without_retry_after_keeps_the_strategys_delay(self) -> None:
+        strategy, error = _failed_model_step(
+            _rate_limited(None), step_config={'retry_strategy': RetryPresets.fixed(Duration(seconds=7))}
+        )
+
+        assert strategy(error, 1) == RetryDecision.retry(Duration(seconds=7))
+
+    def test_tool_steps_keep_their_strategy_delay(self) -> None:
+        agent = build_agent(lambda: 'sunny', step_config={'retry_strategy': RetryPresets.fixed(Duration(seconds=7))})
+        ctx = FakeDurableContext()
+
+        run_durable(lambda: agent.run('go'), context=ctx)
+
+        configs = {operation.name: operation.config for operation in ctx.operations}
+        tool_config = configs['a__function_toolset__<agent>.call_tool:act']
+        assert tool_config is not None and tool_config.retry_strategy is not None
+        assert tool_config.retry_strategy(_rate_limited(30.0), 1) == RetryDecision.retry(Duration(seconds=7))
+        model_config = configs['a__model.request']
+        assert model_config is not None and model_config.retry_strategy is not None
+        assert model_config.retry_strategy(_rate_limited(30.0), 1) == RetryDecision.retry(Duration(seconds=30))
+
 
 class TestNesting:
     """A nested durable run cannot make progress: the handler thread is blocked servicing the
@@ -525,6 +757,18 @@ def act() -> str:
 
 
 class TestBinding:
+    def test_engine_spec_declares_how_handler_code_runs(self) -> None:
+        """Handler code replays against its checkpoints on an ordinary loop, and nothing stops it when it blocks.
+
+        Not a VCR test: the spec is a static declaration that involves no provider request for a cassette to cover.
+        """
+        spec = AWSLambdaDurability.engine_spec
+        assert (spec.replays_orchestrator_code, spec.thread_wakeable_loop, spec.bounds_blocking_orchestrator_code) == (
+            True,
+            True,
+            False,
+        )
+
     def test_binding_does_not_mutate_the_template_capability(self) -> None:
         capability = AWSLambdaDurability()
 
@@ -579,6 +823,60 @@ class TestEventStreamHandler:
         assert 'a__model.request_stream' in ctx.step_names
         assert 'a__event_stream_handler' in ctx.step_names
         assert seen
+
+    @staticmethod
+    def _fallback_agent(*, fail_after_output: bool, answered: list[str]) -> Agent[object, str]:
+        async def primary(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+            if fail_after_output:
+                yield 'partial'
+            raise ModelAPIError('primary', 'stream broke')
+
+        async def backup(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+            answered.append('backup')
+            yield 'from backup'
+
+        async def handler(ctx: RunContext[object], stream: Any) -> None:
+            async for _event in stream:
+                pass
+
+        return Agent(
+            FunctionModel(stream_function=primary, model_name='primary'),
+            deps_type=object,
+            name='a',
+            capabilities=[
+                ModelFallback('backup'),
+                AWSLambdaDurability(
+                    models={'backup': FunctionModel(stream_function=backup, model_name='backup')},
+                    event_stream_handler=handler,
+                ),
+            ],
+        )
+
+    def test_stream_failing_after_output_does_not_fall_back(self) -> None:
+        """A stream that fails after producing output in its step is raised, not fallen back from, and its usage counts.
+
+        The step delivers the output to the event handler before the run sees the stream, as outside durable
+        execution, where only a stream that fails before its first event falls back.
+        """
+        answered: list[str] = []
+        agent = self._fallback_agent(fail_after_output=True, answered=answered)
+        usage = RunUsage()
+
+        with pytest.raises(ModelAPIError, match='stream broke'):
+            run_durable(lambda: agent.run('go', usage=usage), context=FakeDurableContext())
+
+        assert answered == []
+        assert usage == RunUsage(input_tokens=50, output_tokens=1, requests=1)
+
+    def test_stream_failing_before_output_falls_back(self) -> None:
+        """A stream that fails before producing any output still falls back to the next model."""
+        answered: list[str] = []
+        agent = self._fallback_agent(fail_after_output=False, answered=answered)
+
+        result = run_durable(lambda: agent.run('go'), context=FakeDurableContext())
+
+        assert result.output == 'from backup'
+        assert answered == ['backup']
 
 
 class TestCoverageOfRemainingPaths:
@@ -716,10 +1014,34 @@ def shutdown(loop: asyncio.AbstractEventLoop, owner: threading.Thread | None = N
         except RuntimeError:
             assert loop.is_closed()
     if owner is not None:
-        owner.join(timeout=_READINESS_WAIT_TIMEOUT)
+        owner.join(timeout=READINESS_WAIT_TIMEOUT)
         assert not owner.is_alive()
     if not loop.is_closed():
         loop.close()
+
+
+def hold_cancel_until_unwinding(
+    loop: asyncio.AbstractEventLoop, unwinding: threading.Event, monkeypatch: pytest.MonkeyPatch
+) -> threading.Event:
+    """Send the handler's cancel of an abandoned run only once the run has started unwinding.
+
+    The handler thread replies to the suspended step and then sends the cancel, which can reach
+    the loop before or after the run resumes. Holding it, as a handler thread that lags the loop on
+    a busy runner does, means it always finds the run still unwinding instead of interrupting it
+    before its cleanup starts. The returned event says the hold happened: a renamed cancel callback
+    would slip past it and bring the race back.
+    """
+    schedule = loop.call_soon_threadsafe
+    held = threading.Event()
+
+    def hold(callback: Callable[..., object], *args: Any) -> asyncio.Handle:
+        if callback.__name__ == 'cancel_and_notify':
+            assert unwinding.wait(timeout=READINESS_WAIT_TIMEOUT)
+            held.set()
+        return schedule(callback, *args)
+
+    monkeypatch.setattr(loop, 'call_soon_threadsafe', hold)
+    return held
 
 
 class TestBridgeFailureModes:
@@ -743,12 +1065,12 @@ class TestBridgeFailureModes:
             if close_first:
                 close()
             closing.set()
-            assert release_close.wait(timeout=_READINESS_WAIT_TIMEOUT)
+            assert release_close.wait(timeout=READINESS_WAIT_TIMEOUT)
             if not close_first:
                 close()
 
         def join_after_close_starts(timeout: float | None = None) -> None:
-            assert closing.wait(timeout=_READINESS_WAIT_TIMEOUT)
+            assert closing.wait(timeout=READINESS_WAIT_TIMEOUT)
             release_close.set()
             join(timeout=timeout)
 
@@ -756,13 +1078,13 @@ class TestBridgeFailureModes:
         monkeypatch.setattr(thread, 'join', join_after_close_starts)
         try:
             loop.call_soon_threadsafe(loop.stop)
-            assert closing.wait(timeout=_READINESS_WAIT_TIMEOUT)
+            assert closing.wait(timeout=READINESS_WAIT_TIMEOUT)
             shutdown(loop, owner=thread)
             assert not thread.is_alive()
             assert loop.is_closed()
         finally:
             release_close.set()
-            join(timeout=_READINESS_WAIT_TIMEOUT)
+            join(timeout=READINESS_WAIT_TIMEOUT)
 
     def test_shutdown_handles_the_owner_closing_before_the_stop_request(self, monkeypatch: pytest.MonkeyPatch) -> None:
         loops = _bridge._AgentLoop()  # pyright: ignore[reportPrivateUsage]
@@ -773,7 +1095,7 @@ class TestBridgeFailureModes:
 
         def request_stop_after_close(callback: Callable[[], None]) -> asyncio.Handle:
             request_stop(loop.stop)
-            thread.join(timeout=_READINESS_WAIT_TIMEOUT)
+            thread.join(timeout=READINESS_WAIT_TIMEOUT)
             assert not thread.is_alive()
             assert loop.is_closed()
             return request_stop(callback)
@@ -786,18 +1108,23 @@ class TestBridgeFailureModes:
         finally:
             shutdown(loop, owner=thread)
 
-    def test_a_cancelled_step_operation_does_not_hang_the_handler(self) -> None:
-        # `Task.exception()` raises for a cancelled task, so a naive done-callback would strand the
-        # handler thread inside `context.step(...)` until the function timed out.
+    def test_a_cancelled_step_operation_fails_the_step(self) -> None:
+        """`Task.exception()` raises for a cancelled task, so a naive done-callback would strand the
+        handler thread inside `context.step(...)` until the function timed out. The cancellation also
+        has to reach the SDK as an ordinary `Exception`: a `BaseException` skips its step failure
+        handling and crashes the invocation."""
+
         def act() -> str:
             raise asyncio.CancelledError('inner cancel')
 
         agent = build_agent(act)
         ctx = FakeDurableContext()
 
-        # The point of the assertion is that the call returns at all rather than wedging the thread.
-        with pytest.raises(BaseException):
+        step = 'a__function_toolset__<agent>.call_tool:act'
+        with pytest.raises(RuntimeError, match=re.escape(f'Durable step {step!r} was cancelled')):
             run_durable(lambda: agent.run('go'), context=ctx)
+
+        assert [op.name for op in ctx.failed] == [step]
 
     def test_sdk_control_flow_propagates_out_of_the_handler(self) -> None:
         """`SuspendExecution` and friends are `BaseException`s the SDK raises so user code cannot
@@ -818,7 +1145,6 @@ class TestBridgeFailureModes:
         with pytest.raises(Suspend):
             run_durable(lambda: agent.run('go'), context=ctx)
 
-    @pytest.mark.filterwarnings('ignore::pytest.PytestUnraisableExceptionWarning')
     def test_a_dead_agent_loop_fails_the_step_instead_of_blocking_forever(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -830,12 +1156,18 @@ class TestBridgeFailureModes:
         monkeypatch.setattr(_bridge, '_agent_loop', loops)
         monkeypatch.setattr(_bridge, '_LOOP_LIVENESS_POLL_SECONDS', 0.05)
 
+        step_tasks: list[asyncio.Task[Any]] = []
+
         async def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-            # Stop the loop from inside the step body, then suspend: the task never completes, so
-            # the done-callback that would resolve the handler thread's future can never run.
+            # Stop the loop from inside the step body, then let the step finish: the done-callback that
+            # would resolve the handler thread's future is queued for an iteration that never runs. A
+            # step left pending would be destroyed by a garbage collection, possibly on another thread,
+            # and unwinding it there raises in whichever test is running by then.
+            task = asyncio.current_task()
+            assert task is not None
+            step_tasks.append(task)
             asyncio.get_running_loop().stop()
-            await asyncio.Event().wait()
-            return ModelResponse(parts=[TextPart('unreachable')])  # pragma: no cover - never resumed
+            return ModelResponse(parts=[TextPart('never delivered')])
 
         agent = Agent(FunctionModel(model_fn), name='a', capabilities=[AWSLambdaDurability()])
         ctx = FakeDurableContext()
@@ -845,7 +1177,8 @@ class TestBridgeFailureModes:
             run_durable(lambda: agent.run('go'), context=ctx, cancel_timeout=0.05)
 
         assert dead.is_closed()
-        gc.collect()
+        (step_task,) = step_tasks
+        assert step_task.done()
 
     @pytest.mark.filterwarnings('ignore::pytest.PytestUnraisableExceptionWarning')
     def test_an_agent_loop_closed_before_step_scheduling_fails_instead_of_blocking(
@@ -929,11 +1262,15 @@ class TestBridgeFailureModes:
                 raise Suspend('retry scheduled')
 
         cleanup_reached = threading.Event()
+        abandoned_runs: list[asyncio.Task[Any]] = []
 
         async def run_with_slow_cleanup() -> str:
             try:
                 return await agent.run('go')  # type: ignore[return-value]
             finally:
+                task = asyncio.current_task()
+                assert task is not None
+                abandoned_runs.append(task)
                 cleanup_reached.set()
                 # Refuse cancellation past the retirement deadline. The loop must still stop at
                 # the grace deadline rather than letting this abandoned run continue indefinitely.
@@ -941,17 +1278,27 @@ class TestBridgeFailureModes:
                     try:
                         await asyncio.sleep(10)
                     except asyncio.CancelledError:
-                        continue  # pragma: lax no cover - usually the forced deadline closes the loop first
+                        continue
 
         agent = build_agent(act)
         abandoned = loops.get()
         abandoned_thread = loops._thread  # pyright: ignore[reportPrivateUsage]
         assert abandoned_thread is not None
+        retire = loops.retire
+
+        def retire_once_cleaning_up(loop: asyncio.AbstractEventLoop, task: asyncio.Task[Any] | None) -> None:
+            # The 0.05s grace bounds a cleanup that refuses to finish, not the unwind that reaches
+            # it: a loop thread descheduled for longer than the grace would stop the loop before the
+            # run's `finally` starts. Retire once the cleanup is running, as a handler thread that
+            # lags the loop does.
+            assert cleanup_reached.wait(timeout=READINESS_WAIT_TIMEOUT)
+            retire(loop, task)
+
+        monkeypatch.setattr(loops, 'retire', retire_once_cleaning_up)
 
         with pytest.raises(Suspend):
             run_durable(run_with_slow_cleanup, context=SuspendingContext(), cancel_timeout=0.01)
 
-        assert cleanup_reached.is_set()
         # The handler returned while the abandoned run still holds `abandoned`, so the next
         # invocation must not be handed that loop.
         replacement = loops.get()
@@ -959,18 +1306,75 @@ class TestBridgeFailureModes:
         assert replacement_thread is not None
         assert replacement is not abandoned
 
-        started_waiting = time.monotonic()
-        deadline = time.monotonic() + 5
-        while not abandoned.is_closed() and time.monotonic() < deadline:
-            time.sleep(0.01)  # pragma: lax no cover - the retired loop normally closes before polling
-
-        assert abandoned.is_closed()
+        # The thread closes the loop and then exits, so wait for the exit rather than the close.
+        abandoned_thread.join(timeout=READINESS_WAIT_TIMEOUT)
         assert not abandoned_thread.is_alive()
-        assert time.monotonic() - started_waiting < 0.5
+        assert abandoned.is_closed()
+        # The cleanup was still refusing to finish, so the grace deadline is what stopped the loop.
+        (abandoned_run,) = abandoned_runs
+        assert not abandoned_run.done()
+        # Drop this test's references to the pending run so the `gc.collect()` below destroys it here, rather
+        # than logging `Task was destroyed but it is pending!` into whichever test collects it next.
+        abandoned_runs.clear()
+        del abandoned_run
         shutdown(replacement, owner=replacement_thread)
         gc.collect()
 
-    @pytest.mark.skip(reason='Cleanup never finishes in CI: https://github.com/pydantic/pydantic-ai/issues/8824')
+    def test_a_cleanup_still_running_at_the_grace_deadline_finishes_on_the_retired_loop(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """At the grace deadline the retirement cancels a cleanup that is still running, and the
+        retired loop keeps running until that cancellation has been delivered. A cleanup that
+        honours it finishes on the loop's own thread instead of being left pending on a closed loop."""
+        loops = _bridge._AgentLoop()  # pyright: ignore[reportPrivateUsage]
+        monkeypatch.setattr(_bridge, '_agent_loop', loops)
+        monkeypatch.setattr(_bridge, '_RETIRED_LOOP_GRACE_SECONDS', 0.05)
+
+        class Suspend(BaseException):
+            pass
+
+        class SuspendingContext(FakeDurableContext):
+            def step(self, func, name=None, config=None):  # type: ignore[no-untyped-def]
+                raise Suspend('retry scheduled')
+
+        unwinding = threading.Event()
+        abandoned_runs: list[asyncio.Task[Any]] = []
+        cleanup_threads: list[threading.Thread] = []
+
+        agent = build_agent(act)
+
+        async def run_with_slow_cleanup() -> str:
+            try:
+                return await agent.run('go')  # type: ignore[return-value]
+            finally:
+                task = asyncio.current_task()
+                assert task is not None
+                abandoned_runs.append(task)
+                unwinding.set()
+                # Outlive the handler's cancel and the grace period: only the retirement's cancel
+                # at the grace deadline ends this cleanup.
+                with suppress(asyncio.CancelledError):
+                    await asyncio.Event().wait()
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    cleanup_threads.append(threading.current_thread())
+
+        retired = loops.get()
+        thread = loops._thread  # pyright: ignore[reportPrivateUsage]
+        assert thread is not None
+        cancel_held = hold_cancel_until_unwinding(retired, unwinding, monkeypatch)
+
+        with pytest.raises(Suspend):
+            run_durable(run_with_slow_cleanup, context=SuspendingContext(), cancel_timeout=0.01)
+
+        assert cancel_held.is_set()
+        thread.join(timeout=READINESS_WAIT_TIMEOUT)
+        assert not thread.is_alive()
+        assert retired.is_closed()
+        assert cleanup_threads == [thread]
+        assert [run.done() for run in abandoned_runs] == [True]
+
     def test_an_unwind_that_finishes_within_the_cancel_timeout_keeps_the_loop_warm(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -986,6 +1390,7 @@ class TestBridgeFailureModes:
             def step(self, func, name=None, config=None):  # type: ignore[no-untyped-def]
                 raise Suspend('retry scheduled')
 
+        unwinding = threading.Event()
         cleanup_finished = threading.Event()
 
         agent = build_agent(act)
@@ -994,17 +1399,22 @@ class TestBridgeFailureModes:
             try:
                 return await agent.run('go')  # type: ignore[return-value]
             finally:
-                await asyncio.sleep(0.02)
+                unwinding.set()
+                # The cleanup finishes as soon as the handler's cancel reaches it.
+                with suppress(asyncio.CancelledError):
+                    await asyncio.Event().wait()
                 cleanup_finished.set()
 
         warm = loops.get()
         thread = loops._thread  # pyright: ignore[reportPrivateUsage]
         assert thread is not None
+        cancel_held = hold_cancel_until_unwinding(warm, unwinding, monkeypatch)
 
         with pytest.raises(Suspend):
-            run_durable(run_with_quick_cleanup, context=SuspendingContext(), cancel_timeout=0.1)
+            run_durable(run_with_quick_cleanup, context=SuspendingContext(), cancel_timeout=READINESS_WAIT_TIMEOUT)
 
-        assert cleanup_finished.wait(timeout=5)
+        assert cancel_held.is_set()
+        assert cleanup_finished.wait(timeout=READINESS_WAIT_TIMEOUT)
         # The unwind beat the budget, so the loop is still the one the next invocation gets.
         assert loops.get() is warm
         assert not warm.is_closed()
@@ -1012,13 +1422,13 @@ class TestBridgeFailureModes:
         shutdown(warm, owner=thread)
         gc.collect()
 
-    @pytest.mark.skip(reason='Cleanup never finishes in CI: https://github.com/pydantic/pydantic-ai/issues/8824')
     def test_retirement_drains_cleanup_scheduled_when_the_main_task_finishes(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         loops = _bridge._AgentLoop()  # pyright: ignore[reportPrivateUsage]
         monkeypatch.setattr(_bridge, '_agent_loop', loops)
-        monkeypatch.setattr(_bridge, '_RETIRED_LOOP_GRACE_SECONDS', 0.5)
+        unwinding = threading.Event()
+        retiring = asyncio.Event()
         cleanup_finished = threading.Event()
 
         class Suspend(BaseException):
@@ -1038,18 +1448,33 @@ class TestBridgeFailureModes:
             try:
                 return await agent.run('go')  # type: ignore[return-value]
             finally:
-                await asyncio.sleep(0.03)
+                unwinding.set()
+                # Outlive the cancel budget: finish only once the retirement is waiting on this run.
+                with suppress(asyncio.CancelledError):
+                    await asyncio.Event().wait()
+                await retiring.wait()
                 asyncio.create_task(delayed_cleanup())
 
         retired = loops.get()
         thread = loops._thread  # pyright: ignore[reportPrivateUsage]
         assert thread is not None
+        cancel_held = hold_cancel_until_unwinding(retired, unwinding, monkeypatch)
+        retire = loops.retire
+
+        def retire_and_release(loop: asyncio.AbstractEventLoop, task: asyncio.Task[Any] | None) -> None:
+            # Release the run after the retirement's cleanup is queued, so that cleanup is already
+            # waiting on the run when it finishes and schedules its follow-up task.
+            retire(loop, task)
+            loop.call_soon_threadsafe(retiring.set)
+
+        monkeypatch.setattr(loops, 'retire', retire_and_release)
 
         with pytest.raises(Suspend):
             run_durable(abandoned_run, context=SuspendingContext(), cancel_timeout=0.01)
 
-        assert cleanup_finished.wait(timeout=5)
-        thread.join(timeout=5)
+        assert cancel_held.is_set()
+        assert cleanup_finished.wait(timeout=READINESS_WAIT_TIMEOUT)
+        thread.join(timeout=READINESS_WAIT_TIMEOUT)
         assert retired.is_closed()
         assert not thread.is_alive()
 
@@ -1060,6 +1485,7 @@ class TestBridgeFailureModes:
         assert thread is not None
         task_started = threading.Event()
         task_cancelled = threading.Event()
+        tasks: list[asyncio.Task[None]] = []
 
         async def pending_work() -> None:
             task_started.set()
@@ -1068,13 +1494,17 @@ class TestBridgeFailureModes:
             finally:
                 task_cancelled.set()
 
-        loop.call_soon_threadsafe(loop.create_task, pending_work())
-        assert task_started.wait(timeout=5)
+        # Keep the task: a loop holds its tasks only weakly, so a dropped task waiting on an event
+        # nothing else references can be garbage-collected, running its `finally`, before the
+        # retirement gets to cancel it.
+        loop.call_soon_threadsafe(lambda: tasks.append(loop.create_task(pending_work())))
+        assert task_started.wait(timeout=READINESS_WAIT_TIMEOUT)
 
         loops.retire(loop, None)
 
-        thread.join(timeout=5)
+        thread.join(timeout=READINESS_WAIT_TIMEOUT)
         assert task_cancelled.is_set()
+        assert tasks[0].cancelled()
         assert loop.is_closed()
         assert not thread.is_alive()
 
@@ -1143,24 +1573,55 @@ class TestBridgeFailureModes:
         assert task_started.wait(timeout=5)
         assert task_holder
 
-        # Keep the forced-stop timer from winning the race with the cleanup coroutine. The cleanup
-        # still has a zero budget and stops the loop itself after cancelling its timed-out waiters.
-        original_stop = loop.stop
-        forced_stop_called = False
-
-        def stop_after_cleanup() -> None:
-            nonlocal forced_stop_called
-            if not forced_stop_called:
-                forced_stop_called = True
-                return
-            original_stop()
-
-        monkeypatch.setattr(loop, 'stop', stop_after_cleanup)
-
         loops.retire(loop, task_holder[0])
 
         thread.join(timeout=5)
         assert task_cancelled.is_set()
+        assert loop.is_closed()
+        assert not thread.is_alive()
+
+    def test_retirement_stops_the_loop_at_the_grace_deadline_when_its_cleanup_is_cancelled(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """An abandoned task's cleanup that cancels every other task on its loop also cancels the
+        retirement's own cleanup, which would otherwise be what stops the loop."""
+        loops = _bridge._AgentLoop()  # pyright: ignore[reportPrivateUsage]
+        monkeypatch.setattr(_bridge, '_RETIRED_LOOP_GRACE_SECONDS', 0.05)
+        loop = loops.get()
+        thread = loops._thread  # pyright: ignore[reportPrivateUsage]
+        assert thread is not None
+        task_started = threading.Event()
+        retiring = asyncio.Event()
+        cancelled_others: list[int] = []
+        task_holder: list[asyncio.Task[None]] = []
+
+        async def cancel_every_other_task() -> None:
+            task_started.set()
+            await retiring.wait()
+            current = asyncio.current_task()
+            others = [other for other in asyncio.all_tasks() if other is not current]
+            for other in others:
+                other.cancel()
+            cancelled_others.append(len(others))
+
+        loop.call_soon_threadsafe(lambda: task_holder.append(loop.create_task(cancel_every_other_task())))
+        assert task_started.wait(timeout=READINESS_WAIT_TIMEOUT)
+        schedule = loop.call_soon_threadsafe
+
+        def release_after(callback: Callable[..., object], *args: Any) -> asyncio.Handle:
+            # Queue the release right behind the retirement's shutdown callback, so the retirement's
+            # cleanup task already exists, well before the grace deadline, when this one runs.
+            handle = schedule(callback, *args)
+            schedule(retiring.set)
+            return handle
+
+        monkeypatch.setattr(loop, 'call_soon_threadsafe', release_after)
+
+        loops.retire(loop, task_holder[0])
+
+        thread.join(timeout=READINESS_WAIT_TIMEOUT)
+        assert cancelled_others == [1]
+        assert task_holder[0].done()
         assert loop.is_closed()
         assert not thread.is_alive()
 
@@ -1244,33 +1705,69 @@ class TestRuntimeToolsets:
         assert result.output == 'done'
 
 
+class TestRealtime:
+    def test_session_rejected_in_handler(self) -> None:
+        # Refused before the realtime model is resolved, so the provider is never contacted.
+        agent = build_agent(act)
+
+        async def open_session() -> None:
+            async with agent.realtime('openai:gpt-realtime').session():
+                pass  # pragma: no cover
+
+        with pytest.raises(UserError, match='Realtime sessions cannot run in AWS Lambda handler code'):
+            run_durable(open_session, context=FakeDurableContext())
+
+
 class TestEnqueueGuard:
-    def test_enqueue_inside_a_checkpointed_tool_raises(self) -> None:
+    def test_enqueue_inside_a_checkpointed_tool_is_carried_by_its_checkpoint(self) -> None:
+        """The tool step's checkpoint carries the message, so a replay, where the tool doesn't run
+        again, still delivers it to the run."""
+        calls: list[str] = []
+
         def act(ctx: RunContext[object]) -> None:
+            calls.append('tool')
             ctx.enqueue('later')
 
         agent = Agent(tool_then_text(), name='a', capabilities=[AWSLambdaDurability()])
         agent.tool(act)
-        ctx = FakeDurableContext()
+        first = FakeDurableContext()
 
-        with pytest.raises(UserError, match='enqueue'):
-            run_durable(lambda: agent.run('go'), context=ctx)
+        result = run_durable(lambda: agent.run('go'), context=first)
 
-    def test_enqueue_via_the_ambient_run_context_inside_a_step_raises(self) -> None:
-        """Guarding only the context handed to user code leaves the ambient getter as a way around
-        the guard, and a message enqueued through it is dropped just as silently on replay."""
+        assert user_prompts(result.all_messages()) == ['go', 'later']
+
+        resumed = FakeDurableContext(journal=first.operations)
+        replayed = run_durable(lambda: agent.run('go'), context=resumed)
+
+        assert resumed.invoked == []
+        assert calls == ['tool']
+        assert user_prompts(replayed.all_messages()) == ['go', 'later']
+
+    def test_enqueue_via_the_ambient_run_context_inside_a_step_is_carried(self) -> None:
+        """The ambient getter returns the same guarded context as the one handed to user code, so a
+        message enqueued through it is carried by the step's checkpoint too, and a replay delivers it."""
+        calls: list[str] = []
 
         def act() -> None:
+            calls.append('tool')
             ambient = get_current_run_context()
             assert ambient is not None
             ambient.enqueue('later')
 
         agent = Agent(tool_then_text(), name='a', capabilities=[AWSLambdaDurability()])
         agent.tool_plain(act)
-        ctx = FakeDurableContext()
+        first = FakeDurableContext()
 
-        with pytest.raises(UserError, match='enqueue'):
-            run_durable(lambda: agent.run('go'), context=ctx)
+        result = run_durable(lambda: agent.run('go'), context=first)
+
+        assert user_prompts(result.all_messages()) == ['go', 'later']
+
+        resumed = FakeDurableContext(journal=first.operations)
+        replayed = run_durable(lambda: agent.run('go'), context=resumed)
+
+        assert resumed.invoked == []
+        assert calls == ['tool']
+        assert user_prompts(replayed.all_messages()) == ['go', 'later']
 
     def test_enqueue_from_a_streaming_model_body_raises(self) -> None:
         """The model body runs inside the model step too, so a custom streaming model that enqueues
@@ -1302,7 +1799,7 @@ class TestEnqueueGuard:
             run_durable(lambda: agent.run('go'), context=ctx)
 
     def test_enqueue_from_an_event_handler_on_a_model_event_raises(self) -> None:
-        """Model events reach the handler inside the model step (`capture_event_stream`); a replay
+        """Model events reach the handler inside the model step (`consume_event_stream`); a replay
         serves the recorded step, so an enqueue there would be dropped. The first handler call is
         the model-request capture, so enqueuing after draining the stream raises on that path."""
 
@@ -1352,8 +1849,41 @@ class TestReplayFidelity:
         other.tool_plain(act)
         resumed = FakeDurableContext(journal=first.operations)
 
-        with pytest.raises(AssertionError, match='replay divergence'):
+        with pytest.raises(NonDeterministicExecutionError, match='replay divergence'):
             run_durable(lambda: other.run('go'), context=resumed)
+
+    def test_a_diverging_step_inside_run_code_fails_the_execution(self) -> None:
+        """A snippet's `try/except` must not hide the divergence, as for a direct tool call (#12539)."""
+        picks = iter(['first', 'second'])
+
+        def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if len(messages) > 1:
+                return ModelResponse(parts=[TextPart('done')])
+            code = "try:\n    r = await first() if await pick() == 'first' else await second()\nexcept Exception:\n    r = 'caught'\nr"
+            return ModelResponse(parts=[ToolCallPart('run_code', {'code': code})])
+
+        def pick() -> str:
+            return next(picks)
+
+        def first() -> str:
+            return 'first'
+
+        # The replay fails before running this step.
+        def second() -> str:  # pragma: no cover
+            return 'second'
+
+        toolset = FunctionToolset(id='lookups')
+        toolset.add_function(pick, metadata={'aws_lambda': False})
+        toolset.add_function(first)
+        toolset.add_function(second)
+        agent = Agent(
+            FunctionModel(model_fn), name='a', toolsets=[toolset], capabilities=[CodeMode(), AWSLambdaDurability()]
+        )
+        first_run = FakeDurableContext()
+        run_durable(lambda: agent.run('go'), context=first_run)
+
+        with pytest.raises(NonDeterministicExecutionError, match='replay divergence'):
+            run_durable(lambda: agent.run('go'), context=FakeDurableContext(journal=first_run.operations))
 
     def test_a_recorded_step_failure_is_raised_again_on_resume(self) -> None:
         # Once a step's retries are exhausted the failure is checkpointed, and resuming the
@@ -1370,3 +1900,208 @@ class TestReplayFidelity:
         with pytest.raises(RuntimeError, match='permanent'):
             run_durable(lambda: agent.run('go'), context=resumed)
         assert resumed.invoked == []
+
+
+def _span_names(capfire: CaptureLogfire) -> list[str]:
+    return [span['name'] for span in capfire.exporter.exported_spans_as_dict()]
+
+
+def _token_usage_points(capfire: CaptureLogfire) -> int:
+    """How many requests recorded `gen_ai.client.token.usage` since the last collection."""
+    data = capfire.metrics_reader.get_metrics_data()
+    if data is None:
+        return 0  # Nothing was recorded at all.
+    points = [
+        point
+        for resource_metrics in data.resource_metrics
+        for scope_metrics in resource_metrics.scope_metrics
+        for metric in scope_metrics.metrics
+        if metric.name == 'gen_ai.client.token.usage'
+        for point in metric.data.data_points
+        if isinstance(point, HistogramDataPoint | ExponentialHistogramDataPoint)
+    ]
+    return sum(point.count for point in points) // 2  # One input and one output point each.
+
+
+def _instrumented_agent(tool: Any) -> Agent[Any, Any]:
+    agent = Agent(tool_then_text(), name='a', capabilities=[AWSLambdaDurability(), Instrumentation()])
+    tool.__name__ = 'act'
+    agent.tool_plain(tool)
+    return agent
+
+
+class TestReplayTelemetry:
+    """A resumed execution replays completed steps; their telemetry was recorded when they ran."""
+
+    def test_a_fully_replayed_run_emits_no_spans_or_metrics(self, capfire: CaptureLogfire) -> None:
+        agent = _instrumented_agent(act)
+        first = FakeDurableContext()
+        run_durable(lambda: agent.run('go'), context=first)
+        assert _span_names(capfire) == snapshot(
+            ['chat function:model_fn:', 'execute_tool act', 'chat function:model_fn:', 'invoke_agent a']
+        )
+        assert _token_usage_points(capfire) == 2
+        capfire.exporter.clear()
+
+        resumed = FakeDurableContext(journal=first.operations)
+        result = run_durable(lambda: agent.run('go'), context=resumed)
+
+        assert result.output == 'done'
+        assert _span_names(capfire) == []
+        assert _token_usage_points(capfire) == 0
+
+    def test_a_partly_replayed_run_emits_only_the_work_that_ran(self, capfire: CaptureLogfire) -> None:
+        agent = _instrumented_agent(act)
+        first = FakeDurableContext()
+        run_durable(lambda: agent.run('go'), context=first)
+        _token_usage_points(capfire)
+        capfire.exporter.clear()
+
+        # Only the first model request completed before the interruption.
+        resumed = FakeDurableContext(journal=first.operations[:1])
+        run_durable(lambda: agent.run('go'), context=resumed)
+
+        assert resumed.invoked == ['a__function_toolset__<agent>.call_tool:act', 'a__model.request']
+        assert _span_names(capfire) == snapshot(['execute_tool act', 'chat function:model_fn:', 'invoke_agent a'])
+        assert _token_usage_points(capfire) == 1
+
+    def test_a_step_that_ran_before_a_suspension_is_live_work(self, capfire: CaptureLogfire) -> None:
+        """A failed attempt that ends the invocation to wait for its retry still ran."""
+
+        class Suspend(BaseException):
+            pass
+
+        class RetryLaterContext(FakeDurableContext):
+            def step(self, func, name=None, config=None):  # type: ignore[no-untyped-def]
+                if name is not None and 'call_tool' in name:
+                    with suppress(RuntimeError):
+                        func(None)
+                    raise Suspend('retry scheduled')
+                return super().step(func, name=name, config=config)
+
+        def flaky() -> str:
+            raise RuntimeError('503')
+
+        agent = _instrumented_agent(flaky)
+        first = FakeDurableContext()
+        with pytest.raises(RuntimeError):
+            run_durable(lambda: agent.run('go'), context=first)
+        capfire.exporter.clear()
+
+        resumed = RetryLaterContext(journal=first.operations[:1])
+        with pytest.raises(Suspend):
+            run_durable(lambda: agent.run('go'), context=resumed)
+
+        # The model request was replayed; the attempt ran, so it and its run are reported.
+        assert _span_names(capfire) == snapshot(['execute_tool act', 'invoke_agent a'])
+
+    def test_a_replayed_fallback_emits_no_attempt_spans(self, capfire: CaptureLogfire) -> None:
+        """The failed attempt before a fallback was recorded when it ran."""
+
+        def primary(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            raise ModelAPIError('primary', 'unavailable')
+
+        agent = Agent(
+            FunctionModel(primary, model_name='primary'),
+            name='a',
+            capabilities=[
+                ModelFallback('backup'),
+                AWSLambdaDurability(
+                    models={'backup': FunctionModel(lambda m, i: ModelResponse(parts=[TextPart('ok')]))}
+                ),
+                Instrumentation(),
+            ],
+        )
+        first = FakeDurableContext()
+        run_durable(lambda: agent.run('go'), context=first)
+        assert any(name.startswith('model request attempt') for name in _span_names(capfire))
+        capfire.exporter.clear()
+
+        result = run_durable(lambda: agent.run('go'), context=FakeDurableContext(journal=first.operations))
+
+        assert result.output == 'ok'
+        assert _span_names(capfire) == []
+
+    def test_parallel_tools_are_told_apart(self, capfire: CaptureLogfire) -> None:
+        """A tool that runs on every invocation keeps its span while a replayed sibling's is dropped."""
+
+        def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if len(messages) == 1:
+                return ModelResponse(parts=[ToolCallPart('durable', {}), ToolCallPart('live', {})])
+            return ModelResponse(parts=[TextPart('done')])
+
+        agent = Agent(FunctionModel(model_fn), name='a', capabilities=[AWSLambdaDurability(), Instrumentation()])
+
+        @agent.tool_plain
+        async def durable() -> str:
+            return 'checkpointed'
+
+        @agent.tool_plain(metadata={'aws_lambda': False})
+        async def live() -> str:
+            await asyncio.sleep(0)
+            return 'runs every time'
+
+        first = FakeDurableContext()
+        run_durable(lambda: agent.run('go'), context=first)
+        capfire.exporter.clear()
+
+        run_durable(lambda: agent.run('go'), context=FakeDurableContext(journal=first.operations))
+
+        assert _span_names(capfire) == snapshot(['execute_tool live', 'invoke_agent a'])
+
+
+def _run_until_done(agent: Agent[None, str]) -> tuple[str, list[FakeDurableContext]]:
+    """Invoke the handler again after every suspension, with the waits it suspended on over, as Lambda does."""
+    contexts = [FakeDurableContext()]
+    while True:
+        try:
+            return run_durable(lambda: agent.run('go'), context=contexts[-1]).output, contexts
+        except SuspendExecution:
+            contexts[-1].elapse_waits()
+            contexts.append(FakeDurableContext(journal=contexts[-1].operations))
+
+
+class TestDurableSleep:
+    def test_batch_waits_suspend_the_invocation(self) -> None:
+        """Each wait between checks of a batch is a Lambda wait: the invocation ends, and the next one continues the batch.
+
+        The wait is rounded up to Lambda's one-second minimum, the batch is neither cancelled nor submitted again, and
+        no step a suspended invocation completed runs again.
+        """
+        model = SlowBatchTestModel(pending_checks=1)
+        agent = Agent(
+            model, name='batch', capabilities=[BatchModelRequests(**FAST_BATCH_SETTINGS), AWSLambdaDurability()]
+        )
+
+        output, contexts = _run_until_done(agent)
+
+        assert output == 'success (no tool calls)'
+        assert (len(model.created), model.status_checks, model.canceled) == (1, 2, [])
+        assert [ctx.invoked for ctx in contexts] == [['batch__model.request']] * 3
+        assert [(operation.name, operation.wait_seconds) for operation in contexts[-1].operations] == [
+            ('batch__model.request', None),
+            ('batch__sleep', 1),
+            ('batch__model.request', None),
+            ('batch__sleep', 1),
+            ('batch__model.request', None),
+        ]
+
+    @pytest.mark.parametrize('checkpointed', [True, False])
+    def test_nested_run_in_a_tool_waits_in_process(self, checkpointed: bool) -> None:
+        """A nested run in a tool waits in process: no Lambda wait, so the invocation isn't suspended.
+
+        A checkpointed tool runs in a step, during which no other durable operation can be made. A tool opted out of
+        checkpointing runs again on every invocation, and so would the nested run's requests if a wait suspended it.
+        """
+        agent = Agent(tool_then_text(), name='a', capabilities=[AWSLambdaDurability()])
+
+        @agent.tool_plain(metadata=None if checkpointed else {'aws_lambda': False})
+        async def act() -> str:
+            return (await Agent(BackgroundJobModel(delay=0.01, checks=1)).run('go')).output
+
+        output, contexts = _run_until_done(agent)
+
+        assert output == 'done'
+        assert len(contexts) == 1
+        tool_steps = ['a__function_toolset__<agent>.call_tool:act'] if checkpointed else []
+        assert contexts[0].step_names == ['a__model.request', *tool_steps, 'a__model.request']

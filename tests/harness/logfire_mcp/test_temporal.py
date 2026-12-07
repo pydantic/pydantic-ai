@@ -6,7 +6,6 @@ durable operation. This test starts a local Temporal dev server via `WorkflowEnv
 
 from __future__ import annotations
 
-import warnings
 from collections.abc import AsyncIterator
 from datetime import timedelta
 
@@ -25,15 +24,16 @@ try:
 except ImportError:  # pragma: lax no cover
     pytest.skip('temporalio not installed', allow_module_level=True)
 
-from mcp.server.fastmcp import FastMCP
-
 from pydantic_ai import Agent
 from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.tools import RunContext
 from pydantic_ai_harness.logfire_mcp import LogfireMCP
-from tests.harness.conftest import ignore_source_reads_left_open
+from tests.harness._temporal import ignore_source_reads_left_open
+from tests.temporal_utils import temporal_dev_server_cache_dir
+
+from .._mcp_server import MCPServer
 
 pytestmark = [pytest.mark.temporal, pytest.mark.xdist_group(name='harness-temporal'), ignore_source_reads_left_open]
 
@@ -50,6 +50,7 @@ async def temporal_env() -> AsyncIterator[WorkflowEnvironment]:
     async with await WorkflowEnvironment.start_local(  # pyright: ignore[reportUnknownMemberType]
         port=TEMPORAL_PORT,
         dev_server_extra_args=['--dynamic-config-value', 'frontend.enableServerVersionCheck=false'],
+        download_dest_dir=temporal_dev_server_cache_dir(),
     ) as env:
         yield env
 
@@ -63,11 +64,7 @@ def _echo_instructions(messages: list[ModelMessage], info: AgentInfo) -> ModelRe
     return ModelResponse(parts=[TextPart(content=info.instructions or '')])
 
 
-# MCP's test server leaves its lifespan annotation unresolved with some pydantic-settings versions. The
-# server is built at import, where the suite's `pytestmark` filters do not apply yet.
-with warnings.catch_warnings():
-    warnings.filterwarnings('ignore', "Field 'lifespan' has an incomplete definition")
-    server = FastMCP('provider')
+server = MCPServer('provider')
 
 # Module level, as Temporal requires.
 agent = Agent(
@@ -139,6 +136,7 @@ async def test_current_time_is_read_in_an_activity(client: Client) -> None:
     assert 'The current UTC time is within the hour starting `' in output
 
 
+@pytest.mark.subprocess(reason='uses the `whoami_url` MCP server, which runs in its own process')
 async def test_auth_function_runs_under_temporal(client: Client, whoami_url: str) -> None:
     per_user.url = whoami_url
     async with Worker(
@@ -156,4 +154,4 @@ async def test_auth_function_runs_under_temporal(client: Client, whoami_url: str
             execution_timeout=timedelta(seconds=25),
         )
 
-    assert output == '{"whoami":"Bearer alice-token"}'
+    assert output == '{"logfire_whoami":"Bearer alice-token"}'

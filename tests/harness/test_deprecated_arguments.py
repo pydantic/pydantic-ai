@@ -11,7 +11,7 @@ from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.workspaces import LocalWorkspaceBackend
 from pydantic_ai_harness import HarnessDeprecationWarning
 from pydantic_ai_harness.coder import Coder
-from pydantic_ai_harness.filesystem import FileSystem, FileSystemToolset
+from pydantic_ai_harness.file_system import FileSystem, FileSystemToolset
 from pydantic_ai_harness.macroscope import Macroscope, MacroscopeToolset
 from pydantic_ai_harness.repo_context import RepoContext, RepoContextToolset
 from pydantic_ai_harness.shell import Shell, ShellToolset
@@ -38,7 +38,7 @@ def _macroscope(elsewhere: str, fake_cli: Path) -> AbstractCapability[None]:
 
 
 def _repo_context(elsewhere: str, fake_cli: Path) -> AbstractCapability[None]:
-    return RepoContext[None](workspace_dir=Path(elsewhere))
+    return RepoContext[None](workspace_dir=Path(elsewhere), expose_inventory_tool=True)
 
 
 @pytest.mark.parametrize(

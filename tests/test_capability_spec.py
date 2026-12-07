@@ -5,38 +5,65 @@ Split out of `test_capabilities.py` per #7304.
 
 from __future__ import annotations
 
+import builtins
+import importlib
+import inspect
+import pkgutil
 import re
 import warnings
-from collections.abc import Callable
-from dataclasses import dataclass
+from collections.abc import Callable, Iterator
+from contextlib import nullcontext
+from dataclasses import dataclass, field
+from datetime import timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, Self, TypeVar, cast, get_args, get_type_hints
+from unittest.mock import AsyncMock, patch
 
+import httpx2
 import pytest
+from pydantic import SecretStr, TypeAdapter
 
+import pydantic_ai.providers
 from pydantic_ai import Capability as TopLevelCapability
 from pydantic_ai._run_context import RunContext
 from pydantic_ai._spec import CapabilitySpec
 from pydantic_ai._warnings import PydanticAIDeprecationWarning
 from pydantic_ai.agent import Agent
-from pydantic_ai.agent.spec import AgentSpec
+from pydantic_ai.agent._spec_providers import SPEC_PROVIDERS
+from pydantic_ai.agent.spec import (
+    AgentSpec,
+    _builtin_provider_class,  # pyright: ignore[reportPrivateUsage]
+    _package_installed,  # pyright: ignore[reportPrivateUsage]
+    _provider_client_types,  # pyright: ignore[reportPrivateUsage]
+    _provider_spec_target,  # pyright: ignore[reportPrivateUsage]
+)
 from pydantic_ai.capabilities import (
     CAPABILITY_TYPES,
     MCP,
+    BatchModelRequests,
+    Caching,
     Capability,
+    Citations,
+    CompactionThreshold,
+    FileUnderstanding,
     ImageGeneration,
     IncludeToolReturnSchemas,
     Instrumentation,
     LocalWorkspace,
+    ModelFallback,
+    ModelInstructions,
+    NativeCompaction,
     NativeTool,
     PrefixTools,
     RaiseContentFilterError,
     ReinjectSystemPrompt,
+    RetryOnModelErrors,
     SetToolMetadata,
     Thinking,
     ToolSearch,
     WebFetch,
     WebSearch,
+    WindowsWorkspace,
     XSearch,
 )
 from pydantic_ai.capabilities.abstract import AbstractCapability
@@ -53,17 +80,21 @@ from pydantic_ai.messages import (
     ToolCallPart,
     ToolReturnPart,
 )
+from pydantic_ai.models import Model
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.native_tools import (
+    NATIVE_TOOL_TYPES,
+    AbstractNativeTool,
     CodeExecutionTool,
     MCPServerTool,
     WebFetchTool,
     WebSearchTool,
 )
 from pydantic_ai.native_tools._tool_search import ToolSearchTool
-from pydantic_ai.settings import ModelSettings as _ModelSettings
+from pydantic_ai.providers import Provider
+from pydantic_ai.settings import ModelSettings as _ModelSettings, ToolOrOutput
 
 from ._inline_snapshot import snapshot
 from .capability_models import (
@@ -73,7 +104,7 @@ from .capability_models import (
     noop_greet as _noop_greet,
     registered_capability_context as _registered_capability_context,
 )
-from .conftest import IsStr, iter_message_parts, remove_schema_descriptions, try_import
+from .conftest import iter_message_parts, remove_schema_descriptions, try_import
 
 _SEARCH_TOOLS_NAME = ToolSearch.function_tool_name
 
@@ -81,6 +112,36 @@ pytestmark = []
 
 with try_import() as logfire_imports_successful:
     from logfire.testing import CaptureLogfire
+
+with try_import() as anthropic_imports_successful:
+    from pydantic_ai.providers.anthropic import AnthropicProvider  # noqa: F401  # pyright: ignore[reportUnusedImport]
+
+with try_import() as openai_imports_successful:
+    from pydantic_ai.models.openai import OpenAIChatModel, OpenAIResponsesModel
+    from pydantic_ai.providers.azure import AzureProvider
+    from pydantic_ai.providers.openai import OpenAIProvider
+    from pydantic_ai.providers.openai_compatible import OpenAICompatibleProvider
+
+    class MyGatewayProvider(OpenAIProvider):
+        """A custom provider whose spec takes a region instead of a base URL."""
+
+        @classmethod
+        def from_spec(cls, *, region: str, api_key: SecretStr) -> Self:
+            return cls(base_url=f'https://{region}.gateway.example.com/v1', api_key=api_key)
+
+    class KebabNamedProvider(MyGatewayProvider):
+        @classmethod
+        def get_serialization_name(cls) -> str | None:
+            return 'azure'
+
+    class RenamedGatewayProvider(MyGatewayProvider):
+        @classmethod
+        def get_serialization_name(cls) -> str | None:
+            return 'OpenAICompatible'
+
+
+with try_import() as jsonschema_imports_successful:
+    from jsonschema.validators import validator_for
 
 
 def test_capability_top_level_export() -> None:
@@ -91,19 +152,29 @@ def test_capability_types() -> None:
     assert CAPABILITY_TYPES == snapshot(
         {
             'NativeTool': NativeTool,
+            'BatchModelRequests': BatchModelRequests,
+            'Caching': Caching,
+            'Citations': Citations,
+            'CompactionThreshold': CompactionThreshold,
             'RaiseContentFilterError': RaiseContentFilterError,
+            'FileUnderstanding': FileUnderstanding,
             'ImageGeneration': ImageGeneration,
             'IncludeToolReturnSchemas': IncludeToolReturnSchemas,
             'Instrumentation': Instrumentation,
             'LocalWorkspace': LocalWorkspace,
             'MCP': MCP,
+            'ModelFallback': ModelFallback,
+            'ModelInstructions': ModelInstructions,
+            'NativeCompaction': NativeCompaction,
             'PrefixTools': PrefixTools,
             'ReinjectSystemPrompt': ReinjectSystemPrompt,
+            'RetryOnModelErrors': RetryOnModelErrors,
             'SetToolMetadata': SetToolMetadata,
             'Thinking': Thinking,
             'ToolSearch': ToolSearch,
             'WebFetch': WebFetch,
             'WebSearch': WebSearch,
+            'WindowsWorkspace': WindowsWorkspace,
             'XSearch': XSearch,
         }
     )
@@ -137,7 +208,7 @@ async def test_instrumentation_removes_binary_content_from_nested_lists(
     spans = capfire.exporter.exported_spans_as_dict(parse_json_attributes=True)
     tool_span = next(span for span in spans if span['name'] == 'execute_tool image_list')
     assert tool_span['attributes']['gen_ai.tool.call.result'] == snapshot(
-        [{'media_type': 'image/png', 'vendor_metadata': None, 'kind': 'binary', 'identifier': IsStr()}]
+        [{'type': 'blob', 'mime_type': 'image/png', 'modality': 'image'}]
     )
 
 
@@ -331,6 +402,55 @@ def test_agent_from_spec_web_fetch():
     assert cap.max_uses == 5
 
 
+def test_agent_from_spec_batch_model_requests(tmp_path: Path):
+    """A spec gives durations as seconds or ISO 8601 durations, and each agent built from it has its own pool."""
+    spec_path = tmp_path / 'agent.yaml'
+    spec_path.write_text(
+        'model: test\n'
+        'capabilities:\n'
+        '  - BatchModelRequests:\n'
+        '      max_requests: 5000\n'
+        '      max_wait: PT5M\n'
+        '      max_resubmissions: 0\n'
+        '      poll_interval: 1.5\n'
+        '      max_poll_interval: "00:20:00"\n',
+        encoding='utf-8',
+    )
+    spec = AgentSpec.from_file(spec_path)
+
+    def batching(agent: Agent[Any, Any]) -> BatchModelRequests:
+        children = agent._root_capability.capabilities  # pyright: ignore[reportPrivateUsage]
+        return next(c for c in children if isinstance(c, BatchModelRequests))
+
+    first = batching(Agent.from_spec(spec))
+    assert first == BatchModelRequests(
+        max_requests=5000,
+        max_wait=timedelta(minutes=5),
+        max_resubmissions=0,
+        poll_interval=timedelta(seconds=1.5),
+        max_poll_interval=timedelta(minutes=20),
+    )
+    second = batching(Agent.from_spec(spec))
+    assert second is not first
+    assert second._pool is not first._pool  # pyright: ignore[reportPrivateUsage]
+
+    defaults = batching(Agent.from_spec({'model': 'test', 'capabilities': ['BatchModelRequests']}))
+    assert defaults == BatchModelRequests()
+    no_wait = batching(Agent.from_spec({'model': 'test', 'capabilities': [{'BatchModelRequests': {'max_wait': None}}]}))
+    assert no_wait.max_wait is None
+
+
+async def test_agent_from_spec_batch_model_requests_runs_in_a_batch():
+    agent = Agent.from_spec(
+        {'model': 'test', 'capabilities': [{'BatchModelRequests': {'max_wait': 0.001, 'poll_interval': 0.001}}]}
+    )
+    result = await agent.run('Hello')
+    response = result.all_messages()[-1]
+    assert isinstance(response, ModelResponse)
+    assert result.output == 'success (no tool calls)'
+    assert 'batch' in (response.provider_details or {})
+
+
 def test_agent_from_spec_mcp():
     pytest.importorskip('mcp', reason='mcp package not installed')
     agent = Agent.from_spec(
@@ -341,9 +461,11 @@ def test_agent_from_spec_mcp():
                     'MCP': {
                         'url': 'https://mcp.example.com/sse',
                         'allowed_tools': ['search'],
+                        'tool_prefix': True,
                         'native': True,
                         'id': 'search-mcp',
                         'description': 'Search MCP server.',
+                        'include_instructions': False,
                         'defer_loading': True,
                     }
                 }
@@ -354,8 +476,10 @@ def test_agent_from_spec_mcp():
     cap = next(c for c in children if isinstance(c, MCP))
     assert cap.url == 'https://mcp.example.com/sse'
     assert cap.allowed_tools == ['search']
+    assert cap.tool_prefix is True
     assert cap.id == 'search-mcp'
     assert cap.description == 'Search MCP server.'
+    assert cap.include_instructions is False
     assert cap.defer_loading is True
 
 
@@ -625,6 +749,662 @@ def test_agent_from_spec_model_override():
     assert agent.model is model
 
 
+def _model_spec(provider: dict[str, Any] | str, name: str = 'openai-chat:qwen/qwen3') -> dict[str, Any]:
+    return {'model': {'name': name, 'provider': provider}}
+
+
+_GATEWAY_PROVIDER = {'name': 'my-gateway', 'base_url': 'https://gateway.example.com/v1'}
+
+
+@pytest.mark.skipif(not openai_imports_successful(), reason='openai not installed')
+@pytest.mark.parametrize('key', ['OpenAICompatible', 'openai-compatible'])
+def test_agent_from_spec_model_with_provider(monkeypatch: pytest.MonkeyPatch, key: str) -> None:
+    """The model name picks the model class, and the provider's secret argument comes from its env var."""
+    # Unit (not VCR): building the model from a spec sends no request.
+    monkeypatch.setenv('MY_GATEWAY_API_KEY', 'gateway-key')
+
+    agent = Agent.from_spec(_model_spec({key: {**_GATEWAY_PROVIDER, 'api_key': {'env': 'MY_GATEWAY_API_KEY'}}}))
+
+    model = agent.model
+    assert isinstance(model, OpenAIChatModel)
+    assert model.model_name == 'qwen/qwen3'
+    assert model.system == 'my-gateway'
+    provider = model._provider  # pyright: ignore[reportPrivateUsage]
+    assert isinstance(provider, OpenAICompatibleProvider)
+    assert provider.base_url == 'https://gateway.example.com/v1/'
+    assert provider.client.api_key == 'gateway-key'
+
+
+@pytest.mark.skipif(not openai_imports_successful(), reason='openai not installed')
+def test_agent_from_spec_model_with_provider_without_secret(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A secret argument can be `null`, and `OPENAI_API_KEY` isn't sent to an OpenAI-compatible service."""
+    # Unit (not VCR): this only builds the model, which sends no request.
+    monkeypatch.setenv('OPENAI_API_KEY', 'openai-key')
+
+    agent = Agent.from_spec(_model_spec({'OpenAICompatible': {**_GATEWAY_PROVIDER, 'api_key': None}}))
+
+    assert isinstance(agent.model, OpenAIChatModel)
+    assert agent.model.client.api_key == 'api-key-not-set'
+
+
+@pytest.mark.skipif(not openai_imports_successful(), reason='openai not installed')
+@pytest.mark.parametrize(
+    'provider, name, provider_class, model_class, base_url',
+    [
+        (
+            {'OpenAI': {'base_url': 'https://proxy.example.com/v1'}},
+            'openai:gpt-5.2',
+            lambda: OpenAIProvider,
+            lambda: OpenAIResponsesModel,
+            'https://proxy.example.com/v1/',
+        ),
+        (
+            {'openai-chat': {'base_url': 'https://proxy.example.com/v1'}},
+            'openai-chat:gpt-5.2',
+            lambda: OpenAIProvider,
+            lambda: OpenAIChatModel,
+            'https://proxy.example.com/v1/',
+        ),
+        (
+            {'Azure': {'azure_endpoint': 'https://my.openai.azure.com'}},
+            'azure:gpt-5.2',
+            lambda: AzureProvider,
+            lambda: OpenAIChatModel,
+            'https://my.openai.azure.com/openai/',
+        ),
+        (
+            {'azure': {'azure_endpoint': 'https://my.openai.azure.com'}},
+            'openai-responses:gpt-5.2',
+            lambda: AzureProvider,
+            lambda: OpenAIResponsesModel,
+            'https://my.openai.azure.com/openai/',
+        ),
+    ],
+    ids=['OpenAI-responses', 'openai-chat', 'Azure-chat', 'azure-responses'],
+)
+def test_agent_from_spec_model_with_provider_name(
+    monkeypatch: pytest.MonkeyPatch,
+    provider: dict[str, Any],
+    name: str,
+    provider_class: Callable[[], type[Provider[Any]]],
+    model_class: Callable[[], type[Model]],
+    base_url: str,
+) -> None:
+    """Class-style and provider names both build the provider class, with the spec's arguments."""
+    # Unit (not VCR): this only builds the model, which sends no request.
+    monkeypatch.setenv('OPENAI_API_KEY', 'openai-key')
+    monkeypatch.setenv('AZURE_OPENAI_API_KEY', 'azure-key')
+    monkeypatch.setenv('OPENAI_API_VERSION', '2024-12-01-preview')
+
+    agent = Agent.from_spec(_model_spec(provider, name))
+
+    model = agent.model
+    assert isinstance(model, OpenAIChatModel | OpenAIResponsesModel)
+    assert isinstance(model, model_class())
+    assert isinstance(model._provider, provider_class())  # pyright: ignore[reportPrivateUsage]
+    assert model._provider.base_url == base_url  # pyright: ignore[reportPrivateUsage]
+
+
+@pytest.mark.skipif(not openai_imports_successful(), reason='openai not installed')
+def test_agent_from_spec_model_with_gateway_provider(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A `gateway/<upstream>` provider name builds what `gateway_provider` builds for that upstream."""
+    # Unit (not VCR): this only builds the model, which sends no request.
+    monkeypatch.setenv('MY_GATEWAY_API_KEY', 'gateway-key')
+
+    agent = Agent.from_spec(
+        _model_spec(
+            {'gateway/openai': {'api_key': {'env': 'MY_GATEWAY_API_KEY'}, 'base_url': 'https://gateway.example.com'}},
+            'gateway/openai:gpt-5.2',
+        )
+    )
+
+    assert isinstance(agent.model, OpenAIResponsesModel)
+    assert agent.model.system == 'openai'
+    assert agent.model._provider.base_url == snapshot('https://gateway.example.com/openai/')  # pyright: ignore[reportPrivateUsage]
+
+
+@pytest.mark.skipif(not openai_imports_successful(), reason='openai not installed')
+@pytest.mark.parametrize('via', ['from_spec', 'from_file'])
+def test_agent_from_spec_model_with_custom_provider(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, via: str) -> None:
+    """A custom provider class is found by its class-style name, with the arguments of its `from_spec`."""
+    # Unit (not VCR): this only builds the model, which sends no request.
+    monkeypatch.setenv('MY_GATEWAY_API_KEY', 'gateway-key')
+    spec = AgentSpec.model_validate(
+        _model_spec({'MyGateway': {'region': 'eu', 'api_key': {'env': 'MY_GATEWAY_API_KEY'}}})
+    )
+
+    if via == 'from_file':
+        spec.to_file(tmp_path / 'agent.yaml', custom_provider_types=[MyGatewayProvider])
+        agent = Agent.from_file(tmp_path / 'agent.yaml', custom_provider_types=[MyGatewayProvider])
+    else:
+        agent = Agent.from_spec(spec, custom_provider_types=[MyGatewayProvider])
+
+    assert isinstance(agent.model, OpenAIChatModel)
+    provider = agent.model._provider  # pyright: ignore[reportPrivateUsage]
+    assert isinstance(provider, MyGatewayProvider)
+    assert provider.base_url == 'https://eu.gateway.example.com/v1/'
+    assert provider.client.api_key == 'gateway-key'
+
+
+@pytest.mark.skipif(not openai_imports_successful(), reason='openai not installed')
+@pytest.mark.parametrize(
+    'model_spec, message',
+    [
+        (
+            _model_spec({'OpenAICompatible': {**_GATEWAY_PROVIDER, 'api_key': 'sk-inline'}}),
+            "Argument 'api_key' of provider 'OpenAICompatible' is a secret, so a spec can only reference an environment variable for it, as `{env: VAR_NAME}`.",
+        ),
+        (
+            _model_spec({'OpenAICompatible': {**_GATEWAY_PROVIDER, 'api_key': {'env': 'MY_UNSET_API_KEY'}}}),
+            "The environment variable 'MY_UNSET_API_KEY' referenced by argument 'api_key' of provider 'OpenAICompatible' is not set or empty.",
+        ),
+        (
+            _model_spec({'OpenAICompatible': {'name': 'my-gateway', 'base_url': {'env': 'MY_GATEWAY_BASE_URL'}}}),
+            "Argument 'base_url' of provider 'OpenAICompatible' is not a secret, so it cannot be read from an environment variable.",
+        ),
+        (
+            _model_spec({'OpenAICompatible': 'my-gateway'}),
+            "The arguments of provider 'OpenAICompatible' in a spec must be given by name, as an object.",
+        ),
+        (
+            _model_spec({'OpenAICompatible': _GATEWAY_PROVIDER}, 'qwen3'),
+            "A model spec `name` must have the form `<provider>:<model>`, got 'qwen3'.",
+        ),
+        (_model_spec({'OpenAICompatible': _GATEWAY_PROVIDER}, 'unknown:qwen3'), 'Unknown model: unknown:qwen3'),
+        (
+            _model_spec({'OpenAICompatible': _GATEWAY_PROVIDER}, 'sentence-transformers:all-MiniLM-L6-v2'),
+            'Unknown model: sentence-transformers:all-MiniLM-L6-v2',
+        ),
+        (
+            _model_spec({'OpenAICompatible': {**_GATEWAY_PROVIDER, 'apikey': {'env': 'MY_UNSET_API_KEY'}}}),
+            "Invalid arguments for provider 'OpenAICompatible': 1 validation error for ProviderArguments\napikey\n  Extra inputs are not permitted",
+        ),
+        (
+            _model_spec({'OpenAICompatible': {**_GATEWAY_PROVIDER, 'openai_client': 'not-a-client'}}),
+            "Invalid arguments for provider 'OpenAICompatible': 1 validation error for ProviderArguments\nopenai_client\n  Extra inputs are not permitted",
+        ),
+    ],
+)
+def test_agent_from_spec_model_with_provider_errors(
+    monkeypatch: pytest.MonkeyPatch, model_spec: dict[str, Any], message: str
+) -> None:
+    # Unit (not VCR): every case fails while the model is built, before any request.
+    monkeypatch.setenv('MY_UNSET_API_KEY', '')
+
+    with pytest.raises(UserError, match=re.escape(message)):
+        Agent.from_spec(model_spec)
+
+
+@pytest.mark.skipif(
+    not openai_imports_successful() or not anthropic_imports_successful(), reason='openai or anthropic not installed'
+)
+def test_agent_from_spec_model_with_provider_for_another_model_class() -> None:
+    """The provider name only picks the provider, so a model class that can't use it raises an error naming both."""
+    # Unit (not VCR): building the model fails before any request.
+    with pytest.raises(UserError) as exc_info:
+        Agent.from_spec(_model_spec({'OpenAICompatible': _GATEWAY_PROVIDER}, 'anthropic:claude-sonnet-4-6'))
+
+    assert str(exc_info.value) == snapshot(
+        "Provider 'OpenAICompatible' (OpenAICompatibleProvider) cannot be used with model 'anthropic:claude-sonnet-4-6', which needs a provider like `AnthropicProvider`."
+    )
+
+
+@pytest.mark.skipif(not openai_imports_successful(), reason='openai not installed')
+def test_agent_from_spec_model_with_unknown_provider() -> None:
+    # Unit (not VCR): the provider name is rejected while the spec is loaded.
+    with pytest.raises(UserError) as exc_info:
+        Agent.from_spec(_model_spec('MyGateway'))
+
+    assert str(exc_info.value).startswith(
+        "Provider 'MyGateway' is not a built-in provider or in the provided `custom_provider_types`. Valid choices: ['OpenAI', "
+    )
+
+
+@pytest.mark.skipif(not openai_imports_successful(), reason='openai not installed')
+def test_agent_from_spec_model_with_codex_provider(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """A spec can't hold OAuth credentials, so `OpenAICodex` reads the Codex CLI's `auth.json`."""
+    # Unit (not VCR): reading the Codex CLI credentials fails before any request.
+    monkeypatch.setenv('CODEX_HOME', str(tmp_path))
+
+    with pytest.raises(UserError, match='No Codex CLI credentials found'):
+        Agent.from_spec(_model_spec('OpenAICodex', 'openai-codex:gpt-5.2-codex'))
+
+
+@pytest.mark.skipif(not openai_imports_successful(), reason='openai not installed')
+@pytest.mark.parametrize(
+    'provider_class, message',
+    [
+        (lambda: TestModel, 'All custom provider classes must be subclasses of Provider'),
+        (
+            # Looked up when the test runs: the class only exists when `openai` is installed.
+            lambda: KebabNamedProvider,
+            "Custom provider class KebabNamedProvider has the name 'azure', which is a provider name.",
+        ),
+    ],
+)
+def test_custom_provider_types_validation(provider_class: Callable[[], type[Any]], message: str) -> None:
+    """A custom provider class must be a `Provider` with a class-style name."""
+    # Unit (not VCR): `from_spec` rejects the custom provider types before any model exists.
+    with pytest.raises(ValueError, match=re.escape(message)):
+        Agent.from_spec(_model_spec('Azure'), custom_provider_types=[provider_class()])
+
+
+def test_agent_from_spec_model_override_skips_model_spec(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A `model` passed to `from_spec` replaces the spec's model without building it or reading its env vars."""
+    # Unit (not VCR): this checks that the spec's model isn't built, so no request is sent.
+    agent = Agent.from_spec(
+        _model_spec({'OpenAICompatible': {**_GATEWAY_PROVIDER, 'api_key': {'env': 'MY_UNSET_API_KEY'}}}),
+        model=TestModel(model_name='override'),
+    )
+
+    assert isinstance(agent.model, TestModel)
+
+
+@pytest.mark.skipif(not openai_imports_successful(), reason='openai not installed')
+@pytest.mark.parametrize('via', ['run', 'override'])
+async def test_run_time_spec_model_with_provider(via: str) -> None:
+    """A model spec in a run-time spec is built too."""
+    # Unit (not VCR): the run is entered but never steps, so the model is built and checked without a request.
+    agent = Agent('test')
+    spec = _model_spec({'OpenAICompatible': _GATEWAY_PROVIDER})
+
+    with agent.override(spec=spec) if via == 'override' else nullcontext():
+        async with agent.iter('hello', spec=spec if via == 'run' else None) as run:
+            model = run.ctx.deps.model
+            assert isinstance(model, OpenAIChatModel)
+            assert model.system == 'my-gateway'
+            http_client = model._provider._own_http_client  # pyright: ignore[reportPrivateUsage]
+            assert http_client is not None and not http_client.is_closed
+
+    # A model built for a single run is closed when the run ends, like one it builds from a model name.
+    assert http_client.is_closed == (via == 'run')
+
+
+@pytest.mark.parametrize('via', ['run', 'override', 'override-around-run'])
+async def test_run_time_model_skips_model_spec(via: str) -> None:
+    """A `model` passed alongside a run-time spec, or overridden around it, replaces the spec's model without building it."""
+    # Unit (not VCR): the runs use `TestModel`, which sends no request.
+    agent = Agent('test')
+    spec = _model_spec({'OpenAICompatible': {**_GATEWAY_PROVIDER, 'api_key': {'env': 'MY_UNSET_API_KEY'}}})
+    model = TestModel(custom_output_text='explicit model')
+
+    if via == 'override':
+        with agent.override(model=model, spec=spec):
+            result = await agent.run('hello')
+    elif via == 'override-around-run':
+        with agent.override(model=model):
+            result = await agent.run('hello', spec=spec)
+    else:
+        result = await agent.run('hello', model=model, spec=spec)
+
+    assert result.output == 'explicit model'
+
+
+@pytest.mark.parametrize(
+    'fmt, expected',
+    [
+        (
+            'yaml',
+            snapshot("""\
+# yaml-language-server: $schema=agent_schema.json
+model:
+  name: openai-chat:qwen/qwen3
+  provider:
+    OpenAICompatible:
+      name: my-gateway
+      base_url: https://gateway.example.com/v1
+      api_key:
+        env: MY_GATEWAY_API_KEY
+"""),
+        ),
+        (
+            'json',
+            snapshot("""\
+{
+  "$schema": "agent_schema.json",
+  "model": {
+    "name": "openai-chat:qwen/qwen3",
+    "provider": {
+      "OpenAICompatible": {
+        "name": "my-gateway",
+        "base_url": "https://gateway.example.com/v1",
+        "api_key": {
+          "env": "MY_GATEWAY_API_KEY"
+        }
+      }
+    }
+  }
+}
+"""),
+        ),
+    ],
+)
+def test_to_file_roundtrip_model_spec(tmp_path: Path, fmt: str, expected: str) -> None:
+    # Unit (not VCR): a spec written to a file and read back, with no model built.
+    spec = AgentSpec.model_validate(
+        _model_spec({'OpenAICompatible': {**_GATEWAY_PROVIDER, 'api_key': {'env': 'MY_GATEWAY_API_KEY'}}})
+    )
+    spec_path = tmp_path / f'agent.{fmt}'
+    spec.to_file(spec_path)
+
+    assert spec_path.read_text(encoding='utf-8') == expected
+    assert AgentSpec.from_file(spec_path).model == spec.model
+
+
+def _provider_argument_defs(schema: dict[str, Any]) -> dict[str, str]:
+    """The name of the arguments definition for each provider name that takes arguments in an agent spec schema."""
+    return {
+        name: prop['$ref'].removeprefix('#/$defs/')
+        for item in schema['$defs']['ModelSpec']['properties']['provider']['anyOf']
+        if 'properties' in item
+        for name, prop in item['properties'].items()
+    }
+
+
+@pytest.mark.skipif(not openai_imports_successful(), reason='openai not installed')
+def test_custom_provider_takes_over_class_style_name(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A custom provider can take a built-in class-style name, while provider names keep their built-in class."""
+    # Unit (not VCR): this builds the schema and the model, which sends no request.
+    monkeypatch.setenv('MY_GATEWAY_API_KEY', 'gateway-key')
+
+    schema = AgentSpec.model_json_schema_with_capabilities(custom_provider_types=[RenamedGatewayProvider])
+    agent = Agent.from_spec(
+        _model_spec({'OpenAICompatible': {'region': 'eu', 'api_key': {'env': 'MY_GATEWAY_API_KEY'}}}),
+        custom_provider_types=[RenamedGatewayProvider],
+    )
+
+    assert {
+        name: _provider_argument_defs(schema)[name] for name in ['OpenAICompatible', 'openai-compatible']
+    } == snapshot(
+        {'OpenAICompatible': 'RenamedGatewayProviderSpec', 'openai-compatible': 'OpenAICompatibleProviderSpec'}
+    )
+    assert isinstance(agent.model, OpenAIChatModel)
+    assert isinstance(agent.model._provider, RenamedGatewayProvider)  # pyright: ignore[reportPrivateUsage]
+
+
+@pytest.mark.skipif(not openai_imports_successful(), reason='openai not installed')
+def test_model_spec_json_schema() -> None:
+    """Every provider name is a key in the schema, sharing one definition of arguments per provider class."""
+    # Unit (not VCR): the schema is generated from the provider classes, not from any API response.
+    schema = AgentSpec.model_json_schema_with_capabilities(custom_provider_types=[MyGatewayProvider])
+    defs = schema['$defs']
+    provider_items = defs['ModelSpec']['properties']['provider']['anyOf']
+    names_without_arguments = {item['const'] for item in provider_items if 'const' in item}
+    names_with_arguments = _provider_argument_defs(schema)
+
+    assert {
+        name: names_with_arguments[name]
+        for name in [
+            'OpenAICompatible',
+            'openai-compatible',
+            'Azure',
+            'azure',
+            'azure-responses',
+            'MyGateway',
+            'gateway/chat',
+        ]
+    } == snapshot(
+        {
+            'OpenAICompatible': 'OpenAICompatibleProviderSpec',
+            'openai-compatible': 'OpenAICompatibleProviderSpec',
+            'Azure': 'AzureProviderSpec',
+            'azure': 'AzureProviderSpec',
+            'azure-responses': 'AzureProviderSpec',
+            'MyGateway': 'MyGatewayProviderSpec',
+            'gateway/chat': 'GatewayProviderSpec',
+        }
+    )
+    assert {'OpenAI', 'openai', 'Azure', 'azure', 'OpenAICodex'} <= names_without_arguments
+    # Every name a spec takes is in the schema, for each provider whose optional dependencies are installed.
+    from pydantic_ai.providers.gateway import UpstreamProvider
+
+    upstreams = [value for literal in get_args(UpstreamProvider) for value in get_args(literal)]
+    expected_names = {f'gateway/{upstream}' for upstream in upstreams}
+    for spec_provider in SPEC_PROVIDERS:
+        if all(_package_installed(package) for package in spec_provider.packages):
+            expected_names |= {*spec_provider.names, spec_provider.class_key}
+    assert expected_names - (names_without_arguments | names_with_arguments.keys()) == set()
+    assert 'OpenAICompatible' not in names_without_arguments
+    assert 'MyGateway' not in names_without_arguments
+    assert remove_schema_descriptions(
+        {
+            name: defs[name]
+            for name in ['OpenAICompatibleProviderSpec', 'GatewayProviderSpec', 'MyGatewayProviderSpec', 'EnvVar']
+        }
+    ) == snapshot(
+        {
+            'OpenAICompatibleProviderSpec': {
+                'additionalProperties': False,
+                'properties': {
+                    'name': {'title': 'Name', 'type': 'string'},
+                    'base_url': {'title': 'Base Url', 'type': 'string'},
+                    'api_key': {'anyOf': [{'$ref': '#/$defs/EnvVar'}, {'type': 'null'}]},
+                    'canonical_system': {'anyOf': [{'type': 'string'}, {'type': 'null'}], 'title': 'Canonical System'},
+                    'compatible_systems': {'items': {'type': 'string'}, 'title': 'Compatible Systems', 'type': 'array'},
+                },
+                'required': ['name', 'base_url'],
+                'title': 'OpenAICompatibleProviderSpec',
+                'type': 'object',
+            },
+            'GatewayProviderSpec': {
+                'additionalProperties': False,
+                'properties': {
+                    'route': {'anyOf': [{'type': 'string'}, {'type': 'null'}], 'title': 'Route'},
+                    'api_key': {'anyOf': [{'$ref': '#/$defs/EnvVar'}, {'type': 'null'}]},
+                    'base_url': {'anyOf': [{'type': 'string'}, {'type': 'null'}], 'title': 'Base Url'},
+                },
+                'title': 'GatewayProviderSpec',
+                'type': 'object',
+            },
+            'MyGatewayProviderSpec': {
+                'additionalProperties': False,
+                'properties': {'region': {'title': 'Region', 'type': 'string'}, 'api_key': {'$ref': '#/$defs/EnvVar'}},
+                'required': ['region', 'api_key'],
+                'title': 'MyGatewayProviderSpec',
+                'type': 'object',
+            },
+            'EnvVar': {
+                'additionalProperties': False,
+                'properties': {'env': {'title': 'Env', 'type': 'string'}},
+                'required': ['env'],
+                'title': 'EnvVar',
+                'type': 'object',
+            },
+        }
+    )
+
+
+@pytest.mark.skipif(not openai_imports_successful(), reason='openai not installed')
+def test_spec_provider_names() -> None:
+    """Each provider in the table imports as the built-in class with its class-style name, and they cover every provider."""
+    # Unit (not VCR): this guards the provider table against drift from the provider classes.
+    resolved: set[type[Provider[Any]]] = set()
+    for spec_provider in SPEC_PROVIDERS:
+        if not all(_package_installed(package) for package in spec_provider.packages):  # pragma: lax no cover
+            continue
+        provider_class = _builtin_provider_class(spec_provider)
+        assert provider_class.get_serialization_name() == spec_provider.class_key
+        resolved.add(provider_class)
+
+    all_classes: set[type[Provider[Any]]] = set()
+    # The embedding and voice providers are left out on purpose, since a spec's model is a chat model; their modules
+    # aren't imported, as their SDKs take seconds to import.
+    non_chat_modules = {'elevenlabs', 'sentence_transformers', 'voyageai'}
+    for module_info in pkgutil.iter_modules(pydantic_ai.providers.__path__):
+        if module_info.name.startswith('_') or module_info.name in non_chat_modules:
+            continue
+        try:
+            module = importlib.import_module(f'pydantic_ai.providers.{module_info.name}')
+        except ImportError:  # pragma: lax no cover
+            continue
+        members: list[Any] = list(vars(module).values())
+        provider_classes = [
+            cast(type[Provider[Any]], cls) for cls in members if isinstance(cls, type) and issubclass(cls, Provider)
+        ]
+        all_classes.update(
+            cls for cls in provider_classes if cls.__module__ == module.__name__ and not inspect.isabstract(cls)
+        )
+    # Left out on purpose: a provider a spec can't configure and a deprecated one.
+    # Those whose optional dependencies aren't installed aren't found at all.
+    left_out = {cls.__name__ for cls in all_classes - resolved}
+    assert left_out == {'GitHubProvider', 'OpenAIChatGPTProvider', 'OpenAIDecisionsProvider'}
+
+
+@pytest.mark.skipif(not openai_imports_successful(), reason='openai not installed')
+def test_every_spec_provider_api_key_takes_secret_str() -> None:
+    """Every built-in provider a spec takes marks its `api_key` as a secret, so a spec can only reference an env var."""
+    # Unit (not VCR): this reads provider signatures.
+    missing: list[str] = []
+    for spec_provider in SPEC_PROVIDERS:
+        if not all(_package_installed(package) for package in spec_provider.packages):  # pragma: lax no cover
+            continue
+        hints = get_type_hints(_provider_spec_target(_builtin_provider_class(spec_provider)))
+        if 'api_key' in hints and SecretStr not in get_args(hints['api_key']):
+            missing.append(spec_provider.class_key)
+    # The table, which the schema is built from, marks the same arguments as secrets.
+    assert (
+        [
+            spec_provider.class_key
+            for spec_provider in SPEC_PROVIDERS
+            for argument in spec_provider.arguments
+            if argument.name == 'api_key' and not argument.secret
+        ]
+        == missing
+        == []
+    )
+
+
+def test_model_spec_json_schema_imports_no_provider(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The schema lists the built-in providers from the provider table, so generating it imports none of them."""
+    # Unit (not VCR): this checks which modules generating the schema imports. It records import statements and
+    # `importlib.import_module` calls rather than reading `sys.modules`, since other tests import the providers too.
+    imported: list[str] = []
+    real_import = builtins.__import__
+    real_import_module = importlib.import_module
+
+    def record_import(
+        name: str,
+        globals: dict[str, Any] | None = None,
+        locals: dict[str, Any] | None = None,
+        fromlist: tuple[str, ...] | list[str] | None = (),
+        level: int = 0,
+    ) -> Any:
+        # A relative import, like `from .anthropic import AnthropicProvider` in `pydantic_ai.providers`, is resolved.
+        package = (globals or {}).get('__package__') or ''
+        module = '.'.join(filter(None, [package.rsplit('.', level - 1)[0] if level else '', name]))
+        imported.extend([module, *(f'{module}.{item}' for item in fromlist or ())])
+        return real_import(name, globals, locals, fromlist, level)
+
+    # Generating the schema calls `importlib.import_module` only to load capability modules a worker hasn't loaded yet.
+    def record_import_module(name: str, package: str | None = None) -> Any:  # pragma: lax no cover
+        imported.append(name)
+        return real_import_module(name, package)
+
+    monkeypatch.setattr(builtins, '__import__', record_import)
+    monkeypatch.setattr(importlib, 'import_module', record_import_module)
+    schema = AgentSpec.model_json_schema_with_capabilities()
+    monkeypatch.undo()
+
+    providers = {spec_provider.module for spec_provider in SPEC_PROVIDERS} | {
+        package for spec_provider in SPEC_PROVIDERS for package in spec_provider.packages
+    }
+    assert (
+        sorted({name for name in imported if name in providers or name.startswith(tuple(f'{p}.' for p in providers))})
+        == []
+    )
+    provider_names = {
+        name
+        for item in schema['$defs']['ModelSpec']['properties']['provider']['anyOf']
+        for name in ([item['const']] if 'const' in item else item['properties'])
+    }
+    assert {
+        spec_provider.class_key
+        for spec_provider in SPEC_PROVIDERS
+        if all(_package_installed(package) for package in spec_provider.packages)
+    } <= provider_names
+
+
+@pytest.mark.skipif(not openai_imports_successful(), reason='openai not installed')
+def test_custom_provider_redefining_init(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A custom provider that only redefines `__init__` takes its arguments, not those of a `from_spec` it inherits."""
+    # Unit (not VCR): this builds the schema and the model, which sends no request.
+    monkeypatch.setenv('MY_SERVICE_API_KEY', 'service-key')
+
+    class MyServiceProvider(OpenAICompatibleProvider):
+        def __init__(self, *, api_key: SecretStr | None = None) -> None:
+            super().__init__('my-service', base_url='https://my.example.com/v1', api_key=api_key)
+
+    schema = AgentSpec.model_json_schema_with_capabilities(custom_provider_types=[MyServiceProvider])
+    agent = Agent.from_spec(
+        _model_spec({'MyService': {'api_key': {'env': 'MY_SERVICE_API_KEY'}}}),
+        custom_provider_types=[MyServiceProvider],
+    )
+
+    assert list(schema['$defs']['MyServiceProviderSpec']['properties']) == ['api_key']
+    assert isinstance(agent.model, OpenAIChatModel)
+    provider = agent.model._provider  # pyright: ignore[reportPrivateUsage]
+    assert isinstance(provider, MyServiceProvider)
+    assert provider.client.api_key == 'service-key'
+
+
+@pytest.mark.skipif(not openai_imports_successful(), reason='openai not installed')
+def test_custom_provider_without_arguments_json_schema() -> None:
+    """A custom provider whose spec takes no arguments is listed by its name alone."""
+    # Unit (not VCR): the schema is generated from the custom class, not from any API response.
+
+    class FixedGatewayProvider(MyGatewayProvider):
+        @classmethod
+        def from_spec(cls) -> Self:  # pyright: ignore[reportIncompatibleMethodOverride]
+            return cls(base_url='https://gateway.example.com/v1')
+
+    schema = AgentSpec.model_json_schema_with_capabilities(custom_provider_types=[FixedGatewayProvider])
+    provider_items = schema['$defs']['ModelSpec']['properties']['provider']['anyOf']
+    assert {'const': 'FixedGateway', 'type': 'string'} in provider_items
+    assert 'FixedGateway' not in _provider_argument_defs(schema)
+
+
+def test_package_installed() -> None:
+    # Unit (not VCR): this checks for packages without importing them.
+    assert _package_installed('pydantic')
+    assert not _package_installed('pydantic_ai_no_such_package')
+    assert not _package_installed('pydantic_ai_no_such_package.submodule')
+
+
+@pytest.mark.skipif(not openai_imports_successful(), reason='openai not installed')
+def test_custom_provider_shares_built_in_class_name() -> None:
+    """A custom provider class with a built-in provider's class name keeps both definitions of arguments apart."""
+    # Unit (not VCR): the schema is generated from the provider table and the custom class, not from any API response.
+
+    class OpenAICompatibleProvider(MyGatewayProvider):
+        @classmethod
+        def get_serialization_name(cls) -> str | None:
+            return 'MyCompatible'
+
+    schema = AgentSpec.model_json_schema_with_capabilities(custom_provider_types=[OpenAICompatibleProvider])
+    assert {
+        name: _provider_argument_defs(schema)[name]
+        for name in ['OpenAICompatible', 'openai-compatible', 'MyCompatible']
+    } == snapshot(
+        {
+            'OpenAICompatible': 'pydantic_ai__providers__openai_compatible__OpenAICompatibleProviderSpec',
+            'openai-compatible': 'pydantic_ai__providers__openai_compatible__OpenAICompatibleProviderSpec',
+            'MyCompatible': 'OpenAICompatibleProviderSpec',
+        }
+    )
+    assert schema['$defs']['OpenAICompatibleProviderSpec']['required'] == ['region', 'api_key']
+
+
+def test_provider_client_types_unknown() -> None:
+    """A client type that isn't a class, like a custom provider's type variable, makes the provider/model check skip."""
+    # Unit (not VCR): no built-in provider declares such a client type.
+    client_t = TypeVar('client_t')
+
+    class GenericClientProvider(Provider[client_t]):
+        pass
+
+    assert _provider_client_types(GenericClientProvider) is None
+
+
 def test_agent_from_spec_capabilities_merged():
     @dataclass
     class ExtraCap(AbstractCapability):
@@ -643,32 +1423,76 @@ def test_agent_from_spec_capabilities_merged():
     assert any(isinstance(c, ExtraCap) for c in children)
 
 
+def _subclasses(cls: type) -> Iterator[type]:
+    for subclass in cls.__subclasses__():
+        yield subclass
+        yield from _subclasses(subclass)
+
+
+def _open_nested_dataclass_defs(schema: dict[str, Any]) -> dict[str, Any]:
+    """Drop the `additionalProperties: false` that Pydantic 2.14 adds to nested stdlib-dataclass definitions.
+
+    From 2.14, the schema model's `extra='forbid'` also reaches the stdlib dataclasses it nests (the native
+    tool configs and `ToolOrOutput`), where earlier versions left their definitions open. Dropping it from those
+    definitions keeps the snapshot stable across the supported pydantic range; every other definition keeps it.
+    """
+    dataclass_names = {cls.__name__ for cls in _subclasses(AbstractNativeTool)} | {ToolOrOutput.__name__}
+    defs = {
+        name: {k: v for k, v in definition.items() if not (name in dataclass_names and k == 'additionalProperties')}
+        for name, definition in schema['$defs'].items()
+    }
+    return {**schema, '$defs': defs}
+
+
+def _without_provider_schemas(schema: dict[str, Any]) -> dict[str, Any]:
+    """Drop the provider schemas of a model spec, which vary with the installed provider packages.
+
+    `test_model_spec_json_schema` covers them.
+    """
+    defs = {
+        name: definition
+        for name, definition in schema['$defs'].items()
+        if not name.endswith('ProviderSpec') and name not in ('EnvVar', 'HttpRetryOptions')
+    }
+    model_spec = defs['ModelSpec']
+    defs['ModelSpec'] = {**model_spec, 'properties': {**model_spec['properties'], 'provider': {}}}
+    return {**schema, '$defs': defs}
+
+
 def test_model_json_schema_with_capabilities():
     # Unit (not VCR): this pins the generated JSON-schema/capabilities mapping, which is built internally
     # from the known-model enum and never produced by any API response — no cassette could exercise it.
     pytest.importorskip('mcp', reason='schema varies without mcp package')
-    schema = AgentSpec.model_json_schema_with_capabilities()
+    schema = _without_provider_schemas(_open_nested_dataclass_defs(AgentSpec.model_json_schema_with_capabilities()))
     assert remove_schema_descriptions(schema) == snapshot(
         {
             '$defs': {
+                'AdvisorProviderSettings': {
+                    'additionalProperties': True,
+                    'properties': {
+                        'anthropic': {'$ref': '#/$defs/AnthropicAdvisorToolSettings'},
+                        'openrouter': {'$ref': '#/$defs/OpenRouterAdvisorToolSettings'},
+                    },
+                    'title': 'AdvisorProviderSettings',
+                    'type': 'object',
+                },
                 'AdvisorTool': {
                     'properties': {
                         'kind': {'default': 'advisor', 'title': 'Kind', 'type': 'string'},
                         'optional': {'default': False, 'title': 'Optional', 'type': 'boolean'},
+                        'provider_settings': {
+                            'anyOf': [{'$ref': '#/$defs/AdvisorProviderSettings'}, {'type': 'null'}],
+                            'default': None,
+                        },
                         'model': {
                             'anyOf': [
                                 {
                                     'enum': [
-                                        'claude-fable-5-1',
-                                        'claude-fable-5',
-                                        'claude-mythos-5-1',
-                                        'claude-mythos-5',
+                                        'claude-fable-5-2',
                                         'claude-opus-5-5',
-                                        'claude-opus-5',
-                                        'claude-opus-4-8',
-                                        'claude-opus-4-7',
-                                        'claude-opus-4-6',
                                         'claude-sonnet-5-5',
+                                        'claude-haiku-5-5',
+                                        'claude-opus-4-8',
                                         'claude-sonnet-4-6',
                                     ],
                                     'type': 'string',
@@ -688,6 +1512,7 @@ def test_model_json_schema_with_capabilities():
                             'title': 'Max Tokens',
                         },
                         'caching': {
+                            'deprecated': True,
                             'anyOf': [{'enum': ['5m', '1h'], 'type': 'string'}, {'type': 'null'}],
                             'default': None,
                             'title': 'Caching',
@@ -706,6 +1531,50 @@ def test_model_json_schema_with_capabilities():
                     'title': 'AgentRetries',
                     'type': 'object',
                 },
+                'AnthropicAdvisorToolSettings': {
+                    'additionalProperties': True,
+                    'properties': {
+                        'caching': {'enum': ['5m', '1h'], 'title': 'Caching', 'type': 'string'},
+                    },
+                    'title': 'AnthropicAdvisorToolSettings',
+                    'type': 'object',
+                },
+                'AnthropicWebFetchToolSettings': {
+                    'additionalProperties': True,
+                    'properties': {
+                        'enable_citations': {'title': 'Enable Citations', 'type': 'boolean'},
+                        'max_content_tokens': {'title': 'Max Content Tokens', 'type': 'integer'},
+                        'use_cache': {'title': 'Use Cache', 'type': 'boolean'},
+                        'response_inclusion': {
+                            'enum': ['full', 'excluded'],
+                            'title': 'Response Inclusion',
+                            'type': 'string',
+                        },
+                    },
+                    'title': 'AnthropicWebFetchToolSettings',
+                    'type': 'object',
+                },
+                'AnthropicWebSearchToolSettings': {
+                    'additionalProperties': True,
+                    'properties': {
+                        'response_inclusion': {
+                            'enum': ['full', 'excluded'],
+                            'title': 'Response Inclusion',
+                            'type': 'string',
+                        }
+                    },
+                    'title': 'AnthropicWebSearchToolSettings',
+                    'type': 'object',
+                },
+                'CacheConfig': {
+                    'additionalProperties': False,
+                    'properties': {
+                        'retention': {'enum': ['5m', '30m', '1h', '12h'], 'title': 'Retention', 'type': 'string'},
+                        'messages': {'title': 'Messages', 'type': 'boolean'},
+                    },
+                    'title': 'CacheConfig',
+                    'type': 'object',
+                },
                 'CodeExecutionTool': {
                     'properties': {
                         'kind': {'default': 'code_execution', 'title': 'Kind', 'type': 'string'},
@@ -719,10 +1588,36 @@ def test_model_json_schema_with_capabilities():
                     'title': 'CodeExecutionTool',
                     'type': 'object',
                 },
+                'ComputerTool': {
+                    'properties': {
+                        'kind': {'default': 'computer', 'title': 'Kind', 'type': 'string'},
+                        'optional': {'default': False, 'title': 'Optional', 'type': 'boolean'},
+                        'display_size': {
+                            'maxItems': 2,
+                            'minItems': 2,
+                            'prefixItems': [{'type': 'integer'}, {'type': 'integer'}],
+                            'title': 'Display Size',
+                            'type': 'array',
+                        },
+                    },
+                    'required': ['display_size'],
+                    'title': 'ComputerTool',
+                    'type': 'object',
+                },
+                'FileSearchProviderSettings': {
+                    'additionalProperties': True,
+                    'properties': {'xai': {'$ref': '#/$defs/XaiFileSearchToolSettings'}},
+                    'title': 'FileSearchProviderSettings',
+                    'type': 'object',
+                },
                 'FileSearchTool': {
                     'properties': {
                         'kind': {'default': 'file_search', 'title': 'Kind', 'type': 'string'},
                         'optional': {'default': False, 'title': 'Optional', 'type': 'boolean'},
+                        'provider_settings': {
+                            'anyOf': [{'$ref': '#/$defs/FileSearchProviderSettings'}, {'type': 'null'}],
+                            'default': None,
+                        },
                         'file_store_ids': {'items': {'type': 'string'}, 'title': 'File Store Ids', 'type': 'array'},
                         'max_num_results': {
                             'anyOf': [{'type': 'integer'}, {'type': 'null'}],
@@ -730,11 +1625,13 @@ def test_model_json_schema_with_capabilities():
                             'title': 'Max Num Results',
                         },
                         'instructions': {
+                            'deprecated': True,
                             'anyOf': [{'type': 'string'}, {'type': 'null'}],
                             'default': None,
                             'title': 'Instructions',
                         },
                         'retrieval_mode': {
+                            'deprecated': True,
                             'anyOf': [{'enum': ['hybrid', 'semantic', 'keyword'], 'type': 'string'}, {'type': 'null'}],
                             'default': None,
                             'title': 'Retrieval Mode',
@@ -744,37 +1641,58 @@ def test_model_json_schema_with_capabilities():
                     'title': 'FileSearchTool',
                     'type': 'object',
                 },
+                'ImageGenerationProviderSettings': {
+                    'additionalProperties': True,
+                    'properties': {'openai': {'$ref': '#/$defs/OpenAIImageGenerationToolSettings'}},
+                    'title': 'ImageGenerationProviderSettings',
+                    'type': 'object',
+                },
                 'ImageGenerationTool': {
                     'properties': {
                         'kind': {'default': 'image_generation', 'title': 'Kind', 'type': 'string'},
                         'optional': {'default': False, 'title': 'Optional', 'type': 'boolean'},
+                        'provider_settings': {
+                            'anyOf': [{'$ref': '#/$defs/ImageGenerationProviderSettings'}, {'type': 'null'}],
+                            'default': None,
+                        },
                         'action': {
+                            'deprecated': True,
                             'default': 'auto',
                             'enum': ['generate', 'edit', 'auto'],
                             'title': 'Action',
                             'type': 'string',
                         },
                         'background': {
+                            'deprecated': True,
                             'default': 'auto',
                             'enum': ['transparent', 'opaque', 'auto'],
                             'title': 'Background',
                             'type': 'string',
                         },
                         'input_fidelity': {
+                            'deprecated': True,
                             'anyOf': [{'enum': ['high', 'low'], 'type': 'string'}, {'type': 'null'}],
                             'default': None,
                             'title': 'Input Fidelity',
                         },
                         'moderation': {
+                            'deprecated': True,
                             'default': 'auto',
                             'enum': ['auto', 'low'],
                             'title': 'Moderation',
                             'type': 'string',
                         },
                         'model': {
+                            'deprecated': True,
                             'anyOf': [
                                 {
-                                    'enum': ['gpt-image-2', 'gpt-image-1.5', 'gpt-image-1', 'gpt-image-1-mini'],
+                                    'enum': [
+                                        'gpt-image-2.6-flare',
+                                        'gpt-image-2.6-sunburst',
+                                        'gpt-image-2',
+                                        'gpt-image-1.5',
+                                        'gpt-image-1-mini',
+                                    ],
                                     'type': 'string',
                                 },
                                 {'type': 'string'},
@@ -793,10 +1711,16 @@ def test_model_json_schema_with_capabilities():
                             'default': None,
                             'title': 'Output Format',
                         },
-                        'partial_images': {'default': 0, 'title': 'Partial Images', 'type': 'integer'},
+                        'partial_images': {
+                            'deprecated': True,
+                            'default': 0,
+                            'title': 'Partial Images',
+                            'type': 'integer',
+                        },
                         'quality': {
+                            'deprecated': True,
                             'default': 'auto',
-                            'enum': ['low', 'medium', 'high', 'auto'],
+                            'enum': ['low', 'medium', 'high', 'xhigh', 'max', 'auto'],
                             'title': 'Quality',
                             'type': 'string',
                         },
@@ -828,746 +1752,305 @@ def test_model_json_schema_with_capabilities():
                 },
                 'KnownModelName': {
                     'enum': [
-                        'anthropic:claude-fable-5',
-                        'anthropic:claude-fable-5-1',
+                        'anthropic:claude-fable-5-2',
                         'anthropic:claude-haiku-4-5',
-                        'anthropic:claude-haiku-4-5-20251001',
-                        'anthropic:claude-mythos-5',
-                        'anthropic:claude-mythos-5-1',
-                        'anthropic:claude-mythos-preview',
-                        'anthropic:claude-opus-4-5',
-                        'anthropic:claude-opus-4-5-20251101',
-                        'anthropic:claude-opus-4-6',
-                        'anthropic:claude-opus-4-7',
+                        'anthropic:claude-haiku-5-5',
                         'anthropic:claude-opus-4-8',
-                        'anthropic:claude-opus-5',
                         'anthropic:claude-opus-5-5',
-                        'anthropic:claude-sonnet-4-5',
-                        'anthropic:claude-sonnet-4-5-20250929',
                         'anthropic:claude-sonnet-4-6',
-                        'anthropic:claude-sonnet-5',
                         'anthropic:claude-sonnet-5-5',
-                        'bedrock-mantle:openai.gpt-5.4',
-                        'bedrock-mantle:openai.gpt-5.4-2026-03-05',
-                        'bedrock-mantle:openai.gpt-5.5',
-                        'bedrock-mantle:openai.gpt-5.5-2026-04-23',
                         'bedrock-mantle:openai.gpt-5.6-luna',
                         'bedrock-mantle:openai.gpt-5.6-sol',
                         'bedrock-mantle:openai.gpt-5.6-terra',
+                        'bedrock-mantle:openai.gpt-6-astra',
+                        'bedrock-mantle:openai.gpt-6-luna',
+                        'bedrock-mantle:openai.gpt-6.1-sol',
+                        'bedrock-mantle:openai.gpt-6.1-terra',
                         'bedrock-mantle:openai.gpt-oss-120b',
                         'bedrock-mantle:openai.gpt-oss-20b',
-                        'bedrock-mantle:openai.gpt-oss-safeguard-120b',
-                        'bedrock-mantle:openai.gpt-oss-safeguard-20b',
-                        'bedrock:amazon.titan-text-express-v1',
-                        'bedrock:amazon.titan-text-lite-v1',
-                        'bedrock:amazon.titan-tg1-large',
-                        'bedrock:anthropic.claude-3-5-haiku-20241022-v1:0',
-                        'bedrock:anthropic.claude-3-5-sonnet-20240620-v1:0',
-                        'bedrock:anthropic.claude-3-5-sonnet-20241022-v2:0',
-                        'bedrock:anthropic.claude-3-7-sonnet-20250219-v1:0',
-                        'bedrock:anthropic.claude-3-haiku-20240307-v1:0',
-                        'bedrock:anthropic.claude-3-opus-20240229-v1:0',
-                        'bedrock:anthropic.claude-3-sonnet-20240229-v1:0',
-                        'bedrock:anthropic.claude-haiku-4-5-20251001-v1:0',
-                        'bedrock:anthropic.claude-instant-v1',
-                        'bedrock:anthropic.claude-opus-4-20250514-v1:0',
-                        'bedrock:anthropic.claude-sonnet-4-20250514-v1:0',
-                        'bedrock:anthropic.claude-sonnet-4-5-20250929-v1:0',
-                        'bedrock:anthropic.claude-sonnet-4-6',
-                        'bedrock:anthropic.claude-v2',
-                        'bedrock:anthropic.claude-v2:1',
-                        'bedrock:cohere.command-light-text-v14',
-                        'bedrock:cohere.command-r-plus-v1:0',
-                        'bedrock:cohere.command-r-v1:0',
-                        'bedrock:cohere.command-text-v14',
-                        'bedrock:deepseek.r1-v1:0',
                         'bedrock:deepseek.v3.2',
-                        'bedrock:eu.anthropic.claude-haiku-4-5-20251001-v1:0',
-                        'bedrock:eu.anthropic.claude-sonnet-4-20250514-v1:0',
-                        'bedrock:eu.anthropic.claude-sonnet-4-5-20250929-v1:0',
-                        'bedrock:eu.anthropic.claude-sonnet-4-6',
+                        'bedrock:global.amazon.ergo-1.0',
                         'bedrock:global.amazon.nova-2-lite-v1:0',
-                        'bedrock:global.anthropic.claude-fable-5',
-                        'bedrock:global.anthropic.claude-fable-5-1',
-                        'bedrock:global.anthropic.claude-opus-4-5-20251101-v1:0',
-                        'bedrock:global.anthropic.claude-opus-4-6-v1',
-                        'bedrock:global.anthropic.claude-opus-4-7',
+                        'bedrock:global.anthropic.claude-fable-5-2',
+                        'bedrock:global.anthropic.claude-haiku-4-5-20251001-v1:0',
+                        'bedrock:global.anthropic.claude-haiku-5-5',
                         'bedrock:global.anthropic.claude-opus-4-8',
-                        'bedrock:global.anthropic.claude-opus-5',
                         'bedrock:global.anthropic.claude-opus-5-5',
-                        'bedrock:global.anthropic.claude-sonnet-5',
+                        'bedrock:global.anthropic.claude-sonnet-4-6',
                         'bedrock:global.anthropic.claude-sonnet-5-5',
+                        'bedrock:global.moonshotai.kimi-k3',
+                        'bedrock:global.moonshotai.kimi-k3.1',
                         'bedrock:global.openai.gpt-5.6-luna',
                         'bedrock:global.openai.gpt-5.6-sol',
                         'bedrock:global.openai.gpt-5.6-terra',
-                        'bedrock:google.gemma-3-12b-it',
+                        'bedrock:global.openai.gpt-6-astra',
+                        'bedrock:global.openai.gpt-6-luna',
+                        'bedrock:global.openai.gpt-6.1-sol',
+                        'bedrock:global.openai.gpt-6.1-terra',
+                        'bedrock:global.openai.gpt-6.2-astra',
+                        'bedrock:global.openai.gpt-6.2-sol',
+                        'bedrock:global.xai.grok-4.7',
+                        'bedrock:global.zai.glm-5.3',
                         'bedrock:google.gemma-3-27b-it',
-                        'bedrock:google.gemma-3-4b-it',
-                        'bedrock:in.openai.gpt-5.6-luna',
-                        'bedrock:in.openai.gpt-5.6-terra',
-                        'bedrock:meta.llama3-1-405b-instruct-v1:0',
-                        'bedrock:meta.llama3-1-70b-instruct-v1:0',
-                        'bedrock:meta.llama3-1-8b-instruct-v1:0',
-                        'bedrock:meta.llama3-70b-instruct-v1:0',
-                        'bedrock:meta.llama3-8b-instruct-v1:0',
-                        'bedrock:minimax.minimax-m2',
-                        'bedrock:minimax.minimax-m2.1',
                         'bedrock:minimax.minimax-m2.5',
                         'bedrock:mistral.devstral-2-123b',
                         'bedrock:mistral.magistral-small-2509',
                         'bedrock:mistral.ministral-3-14b-instruct',
-                        'bedrock:mistral.ministral-3-3b-instruct',
-                        'bedrock:mistral.ministral-3-8b-instruct',
-                        'bedrock:mistral.mistral-7b-instruct-v0:2',
-                        'bedrock:mistral.mistral-large-2402-v1:0',
-                        'bedrock:mistral.mistral-large-2407-v1:0',
                         'bedrock:mistral.mistral-large-3-675b-instruct',
-                        'bedrock:mistral.mistral-small-2402-v1:0',
-                        'bedrock:mistral.mixtral-8x7b-instruct-v0:1',
-                        'bedrock:mistral.pixtral-large-2502-v1:0',
-                        'bedrock:moonshot.kimi-k2-thinking',
                         'bedrock:moonshotai.kimi-k2.5',
-                        'bedrock:nvidia.nemotron-nano-12b-v2',
                         'bedrock:nvidia.nemotron-nano-3-30b',
-                        'bedrock:nvidia.nemotron-nano-9b-v2',
                         'bedrock:nvidia.nemotron-super-3-120b',
-                        'bedrock:qwen.qwen3-32b-v1:0',
-                        'bedrock:qwen.qwen3-coder-30b-a3b-v1:0',
+                        'bedrock:openai.gpt-oss-120b-1:0',
+                        'bedrock:openai.gpt-oss-20b-1:0',
                         'bedrock:qwen.qwen3-coder-next',
                         'bedrock:qwen.qwen3-next-80b-a3b',
                         'bedrock:qwen.qwen3-vl-235b-a22b',
-                        'bedrock:us.amazon.nova-2-lite-v1:0',
                         'bedrock:us.amazon.nova-lite-v1:0',
                         'bedrock:us.amazon.nova-micro-v1:0',
                         'bedrock:us.amazon.nova-premier-v1:0',
                         'bedrock:us.amazon.nova-pro-v1:0',
-                        'bedrock:us.anthropic.claude-3-5-haiku-20241022-v1:0',
-                        'bedrock:us.anthropic.claude-3-5-sonnet-20240620-v1:0',
-                        'bedrock:us.anthropic.claude-3-5-sonnet-20241022-v2:0',
-                        'bedrock:us.anthropic.claude-3-7-sonnet-20250219-v1:0',
-                        'bedrock:us.anthropic.claude-3-haiku-20240307-v1:0',
-                        'bedrock:us.anthropic.claude-3-opus-20240229-v1:0',
-                        'bedrock:us.anthropic.claude-3-sonnet-20240229-v1:0',
-                        'bedrock:us.anthropic.claude-fable-5',
-                        'bedrock:us.anthropic.claude-fable-5-1',
-                        'bedrock:us.anthropic.claude-haiku-4-5-20251001-v1:0',
-                        'bedrock:us.anthropic.claude-opus-4-1-20250805-v1:0',
-                        'bedrock:us.anthropic.claude-opus-4-20250514-v1:0',
-                        'bedrock:us.anthropic.claude-opus-4-5-20251101-v1:0',
-                        'bedrock:us.anthropic.claude-opus-4-6-v1',
-                        'bedrock:us.anthropic.claude-opus-4-7',
-                        'bedrock:us.anthropic.claude-opus-4-8',
-                        'bedrock:us.anthropic.claude-opus-5',
-                        'bedrock:us.anthropic.claude-opus-5-5',
-                        'bedrock:us.anthropic.claude-sonnet-4-20250514-v1:0',
-                        'bedrock:us.anthropic.claude-sonnet-4-5-20250929-v1:0',
-                        'bedrock:us.anthropic.claude-sonnet-4-6',
-                        'bedrock:us.anthropic.claude-sonnet-5',
-                        'bedrock:us.meta.llama3-1-70b-instruct-v1:0',
-                        'bedrock:us.meta.llama3-1-8b-instruct-v1:0',
-                        'bedrock:us.meta.llama3-2-11b-instruct-v1:0',
-                        'bedrock:us.meta.llama3-2-1b-instruct-v1:0',
-                        'bedrock:us.meta.llama3-2-3b-instruct-v1:0',
-                        'bedrock:us.meta.llama3-2-90b-instruct-v1:0',
+                        'bedrock:us.deepseek.r1-v1:0',
                         'bedrock:us.meta.llama3-3-70b-instruct-v1:0',
                         'bedrock:us.meta.llama4-maverick-17b-instruct-v1:0',
                         'bedrock:us.meta.llama4-scout-17b-instruct-v1:0',
                         'bedrock:us.mistral.pixtral-large-2502-v1:0',
-                        'bedrock:us.openai.gpt-5.6-luna',
-                        'bedrock:us.openai.gpt-5.6-sol',
-                        'bedrock:us.openai.gpt-5.6-terra',
-                        'bedrock:us.writer.palmyra-x4-v1:0',
                         'bedrock:us.writer.palmyra-x5-v1:0',
                         'bedrock:zai.glm-4.7',
-                        'bedrock:zai.glm-4.7-flash',
-                        'bedrock:zai.glm-5',
-                        'cerebras:gemma-4-31b',
                         'cerebras:gpt-oss-120b',
-                        'cerebras:zai-glm-4.7',
-                        'cohere:c4ai-aya-expanse-32b',
-                        'cohere:c4ai-aya-expanse-8b',
-                        'cohere:command-nightly',
+                        'cerebras:qwen-3.8-27b',
+                        'cloudflare-decisions:@cf/cloudflare/clef',
+                        'cloudflare-decisions:@cf/cloudflare/clef-flash',
+                        'cloudflare:@cf/meta/llama-4-scout-17b-16e-instruct',
+                        'cloudflare:@cf/openai/gpt-oss-20b',
+                        'cohere:command-a-03-2025',
+                        'cohere:command-a-plus-05-2026',
+                        'cohere:command-a-reasoning-08-2025',
+                        'cohere:command-a-vision-07-2025',
                         'cohere:command-r-08-2024',
                         'cohere:command-r-plus-08-2024',
                         'cohere:command-r7b-12-2024',
-                        'crusoe:Qwen/Qwen3-235B-A22B-Instruct-2507',
-                        'crusoe:deepseek-ai/DeepSeek-V3-0324',
-                        'crusoe:deepseek-ai/DeepSeek-V4-Pro',
-                        'crusoe:deepseek-ai/Deepseek-V4-Flash',
+                        'crusoe:deepseek-ai/DeepSeek-V4.1-Flash',
                         'crusoe:google/gemma-4-31b-it',
-                        'crusoe:meta-llama/Llama-3.3-70B-Instruct',
-                        'crusoe:moonshotai/Kimi-K2.6',
-                        'crusoe:nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B',
-                        'crusoe:nvidia/NVIDIA-Nemotron-3-Super-120B-A12B',
                         'crusoe:nvidia/Nemotron-3-Nano-Omni-Reasoning-30B-A3B',
-                        'crusoe:nvidia/Nemotron-3.5-Lightning-30B-A3B',
+                        'crusoe:nvidia/nemotron-3.5-lightning-30b-a3b',
+                        'crusoe:nvidia/nemotron-3.5-super-vl-120b-a12b',
                         'crusoe:openai/gpt-oss-120b',
-                        'crusoe:yutori/n1.5',
-                        'crusoe:zai/GLM-5.1',
-                        'crusoe:zai/GLM-5.2',
-                        'deepseek:deepseek-chat',
-                        'deepseek:deepseek-reasoner',
-                        'deepseek:deepseek-v4-flash',
+                        'crusoe:qwen/Qwen3.8-27B',
+                        'crusoe:zai-org/GLM-5.3',
+                        'crusoe:zai-org/GLM-5.3-Flash',
+                        'deepseek:deepseek-flash',
                         'deepseek:deepseek-v4-pro',
-                        'gateway/anthropic:claude-fable-5',
-                        'gateway/anthropic:claude-fable-5-1',
+                        'gateway/anthropic:claude-fable-5-2',
                         'gateway/anthropic:claude-haiku-4-5',
-                        'gateway/anthropic:claude-haiku-4-5-20251001',
-                        'gateway/anthropic:claude-opus-4-5',
-                        'gateway/anthropic:claude-opus-4-5-20251101',
-                        'gateway/anthropic:claude-opus-4-6',
-                        'gateway/anthropic:claude-opus-4-7',
+                        'gateway/anthropic:claude-haiku-5-5',
                         'gateway/anthropic:claude-opus-4-8',
-                        'gateway/anthropic:claude-opus-5',
                         'gateway/anthropic:claude-opus-5-5',
-                        'gateway/anthropic:claude-sonnet-4-5',
-                        'gateway/anthropic:claude-sonnet-4-5-20250929',
                         'gateway/anthropic:claude-sonnet-4-6',
-                        'gateway/anthropic:claude-sonnet-5',
                         'gateway/anthropic:claude-sonnet-5-5',
-                        'gateway/bedrock:anthropic.claude-3-haiku-20240307-v1:0',
-                        'gateway/bedrock:deepseek.r1-v1:0',
                         'gateway/bedrock:deepseek.v3.2',
-                        'gateway/bedrock:eu.anthropic.claude-haiku-4-5-20251001-v1:0',
-                        'gateway/bedrock:eu.anthropic.claude-sonnet-4-20250514-v1:0',
-                        'gateway/bedrock:eu.anthropic.claude-sonnet-4-5-20250929-v1:0',
-                        'gateway/bedrock:eu.anthropic.claude-sonnet-4-6',
+                        'gateway/bedrock:global.amazon.ergo-1.0',
                         'gateway/bedrock:global.amazon.nova-2-lite-v1:0',
-                        'gateway/bedrock:global.anthropic.claude-fable-5',
-                        'gateway/bedrock:global.anthropic.claude-fable-5-1',
-                        'gateway/bedrock:global.anthropic.claude-opus-4-5-20251101-v1:0',
-                        'gateway/bedrock:global.anthropic.claude-opus-4-6-v1',
-                        'gateway/bedrock:global.anthropic.claude-opus-4-7',
+                        'gateway/bedrock:global.anthropic.claude-fable-5-2',
+                        'gateway/bedrock:global.anthropic.claude-haiku-4-5-20251001-v1:0',
+                        'gateway/bedrock:global.anthropic.claude-haiku-5-5',
                         'gateway/bedrock:global.anthropic.claude-opus-4-8',
-                        'gateway/bedrock:global.anthropic.claude-opus-5',
                         'gateway/bedrock:global.anthropic.claude-opus-5-5',
-                        'gateway/bedrock:global.anthropic.claude-sonnet-5',
+                        'gateway/bedrock:global.anthropic.claude-sonnet-4-6',
                         'gateway/bedrock:global.anthropic.claude-sonnet-5-5',
+                        'gateway/bedrock:global.moonshotai.kimi-k3',
+                        'gateway/bedrock:global.moonshotai.kimi-k3.1',
                         'gateway/bedrock:global.openai.gpt-5.6-luna',
                         'gateway/bedrock:global.openai.gpt-5.6-sol',
                         'gateway/bedrock:global.openai.gpt-5.6-terra',
-                        'gateway/bedrock:google.gemma-3-12b-it',
+                        'gateway/bedrock:global.openai.gpt-6-astra',
+                        'gateway/bedrock:global.openai.gpt-6-luna',
+                        'gateway/bedrock:global.openai.gpt-6.1-sol',
+                        'gateway/bedrock:global.openai.gpt-6.1-terra',
+                        'gateway/bedrock:global.openai.gpt-6.2-astra',
+                        'gateway/bedrock:global.openai.gpt-6.2-sol',
+                        'gateway/bedrock:global.xai.grok-4.7',
                         'gateway/bedrock:google.gemma-3-27b-it',
-                        'gateway/bedrock:google.gemma-3-4b-it',
-                        'gateway/bedrock:minimax.minimax-m2',
-                        'gateway/bedrock:minimax.minimax-m2.1',
                         'gateway/bedrock:minimax.minimax-m2.5',
                         'gateway/bedrock:mistral.devstral-2-123b',
                         'gateway/bedrock:mistral.magistral-small-2509',
                         'gateway/bedrock:mistral.ministral-3-14b-instruct',
-                        'gateway/bedrock:mistral.ministral-3-3b-instruct',
-                        'gateway/bedrock:mistral.ministral-3-8b-instruct',
                         'gateway/bedrock:mistral.mistral-large-3-675b-instruct',
-                        'gateway/bedrock:mistral.mistral-small-2402-v1:0',
-                        'gateway/bedrock:mistral.pixtral-large-2502-v1:0',
-                        'gateway/bedrock:moonshot.kimi-k2-thinking',
                         'gateway/bedrock:moonshotai.kimi-k2.5',
-                        'gateway/bedrock:nvidia.nemotron-nano-12b-v2',
                         'gateway/bedrock:nvidia.nemotron-nano-3-30b',
-                        'gateway/bedrock:nvidia.nemotron-nano-9b-v2',
                         'gateway/bedrock:nvidia.nemotron-super-3-120b',
-                        'gateway/bedrock:qwen.qwen3-32b-v1:0',
-                        'gateway/bedrock:qwen.qwen3-coder-30b-a3b-v1:0',
+                        'gateway/bedrock:openai.gpt-oss-120b-1:0',
+                        'gateway/bedrock:openai.gpt-oss-20b-1:0',
                         'gateway/bedrock:qwen.qwen3-coder-next',
                         'gateway/bedrock:qwen.qwen3-next-80b-a3b',
                         'gateway/bedrock:qwen.qwen3-vl-235b-a22b',
                         'gateway/bedrock:us.amazon.nova-premier-v1:0',
-                        'gateway/bedrock:us.anthropic.claude-fable-5',
-                        'gateway/bedrock:us.anthropic.claude-fable-5-1',
-                        'gateway/bedrock:us.anthropic.claude-opus-4-1-20250805-v1:0',
-                        'gateway/bedrock:us.anthropic.claude-opus-4-5-20251101-v1:0',
-                        'gateway/bedrock:us.anthropic.claude-opus-4-6-v1',
-                        'gateway/bedrock:us.anthropic.claude-opus-4-7',
-                        'gateway/bedrock:us.anthropic.claude-opus-4-8',
-                        'gateway/bedrock:us.anthropic.claude-opus-5',
-                        'gateway/bedrock:us.anthropic.claude-opus-5-5',
-                        'gateway/bedrock:us.anthropic.claude-sonnet-5',
                         'gateway/bedrock:us.meta.llama4-maverick-17b-instruct-v1:0',
                         'gateway/bedrock:us.meta.llama4-scout-17b-instruct-v1:0',
                         'gateway/bedrock:us.mistral.pixtral-large-2502-v1:0',
-                        'gateway/bedrock:us.writer.palmyra-x4-v1:0',
                         'gateway/bedrock:us.writer.palmyra-x5-v1:0',
                         'gateway/bedrock:zai.glm-4.7',
-                        'gateway/bedrock:zai.glm-4.7-flash',
-                        'gateway/bedrock:zai.glm-5',
-                        'gateway/google-cloud:gemini-2.5-flash',
-                        'gateway/google-cloud:gemini-2.5-flash-image',
-                        'gateway/google-cloud:gemini-2.5-flash-lite',
-                        'gateway/google-cloud:gemini-2.5-pro',
-                        'gateway/google-cloud:gemini-3-flash-preview',
                         'gateway/google-cloud:gemini-3-pro-image',
                         'gateway/google-cloud:gemini-3.1-flash-image',
                         'gateway/google-cloud:gemini-3.1-flash-lite',
+                        'gateway/google-cloud:gemini-3.1-flash-lite-image',
                         'gateway/google-cloud:gemini-3.1-pro-preview',
-                        'gateway/google-cloud:gemini-3.5-flash',
                         'gateway/google-cloud:gemini-3.5-flash-lite',
-                        'gateway/google-cloud:gemini-3.6-flash',
-                        'gateway/google-cloud:gemini-3.7-flash',
                         'gateway/google-cloud:gemini-3.8-flash',
-                        'gateway/google:gemini-2.5-flash',
-                        'gateway/google:gemini-2.5-flash-image',
-                        'gateway/google:gemini-2.5-flash-lite',
-                        'gateway/google:gemini-2.5-pro',
-                        'gateway/google:gemini-3-flash-preview',
+                        'gateway/google-cloud:gemini-4-argon',
+                        'gateway/google-cloud:gemini-4-carbon',
+                        'gateway/google-cloud:gemini-4-hydrogen',
+                        'gateway/google-cloud:gemini-4-neon',
                         'gateway/google:gemini-3-pro-image',
                         'gateway/google:gemini-3.1-flash-image',
                         'gateway/google:gemini-3.1-flash-lite',
+                        'gateway/google:gemini-3.1-flash-lite-image',
                         'gateway/google:gemini-3.1-pro-preview',
-                        'gateway/google:gemini-3.5-flash',
                         'gateway/google:gemini-3.5-flash-lite',
-                        'gateway/google:gemini-3.6-flash',
-                        'gateway/google:gemini-3.7-flash',
                         'gateway/google:gemini-3.8-flash',
-                        'gateway/groq:llama-3.1-8b-instant',
-                        'gateway/groq:llama-3.3-70b-versatile',
+                        'gateway/google:gemini-4-argon',
+                        'gateway/google:gemini-4-carbon',
+                        'gateway/google:gemini-4-hydrogen',
+                        'gateway/google:gemini-4-neon',
                         'gateway/groq:openai/gpt-oss-120b',
                         'gateway/groq:openai/gpt-oss-20b',
-                        'gateway/groq:openai/gpt-oss-safeguard-20b',
-                        'gateway/openai:gpt-3.5-turbo',
-                        'gateway/openai:gpt-3.5-turbo-0125',
-                        'gateway/openai:gpt-3.5-turbo-1106',
-                        'gateway/openai:gpt-audio-mini',
-                        'gateway/openai:gpt-audio-mini-2025-12-15',
-                        'gateway/openai:gpt-4',
-                        'gateway/openai:gpt-4-0613',
-                        'gateway/openai:gpt-4-turbo',
-                        'gateway/openai:gpt-4-turbo-2024-04-09',
-                        'gateway/openai:gpt-4.1',
-                        'gateway/openai:gpt-4.1-2025-04-14',
-                        'gateway/openai:gpt-4.1-mini',
-                        'gateway/openai:gpt-4.1-mini-2025-04-14',
-                        'gateway/openai:gpt-4.1-nano',
-                        'gateway/openai:gpt-4.1-nano-2025-04-14',
-                        'gateway/openai:gpt-4o',
-                        'gateway/openai:gpt-4o-2024-05-13',
-                        'gateway/openai:gpt-4o-2024-08-06',
-                        'gateway/openai:gpt-4o-2024-11-20',
-                        'gateway/openai:gpt-4o-mini',
-                        'gateway/openai:gpt-4o-mini-2024-07-18',
-                        'gateway/openai:gpt-5',
-                        'gateway/openai:gpt-5-2025-08-07',
-                        'gateway/openai:gpt-5-mini',
-                        'gateway/openai:gpt-5-mini-2025-08-07',
-                        'gateway/openai:gpt-5-nano',
-                        'gateway/openai:gpt-5-nano-2025-08-07',
-                        'gateway/openai:gpt-5-pro',
-                        'gateway/openai:gpt-5-pro-2025-10-06',
-                        'gateway/openai:gpt-5.1',
-                        'gateway/openai:gpt-5.1-2025-11-13',
-                        'gateway/openai:gpt-5.2',
-                        'gateway/openai:gpt-5.2-2025-12-11',
-                        'gateway/openai:gpt-5.2-chat-latest',
-                        'gateway/openai:gpt-5.2-pro',
-                        'gateway/openai:gpt-5.2-pro-2025-12-11',
-                        'gateway/openai:gpt-5.3-chat-latest',
-                        'gateway/openai:gpt-5.4',
-                        'gateway/openai:gpt-5.4-mini',
-                        'gateway/openai:gpt-5.4-mini-2026-03-17',
-                        'gateway/openai:gpt-5.4-nano',
-                        'gateway/openai:gpt-5.4-nano-2026-03-17',
-                        'gateway/openai:gpt-5.5',
-                        'gateway/openai:gpt-5.5-2026-04-23',
-                        'gateway/openai:gpt-5.5-pro',
-                        'gateway/openai:gpt-5.5-pro-2026-04-23',
-                        'gateway/openai:gpt-5.6-cyber',
+                        'gateway/groq:qwen/qwen3.8-27b',
                         'gateway/openai:gpt-5.6-luna',
                         'gateway/openai:gpt-5.6-sol',
                         'gateway/openai:gpt-5.6-terra',
                         'gateway/openai:gpt-6-astra',
                         'gateway/openai:gpt-6-luna',
-                        'gateway/openai:gpt-6-sol',
-                        'gateway/openai:gpt-daybreak-blue-latest',
-                        'gateway/openai:gpt-daybreak-red-latest',
-                        'gateway/openai:gpt-rosalind-research',
-                        'gateway/openai:o1',
-                        'gateway/openai:o1-2024-12-17',
-                        'gateway/openai:o1-pro',
-                        'gateway/openai:o1-pro-2025-03-19',
-                        'gateway/openai:o3',
-                        'gateway/openai:o3-2025-04-16',
-                        'gateway/openai:o3-mini',
-                        'gateway/openai:o3-mini-2025-01-31',
-                        'gateway/openai:o3-pro',
-                        'gateway/openai:o3-pro-2025-06-10',
-                        'gateway/openai:o4-mini',
-                        'gateway/openai:o4-mini-2025-04-16',
-                        'google-cloud:gemini-2.0-flash',
-                        'google-cloud:gemini-2.0-flash-lite',
-                        'google-cloud:gemini-2.5-flash',
-                        'google-cloud:gemini-2.5-flash-image',
-                        'google-cloud:gemini-2.5-flash-lite',
-                        'google-cloud:gemini-2.5-flash-preview-09-2025',
-                        'google-cloud:gemini-2.5-pro',
-                        'google-cloud:gemini-3-flash-preview',
+                        'gateway/openai:gpt-6.1-sol',
+                        'gateway/openai:gpt-6.1-terra',
+                        'gateway/openai:gpt-6.2-astra',
+                        'gateway/openai:gpt-6.2-sol',
                         'google-cloud:gemini-3-pro-image',
-                        'google-cloud:gemini-3-pro-image-preview',
-                        'google-cloud:gemini-3-pro-preview',
                         'google-cloud:gemini-3.1-flash-image',
-                        'google-cloud:gemini-3.1-flash-image-preview',
                         'google-cloud:gemini-3.1-flash-lite',
+                        'google-cloud:gemini-3.1-flash-lite-image',
                         'google-cloud:gemini-3.1-pro-preview',
-                        'google-cloud:gemini-3.5-flash',
                         'google-cloud:gemini-3.5-flash-lite',
-                        'google-cloud:gemini-3.6-flash',
-                        'google-cloud:gemini-3.7-flash',
                         'google-cloud:gemini-3.8-flash',
-                        'google-cloud:gemini-flash-latest',
-                        'google-cloud:gemini-flash-lite-latest',
-                        'google:gemini-2.0-flash',
-                        'google:gemini-2.0-flash-lite',
-                        'google:gemini-2.5-flash',
-                        'google:gemini-2.5-flash-image',
-                        'google:gemini-2.5-flash-lite',
-                        'google:gemini-2.5-flash-preview-09-2025',
-                        'google:gemini-2.5-pro',
-                        'google:gemini-3-flash-preview',
+                        'google-cloud:gemini-4-argon',
+                        'google-cloud:gemini-4-carbon',
+                        'google-cloud:gemini-4-hydrogen',
+                        'google-cloud:gemini-4-neon',
+                        'google-decisions:gemini-decision-1',
+                        'google-interactions:gemini-3-pro-image',
+                        'google-interactions:gemini-3.1-flash-image',
+                        'google-interactions:gemini-3.1-flash-lite',
+                        'google-interactions:gemini-3.1-flash-lite-image',
+                        'google-interactions:gemini-3.1-pro-preview',
+                        'google-interactions:gemini-3.5-flash-lite',
+                        'google-interactions:gemini-3.8-flash',
+                        'google-interactions:gemini-4-argon',
+                        'google-interactions:gemini-4-carbon',
+                        'google-interactions:gemini-4-hydrogen',
+                        'google-interactions:gemini-4-neon',
                         'google:gemini-3-pro-image',
-                        'google:gemini-3-pro-image-preview',
-                        'google:gemini-3-pro-preview',
                         'google:gemini-3.1-flash-image',
-                        'google:gemini-3.1-flash-image-preview',
                         'google:gemini-3.1-flash-lite',
+                        'google:gemini-3.1-flash-lite-image',
                         'google:gemini-3.1-pro-preview',
-                        'google:gemini-3.5-flash',
                         'google:gemini-3.5-flash-lite',
-                        'google:gemini-3.6-flash',
-                        'google:gemini-3.7-flash',
                         'google:gemini-3.8-flash',
-                        'google:gemini-flash-latest',
-                        'google:gemini-flash-lite-latest',
-                        'groq:llama-3.1-8b-instant',
-                        'groq:llama-3.3-70b-versatile',
-                        'groq:meta-llama/llama-4-maverick-17b-128e-instruct',
-                        'groq:meta-llama/llama-guard-4-12b',
-                        'groq:meta-llama/llama-prompt-guard-2-22m',
-                        'groq:meta-llama/llama-prompt-guard-2-86m',
+                        'google:gemini-4-argon',
+                        'google:gemini-4-carbon',
+                        'google:gemini-4-hydrogen',
+                        'google:gemini-4-neon',
                         'groq:openai/gpt-oss-120b',
                         'groq:openai/gpt-oss-20b',
-                        'groq:openai/gpt-oss-safeguard-20b',
-                        'groq:playai-tts',
-                        'groq:playai-tts-arabic',
-                        'groq:whisper-large-v3',
-                        'groq:whisper-large-v3-turbo',
-                        'heroku:claude-3-5-haiku',
-                        'heroku:claude-3-5-sonnet-latest',
-                        'heroku:claude-3-7-sonnet',
-                        'heroku:claude-3-haiku',
+                        'groq:qwen/qwen3.8-27b',
                         'heroku:claude-4-5-haiku',
-                        'heroku:claude-4-5-sonnet',
                         'heroku:claude-4-6-sonnet',
-                        'heroku:claude-4-sonnet',
-                        'heroku:claude-opus-4-5',
-                        'heroku:claude-opus-4-6',
-                        'heroku:deepseek-v3-2',
-                        'heroku:glm-4-7',
-                        'heroku:glm-4-7-flash',
+                        'heroku:claude-fable-5-1',
+                        'heroku:claude-haiku-5-5',
+                        'heroku:claude-opus-4-8',
+                        'heroku:claude-opus-5-5',
+                        'heroku:claude-sonnet-5-5',
                         'heroku:gpt-oss-120b',
-                        'heroku:kimi-k2-5',
-                        'heroku:kimi-k2-thinking',
-                        'heroku:minimax-m2',
-                        'heroku:minimax-m2-1',
                         'heroku:nova-2-lite',
-                        'heroku:nova-lite',
                         'heroku:nova-pro',
-                        'heroku:qwen3-235b',
-                        'heroku:qwen3-coder-480b',
-                        'huggingface:Qwen/QwQ-32B',
-                        'huggingface:Qwen/Qwen2.5-72B-Instruct',
-                        'huggingface:Qwen/Qwen3-235B-A22B',
-                        'huggingface:Qwen/Qwen3-32B',
-                        'huggingface:deepseek-ai/DeepSeek-R1',
-                        'huggingface:meta-llama/Llama-3.3-70B-Instruct',
-                        'huggingface:meta-llama/Llama-4-Maverick-17B-128E-Instruct',
-                        'huggingface:meta-llama/Llama-4-Scout-17B-16E-Instruct',
+                        'huggingface:MiniMaxAI/MiniMax-M3',
+                        'huggingface:Qwen/Qwen3.8-27B',
+                        'huggingface:deepseek-ai/DeepSeek-V4-Pro',
+                        'huggingface:deepseek-ai/DeepSeek-V4.1-Flash',
+                        'huggingface:google/gemma-4-31B-it',
+                        'huggingface:meta-llama/Llama-4-Maverick-17B-128E-Instruct-FP8',
+                        'huggingface:moonshotai/Kimi-K3',
+                        'huggingface:openai/gpt-oss-120b',
+                        'huggingface:zai-org/GLM-5.3',
+                        'meta:muse-spark-1.3',
+                        'meta:muse-spark-1.3-contributor',
+                        'meta:muse-wonder-1.0',
                         'mistral:codestral-latest',
+                        'mistral:magistral-medium-latest',
+                        'mistral:magistral-small-latest',
+                        'mistral:ministral-14b-latest',
+                        'mistral:ministral-3b-latest',
+                        'mistral:ministral-8b-latest',
                         'mistral:mistral-large-latest',
-                        'mistral:mistral-moderation-latest',
+                        'mistral:mistral-medium-latest',
                         'mistral:mistral-small-latest',
-                        'moonshotai:kimi-k2-0711-preview',
-                        'moonshotai:kimi-k2.5',
                         'moonshotai:kimi-k2.6',
                         'moonshotai:kimi-k2.7-code',
                         'moonshotai:kimi-k2.7-code-highspeed',
                         'moonshotai:kimi-k3',
-                        'moonshotai:kimi-latest',
-                        'moonshotai:kimi-thinking-preview',
-                        'moonshotai:moonshot-v1-128k',
-                        'moonshotai:moonshot-v1-128k-vision-preview',
-                        'moonshotai:moonshot-v1-32k',
-                        'moonshotai:moonshot-v1-32k-vision-preview',
-                        'moonshotai:moonshot-v1-8k',
-                        'moonshotai:moonshot-v1-8k-vision-preview',
-                        'moonshotai:moonshot-v1-auto',
-                        'openai-chat:computer-use-preview',
-                        'openai-chat:computer-use-preview-2025-03-11',
-                        'openai-chat:gpt-3.5-turbo',
-                        'openai-chat:gpt-3.5-turbo-0125',
-                        'openai-chat:gpt-3.5-turbo-0301',
-                        'openai-chat:gpt-3.5-turbo-1106',
-                        'openai-chat:gpt-3.5-turbo-16k',
-                        'openai-chat:gpt-audio-mini',
-                        'openai-chat:gpt-audio-mini-2025-12-15',
-                        'openai-chat:gpt-4',
-                        'openai-chat:gpt-4-0314',
-                        'openai-chat:gpt-4-0613',
-                        'openai-chat:gpt-4-turbo',
-                        'openai-chat:gpt-4-turbo-2024-04-09',
-                        'openai-chat:gpt-4.1',
-                        'openai-chat:gpt-4.1-2025-04-14',
-                        'openai-chat:gpt-4.1-mini',
-                        'openai-chat:gpt-4.1-mini-2025-04-14',
-                        'openai-chat:gpt-4.1-nano',
-                        'openai-chat:gpt-4.1-nano-2025-04-14',
-                        'openai-chat:gpt-4o',
-                        'openai-chat:gpt-4o-2024-05-13',
-                        'openai-chat:gpt-4o-2024-08-06',
-                        'openai-chat:gpt-4o-2024-11-20',
-                        'openai-chat:gpt-4o-audio-preview',
-                        'openai-chat:gpt-4o-audio-preview-2024-12-17',
-                        'openai-chat:gpt-4o-audio-preview-2025-06-03',
-                        'openai-chat:gpt-4o-mini',
-                        'openai-chat:gpt-4o-mini-2024-07-18',
-                        'openai-chat:gpt-4o-mini-audio-preview',
-                        'openai-chat:gpt-4o-mini-audio-preview-2024-12-17',
-                        'openai-chat:gpt-4o-mini-search-preview',
-                        'openai-chat:gpt-4o-mini-search-preview-2025-03-11',
-                        'openai-chat:gpt-4o-search-preview',
-                        'openai-chat:gpt-4o-search-preview-2025-03-11',
-                        'openai-chat:gpt-5',
-                        'openai-chat:gpt-5-2025-08-07',
-                        'openai-chat:gpt-5-chat-latest',
-                        'openai-chat:gpt-5-codex',
-                        'openai-chat:gpt-5-mini',
-                        'openai-chat:gpt-5-mini-2025-08-07',
-                        'openai-chat:gpt-5-nano',
-                        'openai-chat:gpt-5-nano-2025-08-07',
-                        'openai-chat:gpt-5-pro',
-                        'openai-chat:gpt-5-pro-2025-10-06',
-                        'openai-chat:gpt-5.1',
-                        'openai-chat:gpt-5.1-2025-11-13',
-                        'openai-chat:gpt-5.1-chat-latest',
-                        'openai-chat:gpt-5.1-codex',
-                        'openai-chat:gpt-5.1-codex-max',
-                        'openai-chat:gpt-5.2',
-                        'openai-chat:gpt-5.2-2025-12-11',
-                        'openai-chat:gpt-5.2-chat-latest',
-                        'openai-chat:gpt-5.2-pro',
-                        'openai-chat:gpt-5.2-pro-2025-12-11',
-                        'openai-chat:gpt-5.3-chat-latest',
-                        'openai-chat:gpt-5.4',
-                        'openai-chat:gpt-5.4-mini',
-                        'openai-chat:gpt-5.4-mini-2026-03-17',
-                        'openai-chat:gpt-5.4-nano',
-                        'openai-chat:gpt-5.4-nano-2026-03-17',
-                        'openai-chat:gpt-5.5',
-                        'openai-chat:gpt-5.5-2026-04-23',
-                        'openai-chat:gpt-5.5-pro',
-                        'openai-chat:gpt-5.5-pro-2026-04-23',
-                        'openai-chat:gpt-5.6-cyber',
+                        'moonshotai:kimi-k3.1-pro',
+                        'moonshotai:kimi-k3.1-pro-highspeed',
                         'openai-chat:gpt-5.6-luna',
                         'openai-chat:gpt-5.6-sol',
                         'openai-chat:gpt-5.6-terra',
                         'openai-chat:gpt-6-astra',
                         'openai-chat:gpt-6-luna',
-                        'openai-chat:gpt-6-sol',
-                        'openai-chat:gpt-daybreak-blue-latest',
-                        'openai-chat:gpt-daybreak-red-latest',
-                        'openai-chat:gpt-rosalind-research',
-                        'openai-chat:o1',
-                        'openai-chat:o1-2024-12-17',
-                        'openai-chat:o1-pro',
-                        'openai-chat:o1-pro-2025-03-19',
-                        'openai-chat:o3',
-                        'openai-chat:o3-2025-04-16',
-                        'openai-chat:o3-deep-research',
-                        'openai-chat:o3-deep-research-2025-06-26',
-                        'openai-chat:o3-mini',
-                        'openai-chat:o3-mini-2025-01-31',
-                        'openai-chat:o3-pro',
-                        'openai-chat:o3-pro-2025-06-10',
-                        'openai-chat:o4-mini',
-                        'openai-chat:o4-mini-2025-04-16',
-                        'openai-chat:o4-mini-deep-research',
-                        'openai-chat:o4-mini-deep-research-2025-06-26',
-                        'openai:computer-use-preview',
-                        'openai:computer-use-preview-2025-03-11',
-                        'openai:gpt-3.5-turbo',
-                        'openai:gpt-3.5-turbo-0125',
-                        'openai:gpt-3.5-turbo-0301',
-                        'openai:gpt-3.5-turbo-1106',
-                        'openai:gpt-audio-mini',
-                        'openai:gpt-audio-mini-2025-12-15',
-                        'openai:gpt-4',
-                        'openai:gpt-4-0314',
-                        'openai:gpt-4-0613',
-                        'openai:gpt-4-turbo',
-                        'openai:gpt-4-turbo-2024-04-09',
-                        'openai:gpt-4.1',
-                        'openai:gpt-4.1-2025-04-14',
-                        'openai:gpt-4.1-mini',
-                        'openai:gpt-4.1-mini-2025-04-14',
-                        'openai:gpt-4.1-nano',
-                        'openai:gpt-4.1-nano-2025-04-14',
-                        'openai:gpt-4o',
-                        'openai:gpt-4o-2024-05-13',
-                        'openai:gpt-4o-2024-08-06',
-                        'openai:gpt-4o-2024-11-20',
-                        'openai:gpt-4o-audio-preview',
-                        'openai:gpt-4o-audio-preview-2024-12-17',
-                        'openai:gpt-4o-audio-preview-2025-06-03',
-                        'openai:gpt-4o-mini',
-                        'openai:gpt-4o-mini-2024-07-18',
-                        'openai:gpt-4o-mini-audio-preview',
-                        'openai:gpt-4o-mini-audio-preview-2024-12-17',
-                        'openai:gpt-5',
-                        'openai:gpt-5-2025-08-07',
-                        'openai:gpt-5-chat-latest',
-                        'openai:gpt-5-codex',
-                        'openai:gpt-5-mini',
-                        'openai:gpt-5-mini-2025-08-07',
-                        'openai:gpt-5-nano',
-                        'openai:gpt-5-nano-2025-08-07',
-                        'openai:gpt-5-pro',
-                        'openai:gpt-5-pro-2025-10-06',
-                        'openai:gpt-5.1',
-                        'openai:gpt-5.1-2025-11-13',
-                        'openai:gpt-5.1-chat-latest',
-                        'openai:gpt-5.1-codex',
-                        'openai:gpt-5.1-codex-max',
-                        'openai:gpt-5.2',
-                        'openai:gpt-5.2-2025-12-11',
-                        'openai:gpt-5.2-chat-latest',
-                        'openai:gpt-5.2-pro',
-                        'openai:gpt-5.2-pro-2025-12-11',
-                        'openai:gpt-5.3-chat-latest',
-                        'openai:gpt-5.4',
-                        'openai:gpt-5.4-mini',
-                        'openai:gpt-5.4-mini-2026-03-17',
-                        'openai:gpt-5.4-nano',
-                        'openai:gpt-5.4-nano-2026-03-17',
-                        'openai:gpt-5.5',
-                        'openai:gpt-5.5-2026-04-23',
-                        'openai:gpt-5.5-pro',
-                        'openai:gpt-5.5-pro-2026-04-23',
-                        'openai:gpt-5.6-cyber',
+                        'openai-chat:gpt-6.1-sol',
+                        'openai-chat:gpt-6.1-terra',
+                        'openai-chat:gpt-6.2-astra',
+                        'openai-chat:gpt-6.2-sol',
+                        'openai-decisions:gpt-6-luna',
                         'openai:gpt-5.6-luna',
                         'openai:gpt-5.6-sol',
                         'openai:gpt-5.6-terra',
                         'openai:gpt-6-astra',
                         'openai:gpt-6-luna',
-                        'openai:gpt-6-sol',
-                        'openai:gpt-daybreak-blue-latest',
-                        'openai:gpt-daybreak-red-latest',
-                        'openai:gpt-rosalind-research',
-                        'openai:o1',
-                        'openai:o1-2024-12-17',
-                        'openai:o1-pro',
-                        'openai:o1-pro-2025-03-19',
-                        'openai:o3',
-                        'openai:o3-2025-04-16',
-                        'openai:o3-deep-research',
-                        'openai:o3-deep-research-2025-06-26',
-                        'openai:o3-mini',
-                        'openai:o3-mini-2025-01-31',
-                        'openai:o3-pro',
-                        'openai:o3-pro-2025-06-10',
-                        'openai:o4-mini',
-                        'openai:o4-mini-2025-04-16',
-                        'openai:o4-mini-deep-research',
-                        'openai:o4-mini-deep-research-2025-06-26',
-                        'test',
-                        'snowflake:claude-4-sonnet',
-                        'snowflake:claude-fable-5',
+                        'openai:gpt-6.1-sol',
+                        'openai:gpt-6.1-terra',
+                        'openai:gpt-6.2-astra',
+                        'openai:gpt-6.2-sol',
                         'snowflake:claude-haiku-4-5',
-                        'snowflake:claude-opus-4-5',
-                        'snowflake:claude-opus-4-6',
-                        'snowflake:claude-opus-4-7',
                         'snowflake:claude-opus-4-8',
-                        'snowflake:claude-opus-5',
-                        'snowflake:claude-sonnet-4-5',
+                        'snowflake:claude-opus-5-5',
                         'snowflake:claude-sonnet-4-6',
-                        'snowflake:claude-sonnet-5',
-                        'snowflake:deepseek-r1',
-                        'snowflake:llama3.1-405b',
-                        'snowflake:llama3.1-70b',
-                        'snowflake:llama3.1-8b',
+                        'snowflake:claude-sonnet-5-5',
+                        'snowflake:llama3.3-70b',
                         'snowflake:llama4-maverick',
-                        'snowflake:mistral-7b',
-                        'snowflake:mistral-large',
                         'snowflake:mistral-large2',
-                        'snowflake:openai-gpt-4.1',
-                        'snowflake:openai-gpt-5',
-                        'snowflake:openai-gpt-5-6-luna',
-                        'snowflake:openai-gpt-5-6-sol',
-                        'snowflake:openai-gpt-5-6-terra',
-                        'snowflake:openai-gpt-5-chat',
-                        'snowflake:openai-gpt-5-mini',
-                        'snowflake:openai-gpt-5-nano',
-                        'snowflake:openai-gpt-5.1',
-                        'snowflake:openai-gpt-5.2',
-                        'snowflake:openai-gpt-5.4',
-                        'snowflake:openai-gpt-5.5',
-                        'snowflake:snowflake-llama-3.3-70b',
+                        'snowflake:mistral-large3',
+                        'snowflake:openai-gpt-5.6-luna',
+                        'snowflake:openai-gpt-5.6-sol',
+                        'snowflake:openai-gpt-5.6-terra',
+                        'snowflake:openai-gpt-6-astra',
+                        'snowflake:openai-gpt-6-luna',
+                        'snowflake:openai-gpt-6-sol',
+                        'snowflake:openai-gpt-6.1-terra',
+                        'test',
                         'typesafe:jev-latest',
                         'typesafe:jev-preview',
                         'xai:grok-3',
-                        'xai:grok-3-fast',
-                        'xai:grok-3-fast-latest',
-                        'xai:grok-3-latest',
                         'xai:grok-3-mini',
-                        'xai:grok-3-mini-fast',
-                        'xai:grok-3-mini-fast-latest',
-                        'xai:grok-4',
-                        'xai:grok-4-0709',
-                        'xai:grok-4-1-fast',
                         'xai:grok-4-1-fast-non-reasoning',
-                        'xai:grok-4-1-fast-non-reasoning-latest',
                         'xai:grok-4-1-fast-reasoning',
-                        'xai:grok-4-1-fast-reasoning-latest',
-                        'xai:grok-4-fast',
-                        'xai:grok-4-fast-non-reasoning',
-                        'xai:grok-4-fast-non-reasoning-latest',
-                        'xai:grok-4-fast-reasoning',
-                        'xai:grok-4-fast-reasoning-latest',
-                        'xai:grok-4-latest',
-                        'xai:grok-4.20',
-                        'xai:grok-4.20-0309',
-                        'xai:grok-4.20-0309-non-reasoning',
-                        'xai:grok-4.20-0309-reasoning',
                         'xai:grok-4.20-multi-agent',
-                        'xai:grok-4.20-multi-agent-0309',
-                        'xai:grok-4.20-multi-agent-latest',
-                        'xai:grok-4.20-non-reasoning',
-                        'xai:grok-4.20-non-reasoning-latest',
-                        'xai:grok-4.20-reasoning-latest',
                         'xai:grok-4.3',
-                        'xai:grok-4.3-latest',
-                        'xai:grok-4.5',
-                        'xai:grok-4.5-latest',
-                        'xai:grok-4.6',
+                        'xai:grok-4.7',
                         'xai:grok-build-0.1',
-                        'xai:grok-code-fast-1',
-                        'zai:autoglm-phone-multilingual',
-                        'zai:glm-4-32b-0414-128k',
-                        'zai:glm-4.5',
                         'zai:glm-4.5-air',
-                        'zai:glm-4.5-airx',
-                        'zai:glm-4.5-flash',
-                        'zai:glm-4.5-x',
-                        'zai:glm-4.5v',
-                        'zai:glm-4.6',
                         'zai:glm-4.6v',
-                        'zai:glm-4.6v-flash',
-                        'zai:glm-4.6v-flashx',
                         'zai:glm-4.7',
                         'zai:glm-4.7-flash',
-                        'zai:glm-4.7-flashx',
-                        'zai:glm-5',
                         'zai:glm-5-turbo',
-                        'zai:glm-5.1',
-                        'zai:glm-5.2',
                         'zai:glm-5.3',
                         'zai:glm-5.3-flash',
+                        'zai:glm-5.3-flashx',
                         'zai:glm-5v-turbo',
                     ],
                     'type': 'string',
@@ -1618,6 +2101,14 @@ def test_model_json_schema_with_capabilities():
                         'top_p': {'title': 'Top P', 'type': 'number'},
                         'top_k': {'title': 'Top K', 'type': 'integer'},
                         'timeout': {'anyOf': [{'type': 'integer'}, {'type': 'number'}], 'title': 'Timeout'},
+                        'request_timeout': {'title': 'Request Timeout', 'type': 'number'},
+                        'first_event_timeout': {'title': 'First Event Timeout', 'type': 'number'},
+                        'framing_announcement': {
+                            'enum': ['always', 'when_needed', 'never'],
+                            'title': 'Framing Announcement',
+                            'type': 'string',
+                        },
+                        'max_retries': {'title': 'Max Retries', 'type': 'integer'},
                         'parallel_tool_calls': {'title': 'Parallel Tool Calls', 'type': 'boolean'},
                         'tool_choice': {
                             'anyOf': [
@@ -1645,9 +2136,19 @@ def test_model_json_schema_with_capabilities():
                         'thinking': {
                             'anyOf': [
                                 {'type': 'boolean'},
-                                {'enum': ['minimal', 'low', 'medium', 'high', 'xhigh'], 'type': 'string'},
+                                {'enum': ['minimal', 'low', 'medium', 'high', 'xhigh', 'max'], 'type': 'string'},
                             ],
                             'title': 'Thinking',
+                        },
+                        'thinking_summary': {'title': 'Thinking Summary', 'type': 'boolean'},
+                        'citations': {'title': 'Citations', 'type': 'boolean'},
+                        'cache': {
+                            'anyOf': [
+                                {'type': 'boolean'},
+                                {'enum': ['5m', '30m', '1h', '12h'], 'type': 'string'},
+                                {'$ref': '#/$defs/CacheConfig'},
+                            ],
+                            'title': 'Cache',
                         },
                         'service_tier': {
                             'enum': ['auto', 'default', 'flex', 'priority'],
@@ -1657,6 +2158,96 @@ def test_model_json_schema_with_capabilities():
                         'extra_body': {'title': 'Extra Body'},
                     },
                     'title': 'ModelSettings',
+                    'type': 'object',
+                },
+                'ModelSpec': {
+                    'additionalProperties': False,
+                    'properties': {'name': {'title': 'Name', 'type': 'string'}, 'provider': {}},
+                    'required': ['name', 'provider'],
+                    'title': 'ModelSpec',
+                    'type': 'object',
+                },
+                'OpenAIImageGenerationToolSettings': {
+                    'additionalProperties': True,
+                    'properties': {
+                        'action': {'enum': ['generate', 'edit', 'auto'], 'title': 'Action', 'type': 'string'},
+                        'background': {
+                            'enum': ['transparent', 'opaque', 'auto'],
+                            'title': 'Background',
+                            'type': 'string',
+                        },
+                        'input_fidelity': {'enum': ['high', 'low'], 'title': 'Input Fidelity', 'type': 'string'},
+                        'moderation': {'enum': ['auto', 'low'], 'title': 'Moderation', 'type': 'string'},
+                        'model': {
+                            'anyOf': [
+                                {
+                                    'enum': [
+                                        'gpt-image-2.6-flare',
+                                        'gpt-image-2.6-sunburst',
+                                        'gpt-image-2',
+                                        'gpt-image-1.5',
+                                        'gpt-image-1-mini',
+                                    ],
+                                    'type': 'string',
+                                },
+                                {'type': 'string'},
+                            ],
+                            'title': 'Model',
+                        },
+                        'partial_images': {'title': 'Partial Images', 'type': 'integer'},
+                        'quality': {
+                            'enum': ['low', 'medium', 'high', 'xhigh', 'max', 'auto'],
+                            'title': 'Quality',
+                            'type': 'string',
+                        },
+                    },
+                    'title': 'OpenAIImageGenerationToolSettings',
+                    'type': 'object',
+                },
+                'OpenRouterAdvisorToolSettings': {
+                    'additionalProperties': True,
+                    'properties': {'forward_transcript': {'title': 'Forward Transcript', 'type': 'boolean'}},
+                    'title': 'OpenRouterAdvisorToolSettings',
+                    'type': 'object',
+                },
+                'OpenRouterWebSearchToolSettings': {
+                    'additionalProperties': True,
+                    'properties': {
+                        'engine': {
+                            'anyOf': [
+                                {
+                                    'enum': ['auto', 'native', 'exa', 'firecrawl', 'parallel', 'perplexity'],
+                                    'type': 'string',
+                                },
+                                {'type': 'string'},
+                            ],
+                            'title': 'Engine',
+                        },
+                        'mode': {
+                            'anyOf': [
+                                {
+                                    'enum': [
+                                        'instant',
+                                        'fast',
+                                        'auto',
+                                        'deep-lite',
+                                        'deep',
+                                        'deep-reasoning',
+                                        'turbo',
+                                        'basic',
+                                        'advanced',
+                                    ],
+                                    'type': 'string',
+                                },
+                                {'type': 'string'},
+                            ],
+                            'title': 'Mode',
+                        },
+                        'max_results': {'title': 'Max Results', 'type': 'integer'},
+                        'max_total_results': {'title': 'Max Total Results', 'type': 'integer'},
+                        'max_characters': {'title': 'Max Characters', 'type': 'integer'},
+                    },
+                    'title': 'OpenRouterWebSearchToolSettings',
                     'type': 'object',
                 },
                 'ToolOrOutput': {
@@ -1723,10 +2314,20 @@ def test_model_json_schema_with_capabilities():
                     'title': 'UploadedFile',
                     'type': 'object',
                 },
+                'WebFetchProviderSettings': {
+                    'additionalProperties': True,
+                    'properties': {'anthropic': {'$ref': '#/$defs/AnthropicWebFetchToolSettings'}},
+                    'title': 'WebFetchProviderSettings',
+                    'type': 'object',
+                },
                 'WebFetchTool': {
                     'properties': {
                         'kind': {'default': 'web_fetch', 'title': 'Kind', 'type': 'string'},
                         'optional': {'default': False, 'title': 'Optional', 'type': 'boolean'},
+                        'provider_settings': {
+                            'anyOf': [{'$ref': '#/$defs/WebFetchProviderSettings'}, {'type': 'null'}],
+                            'default': None,
+                        },
                         'max_uses': {
                             'anyOf': [{'type': 'integer'}, {'type': 'null'}],
                             'default': None,
@@ -1742,20 +2343,39 @@ def test_model_json_schema_with_capabilities():
                             'default': None,
                             'title': 'Blocked Domains',
                         },
-                        'enable_citations': {'default': False, 'title': 'Enable Citations', 'type': 'boolean'},
+                        'enable_citations': {
+                            'default': False,
+                            'deprecated': True,
+                            'title': 'Enable Citations',
+                            'type': 'boolean',
+                        },
                         'max_content_tokens': {
                             'anyOf': [{'type': 'integer'}, {'type': 'null'}],
                             'default': None,
+                            'deprecated': True,
                             'title': 'Max Content Tokens',
                         },
                     },
                     'title': 'WebFetchTool',
                     'type': 'object',
                 },
+                'WebSearchProviderSettings': {
+                    'additionalProperties': True,
+                    'properties': {
+                        'anthropic': {'$ref': '#/$defs/AnthropicWebSearchToolSettings'},
+                        'openrouter': {'$ref': '#/$defs/OpenRouterWebSearchToolSettings'},
+                    },
+                    'title': 'WebSearchProviderSettings',
+                    'type': 'object',
+                },
                 'WebSearchTool': {
                     'properties': {
                         'kind': {'default': 'web_search', 'title': 'Kind', 'type': 'string'},
                         'optional': {'default': False, 'title': 'Optional', 'type': 'boolean'},
+                        'provider_settings': {
+                            'anyOf': [{'$ref': '#/$defs/WebSearchProviderSettings'}, {'type': 'null'}],
+                            'default': None,
+                        },
                         'search_context_size': {
                             'default': 'medium',
                             'enum': ['low', 'medium', 'high'],
@@ -1844,6 +2464,31 @@ def test_model_json_schema_with_capabilities():
                     'title': 'XSearchTool',
                     'type': 'object',
                 },
+                'XaiFileSearchToolSettings': {
+                    'additionalProperties': True,
+                    'properties': {
+                        'instructions': {'title': 'Instructions', 'type': 'string'},
+                        'retrieval_mode': {
+                            'enum': ['hybrid', 'semantic', 'keyword'],
+                            'title': 'Retrieval Mode',
+                            'type': 'string',
+                        },
+                    },
+                    'title': 'XaiFileSearchToolSettings',
+                    'type': 'object',
+                },
+                'short_spec_FileUnderstanding': {
+                    'additionalProperties': False,
+                    'properties': {
+                        'FileUnderstanding': {
+                            'anyOf': [{'$ref': '#/$defs/KnownModelName'}, {'type': 'string'}],
+                            'title': 'Fileunderstanding',
+                        }
+                    },
+                    'required': ['FileUnderstanding'],
+                    'title': 'short_spec_FileUnderstanding',
+                    'type': 'object',
+                },
                 'short_spec_LocalWorkspace': {
                     'additionalProperties': False,
                     'properties': {
@@ -1863,16 +2508,84 @@ def test_model_json_schema_with_capabilities():
                             'anyOf': [
                                 {
                                     'oneOf': [
-                                        {'$ref': '#/$defs/WebSearchTool'},
-                                        {'$ref': '#/$defs/XSearchTool'},
-                                        {'$ref': '#/$defs/CodeExecutionTool'},
-                                        {'$ref': '#/$defs/WebFetchTool'},
-                                        {'$ref': '#/$defs/ImageGenerationTool'},
-                                        {'$ref': '#/$defs/MemoryTool'},
-                                        {'$ref': '#/$defs/MCPServerTool'},
-                                        {'$ref': '#/$defs/FileSearchTool'},
-                                        {'$ref': '#/$defs/AdvisorTool'},
-                                        {'$ref': '#/$defs/ToolSearchTool'},
+                                        {
+                                            'allOf': [
+                                                {'$ref': '#/$defs/WebSearchTool'},
+                                                {'properties': {'kind': {'const': 'web_search'}}, 'required': ['kind']},
+                                            ]
+                                        },
+                                        {
+                                            'allOf': [
+                                                {'$ref': '#/$defs/XSearchTool'},
+                                                {'properties': {'kind': {'const': 'x_search'}}, 'required': ['kind']},
+                                            ]
+                                        },
+                                        {
+                                            'allOf': [
+                                                {'$ref': '#/$defs/CodeExecutionTool'},
+                                                {
+                                                    'properties': {'kind': {'const': 'code_execution'}},
+                                                    'required': ['kind'],
+                                                },
+                                            ]
+                                        },
+                                        {
+                                            'allOf': [
+                                                {'$ref': '#/$defs/WebFetchTool'},
+                                                {'properties': {'kind': {'const': 'web_fetch'}}, 'required': ['kind']},
+                                            ]
+                                        },
+                                        {
+                                            'allOf': [
+                                                {'$ref': '#/$defs/ImageGenerationTool'},
+                                                {
+                                                    'properties': {'kind': {'const': 'image_generation'}},
+                                                    'required': ['kind'],
+                                                },
+                                            ]
+                                        },
+                                        {
+                                            'allOf': [
+                                                {'$ref': '#/$defs/MemoryTool'},
+                                                {'properties': {'kind': {'const': 'memory'}}, 'required': ['kind']},
+                                            ]
+                                        },
+                                        {
+                                            'allOf': [
+                                                {'$ref': '#/$defs/ComputerTool'},
+                                                {'properties': {'kind': {'const': 'computer'}}, 'required': ['kind']},
+                                            ]
+                                        },
+                                        {
+                                            'allOf': [
+                                                {'$ref': '#/$defs/MCPServerTool'},
+                                                {'properties': {'kind': {'const': 'mcp_server'}}, 'required': ['kind']},
+                                            ]
+                                        },
+                                        {
+                                            'allOf': [
+                                                {'$ref': '#/$defs/FileSearchTool'},
+                                                {
+                                                    'properties': {'kind': {'const': 'file_search'}},
+                                                    'required': ['kind'],
+                                                },
+                                            ]
+                                        },
+                                        {
+                                            'allOf': [
+                                                {'$ref': '#/$defs/AdvisorTool'},
+                                                {'properties': {'kind': {'const': 'advisor'}}, 'required': ['kind']},
+                                            ]
+                                        },
+                                        {
+                                            'allOf': [
+                                                {'$ref': '#/$defs/ToolSearchTool'},
+                                                {
+                                                    'properties': {'kind': {'const': 'tool_search'}},
+                                                    'required': ['kind'],
+                                                },
+                                            ]
+                                        },
                                     ]
                                 },
                                 {'type': 'null'},
@@ -1880,7 +2593,42 @@ def test_model_json_schema_with_capabilities():
                             'title': 'Nativetool',
                         }
                     },
+                    'required': ['NativeTool'],
                     'title': 'short_spec_NativeTool',
+                    'type': 'object',
+                },
+                'short_spec_ModelFallback': {
+                    'additionalProperties': False,
+                    'properties': {
+                        'ModelFallback': {
+                            'anyOf': [
+                                {'$ref': '#/$defs/KnownModelName'},
+                                {'type': 'string'},
+                                {
+                                    'items': {'anyOf': [{'$ref': '#/$defs/KnownModelName'}, {'type': 'string'}]},
+                                    'type': 'array',
+                                },
+                            ],
+                            'title': 'Modelfallback',
+                        }
+                    },
+                    'required': ['ModelFallback'],
+                    'title': 'short_spec_ModelFallback',
+                    'type': 'object',
+                },
+                'short_spec_ModelInstructions': {
+                    'additionalProperties': False,
+                    'properties': {
+                        'ModelInstructions': {
+                            'allOf': [
+                                {'additionalProperties': {'type': 'string'}, 'type': 'object'},
+                                {'not': {'propertyNames': {'type': 'string'}, 'type': 'object'}},
+                            ],
+                            'title': 'Modelinstructions',
+                        }
+                    },
+                    'required': ['ModelInstructions'],
+                    'title': 'short_spec_ModelInstructions',
                     'type': 'object',
                 },
                 'short_spec_MCP': {
@@ -1899,6 +2647,53 @@ def test_model_json_schema_with_capabilities():
                     'title': 'spec_IncludeToolReturnSchemas',
                     'type': 'object',
                 },
+                'short_spec_WindowsWorkspace': {
+                    'additionalProperties': False,
+                    'properties': {
+                        'WindowsWorkspace': {
+                            'anyOf': [{'type': 'string'}, {'format': 'path', 'type': 'string'}],
+                            'title': 'Windowsworkspace',
+                        }
+                    },
+                    'required': ['WindowsWorkspace'],
+                    'title': 'short_spec_WindowsWorkspace',
+                    'type': 'object',
+                },
+                'spec_BatchModelRequests': {
+                    'additionalProperties': False,
+                    'properties': {'BatchModelRequests': {'$ref': '#/$defs/spec_params_BatchModelRequests'}},
+                    'required': ['BatchModelRequests'],
+                    'title': 'spec_BatchModelRequests',
+                    'type': 'object',
+                },
+                'spec_FileUnderstanding': {
+                    'additionalProperties': False,
+                    'properties': {'FileUnderstanding': {'$ref': '#/$defs/spec_params_FileUnderstanding'}},
+                    'required': ['FileUnderstanding'],
+                    'title': 'spec_FileUnderstanding',
+                    'type': 'object',
+                },
+                'spec_Caching': {
+                    'additionalProperties': False,
+                    'properties': {'Caching': {'$ref': '#/$defs/spec_params_Caching'}},
+                    'required': ['Caching'],
+                    'title': 'spec_Caching',
+                    'type': 'object',
+                },
+                'spec_CompactionThreshold': {
+                    'additionalProperties': False,
+                    'properties': {'CompactionThreshold': {'$ref': '#/$defs/spec_params_CompactionThreshold'}},
+                    'required': ['CompactionThreshold'],
+                    'title': 'spec_CompactionThreshold',
+                    'type': 'object',
+                },
+                'spec_Citations': {
+                    'additionalProperties': False,
+                    'properties': {'Citations': {'$ref': '#/$defs/spec_params_Citations'}},
+                    'required': ['Citations'],
+                    'title': 'spec_Citations',
+                    'type': 'object',
+                },
                 'short_spec_SetToolMetadata': {
                     'additionalProperties': False,
                     'properties': {
@@ -1911,6 +2706,7 @@ def test_model_json_schema_with_capabilities():
                             'title': 'Settoolmetadata',
                         }
                     },
+                    'required': ['SetToolMetadata'],
                     'title': 'short_spec_SetToolMetadata',
                     'type': 'object',
                 },
@@ -1942,6 +2738,27 @@ def test_model_json_schema_with_capabilities():
                     'title': 'spec_Thinking',
                     'type': 'object',
                 },
+                'spec_ModelFallback': {
+                    'additionalProperties': False,
+                    'properties': {'ModelFallback': {'$ref': '#/$defs/spec_params_ModelFallback'}},
+                    'required': ['ModelFallback'],
+                    'title': 'spec_ModelFallback',
+                    'type': 'object',
+                },
+                'spec_ModelInstructions': {
+                    'additionalProperties': False,
+                    'properties': {'ModelInstructions': {'$ref': '#/$defs/spec_params_ModelInstructions'}},
+                    'required': ['ModelInstructions'],
+                    'title': 'spec_ModelInstructions',
+                    'type': 'object',
+                },
+                'spec_NativeCompaction': {
+                    'additionalProperties': False,
+                    'properties': {'NativeCompaction': {'$ref': '#/$defs/spec_params_NativeCompaction'}},
+                    'required': ['NativeCompaction'],
+                    'title': 'spec_NativeCompaction',
+                    'type': 'object',
+                },
                 'spec_ImageGeneration': {
                     'additionalProperties': False,
                     'properties': {'ImageGeneration': {'$ref': '#/$defs/spec_params_ImageGeneration'}},
@@ -1961,6 +2778,13 @@ def test_model_json_schema_with_capabilities():
                     'properties': {'MCP': {'$ref': '#/$defs/spec_params_MCP'}},
                     'required': ['MCP'],
                     'title': 'spec_MCP',
+                    'type': 'object',
+                },
+                'spec_RetryOnModelErrors': {
+                    'additionalProperties': False,
+                    'properties': {'RetryOnModelErrors': {'$ref': '#/$defs/spec_params_RetryOnModelErrors'}},
+                    'required': ['RetryOnModelErrors'],
+                    'title': 'spec_RetryOnModelErrors',
                     'type': 'object',
                 },
                 'spec_PrefixTools': {
@@ -2002,11 +2826,93 @@ def test_model_json_schema_with_capabilities():
                     'title': 'spec_WebFetch',
                     'type': 'object',
                 },
+                'spec_WindowsWorkspace': {
+                    'additionalProperties': False,
+                    'properties': {'WindowsWorkspace': {'$ref': '#/$defs/spec_params_WindowsWorkspace'}},
+                    'required': ['WindowsWorkspace'],
+                    'title': 'spec_WindowsWorkspace',
+                    'type': 'object',
+                },
                 'spec_WebSearch': {
                     'additionalProperties': False,
                     'properties': {'WebSearch': {'$ref': '#/$defs/spec_params_WebSearch'}},
                     'required': ['WebSearch'],
                     'title': 'spec_WebSearch',
+                    'type': 'object',
+                },
+                'spec_params_BatchModelRequests': {
+                    'additionalProperties': False,
+                    'properties': {
+                        'max_requests': {'title': 'Max Requests', 'type': 'integer'},
+                        'max_wait': {
+                            'anyOf': [{'format': 'duration', 'type': 'string'}, {'type': 'number'}, {'type': 'null'}],
+                            'title': 'Max Wait',
+                        },
+                        'max_resubmissions': {'title': 'Max Resubmissions', 'type': 'integer'},
+                        'poll_interval': {
+                            'anyOf': [{'format': 'duration', 'type': 'string'}, {'type': 'number'}],
+                            'title': 'Poll Interval',
+                        },
+                        'max_poll_interval': {
+                            'anyOf': [{'format': 'duration', 'type': 'string'}, {'type': 'number'}],
+                            'title': 'Max Poll Interval',
+                        },
+                    },
+                    'title': 'spec_params_BatchModelRequests',
+                    'type': 'object',
+                },
+                'spec_params_FileUnderstanding': {
+                    'additionalProperties': False,
+                    'properties': {
+                        'fallback_subagent_model': {
+                            'anyOf': [{'$ref': '#/$defs/KnownModelName'}, {'type': 'string'}],
+                            'title': 'Fallback Subagent Model',
+                        },
+                        'instructions': {'anyOf': [{'type': 'string'}, {'type': 'null'}], 'title': 'Instructions'},
+                        'id': {'anyOf': [{'type': 'string'}, {'type': 'null'}], 'title': 'Id'},
+                        'description': {'anyOf': [{'type': 'string'}, {'type': 'null'}], 'title': 'Description'},
+                        'defer_loading': {'title': 'Defer Loading', 'type': 'boolean'},
+                    },
+                    'required': ['fallback_subagent_model'],
+                    'title': 'spec_params_FileUnderstanding',
+                    'type': 'object',
+                },
+                'spec_params_Caching': {
+                    'additionalProperties': False,
+                    'properties': {
+                        'id': {'anyOf': [{'type': 'string'}, {'type': 'null'}], 'title': 'Id'},
+                        'description': {'anyOf': [{'type': 'string'}, {'type': 'null'}], 'title': 'Description'},
+                        'defer_loading': {'title': 'Defer Loading', 'type': 'boolean'},
+                        'retention': {
+                            'anyOf': [{'type': 'boolean'}, {'enum': ['5m', '30m', '1h', '12h'], 'type': 'string'}],
+                            'title': 'Retention',
+                        },
+                        'messages': {'title': 'Messages', 'type': 'boolean'},
+                    },
+                    'title': 'spec_params_Caching',
+                    'type': 'object',
+                },
+                'spec_params_CompactionThreshold': {
+                    'additionalProperties': False,
+                    'properties': {
+                        'id': {'anyOf': [{'type': 'string'}, {'type': 'null'}], 'title': 'Id'},
+                        'description': {'anyOf': [{'type': 'string'}, {'type': 'null'}], 'title': 'Description'},
+                        'defer_loading': {'title': 'Defer Loading', 'type': 'boolean'},
+                        'fraction': {'anyOf': [{'type': 'number'}, {'type': 'null'}], 'title': 'Fraction'},
+                        'tokens': {'anyOf': [{'type': 'integer'}, {'type': 'null'}], 'title': 'Tokens'},
+                        'context_window': {'anyOf': [{'type': 'integer'}, {'type': 'null'}], 'title': 'Context Window'},
+                    },
+                    'title': 'spec_params_CompactionThreshold',
+                    'type': 'object',
+                },
+                'spec_params_Citations': {
+                    'additionalProperties': False,
+                    'properties': {
+                        'id': {'anyOf': [{'type': 'string'}, {'type': 'null'}], 'title': 'Id'},
+                        'description': {'anyOf': [{'type': 'string'}, {'type': 'null'}], 'title': 'Description'},
+                        'defer_loading': {'title': 'Defer Loading', 'type': 'boolean'},
+                    },
+                    'title': 'spec_params_Citations',
                     'type': 'object',
                 },
                 'spec_XSearch': {
@@ -2056,6 +2962,17 @@ def test_model_json_schema_with_capabilities():
                             'title': 'Working Dir',
                         },
                         'read_only': {'title': 'Read Only', 'type': 'boolean'},
+                        'authority': {'enum': ['operator', 'user', 'none'], 'title': 'Authority', 'type': 'string'},
+                        'path_authority': {
+                            'anyOf': [
+                                {
+                                    'additionalProperties': {'enum': ['operator', 'user', 'none'], 'type': 'string'},
+                                    'type': 'object',
+                                },
+                                {'type': 'null'},
+                            ],
+                            'title': 'Path Authority',
+                        },
                         'env': {
                             'anyOf': [{'additionalProperties': {'type': 'string'}, 'type': 'object'}, {'type': 'null'}],
                             'title': 'Env',
@@ -2074,12 +2991,120 @@ def test_model_json_schema_with_capabilities():
                         'effort': {
                             'anyOf': [
                                 {'type': 'boolean'},
-                                {'enum': ['minimal', 'low', 'medium', 'high', 'xhigh'], 'type': 'string'},
+                                {'enum': ['minimal', 'low', 'medium', 'high', 'xhigh', 'max'], 'type': 'string'},
                             ],
                             'title': 'Effort',
                         },
+                        'summary': {'anyOf': [{'type': 'boolean'}, {'type': 'null'}], 'title': 'Summary'},
                     },
                     'title': 'spec_params_Thinking',
+                    'type': 'object',
+                },
+                'spec_params_ModelFallback': {
+                    'additionalProperties': False,
+                    'properties': {
+                        'models': {
+                            'anyOf': [
+                                {'$ref': '#/$defs/KnownModelName'},
+                                {'type': 'string'},
+                                {
+                                    'items': {'anyOf': [{'$ref': '#/$defs/KnownModelName'}, {'type': 'string'}]},
+                                    'type': 'array',
+                                },
+                            ],
+                            'title': 'Models',
+                        },
+                        'fallback_on': {
+                            'anyOf': [
+                                {
+                                    'enum': [
+                                        'ModelAPIError',
+                                        'ModelHTTPError',
+                                        'ModelRateLimitError',
+                                        'ModelQuotaExceededError',
+                                        'ModelUnavailableError',
+                                        'ModelOverloadedError',
+                                        'ModelServerError',
+                                        'ModelConnectionError',
+                                        'ModelTimeoutError',
+                                        'ModelRequestRejectedError',
+                                        'ModelContextWindowExceededError',
+                                        'ModelAuthenticationError',
+                                        'ModelNotFoundError',
+                                        'ModelSchemaTooComplexError',
+                                        'ModelFeatureUnsupportedError',
+                                        'ModelRequestTimeout',
+                                        'ModelEmptyResponseError',
+                                        'ModelInvalidResponseError',
+                                        'ContentFilterError',
+                                        'OutputTokenLimitExceeded',
+                                        'UnsupportedSettingWarning',
+                                    ],
+                                    'type': 'string',
+                                },
+                                {
+                                    'items': {
+                                        'enum': [
+                                            'ModelAPIError',
+                                            'ModelHTTPError',
+                                            'ModelRateLimitError',
+                                            'ModelQuotaExceededError',
+                                            'ModelUnavailableError',
+                                            'ModelOverloadedError',
+                                            'ModelServerError',
+                                            'ModelConnectionError',
+                                            'ModelTimeoutError',
+                                            'ModelRequestRejectedError',
+                                            'ModelContextWindowExceededError',
+                                            'ModelAuthenticationError',
+                                            'ModelNotFoundError',
+                                            'ModelSchemaTooComplexError',
+                                            'ModelFeatureUnsupportedError',
+                                            'ModelRequestTimeout',
+                                            'ModelEmptyResponseError',
+                                            'ModelInvalidResponseError',
+                                            'ContentFilterError',
+                                            'OutputTokenLimitExceeded',
+                                            'UnsupportedSettingWarning',
+                                        ],
+                                        'type': 'string',
+                                    },
+                                    'type': 'array',
+                                },
+                            ],
+                            'title': 'Fallback On',
+                        },
+                        'sticky': {'title': 'Sticky', 'type': 'boolean'},
+                    },
+                    'required': ['models'],
+                    'title': 'spec_params_ModelFallback',
+                    'type': 'object',
+                },
+                'spec_params_ModelInstructions': {
+                    'additionalProperties': False,
+                    'properties': {
+                        'id': {'anyOf': [{'type': 'string'}, {'type': 'null'}], 'title': 'Id'},
+                        'description': {'anyOf': [{'type': 'string'}, {'type': 'null'}], 'title': 'Description'},
+                        'defer_loading': {'title': 'Defer Loading', 'type': 'boolean'},
+                        'instructions': {
+                            'additionalProperties': {'type': 'string'},
+                            'title': 'Instructions',
+                            'type': 'object',
+                        },
+                    },
+                    'required': ['instructions'],
+                    'title': 'spec_params_ModelInstructions',
+                    'type': 'object',
+                },
+                'spec_params_NativeCompaction': {
+                    'additionalProperties': False,
+                    'properties': {
+                        'id': {'anyOf': [{'type': 'string'}, {'type': 'null'}], 'title': 'Id'},
+                        'description': {'anyOf': [{'type': 'string'}, {'type': 'null'}], 'title': 'Description'},
+                        'defer_loading': {'title': 'Defer Loading', 'type': 'boolean'},
+                        'focus_as_system_prompt': {'title': 'Focus As System Prompt', 'type': 'boolean'},
+                    },
+                    'title': 'spec_params_NativeCompaction',
                     'type': 'object',
                 },
                 'spec_params_ImageGeneration': {
@@ -2124,7 +3149,13 @@ def test_model_json_schema_with_capabilities():
                         'image_model': {
                             'anyOf': [
                                 {
-                                    'enum': ['gpt-image-2', 'gpt-image-1.5', 'gpt-image-1', 'gpt-image-1-mini'],
+                                    'enum': [
+                                        'gpt-image-2.6-flare',
+                                        'gpt-image-2.6-sunburst',
+                                        'gpt-image-2',
+                                        'gpt-image-1.5',
+                                        'gpt-image-1-mini',
+                                    ],
                                     'type': 'string',
                                 },
                                 {'type': 'string'},
@@ -2141,7 +3172,10 @@ def test_model_json_schema_with_capabilities():
                             'title': 'Output Format',
                         },
                         'quality': {
-                            'anyOf': [{'enum': ['low', 'medium', 'high', 'auto'], 'type': 'string'}, {'type': 'null'}],
+                            'anyOf': [
+                                {'enum': ['low', 'medium', 'high', 'xhigh', 'max', 'auto'], 'type': 'string'},
+                                {'type': 'null'},
+                            ],
                             'title': 'Quality',
                         },
                         'size': {
@@ -2239,11 +3273,84 @@ def test_model_json_schema_with_capabilities():
                             'anyOf': [{'items': {'type': 'string'}, 'type': 'array'}, {'type': 'null'}],
                             'title': 'Allowed Tools',
                         },
+                        'tool_prefix': {
+                            'anyOf': [{'type': 'string'}, {'type': 'boolean'}, {'type': 'null'}],
+                            'title': 'Tool Prefix',
+                        },
                         'description': {'anyOf': [{'type': 'string'}, {'type': 'null'}], 'title': 'Description'},
+                        'include_instructions': {'title': 'Include Instructions', 'type': 'boolean'},
                         'defer_loading': {'title': 'Defer Loading', 'type': 'boolean'},
                     },
                     'required': ['url'],
                     'title': 'spec_params_MCP',
+                    'type': 'object',
+                },
+                'spec_params_RetryOnModelErrors': {
+                    'additionalProperties': False,
+                    'properties': {
+                        'retry_on': {
+                            'anyOf': [
+                                {
+                                    'enum': [
+                                        'ModelAPIError',
+                                        'ModelHTTPError',
+                                        'ModelRateLimitError',
+                                        'ModelQuotaExceededError',
+                                        'ModelUnavailableError',
+                                        'ModelOverloadedError',
+                                        'ModelServerError',
+                                        'ModelConnectionError',
+                                        'ModelTimeoutError',
+                                        'ModelRequestRejectedError',
+                                        'ModelContextWindowExceededError',
+                                        'ModelAuthenticationError',
+                                        'ModelNotFoundError',
+                                        'ModelSchemaTooComplexError',
+                                        'ModelFeatureUnsupportedError',
+                                        'ModelRequestTimeout',
+                                        'ModelEmptyResponseError',
+                                        'ModelInvalidResponseError',
+                                        'ContentFilterError',
+                                        'OutputTokenLimitExceeded',
+                                    ],
+                                    'type': 'string',
+                                },
+                                {
+                                    'items': {
+                                        'enum': [
+                                            'ModelAPIError',
+                                            'ModelHTTPError',
+                                            'ModelRateLimitError',
+                                            'ModelQuotaExceededError',
+                                            'ModelUnavailableError',
+                                            'ModelOverloadedError',
+                                            'ModelServerError',
+                                            'ModelConnectionError',
+                                            'ModelTimeoutError',
+                                            'ModelRequestRejectedError',
+                                            'ModelContextWindowExceededError',
+                                            'ModelAuthenticationError',
+                                            'ModelNotFoundError',
+                                            'ModelSchemaTooComplexError',
+                                            'ModelFeatureUnsupportedError',
+                                            'ModelRequestTimeout',
+                                            'ModelEmptyResponseError',
+                                            'ModelInvalidResponseError',
+                                            'ContentFilterError',
+                                            'OutputTokenLimitExceeded',
+                                        ],
+                                        'type': 'string',
+                                    },
+                                    'type': 'array',
+                                },
+                            ],
+                            'title': 'Retry On',
+                        },
+                        'max_attempts': {'title': 'Max Attempts', 'type': 'integer'},
+                        'initial_delay': {'title': 'Initial Delay', 'type': 'number'},
+                        'max_delay': {'title': 'Max Delay', 'type': 'number'},
+                    },
+                    'title': 'spec_params_RetryOnModelErrors',
                     'type': 'object',
                 },
                 'spec_params_PrefixTools': {
@@ -2254,8 +3361,18 @@ def test_model_json_schema_with_capabilities():
                             'anyOf': [
                                 {'const': 'NativeTool', 'type': 'string'},
                                 {'$ref': '#/$defs/short_spec_NativeTool'},
+                                {'const': 'BatchModelRequests', 'type': 'string'},
+                                {'$ref': '#/$defs/spec_BatchModelRequests'},
+                                {'const': 'Caching', 'type': 'string'},
+                                {'$ref': '#/$defs/spec_Caching'},
+                                {'const': 'Citations', 'type': 'string'},
+                                {'$ref': '#/$defs/spec_Citations'},
+                                {'const': 'CompactionThreshold', 'type': 'string'},
+                                {'$ref': '#/$defs/spec_CompactionThreshold'},
                                 {'const': 'RaiseContentFilterError', 'type': 'string'},
                                 {'$ref': '#/$defs/spec_RaiseContentFilterError'},
+                                {'$ref': '#/$defs/short_spec_FileUnderstanding'},
+                                {'$ref': '#/$defs/spec_FileUnderstanding'},
                                 {'const': 'ImageGeneration', 'type': 'string'},
                                 {'$ref': '#/$defs/spec_ImageGeneration'},
                                 {'const': 'IncludeToolReturnSchemas', 'type': 'string'},
@@ -2266,9 +3383,17 @@ def test_model_json_schema_with_capabilities():
                                 {'$ref': '#/$defs/spec_LocalWorkspace'},
                                 {'$ref': '#/$defs/short_spec_MCP'},
                                 {'$ref': '#/$defs/spec_MCP'},
+                                {'$ref': '#/$defs/short_spec_ModelFallback'},
+                                {'$ref': '#/$defs/spec_ModelFallback'},
+                                {'$ref': '#/$defs/short_spec_ModelInstructions'},
+                                {'$ref': '#/$defs/spec_ModelInstructions'},
+                                {'const': 'NativeCompaction', 'type': 'string'},
+                                {'$ref': '#/$defs/spec_NativeCompaction'},
                                 {'$ref': '#/$defs/spec_PrefixTools'},
                                 {'const': 'ReinjectSystemPrompt', 'type': 'string'},
                                 {'$ref': '#/$defs/spec_ReinjectSystemPrompt'},
+                                {'const': 'RetryOnModelErrors', 'type': 'string'},
+                                {'$ref': '#/$defs/spec_RetryOnModelErrors'},
                                 {'const': 'SetToolMetadata', 'type': 'string'},
                                 {'$ref': '#/$defs/short_spec_SetToolMetadata'},
                                 {'const': 'Thinking', 'type': 'string'},
@@ -2279,6 +3404,8 @@ def test_model_json_schema_with_capabilities():
                                 {'$ref': '#/$defs/spec_WebFetch'},
                                 {'const': 'WebSearch', 'type': 'string'},
                                 {'$ref': '#/$defs/spec_WebSearch'},
+                                {'$ref': '#/$defs/short_spec_WindowsWorkspace'},
+                                {'$ref': '#/$defs/spec_WindowsWorkspace'},
                                 {'const': 'XSearch', 'type': 'string'},
                                 {'$ref': '#/$defs/spec_XSearch'},
                             ]
@@ -2302,6 +3429,15 @@ def test_model_json_schema_with_capabilities():
                             'title': 'Strategy',
                         },
                         'max_results': {'title': 'Max Results', 'type': 'integer'},
+                        'tools': {
+                            'anyOf': [
+                                {'const': 'all', 'type': 'string'},
+                                {'items': {'type': 'string'}, 'type': 'array'},
+                                {'additionalProperties': True, 'type': 'object'},
+                                {'type': 'null'},
+                            ],
+                            'title': 'Tools',
+                        },
                         'tool_description': {
                             'anyOf': [{'type': 'string'}, {'type': 'null'}],
                             'title': 'Tool Description',
@@ -2383,6 +3519,37 @@ def test_model_json_schema_with_capabilities():
                     'title': 'spec_params_WebSearch',
                     'type': 'object',
                 },
+                'spec_params_WindowsWorkspace': {
+                    'additionalProperties': False,
+                    'properties': {
+                        'working_dir': {
+                            'anyOf': [{'type': 'string'}, {'format': 'path', 'type': 'string'}],
+                            'title': 'Working Dir',
+                        },
+                        'id': {'anyOf': [{'type': 'string'}, {'type': 'null'}], 'title': 'Id'},
+                        'description': {'anyOf': [{'type': 'string'}, {'type': 'null'}], 'title': 'Description'},
+                        'defer_loading': {'title': 'Defer Loading', 'type': 'boolean'},
+                        'read_only': {'title': 'Read Only', 'type': 'boolean'},
+                        'authority': {'enum': ['operator', 'user', 'none'], 'title': 'Authority', 'type': 'string'},
+                        'path_authority': {
+                            'anyOf': [
+                                {
+                                    'additionalProperties': {'enum': ['operator', 'user', 'none'], 'type': 'string'},
+                                    'type': 'object',
+                                },
+                                {'type': 'null'},
+                            ],
+                            'title': 'Path Authority',
+                        },
+                        'env': {
+                            'anyOf': [{'additionalProperties': {'type': 'string'}, 'type': 'object'}, {'type': 'null'}],
+                            'title': 'Env',
+                        },
+                    },
+                    'required': ['working_dir'],
+                    'title': 'spec_params_WindowsWorkspace',
+                    'type': 'object',
+                },
                 'spec_params_XSearch': {
                     'additionalProperties': False,
                     'properties': {
@@ -2431,7 +3598,11 @@ def test_model_json_schema_with_capabilities():
             },
             'additionalProperties': False,
             'properties': {
-                'model': {'anyOf': [{'type': 'string'}, {'type': 'null'}], 'default': None, 'title': 'Model'},
+                'model': {
+                    'anyOf': [{'type': 'string'}, {'$ref': '#/$defs/ModelSpec'}, {'type': 'null'}],
+                    'default': None,
+                    'title': 'Model',
+                },
                 'name': {'anyOf': [{'type': 'string'}, {'type': 'null'}], 'default': None, 'title': 'Name'},
                 'description': {
                     'anyOf': [{'type': 'string'}, {'type': 'null'}],
@@ -2481,8 +3652,18 @@ def test_model_json_schema_with_capabilities():
                         'anyOf': [
                             {'const': 'NativeTool', 'type': 'string'},
                             {'$ref': '#/$defs/short_spec_NativeTool'},
+                            {'const': 'BatchModelRequests', 'type': 'string'},
+                            {'$ref': '#/$defs/spec_BatchModelRequests'},
+                            {'const': 'Caching', 'type': 'string'},
+                            {'$ref': '#/$defs/spec_Caching'},
+                            {'const': 'Citations', 'type': 'string'},
+                            {'$ref': '#/$defs/spec_Citations'},
+                            {'const': 'CompactionThreshold', 'type': 'string'},
+                            {'$ref': '#/$defs/spec_CompactionThreshold'},
                             {'const': 'RaiseContentFilterError', 'type': 'string'},
                             {'$ref': '#/$defs/spec_RaiseContentFilterError'},
+                            {'$ref': '#/$defs/short_spec_FileUnderstanding'},
+                            {'$ref': '#/$defs/spec_FileUnderstanding'},
                             {'const': 'ImageGeneration', 'type': 'string'},
                             {'$ref': '#/$defs/spec_ImageGeneration'},
                             {'const': 'IncludeToolReturnSchemas', 'type': 'string'},
@@ -2493,9 +3674,17 @@ def test_model_json_schema_with_capabilities():
                             {'$ref': '#/$defs/spec_LocalWorkspace'},
                             {'$ref': '#/$defs/short_spec_MCP'},
                             {'$ref': '#/$defs/spec_MCP'},
+                            {'$ref': '#/$defs/short_spec_ModelFallback'},
+                            {'$ref': '#/$defs/spec_ModelFallback'},
+                            {'$ref': '#/$defs/short_spec_ModelInstructions'},
+                            {'$ref': '#/$defs/spec_ModelInstructions'},
+                            {'const': 'NativeCompaction', 'type': 'string'},
+                            {'$ref': '#/$defs/spec_NativeCompaction'},
                             {'$ref': '#/$defs/spec_PrefixTools'},
                             {'const': 'ReinjectSystemPrompt', 'type': 'string'},
                             {'$ref': '#/$defs/spec_ReinjectSystemPrompt'},
+                            {'const': 'RetryOnModelErrors', 'type': 'string'},
+                            {'$ref': '#/$defs/spec_RetryOnModelErrors'},
                             {'const': 'SetToolMetadata', 'type': 'string'},
                             {'$ref': '#/$defs/short_spec_SetToolMetadata'},
                             {'const': 'Thinking', 'type': 'string'},
@@ -2506,6 +3695,8 @@ def test_model_json_schema_with_capabilities():
                             {'$ref': '#/$defs/spec_WebFetch'},
                             {'const': 'WebSearch', 'type': 'string'},
                             {'$ref': '#/$defs/spec_WebSearch'},
+                            {'$ref': '#/$defs/short_spec_WindowsWorkspace'},
+                            {'$ref': '#/$defs/spec_WindowsWorkspace'},
                             {'const': 'XSearch', 'type': 'string'},
                             {'$ref': '#/$defs/spec_XSearch'},
                         ]
@@ -2599,40 +3790,6 @@ def test_native_tools_param_wrapped_as_capabilities():
     assert len(cap_tools) == 2
 
 
-def test_agent_from_spec_builtin_tool():
-    """NativeTool capability can be constructed from spec."""
-    agent = Agent.from_spec(
-        {
-            'model': 'test',
-            'capabilities': [
-                {'NativeTool': {'kind': 'web_search'}},
-            ],
-        }
-    )
-    children = agent._root_capability.capabilities  # pyright: ignore[reportPrivateUsage]
-    builtin_caps = [c for c in children if isinstance(c, NativeToolCap)]
-    assert len(builtin_caps) == 1
-    assert isinstance(builtin_caps[0].tool, WebSearchTool)
-
-
-def test_agent_from_spec_builtin_tool_with_options():
-    """NativeTool spec supports builtin tool configuration options."""
-    agent = Agent.from_spec(
-        {
-            'model': 'test',
-            'capabilities': [
-                {'NativeTool': {'kind': 'web_search', 'search_context_size': 'high'}},
-            ],
-        }
-    )
-    children = agent._root_capability.capabilities  # pyright: ignore[reportPrivateUsage]
-    builtin_caps = [c for c in children if isinstance(c, NativeToolCap)]
-    assert len(builtin_caps) == 1
-    tool = builtin_caps[0].tool
-    assert isinstance(tool, WebSearchTool)
-    assert tool.search_context_size == 'high'
-
-
 def test_agent_from_spec_builtin_tool_explicit_form():
     """NativeTool spec supports the explicit {tool: ...} form."""
     agent = Agent.from_spec(
@@ -2647,6 +3804,101 @@ def test_agent_from_spec_builtin_tool_explicit_form():
     builtin_caps = [c for c in children if isinstance(c, NativeToolCap)]
     assert len(builtin_caps) == 1
     assert isinstance(builtin_caps[0].tool, CodeExecutionTool)
+
+
+@pytest.mark.skipif(not jsonschema_imports_successful(), reason='jsonschema not installed')
+@pytest.mark.parametrize(
+    ('arguments', 'tool'),
+    [
+        pytest.param({'kind': 'code_execution'}, CodeExecutionTool(), id='code-execution'),
+        pytest.param({'kind': 'web_search'}, WebSearchTool(), id='web-search'),
+        pytest.param(
+            {'kind': 'web_search', 'search_context_size': 'high'},
+            WebSearchTool(search_context_size='high'),
+            id='web-search-with-options',
+        ),
+    ],
+)
+def test_native_tool_flat_form_schema(arguments: dict[str, str], tool: AbstractNativeTool):
+    """The schema accepts each `NativeTool` flat form, which loads as the tool its `kind` names."""
+    spec = {'model': 'test', 'capabilities': [{'NativeTool': arguments}]}
+    schema = AgentSpec.model_json_schema_with_capabilities()
+    assert list(validator_for(schema)(schema).iter_errors(spec)) == []
+    capabilities = Agent.from_spec(spec).root_capability.capabilities
+    assert [c.tool for c in capabilities if isinstance(c, NativeToolCap)] == [tool]
+
+
+@pytest.mark.skipif(not jsonschema_imports_successful(), reason='jsonschema not installed')
+def test_native_tool_flat_form_schema_requires_kind():
+    """The schema rejects a `NativeTool` flat form without `kind`, which loads as no native tool."""
+    spec = {'model': 'test', 'capabilities': [{'NativeTool': {'search_context_size': 'high'}}]}
+    schema = AgentSpec.model_json_schema_with_capabilities()
+    assert list(validator_for(schema)(schema).iter_errors(spec))
+    with pytest.raises(ValueError, match="Failed to instantiate capability 'NativeTool'"):
+        Agent.from_spec(spec)
+
+
+@pytest.mark.skipif(not jsonschema_imports_successful(), reason='jsonschema not installed')
+@pytest.mark.usefixtures('restore_native_tool_types')
+def test_native_tool_flat_form_schema_custom_kind():
+    """A native tool type defined after import is in the schema, and its flat form loads as that type."""
+
+    @dataclass(kw_only=True)
+    class WidgetTool(AbstractNativeTool):
+        kind: str = 'widget'
+        size: int = 0
+
+    spec = {'model': 'test', 'capabilities': [{'NativeTool': {'kind': 'widget', 'size': 3}}]}
+    schema = AgentSpec.model_json_schema_with_capabilities()
+    assert list(validator_for(schema)(schema).iter_errors(spec)) == []
+    capabilities = Agent.from_spec(spec).root_capability.capabilities
+    assert [c.tool for c in capabilities if isinstance(c, NativeToolCap)] == [WidgetTool(size=3)]
+
+
+@pytest.mark.skipif(not jsonschema_imports_successful(), reason='jsonschema not installed')
+@pytest.mark.usefixtures('restore_native_tool_types')
+def test_native_tool_flat_form_schema_subclass_keeping_a_built_in_kind():
+    """A subclass that keeps a built-in `kind` replaces that tool in the schema and the loader, so its fields load."""
+
+    @dataclass(kw_only=True)
+    class RegionalWebSearchTool(WebSearchTool):
+        region: str = 'eu'
+
+    spec = {'model': 'test', 'capabilities': [{'NativeTool': {'kind': 'web_search', 'region': 'us'}}]}
+    schema = AgentSpec.model_json_schema_with_capabilities()
+    assert list(validator_for(schema)(schema).iter_errors(spec)) == []
+    capabilities = Agent.from_spec(spec).root_capability.capabilities
+    assert [c.tool for c in capabilities if isinstance(c, NativeToolCap)] == [RegionalWebSearchTool(region='us')]
+
+
+@pytest.mark.usefixtures('native_tool_type_without_schema')
+def test_native_tool_flat_form_loads_built_in_tools_beside_a_type_without_a_schema():
+    """A registered native tool type pydantic can't build a schema for leaves the built-in flat forms loading."""
+    spec = {'model': 'test', 'capabilities': [{'NativeTool': {'kind': 'web_search'}}]}
+    capabilities = Agent.from_spec(spec).root_capability.capabilities
+    assert [c.tool for c in capabilities if isinstance(c, NativeToolCap)] == [WebSearchTool()]
+
+
+def test_slotted_native_tool_class(tmp_path: Path):
+    """`@dataclass(slots=True)` recreates the class; the recreated class registers and loads under its kind."""
+    with patch.dict(NATIVE_TOOL_TYPES):
+
+        @dataclass(kw_only=True, slots=True)
+        class SlottedTool(AbstractNativeTool):
+            kind: str = 'slotted'
+            size: int = 0
+
+        @dataclass(kw_only=True)
+        class FieldDefaultTool(AbstractNativeTool):
+            kind: str = field(default='field_default')
+
+        assert NATIVE_TOOL_TYPES['slotted'] is SlottedTool
+        adapter = TypeAdapter[AbstractNativeTool](AbstractNativeTool)
+        tool = SlottedTool(size=1)
+        assert adapter.validate_python(tool) == tool
+        assert adapter.validate_json(adapter.dump_json(tool)) == tool
+        assert adapter.validate_python({'kind': 'field_default'}) == FieldDefaultTool()
+        AgentSpec(model='test').to_file(tmp_path / 'agent.yaml')
 
 
 def test_save_schema(tmp_path: str):
@@ -2682,6 +3934,22 @@ def test_from_file_json(tmp_path: str):
     spec = AgentSpec.from_file(spec_path)
     assert spec.model == 'test'
     assert spec.name == 'my-agent'
+
+
+def test_from_file_json_with_utf8_bom(tmp_path: Path):
+    spec_path = tmp_path / 'agent.json'
+    spec_path.write_text('{"model": "test", "name": "café"}', encoding='utf-8-sig')
+    spec = AgentSpec.from_file(spec_path)
+    assert spec.name == 'café'
+
+
+@pytest.mark.parametrize('content', [b'\xef', b'\xef\xbb'])
+def test_from_file_truncated_utf8_bom_raises(tmp_path: Path, content: bytes):
+    """A file holding only part of a byte order mark is not valid UTF-8."""
+    spec_path = tmp_path / 'agent.json'
+    spec_path.write_bytes(content)
+    with pytest.raises(UnicodeDecodeError):
+        AgentSpec.from_file(spec_path)
 
 
 def test_from_file_with_schema_field(tmp_path: str):
@@ -2940,7 +4208,7 @@ def test_from_file_without_model(tmp_path: Path):
 
 class TestRunWithSpecAdditional:
     async def test_run_with_spec_and_run_instructions_merged(self):
-        """When run() passes both instructions and spec instructions, they merge."""
+        """When run() passes both instructions and spec instructions, they merge, the run's first."""
 
         def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
             instructions = next(
@@ -2955,8 +4223,7 @@ class TestRunWithSpecAdditional:
             spec={'instructions': 'spec instructions'},
             instructions='run instructions',
         )
-        assert 'run instructions' in result.output
-        assert 'spec instructions' in result.output
+        assert result.output == 'instructions: run instructions\n\nspec instructions'
 
     async def test_run_with_spec_metadata_only(self):
         """Spec metadata is used when run() doesn't pass metadata."""
@@ -3017,7 +4284,7 @@ class TestRunWithSpecAdditional:
 
 class TestOverrideWithSpecAdditional:
     async def test_override_with_spec_name(self):
-        """Override with spec providing agent name."""
+        """Override with spec providing agent name; an explicit `name=` wins over the spec's."""
 
         def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
             return make_text_response('ok')
@@ -3030,16 +4297,26 @@ class TestOverrideWithSpecAdditional:
         assert result.output == 'ok'
         assert agent.name == 'original'
 
+        with agent.override(spec={'name': 'spec-name'}, name='explicit-name'):
+            assert agent.name == 'explicit-name'
+
     async def test_override_with_spec_model(self):
-        """Override with spec providing model."""
+        """Override with spec providing model; an explicit `model=` wins over the spec's."""
         agent = Agent('test', name='test-agent')
 
         with agent.override(spec={'model': 'test'}):
             result = await agent.run('hello')
         assert result.output == 'success (no tool calls)'
 
+        def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            return make_text_response('from explicit model')
+
+        with agent.override(spec={'model': 'test'}, model=FunctionModel(model_fn)):
+            result = await agent.run('hello')
+        assert result.output == 'from explicit model'
+
     async def test_override_with_spec_model_settings(self):
-        """Override with spec providing model_settings."""
+        """Override with spec providing model_settings; an explicit `model_settings=` wins over the spec's."""
 
         def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
             max_tokens = info.model_settings.get('max_tokens') if info.model_settings else None
@@ -3051,8 +4328,12 @@ class TestOverrideWithSpecAdditional:
             result = await agent.run('hello')
         assert 'max_tokens=42' in result.output
 
+        with agent.override(spec={'model_settings': {'max_tokens': 42}}, model_settings={'max_tokens': 7}):
+            result = await agent.run('hello')
+        assert 'max_tokens=7' in result.output
+
     async def test_override_with_spec_metadata(self):
-        """Override with spec providing metadata."""
+        """Override with spec providing metadata; an explicit `metadata=` wins over the spec's."""
 
         def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
             return make_text_response('ok')
@@ -3062,6 +4343,10 @@ class TestOverrideWithSpecAdditional:
         with agent.override(spec={'metadata': {'env': 'test'}}):
             result = await agent.run('hello')
         assert result.metadata == {'env': 'test'}
+
+        with agent.override(spec={'metadata': {'env': 'test'}}, metadata={'env': 'explicit'}):
+            result = await agent.run('hello')
+        assert result.metadata == {'env': 'explicit'}
 
 
 # --- Capability construction tests ---
@@ -3348,6 +4633,31 @@ def test_web_fetch_local_true_silent():
         warnings.simplefilter('error', PydanticAIDeprecationWarning)
         cap = WebFetch(local=True)
     assert cap.local is not None and cap.local is not False
+
+
+async def test_capability_web_fetch_local_excludes_script_and_style():
+    pytest.importorskip('markdownify', reason='web-fetch extra not installed')
+    response = httpx2.Response(
+        200,
+        text='<script>window.x = 1;</script><style>.a{color:red}</style><p>Text</p>',
+        headers={'content-type': 'text/html'},
+        request=httpx2.Request('GET', 'https://example.com'),
+    )
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            assert [tool.name for tool in info.function_tools] == ['web_fetch']
+            return ModelResponse([ToolCallPart('web_fetch', {'url': 'https://example.com'})])
+        return ModelResponse([TextPart('done')])
+
+    agent = Agent(FunctionModel(model_fn), capabilities=[WebFetch(native=False, local=True)])
+    with patch('pydantic_ai.common_tools.web_fetch.safe_download', new_callable=AsyncMock) as mock_download:
+        mock_download.return_value = response
+        result = await agent.run('Fetch the page')
+
+    tool_returns = list(iter_message_parts(result.all_messages(), ModelRequest, ToolReturnPart))
+    assert len(tool_returns) == 1
+    assert tool_returns[0].content == {'url': 'https://example.com', 'title': '', 'content': 'Text'}
 
 
 def test_mcp_local_true_silent_with_explicit_native():

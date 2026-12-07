@@ -38,7 +38,7 @@ import random
 from pydantic_ai import Agent, RunContext
 
 agent = Agent(
-    'google:gemini-3-flash-preview',  # (1)!
+    '{{ google:medium }}',  # (1)!
     deps_type=str,  # (2)!
     instructions=(
         "You're a dice game, you should roll the die and see if the number "
@@ -99,8 +99,9 @@ print(dice_result.all_messages())
                 tool_name='roll_dice', args={}, tool_call_id='pyd_ai_tool_call_id'
             )
         ],
-        usage=RequestUsage(cost=Decimal('0.000033'), input_tokens=54, output_tokens=2),
-        model_name='gemini-3-flash-preview',
+        usage=RequestUsage(cost=Decimal('0.000096'), input_tokens=54, output_tokens=2),
+        model_name='{{ google:medium.name }}',
+        model_id='{{ google:medium }}',
         timestamp=datetime.datetime(...),
         run_id='...',
         conversation_id='...',
@@ -125,8 +126,9 @@ print(dice_result.all_messages())
                 tool_name='get_player_name', args={}, tool_call_id='pyd_ai_tool_call_id'
             )
         ],
-        usage=RequestUsage(cost=Decimal('0.0000395'), input_tokens=55, output_tokens=4),
-        model_name='gemini-3-flash-preview',
+        usage=RequestUsage(cost=Decimal('0.0001125'), input_tokens=55, output_tokens=4),
+        model_name='{{ google:medium.name }}',
+        model_id='{{ google:medium }}',
         timestamp=datetime.datetime(...),
         run_id='...',
         conversation_id='...',
@@ -151,8 +153,9 @@ print(dice_result.all_messages())
                 content="Congratulations Anne, you guessed correctly! You're a winner!"
             )
         ],
-        usage=RequestUsage(cost=Decimal('0.000064'), input_tokens=56, output_tokens=12),
-        model_name='gemini-3-flash-preview',
+        usage=RequestUsage(cost=Decimal('0.000174'), input_tokens=56, output_tokens=12),
+        model_name='{{ google:medium.name }}',
+        model_id='{{ google:medium }}',
         timestamp=datetime.datetime(...),
         run_id='...',
         conversation_id='...',
@@ -224,13 +227,13 @@ def get_player_name(ctx: RunContext[str]) -> str:
 
 
 agent_a = Agent(
-    'google:gemini-3-flash-preview',
+    '{{ google:medium }}',
     deps_type=str,
     tools=[roll_dice, get_player_name],  # (1)!
     instructions=instructions,
 )
 agent_b = Agent(
-    'google:gemini-3-flash-preview',
+    '{{ google:medium }}',
     deps_type=str,
     tools=[  # (2)!
         Tool(roll_dice, takes_ctx=False),
@@ -265,10 +268,15 @@ Even better, Pydantic AI extracts the docstring from functions and (thanks to [g
 
 [Griffe supports](https://mkdocstrings.github.io/griffe/reference/docstrings/#docstrings) extracting parameter descriptions from `google`, `numpy`, and `sphinx` style docstrings. Pydantic AI will infer the format to use based on the docstring, but you can explicitly set it using [`docstring_format`][pydantic_ai.tools.DocstringFormat]. You can also enforce parameter requirements by setting `require_parameter_descriptions=True`. This will raise a [`UserError`][pydantic_ai.exceptions.UserError] if a parameter description is missing.
 
-Three parts of the docstring reach the model: the leading description, the parameter descriptions, and the
-first entry of the returns section. Other sections Griffe can parse, such as `Raises`, `Examples`, `Notes`,
-`Warnings` and `Yields`, are dropped, so anything the model needs to act on belongs in the
-leading description, a parameter description, or the first returns entry.
+Four parts of the docstring reach the model: the description text, the parameter descriptions (including
+those under `Keyword Args` or `Other Parameters`), the first entry of the returns section, and recognized
+admonition sections, such as `Warning:`, `Warnings:`, `Note:` and `Important:`, header included.
+Other sections Griffe can parse, such as `Raises`, `Examples`, `Yields` and `Warns` (which lists the warning
+classes a function emits, unlike a `Warnings:` admonition), are dropped, so anything the model needs to act on
+belongs in the description text, a parameter description, the first returns entry, or an admonition section.
+When a function has a return annotation, the whole text of a Google-style `Returns:` section, including any
+`type:` prefix, is the return description and no separate return type is sent; without one, text before the
+first colon is treated as the return type.
 
 To demonstrate a tool's schema, here we use [`FunctionModel`][pydantic_ai.models.function.FunctionModel] to print the schema a model would receive:
 
@@ -375,6 +383,10 @@ print(test_model.last_model_request_parameters.function_tools)
 
 _(This example is complete, it can be run "as is")_
 
+A model whose [profile](models/overview.md#models-and-providers) inlines `$defs`, for example with [`InlineDefsJsonSchemaTransformer`][pydantic_ai.profiles.InlineDefsJsonSchemaTransformer], receives a copy of each referenced definition wherever it is referenced. Pydantic AI allows up to 250,000 JSON values in those copies per tool or output schema, counting each object, array, string, number, boolean and null once. Past that, it raises a [`UserError`][pydantic_ai.exceptions.UserError] before sending the request, with a message such as `The JSON schema of tool 'search' is too large` that names the limit. To fix this, refer to large definitions from fewer places, leave the tool out of requests with [`prepare_tools`](tools-advanced.md#prepare-tools) or a [`FilteredToolset`][pydantic_ai.toolsets.FilteredToolset], or use a model that keeps `$ref`s.
+
+A `$ref` under `not`, `if`/`then`/`else` or a similar keyword is copied too. When writing those out would take the schema past the limit, no error is raised and none of them is written out: each such `$ref` is left as written, pointing at a definition the schema sent no longer contains.
+
 ### Docstrings {#docstrings}
 
 A docstring written under a parameter, a field, or an enum member is the natural place to say what it means,
@@ -417,7 +429,7 @@ docstring written under each member as that option's description. Such an enum r
 values instead of a plain `enum` list:
 
 ```python {title="enum_options.py"}
-from enum import Enum
+from enum import StrEnum
 
 from pydantic_ai import (
     Agent,
@@ -429,7 +441,7 @@ from pydantic_ai import (
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 
 
-class Urgency(UseEnumMemberDocstrings, str, Enum):
+class Urgency(UseEnumMemberDocstrings, StrEnum):
     """How urgent the ticket is."""
 
     low = 'low'
@@ -485,6 +497,12 @@ Members without a docstring keep a bare `const`, and a docstring under an alias 
 `high = 'high'`) describes the option it was written for. A `Literal` has nowhere to write a docstring, so it is
 unaffected.
 
+The docstrings are read from the enum's source, including the cell of a Jupyter or IPython notebook it was
+defined in. An opted-in enum with no source to read, such as one built by calling an opted-in enum class
+(`Priority('Urgency', {...})`) or one in a module installed as bytecode only, without its `.py` file, is sent as
+its plain list of values, with an [`EnumDocstringsUnavailableWarning`][pydantic_ai.exceptions.EnumDocstringsUnavailableWarning].
+Install the module's `.py` source, or describe such options with [`Choices()`][pydantic_ai.output.Choices] instead.
+
 Wherever Pydantic AI describes an opted-in enum to a model — a tool parameter, an [output type](output.md), or a
 field of a model of your own — the descriptions come along.
 
@@ -502,6 +520,54 @@ mapping built where you build it and emits exactly this `anyOf`-of-`const`s sche
     - Any errors that occurred
 
     This visibility helps you understand why an agent made specific decisions and identify issues in tool implementations.
+
+## Behavior Annotations {#behavior-annotations}
+
+You can declare what a tool _does to the world_ using [`ToolAnnotations`][pydantic_ai.tools.ToolAnnotations],
+a small set of behavior hints mirroring the [MCP `ToolAnnotations`](https://modelcontextprotocol.io/specification/2025-11-25/server/tools#tool) vocabulary, plus `long_running`:
+
+- `read_only`: the tool does not modify its environment.
+- `destructive`: the tool may perform destructive updates (only meaningful when not `read_only`).
+- `idempotent`: calling the tool repeatedly with the same arguments has no additional effect (only meaningful when not `read_only`).
+- `open_world`: the tool interacts with an "open world" of external entities (e.g. a web search), rather than a closed domain (e.g. a memory store).
+- `long_running`: the tool typically takes seconds or more to complete. MCP has no equivalent, so tools from an MCP server never set it.
+
+```python {title="tool_annotations.py"}
+from pydantic_ai import Agent, ToolAnnotations
+
+agent = Agent('{{ openai:medium }}')
+
+
+@agent.tool_plain(annotations=ToolAnnotations(read_only=True, open_world=True))
+def search_docs(query: str) -> str:
+    """Search the documentation."""
+    return f'results for {query}'
+```
+
+Each hint defaults to `None`, meaning "unknown/unspecified", which is distinct from an explicit `False`.
+The same `annotations` argument is available on [`Tool`][pydantic_ai.tools.Tool]. Tools loaded from an
+[MCP server](mcp/client.md) automatically carry any annotations the server declares.
+
+Annotations are facts you state about a tool, and they're never sent to the model. A capability may act on an
+annotation you set, since you set it on purpose. One you leave unset (`None`) means nothing and never changes
+anything. A capability that acts on an annotation says so in its docs: Pydantic AI Harness's
+[`BackgroundTools`](harness/background-tools.md#long-running-tools) runs a `long_running` tool in the background by
+default. How a tool runs is also set by separate fields on the tool:
+
+- `durable` decides whether a [durable execution](durable_execution/overview.md#running-a-tool-outside-the-durable-unit) engine runs the tool in a durable unit. Annotations don't change it: a `long_running` or `read_only` tool keeps the engine's default placement unless you set `durable` yourself.
+- `sequential` makes the tool a [barrier](tools-advanced.md#parallel-tool-calls-concurrency) that runs alone.
+- `timeout` limits how long a [single call](tools-advanced.md#tool-timeout) may take.
+- `defer_loading` hides the tool until it's discovered via [tool search](tools-advanced.md#tool-search).
+- `ui_visibility` sets what a [UI adapter](ui/overview.md#tool-visibility) sends the client.
+
+Annotations exist so that [capabilities](capabilities/overview.md) and other consumers can reason about tool
+behavior — for example, a permission policy building a read-only safelist, or a checkpointing capability tracking
+which tools mutate state — **without** pattern-matching tool names. When authoring such a capability, prefer reading
+[`ToolDefinition.annotations`][pydantic_ai.tools.ToolDefinition.annotations] over matching on tool names.
+
+!!! warning "MCP annotations are hints from the server"
+    Annotations on tools from an [MCP server](mcp/client.md) are whatever that server declares. Trust them only
+    for servers you trust, and don't base security decisions on annotations from servers you don't.
 
 ## Injecting Follow-up Messages from a Tool
 

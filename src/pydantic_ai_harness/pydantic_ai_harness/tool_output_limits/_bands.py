@@ -7,7 +7,7 @@ match (largest threshold that fits), passing through anything below the smallest
 Every action carries an optional `then` fallback, applied when the action cannot run --
 `Spill` whose store errors, `Truncate`/`Summarize` on a binary payload, a `Summarize`
 whose model call raises. `Spill(then=Truncate())` is the default: lossless when the store
-works, a bounded truncation otherwise, never a silent drop.
+accepts the write, otherwise truncated to `max_chars`.
 """
 
 from __future__ import annotations
@@ -19,7 +19,7 @@ from typing import TYPE_CHECKING
 from pydantic_ai_harness.tool_output_limits._payload import TruncationStrategy
 
 if TYPE_CHECKING:
-    from pydantic_ai.models import Model
+    from pydantic_ai.models import KnownModelName, Model
 
 _DEFAULT_TRUNCATE_CHARS = 4_000
 _DEFAULT_PREVIEW_CHARS = 1_000
@@ -85,7 +85,7 @@ class Summarize:
     failed call.
     """
 
-    model: str | Model | None = None
+    model: Model | KnownModelName | str | None = None
     summarize: SummarizeFunc | None = None
     then: Action | None = None
 
