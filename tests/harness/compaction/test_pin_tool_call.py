@@ -1039,3 +1039,32 @@ class TestPinToolCall:
         )
         assert _all_calls(restored_nj) == [non_json_call_a, non_json_call_b]
         assert _all_returns(restored_nj) == [non_json_ret_a, non_json_ret_b]
+
+        # Unserializable (circular) metadata and same-type opaque values that differ share a bucket.
+        loop: dict[str, object] = {}
+        loop['self'] = loop
+        loop_call, loop_ret = pin_tool_call(
+            ToolCallPart('fn', {}, tool_call_id='nj3', metadata={'loop': loop}),
+            ToolReturnPart('fn', 'v3', tool_call_id='nj3', metadata={'loop': loop}),
+        )
+        loop_orig: list[ModelMessage] = [
+            ModelResponse(parts=[loop_call], timestamp=_T1),
+            ModelRequest(parts=[loop_ret]),
+            *non_json_orig[2:],
+        ]
+        restored_loop = reinject_pinned(loop_orig, loop_orig[2:])
+        assert _all_calls(restored_loop) == [loop_call, non_json_call_b]
+        same_key_a, same_key_b = (
+            replace(non_json_call_a, tool_call_id='nj', args={}),
+            replace(non_json_call_b, tool_call_id='nj', args={}),
+        )
+        same_ret_a, same_ret_b = (
+            replace(ret, tool_call_id='nj', content='v', timestamp=_T1) for ret in (non_json_ret_a, non_json_ret_b)
+        )
+        same_orig: list[ModelMessage] = [
+            ModelResponse(parts=[same_key_a], timestamp=_T1),
+            ModelRequest(parts=[same_ret_a]),
+            ModelResponse(parts=[same_key_b], timestamp=_T2),
+            ModelRequest(parts=[same_ret_b]),
+        ]
+        assert _all_calls(reinject_pinned(same_orig, same_orig[2:])) == [same_key_a, same_key_b]
