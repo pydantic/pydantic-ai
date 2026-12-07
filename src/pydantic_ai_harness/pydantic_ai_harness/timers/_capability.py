@@ -89,6 +89,7 @@ class Timers(AbstractCapability[AgentDepsT]):
     id: str | None = 'timers'
 
     _binding: TimerRunBinding | None = field(default=None, init=False, repr=False, compare=False)
+    _registry: TimerRegistry | None = field(default=None, init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if self.max_timers < 1:
@@ -142,20 +143,22 @@ class Timers(AbstractCapability[AgentDepsT]):
             else:
                 registry = TimerRegistry(clock=self.clock, sleep=self.sleep)
                 await stack.enter_async_context(registry.opened())
-            binding = stack.enter_context(
-                bind_timer_run(
-                    registry,
-                    conversation_id=self.conversation_id,
-                    # A side turn's transcript is discarded, so wake-ups stay pending for the next regular turn.
-                    enqueue=lambda part, priority: None if ctx.ephemeral else _enqueue_while_open(ctx, part, priority),
-                    dequeue=ctx.dequeue,
+            # A side turn's transcript is discarded, so it doesn't receive wake-ups: they stay for the next regular turn.
+            if not ctx.ephemeral:
+                self._binding = stack.enter_context(
+                    bind_timer_run(
+                        registry,
+                        conversation_id=self.conversation_id,
+                        enqueue=lambda part, priority: _enqueue_while_open(ctx, part, priority),
+                        dequeue=ctx.dequeue,
+                    )
                 )
-            )
-            self._binding = binding
+            self._registry = registry
             try:
                 return await handler()
             finally:
                 self._binding = None
+                self._registry = None
 
     async def after_node_run(
         self,
@@ -167,7 +170,7 @@ class Timers(AbstractCapability[AgentDepsT]):
         from pydantic_graph import End
 
         binding = self._binding
-        if binding is None or not self._should_keep_run_alive or ctx.ephemeral:
+        if binding is None or not self._should_keep_run_alive:
             return result
         while (
             isinstance(result, End)
@@ -184,9 +187,9 @@ class Timers(AbstractCapability[AgentDepsT]):
             self._binding.acknowledge(event.enqueue_id)
 
     def _require_registry(self) -> TimerRegistry:
-        if self._binding is None:
+        if self._registry is None:
             raise UserError('Timer tools require an active run wrapped by `Timers`.')
-        return self._binding.registry
+        return self._registry
 
 
 class _TimersToolset(FunctionToolset[AgentDepsT]):
