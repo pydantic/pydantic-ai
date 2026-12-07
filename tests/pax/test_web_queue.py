@@ -369,11 +369,11 @@ async def test_compaction_runs_ahead_of_queued_prompts(tmp_path: Path) -> None:
         live.feed('enter')
         compact_again = next(entry for entry in live.queued_prompts() if entry.text == '/compact again')
         shell.edit_queued(compact_again.id, '/model')
-        assert live.queued_messages[-3:] == ('second', '/help', '/model'), 'no longer ahead, so last'
+        assert live.queued_messages[-3:] == ('second', '/model', '/help'), 'after earlier prompts, not commands'
         shell.bind(None)
-    compact = next(entry for entry in shell.live_session.queue if entry.text == '/compact')
-    shell.edit_queued(compact.id, '/help')
-    assert [entry.text for entry in shell.live_session.queue][-2:] == ['/model', '/help']
+    compact = next(entry for entry in shell.live_session.queue if entry.text == '/compact keep the tests')
+    shell.edit_queued(compact.id, 'private')
+    assert [entry.text for entry in shell.live_session.queue][-4:] == ['second', 'private', '/model', '/help']
 
 
 def test_a_live_session_without_a_prompt_queues_nothing() -> None:

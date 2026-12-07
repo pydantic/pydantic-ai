@@ -35,7 +35,14 @@ from pydantic_ai_pax.ui.prompt.prompt_buffer import PromptBuffer
 from pydantic_ai_pax.ui.prompt.prompt_completion import CompletionWorker
 from pydantic_ai_pax.ui.prompt.prompt_keys import PromptKeys, ctrl_enter_steers
 from pydantic_ai_pax.ui.prompt.prompt_questions import PromptQuestions
-from pydantic_ai_pax.ui.prompt.prompt_queue import PromptWakeup, QueuedPrompt, can_steer, input_kind, queue_index
+from pydantic_ai_pax.ui.prompt.prompt_queue import (
+    PromptWakeup,
+    QueuedPrompt,
+    can_steer,
+    input_kind,
+    queue_index,
+    requeue_index,
+)
 from pydantic_ai_pax.ui.prompt.prompt_resize import resize_notifications
 from pydantic_ai_pax.ui.prompt.prompt_selection import LINK_END, LINK_START, hyperlink
 from pydantic_ai_pax.ui.prompt.prompt_surface import TRANSCRIPT_KEYS, PromptSurface
@@ -246,15 +253,14 @@ class LivePrompt:
             self._submitted.clear()
         self._editing = entry
 
-    def _put_back(self, entry: QueuedPrompt) -> None:
-        """Return the prompt taken out to edit to its place in the queue, after any `/compact` queued meanwhile."""
-        index, queue = self._return_index(), self._submissions
-        if input_kind(entry.text) == 'prompt':
-            while (
-                index < len(queue)
-                and isinstance(item := queue[index], QueuedPrompt)
-                and self.commands.runs_ahead(item.text)
-            ):
+    def _put_back(self, entry: QueuedPrompt, *, was: str | None = None) -> None:
+        """Return the prompt taken out to edit, and maybe rewritten from `was`, to its place in the queue."""
+        index, queue, ahead = self._return_index(), self._submissions, self.commands.runs_ahead
+        if was is not None and ahead(was) != ahead(entry.text):
+            index = requeue_index(queue, index, entry, runs_ahead=ahead)
+        elif input_kind(entry.text) == 'prompt':
+            # After any `/compact` queued while it was out.
+            while index < len(queue) and isinstance(item := queue[index], QueuedPrompt) and ahead(item.text):
                 index += 1
         queue.insert(index, entry)
         self._editing = None
@@ -304,18 +310,15 @@ class LivePrompt:
 
     def rewrite(self, entry: QueuedPrompt, text: str) -> None:
         """Replace a queued prompt's text, as Enter on a recalled one does, keeping its place unless it now runs ahead or no longer does."""
-        requeue = entry is not self._editing and self._requeues(entry, text)
-        entry.text = text
-        if requeue:
-            self._discard(entry)
-            self._enqueue(entry)
-        else:
-            self.queue_changed()
-            self.paint()
-
-    def _requeues(self, entry: QueuedPrompt, text: str) -> bool:
-        """Whether rewriting `entry` to `text` changes whether it runs ahead, so it queues anew rather than in place."""
-        return self.commands.runs_ahead(entry.text) != self.commands.runs_ahead(text)
+        was, entry.text = entry.text, text
+        if entry is not self._editing and self.commands.runs_ahead(was) != self.commands.runs_ahead(text):
+            index = self._submissions.index(entry)
+            del self._submissions[index]
+            self._submissions.insert(
+                requeue_index(self._submissions, index, entry, runs_ahead=self.commands.runs_ahead), entry
+            )
+        self.queue_changed()
+        self.paint()
 
     def discard(self, entry: QueuedPrompt) -> None:
         """Drop a queued prompt, as clearing a recalled one before Enter does.
@@ -932,13 +935,9 @@ class LivePrompt:
                 self.queue_changed()
             return 'run now'
         if target is not None:
-            requeue = self._requeues(target, command)
-            target.text, target.recorded = command, recorded
-            if requeue:
-                self._enqueue(target)
-            else:
-                self._put_back(target)
-                self.queue_changed()
+            was, target.text, target.recorded = target.text, command, recorded
+            self._put_back(target, was=was)
+            self.queue_changed()
             return 'edited queued'
         route = 'queued' if self.interrupts.active else 'submitted'
         self._enqueue(QueuedPrompt(command, recorded=recorded))

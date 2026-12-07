@@ -1,14 +1,17 @@
 """Input queued for a session's next turn: one entry per prompt or `/command`, each editable until it is read."""
 
 import asyncio
+import itertools
 from collections import deque
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
-from typing import Literal
+from typing import Literal, TypeGuard
 from uuid import uuid4
 
 from pydantic_ai_pax.cli.shell_passthrough import shell_command
 from pydantic_ai_pax.commands import is_command_input
+
+_entered = itertools.count()
 
 NOT_QUEUED = 'That message is no longer queued: it was sent or removed.'
 
@@ -40,6 +43,8 @@ class QueuedPrompt:
     recorded: str = ''
     """The raw draft `accept` saved to history for this prompt, before command expansion."""
     id: str = field(default_factory=lambda: uuid4().hex)
+    order: int = field(default_factory=lambda: next(_entered))
+    """When it was entered, which places a rewritten command that no longer runs ahead among the prompts."""
 
 
 def find_queued(entries: list[QueuedPrompt], input_id: str) -> QueuedPrompt:
@@ -55,9 +60,28 @@ def queue_index(entries: Sequence[object], *, text: str, runs_ahead: Callable[[s
     index = len(entries)
     if runs_ahead(text):
         for item in reversed(entries):
-            if not isinstance(item, QueuedPrompt) or input_kind(item.text) != 'prompt':
+            if not _is_prompt(item):
                 break
             index -= 1
+    return index
+
+
+def _is_prompt(item: object) -> TypeGuard[QueuedPrompt]:
+    return isinstance(item, QueuedPrompt) and input_kind(item.text) == 'prompt'
+
+
+def requeue_index(
+    entries: Sequence[object], index: int, entry: QueuedPrompt, *, runs_ahead: Callable[[str], bool]
+) -> int:
+    """Where `entry`, taken from `index` and rewritten so it now runs ahead or no longer does, goes back.
+
+    It stays between the same commands: ahead of the prompts before it, or after those that follow it but were
+    entered first.
+    """
+    if runs_ahead(entry.text):
+        return queue_index(list(entries)[:index], text=entry.text, runs_ahead=runs_ahead)
+    while index < len(entries) and _is_prompt(item := entries[index]) and item.order < entry.order:
+        index += 1
     return index
 
 
@@ -81,6 +105,14 @@ class PromptInbox:
     def put(self, entry: QueuedPrompt, *, runs_ahead: Callable[[str], bool] = lambda _: False) -> None:
         self._entries.insert(queue_index(self._entries, text=entry.text, runs_ahead=runs_ahead), entry)
         self._ready.set()
+
+    def rewrite(self, entry: QueuedPrompt, text: str, *, runs_ahead: Callable[[str], bool]) -> None:
+        """Replace `entry`'s text, moving it as `requeue_index` says if that changes whether it runs ahead."""
+        was, entry.text = entry.text, text
+        if runs_ahead(was) != runs_ahead(text):
+            index = self._entries.index(entry)
+            del self._entries[index]
+            self._entries.insert(requeue_index(self._entries, index, entry, runs_ahead=runs_ahead), entry)
 
     def remove(self, entry: QueuedPrompt) -> None:
         self._entries.remove(entry)

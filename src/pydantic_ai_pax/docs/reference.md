@@ -1542,7 +1542,8 @@ slash commands labeled `Command:`; in next-checkpoint mode they read
 execution order and disappear as each submission starts. A queued `/compact` or
 `/auto-compact` goes ahead of the prompts queued since the last command, so they
 run on the compacted context, but stays behind earlier commands. An edit that turns a
-queued entry into one of these, or one of these into something else, queues it anew. Long or multiline messages
+queued entry into one of these, or one of these into something else, moves it only among the
+prompts between the same two commands. Long or multiline messages
 have a single-line preview; large queues show a `+N more queued` summary to leave
 room for the editor. The original message text is unchanged. The footer also shows
 the number waiting when the `queued` footer field is visible, excluding the entry held for editing. Press F4 for visible
