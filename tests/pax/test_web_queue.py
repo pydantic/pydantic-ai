@@ -360,6 +360,10 @@ async def test_compaction_runs_ahead_of_queued_prompts(tmp_path: Path) -> None:
         shell.send_input('/compact again')
         live.stop_editing()
         assert live.queued_messages[-3:] == ('/compact again', 'second', 'third'), 'a held prompt returns after it'
+        live.edit_queue_entry(live.queued_prompts()[-1])
+        live.buffer.replace('/compact now')
+        live.feed('enter')
+        assert live.queued_messages[-3:] == ('/compact again', '/compact now', 'second'), 'as if entered anew'
         shell.bind(None)
 
 

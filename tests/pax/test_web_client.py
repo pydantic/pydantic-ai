@@ -278,10 +278,10 @@ async def test_a_command_that_starts_ahead_of_an_earlier_prompt(monkeypatch: pyt
     await view.send('/compact')
     view.apply(TurnEnded(outcome='completed'))
     view.apply(PluginsChanged())
-    assert await view.wait(timeout=0.01) == 'timeout', "the prompt's turn has not started"
+    assert await view.wait(timeout=0) == 'timeout', "the prompt's turn has not started"
     view.apply(TurnStarted(item=None))
     view.apply(TurnEnded(outcome='completed'))
-    assert await view.wait(timeout=1) == 'idle'
+    assert await view.wait(timeout=0) == 'idle'
 
 
 async def test_messages_without_a_snapshot_or_a_prompt() -> None:

@@ -50,7 +50,7 @@ def find_queued(entries: list[QueuedPrompt], input_id: str) -> QueuedPrompt:
     return found
 
 
-def queue_index(entries: Sequence[object], text: str, runs_ahead: Callable[[str], bool]) -> int:
+def queue_index(entries: Sequence[object], *, text: str, runs_ahead: Callable[[str], bool]) -> int:
     """Where `text` joins the queue: the end, or, if it runs ahead, before the prompts queued since the last command or shell line."""
     index = len(entries)
     if runs_ahead(text):
@@ -78,8 +78,8 @@ class PromptInbox:
         """What waits, oldest first."""
         return list(self._entries)
 
-    def put(self, entry: QueuedPrompt, runs_ahead: Callable[[str], bool] = lambda _: False) -> None:
-        self._entries.insert(queue_index(self._entries, entry.text, runs_ahead), entry)
+    def put(self, entry: QueuedPrompt, *, runs_ahead: Callable[[str], bool] = lambda _: False) -> None:
+        self._entries.insert(queue_index(self._entries, text=entry.text, runs_ahead=runs_ahead), entry)
         self._ready.set()
 
     def remove(self, entry: QueuedPrompt) -> None:

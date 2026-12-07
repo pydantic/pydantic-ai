@@ -247,14 +247,12 @@ class LivePrompt:
         self._editing = entry
 
     def _put_back(self, entry: QueuedPrompt) -> None:
-        """Return the prompt taken out to edit to its place in the queue, after any `/compact` queued meanwhile."""
-        index, queue = self._return_index(), self._submissions
-        if input_kind(entry.text) == 'prompt':
-            while (
-                index < len(queue)
-                and isinstance(item := queue[index], QueuedPrompt)
-                and self.commands.runs_ahead(item.text)
-            ):
+        """Return the prompt taken out to edit to its place, keeping the `ahead` order as if it were entered anew."""
+        index, queue, ahead = self._return_index(), self._submissions, self.commands.runs_ahead
+        if ahead(entry.text):
+            index = queue_index(list(queue)[:index], text=entry.text, runs_ahead=ahead)
+        elif input_kind(entry.text) == 'prompt':
+            while index < len(queue) and isinstance(item := queue[index], QueuedPrompt) and ahead(item.text):
                 index += 1
         queue.insert(index, entry)
         self._editing = None
@@ -324,7 +322,9 @@ class LivePrompt:
         if not isinstance(value, QueuedPrompt):
             self._submissions.append(value)
         else:
-            self._submissions.insert(queue_index(self._submissions, value.text, self.commands.runs_ahead), value)
+            self._submissions.insert(
+                queue_index(self._submissions, text=value.text, runs_ahead=self.commands.runs_ahead), value
+            )
             self.queue_changed()
         self._submitted.set()
         self.paint()
