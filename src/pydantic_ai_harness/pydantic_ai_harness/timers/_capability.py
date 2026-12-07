@@ -6,6 +6,7 @@ import math
 import time
 from collections.abc import Awaitable, Callable, Coroutine, Sequence
 from dataclasses import KW_ONLY, dataclass, field, replace
+from functools import partial
 from typing import TYPE_CHECKING, Any, Self
 
 import anyio
@@ -13,7 +14,6 @@ import anyio
 from pydantic_ai._enqueue import PendingMessagePriority
 from pydantic_ai.capabilities import AbstractCapability, AgentNode, NodeResult, WrapRunHandler, on_event
 from pydantic_ai.exceptions import ModelRetry, UserError
-from pydantic_ai.in_flight import InFlightWork
 from pydantic_ai.messages import EnqueuedMessagesEvent
 from pydantic_ai.output import PendingModelResponse
 from pydantic_ai.tools import AgentDepsT, DeferredToolRequests, RunContext
@@ -92,8 +92,8 @@ class Timers(AbstractCapability[AgentDepsT]):
     id: str | None = 'timers'
 
     _binding: TimerRunBinding | None = field(default=None, init=False, repr=False, compare=False)
-    _works: dict[str, InFlightWork[None]] = field(
-        default_factory=dict[str, InFlightWork[None]], init=False, repr=False, compare=False
+    _unsubscribes: list[Callable[[], None]] = field(
+        default_factory=list[Callable[[], None]], init=False, repr=False, compare=False
     )
 
     def __post_init__(self) -> None:
@@ -148,16 +148,11 @@ class Timers(AbstractCapability[AgentDepsT]):
 
             start = start_local
 
-        def settle(timer_id: str) -> None:
-            if (work := self._works.pop(timer_id, None)) is not None:
-                ctx.in_flight.settle(work)
-
         with bind_timer_run(
             registry,
             conversation_id=self.conversation_id,
             enqueue=lambda part, priority: _enqueue_while_open(ctx, part, priority),
             dequeue=ctx.dequeue,
-            settle=settle,
             start=start,
         ) as binding:
             self._binding = binding
@@ -167,7 +162,9 @@ class Timers(AbstractCapability[AgentDepsT]):
                 return await handler()
             finally:
                 self._binding = None
-                self._works.clear()
+                for unsubscribe in self._unsubscribes:
+                    unsubscribe()
+                self._unsubscribes.clear()
 
     async def after_node_run(
         self,
@@ -191,11 +188,18 @@ class Timers(AbstractCapability[AgentDepsT]):
             self._binding.acknowledge(event.enqueue_id)
 
     def _track(self, ctx: RunContext[AgentDepsT], record: ScheduledTimer) -> None:
-        """Register a timer of an external registry as the run's in-flight work; run-local timers are started there."""
-        if self.registry is not None:
-            self._works[record.id] = ctx.in_flight.register(
-                kind=_KIND, name=_work_name(record), id=record.id, on_end='drain' if self.keep_run_alive else 'detach'
-            )
+        """Register a timer of an external registry as the run's in-flight work; run-local timers are started there.
+
+        Detached work is settled when its timer finishes, even after the run has ended.
+        """
+        if self.registry is None:
+            return
+        assert self._binding is not None
+        on_end = 'drain' if self.keep_run_alive else 'detach'
+        work = ctx.in_flight.register(kind=_KIND, name=_work_name(record), id=record.id, on_end=on_end)
+        unsubscribe = self._binding.on_settled(record.id, partial(ctx.in_flight.settle, work))
+        if on_end == 'drain':
+            self._unsubscribes.append(unsubscribe)
 
     def _require_registry(self) -> TimerRegistry:
         if self._binding is None:

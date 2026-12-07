@@ -127,6 +127,7 @@ class TimerRunBinding:
 
     registry: TimerRegistry
     acknowledge: Callable[[str], None]
+    on_settled: Callable[[str, Callable[[], None]], Callable[[], None]]
 
 
 @dataclass
@@ -138,7 +139,7 @@ class _RunState:
     in_flight: dict[str, tuple[str | None, TimerFiredPart]] = field(
         default_factory=dict[str, tuple[str | None, TimerFiredPart]]
     )
-    settlers: list[Callable[[str], None]] = field(default_factory=list[Callable[[str], None]])
+    settlers: dict[str, list[Callable[[], None]]] = field(default_factory=dict[str, list[Callable[[], None]]])
 
     @contextmanager
     def receiving(
@@ -147,20 +148,17 @@ class _RunState:
         conversation_id: str | None,
         enqueue: _EnqueuePart,
         dequeue: Callable[[str], bool],
-        settle: Callable[[str], None],
         get_on_wakeup: Callable[[], Callable[[str | None], None] | None],
     ) -> Generator[None]:
         """Register an active run to receive fired wake-ups for `conversation_id`, draining any already queued."""
         receiver = _RunReceiver(enqueue=enqueue, dequeue=dequeue)
         self.receivers[conversation_id] = receiver
-        self.settlers.append(settle)
         queued = self.pending.pop(conversation_id, [])
         for part in queued:
             self.enqueue_or_pend(conversation_id, part, enqueue, priority='asap')
         try:
             yield
         finally:
-            self.settlers.remove(settle)
             # Guard against a later receiver replacing this one for the same conversation_id.
             if self.receivers.get(conversation_id) is receiver:  # pragma: no branch
                 del self.receivers[conversation_id]
@@ -233,10 +231,19 @@ class _RunState:
                 receiver.dequeue(enqueue_id)
         return bool(matching)
 
+    def on_settled(self, timer_id: str, callback: Callable[[], None]) -> Callable[[], None]:
+        """Call `callback` once the timer finishes, fired for the last time or cancelled; returns an unsubscribe."""
+        self.settlers.setdefault(timer_id, []).append(callback)
+
+        def unsubscribe() -> None:
+            if callback in (callbacks := self.settlers.get(timer_id, [])):
+                callbacks.remove(callback)
+
+        return unsubscribe
+
     def settle(self, timer_id: str) -> None:
-        """Tell every bound run that a timer has finished: fired for the last time or been cancelled."""
-        for settle in list(self.settlers):
-            settle(timer_id)
+        for callback in self.settlers.pop(timer_id, ()):
+            callback()
 
 
 class TimerRegistry:
@@ -424,12 +431,11 @@ def bind_timer_run(
     conversation_id: str | None,
     enqueue: _EnqueuePart,
     dequeue: Callable[[str], bool],
-    settle: Callable[[str], None],
     start: _StartTimer | None = None,
 ) -> Generator[TimerRunBinding]:
     """Attach an active run to `registry`; drains queued wake-ups as `'asap'` and live fires as `'when_idle'`.
 
-    `settle` is called with each timer's id once it finishes. With `start`, the run runs an unopened `registry`'s timers.
+    With `start`, the run runs an unopened `registry`'s timers.
     """
     state = registry._state  # pyright: ignore[reportPrivateUsage]
     if start is not None:
@@ -439,10 +445,9 @@ def bind_timer_run(
             conversation_id=conversation_id,
             enqueue=enqueue,
             dequeue=dequeue,
-            settle=settle,
             get_on_wakeup=lambda: registry.on_wakeup,
         ):
-            yield TimerRunBinding(registry=registry, acknowledge=state.acknowledge)
+            yield TimerRunBinding(registry=registry, acknowledge=state.acknowledge, on_settled=state.on_settled)
     finally:
         if start is not None:
             registry._start = None  # pyright: ignore[reportPrivateUsage]

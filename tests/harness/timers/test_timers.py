@@ -27,7 +27,7 @@ from pydantic_ai import (
 )
 from pydantic_ai.capabilities import Hooks
 from pydantic_ai.exceptions import UserError
-from pydantic_ai.in_flight import InFlightWorkEvent
+from pydantic_ai.in_flight import InFlightWork, InFlightWorkEvent
 from pydantic_ai.messages import AgentStreamEvent, ModelSource
 from pydantic_ai.models import CompletedStreamedResponse, ModelRequestParameters, StreamedResponse
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, FunctionModel
@@ -401,9 +401,15 @@ async def test_multi_turn_external_registry_wakes_between_turns() -> None:
                 )
             return ModelResponse(parts=[TextPart('Scheduled check.')])
 
+        timer_work: list[InFlightWork] = []
+
+        async def capture_work(ctx: RunContext[None], *, result: AgentRunResult[str]) -> AgentRunResult[str]:
+            timer_work.extend(ctx.in_flight.live(kind='timer'))
+            return result
+
         agent1 = Agent(
             _streaming_model(turn1),
-            capabilities=[Timers(registry=registry, conversation_id='conv-1')],
+            capabilities=[Timers(registry=registry, conversation_id='conv-1'), Hooks(after_run=capture_work)],
         )
         in_flight, handler = _in_flight_recorder()
         res1 = await agent1.run('Schedule check', event_stream_handler=handler)
@@ -415,8 +421,10 @@ async def test_multi_turn_external_registry_wakes_between_turns() -> None:
         assert len(registry.list_timers(all_conversations=True)) == 1
         assert not registry.waiting(conversation_id='conv-1')
 
+        assert [work.state for work in timer_work] == ['running']
         await clock.advance(60)
         assert woken == ['conv-1']
+        assert [work.state for work in timer_work] == ['succeeded']
         assert registry.waiting(conversation_id='conv-1')
 
         async def turn2(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -860,3 +868,32 @@ async def test_overlapping_run_settles_earlier_runs_timer_work() -> None:
             results.append((await second_agent.run('Second')).output)
 
     assert sorted(results) == ['Second woken.', 'Waiting.']
+
+
+async def test_pause_stops_waiting_for_external_timer() -> None:
+    clock = FakeClock()
+    registry = TimerRegistry(clock=clock, sleep=clock.sleep)
+    step = 0
+
+    async def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        nonlocal step
+        step += 1
+        if step == 1:
+            return ModelResponse(parts=[ToolCallPart('schedule_timer', {'prompt': 'Later', 'delay_seconds': 60})])
+        return ModelResponse(parts=[ToolCallPart('needs_approval', {})])
+
+    agent = Agent(
+        _streaming_model(respond),
+        output_type=[str, DeferredToolRequests],
+        capabilities=[Timers(registry=registry, keep_run_alive=True)],
+    )
+
+    @agent.tool_plain(requires_approval=True)
+    def needs_approval() -> str:
+        return 'ok'  # pragma: no cover
+
+    async with registry.opened():
+        result = await agent.run('Pause me')
+        assert isinstance(result.output, DeferredToolRequests)
+        assert registry.has_active()
+        assert registry.cancel_all() == 1
