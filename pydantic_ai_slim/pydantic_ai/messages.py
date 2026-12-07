@@ -3724,10 +3724,19 @@ class InstructionDeltaPart:
     def __get_pydantic_core_schema__(
         cls, source: Any, handler: pydantic.GetCoreSchemaHandler
     ) -> pydantic_core.core_schema.CoreSchema:
-        """Load a part stored with `authority` in place of `source` as the matching source, whichever way it's validated."""
-        return pydantic_core.core_schema.no_info_before_validator_function(
-            _translate_stored_instruction_delta, handler(source)
+        """Load a part stored with `authority` in place of `source` as the matching source, and dump `authority` too.
+
+        Whichever way it's validated, a stored `authority` is honored, and when both it and `source` are present the
+        lower of the two wins: a stored level only ever goes down. Every dump carries the derived `authority` beside
+        `source`, so a reader from before `source` existed keeps the right level.
+        """
+        schema = handler(source)
+        validator = pydantic_core.core_schema.no_info_wrap_validator_function(_validate_instruction_delta, schema)
+        # TODO(v3): stop emitting the legacy `authority` key
+        validator['serialization'] = pydantic_core.core_schema.wrap_serializer_function_ser_schema(
+            _serialize_instruction_delta, schema=schema
         )
+        return validator
 
     def __setstate__(self, state: dict[str, Any]) -> None:
         # A part pickled before `source` existed, as a durable engine's codec or a stored workflow input holds it, has
@@ -3797,6 +3806,27 @@ def _translate_stored_instruction_delta(part: Any) -> Any:
             }
         return stored
     return part
+
+
+def _validate_instruction_delta(value: Any, handler: pydantic.ValidatorFunctionWrapHandler) -> Any:
+    """Validate a stored `InstructionDeltaPart`, whose `authority` can stand in for `source` or only lower it."""
+    if not isinstance(value, Mapping) or 'authority' not in value:
+        return handler(value)
+    stored = dict(cast(Mapping[str, Any], value))
+    if 'source' not in stored:
+        return handler(_translate_stored_instruction_delta(stored))
+    legacy = stored.pop('authority')
+    part: Any = handler(stored)
+    if legacy == 'operator':
+        return part
+    # Validated as a source, so a level that isn't one is an error. The lower of the two levels wins.
+    without_source = {key: item for key, item in stored.items() if key != 'source'}
+    lowered: Any = handler(_translate_stored_instruction_delta({**without_source, 'authority': legacy}))
+    return lowered if _AUTHORITY_RANK[lowered.authority] < _AUTHORITY_RANK[part.authority] else part
+
+
+def _serialize_instruction_delta(part: InstructionDeltaPart, handler: pydantic.SerializerFunctionWrapHandler) -> Any:
+    return {**handler(part), 'authority': part.authority}
 
 
 def _instruction_text_hash(text: str) -> str:

@@ -416,6 +416,51 @@ def test_a_stored_authority_that_is_not_a_level_is_rejected_as_before():
 
 
 @pytest.mark.parametrize('authority', ['operator', 'user', 'none'])
+def test_a_dump_carries_the_derived_authority_for_an_older_reader(authority: Authority):
+    instruction_id = InstructionId(CapabilityInstructionSource('mcp'))
+    source = OperatorSource() if authority == 'operator' else CapabilitySource(capability_id='mcp', authority=authority)
+    part = InstructionDeltaPart(id=instruction_id, content='Note.', source=source)
+
+    for dumped in (
+        TypeAdapter(InstructionDeltaPart).dump_python(part),
+        TypeAdapter(InstructionDeltaPart).dump_python(part, mode='json'),
+        json.loads(TypeAdapter(ModelRequestPart).dump_json(part)),
+        ModelMessagesTypeAdapter.dump_python([ModelRequest(parts=[part])], mode='json')[0]['parts'][0],
+    ):
+        assert dumped['authority'] == authority and 'source' in dumped
+    assert TypeAdapter(ModelRequestPart).validate_json(TypeAdapter(ModelRequestPart).dump_json(part)) == part
+
+
+@pytest.mark.parametrize(
+    ('source', 'legacy', 'expected'),
+    [
+        ('operator', 'none', 'none'),
+        ('operator', 'user', 'user'),
+        ('user', 'none', 'none'),
+        ('none', 'user', 'none'),
+        ('none', 'operator', 'none'),
+        ('user', 'user', 'user'),
+    ],
+)
+def test_a_part_with_both_source_and_authority_loads_at_the_lower_level(
+    source: Authority, legacy: Authority, expected: Authority
+):
+    """A stored level only goes down: a doctored or mismatched pair is never raised."""
+    stored: dict[str, Any] = {
+        'part_kind': 'instruction-delta',
+        'id': 'capability:mcp',
+        'content': 'Note.',
+        'authority': legacy,
+        'source': {'source_kind': 'operator'}
+        if source == 'operator'
+        else {'source_kind': 'capability', 'capability_id': 'mcp', 'authority': source},
+    }
+
+    assert TypeAdapter(InstructionDeltaPart).validate_python(stored).authority == expected
+    assert TypeAdapter(ModelRequestPart).validate_json(json.dumps(stored)).authority == expected  # pyright: ignore[reportAttributeAccessIssue]
+
+
+@pytest.mark.parametrize('authority', ['operator', 'user', 'none'])
 def test_a_part_pickled_before_source_existed_loads_as_the_matching_source(authority: Authority):
     """A durable engine's codec pickles parts, so one a workflow stored before the upgrade has `authority`, not `source`."""
     instruction_id = InstructionId(CapabilityInstructionSource('mcp'))
