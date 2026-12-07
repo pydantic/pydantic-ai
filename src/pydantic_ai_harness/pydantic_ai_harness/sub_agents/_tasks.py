@@ -862,8 +862,7 @@ class DelegationTasks:
         worker.add_done_callback(lambda _: self._wake())
         self._workers[record.id] = worker
         worker.add_done_callback(lambda _: self._untrack(record.id, worker))
-        if in_flight is not None:
-            self._track(in_flight, record, detach=detach)
+        self._track(in_flight, record, detach=detach)
         if background:
             return self._receipt(record)
         waiter = asyncio.create_task(release.wait(), name=f'delegate-wait-{record.id}')
@@ -888,8 +887,10 @@ class DelegationTasks:
             with anyio.move_on_after(5, shield=True):
                 await asyncio.gather(waiter, return_exceptions=True)
 
-    def _track(self, in_flight: InFlightRegistry, record: DelegationTask, *, detach: bool) -> None:
-        """Track `record`'s worker in `in_flight`, unless the run that owns it has ended."""
+    def _track(self, in_flight: InFlightRegistry | None, record: DelegationTask, *, detach: bool) -> None:
+        """Track `record`'s worker in `in_flight`, if given, unless the run that owns it has ended."""
+        if in_flight is None:
+            return
         worker = self._workers[record.id]
 
         def cancel() -> None:

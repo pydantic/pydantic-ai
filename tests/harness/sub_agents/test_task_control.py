@@ -2218,7 +2218,7 @@ class TestInFlight:
             capabilities=[controlled(researcher(slow)), recorder],
         )
         parent.instrument = settings
-        with anyio.fail_after(WAIT):
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
             result = await parent.run('Go.')
         assert 'slow result' in task_texts(result.all_messages())[-1]
         [work] = recorder.works
@@ -2248,7 +2248,7 @@ class TestInFlight:
             scripted(call('delegate_task', agent_name='middle', task='Go.'), echo_last_return),
             capabilities=[SubAgents(agents=[SubAgent(middle)], task_control=TaskControl())],
         )
-        with anyio.fail_after(WAIT):
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
             result = await parent.run('Go.')
         assert result.output.endswith('(failed):\nRuntimeError: boom')
         [work] = recorder.works
@@ -2266,7 +2266,7 @@ class TestInFlight:
             ),
             capabilities=[controlled(researcher(asker)), recorder],
         )
-        with anyio.fail_after(WAIT):
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
             result = await parent.run('Go.')
         assert result.output == 'Done.'
         assert '<task_question' in task_texts(result.all_messages())[-1]
@@ -2282,7 +2282,7 @@ class TestInFlight:
             scripted(call('delegate_task', agent_name='researcher', task='Slow.', background=True), text('Waiting.')),
             capabilities=[controlled(researcher(slow)), recorder],
         )
-        with anyio.fail_after(WAIT):
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
             async with DelegationTasks().opened() as owner:
                 with owner.bind():
                     await parent.run('Go.', conversation_id='session')
