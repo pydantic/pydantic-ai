@@ -23,10 +23,20 @@ jobs:
       && github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    # Runs no pull request code and checks nothing out: it only calls the Actions API.
+    # Runs no pull request code and checks nothing out: it only calls the Actions and labels APIs.
     permissions:
       actions: write
+      # Adds `ci:full` when `douwebot` is added: the bot removes `douwebot` once it has reviewed, and every
+      # later push should keep the full tier.
+      pull-requests: write
     steps:
+      - name: Keep the full tier after `douwebot` is removed
+        if: github.event.label.name == 'douwebot'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        # A label added with `GITHUB_TOKEN` starts no workflow, so this does not run this job again.
+        run: gh api -X POST "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/labels" -f 'labels[]=ci:full' --silent
       - name: Rerun the latest CI run of the pull request head
         env:
           GH_TOKEN: ${{ github.token }}

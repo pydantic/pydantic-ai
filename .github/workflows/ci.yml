@@ -23,7 +23,8 @@ on:
   # (the `locked` pair); it skips every other leg and job, including `coverage`, which cannot
   # pass without the coverage legs. The `full` tier is the matrix described above. A pull request
   # runs it once it carries the `ci:full` or `douwebot` label, or when its head is in a fork;
-  # `ci-full-tier.yml` reruns the latest run when a label is added. Pushes, tags and merge groups
+  # `ci-full-tier.yml` reruns the latest run when a label is added, and adds `ci:full` when
+  # `douwebot` is added, so pushes after the review keep the full tier. Pushes, tags and merge groups
   # always run `full`. Until the full rerun finishes, the fast run's `check` is the latest on that
   # commit; the merge group runs everything, so that costs a group run, never correctness.
   merge_group:
