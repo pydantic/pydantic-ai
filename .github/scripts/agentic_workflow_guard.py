@@ -1946,7 +1946,13 @@ def check_at_claude_setup_checkout(workflows_dir: Path = WORKFLOWS_DIR) -> list[
         steps = _as_mapping(raw_job).get('steps')
         pending: list[object] = [*steps] if _is_object_sequence(steps) else []
         # `pending` grows while it is read, so the steps of a `parallel:` group are checked too.
-        for step in map(_as_mapping, pending):
+        visited: set[int] = set()
+        for raw_step in pending:
+            # A YAML alias can put a group inside itself. `_as_mapping` copies, so track the parsed object.
+            if id(raw_step) in visited:
+                continue
+            visited.add(id(raw_step))
+            step = _as_mapping(raw_step)
             group = step.get('parallel')
             pending.extend(group if _is_object_sequence(group) else ())
             inputs = _as_mapping(step.get('with'))
