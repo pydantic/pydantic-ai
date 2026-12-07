@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import KW_ONLY, dataclass, field
-from typing import Any, overload
+from typing import Any, Literal, overload
 
 from pydantic.json_schema import GenerateJsonSchema
 
@@ -90,6 +90,7 @@ class Capability(AbstractCapability[AgentDepsT]):
         id: str | None = None,
         description: CapabilityDescription[AgentDepsT] | None = None,
         defer_loading: bool = False,
+        instructions_on_change: Literal['append'] | None = None,
     ) -> None:
         """Build a capability from instructions, tools, toolsets, and an optional description.
 
@@ -107,6 +108,9 @@ class Capability(AbstractCapability[AgentDepsT]):
                 For a deferred capability it is shown to the model so it can decide whether to load it.
             defer_loading: When `True`, the capability's tools and instructions stay hidden until the
                 model loads it on demand via the `load_capability` tool; requires `id`.
+            instructions_on_change: Pass `'append'` to make every instruction block this capability contributes
+                append its changes, literal text included; requires `id`. See
+                [`AbstractCapability.instructions_on_change`][pydantic_ai.capabilities.AbstractCapability.instructions_on_change].
         """
         resolved_toolsets: tuple[AgentToolset[AgentDepsT], ...]
         if toolsets is not None:
@@ -119,6 +123,7 @@ class Capability(AbstractCapability[AgentDepsT]):
         self.description = description if isinstance(description, str) else None
         self._description = description
         self.defer_loading = defer_loading
+        self.instructions_on_change = instructions_on_change
         self.toolsets = resolved_toolsets
         self.tools = tools
         # Stamp the capability's `id` onto its contributed function toolset so it can be used with
@@ -146,7 +151,7 @@ class Capability(AbstractCapability[AgentDepsT]):
         if type(self).get_instructions is not Capability.get_instructions:
             # A subclass computes its own instructions, so there are no declared names to resolve.
             return super()._collect_instructions()
-        return list(self._instructions)
+        return self._append_instruction_changes(list(self._instructions))
 
     def get_toolset(self) -> AgentToolset[AgentDepsT] | None:
         # Numbered over `self.toolsets` alone, so whether `tools=` happens to be populated when

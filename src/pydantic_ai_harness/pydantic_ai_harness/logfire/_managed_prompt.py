@@ -7,14 +7,13 @@ import warnings
 from collections.abc import Callable, Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 import logfire
 from logfire.variables import Variable
 from pydantic_handlebars import HandlebarsError
 
 from pydantic_ai import TemplateStr
-from pydantic_ai._instructions import SourcedInstruction, append_on_change_by_default
 from pydantic_ai.capabilities import AbstractCapability, CapabilityOrdering, Instrumentation
 from pydantic_ai.tools import AgentDepsT, RunContext
 
@@ -139,6 +138,11 @@ class ManagedPrompt(AbstractCapability[AgentDepsT]):
     (the one backing the module-level [`logfire.var`][logfire.var]) is used. Ignored, with a
     warning, when `name` is a `Variable`."""
 
+    instructions_on_change: Literal['append'] | None = field(default='append', kw_only=True)
+    """The prompt is resolved once per run, so a new version published between runs of a conversation is
+    appended as a change (a diff, when that's shorter) rather than rewriting the cached prompt. The text is the
+    operator's own prompt, from Logfire or the code default (rendered against `deps` when `render_template=True`)."""
+
     _variable: Variable[str] = field(init=False, repr=False, compare=False)
     """The managed variable backing the prompt (declared from the slug, or the one passed in)."""
 
@@ -259,13 +263,6 @@ class ManagedPrompt(AbstractCapability[AgentDepsT]):
             return active.resolved.value
 
         return instructions
-
-    def _collect_instructions(self) -> list[SourcedInstruction[AgentDepsT]]:
-        # The prompt is resolved once per run, so a new version published between runs of a conversation is
-        # appended as a change (a diff, when that's shorter) rather than rewriting the cached prompt. The text
-        # is the operator's own prompt, from Logfire or the code default (rendered against `deps` when
-        # `render_template=True`).
-        return append_on_change_by_default(super()._collect_instructions(), key=_ID_PREFIX)
 
     async def wrap_run(self, ctx: RunContext[AgentDepsT], *, handler: WrapRunHandler) -> AgentRunResult[Any]:
         """Resolve the prompt once and keep its baggage active for the duration of the run."""

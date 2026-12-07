@@ -2004,7 +2004,40 @@ How you opt in depends on where the instructions come from:
 | A named [`InstructionPart`][pydantic_ai.messages.InstructionPart] passed to a run method's `instructions` argument | `instructions=InstructionPart('...', name='page', on_change='append')`, keyed `'run:<name>'`, as shown below. Unnamed runtime instructions always rewrite |
 | Literal text in `Agent(instructions=...)`, `Capability(instructions=...)` or `FunctionToolset(instructions=...)` | Pass `InstructionPart('...', name='config', on_change='append')`. The text is fixed for the agent, so this only matters when it differs between runs of one conversation, for example an agent built per request |
 | [`get_instructions()`][pydantic_ai.capabilities.AbstractCapability.get_instructions] on a [custom capability](capabilities/custom.md#providing-instructions) with an `id` | Return an `InstructionPart` with `on_change='append'`. It's read when the agent is built, and again for each run in which [`for_run`](capabilities/custom.md#per-run-state-isolation) returns a replacement, so a replacement can change its text between runs |
+| Every instruction a capability contributes, literal text included | Set [`instructions_on_change='append'`][pydantic_ai.capabilities.AbstractCapability.instructions_on_change] on the capability, which needs an `id`; see [below](#capability-instructions-on-change) |
 | [`get_instructions()`][pydantic_ai.toolsets.AbstractToolset.get_instructions] on a [custom toolset](toolsets.md#building-a-custom-toolset) with an `id` | Return an `InstructionPart` with `on_change='append'`. It's called before each request, so its text can change during a run |
+
+#### Appending everything a capability says {#capability-instructions-on-change}
+
+To make all of a capability's instructions append, rather than opting in block by block, set `instructions_on_change='append'` on the capability. Every block whose author left the default `on_change='rewrite'` then appends its changes: instruction functions, [`InstructionPart`][pydantic_ai.messages.InstructionPart]s, and literal text too, which can change between runs when a capability is rebuilt with new text, such as a plugin reloaded from disk. A block whose author set `on_change='append'` is left as it is. The field needs the capability's `id`, which keys any block that has none of its own, and an unnamed block that shares its key with another one still has to be given a `name`.
+
+```python {title="capability_instructions_on_change.py"}
+from pydantic_ai import Agent
+from pydantic_ai.capabilities import Capability
+from pydantic_ai.messages import InstructionDeltaPart, ModelMessage, ModelRequest
+from pydantic_ai.models.test import TestModel
+
+
+def history_after(text: str, history: list[ModelMessage] | None = None) -> list[ModelMessage]:
+    plugin = Capability(id='plugin', instructions=text, instructions_on_change='append')
+    agent = Agent(TestModel(), capabilities=[plugin])
+    return agent.run_sync('Hi!', message_history=history).all_messages()
+
+
+first = history_after('Use tabs.')
+second = history_after('Use spaces.', first)
+changes = [
+    part.content
+    for message in second
+    if isinstance(message, ModelRequest)
+    for part in message.parts
+    if isinstance(part, InstructionDeltaPart)
+]
+print(changes)
+#> ['Use spaces.']
+```
+
+A [`WrapperCapability`][pydantic_ai.capabilities.WrapperCapability] or [`CombinedCapability`][pydantic_ai.capabilities.CombinedCapability] applies its own `instructions_on_change` to everything it relays, including a capability it doesn't own: `WrapperCapability(plugin, id='plugin:x', instructions_on_change='append')` makes the instructions of a third-party `plugin` append under the id you gave it. A custom capability can set it as a class attribute or declare it as a field of its own, like [`authority`][pydantic_ai.capabilities.AbstractCapability.authority].
 
 Every way of registering an instruction function can opt in. The decorators take `on_change` alongside `name`: [`@agent.instructions`][pydantic_ai.agent.Agent.instructions], [`@capability.instructions`][pydantic_ai.capabilities.Capability.instructions] and [`@toolset.instructions`][pydantic_ai.toolsets.FunctionToolset.instructions]. Any instruction function, including one passed to `Agent(instructions=...)`, `Capability(instructions=...)` or `FunctionToolset(instructions=...)`, or returned from a capability's [`get_instructions()`][pydantic_ai.capabilities.AbstractCapability.get_instructions], can instead return `InstructionPart(..., name='state', on_change='append')`. A part a function returns counts as dynamic, and returning `None` withdraws the block like returning an empty string:
 

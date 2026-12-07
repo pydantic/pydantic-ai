@@ -1,9 +1,9 @@
 from __future__ import annotations
 
 from collections.abc import AsyncIterable, Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from pydantic import ValidationError
 
@@ -83,6 +83,7 @@ class WrapperCapability(AbstractCapability[AgentDepsT]):
     """
 
     wrapped: AbstractCapability[AgentDepsT]
+    instructions_on_change: Literal['append'] | None = field(default=None, kw_only=True)
 
     _adopted_wrapped_id = False
     """Whether the `id` came from `wrapped` rather than being given to this wrapper.
@@ -324,11 +325,13 @@ class WrapperCapability(AbstractCapability[AgentDepsT]):
     def _collect_instructions(self) -> list[SourcedInstruction[AgentDepsT]]:
         if type(self).get_instructions is not WrapperCapability.get_instructions:
             relayed = self.wrapped._collect_instructions()
-            return self._attribute_container_instructions(normalize_instructions(self.get_instructions()), relayed)
+            return self._append_instruction_changes(
+                self._attribute_container_instructions(normalize_instructions(self.get_instructions()), relayed)
+            )
         # Pass through the wrapped capability's own attribution: a wrapper adopts the id of the
         # capability it wraps, but a wrapper over a container has none to adopt and would
         # otherwise flatten every leaf's contribution into one unaddressable part.
-        return self.wrapped._collect_instructions()
+        return self._append_instruction_changes(self.wrapped._collect_instructions())
 
     def _lowered_instruction_sources(self) -> list[_LoweredInstructionSource[AgentDepsT]]:
         # A wrapper at operator authority passes its wrapped capability's instructions along, so any below it are the

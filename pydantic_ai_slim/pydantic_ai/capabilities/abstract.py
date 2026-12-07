@@ -20,6 +20,7 @@ from pydantic_ai._instructions import (
     AgentInstruction,
     AgentInstructions,
     SourcedInstruction,
+    append_on_change_by_default,
     lowered_block_id,
     normalize_instructions,
     sourced_instruction,
@@ -261,11 +262,18 @@ _warned_replaced_instructions: set[str] = set()
 """The overriding capabilities and lowered capabilities whose replaced instructions were warned about, as their ids."""
 
 
-class _CapabilityAuthority:
-    """Declares `authority` for [`AbstractCapability`][pydantic_ai.capabilities.AbstractCapability].
+INSTRUCTIONS_ON_CHANGE_NEEDS_ID = (
+    "`instructions_on_change='append'` keys the capability's instructions by its `id`, so a capability "
+    'that sets it needs a stable explicit one. Pass `id=...` when using `instructions_on_change`.'
+)
 
-    A plain class rather than a dataclass, so `authority` isn't a dataclass field of every capability: a capability
-    sets it as a class attribute, or declares it as a field of its own, such as `LocalWorkspace(authority=...)`.
+
+class _CapabilityAuthority:
+    """Declares `authority` and `instructions_on_change` for [`AbstractCapability`][pydantic_ai.capabilities.AbstractCapability].
+
+    A plain class rather than a dataclass, so neither is a dataclass field of every capability, or a parameter of
+    every capability's spec: a capability sets one as a class attribute, or declares it as a field of its own, such as
+    `LocalWorkspace(authority=...)` or `WrapperCapability(instructions_on_change=...)`.
     """
 
     authority: Authority = 'operator'
@@ -287,6 +295,24 @@ class _CapabilityAuthority:
     For a workspace capability, such as [`LocalWorkspace`][pydantic_ai.capabilities.LocalWorkspace], it's also the
     default authority of the workspace's files. A file another capability reads through a workspace carries the
     workspace's authority for that file, capped again by the reader's own `authority`.
+    """
+
+    instructions_on_change: Literal['append'] | None = None
+    """Make every instruction block this capability contributes append its changes, or `None` to leave each as its author set it.
+
+    With `'append'`, a block whose author left the default
+    [`on_change='rewrite'`][pydantic_ai.messages.InstructionPart.on_change] appends its changes instead: literal text,
+    [`InstructionPart`][pydantic_ai.messages.InstructionPart]s and instruction functions alike. Literal text counts too,
+    because it can change between runs, such as a plugin reloaded with new text, and that change should extend the
+    cached prompt rather than rewrite it. A block whose author chose `on_change='append'` is left as it is.
+
+    A block with no id of its own is keyed under this capability, so it requires an
+    [`id`][pydantic_ai.capabilities.AbstractCapability.id]. A
+    [`WrapperCapability`][pydantic_ai.capabilities.WrapperCapability] or
+    [`CombinedCapability`][pydantic_ai.capabilities.CombinedCapability] applies its own to everything it relays,
+    including capabilities it doesn't own.
+
+    See [appending instruction changes](../agent.md#appending-instruction-changes).
     """
 
 
@@ -810,7 +836,9 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         [`InstructionPart`][pydantic_ai.messages.InstructionPart] with a `name` and
         `on_change='append'` (for text that changes during a run), or return such a part directly
         from a replacement `for_run` builds (for text that changes between runs), from a capability
-        with an `id`. See [appending instruction changes](../agent.md#appending-instruction-changes).
+        with an `id`. To make every instruction this capability returns append, literal text included, set
+        [`instructions_on_change='append'`][pydantic_ai.capabilities.AbstractCapability.instructions_on_change]
+        instead. See [appending instruction changes](../agent.md#appending-instruction-changes).
         Build the text only from state you control; see [keep untrusted text out of instructions](../agent.md#untrusted-instruction-text).
 
         When [`defer_loading`][pydantic_ai.capabilities.AbstractCapability.defer_loading] is
@@ -835,7 +863,18 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         contribution attributed; every other capability inherits this default, so overriding
         `get_instructions` is enough.
         """
-        return self._collect_own_instructions()
+        return self._append_instruction_changes(self._collect_own_instructions())
+
+    def _append_instruction_changes(
+        self, instructions: list[SourcedInstruction[AgentDepsT]]
+    ) -> list[SourcedInstruction[AgentDepsT]]:
+        """Apply [`instructions_on_change`][pydantic_ai.capabilities.AbstractCapability.instructions_on_change] to `instructions`.
+
+        A container applies its own to everything it relays, as well as what each child applied to its own.
+        """
+        if self.instructions_on_change is None or self.id is None:
+            return instructions
+        return append_on_change_by_default(instructions, key=self.id, literals=True)
 
     def _collect_own_instructions(self) -> list[SourcedInstruction[AgentDepsT]]:
         """Collect this capability's public contribution without container recursion."""
