@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 import pytest
+from pydantic import JsonValue
 
 from pydantic_ai import Agent, CompactionPart, ModelMessage, ModelRequest, ModelResponse, RunContext, ToolReturnPart
 from pydantic_ai.capabilities import AbstractCapability, NativeCompaction
@@ -79,7 +80,7 @@ def compaction_part(messages: list[ModelMessage]) -> CompactionPart:
     return part
 
 
-def _first_input_type(body: dict[str, Any]) -> object:
+def _first_input_type(body: dict[str, JsonValue]) -> object:
     """The `type` of a Responses request body's first input item, if it has one."""
     items = body.get('input')
     first = items[0] if isinstance(items, list) and items else None
