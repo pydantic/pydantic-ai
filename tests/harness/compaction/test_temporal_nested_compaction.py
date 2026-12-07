@@ -189,3 +189,56 @@ async def test_nested_strategies_under_temporal() -> None:
     replay = await replayer.replay_workflow(history, raise_on_replay_failure=False)
     assert replay.replay_failure is None
     assert summary_calls == ['tier', 'chain', 'inner', 'down', 'up', 'failing'], 'the replay asked a summarizer again'
+
+
+# `TieredCompaction` doesn't skip a failing tier when it's nested, so only the outer `FallbackCompaction` handles it.
+fallback_around_tiered = _agent(
+    'fallback_around_tiered',
+    FallbackCompaction(
+        [TieredCompaction(tiers=[_summarizer('tier', fail=True)], target_tokens=1), _summarizer('backup')],
+        max_tokens=1,
+        id='outer',
+    ),
+)
+
+
+@workflow.defn
+class FallbackAroundTieredWorkflow(PydanticAIWorkflow):
+    __pydantic_ai_agents__ = [fallback_around_tiered]
+
+    @workflow.run
+    async def run(self) -> list[str]:
+        return _summaries((await fallback_around_tiered.run('continue', message_history=_history())).all_messages())
+
+
+async def test_an_outer_fallback_moves_on_from_a_tier_that_raised_in_the_activity() -> None:
+    """A tier's error crosses the activity boundary as data for the outer `FallbackCompaction`, which falls back."""
+    runner = SandboxedWorkflowRunner(
+        restrictions=SandboxRestrictions.default.with_passthrough_modules(__name__, 'annotated_types', 'coverage')
+    )
+    summary_calls.clear()
+    async with await WorkflowEnvironment.start_local(download_dest_dir=temporal_dev_server_cache_dir()) as env:  # pyright: ignore[reportUnknownMemberType]
+        client = await Client.connect(env.client.service_client.config.target_host, plugins=[PydanticAIPlugin()])
+        workflow_id = uuid4().hex
+        async with Worker(
+            client, task_queue='nested-compaction', workflows=[FallbackAroundTieredWorkflow], workflow_runner=runner
+        ):
+            summaries = await client.execute_workflow(
+                FallbackAroundTieredWorkflow.run,
+                id=workflow_id,
+                task_queue='nested-compaction',
+                execution_timeout=timedelta(seconds=60),
+            )
+        history = await client.get_workflow_handle(workflow_id).fetch_history()
+
+    assert summaries == ['backup summary']
+    assert summary_calls == ['tier', 'backup']
+    activities = [
+        event.activity_task_scheduled_event_attributes.activity_type.name
+        for event in history.events
+        if event.HasField('activity_task_scheduled_event_attributes')
+    ]
+    assert [name for name in activities if '__capability__' in name] == [
+        'agent__fallback_around_tiered__capability__outer__compact_strategy',
+        'agent__fallback_around_tiered__capability__outer__compact_strategy',
+    ]
