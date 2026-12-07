@@ -347,7 +347,24 @@ class _FakeWebSocketRoute:
         return self
 
 
+class _FakeCDPSession:
+    """Answers the setup calls an enforced policy makes, for a browser with one context."""
+
+    def on(self, event: str, f: Callable[..., Awaitable[None] | None]) -> None:
+        pass
+
+    async def send(self, method: str, params: dict[str, object] | None = None) -> object:
+        if method == 'Target.getTargetInfo':
+            return {'targetInfo': {'browserContextId': 'context'}}
+        if method == 'Page.getFrameTree':
+            return {'frameTree': {'frame': {'id': 'frame'}}}
+        return {}
+
+
 class _FakeBrowserContext:
+    async def new_cdp_session(self, page: _FakePage) -> _FakeCDPSession:
+        return _FakeCDPSession()
+
     def __init__(
         self,
         page: _FakePage,
@@ -601,6 +618,9 @@ class _FakePage:
             raise self._aria_snapshot_error
         return self._aria_snapshot_tree
 
+    async def new_browser_cdp_session(self) -> _FakeCDPSession:
+        return _FakeCDPSession()
+
     async def close(self) -> None:
         self.closed = True
         if self._close_error is not None:
@@ -807,6 +827,9 @@ class _FakePlaywrightBrowser:
         self._page._context = context  # pyright: ignore[reportPrivateUsage]
         self.contexts.append(context)
         return context
+
+    async def new_browser_cdp_session(self) -> _FakeCDPSession:
+        return _FakeCDPSession()
 
     async def close(self) -> None:
         self.closed = True
@@ -1696,6 +1719,7 @@ class TestNameResolutionBlocking:
         _install_fake_driver(monkeypatch, page)
         browser = PlaywrightBrowser[object](policy=toolset_module.EgressPolicy(blocked_domains=['ads.example']))
         await Agent(TestModel(call_tools=['screenshot']), capabilities=[browser]).run('use the browser')
+        looked_up.clear()
         host_page = _FakeRequestPage()
         route = await page.context.dispatch(
             _FakeRequest(
@@ -1775,6 +1799,7 @@ class TestNameResolutionBlocking:
         # answering with it are the same request.
         looked_up = self._pointing_at(monkeypatch, '127.0.0.1')
         page = await self._guarded_page(monkeypatch)
+        looked_up.clear()
         host_page = _FakeRequestPage()
         route = await page.context.dispatch(
             _FakeRequest(
@@ -4809,7 +4834,9 @@ class TestEnforcedPolicyPageApis:
             capabilities=[PlaywrightBrowser(block_private_addresses=block_private_addresses)],
         )
         await agent.run('screenshot the page')
-        switches: list[str] = ['--disable-blink-features=FedCm,WebSocketStream'] if block_private_addresses else []
+        switches: list[str] = (
+            ['--disable-blink-features=FedCm,SharedWorker,WebSocketStream'] if block_private_addresses else []
+        )
         assert cm.driver.chromium.launch_args == [switches]
 
     async def test_a_browser_installed_on_demand_gets_the_launch_switches(
@@ -4825,7 +4852,7 @@ class TestEnforcedPolicyPageApis:
             TestModel(call_tools=['screenshot']), capabilities=[PlaywrightBrowser(auto_install_chromium=True)]
         )
         await agent.run('screenshot the page')
-        assert cm.driver.chromium.launch_args == [['--disable-blink-features=FedCm,WebSocketStream']]
+        assert cm.driver.chromium.launch_args == [['--disable-blink-features=FedCm,SharedWorker,WebSocketStream']]
 
 
 class TestMessageRedaction:
