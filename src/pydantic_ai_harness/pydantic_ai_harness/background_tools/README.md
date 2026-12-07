@@ -216,7 +216,7 @@ are dropped. Async tools must allow cancellation; ignoring it can prevent the ru
   listed after `BackgroundTools` run inside the background task and see the real result.
   `wrap_tool_execute` hooks of capabilities listed before it, and tool result events, see the
   started message.
-- Follow-ups are delivered on the user channel inside `<tool_result>` framing with an authorship
+- Follow-ups are delivered on the user channel inside `<pyai:data>` framing with an authorship
   note (including on text imitating a frame), but untrusted tool output (such as a fetched web page)
   can still contain prompt-injection text. Sanitize or constrain untrusted output inside the tool
   when needed.
