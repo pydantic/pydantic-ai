@@ -5,17 +5,16 @@ folder through `SessionPlugins.reload`, the path `/plugins reload NAME` takes, s
 it was and every other live session follows. Then:
 
 - The run that loaded it can call its tools from the next model request: a per-step dynamic toolset serves the
-  toolsets of the plugins this run loaded. Core binds capabilities once per run, so the plugin's instructions and
-  hooks wait for the next prompt; the tool result says so.
+  toolsets of the plugins this run loaded, except a capability that hooks tool calls, whose tools wait for its hooks.
+  Core binds capabilities once per run, so the plugin's instructions and hooks wait for the next prompt.
 - From the next prompt the plugin is bound like any other, with its instructions wrapped in `AppendedInstructions`,
   so they reach the model as a change appended to the conversation and the instructions earlier requests were sent
   with stay the cached prefix.
 
-Agent-written code runs as the user, so outside `/permissions full` the call is held for approval
-(`ApprovalRequired`): the TUI asks, and a headless run, which nobody can ask, denies it.
+Agent-written code runs as the user, so unless every bound `Permissions` is in `full` mode and plan mode is off, the
+call is held for approval (`ApprovalRequired`): the TUI asks, and a headless run, which nobody can ask, denies it.
 """
 
-from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field
 
 from pydantic_ai import AgentRunResult, RunContext
@@ -25,8 +24,11 @@ from pydantic_ai.exceptions import ApprovalRequired
 from pydantic_ai.messages import InstructionPart
 from pydantic_ai.toolsets import AbstractToolset, CombinedToolset, FunctionToolset
 from pydantic_ai.toolsets._dynamic import DynamicToolset
+from pydantic_ai_harness.permissions import Permissions
+from pydantic_ai_harness.plan_mode import PlanModeGuard
 from pydantic_ai_pax.plugins import DepsT
-from pydantic_ai_pax.plugins.loader import PluginError, SessionPlugins
+from pydantic_ai_pax.plugins.compatibility import hooks_tools, parts
+from pydantic_ai_pax.plugins.loader import PluginError, PluginSettingsError, SessionPlugins
 
 LOAD_TOOL = 'load_plugin'
 
@@ -36,8 +38,6 @@ class LoadAuthoredPlugin(AbstractCapability[DepsT]):
     """`load_plugin(name)` over `plugins`' drop-in folder, with the loaded plugin's tools callable in the same run."""
 
     plugins: SessionPlugins[DepsT]
-    full_access: Callable[[], bool]
-    """Whether `/permissions` is `full`, which loads without asking."""
 
     _loaded_in_run: dict[str, list[str]] = field(default_factory=dict[str, list[str]], init=False, repr=False)
 
@@ -78,26 +78,26 @@ class LoadAuthoredPlugin(AbstractCapability[DepsT]):
         entry = next((entry for entry in self.plugins.entries() if entry.name == name), None)
         if entry is None or entry.path is None or entry.path.parent != self.plugins.plugins_dir:
             return f'No drop-in plugin named {name!r} in {self.plugins.plugins_dir}.'
-        if not (self.full_access() or ctx.tool_call_approved):
+        if not (_full_access(ctx) or ctx.tool_call_approved):
             raise ApprovalRequired()
         try:
             await self.plugins.reload(name)
-        except PluginError as exc:
+        except PluginSettingsError:
+            # Its message can quote a pasted secret.
+            return f'{name} rejected its settings; nothing was loaded. /plugins shows why.'
+        except (PluginError, ValueError) as exc:
             return f'{exc}\nNothing was loaded; fix the file and call {LOAD_TOOL} again.'
         self.plugins.append_instructions(name)
         self._loaded_in_run.setdefault(ctx.run_id or '', []).append(name)
-        tools = [
-            tool_name
-            async for tool_name in _tool_names(ctx, [*self._toolsets(name)])  # names only, for the reply
-        ]
-        listed = ', '.join(tools) or 'none'
-        return f'Loaded {name}. Tools callable now: {listed}. Its instructions and hooks apply from the next prompt.'
+        return f'Loaded {name}. Its tools are callable from your next step; its instructions and hooks from the next prompt.'
 
     def _toolsets(self, name: str) -> list[AbstractToolset[DepsT]]:
         return [
             toolset
             for capability in self.plugins.loaded_capabilities(name)
-            if (toolset := capability.get_toolset()) is not None and isinstance(toolset, AbstractToolset)
+            if not hooks_tools(capability)
+            and (toolset := capability.get_toolset()) is not None
+            and isinstance(toolset, AbstractToolset)
         ]
 
     async def _loaded_this_run(self, ctx: RunContext[DepsT]) -> AbstractToolset[DepsT] | None:
@@ -106,7 +106,12 @@ class LoadAuthoredPlugin(AbstractCapability[DepsT]):
         return CombinedToolset[DepsT](toolsets) if toolsets else None
 
 
-async def _tool_names(ctx: RunContext[DepsT], toolsets: list[AbstractToolset[DepsT]]) -> AsyncIterator[str]:
-    async with CombinedToolset[DepsT](toolsets) as combined:
-        for tool_name in await combined.get_tools(ctx):
-            yield tool_name
+def _full_access(ctx: RunContext[DepsT]) -> bool:
+    """Whether the run binds `Permissions`, every one in `full` mode, and no active plan mode."""
+    bound = [] if ctx.root_capability is None else list(parts(ctx.root_capability))
+    modes = [part.mode_for(ctx) for part in bound if isinstance(part, Permissions)]
+    planning = any(
+        isinstance(part, PlanModeGuard) and (part.active(ctx) if callable(part.active) else part.active)
+        for part in bound
+    )
+    return bool(modes) and all(mode == 'full' for mode in modes) and not planning

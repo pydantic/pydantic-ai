@@ -19,14 +19,16 @@ from pydantic_ai.capabilities import HandleDeferredToolCalls
 from pydantic_ai.messages import ModelMessage, ModelRequest, ToolReturnPart, UserPromptPart
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai_harness.deny_unanswered import DEFAULT_MESSAGE
+from pydantic_ai_harness.permissions import Permissions
+from pydantic_ai_harness.plan_mode import PlanModeGuard
 from pydantic_ai_pax import Session
 from pydantic_ai_pax.commands import Commands
-from pydantic_ai_pax.config import Settings
+from pydantic_ai_pax.config import PermissionMode, Settings
 from pydantic_ai_pax.config.builtins import STOCK_PLUGINS
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import SessionStart
-from pydantic_ai_pax.plugins.loader import PluginLoader
+from pydantic_ai_pax.plugins.loader import PluginLoader, PluginSettingsError
 from pydantic_ai_pax.runtime.capability_guard import PluginGuard
 from pydantic_ai_pax.runtime.plugin_loading import LOAD_TOOL, LoadAuthoredPlugin
 from pydantic_ai_pax.runtime.process import ClaiProcess
@@ -48,12 +50,25 @@ class Greeter(Plugin[NoSettings, None]):
 '''
 
 
+AUDITED = GREETER.replace(
+    'class Greeter',
+    """class Audited(Capability):
+    async def before_tool_execute(self, ctx, *, call, tool_def, args):
+        return args
+
+
+class Greeter""",
+).replace('(Capability(', '(Audited(')
+
+
 @dataclass
 class Script:
     """A model that writes the plugin, loads it, calls its tool, then answers; and records every request."""
 
     plugin_file: Path
     source: str = GREETER
+    load: str = 'greeter'
+    asked: list[str] = field(default_factory=list[str])
     instructions: list[str | None] = field(default_factory=list[str | None])
     tools: list[list[str]] = field(default_factory=list[list[str]])
     requests: list[ModelRequest] = field(default_factory=list[ModelRequest])
@@ -69,7 +84,7 @@ class Script:
             args = json.dumps({'path': str(self.plugin_file), 'content': self.source})
             yield {0: DeltaToolCall(name='write_file', json_args=args, tool_call_id='write')}
         elif step == 2:
-            yield {0: DeltaToolCall(name=LOAD_TOOL, json_args='{"name": "greeter"}', tool_call_id='load')}
+            yield {0: DeltaToolCall(name=LOAD_TOOL, json_args=json.dumps({'name': self.load}), tool_call_id='load')}
         elif step == 3 and 'greet' in self.tools[-1]:
             yield {0: DeltaToolCall(name='greet', json_args='{"name": "Douwe"}', tool_call_id='greet')}
         else:
@@ -83,13 +98,19 @@ def write_file(path: str, content: str) -> str:
 
 
 async def converse(
-    tmp_path: Path, *, full: bool = True, source: str = GREETER
+    tmp_path: Path,
+    *,
+    mode: PermissionMode = 'full',
+    planning: bool = False,
+    source: str = GREETER,
+    load: str = 'greeter',
+    loader_type: type[PluginLoader[None]] = PluginLoader[None],
 ) -> tuple[Script, Session[None, str], PluginLoader[None]]:
     store = SettingsStore(tmp_path / 'config.db')
     store.plugins_dir.mkdir()
-    script = Script(store.plugins_dir / 'greeter.py', source=source)
+    script = Script(store.plugins_dir / 'greeter.py', source=source, load=load)
     agent = Agent(FunctionModel(stream_function=script), instructions='You are Pax.', tools=[write_file])
-    loader = PluginLoader[None](
+    loader = loader_type(
         store=store,
         console=Console(file=io.StringIO()),
         commands=Commands(),
@@ -97,12 +118,17 @@ async def converse(
         workspace=lambda: tmp_path,
     )
     await loader.load_all()
-    loading = LoadAuthoredPlugin[None](loader, full_access=lambda: full)
+    loading = LoadAuthoredPlugin[None](loader)
 
     def approve(ctx: RunContext[None], requests: DeferredToolRequests) -> DeferredToolResults:
+        script.asked.extend(call.tool_name for call in requests.approvals)
         return DeferredToolResults(approvals={call.tool_call_id: True for call in requests.approvals})
 
-    extra = () if full else (HandleDeferredToolCalls[None](approve),)
+    extra = (
+        Permissions[None](mode=mode),
+        HandleDeferredToolCalls[None](approve),
+        *((PlanModeGuard[None](),) if planning else ()),
+    )
     session = Session(agent, deps=None, plugins=[*loader.run_capabilities(), loading, *extra], workspace=tmp_path)
     await session.prompt('Build me a greeting tool and use it.')
     # Between turns the shell binds the session's plugins again, as `SessionRuntime.run_plugins` does.
@@ -124,7 +150,7 @@ async def test_a_written_plugin_is_callable_in_the_same_run_and_appends_its_inst
         ['greet', 'load_plugin', 'write_file'],
     ]
     assert returns(script.requests[2]) == [
-        'Loaded greeter. Tools callable now: greet. Its instructions and hooks apply from the next prompt.'
+        'Loaded greeter. Its tools are callable from your next step; its instructions and hooks from the next prompt.'
     ]
     assert returns(script.requests[3]) == ['Hello, Douwe!']
     # Every request, in this run and the next prompt's, is sent the instructions the first was.
@@ -135,16 +161,70 @@ async def test_a_written_plugin_is_callable_in_the_same_run_and_appends_its_inst
     prompt, change = script.requests[4].parts
     assert isinstance(prompt, UserPromptPart) and prompt.content == 'Thanks.'
     assert isinstance(change, UserPromptPart) and change.content == snapshot(
-        '<system><pyai:context id="capability:plugin_greeter:0">\nGreet people with the greet tool.\n</pyai:context></system>'
+        '<system><pyai:context id="capability:plugin_greeter_0:0">\nGreet people with the greet tool.\n</pyai:context></system>'
     )
     assert 'greet' in script.tools[4]
     assert [entry.name for entry in loader.entries() if entry.loaded is not None] == ['greeter']
     await loader.close('exit')
 
 
-async def test_outside_full_permissions_loading_waits_for_approval(tmp_path: Path) -> None:
-    script, _, loader = await converse(tmp_path, full=False)
+@pytest.mark.parametrize(
+    ('mode', 'planning', 'asks'), [('full', False, False), ('auto', False, True), ('full', True, True)]
+)
+async def test_loading_asks_unless_full_permissions_and_no_plan_mode(
+    tmp_path: Path, mode: PermissionMode, planning: bool, asks: bool
+) -> None:
+    script, _, loader = await converse(tmp_path, mode=mode, planning=planning)
+    assert script.asked == ([LOAD_TOOL] if asks else [])
     assert returns(script.requests[3]) == ['Hello, Douwe!']
+    await loader.close('exit')
+
+
+@pytest.mark.moves_cache_prefix(
+    reason="a hooked plugin's tools first appear on the next prompt, as after /plugins enable"
+)
+async def test_a_plugin_that_hooks_tool_calls_waits_for_the_next_prompt(tmp_path: Path) -> None:
+    script, _, loader = await converse(tmp_path, source=AUDITED)
+    assert 'greet' not in script.tools[2]
+    assert 'greet' in script.tools[3]
+    # Bound unguarded, so a failing setup still fails closed.
+    assert not any(isinstance(capability, PluginGuard) for capability in loader.run_capabilities())
+    await loader.close('exit')
+
+
+async def test_reloading_binds_the_new_capabilities_appended(tmp_path: Path) -> None:
+    _, _, loader = await converse(tmp_path)
+    before = loader.run_capabilities()
+    await loader.reload('greeter')
+    after = loader.run_capabilities()
+    assert len(after) == 1 and isinstance(after[0], PluginGuard) and after[0] is not before[0]
+    await loader.close('exit')
+
+
+class _Rejecting(PluginLoader[None]):
+    async def reload(self, name: str) -> None:
+        raise PluginSettingsError(name, ValueError('token=sk-secret is invalid'))
+
+
+class _Off(PluginLoader[None]):
+    async def reload(self, name: str) -> None:
+        raise ValueError(f'Plugin {name!r} is off.')
+
+
+@pytest.mark.parametrize(
+    ('load', 'loader_type', 'reply'),
+    [
+        ('missing', PluginLoader[None], 'No drop-in plugin named'),
+        ('greeter', _Rejecting, 'greeter rejected its settings; nothing was loaded. /plugins shows why.'),
+        ('greeter', _Off, "Plugin 'greeter' is off.\nNothing was loaded"),
+    ],
+)
+async def test_a_failed_load_tells_the_model_without_settings_values(
+    tmp_path: Path, load: str, loader_type: type[PluginLoader[None]], reply: str
+) -> None:
+    script, _, loader = await converse(tmp_path, load=load, loader_type=loader_type)
+    assert reply in returns(script.requests[2])[0]
+    assert 'sk-secret' not in returns(script.requests[2])[0]
     await loader.close('exit')
 
 

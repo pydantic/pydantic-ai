@@ -36,6 +36,7 @@ class AppendedInstructions(WrapperCapability[DepsT]):
         return replace(
             sourced,
             instruction=instruction,
+            source=sourced.source or CapabilityInstructionSource(self.key),
             id=sourced.id or InstructionId(CapabilityInstructionSource(self.key), name=sourced.name or str(index)),
             dynamic=True,
             on_change='append',

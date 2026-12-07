@@ -66,7 +66,14 @@ from pydantic_ai_pax.plugins import (
     collect,
 )
 from pydantic_ai_pax.plugins.appended_instructions import AppendedInstructions
-from pydantic_ai_pax.plugins.compatibility import AGENT_OWNER, INCLUDED, agent_skip_notice, binds, included_by
+from pydantic_ai_pax.plugins.compatibility import (
+    AGENT_OWNER,
+    INCLUDED,
+    agent_skip_notice,
+    binds,
+    hooks_tools,
+    included_by,
+)
 from pydantic_ai_pax.plugins.describe import describe
 from pydantic_ai_pax.plugins.factories import build, scope, settings_capability
 from pydantic_ai_pax.plugins.git import ADD_USAGE, CHECKOUTS_DIR, checkout_dir, install_git_plugin
@@ -406,7 +413,9 @@ class SessionPlugins(Generic[DepsT]):
         those settings are wrong. Capabilities a plugin's `get_capabilities` returns, and any policy hook, stay
         unguarded, so whatever they raise still fails closed every turn.
         """
-        return [self._guarded(name, capability) for name, capability in self._active_capabilities()]
+        return [
+            self._guarded(name, self._appended(name, capability)) for name, capability in self._active_capabilities()
+        ]
 
     def _guarded(self, name: str, capability: AgentCapability[DepsT]) -> AgentCapability[DepsT]:
         built = self._from_settings.get(name)
@@ -418,7 +427,7 @@ class SessionPlugins(Generic[DepsT]):
 
     def _active_capabilities(self) -> list[tuple[str, AgentCapability[DepsT]]]:
         return [
-            (name, self._appended(name, capability))
+            (name, capability)
             for name, host in self._loaded.items()
             for capability in host.capabilities
             if not any(capability is suspended for suspended in self._suspended.get(name, ()))
@@ -441,11 +450,12 @@ class SessionPlugins(Generic[DepsT]):
         own = cast('AbstractCapability[DepsT]', capability)
         kept = wrappers.get(id(own))
         if kept is None or kept[0] is not own:
-            appended = AppendedInstructions[DepsT](own, key=f'plugin_{name}')
+            # Keyed by position, so two capabilities' unnamed blocks get distinct ids.
+            appended = AppendedInstructions[DepsT](own, key=f'plugin_{name}_{len(wrappers)}')
             guard = PluginGuard[DepsT](appended, plugin=name)
             guard.origin = own  # what `suspend` leaves out
-            # A policy hook stays unguarded, so whatever it raises still fails closed.
-            kept = (own, appended if binds(own, Hooks) else guard)
+            # A capability that hooks tool calls stays unguarded, so whatever it raises still fails closed.
+            kept = (own, appended if hooks_tools(own) else guard)
             wrappers[id(own)] = kept
         return kept[1]
 
@@ -836,6 +846,8 @@ class SessionPlugins(Generic[DepsT]):
         self._suspended.pop(entry.name, None)
         self._from_settings.pop(entry.name, None)
         self._guards.pop(entry.name, None)
+        if entry.name in self._appending:
+            self._appending[entry.name] = {}
 
     async def restart(self, *, project: Sequence[PluginSettings]) -> None:
         """Load every session-scoped plugin again, with `project` as the project file's declarations.
