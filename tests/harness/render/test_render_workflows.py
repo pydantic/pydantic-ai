@@ -808,7 +808,7 @@ def test_binding_an_agent_inside_a_workflow_is_rejected() -> None:
 
 
 def test_engine_spec_declares_how_workflow_code_runs() -> None:
-    """Workflow code doesn't replay, runs on an ordinary loop, and nothing stops it when it blocks.
+    """Workflow code doesn't replay and runs on an ordinary loop.
 
     Not a VCR test: the spec is a static declaration that involves no provider request for a cassette to cover.
     """

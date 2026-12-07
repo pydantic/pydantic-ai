@@ -2938,7 +2938,7 @@ def test_dbos_mcp_wrapper_visit_and_replace():
 
 
 def test_dbos_durability_engine_spec_declares_how_workflow_code_runs() -> None:
-    """Recovery replays workflow code on an ordinary loop, and nothing stops it when it blocks.
+    """Recovery replays workflow code on an ordinary loop.
 
     Not a VCR test: the spec is a static declaration that involves no provider request for a cassette to cover.
     """

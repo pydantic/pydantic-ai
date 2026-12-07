@@ -227,7 +227,7 @@ def test_public_engine_builder_exports() -> None:
 
 
 def test_engine_spec_orchestrator_code_defaults() -> None:
-    """An engine that declares nothing runs container code once, on an ordinary loop, with no engine bound on blocking.
+    """An engine that declares nothing runs container code once, on an ordinary loop.
 
     Not a VCR test: these are static declared defaults that involve no provider request for a cassette to cover.
     """

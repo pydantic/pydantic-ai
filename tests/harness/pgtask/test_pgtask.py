@@ -114,7 +114,7 @@ _RUNTIME_TOOLSET_ERROR = 'cannot be added at runtime with pgtask'
 
 class TestConstruction:
     def test_engine_spec_declares_how_task_code_runs(self) -> None:
-        """Task code replays against its checkpoints on an ordinary loop, and nothing stops it when it blocks.
+        """Task code replays against its checkpoints on an ordinary loop.
 
         Not a VCR test: the spec is a static declaration that involves no provider request for a cassette to cover.
         """

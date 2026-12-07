@@ -266,7 +266,7 @@ def test_durability_codecs() -> None:
 
 
 def test_prefect_durability_engine_spec_declares_how_flow_code_runs() -> None:
-    """Flow code doesn't replay, runs on an ordinary loop, and nothing stops it when it blocks.
+    """Flow code doesn't replay and runs on an ordinary loop.
 
     Not a VCR test: the spec is a static declaration that involves no provider request for a cassette to cover.
     """

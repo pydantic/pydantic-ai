@@ -758,7 +758,7 @@ def act() -> str:
 
 class TestBinding:
     def test_engine_spec_declares_how_handler_code_runs(self) -> None:
-        """Handler code replays against its checkpoints on an ordinary loop, and nothing stops it when it blocks.
+        """Handler code replays against its checkpoints on an ordinary loop.
 
         Not a VCR test: the spec is a static declaration that involves no provider request for a cassette to cover.
         """

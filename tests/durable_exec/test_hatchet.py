@@ -1218,7 +1218,7 @@ async def shared_event_loop(anyio_backend: str) -> AsyncIterator[None]:
 
 
 def test_hatchet_durability_engine_spec_declares_how_durable_task_code_runs() -> None:
-    """A replay re-runs durable task code on an ordinary loop, and nothing stops it when it blocks.
+    """A replay re-runs durable task code on an ordinary loop.
 
     Not a VCR test: the spec is a static declaration that involves no provider request for a cassette to cover.
     """

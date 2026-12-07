@@ -116,7 +116,7 @@ toolsets, per-tool configuration key, the errors a [durable sleep](#durable-slee
 delivery from other threads; see the field's docs). The default lifecycle policy enters function and MCP
 toolsets for every run and never enters dynamic toolsets.
 
-Three fields tell capabilities that run their own code in the durable container, such as a code
+Two fields tell capabilities that run their own code in the durable container, such as a code
 sandbox, how that code must behave there:
 
 - [`replays_orchestrator_code`][pydantic_ai.durable_exec.DurabilityEngineSpec.replays_orchestrator_code]: set it to `True` when the engine replays container code and each replay

@@ -391,7 +391,7 @@ class SubmitOutputInWorkflowWorkflow:
 
 
 def test_durability_engine_spec_declares_how_workflow_code_runs():
-    """Workflow code replays, runs on a loop other threads can't wake, and is stopped by the deadlock detector.
+    """Workflow code replays and runs on a loop other threads can't wake.
 
     Not a VCR test: the spec is a static declaration that involves no provider request for a cassette to cover.
     """
