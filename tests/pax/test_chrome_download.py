@@ -10,7 +10,8 @@ import platform
 import stat
 import sys
 import zipfile
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
+from functools import partial
 from pathlib import Path
 
 import anyio
@@ -54,14 +55,6 @@ def archive(*entries: tuple[str, bytes, int]) -> bytes:
     return buffer.getvalue()
 
 
-CHROME_ZIP = archive(
-    ('chrome-linux64/', b'', stat.S_IFDIR | 0o755),
-    ('chrome-linux64/chrome', b'#!/bin/sh\n', stat.S_IFREG | 0o777),
-    ('chrome-linux64/lib.so', b'', 0),
-    ('chrome-linux64/chrome-link', b'chrome', stat.S_IFLNK | 0o777),
-)
-
-
 def client(responses: dict[str, bytes], requested: list[str] | None = None) -> httpx.AsyncClient:
     def handle(request: httpx.Request) -> httpx.Response:
         if requested is not None:
@@ -101,39 +94,65 @@ def test_no_build_for_linux_on_arm(monkeypatch: pytest.MonkeyPatch) -> None:
         chrome_for_testing_platform()
 
 
-@pytest.mark.usefixtures('linux')
-async def test_downloads_and_extracts_the_stable_build_once(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ('system', 'machine', 'plat', 'name'),
+    [
+        ('linux', 'x86_64', 'linux64', 'chrome'),
+        ('darwin', 'arm64', 'mac-arm64', 'Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing'),
+        ('win32', 'AMD64', 'win64', 'chrome.exe'),
+    ],
+)
+async def test_downloads_and_extracts_the_stable_build_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, system: str, machine: str, plat: str, name: str
+) -> None:
+    monkeypatch.setattr(sys, 'platform', system)
+    monkeypatch.setattr(platform, 'machine', lambda: machine)
+    url = f'https://storage.googleapis.com/chrome-for-testing-public/150.0.1/{plat}/chrome-{plat}.zip'
+    zipped = archive(
+        (f'chrome-{plat}/', b'', stat.S_IFDIR | 0o755),
+        (f'chrome-{plat}/{name}', b'#!/bin/sh\n', stat.S_IFREG | 0o777),
+        (f'chrome-{plat}/lib.so', b'', 0),
+        (f'chrome-{plat}/chrome-link', b'lib.so', stat.S_IFLNK | 0o777),
+    )
     requested: list[str] = []
     shown: list[str] = []
-    async with client({CFT_MANIFEST_URL: manifest(), ZIP_URL: CHROME_ZIP}, requested) as http:
+    async with client({CFT_MANIFEST_URL: manifest(plat, url=url), url: zipped}, requested) as http:
         binary = await download_chrome_for_testing(tmp_path, client=http, on_status=shown.append)
-        assert binary == tmp_path / '150.0.1' / 'chrome-linux64' / 'chrome'
+        assert binary == tmp_path / '150.0.1' / f'chrome-{plat}' / name
         # Executable, and writable by no one but the owner, whatever mode the archive gave it.
         assert binary.read_bytes() == b'#!/bin/sh\n' and binary.stat().st_mode & 0o777 == 0o755
-        assert (binary.parent / 'chrome-link').is_symlink()
+        assert (tmp_path / '150.0.1' / f'chrome-{plat}' / 'chrome-link').is_symlink()
         assert sorted(path.name for path in tmp_path.iterdir()) == ['150.0.1'], 'the archive and staging are gone'
         assert shown == [
-            'Checking the current Chrome for Testing (linux64)...',
-            'Downloading Chrome for Testing 150.0.1 (linux64)...',
+            f'Checking the current Chrome for Testing ({plat})...',
+            f'Downloading Chrome for Testing 150.0.1 ({plat})...',
             'Extracting Chrome for Testing 150.0.1...',
         ]
         assert await download_chrome_for_testing(tmp_path, client=http) == binary
-    assert requested == [CFT_MANIFEST_URL, ZIP_URL, CFT_MANIFEST_URL]
+    assert requested == [CFT_MANIFEST_URL, url, CFT_MANIFEST_URL]
 
 
 @pytest.mark.usefixtures('linux')
 @pytest.mark.parametrize(
     ('entries', 'error'),
     [
-        ((('../escape', b'x', stat.S_IFREG | 0o644),), "Refusing to extract '../escape'"),
-        ((('chrome-linux64/out', b'../../../etc', stat.S_IFLNK | 0o777),), 'a link out of'),
+        ((('../escape', b'x', stat.S_IFREG | 0o644),), "Refusing to extract '../escape' outside"),
+        ((('/abs', b'x', stat.S_IFREG | 0o644),), "Refusing to extract '/abs' outside"),
+        ((('C:/x', b'x', stat.S_IFREG | 0o644),), "Refusing to extract 'C:/x' outside"),
+        ((('./', b'', stat.S_IFDIR | 0o755),), "Refusing to extract './' outside"),
+        (
+            (('chrome-linux64/out', b'../../../etc', stat.S_IFLNK | 0o777),),
+            "Refusing to extract '../../../etc' outside",
+        ),
+        # A link that steps out and back in would point elsewhere once the install is moved into place.
+        ((('chrome-linux64/out', b'../chrome-linux64/x', stat.S_IFLNK | 0o777),), 'outside'),
+        ((('chrome-linux64/out', b'/etc', stat.S_IFLNK | 0o777),), "Refusing to extract '/etc' outside"),
         (
             (
-                # Inside the download when extracted, until a later entry makes `next` lead out of it.
-                ('chrome-linux64/out', b'next/x', stat.S_IFLNK | 0o777),
-                ('chrome-linux64/next', b'../../..', stat.S_IFLNK | 0o777),
+                ('chrome-linux64/next', b'sub', stat.S_IFLNK | 0o777),
+                ('chrome-linux64/next/x', b'x', stat.S_IFREG | 0o644),
             ),
-            'a link out of',
+            "Refusing to extract 'chrome-linux64/next/x' through a link",
         ),
         ((('chrome-linux64/other', b'x', stat.S_IFREG | 0o644),), 'has no chrome-linux64/chrome'),
     ],
@@ -147,6 +166,58 @@ async def test_an_archive_that_leaves_its_folder_or_lacks_chrome_is_refused(
     assert not (tmp_path / 'escape').exists()
     # Nothing is left to be taken for a finished install next time.
     assert list((tmp_path / 'dest').iterdir()) == []
+
+
+@pytest.mark.usefixtures('linux')
+async def test_a_file_replacing_a_link_is_not_written_through_it(tmp_path: Path) -> None:
+    with pytest.warns(UserWarning, match='Duplicate name'):
+        zipped = archive(
+            ('chrome-linux64/chrome', b'link', stat.S_IFLNK | 0o777),
+            ('chrome-linux64/link', b'', 0),
+            ('chrome-linux64/chrome', b'#!/bin/sh\n', stat.S_IFREG | 0o755),
+        )
+    async with client({CFT_MANIFEST_URL: manifest(), ZIP_URL: zipped}) as http:
+        binary = await download_chrome_for_testing(tmp_path, client=http)
+    assert not binary.is_symlink() and (binary.parent / 'link').read_bytes() == b''
+
+
+@pytest.mark.skipif(sys.platform == 'win32', reason='POSIX permissions')
+@pytest.mark.usefixtures('linux')
+async def test_a_download_folder_others_can_write_to_is_refused(tmp_path: Path) -> None:
+    shared = tmp_path / 'shared'
+    (shared / '150.0.1' / 'chrome-linux64').mkdir(parents=True)
+    (shared / '150.0.1' / 'chrome-linux64' / 'chrome').write_bytes(b'planted')
+    shared.chmod(0o777)
+    requested: list[str] = []
+    async with client({CFT_MANIFEST_URL: manifest()}, requested) as http:
+        with pytest.raises(RuntimeError, match='which other users can write to'):
+            await download_chrome_for_testing(shared, client=http)
+    assert requested == [CFT_MANIFEST_URL]
+
+
+@pytest.mark.usefixtures('linux')
+async def test_a_cancelled_download_leaves_nothing_behind(tmp_path: Path) -> None:
+    started = anyio.Event()
+
+    async def stream() -> AsyncIterator[bytes]:
+        yield b'partial'
+        started.set()
+        await anyio.sleep_forever()
+        # Cancelled while waiting for the rest.
+        yield b''  # pragma: no cover
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        return (
+            httpx.Response(200, content=manifest())
+            if str(request.url) == CFT_MANIFEST_URL
+            else httpx.Response(200, content=stream())
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as http, anyio.create_task_group() as tg:
+        tg.start_soon(partial(download_chrome_for_testing, tmp_path, client=http))
+        await started.wait()
+        tg.cancel_scope.cancel()
+    assert list(tmp_path.iterdir()) == []
 
 
 @pytest.mark.usefixtures('linux')

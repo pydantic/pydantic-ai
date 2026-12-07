@@ -40,6 +40,7 @@ from pydantic_ai_pax.plugins.menus import Dialogs, FieldRow, SettingsMenu
 from pydantic_ai_pax.runtime.permissions import require_tool_approval
 from pydantic_ai_pax.ui.menus.field_menu import first_error
 from pydantic_ai_pax.ui.rendering import theme
+from pydantic_ai_pax.ui.rendering.tool_output import terminal_text
 
 CAPABILITY_ID = 'cdp_browser'
 _DESCRIPTION = (
@@ -372,7 +373,7 @@ async def download_chrome(source: CDPBrowserSource[DepsT], dialogs: Dialogs) -> 
     try:
         finished = await dialogs.wait(
             title='Download Chrome',
-            description=f'Downloading Chrome for Testing ({plat}) into {dest}. Press Esc to cancel.',
+            description=f'Downloading Chrome for Testing ({plat}) into {terminal_text(str(dest), keep="")}. Press Esc to cancel.',
             task=task,
         )
     except (RuntimeError, httpx.HTTPError, OSError) as exc:
@@ -380,4 +381,6 @@ async def download_chrome(source: CDPBrowserSource[DepsT], dialogs: Dialogs) -> 
     if not finished:
         return ['Download cancelled.']
     source.save(source.settings.model_copy(update={'chrome_path': str(downloaded[0])}))
-    return [f'Downloaded Chrome for Testing to {downloaded[0]} and saved it as the Chrome path.']
+    return [
+        f'Downloaded Chrome for Testing to {terminal_text(str(downloaded[0]), keep="")} and saved it as the Chrome path.'
+    ]

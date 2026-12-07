@@ -13,7 +13,7 @@ import zipfile
 from collections.abc import Callable
 from contextlib import nullcontext
 from functools import partial
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 import anyio
 import httpx
@@ -68,36 +68,53 @@ def _binary_path(plat: str) -> Path:
     return folder / 'chrome'
 
 
+def _member(name: str) -> PurePosixPath:
+    """An archive name or link target as a path below its folder, checked without touching the filesystem."""
+    path = PurePosixPath(name.replace('\\', '/'))
+    if not path.parts or path.is_absolute() or any(part == '..' or ':' in part for part in path.parts):
+        raise RuntimeError(f'Refusing to extract {name!r} outside the download')
+    return path
+
+
 def _extract_zip(archive: Path, dest: Path) -> None:
-    """Extract `archive` into `dest`, keeping links and executable bits, and refusing anything that leaves `dest`."""
+    """Extract `archive` into `dest`, keeping links and executable bits, and refusing anything that leaves `dest`.
+
+    Names and link targets must stay below their folder without `..`, and nothing is written through a link, so
+    every link points inside its own folder wherever `dest` is later moved.
+    """
     with zipfile.ZipFile(archive) as zf:
         for info in zf.infolist():
             _extract_entry(zf, info, dest)
-    # A link is checked once every entry is in place, since a later entry can change where an earlier one points.
-    root = dest.resolve()
-    for path in dest.rglob('*'):
-        if path.is_symlink() and not path.resolve().is_relative_to(root):
-            raise RuntimeError(f'Refusing {path.relative_to(dest)}, a link out of the download')
 
 
 def _extract_entry(zf: zipfile.ZipFile, info: zipfile.ZipInfo, dest: Path) -> None:
-    target = (dest / info.filename).resolve()
-    if not target.is_relative_to(dest.resolve()):
-        raise RuntimeError(f'Refusing to extract {info.filename!r} outside the download')
+    parts = _member(info.filename).parts
+    target = dest.joinpath(*parts)
+    if any(dest.joinpath(*parts[:i]).is_symlink() for i in range(1, len(parts))):
+        raise RuntimeError(f'Refusing to extract {info.filename!r} through a link')
     mode = info.external_attr >> 16
     target.parent.mkdir(parents=True, exist_ok=True)
-    if stat.S_ISLNK(mode):
-        target.unlink(missing_ok=True)
-        os.symlink(zf.read(info).decode(), target)
-    elif info.is_dir():
+    if info.is_dir():
         target.mkdir(exist_ok=True)
-    else:
-        with zf.open(info) as src, target.open('wb') as out:
-            while chunk := src.read(65536):
-                out.write(chunk)
-        if mode:
-            # Only the owner can replace a file Pax later runs.
-            target.chmod(mode & 0o755)
+        return
+    target.unlink(missing_ok=True)
+    if stat.S_ISLNK(mode):
+        os.symlink(_member(zf.read(info).decode()), target)
+        return
+    with zf.open(info) as src, target.open('xb') as out:
+        while chunk := src.read(65536):
+            out.write(chunk)
+    if mode:
+        # Only the owner can replace a file Pax later runs.
+        target.chmod(mode & 0o755)
+
+
+def _private_dir(path: Path) -> None:
+    """Create `path` for this user alone, and refuse one another user could write to, as Pax runs what is in it."""
+    path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    info = path.stat()
+    if sys.platform != 'win32' and (info.st_uid != os.getuid() or info.st_mode & 0o022):
+        raise RuntimeError(f'Refusing {path}, which other users can write to.')
 
 
 def _publish(staged: Path, install_dir: Path, binary: Path) -> None:
@@ -117,12 +134,15 @@ async def download_chrome_for_testing(
 ) -> Path:
     """Download the current stable Chrome for Testing into `dest_root/VERSION`, and return its executable.
 
-    A version already there is not downloaded again. The archive must come from Google's Chrome for Testing storage
-    over HTTPS, without redirects, and is extracted next to its final place and moved there only once complete.
+    A version already there is not downloaded again, in a folder only this user can write to. The archive must come
+    from Google's Chrome for Testing storage over HTTPS, without redirects or proxy settings from the environment, and
+    is extracted next to its final place and moved there only once complete.
     """
     plat = chrome_for_testing_platform()
     async with (
-        httpx.AsyncClient(timeout=httpx.Timeout(30.0, read=300.0)) if client is None else nullcontext(client)
+        httpx.AsyncClient(timeout=httpx.Timeout(30.0, read=300.0), trust_env=False)
+        if client is None
+        else nullcontext(client)
     ) as http:
         on_status(f'Checking the current Chrome for Testing ({plat})...')
         response = await http.get(manifest_url)
@@ -134,9 +154,9 @@ async def download_chrome_for_testing(
         if not VERSION.fullmatch(stable.version) or not url.startswith(DOWNLOADS):
             raise RuntimeError(f'Refusing Chrome for Testing {stable.version!r} from {url!r}.')
         install_dir = dest_root / stable.version
+        await anyio.to_thread.run_sync(_private_dir, dest_root)
         if await anyio.Path(install_dir / _binary_path(plat)).is_file():
             return install_dir / _binary_path(plat)
-        await anyio.Path(dest_root).mkdir(parents=True, exist_ok=True)
         staging = Path(await anyio.to_thread.run_sync(partial(tempfile.mkdtemp, dir=dest_root, prefix='.download-')))
         try:
             archive = staging / f'chrome-{plat}.zip'
@@ -150,5 +170,6 @@ async def download_chrome_for_testing(
             await anyio.to_thread.run_sync(partial(_extract_zip, archive, staging / 'install'))
             await anyio.to_thread.run_sync(partial(_publish, staging / 'install', install_dir, _binary_path(plat)))
         finally:
-            await anyio.to_thread.run_sync(partial(shutil.rmtree, staging, ignore_errors=True))
+            with anyio.CancelScope(shield=True):
+                await anyio.to_thread.run_sync(partial(shutil.rmtree, staging, ignore_errors=True))
         return install_dir / _binary_path(plat)
