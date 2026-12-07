@@ -83,7 +83,7 @@ from .._cancel import (
     take_run_binding,
 )
 from .._compaction_requests import RequestedCompaction, claim_compaction_only_run
-from .._deferred_capabilities import registered_loaded_capability_ids
+from .._deferred_capabilities import is_deferred, registered_loaded_capability_ids
 from .._instructions import AgentInstructions, lowered_block_id
 from .._output import OutputToolset
 from .._run_context import (
@@ -4334,7 +4334,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         # one, or a second loader toolset then errors on the reserved `load_capability` name
         # (cf. https://github.com/pydantic/pydantic-ai/issues/5047).
         if inject_deferred_loader and (
-            any(capability.defer_loading is True for capability in capabilities.values())
+            any(is_deferred(capability) for capability in capabilities.values())
             and not has_capability_type([run_capability], DeferredCapabilityLoader)
         ):
             run_capability = CombinedCapability([run_capability, DeferredCapabilityLoader()])
@@ -5821,7 +5821,7 @@ def _realtime_deferred_capability_ids(run_context: RunContext[Any], model: Realt
     deferred = {
         capability_id: capability
         for capability_id, capability in run_context.capabilities.items()
-        if capability.defer_loading is True
+        if is_deferred(capability)
     }
     if native_tool_capability_ids := [
         capability_id for capability_id, capability in deferred.items() if capability.get_native_tools() or ()
@@ -6128,7 +6128,7 @@ def _reject_nested_deferral(capability: AbstractCapability[Any]) -> None:
     """Reject a deferred capability inside another one: loading the outer one reveals everything in it."""
     for inner in leaf_capabilities(capability):
         # One without an `id` is left to the explicit-`id` check, which names the actual problem.
-        if inner is not capability and inner.defer_loading is True and inner.id is not None:
+        if inner is not capability and is_deferred(inner) and inner.id is not None:
             raise exceptions.UserError(
                 f'Deferred capability {inner.id!r} is inside deferred capability {capability.id!r}. '
                 f'Loading {capability.id!r} already loads everything in it, so remove `defer_loading=True` '
@@ -6153,17 +6153,17 @@ def _validate_capability_ids(capabilities: Sequence[AbstractCapability[Any]]) ->
     """
     owners: dict[str, AbstractCapability[Any]] = {}
     for cap in capabilities:
-        if cap.defer_loading is True and cap._has_get_workspace:  # pyright: ignore[reportPrivateUsage]
+        if is_deferred(cap) and cap._has_get_workspace:  # pyright: ignore[reportPrivateUsage]
             raise exceptions.UserError(
                 f"`{type(cap).__name__}` supplies the run's workspace, which is chosen when the run starts, so it "
                 "can't be deferred. Remove `defer_loading=True`."
             )
-        if cap.defer_loading is True and cap.id is None:
+        if is_deferred(cap) and cap.id is None:
             raise exceptions.UserError(
                 'Deferred capabilities must use stable explicit `id` values. '
                 'Pass `id=...` when using `defer_loading=True`.'
             )
-        if cap.defer_loading is True:
+        if is_deferred(cap):
             _reject_nested_deferral(cap)
         if cap.id is None:
             continue
@@ -6305,7 +6305,7 @@ def _session_loaded_capability_ids(
     loaded = [
         (capability_id, capability)
         for capability_id in _instructions.LoadedInstructionValues.of(message_history or ()).stated_in_history
-        if (capability := run_context.capabilities.get(capability_id)) is not None and capability.defer_loading is True
+        if (capability := run_context.capabilities.get(capability_id)) is not None and is_deferred(capability)
     ]
     ids = [
         capability_id

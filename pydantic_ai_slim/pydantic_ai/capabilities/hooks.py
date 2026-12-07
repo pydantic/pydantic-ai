@@ -24,7 +24,7 @@ import warnings
 from collections.abc import AsyncIterable, Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from functools import cached_property
-from typing import TYPE_CHECKING, Any, Generic, Protocol, TypeVar, overload
+from typing import TYPE_CHECKING, Any, Generic, Literal, Protocol, TypeVar, overload
 
 import anyio
 from pydantic import ValidationError
@@ -873,7 +873,7 @@ class Hooks(AbstractCapability[AgentDepsT]):
         ordering: CapabilityOrdering | None = None,
         id: str | None = None,
         description: str | None = None,
-        defer_loading: bool = False,
+        defer_loading: bool | Literal['requires_approval'] = False,
     ):
         self.id = id
         self.description = description

@@ -7,6 +7,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any, TypeAlias
 
+from pydantic_ai._deferred_capabilities import is_deferred
 from pydantic_ai._run_context import AgentDepsT, RunContext
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.toolsets import AbstractToolset, AgentToolset
@@ -61,7 +62,7 @@ class DynamicCapability(AbstractCapability[AgentDepsT]):
     def __post_init__(self) -> None:
         # Forwarding this to the returned capability would be ambiguous: the factory
         # may return None, or a capability that deliberately chose its own loading state/id.
-        if self.defer_loading is True:
+        if is_deferred(self):
             raise UserError(
                 '`defer_loading` is not supported on `DynamicCapability` — '
                 'set it on the capability the factory returns instead.'

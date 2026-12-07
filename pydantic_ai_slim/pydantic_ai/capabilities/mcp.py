@@ -3,7 +3,7 @@ from __future__ import annotations
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from functools import cached_property
-from typing import TYPE_CHECKING, Any, TypeAlias
+from typing import TYPE_CHECKING, Any, Literal, TypeAlias
 from urllib.parse import urlparse
 
 from pydantic_ai import _utils
@@ -113,7 +113,7 @@ class MCP(NativeOrLocalTool[AgentDepsT]):
         tool_prefix: str | bool | None = None,
         description: str | None = None,
         include_instructions: bool = True,
-        defer_loading: bool = False,
+        defer_loading: bool | Literal['requires_approval'] = False,
     ) -> None:
         if tool_prefix == '':
             raise UserError(
@@ -374,7 +374,7 @@ class MCP(NativeOrLocalTool[AgentDepsT]):
         tool_prefix: str | bool | None = None,
         description: str | None = None,
         include_instructions: bool = True,
-        defer_loading: bool = False,
+        defer_loading: bool | Literal['requires_approval'] = False,
     ) -> MCP[AgentDepsT]:
         """Construct an `MCP` capability from spec-serializable args.
 

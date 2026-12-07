@@ -13,11 +13,13 @@ from pydantic_ai._deferred_capabilities import (
     LoadCapabilityArgs,
     LoadCapabilityCallPart,
     LoadCapabilityReturn,
+    is_deferred,
+    requires_load_approval,
 )
 from pydantic_ai._enqueue import CapabilityLoadRecord, PendingMessage, PendingMessageQueue
 from pydantic_ai._instructions import resolve_sourced_instructions
 from pydantic_ai._run_context import AgentDepsT, RunContext
-from pydantic_ai.exceptions import ModelRetry, UserError
+from pydantic_ai.exceptions import ApprovalRequired, ModelRetry, UserError
 from pydantic_ai.messages import (
     CapabilityInstructionSource,
     CapabilityLoadDeltaPart,
@@ -114,7 +116,7 @@ class DeferredCapabilityLoaderToolset(WrapperToolset[AgentDepsT]):
             # capabilities (the loader itself, tool search, ...) whose ids are
             # meaningless, and sometimes randomly suffixed, to the model.
             available_ids = (
-                ', '.join(repr(cap_id) for cap_id, cap in sorted(ctx.capabilities.items()) if cap.defer_loading is True)
+                ', '.join(repr(cap_id) for cap_id, cap in sorted(ctx.capabilities.items()) if is_deferred(cap))
                 or 'none'
             )
             raise ModelRetry(
@@ -134,11 +136,16 @@ class DeferredCapabilityLoaderToolset(WrapperToolset[AgentDepsT]):
                     'message': LOAD_CAPABILITY_ALREADY_ACTIVE_MESSAGE_TEMPLATE.format(capability_id=capability_id)
                 }
             )
-        if capability.defer_loading is not True:
+        if not is_deferred(capability):
             # Inactive without being deferred itself, so it sits inside a deferred capability that isn't loaded yet.
             raise ModelRetry(_part_of_unloaded_group_message(ctx, capability_id))
         if _is_duplicate_load_in_response(ctx, capability_id):
             raise ModelRetry(LOAD_CAPABILITY_DUPLICATE_CALL_MESSAGE_TEMPLATE.format(capability_id=capability_id))
+        if requires_load_approval(capability) and not ctx.tool_call_approved:
+            # The standard approval flow: the run pauses with a `DeferredToolRequests` approval, and a denial
+            # reaches the model as the tool's result, leaving the capability unloaded. Only the model's load is
+            # gated: `ctx.load_capability()` from code is the application's own decision.
+            raise ApprovalRequired(metadata={'capability_id': capability_id})
 
         # The return only confirms the load: the next request records the capability's instructions as an
         # `InstructionDeltaPart` for `capability:<id>`, which models receive in the system voice, the voice
@@ -259,7 +266,7 @@ def load_capability(capability: str | AbstractCapability[AgentDepsT], ctx: RunCo
         model_loads = window.response is not None and bool(_load_calls_in(window.response, capability_id))
     if capability_id in ctx.active_capability_ids or model_loads:
         return False
-    if ctx.capabilities[capability_id].defer_loading is not True:
+    if not is_deferred(ctx.capabilities[capability_id]):
         # Inactive without being deferred itself, so it sits inside a deferred capability that isn't loaded yet.
         raise UserError(_part_of_unloaded_group_message(ctx, capability_id))
 
@@ -333,7 +340,7 @@ def _part_of_unloaded_group_message(ctx: RunContext[Any], capability_id: str) ->
     groups = [
         group_id
         for group_id, group in ctx.capabilities.items()
-        if group.defer_loading is True
+        if is_deferred(group)
         and group_id not in ctx.loaded_capability_ids
         and any(inner is capability for inner in _beneath(group))
     ]

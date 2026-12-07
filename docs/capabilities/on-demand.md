@@ -556,6 +556,76 @@ async def load_refunds(
 
 Register `hooks` on the agent alongside the `refunds` capability. The hook runs for every tool call, including the model's own `load_capability` calls, so check which tool it's handling.
 
+## Requiring approval to load {#requiring-approval-to-load}
+
+Some capabilities are worth gating: a browser that can act on the user's behalf, or an integration with write access to their accounts. Set `defer_loading='requires_approval'` and the capability is deferred exactly like `defer_loading=True`, but the model's `load_capability` call for it needs the user's approval before anything loads.
+
+The catalog line the model sees says so (`- browser: Browse the web. (needs the user's approval to load)`), so the model can tell the user before asking, and the line stays the same for the whole run. The run then pauses like any [tool call that needs approval](../deferred-tools.md#human-in-the-loop-tool-approval): the output is a [`DeferredToolRequests`][pydantic_ai.output.DeferredToolRequests] with the `load_capability` call in `approvals`, and its `metadata` holds the `capability_id`. Your application answers with [`DeferredToolResults`][pydantic_ai.tools.DeferredToolResults]:
+
+```python {title="load_capability_approval.py"}
+from pydantic_ai import Agent, DeferredToolRequests, DeferredToolResults, ToolDenied
+from pydantic_ai.capabilities import Capability
+from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart, ToolReturnPart
+from pydantic_ai.models.function import AgentInfo, FunctionModel
+
+browser = Capability(
+    id='browser',
+    description='Browse the web.',
+    instructions='Only open pages the user asked about.',
+    defer_loading='requires_approval',
+)
+
+
+@browser.tool_plain
+def open_page(url: str) -> str:
+    """Open a page and return its text."""
+    return f'Contents of {url}'
+
+
+def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    # Stands in for an LLM: ask to load the browser, open a page once its tool is available, then answer.
+    last_part = messages[-1].parts[-1]
+    if isinstance(last_part, ToolReturnPart) and last_part.tool_name == 'open_page':
+        return ModelResponse(parts=[TextPart(last_part.model_response_str())])
+    if isinstance(last_part, ToolReturnPart):  # The load was denied.
+        return ModelResponse(parts=[TextPart(f'I could not browse: {last_part.model_response_str()}')])
+    if any(tool.name == 'open_page' for tool in info.function_tools):
+        return ModelResponse(parts=[ToolCallPart('open_page', {'url': 'https://example.com'})])
+    return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'browser'}, tool_call_id='load-browser')])
+
+
+agent = Agent(
+    FunctionModel(model_fn),
+    capabilities=[browser],
+    output_type=[str, DeferredToolRequests],
+)
+
+result = agent.run_sync('What is on example.com?')
+requests = result.output
+assert isinstance(requests, DeferredToolRequests)
+print(requests.approvals[0].tool_name, requests.metadata)
+#> load_capability {'load-browser': {'capability_id': 'browser'}}
+
+# Ask the user, then resume with their answer.
+approved = agent.run_sync(
+    message_history=result.all_messages(),
+    deferred_tool_results=DeferredToolResults(approvals={'load-browser': True}),
+)
+print(approved.output)
+#> Contents of https://example.com
+
+denied = agent.run_sync(
+    message_history=result.all_messages(),
+    deferred_tool_results=DeferredToolResults(approvals={'load-browser': ToolDenied('The user said no.')}),
+)
+print(denied.output)
+#> I could not browse: The user said no.
+```
+
+An approved load proceeds as any other: the capability's instructions and tools reach the model on its next request, and [the load is recorded in message history](#resumable-across-runs), so it stays loaded when you resume the conversation. A denied load leaves the capability unloaded; the model receives the denial as the result of its call, and may ask again. See [human-in-the-loop tool approval](../deferred-tools.md#human-in-the-loop-tool-approval) for how your application collects the answer. Under [durable execution](../durable_execution/overview.md), the approval works as it does for any tool.
+
+The gate is on the model's call only. A [load from code](#loading-from-code), with `ctx.load_capability()`, isn't gated: your application deciding to load is its own approval. `'requires_approval'` is accepted wherever `True` is, with the same requirements (a stable `id`, and a `description` to help the model route) and the same restrictions: it's rejected on a [`DynamicCapability`][pydantic_ai.capabilities.DynamicCapability] and on a member of a [deferred group](#deferring-several-capabilities-as-one), where it goes on the group instead. It applies to capabilities only; a tool's `defer_loading` stays a plain `bool`.
+
 ## Loading skills from Markdown files
 
 If you already keep your skills as Markdown files with YAML frontmatter — the format used by [Anthropic Agent Skills](https://www.anthropic.com/engineering/equipping-agents-for-the-real-world-with-agent-skills) — you can wrap each one in a [`Capability`][pydantic_ai.capabilities.Capability] with a few lines of glue.

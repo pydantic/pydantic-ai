@@ -186,7 +186,7 @@ class SpendLimits(AbstractCapability[AgentDepsT]):
                 stacklevel=2,
             )
 
-        if self.defer_loading is True:
+        if self.defer_loading:
             raise UserError(
                 '`defer_loading` is not supported on `SpendLimits`: the enforcement and accounting '
                 'hooks do not run until the capability is loaded, so an exhausted budget would not '
