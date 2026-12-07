@@ -626,6 +626,29 @@ class TestSkillCatalog:
         with pytest.warns(UserWarning, match=r'Skills are off: \[Errno 13\] Permission denied'):
             assert 'release' not in (await run_once(loaded, broken)).instructions
 
+    async def test_another_skills_still_loads_beside_a_launch_folder_that_fails(
+        self, project: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        write_skill(project / '.agents' / 'skills', 'review', description='Project review.')
+        write_skill(project / 'team', 'deploy', description='Team deploy.')
+
+        async def fail(self: Skills[None], workspace: object) -> None:
+            raise PermissionError(13, 'Permission denied')
+
+        monkeypatch.setattr(Skills, 'load', fail)
+        coder, _ = await load_coder()
+        session = Session(
+            create_stock_agent(TestModel(call_tools=[], custom_output_text='done')),
+            deps=None,
+            workspace=project,
+            plugins=[*coder.capabilities, Skills[None](['team'])],
+        )
+        result = await session.prompt('go')
+
+        instructions = first_instructions(result.all_messages())
+        assert '- deploy: Team deploy.' in instructions
+        assert 'Project review.' not in instructions
+
     async def test_skills_are_off_where_clai_has_no_local_workspace(
         self, project: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:

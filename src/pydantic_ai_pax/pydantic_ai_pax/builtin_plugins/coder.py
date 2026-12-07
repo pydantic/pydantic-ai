@@ -428,29 +428,29 @@ class _ProjectSkills(WrapperCapability[DepsT]):
     project: LocalWorkspaceBackend = field(kw_only=True)
     """The session's directory (`PluginHost.workspace`), where the commands' skills are read."""
 
-    skills: Skills[DepsT] = field(kw_only=True)
-    """`coder`'s `Skills` for the project directory, as the group holds it until another `Skills` combines with it."""
+    skills: Skills[DepsT] | None = field(kw_only=True)
+    """`coder`'s `Skills` for the project directory, which the group holds; `None`, and an empty group, where they
+    failed to load."""
 
     skills_in: Callable[[Path], Awaitable[Skills[DepsT] | None]] = field(kw_only=True)
-    """The model's `Skills` for a directory, or `None` where the project directory's failed to load."""
+    """The model's `Skills` for a directory: `skills` in the project's repository, its own elsewhere."""
 
     async def for_run(self, ctx: RunContext[DepsT]) -> AbstractCapability[DepsT]:
         if not ctx.workspace.attached:
             ctx = replace(ctx, workspace=Workspace(self.project))
         # Combined with another `Skills`, the group serves that one's libraries too, so it is kept as it is.
-        held = self.wrapped.capabilities if isinstance(self.wrapped, CombinedCapability) else ()
-        if len(held) != 1 or held[0] is not self.skills or not isinstance(ctx.workspace.backend, LocalWorkspaceBackend):
+        held = self.wrapped.capabilities if isinstance(self.wrapped, CombinedCapability) else [self.wrapped]
+        alone = [id(capability) for capability in held] == ([] if self.skills is None else [id(self.skills)])
+        if not alone or not isinstance(ctx.workspace.backend, LocalWorkspaceBackend):
             return await super().for_run(ctx)
         skills = await self.skills_in(Path(await ctx.workspace.working_dir()))
-        if skills is None:
-            return CombinedCapability([])
-        if skills is self.skills:
+        if skills is self.skills or skills is None:
             return await super().for_run(ctx)
         try:
             return await super(_ProjectSkills, replace(self, wrapped=CombinedCapability([skills]))).for_run(ctx)
         except (UserError, ValueError, OSError) as exc:
             # As at load: a folder that fails there leaves skills out of this run, not the file and shell tools.
-            warnings.warn(terminal_text(f'Skills are off: {exc}', keep=''), UserWarning, stacklevel=2)
+            warnings.warn(terminal_text(f'Skills are off: {exc}', keep=''), UserWarning)
             return CombinedCapability([])
 
 
@@ -493,7 +493,6 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
         super().__init__(host, settings)
         self._skills: Skills[DepsT] | None = None
         self._skills_repository: tuple[Path, ...] = ()
-        self._skills_off = False
         self._skill_workspace: LocalWorkspaceBackend | None = None
         self._skill_definitions: tuple[SkillDefinition, ...] = ()
         self._skill_notices: tuple[str, ...] = ()
@@ -517,7 +516,6 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
         directory = self.host.workspace
         self._skills_repository = await _repository(directory)
         libraries = await self._skill_libraries(self._skills_repository)
-        self._skills = self._model_skills(libraries)
         self._skill_workspace = LocalWorkspaceBackend(directory)
         listed = Skills[DepsT](libraries, missing_directories='skip', duplicate_names='keep_first')
         try:
@@ -526,8 +524,8 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
             # A misconfigured or unreadable folder would otherwise fail every turn, so runs here leave skills
             # out and the file and shell tools still load.
             self._skill_notices = (f'Skills are off: {exc}',)
-            self._skills_off = True
             return
+        self._skills = self._model_skills(libraries)
         self._skill_definitions = catalog.skills
         # Only skipped skills are reported. Fields such as `allowed-tools` belong to other clients that share
         # the skill folders, so naming them at every launch would be a warning nobody can act on.
@@ -560,7 +558,7 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
         """
         directories = await _repository(directory)
         if directories == self._skills_repository:
-            return None if self._skills_off else self._skills
+            return self._skills
         return self._model_skills(await self._skill_libraries(directories))
 
     async def _offered_models(self) -> tuple[str, ...]:
@@ -661,10 +659,10 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
             capabilities.append(self._cache_monitor)
         if settings.require_verification:
             capabilities.append(RequireVerification[DepsT]())
-        if self._skills is not None and self._skill_workspace is not None:
+        if self._skill_workspace is not None:
             capabilities.append(
                 _ProjectSkills[DepsT](
-                    CombinedCapability([self._skills]),
+                    CombinedCapability([] if self._skills is None else [self._skills]),
                     project=self._skill_workspace,
                     skills=self._skills,
                     skills_in=self._skills_in,
