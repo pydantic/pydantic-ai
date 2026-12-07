@@ -6073,7 +6073,7 @@ class TestBrowserWideRequestCheck:
 
         assert browser.cdp.sent[-1][0] == method
 
-    async def test_child_targets_are_set_up_before_they_run(self, monkeypatch: pytest.MonkeyPatch) -> None:
+    async def test_child_targets_get_the_guard_script(self, monkeypatch: pytest.MonkeyPatch) -> None:
         attached = {'sessionId': 'child', 'targetInfo': {'type': 'worker'}}
         nested: dict[str, object] = {'method': 'Target.attachedToTarget', 'params': {**attached, 'sessionId': 'inner'}}
         deeper: dict[str, object] = {

@@ -366,7 +366,7 @@ keeps only the last one, so a second list would replace Playwright's.
 _ENFORCED_POLICY_CHILD_SCRIPT = 'delete self.WebSocket; delete self.WebSocketStream; delete self.WebTransport;'
 """Run in each dedicated script context, nested ones included, under an enforced policy.
 
-A page's init script and socket guard do not reach these contexts, so the APIs are removed there.
+A page's init script and socket guard do not reach these contexts.
 """
 
 _AUTO_ATTACH: dict[str, object] = {'autoAttach': True, 'waitForDebuggerOnStart': True, 'flatten': False}
