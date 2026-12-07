@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass, field, replace
+from dataclasses import KW_ONLY, dataclass, field, replace
 from typing import TYPE_CHECKING
 
 from pydantic_ai._capability_loads import deferred_capability_ids, keep_loaded_state
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.messages import ModelMessage, ModelRequest
 from pydantic_ai.tools import AgentDepsT, RunContext
+from pydantic_ai_harness._warn import positional_args_deprecated
 from pydantic_ai_harness.compaction._context_window import DEFAULT_CONTEXT_WINDOW
 from pydantic_ai_harness.compaction._pinning import reinject_pinned
 from pydantic_ai_harness.compaction._receipts import (
@@ -40,6 +41,9 @@ if TYPE_CHECKING:
     from pydantic_ai.models import ModelRequestContext
 
 
+@positional_args_deprecated(
+    'max_messages', 'max_tokens', 'keep_messages', 'keep_tokens', 'tokenizer', 'preserve_first_user_message', 'receipts'
+)
 @dataclass
 class SlidingWindowCompaction(AbstractCapability[AgentDepsT]):
     """Zero-cost sliding-window trimmer.
@@ -63,6 +67,7 @@ class SlidingWindowCompaction(AbstractCapability[AgentDepsT]):
         ```
     """
 
+    _: KW_ONLY
     max_messages: int | None = None
     """Trigger trimming when message count exceeds this value. `None` disables."""
 
