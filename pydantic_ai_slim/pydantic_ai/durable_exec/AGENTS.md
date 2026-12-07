@@ -146,7 +146,7 @@ while the label job checks the previous one can bring the label back: remove it 
 push's run checks the fingerprint again.
 
 The `area: durable-exec` status from `PR Review Gates` fails while the pull request touches gating
-entries (or carries `area:durable-exec`) and no sign-off covers them, and passes once one does. Removing
+entries and no sign-off covers them, and passes once one does. Removing
 the label is what re-runs it; a sign-off comment alone does not. It blocks a merge once it is a required check.
 
 `tests/durable_exec/test_durable_exec_contract_manifest.py` fails when the manifest is stale.

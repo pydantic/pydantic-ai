@@ -9,7 +9,7 @@ import shlex
 import shutil
 import subprocess
 import sys
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -2914,12 +2914,21 @@ def test_durable_exec_without_a_sign_off_fails_and_says_the_next_step():
     assert 'removes `needs-durable-exec-review`' in description
 
 
-def test_the_durable_label_alone_puts_a_pull_request_in_the_lane():
+def test_the_durable_label_alone_puts_a_pull_request_in_a_labelled_lane():
     labelled = ReviewGitHub(
         labels=['size: M', 'area:durable-exec'], durable=review_gates.DurableExecSignoff(0, True, 'ok')
     )
-    assert lane_verdict(labelled, DURABLE) == pr_gates.Verdict(summary=['ok'], description='ok')
+    lane = replace(DURABLE, label='area:durable-exec')
+    assert lane_verdict(labelled, lane) == pr_gates.Verdict(summary=['ok'], description='ok')
     assert labelled.durable_calls == [True]
+
+
+def test_the_configured_durable_lane_ignores_the_area_label():
+    labelled = ReviewGitHub(
+        labels=['size: M', 'area:durable-exec'], durable=review_gates.DurableExecSignoff(0, False, '')
+    )
+    assert lane_verdict(labelled, DURABLE) == pr_gates.Verdict(description='Not touched.')
+    assert labelled.durable_calls == [False]
 
 
 @pytest.mark.parametrize(

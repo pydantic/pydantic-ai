@@ -88,7 +88,9 @@ class AreaLane:
 AREA_LANES: tuple[AreaLane, ...] = (
     AreaLane(
         id='durable-exec',
-        label='area:durable-exec',
+        # `area:durable-exec` already marks PRs that only mention durable execution, such as releases, so the manifest
+        # entries alone decide the lane for now.
+        label=None,
         paths=(),
         fingerprint='durable-manifest',
         marker='durable-exec-signoff',
