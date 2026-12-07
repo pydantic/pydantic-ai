@@ -69,6 +69,7 @@ from pydantic_ai_pax.config import (
     PERMISSION_MODES,
     PERMISSIONS_SETTING as PERMISSIONS,
     SETTING_FIELDS,
+    PermissionMode,
     PluginSettings,
     Settings,
 )
@@ -105,13 +106,12 @@ from pydantic_ai_pax.runtime.git_actions import git_commands
 from pydantic_ai_pax.runtime.imported_sessions import IMPORT_SOURCES
 from pydantic_ai_pax.runtime.live_runtimes import Served
 from pydantic_ai_pax.runtime.permissions import (
-    UntrustedFloorMounts,
+    ReadOnlyModeMounts,
     effective_permissions,
     has_approval_handler,
     permissions_command,
     session_permissions,
     unattended_only,
-    untrusted_floor,
 )
 from pydantic_ai_pax.runtime.plan_mode import (
     SUBCOMMANDS as PLAN_SUBCOMMANDS,
@@ -960,8 +960,8 @@ class SessionRuntime(Generic[DepsT, OutputT]):
     """Per-session plan-mode toggle (`/plan` and `Shift+Tab`), off by default."""
     permissions: tuple[AgentCapability[DepsT], ...] = field(init=False)
     """`Permissions` for `run.permissions`, read on each tool call, and its denial of last resort; kept across runs."""
-    floor_mounts: UntrustedFloorMounts[DepsT] = field(init=False)
-    """Makes a supplied agent's writable `CodeMode` mounts read-only while the untrusted floor holds."""
+    floor_mounts: ReadOnlyModeMounts[DepsT] = field(init=False)
+    """Makes a supplied agent's writable `CodeMode` mounts read-only while `Permissions` is `read-only`."""
     _plan_approvals: HandleDeferredToolCalls[DepsT] | None = field(default=None, init=False, repr=False)
     _mid_turn_commands: MemoryObjectSendStream[str] | None = field(default=None, init=False, repr=False)
     _steering: MemoryObjectSendStream[str] | None = field(default=None, init=False, repr=False)
@@ -1181,16 +1181,13 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             managed_externally=self._has_external_plan_mode,
         )
         self.status.plan_mode = lambda: self.plan_mode.active
-        self.floor_mounts = UntrustedFloorMounts[DepsT](
-            lambda: (
-                not self.plan_mode.pending_on and untrusted_floor(self.context.chose_permissions, self.session.trust)
-            )
-        )
-        self.permissions = session_permissions(
-            lambda: (
-                'read-only' if self.plan_mode.pending_on else effective_permissions(self.context, self.session.trust)
-            )
-        )
+
+        def permission_mode() -> PermissionMode:
+            return 'read-only' if self.plan_mode.pending_on else effective_permissions(self.context, self.session.trust)
+
+        self.permissions = session_permissions(permission_mode)
+        # From the same mode `Permissions` asks by, so a mount is writable exactly when file writes stop asking.
+        self.floor_mounts = ReadOnlyModeMounts[DepsT](lambda: permission_mode() == 'read-only')
 
     def _existing_capabilities(self) -> tuple[AgentCapability[DepsT], ...]:
         """Supplied capabilities, plugin capabilities, and the agent's own capabilities (excluding session plan mode)."""

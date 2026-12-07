@@ -51,6 +51,7 @@ from pydantic_ai_pax.runtime.permissions import (
     call_approval_question,
     chose_mode,
     decision,
+    effective_permissions,
     floor_notice,
     proposed_diff,
     require_tool_approval,
@@ -549,21 +550,42 @@ async def test_trusting_the_folder_lifts_the_floor_and_a_projects_mode_is_no_cho
     assert f'Tool said: {UNANSWERED}' in output.getvalue()
 
 
-@pytest.mark.parametrize(
-    ('trusted', 'mode', 'read_only'),
-    [(False, None, True), (False, 'full', False), (True, None, False)],
-    ids=['untrusted floor', 'chosen mode', 'trusted'],
-)
-async def test_the_untrusted_floor_downgrades_a_supplied_agents_writable_code_mode_mounts(
-    tmp_path: Path, trusted: bool, mode: PermissionMode | None, read_only: bool
+async def test_a_supplied_agents_writable_code_mode_mounts_follow_the_mode_permissions_asks_by(
+    tmp_path: Path,
 ) -> None:
-    """`run_code` writes through its mount without a file tool, so `Permissions` can't hold those writes: `CodeMode` mounts read-only."""
-    shell, _ = runtime(tmp_path, Agent(TestModel(call_tools=[])), trusted=trusted)
+    """`run_code` writes through its mount without a file tool, so `Permissions` can't hold those writes.
+
+    `CodeMode` mounts read-only exactly while `Permissions` is `read-only`: on the untrusted floor until you trust the
+    folder or choose a mode, and when you choose `read-only`.
+    """
+    shell, _ = runtime(tmp_path, Agent(TestModel(call_tools=[])), trusted=False)
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
+
+    def mounts_read_only() -> bool:
+        return requires_read_only_mounts(shell.run_plugins(), ctx)
+
     try:
-        if mode is not None:
-            shell.context.set_setting([PERMISSIONS_SETTING, mode])
-        ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
-        assert requires_read_only_mounts(shell.run_plugins(), ctx) is read_only
+        assert mounts_read_only() and effective_permissions(shell.context, shell.session.trust) == 'read-only'
+        shell.context.set_setting([PERMISSIONS_SETTING, 'auto'])
+        assert not mounts_read_only()
+        shell.context.set_setting([PERMISSIONS_SETTING, 'read-only'])
+        assert mounts_read_only()
+        shell.context.set_setting([PERMISSIONS_SETTING, 'full'])
+        assert not mounts_read_only()
+    finally:
+        await shell.close('exit')
+
+
+async def test_trusting_the_folder_makes_the_code_mode_mounts_writable_when_permissions_stops_asking(
+    tmp_path: Path,
+) -> None:
+    shell, _ = runtime(tmp_path, Agent(TestModel(call_tools=[])), trusted=False)
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
+    try:
+        assert requires_read_only_mounts(shell.run_plugins(), ctx)
+        shell.session.trust = WorkspaceTrust(scope=trust_scope(tmp_path), trusted=True)
+        assert not requires_read_only_mounts(shell.run_plugins(), ctx)
+        assert effective_permissions(shell.context, shell.session.trust) == shell.context.settings.permissions
     finally:
         await shell.close('exit')
 
