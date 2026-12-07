@@ -1000,8 +1000,8 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
     frontend messages are reset to `None` as well.
 
     `'client'`: the frontend owns the system prompt. Frontend `SystemPromptPart`s
-    are used, at the frontend's authority: lowered to the user's like in server mode, not in the application's
-    voice. Request-level `instructions` are preserved as-is, and the agent's configured
+    are preserved as-is, as `sanitize_messages(max_authority='operator')` leaves them, since you chose to trust the
+    frontend with the system prompt. Request-level `instructions` are preserved as-is, and the agent's configured
     `system_prompt` is not injected — the caller is fully responsible for sending it
     on every turn if desired. To opt into the same fallback-to-configured behavior as
     server mode, add the
@@ -1338,8 +1338,9 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
         [`sanitize_messages`][pydantic_ai.messages.sanitize_messages] — see its
         docstring for the full list of what's stripped — with these adapter-specific settings:
 
-        - [`SystemPromptPart`][pydantic_ai.messages.SystemPromptPart]s are lowered to `max_authority='user'`,
-          whichever [`manage_system_prompt`][pydantic_ai.ui.UIAdapter.manage_system_prompt] is. In `'server'` mode
+        - [`SystemPromptPart`][pydantic_ai.messages.SystemPromptPart]s are lowered to `max_authority='user'` when
+          [`manage_system_prompt`][pydantic_ai.ui.UIAdapter.manage_system_prompt] is `'server'`, and kept as they
+          are, at `max_authority='operator'`, when it is `'client'`. In `'server'` mode
           the agent's configured `system_prompt` is reinjected by
           [`ReinjectSystemPrompt`][pydantic_ai.capabilities.ReinjectSystemPrompt] on the next model
           request, which replaces the copies of it the client sent back.
@@ -1368,7 +1369,8 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
         ui_message_ids = [get_ui_message_id(message) for message in messages]
         sanitized, sources = _sanitize_messages(
             [without_ui_message_id(message) for message in messages],
-            max_authority='user',
+            # In `'client'` mode the operator chose to trust the client with the system prompt, so it keeps it.
+            max_authority='user' if self.manage_system_prompt == 'server' else 'operator',
             strip_system_prompts=None,
             strip_instructions=self.manage_system_prompt == 'server',
             allowed_file_url_schemes=self.allowed_file_url_schemes,

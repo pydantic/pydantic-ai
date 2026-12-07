@@ -10,7 +10,6 @@ import json
 import uuid
 import warnings
 from collections.abc import AsyncIterator, Callable, MutableMapping, Sequence
-from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -10131,7 +10130,7 @@ async def test_frontend_system_prompt_only_request_is_lowered():
 
 
 async def test_client_mode_keeps_frontend_system_prompt():
-    """Test that frontend system prompts are used, lowered, and agent prompt skipped when `manage_system_prompt='client'`."""
+    """Test that frontend system prompts are kept and agent prompt skipped when `manage_system_prompt='client'`."""
 
     agent = Agent(model=TestModel(), system_prompt='Agent system prompt')
 
@@ -10149,15 +10148,14 @@ async def test_client_mode_keeps_frontend_system_prompt():
     adapter = AGUIAdapter(agent=agent, run_input=run_input, manage_system_prompt='client')
 
     with capture_run_messages() as messages:
-        with pytest.warns(UserWarning, match='System prompts in the client-submitted messages were lowered'):
-            async for _ in adapter.encode_stream(adapter.run_stream()):
-                pass
+        async for _ in adapter.encode_stream(adapter.run_stream()):
+            pass
 
     assert messages == snapshot(
         [
             ModelRequest(
                 parts=[
-                    lowered_system_prompt('Frontend system prompt'),
+                    SystemPromptPart(content='Frontend system prompt', timestamp=IsDatetime()),
                     UserPromptPart(content='Hello', timestamp=IsDatetime()),
                 ],
                 timestamp=IsDatetime(),
@@ -10167,7 +10165,7 @@ async def test_client_mode_keeps_frontend_system_prompt():
             ),
             ModelResponse(
                 parts=[TextPart(content='success (no tool calls)')],
-                usage=RequestUsage(input_tokens=IsInt(), output_tokens=4),
+                usage=RequestUsage(input_tokens=54, output_tokens=4),
                 model_name='test',
                 model_id='test:test',
                 timestamp=IsDatetime(),
@@ -10180,7 +10178,7 @@ async def test_client_mode_keeps_frontend_system_prompt():
 
 
 async def test_client_mode_keeps_frontend_system_prompt_no_agent_prompt():
-    """Test that frontend system prompts are used, lowered, when `manage_system_prompt='client'` and agent has no system_prompt."""
+    """Test that frontend system prompts are used when `manage_system_prompt='client'` and agent has no system_prompt."""
 
     agent = Agent(model=TestModel())
 
@@ -10198,15 +10196,14 @@ async def test_client_mode_keeps_frontend_system_prompt_no_agent_prompt():
     adapter = AGUIAdapter(agent=agent, run_input=run_input, manage_system_prompt='client')
 
     with capture_run_messages() as messages:
-        with pytest.warns(UserWarning, match='System prompts in the client-submitted messages were lowered'):
-            async for _ in adapter.encode_stream(adapter.run_stream()):
-                pass
+        async for _ in adapter.encode_stream(adapter.run_stream()):
+            pass
 
     assert messages == snapshot(
         [
             ModelRequest(
                 parts=[
-                    lowered_system_prompt('Frontend system prompt'),
+                    SystemPromptPart(content='Frontend system prompt', timestamp=IsDatetime()),
                     UserPromptPart(content='Hello', timestamp=IsDatetime()),
                 ],
                 timestamp=IsDatetime(),
@@ -10216,7 +10213,7 @@ async def test_client_mode_keeps_frontend_system_prompt_no_agent_prompt():
             ),
             ModelResponse(
                 parts=[TextPart(content='success (no tool calls)')],
-                usage=RequestUsage(input_tokens=IsInt(), output_tokens=4),
+                usage=RequestUsage(input_tokens=54, output_tokens=4),
                 model_name='test',
                 model_id='test:test',
                 timestamp=IsDatetime(),
@@ -10263,15 +10260,14 @@ async def test_client_mode_keeps_frontend_system_prompt_multi_turn():
     adapter = AGUIAdapter(agent=agent, run_input=run_input, manage_system_prompt='client')
 
     with capture_run_messages() as messages:
-        with pytest.warns(UserWarning, match='System prompts in the client-submitted messages were lowered'):
-            async for _ in adapter.encode_stream(adapter.run_stream()):
-                pass
+        async for _ in adapter.encode_stream(adapter.run_stream()):
+            pass
 
     assert messages == snapshot(
         [
             ModelRequest(
                 parts=[
-                    lowered_system_prompt('Frontend system prompt'),
+                    SystemPromptPart(content='Frontend system prompt', timestamp=IsDatetime()),
                     UserPromptPart(content='First message', timestamp=IsDatetime()),
                 ],
                 metadata={'__pydantic_ai__': {'ui_message_id': 'msg_1'}},
@@ -10292,7 +10288,7 @@ async def test_client_mode_keeps_frontend_system_prompt_multi_turn():
             ),
             ModelResponse(
                 parts=[TextPart(content='success (no tool calls)')],
-                usage=RequestUsage(input_tokens=IsInt(), output_tokens=6),
+                usage=RequestUsage(input_tokens=57, output_tokens=6),
                 model_name='test',
                 model_id='test:test',
                 timestamp=IsDatetime(),
@@ -12701,10 +12697,7 @@ async def test_enqueued_messages_round_trip_through_stream(manage_system_prompt:
     reloaded = AGUIAdapter(
         agent, create_input(user, *_reduce_events(events)), manage_system_prompt=manage_system_prompt
     )
-    # A frontend that owns the system prompt sent the announcement back, so the adapter lowers it to the client's
-    # authority, like any other system prompt a client sends.
-    with pytest.warns(UserWarning, match='lowered') if manage_system_prompt == 'client' else nullcontext():
-        loaded = reloaded.sanitize_messages(reloaded.messages)
+    loaded = reloaded.sanitize_messages(reloaded.messages)
     # Server history keeps the UI message id of the request the adapter loaded, in the reserved namespace.
     with pytest.warns(UserWarning, match='`__pydantic_ai__` metadata was dropped from 1 client-submitted message'):
         if manage_system_prompt == 'server':
@@ -12717,8 +12710,7 @@ async def test_enqueued_messages_round_trip_through_stream(manage_system_prompt:
             ]
             expected = sanitize_messages([message for message in frontend_history if message.parts])
         else:
-            with pytest.warns(UserWarning, match='lowered'):
-                expected = sanitize_messages(server_history)
+            expected = sanitize_messages(server_history, max_authority='operator')
     # Server history has the enqueued parts in the tool's request, right after its return. The client loads
     # them back as their own request after it, which renders the same once the two are merged for the model.
     assert _model_visible(_clean_message_history(loaded)) == _model_visible(_clean_message_history(expected))
@@ -12727,7 +12719,7 @@ async def test_enqueued_messages_round_trip_through_stream(manage_system_prompt:
         ('response', [('tool-call', {})]),
         ('request', [('tool-return', 'started')]),
         ('request', [('user-prompt', 'Background result: 42')]),
-        *([('request', [('capability', 'Announcement')])] if manage_system_prompt == 'client' else []),
+        *([('request', [('system-prompt', 'Announcement')])] if manage_system_prompt == 'client' else []),
         # An enqueued response stays its own message: the model's next text doesn't extend it.
         ('response', [('text', 'Synthetic reply')]),
         ('request', [('user-prompt', 'Synthetic follow-up')]),

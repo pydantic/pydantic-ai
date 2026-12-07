@@ -12377,7 +12377,7 @@ async def test_frontend_system_prompt_lowered_no_agent_prompt():
 
 
 async def test_client_mode_keeps_frontend_system_prompt():
-    """Test that frontend system prompts are used, lowered, and agent prompt skipped when `manage_system_prompt='client'`."""
+    """Test that frontend system prompts are kept and agent prompt skipped when `manage_system_prompt='client'`."""
     agent = Agent(model=TestModel(), system_prompt='Agent system prompt')
 
     request = SubmitMessage(
@@ -12399,15 +12399,14 @@ async def test_client_mode_keeps_frontend_system_prompt():
     adapter = VercelAIAdapter(agent, request, manage_system_prompt='client')
 
     with capture_run_messages() as messages:
-        with pytest.warns(UserWarning, match='System prompts in the client-submitted messages were lowered'):
-            async for _ in adapter.encode_stream(adapter.run_stream()):
-                pass
+        async for _ in adapter.encode_stream(adapter.run_stream()):
+            pass
 
     assert messages == snapshot(
         [
             ModelRequest(
                 parts=[
-                    lowered_system_prompt('Frontend system prompt'),
+                    SystemPromptPart(content='Frontend system prompt', timestamp=IsDatetime()),
                     UserPromptPart(content='Hello', timestamp=IsDatetime()),
                 ],
                 timestamp=IsDatetime(),
@@ -12417,7 +12416,7 @@ async def test_client_mode_keeps_frontend_system_prompt():
             ),
             ModelResponse(
                 parts=[TextPart(content='success (no tool calls)')],
-                usage=RequestUsage(input_tokens=IsInt(), output_tokens=4),
+                usage=RequestUsage(input_tokens=54, output_tokens=4),
                 model_name='test',
                 model_id='test:test',
                 timestamp=IsDatetime(),
@@ -12430,7 +12429,7 @@ async def test_client_mode_keeps_frontend_system_prompt():
 
 
 async def test_client_mode_keeps_frontend_system_prompt_no_agent_prompt():
-    """Test that frontend system prompts are used, lowered, when `manage_system_prompt='client'` and agent has no system_prompt."""
+    """Test that frontend system prompts are used when `manage_system_prompt='client'` and agent has no system_prompt."""
     agent = Agent(model=TestModel())
 
     request = SubmitMessage(
@@ -12452,15 +12451,14 @@ async def test_client_mode_keeps_frontend_system_prompt_no_agent_prompt():
     adapter = VercelAIAdapter(agent, request, manage_system_prompt='client')
 
     with capture_run_messages() as messages:
-        with pytest.warns(UserWarning, match='System prompts in the client-submitted messages were lowered'):
-            async for _ in adapter.encode_stream(adapter.run_stream()):
-                pass
+        async for _ in adapter.encode_stream(adapter.run_stream()):
+            pass
 
     assert messages == snapshot(
         [
             ModelRequest(
                 parts=[
-                    lowered_system_prompt('Frontend system prompt'),
+                    SystemPromptPart(content='Frontend system prompt', timestamp=IsDatetime()),
                     UserPromptPart(content='Hello', timestamp=IsDatetime()),
                 ],
                 timestamp=IsDatetime(),
@@ -12470,7 +12468,7 @@ async def test_client_mode_keeps_frontend_system_prompt_no_agent_prompt():
             ),
             ModelResponse(
                 parts=[TextPart(content='success (no tool calls)')],
-                usage=RequestUsage(input_tokens=IsInt(), output_tokens=4),
+                usage=RequestUsage(input_tokens=54, output_tokens=4),
                 model_name='test',
                 model_id='test:test',
                 timestamp=IsDatetime(),

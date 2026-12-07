@@ -47,6 +47,7 @@ from pydantic_ai import (
     VideoUrl,
 )
 from pydantic_ai._warnings import PydanticAIDeprecationWarning
+from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
     STANDING_PROMPT_PLANTED_KEY,
     AgentInstructionSource,
@@ -1784,3 +1785,10 @@ def _is_mapping(value: object) -> TypeGuard[Mapping[object, object]]:
 
 
 _NO_DEFAULT = object()
+
+
+def test_sanitize_messages_rejects_a_ceiling_that_the_deprecated_option_contradicts():
+    messages: list[ModelMessage] = [ModelRequest(parts=[SystemPromptPart('Be terse'), UserPromptPart('hi')])]
+
+    with pytest.raises(UserError, match='not both'):
+        sanitize_messages(messages, max_authority='none', strip_system_prompts=False)  # pyright: ignore[reportDeprecated]

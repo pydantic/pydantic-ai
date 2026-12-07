@@ -7137,7 +7137,7 @@ def repair_messages(messages: Sequence[ModelMessage], *, repair_last_response: b
 def sanitize_messages(
     messages: Sequence[ModelMessage],
     *,
-    max_authority: Authority = 'user',
+    max_authority: Authority | None = None,
     strip_system_prompts: bool | None = None,
     strip_instructions: bool = True,
     strip_compaction_parts: bool = False,
@@ -7260,8 +7260,10 @@ def sanitize_messages(
         max_authority: The ceiling on the authority the history speaks with. Defaults to `'user'`, since this
             function is for untrusted input: a system prompt in it is read as the user's text. Pass `'none'` for a
             third-party transcript, whose text is data, or `'operator'` for history from a store you trust, which
-            leaves system prompts and `'no_output'` feedback as they are.
-        strip_system_prompts: Deprecated, use `max_authority`. `True` drops
+            leaves system prompts and `'no_output'` feedback as they are. A run with `message_history` never adds the
+            agent's configured `system_prompt`, with or without lowered prompts in it, so pass
+            [`ReinjectSystemPrompt`][pydantic_ai.capabilities.ReinjectSystemPrompt] to have it added.
+        strip_system_prompts: Deprecated, use `max_authority`; passing both raises `UserError`. `True` drops
             [`SystemPromptPart`][pydantic_ai.messages.SystemPromptPart]s and instruction records and demotes
             every `'no_output'` [`RetryFeedbackPart`][pydantic_ai.messages.RetryFeedbackPart] to fenced user text,
             as it did before `max_authority`; `False` keeps system prompts, instruction records and `'no_output'`
@@ -7289,6 +7291,11 @@ def sanitize_messages(
             with the same request.
     """
     if strip_system_prompts is not None:
+        if max_authority is not None:
+            raise UserError(
+                'Pass `max_authority` or the deprecated `strip_system_prompts`, not both: the ceiling would '
+                'contradict the older option.'
+            )
         # TODO(v3): remove `strip_system_prompts`
         warnings.warn(
             '`strip_system_prompts` is deprecated; use `max_authority` instead: it lowers a system prompt above the '
@@ -7300,7 +7307,7 @@ def sanitize_messages(
         messages = _drop_compaction_parts(messages)
     sanitized, _ = _sanitize_messages(
         messages,
-        max_authority=max_authority,
+        max_authority=max_authority or 'user',
         strip_system_prompts=strip_system_prompts,
         strip_instructions=strip_instructions,
         allowed_file_url_schemes=allowed_file_url_schemes,
