@@ -37,7 +37,14 @@ from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.tools import DeferredToolResults, RunContext, ToolApproved, ToolDefinition
 from pydantic_ai.toolsets import FunctionToolset
-from pydantic_ai.workspaces import CommandResult, Workspace, WorkspaceBackend, WorkspaceCommand, WorkspaceRef
+from pydantic_ai.workspaces import (
+    CommandResult,
+    LocalWorkspaceBackend,
+    Workspace,
+    WorkspaceBackend,
+    WorkspaceCommand,
+    WorkspaceRef,
+)
 from pydantic_ai_harness.approval_reviewer import ApprovalReviewer
 from pydantic_ai_harness.code_mode import CodeMode
 from pydantic_ai_harness.file_system import WRITE_FILE_KIND, FileSystem
@@ -1685,6 +1692,15 @@ class TestProtectedCommandWords:
         """`cp staged/config .git/` overwrites `.git/config` without naming it."""
         commands = ['cp staged/config .git/', 'mv hook repo/.git/hooks', 'cp staged/config git/']
         assert await _held(*map(_command, commands), paths=['.git/config', '.git/hooks/*']) == commands[:2]
+
+    async def test_pwd_is_the_working_directory_not_this_processs(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv('PWD', '/elsewhere')
+        commands = ['echo x > "$PWD/settings.json"', 'echo x > "${PWD}/settings.json"', 'echo x > "$PWD/notes.md"']
+        paths = [glob.escape(str(tmp_path / 'settings.json'))]
+        held = await _held(*map(_command, commands), workspace=LocalWorkspaceBackend(tmp_path), paths=paths)
+        assert held == commands[:2]
 
     async def test_a_quoted_bracket_is_matched_as_written(self) -> None:
         """Quoted, `[work]` is literal to the shell, so it names the protected folder as written, not as a pattern."""

@@ -359,7 +359,7 @@ async def command_locations(
     words = _words(command, posix=posix)
     if words is None:
         return None
-    expanded = _expanded(words, posix=posix, expand=expand)
+    expanded = _expanded(words, cwd, posix=posix, expand=expand)
     return None if expanded is None else _locations(expanded, paths, cwd, posix=posix)
 
 
@@ -484,13 +484,19 @@ def _matches_dots(command: str) -> bool:
     return any(option in folded for option in _DOT_OPTIONS)
 
 
-def _expanded(words: list[str], *, posix: bool, expand: bool) -> list[str] | None:
-    """`words` with `~` and variables expanded as in this process.
+_PWD = re.compile(r'\$(?:PWD\b|\{PWD\})')
+"""`$PWD`, which the shell sets to its working directory, not this process's."""
+
+
+def _expanded(words: list[str], cwd: str | None, *, posix: bool, expand: bool) -> list[str] | None:
+    """`words` with `~` and variables expanded as in this process, and `$PWD` as the working directory `cwd`.
 
     Without `expand`, they are kept as they are, or `None` if one needs expanding.
     """
     if expand:
-        return [os.path.expanduser(os.path.expandvars(word)) for word in words]
+        if cwd is None and any(_PWD.search(word) for word in words):
+            return None
+        return [os.path.expanduser(os.path.expandvars(_PWD.sub(lambda _: cwd or '', word))) for word in words]
     if any(word.startswith('~') or '$' in word or (not posix and '%' in word) for word in words):
         return None
     return words
