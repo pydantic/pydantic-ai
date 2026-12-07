@@ -73,6 +73,15 @@ def test_results_keep_a_failed_outcome_and_survive_malformed_urls() -> None:
     assert native_result(mcp).content == 'denied'
 
 
+def test_deeply_nested_results_do_not_recurse_without_bound() -> None:
+    nested: object = {'url': 'https://deep.example/'}
+    for _ in range(5000):
+        nested = [nested]
+    assert native_result(
+        NativeToolReturnPart('mcp_server:x', {'url': 'https://a.example/', 'more': nested}, 'm5')
+    ).content == ('1 result: a.example')
+
+
 def test_task_view_lists_native_calls() -> None:
     record = task()
     record.messages = [ModelResponse(parts=[MCP])]

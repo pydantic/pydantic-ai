@@ -89,9 +89,11 @@ def _items(value: object) -> list[object]:
     return cast(list[object], value) if isinstance(value, list) else []
 
 
-def _urls(content: object) -> list[str]:
-    """Every `url` or `uri` in `content`, in order, one per object."""
+def _urls(content: object, depth: int = 6) -> list[str]:
+    """Every `url` or `uri` in `content` down to `depth` levels, in order, one per object."""
+    if depth == 0:
+        return []
     fields = _fields(content)
     own = [value for key in ('url', 'uri') if isinstance(value := fields.get(key), str)]
     nested = [*_items(content), *fields.values()]
-    return own[:1] + [url for value in nested for url in _urls(value)]
+    return own[:1] + [url for value in nested for url in _urls(value, depth - 1)]
