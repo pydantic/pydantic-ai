@@ -21,7 +21,14 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
-from pydantic_ai_harness.conversation_search import ConversationSearch, HistoryMatch, SearchScope
+from pydantic_ai.tools import RunContext
+from pydantic_ai.usage import RunUsage
+from pydantic_ai_harness.conversation_search import (
+    ConversationSearch,
+    ConversationSearchToolset,
+    HistoryMatch,
+    SearchScope,
+)
 from pydantic_ai_harness.step_persistence import RunRecord
 
 
@@ -138,6 +145,18 @@ User: first\
 
         assert [call.conversation_id for call in source.calls] == [requested]
         assert answer.startswith(answer_start)
+
+    async def test_a_run_without_a_conversation_id_does_not_reach_the_source(self) -> None:
+        source = _IndexedSource()
+        toolset = ConversationSearchToolset[None](
+            source, tool_id='t', max_matches=1, context_lines=0, bm25_k1=1.5, bm25_b=0.75, scope='conversation'
+        )
+        ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
+
+        answer = await toolset.search_conversation_history(ctx, 'q')
+
+        assert answer.startswith('Conversation-scoped search needs a conversation id')
+        assert source.calls == []
 
     async def test_the_tool_promises_no_ranking_method(self) -> None:
         model = TestModel(call_tools=[])

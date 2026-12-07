@@ -134,7 +134,7 @@ async def ask(question: str, user_id: str, chat_id: str) -> str:
     return result.output
 ```
 
-Scoping applies to the `RunRecord`s a `HistorySource` returns, so a custom source must populate `conversation_id` on them. `scope='all'` searches every run the source enumerates and returns verbatim excerpts from any of them; use it only when the store holds a single principal's history.
+Over a `HistorySource`, scoping applies to the `RunRecord`s it returns, so a custom source must populate `conversation_id` on them. A [searchable source](#indexed-search) filters its own search and sets `HistoryMatch.conversation_id`. `scope='all'` searches everything the source holds and returns verbatim excerpts from any of them; use it only when the store holds a single principal's history.
 
 ### Migrating from the `scope='all'` default
 
@@ -159,7 +159,7 @@ warnings.filterwarnings('ignore', category=HarnessDeprecationWarning)
 | `bm25_k1` | `1.5` | BM25 term-frequency saturation. Lucene's `BM25Similarity` uses `1.2`. |
 | `bm25_b` | `0.75` | BM25 length normalization (Lucene default). |
 | `add_instructions` | `True` | Emit a short note telling the model the recall tool exists. |
-| `max_scanned_messages` | `2000` | How many of the newest in-scope messages one search scores. Raise it to search further back; each search then holds the event loop longer. |
+| `max_scanned_messages` | `2000` | `HistorySource` only. How many of the newest in-scope messages one search scores. Raise it to search further back; each search then holds the event loop longer. |
 | `tool_id` | `conversation-search` | Toolset id for the search tool. |
 
 ## Telemetry

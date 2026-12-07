@@ -4,7 +4,8 @@ The rendering core is ported from VStorm's `pydantic-deepagents`
 (`pydantic_deep/features/history_archive/toolset.py`); ranking is `_history_bm25`, with BM25
 parameters taken from the owning capability. The corpus comes from a `HistorySource` (one document per
 persisted message, across the runs selected by the configured scope); ranking is global
-within that scope, while context windows around a match stay within the match's run.
+within that scope, while context windows around a match stay within the match's run. A
+`SearchableHistorySource` does the matching, ranking and windowing itself.
 """
 
 from __future__ import annotations
@@ -106,7 +107,7 @@ SearchScope = Literal['all', 'conversation']
 """How much of the store one search may reach.
 
 `conversation` restricts the corpus to runs whose `conversation_id` matches the calling
-run's. `all` searches every run the source enumerates and must only be used when the store
+run's. `all` searches everything the source holds and must only be used when the store
 is already isolated to one principal; otherwise, a run can retrieve verbatim excerpts
 from other conversations in the store.
 """
@@ -265,32 +266,35 @@ def _section_label(run_id: str | None, conversation_id: str | None) -> str:
     return ' | '.join(f'{name}: {value}' for name, value in named if value is not None)
 
 
+def _display_line(message: ModelMessage, position: int | None, terms: frozenset[str]) -> str:
+    """The excerpt line for `message`, numbered when its position is known.
+
+    The `[position]` prefix lives only here, not in the indexed rendering: BM25 would
+    otherwise treat each ordinal as a rare, high-IDF token, letting a numeric query match
+    a message by position instead of content. A message with no renderable text (e.g. a
+    thinking-only response) gets a placeholder so excerpts do not show bare numbered blanks.
+    """
+    number = '' if position is None else f'[{position}] '
+    return f'{number}{_format_message(message, terms=terms) or "[no text content]"}'
+
+
 @dataclass
 class _RunSection:
     """One run's slice of the corpus.
 
     `messages` and `index_lines` are index-aligned. `first_index` is the position of
     `messages[0]` in the run's full record, so excerpt numbering matches a `run_id` search
-    even when history inherited from earlier runs was left out of this section. It is
-    `None` for a match whose source gave no position, which leaves its lines unnumbered.
+    even when history inherited from earlier runs was left out of this section.
     """
 
     label: str
     messages: list[ModelMessage]
     index_lines: list[str]
-    first_index: int | None
+    first_index: int
 
     def display_line(self, index: int, terms: frozenset[str]) -> str:
-        """The numbered excerpt line for `messages[index]`.
-
-        The `[index]` prefix lives only here, not in the indexed rendering: BM25 would
-        otherwise treat each ordinal as a rare, high-IDF token, letting a numeric query match
-        a message by position instead of content. A message with no renderable text (e.g. a
-        thinking-only response) gets a placeholder so excerpts do not show bare numbered blanks.
-        """
-        line = _format_message(self.messages[index], terms=terms)
-        number = '' if self.first_index is None else f'[{self.first_index + index}] '
-        return f'{number}{line or "[no text content]"}'
+        """The numbered excerpt line for `messages[index]`."""
+        return _display_line(self.messages[index], self.first_index + index, terms)
 
 
 def _adds_instruction_change(message: ModelMessage, earlier: ModelMessage) -> bool:
@@ -425,7 +429,7 @@ class ConversationSearchToolset(FunctionToolset[AgentDepsT]):
         if scope == 'conversation':
             description += _CONVERSATION_SCOPE_NOTE
         self.add_function(
-            self._search_own_index if searchable else self.search_conversation_history,
+            self._search_source_tool if searchable else self.search_conversation_history,
             name='search_conversation_history',
             description=description,
         )
@@ -449,7 +453,7 @@ class ConversationSearchToolset(FunctionToolset[AgentDepsT]):
         check_query(query)
         return await self._search(ctx, query, run_id)
 
-    async def _search_own_index(self, ctx: RunContext[AgentDepsT], query: str, run_id: str | None = None) -> str:
+    async def _search_source_tool(self, ctx: RunContext[AgentDepsT], query: str, run_id: str | None = None) -> str:
         """Search persisted conversation history.
 
         Args:
@@ -523,14 +527,13 @@ class ConversationSearchToolset(FunctionToolset[AgentDepsT]):
         terms = frozenset(tokenize(query))
         results: list[str] = []
         for match in matches:
-            section = _RunSection(
-                label=_section_label(match.run_id, match.conversation_id),
-                messages=list(match.messages),
-                index_lines=[],
-                first_index=match.first_index,
+            first = match.first_index
+            excerpt = '\n'.join(
+                _display_line(message, None if first is None else first + offset, terms)
+                for offset, message in enumerate(match.messages)
             )
-            excerpt = '\n'.join(section.display_line(index, terms) for index in range(len(section.messages)))
-            results.append(f'[{section.label}]\n{excerpt}' if section.label else excerpt)
+            label = _section_label(match.run_id, match.conversation_id)
+            results.append(f'[{label}]\n{excerpt}' if label else excerpt)
         return f"Found {len(results)} match(es) for '{echoed}':\n\n" + '\n\n---\n\n'.join(results)
 
     def _render_matches(self, query: str, sections: list[_RunSection], total_messages: int) -> str:

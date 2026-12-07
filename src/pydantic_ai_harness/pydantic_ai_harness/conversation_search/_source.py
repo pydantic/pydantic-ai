@@ -17,6 +17,9 @@ also repeats the exchange that ends the accumulated history. A substrate that ke
 entry log (the session-tree direction of pydantic/pydantic-ai#9001) can implement
 `HistorySource` directly via replay and replace the adapter without touching the
 search layer.
+
+A `SearchableHistorySource` is the alternative: it searches its own index and returns
+`HistoryMatch`es, so the search layer loads and ranks nothing.
 """
 
 from __future__ import annotations

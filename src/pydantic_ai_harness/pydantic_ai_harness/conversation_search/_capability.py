@@ -104,9 +104,9 @@ class ConversationSearch(AbstractCapability[AgentDepsT]):
 
     `conversation` restricts the corpus to runs whose `conversation_id` matches the
     calling run's. A run with no `conversation_id` searches nothing and the tool says
-    so, rather than falling back to every other unlabelled run. `all` searches every
-    run the source enumerates and must only be used when the store is already isolated
-    to one principal.
+    so, rather than falling back to every other unlabelled run. `all` searches
+    everything the source holds and must only be used when the store is already isolated
+    to one principal. A `SearchableHistorySource` applies the restriction itself.
 
     `None` means the caller did not choose. It resolves to `conversation` and emits a
     `HarnessDeprecationWarning` once per instance, because this default was `all` in
