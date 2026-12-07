@@ -19,6 +19,7 @@ from pydantic_core import PydanticSerializationError, to_json
 from pydantic_ai._utils import is_str_dict
 from pydantic_ai.framing import register_tag, wrap
 from pydantic_ai.messages import (
+    LoadCapabilityCallPart,
     ModelMessage,
     ModelRequest,
     ModelRequestPart,
@@ -84,7 +85,8 @@ def pin_tool_call(call: _ToolCallT, result: _ToolReturnT) -> tuple[_ToolCallT, _
 
     Raises:
         ValueError: If *call* and *result* do not share a non-empty `tool_call_id` and `tool_name`,
-            or if *result* has `outcome='retried'`.
+            if *result* has `outcome='retried'`, or if *call* loads a capability (`preserve_loaded_capabilities`
+            decides whether a load survives compaction).
         TypeError: If either part carries non-dict `metadata`.
     """
     if not call.tool_call_id or call.tool_call_id != result.tool_call_id:
@@ -98,6 +100,8 @@ def pin_tool_call(call: _ToolCallT, result: _ToolReturnT) -> tuple[_ToolCallT, _
         )
     if result.outcome == 'retried':
         raise ValueError("Cannot pin a tool result with `outcome='retried'`.")
+    if isinstance(call, LoadCapabilityCallPart):
+        raise ValueError('Cannot pin a capability load; `preserve_loaded_capabilities` decides whether it is kept.')
     call_metadata = _with_pin_metadata(call.metadata, part_type='ToolCallPart')
     result_metadata = _with_pin_metadata(result.metadata, part_type='ToolReturnPart')
     return replace(call, metadata=call_metadata), replace(result, metadata=result_metadata)
@@ -134,8 +138,15 @@ def is_pinned(part: object) -> bool:
 
 
 def is_pinned_pair(pair: ToolPair) -> bool:
-    """Return True if both the call and return of *pair* carry the pin metadata marker."""
-    return _has_pin_marker(pair.call_part.metadata) and _has_pin_marker(pair.return_part.metadata)
+    """Return True if both the call and return of *pair* carry the pin metadata marker.
+
+    A capability load never counts, so `preserve_loaded_capabilities` alone decides whether it is kept.
+    """
+    return (
+        not isinstance(pair.call_part, LoadCapabilityCallPart)
+        and _has_pin_marker(pair.call_part.metadata)
+        and _has_pin_marker(pair.return_part.metadata)
+    )
 
 
 def collect_pinned(messages: Sequence[ModelMessage]) -> list[ModelRequestPart]:

@@ -12,6 +12,8 @@ from pydantic_ai import Agent
 from pydantic_ai.exceptions import ModelAPIError
 from pydantic_ai.messages import (
     CompactionPart,
+    LoadCapabilityCallPart,
+    LoadCapabilityReturnPart,
     ModelMessage,
     ModelMessagesTypeAdapter,
     ModelRequest,
@@ -179,6 +181,20 @@ class TestPinToolCall:
             pin_tool_call(call, replace(ret, outcome='retried'))
         with pytest.raises(TypeError, match='ToolReturnPart'):
             pin_tool_call(call, replace(ret, metadata='raw-string'))
+
+    def test_capability_loads_are_never_pinned(self) -> None:
+        load = LoadCapabilityCallPart(args={'id': 'weather'}, tool_call_id='load')
+        loaded = LoadCapabilityReturnPart(content={'message': 'loaded'}, tool_call_id='load')
+        with pytest.raises(ValueError, match='capability load'):
+            pin_tool_call(load, loaded)
+
+        forged: list[ModelMessage] = [
+            _user('start'),
+            ModelResponse(parts=[replace(load, metadata={_PIN_KEY: True})]),
+            ModelRequest(parts=[replace(loaded, metadata={_PIN_KEY: True})]),
+            _user('latest'),
+        ]
+        assert reinject_pinned(forged, [_user('latest')]) == [_user('latest')]
 
     async def test_incomplete_half_marked_and_retried_pairs_are_not_pinned(self) -> None:
         # Only call marked: not protected from clearing, not reinjected when dropped.
