@@ -81,7 +81,7 @@ _LENGTH_LIMIT = 4096
 """Longer words aren't globbed, which could take quadratic time: they count as protected."""
 
 _WILDCARD_LIMIT = 64
-"""A word with more wildcards isn't globbed, since each one multiplies the states compared: it counts as protected."""
+"""A word with more wildcards, or `[`s, each read to the word's end, isn't globbed: it counts as protected."""
 
 _PATTERN_LIMIT = 64
 """How many words of a command may hold a wildcard to be globbed, each costing a walk per glob: more count as protected."""
@@ -122,7 +122,7 @@ def matches(location: str, globs: Sequence[str], *, posix: bool, pattern: bool =
     With `pattern`, as for a command's word, `location` is a pattern the shell expands, read by `_shell_pattern`: it
     matches when a path it could expand to does, as `.git/hook?/x` does `.git/hooks/*`.
     """
-    if len(location) > _LENGTH_LIMIT:
+    if len(location) > _LENGTH_LIMIT or (pattern and location.count('[') > _WILDCARD_LIMIT):
         return True
     location = (location if posix else _windows_path(location)).lower()
     shell = _shell_pattern(location, posix=posix) if pattern else []

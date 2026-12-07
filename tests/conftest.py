@@ -722,6 +722,8 @@ BLOCKBUSTER_LOCAL_FILES: list[tuple[str, str | tuple[str, ...]]] = [
     # A session's trust in its folder is looked up as the shell is built: where the folder's repository is, and
     # the decision saved for it.
     ('pydantic_ai_pax/runtime/workspace_trust.py', ('saved', 'from_scope', 'trust_scope')),
+    # The paths of Pax's own settings, which `/permissions` protects, are resolved once as the shell is built.
+    ('pydantic_ai_pax/runtime/permissions.py', '_spellings'),
     ('pydantic_ai_pax/ui/menus/key_menu.py', 'storage'),
     ('pydantic_ai_pax/builtin_plugins/coder_folders.py', ('_directory_problem', '_same_directory', 'path')),
     ('pydantic_ai_pax/builtin_plugins/logfire.py', 'credentials'),

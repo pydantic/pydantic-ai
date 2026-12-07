@@ -1713,6 +1713,11 @@ class TestProtectedCommandWords:
         commands = ['cat a' + '*' * 65 + 'a > out', 'cat a' + '*' * 64 + 'a > out']
         assert await _held(*map(_command, commands)) == commands[:1]
 
+    async def test_a_word_with_many_brackets_counts_as_protected_quickly(self) -> None:
+        """Each `[` that doesn't close is read to the word's end, so past the wildcard limit the word isn't read."""
+        commands = ['echo x > a' + '[' * 65 + 'a', 'echo x > a' + '[' * 64 + 'a']
+        assert await _held(*map(_command, commands)) == commands[:1]
+
     async def test_a_command_with_many_wildcard_words_counts_as_protected_quickly(self) -> None:
         many = ' '.join(f'a{i}*b' for i in range(65))
         few = ' '.join(f'a{i}*b' for i in range(64))
