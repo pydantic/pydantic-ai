@@ -377,6 +377,7 @@ _WRITE_EVERY_OPERAND = frozenset({'tee', 'rm', 'truncate'})
 _WRITE_DESTINATION = frozenset({'cp', 'install', 'ln', 'mv'})
 _WRITE_IN_PLACE = frozenset({'sed', 'perl'})
 _IN_PLACE_OPTION = re.compile(r'-[A-Za-z]*i.*|--in-place.*')
+_WRITERS = _WRITE_EVERY_OPERAND | _WRITE_DESTINATION | _WRITE_IN_PLACE
 _TARGET_DIRECTORY = re.compile(r'--target-directory(?:=(.*))?|-[A-Za-z]*t(.*)')
 
 
@@ -393,57 +394,62 @@ def _destinations(args: Sequence[str], operands: Sequence[str]) -> list[str]:
 
 
 def shell_write_targets(command: str) -> list[str] | None:
-    """Best effort: the files a POSIX command writes, or `None` when it is too complex to split.
+    """Best effort: the files a POSIX command writes, or `None` when it is too complex or too long to split.
 
     That is the target of a `>` or `>>` redirection, the operands of `tee`, `rm`, `truncate`, `mv`, and of `sed -i`
     or `perl -i`, and the destination of `cp`, `install`, `ln` and `mv`: a `-t` directory, or the last operand, also
-    joined with each source's name, as for a directory. Scripts, `cd`, and commands that run other commands, such as `git apply` or `python x.py`, are not
-    seen through.
+    joined with each source's name, as for a directory. Scripts, `cd`, and commands that run other commands, such as
+    `git apply` or `python x.py`, are not seen through.
     """
-    segments = _segments(command)
+    segments = None if len(command) > _COMMAND_LIMIT else _segments(command)
     if segments is None:
         return None
     targets: list[str] = []
     for segment in segments:
         targets += segment.targets
-        for index, word in enumerate(segment.words):
-            name = posixpath.basename(word)
-            rest = segment.words[index + 1 :]
-            operands = [arg for arg in rest if not arg.startswith('-')]
-            if name in _WRITE_EVERY_OPERAND or (
-                name in _WRITE_IN_PLACE and any(_IN_PLACE_OPTION.fullmatch(arg) for arg in rest)
-            ):
-                targets += operands
-            elif name in _WRITE_DESTINATION:
-                targets += [*(operands if name == 'mv' else ()), *_destinations(rest, operands)]
-            else:
-                continue
-            break
+        found = next(
+            (
+                (index, name)
+                for index, word in enumerate(segment.words)
+                if (name := posixpath.basename(word)) in _WRITERS
+            ),
+            None,
+        )
+        if found is None:
+            continue
+        index, name = found
+        rest = segment.words[index + 1 :]
+        operands = [arg for arg in rest if not arg.startswith('-')]
+        if name in _WRITE_DESTINATION:
+            targets += [*(operands if name == 'mv' else ()), *_destinations(rest, operands)]
+        elif name in _WRITE_EVERY_OPERAND or any(_IN_PLACE_OPTION.fullmatch(arg) for arg in rest):
+            targets += operands
     return targets
 
 
-def _writes_match(rule: PermissionRule[Any], *, command: str | None, paths: Sequence[str], posix: bool) -> bool:
-    """Whether the paths a call writes match `rule.writes`.
+def _written(command: str | None, paths: Sequence[str], *, posix: bool) -> list[str] | None:
+    """The paths a call writes, for `writes` rules; `None` for a command naming a shell pattern, which may be any."""
+    if command is None:
+        return list(paths)
+    targets = shell_write_targets(command) if posix else None
+    if targets is None:
+        targets = _loose([re.sub(r'[\'"\\]' if posix else r'[\'"`]', '', command)])
+    return None if any(_GLOB.search(target) for target in targets) else targets
 
-    Ask and deny need one of them, or a shell pattern that could expand to one; allow needs a file write's `paths[0]`.
-    """
+
+def _writes_match(
+    rule: PermissionRule[Any], *, command: str | None, paths: Sequence[str], written: list[str] | None, posix: bool
+) -> bool:
+    """Whether the paths a call writes match `rule.writes`: any of them for ask and deny, a file write's for allow."""
     if not rule.writes:
         return True
     if rule.verdict == 'allow':
-        return (
-            command is None
-            and bool(paths)
-            and any(_arg_matches(rule, paths[0], glob, posix=posix) for glob in rule.writes)
+        return command is None and any(
+            _arg_matches(rule, path, glob, posix=posix) for path in paths[:1] for glob in rule.writes
         )
-    if command is None:
-        written = list(paths)
-    else:
-        targets = shell_write_targets(command) if posix else None
-        quoting = r'[\'"\\]' if posix else r'[\'"`]'
-        written = _loose([re.sub(quoting, '', command)]) if targets is None else targets
-        if any(_GLOB.search(target) for target in written):
-            return True
-    return any(any(_arg_matches(rule, value, glob, posix=posix) for glob in rule.writes) for value in written)
+    return written is None or any(
+        _arg_matches(rule, value, glob, posix=posix) for value in written for glob in rule.writes
+    )
 
 
 def decide(
@@ -458,15 +464,17 @@ def decide(
     """The rule deciding a call to a tool `rules` all apply to, or `None` when no rule does.
 
     An allow rule that globs the shell command argument (`command_arg`) is skipped: only `command` splits a command.
-    `paths` are the spellings of the file a file write tool writes, as given first. With `posix=False`, for a Windows workspace, a command is never
-    split, since PowerShell quotes differently.
+    `paths` are the spellings of the file a file write tool writes, as given first. With `posix=False`, for a Windows
+    workspace, a command is never split, since PowerShell quotes differently. An ask is never remembered when any
+    matching ask rule says so.
     """
+    written = _written(command, paths, posix=posix) if any(rule.writes for rule in rules) else []
     applicable = [
         rule
         for rule in rules
         if not (rule.verdict == 'allow' and command_arg in rule.args)
         and all(_arg_matches(rule, args.get(name), glob, posix=posix) for name, glob in rule.args.items())
-        and _writes_match(rule, command=command, paths=paths, posix=posix)
+        and _writes_match(rule, command=command, paths=paths, written=written, posix=posix)
     ]
     found = [rule for rule in applicable if rule.command is None]
     command_rules = [rule for rule in applicable if rule.command is not None]
@@ -474,4 +482,11 @@ def decide(
         decided = _command_rule(command_rules, command, posix=posix)
         if decided is not None:
             found.append(decided)
-    return _strictest(found)
+    result = _strictest(found)
+    if (
+        result is not None
+        and result.verdict == 'ask'
+        and not all(rule.remember for rule in found if rule.verdict == 'ask')
+    ):
+        return replace(result, remember=False)
+    return result

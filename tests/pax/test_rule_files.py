@@ -174,7 +174,7 @@ async def test_the_terminal_prints_the_whole_rule_file_change_first(tmp_path: Pa
         ('.pax/settings.json', '', '{"permissions": "sometimes"}', False),
         ('.pax/settings.json', '{"model": "x"}', '{"model": "y"}', False),
         ('.pax/settings.json', '{"permissions": "read-only", "theme": "default"}', '{"theme": "default"}', False),
-        ('.pax/settings.json', '{"model": "x", "theme": "x"}', '{"model": "x", "theme": "default"}', True),
+        ('.pax/settings.json', '{"model": "x"}', '{"model": "x", "thinking": false}', True),
         ('.pax/settings.json', '', '{"theme": "no-such-theme"}', False),
         ('.pax/hooks.py', '', 'x', False),
     ],
@@ -203,6 +203,32 @@ async def test_with_no_one_to_ask_an_edit_that_cannot_apply_is_denied(tmp_path: 
     call = ('edit_file', {'path': '.pax/settings.json', 'old_text': '{}', 'new_text': '{"theme": "default"}'})
 
     assert await _run(tmp_path, 'auto', call) == RULE_FILE_UNANSWERED.format(path='.pax/settings.json')
+
+
+@pytest.mark.parametrize(
+    ('mode', 'saved', 'old', 'new'),
+    [
+        pytest.param('read-only', Settings(), '{}', '{"theme": "default"}', id='read-only-mode'),
+        pytest.param(
+            'auto',
+            Settings(permissions='full'),
+            '{"permissions": "read-only"}',
+            '{"permissions": "full"}',
+            id='over-the-file',
+        ),
+    ],
+)
+async def test_with_no_one_to_ask_a_config_edit_is_denied(
+    tmp_path: Path, mode: PermissionMode, saved: Settings, old: str, new: str
+) -> None:
+    (tmp_path / '.pax').mkdir()
+    (tmp_path / '.pax' / 'settings.json').write_text(old)
+    call = ('write_file', {'path': '.pax/settings.json', 'content': new})
+
+    output = await _run(tmp_path, mode, call, saved=saved)
+
+    assert (tmp_path / '.pax' / 'settings.json').read_text() == old
+    assert output == RULE_FILE_UNANSWERED.format(path='.pax/settings.json')
 
 
 async def test_with_no_one_to_ask_a_shell_write_is_denied(tmp_path: Path) -> None:

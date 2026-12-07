@@ -969,6 +969,20 @@ class TestWriteRules:
 
         assert isinstance(result.output, DeferredToolRequests)
 
+    def test_long_commands_have_no_write_targets(self) -> None:
+        assert shell_write_targets('echo ' + 'x ' * 40000) is None
+
+    async def test_an_ask_is_not_remembered_when_any_matching_ask_rule_says_so(self) -> None:
+        rules = [
+            PermissionRule('ask', tools=['run_command']),
+            PermissionRule('ask', writes=['AGENTS.md'], remember=False),
+        ]
+
+        result = await _rules_agent(_calls(('run_command', {'command': 'echo x > AGENTS.md'})), rules).run('go')
+
+        assert isinstance(result.output, DeferredToolRequests)
+        assert [request.remember for request in permission_requests(result.output)] == [False]
+
     async def test_an_allow_write_rule_allows_only_file_writes(self) -> None:
         rules = [PermissionRule('allow', writes=['notes/*'])]
 

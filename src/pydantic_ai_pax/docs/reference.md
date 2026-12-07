@@ -2617,9 +2617,9 @@ asks, and scripts, `cd`, `git apply` and the like are not seen through. `run.rul
 a project file cannot set it, and removing a glob from it is how you let edits of those files run.
 
 With no one to ask, an edit of an instruction file or skill is denied, and the model is asked to say what it
-would change instead. A project settings edit (`.pax/settings.json` or `.clai/settings.json` by a file tool)
-runs only when it removes no key and every key it changes is valid and widens nothing over your own settings;
-any other config edit is denied.
+would change instead. In `auto`, a project settings edit (`.pax/settings.json` or `.clai/settings.json` by a
+file tool) runs only when it removes no key and every key it changes is valid and widens nothing over your own
+settings or the file's; any other config edit is denied.
 
 ### Plan mode
 

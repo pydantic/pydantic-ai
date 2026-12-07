@@ -184,7 +184,7 @@ class _RuleFileNote(BaseModel):
 class RuleFilePermissions(Permissions[AgentDepsT]):
     """`Permissions` that notes, on a held rule-file write, what the question about it shows.
 
-    In a run no one can be asked in, a project settings edit that only narrows runs instead of being held.
+    In an `auto` run no one can be asked in, a project settings edit that only narrows runs instead of being held.
     """
 
     _: KW_ONLY
@@ -205,7 +205,8 @@ class RuleFilePermissions(Permissions[AgentDepsT]):
             if kind is None:
                 raise
             note = await _note(ctx, held_requests[0], kind, self.saved())
-            if note.widening == [] and isinstance(find_deny_unanswered(ctx), DenyUnansweredInSession):
+            unattended = isinstance(find_deny_unanswered(ctx), DenyUnansweredInSession)
+            if note.widening == [] and unattended and self.mode_for(ctx) == 'auto':
                 return args
             raise ApprovalRequired(metadata={**metadata, _RULE_FILE_KEY: note.model_dump()}) from None
 
@@ -246,22 +247,32 @@ _SETTINGS_FILE: TypeAdapter[dict[str, JsonValue]] = TypeAdapter(dict[str, JsonVa
 def _widening(current: str, written: str, saved: Settings) -> list[str] | None:
     """The keys a settings edit changes that could widen what the agent may do; `None` for an invalid result.
 
-    That is a removed key, an unknown one, or a value `widens` over your `saved` settings.
+    That is a removed key, an unknown one, or a value `widens` over your `saved` settings or over the file's own.
     """
     try:
         old = _SETTINGS_FILE.validate_json(current) if current.strip() else {}
         new = _SETTINGS_FILE.validate_json(written)
-        known = {SETTING_KEYS[name]: value for name, value in new.items() if name in SETTING_KEYS}
-        resolve_settings(known, stored=True)
+        before, _ = (_known(values) for values in (old, new))
     except ValueError:
         return None
     removed = [name for name in old if name not in new]
     changed = [
         name
         for name, value in new.items()
-        if old.get(name) != value and (name not in SETTING_KEYS or widens(SETTING_KEYS[name], value, saved=saved))
+        if old.get(name) != value
+        and (
+            name not in SETTING_KEYS
+            or any(widens(SETTING_KEYS[name], value, saved=baseline) for baseline in (saved, before))
+        )
     ]
     return removed + changed
+
+
+def _known(values: dict[str, JsonValue]) -> Settings:
+    """The settings a project file holding `values` sets; `ValueError` for an invalid one."""
+    return resolve_settings(
+        {SETTING_KEYS[name]: value for name, value in values.items() if name in SETTING_KEYS}, stored=True
+    )
 
 
 def _rule_file_note(requests: DeferredToolRequests, request: PermissionRequest) -> _RuleFileNote | None:
