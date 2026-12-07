@@ -231,7 +231,7 @@ def build_ephemeral_note(
     `EphemeralTurnSummaryPart` is a `DataCapabilityPart` (data voice, `'none'` authority) attributed to
     `ModelSource('ephemeral side turn')` because both `True` and formatter callables derive from model output.
     """
-    if record_summary is False:
+    if record_summary is not True and not callable(record_summary):
         return None
     if callable(record_summary):
         content = record_summary(output)

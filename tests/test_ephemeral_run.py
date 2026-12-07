@@ -196,6 +196,9 @@ async def test_ephemeral_turn_with_message_history_and_without_history():
     assert len(standalone.ephemeral_messages()) == 2
     assert standalone.conversation.messages == []
     assert standalone.conversation.usage == RunUsage()
+    # A `None` from loaded config records nothing.
+    unset = await agent.run_ephemeral('Quick question', record_summary=None)  # pyright: ignore[reportArgumentType]
+    assert unset.all_messages() == []
 
     turn1 = await agent.run('Start task', conversation_id='conv-raw')
     raw_history = list(turn1.all_messages())
