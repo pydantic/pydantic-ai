@@ -62,9 +62,9 @@ from pydantic_ai_pax.runtime.imported_parts import (
     CLAUDE_CODE,
     ClaudeCodeNoticePart,
     claude_code_attachment,
+    claude_code_command,
     claude_code_meta,
     claude_code_queued,
-    claude_code_tagged,
 )
 
 PROVIDER = 'anthropic'
@@ -463,9 +463,9 @@ def _user(history: HistoryBuilder, content: object, *, at: datetime) -> None:
             prompt.append(item)
     if isinstance(content, str):
         prompt = [content]
-    if len(prompt) == 1 and isinstance(prompt[0], str) and (tagged := claude_code_tagged(prompt[0], at=at)):
+    if len(prompt) == 1 and isinstance(prompt[0], str) and (command := claude_code_command(prompt[0], at=at)):
         # The user's slash commands and `!` lines, and what answered them, which Claude Code wrote.
-        history.request(tagged, at=at)
+        history.request(command, at=at)
         return
     history.prompt(prompt[0] if len(prompt) == 1 and isinstance(prompt[0], str) else prompt, at=at)
 

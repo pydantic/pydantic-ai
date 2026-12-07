@@ -197,6 +197,16 @@ def claude_code_tagged(content: str, *, at: datetime) -> ClaudeCodePart | None:
     return None if cls is None else cls(content=content, source=CLAUDE_CODE, timestamp=at)
 
 
+def claude_code_command(content: str, *, at: datetime) -> ClaudeCodeCommandPart | ClaudeCodeShellPart | None:
+    """A slash command or `!` line, or what answered it, which Claude Code writes as an ordinary user message.
+
+    Only these tags are taken as Claude Code's on a message the transcript doesn't mark `isMeta`: other text the user
+    typed, such as one starting with `<system-reminder>`, stays the user's prompt.
+    """
+    tagged = claude_code_tagged(content, at=at)
+    return tagged if isinstance(tagged, ClaudeCodeCommandPart | ClaudeCodeShellPart) else None
+
+
 def claude_code_meta(content: str, files: Sequence[UserContent], *, at: datetime) -> ClaudeCodePart:
     """An `isMeta` message of Claude Code's: by its leading tag, else a notice. Only a skill or notice carries files."""
     tagged = claude_code_tagged(content, at=at)

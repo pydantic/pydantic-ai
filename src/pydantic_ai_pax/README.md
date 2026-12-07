@@ -314,7 +314,8 @@ it ran in. What that harness added to the session itself, such as Claude Code's
 `<system-reminder>` blocks or Codex's environment context, comes in as data from an
 `ImportedSource`: the model is told that harness
 added it, and it isn't sent as instructions (see
-[capability parts](https://pydantic.dev/docs/ai/capabilities/custom/#capability-parts)).
+[capability parts](https://pydantic.dev/docs/ai/capabilities/custom/#capability-parts)). Text you typed stays your prompt, even when it
+starts with one of those tags.
 
 With `/web` running, the browser can open other sessions while this one runs. `/resume`
 of one of them shows it here, even mid-turn, instead of copying it; the session you
