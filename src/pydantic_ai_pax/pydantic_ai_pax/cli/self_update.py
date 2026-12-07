@@ -62,7 +62,7 @@ PACKAGES = (
 )
 """Requirements installed together from one commit's sdists; `scripts/build_bleeding.sh` builds the same list."""
 BLEEDING_URL = 'https://github.com/pydantic/pydantic-ai/releases/download/clai2-bleeding'
-"""The release the `clai2-bleeding` workflow publishes: one sdist per package and the manifest."""
+"""The release the `pax-bleeding` workflow publishes: one sdist per package and the manifest."""
 BLEEDING_URL_VARIABLE = 'PAX_BLEEDING_URL'
 """Points `main` at another copy of the release, such as a fork's or a local folder served over HTTP."""
 _LEGACY_BLEEDING_URL_VARIABLE = 'CLAI_BLEEDING_URL'
