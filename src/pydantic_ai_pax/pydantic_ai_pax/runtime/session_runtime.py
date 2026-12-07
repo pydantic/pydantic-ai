@@ -1172,7 +1172,9 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         )
         self.status.plan_mode = lambda: self.plan_mode.active
         self.permissions = session_permissions(
-            lambda: 'read-only' if self.plan_mode.pending_on else self.context.settings.permissions
+            lambda: 'read-only' if self.plan_mode.pending_on else self.context.settings.permissions,
+            rule_files=self.context.settings.rule_files,
+            saved=lambda: self.context.store.load(),
         )
 
     def _existing_capabilities(self) -> tuple[AgentCapability[DepsT], ...]:

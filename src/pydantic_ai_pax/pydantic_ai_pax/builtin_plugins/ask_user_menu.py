@@ -26,7 +26,13 @@ from pydantic_ai_harness.permissions import Approver, PermissionDecision, Permis
 from pydantic_ai_harness.plan_mode import PlanApprovalDecision, PlanApprovalRequest, PlanApprover
 from pydantic_ai_harness.sub_agents import DelegationTasks
 from pydantic_ai_pax.plugins import ComposerAnswerer, FullScreen, Plugin
-from pydantic_ai_pax.runtime.permissions import approval_handler, approval_question, decision, shown_in_full
+from pydantic_ai_pax.runtime.permissions import (
+    approval_handler,
+    approval_question,
+    approval_text,
+    decision,
+    shown_in_full,
+)
 from pydantic_ai_pax.runtime.plan_mode import (
     plan_approval_decision,
     plan_approval_question,
@@ -78,11 +84,12 @@ class TerminalAnswerer:
         """
         held = (
             None
-            if request.action == 'write' and shown_in_full(request)
+            if (request.action == 'write' or not request.remember) and shown_in_full(request)
             else Text(f'{terminal_text(request.call.tool_name)} waits for approval to run:\n')
         )
         if held is not None:
-            held.append(terminal_text(request.subject, keep='\t\n'))
+            text = request.subject if request.remember else approval_text(request)
+            held.append(terminal_text(text, keep='\t\n'))
         if self._runner is None and self._composer is not None:
             response = await self._composer(approval_question(request), approval=True, preamble=held)
             if response is not None:

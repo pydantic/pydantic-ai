@@ -42,6 +42,7 @@ from pydantic_ai_harness.permissions import (
     approval_ask,
     ask_permissions,
     permission_requests,
+    shell_write_targets,
 )
 from pydantic_ai_harness.shell import Shell
 from pydantic_ai_harness.sub_agents import SubAgents
@@ -862,6 +863,97 @@ class TestPermissionRules:
             'auto',
             [PermissionRule('deny', tools=['run_command'], command='git push')],
         )
+
+
+class TestWriteRules:
+    @pytest.mark.parametrize(
+        ('command', 'targets'),
+        [
+            ('echo x > AGENTS.md', ['AGENTS.md']),
+            ('echo x >> a/AGENTS.md 2>&1', ['a/AGENTS.md']),
+            ('cat a | tee -a b c', ['b', 'c']),
+            ("sed -i 's/a/b/' AGENTS.md", ['s/a/b/', 'AGENTS.md']),
+            ("perl -pi -e 's/a/b/' f", ['s/a/b/', 'f']),
+            ('sed s/a/b/ f', []),
+            ('sudo rm -f a b', ['a', 'b']),
+            ('truncate -s 0 f', ['0', 'f']),
+            ('mv a b', ['a', 'b']),
+            ('cp -r a b && ln -s c d && install e f', ['b', 'd', 'f']),
+            ('cat AGENTS.md', []),
+            ('echo $(x) > f', None),
+        ],
+    )
+    def test_shell_write_targets(self, command: str, targets: list[str] | None) -> None:
+        assert shell_write_targets(command) == targets
+
+    @pytest.mark.parametrize(
+        ('command', 'verdict'),
+        [
+            ('echo x > AGENTS.md', 'ask'),
+            ('echo x | tee docs/AGENTS.md', 'ask'),
+            ("sed -i 's/a/b/' AGENTS.md", 'ask'),
+            ('mv notes.md AGENTS.md', 'ask'),
+            ('mv AGENTS.md notes.md', 'ask'),
+            ('cp AGENTS.md notes.md', 'allow'),
+            ('cat AGENTS.md', 'allow'),
+            ('echo $(date) > AGENTS.md', 'ask'),
+        ],
+    )
+    async def test_commands_writing_a_matching_path_ask(self, command: str, verdict: str) -> None:
+        rules = [PermissionRule('ask', writes=['AGENTS.md'])]
+
+        assert await _verdict(command, rules, 'full') == verdict
+
+    async def test_file_writes_match_and_reads_do_not(self, tmp_path: Path) -> None:
+        (tmp_path / 'AGENTS.md').write_text('old')
+        rules = [PermissionRule('ask', writes=['AGENTS.md'], remember=False, reason='Rule file.')]
+        agent = Agent[None, 'str | DeferredToolRequests'](
+            _calls(
+                ('read_file', {'path': 'AGENTS.md'}),
+                ('write_file', {'path': 'notes.md', 'content': 'x'}),
+                ('edit_file', {'path': 'sub/../AGENTS.md', 'old_text': 'old', 'new_text': 'new'}),
+            ),
+            deps_type=type(None),
+            output_type=[str, DeferredToolRequests],
+            capabilities=[LocalWorkspace(tmp_path), FileSystem(), Permissions('auto', rules=rules)],
+        )
+
+        result = await agent.run('go')
+
+        assert (tmp_path / 'notes.md').read_text() == 'x'
+        assert isinstance(result.output, DeferredToolRequests)
+        [request] = permission_requests(result.output)
+        assert (request.action, request.subject, request.reason, request.remember) == (
+            'write',
+            'sub/../AGENTS.md',
+            'Rule file.',
+            False,
+        )
+
+    async def test_an_allow_write_rule_allows_only_file_writes(self) -> None:
+        rules = [PermissionRule('allow', writes=['notes/*'])]
+
+        assert await _verdict('echo x > notes/a', rules) == 'ask'
+
+    async def test_remember_false_asks_every_time(self, tmp_path: Path) -> None:
+        person = _Person(PermissionDecision(approved=True, remember=True), PermissionDecision(approved=True))
+        write = ('write_file', {'path': 'AGENTS.md', 'content': 'x'})
+        agent = Agent[None, 'str | DeferredToolRequests'](
+            _calls(write, write),
+            deps_type=type(None),
+            output_type=[str, DeferredToolRequests],
+            capabilities=[
+                LocalWorkspace(tmp_path),
+                FileSystem(),
+                Permissions('auto', rules=[PermissionRule('ask', writes=['AGENTS.md'], remember=False)]),
+                HandleDeferredToolCalls[None](approval_ask(person)),
+            ],
+        )
+
+        await agent.run('go')
+
+        assert len(person.asked) == 2
+        assert not person.asked[0].remember
 
 
 def _lookup(x: int = 0) -> str:

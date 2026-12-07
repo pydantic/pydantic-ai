@@ -14,7 +14,12 @@ from pydantic_ai_harness.permissions._capability import (
     denial_message,
     permission_requests,
 )
-from pydantic_ai_harness.permissions._rules import PermissionRule, PermissionRuleSpec, PermissionVerdict
+from pydantic_ai_harness.permissions._rules import (
+    PermissionRule,
+    PermissionRuleSpec,
+    PermissionVerdict,
+    shell_write_targets,
+)
 
 __all__ = (
     'DEFAULT_ASK_COMMANDS',
@@ -32,4 +37,5 @@ __all__ = (
     'ask_permissions',
     'denial_message',
     'permission_requests',
+    'shell_write_targets',
 )

@@ -61,6 +61,15 @@ DEFAULT_GLOBAL_INSTRUCTION_FILES: tuple[str, ...] = (
     '~/.codex/AGENTS.md',
 )
 """User-global instruction files loaded before repository instructions by default."""
+DEFAULT_RULE_FILES: tuple[str, ...] = (
+    'AGENTS.md',
+    'CLAUDE.md',
+    '.agents/skills/*',
+    '.claude/skills/*',
+    '.clai/*',
+    '.pax/*',
+)
+"""Globs for the workspace files that steer future sessions: instruction files, skills, and Pax's project config."""
 
 
 def _validate_user_path(value: str) -> str:
@@ -178,6 +187,13 @@ class Settings(BaseModel):
         description=(
             'User-only JSON list of user-global instruction files or directories loaded before repository '
             'instructions when repo_context global_files is on. Use [] to turn them off.'
+        ),
+    )
+    rule_files: list[Annotated[str, Field(min_length=1)]] = Field(
+        default=list(DEFAULT_RULE_FILES),
+        description=(
+            'User-only JSON list of globs for rule files (instruction files, skills, project config), matched at any '
+            'depth. Outside full, every edit of one asks, and the approval is never remembered. Applies at next start.'
         ),
     )
     session_namer: bool = Field(
@@ -341,6 +357,7 @@ SETTING_FIELDS = {
     'run.speculative_code_mode': 'speculative_code_mode',
     'run.permissions': 'permissions',
     'run.instructions': 'instructions',
+    'run.rule_files': 'rule_files',
     'accounts.pool': 'pool_accounts',
     'sessions.naming': 'session_namer',
     'sessions.naming_model': 'session_namer_model',
@@ -371,6 +388,7 @@ USER_ONLY_SETTINGS = frozenset(
         'repo_context_walk_up_roots',
         'repo_context_autoload_symlink_roots',
         'repo_context_global_file_paths',
+        'rule_files',
         'worktree_remove_commands',
         'update_channel',
     }

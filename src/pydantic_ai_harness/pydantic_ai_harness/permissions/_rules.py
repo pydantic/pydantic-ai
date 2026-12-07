@@ -78,6 +78,16 @@ class PermissionRule(Generic[AgentDepsT]):
     and also match the end of a longer path, so `'secrets/*'` covers `/project/secrets/key`.
     """
 
+    writes: Sequence[str] = ()
+    """Globs for the paths a call writes, matched as `args` globs are: a file write tool's `path`, or a command's
+    `shell_write_targets`, or every word of a command too complex to split.
+
+    An `'ask'` or `'deny'` rule matches when any written path does; an `'allow'` rule only a file write whose path does.
+    """
+
+    remember: bool = True
+    """Whether a person approving a call this rule asks about may have it remembered for the conversation."""
+
     reason: str | None = None
     """Why the rule asks or denies, shown to the person asked or to the model when denied."""
 
@@ -94,6 +104,8 @@ class PermissionRuleSpec(TypedDict, total=False):
     tools: SerializableToolSelector
     command: str
     args: dict[str, str]
+    writes: list[str]
+    remember: bool
     reason: str
 
 
@@ -101,6 +113,8 @@ class PermissionRuleSpec(TypedDict, total=False):
 class _Segment:
     words: list[str] = field(default_factory=list[str])
     redirected: bool = False
+    targets: list[str] = field(default_factory=list[str])
+    """The files its output redirections write."""
     descriptors: set[int] = field(default_factory=set[int])
     """Indexes of `words` that may be the file descriptor of the redirection after them, as in `2>`."""
 
@@ -190,6 +204,8 @@ def _segments(command: str) -> list[_Segment] | None:
         else:
             target = True
             segment.redirected |= (token, following) not in _HARMLESS_REDIRECTS
+            if '>' in token and not token.endswith('&') and following and _is_word(following):
+                segment.targets.append(following)
             if segment.words and segment.words[-1].isdigit():
                 segment.descriptors.add(len(segment.words) - 1)
     return [segment for segment in segments if segment.words or segment.redirected]
@@ -357,24 +373,76 @@ def _arg_matches(rule: PermissionRule[Any], value: object, glob: str, *, posix: 
     return any(fnmatchcase(form, glob) or fnmatchcase(form, f'*/{glob}') for form in forms)
 
 
+_WRITE_EVERY_OPERAND = frozenset({'tee', 'rm', 'truncate', 'mv'})
+_WRITE_LAST_OPERAND = frozenset({'cp', 'install', 'ln'})
+_WRITE_IN_PLACE = frozenset({'sed', 'perl'})
+_IN_PLACE_OPTION = re.compile(r'-[A-Za-z]*i.*|--in-place.*')
+
+
+def shell_write_targets(command: str) -> list[str] | None:
+    """Best effort: the files a POSIX command writes, or `None` when it is too complex to split.
+
+    That is the target of a `>` or `>>` redirection, the operands of `tee`, `rm`, `truncate`, `mv`, and of `sed -i`
+    or `perl -i`, and the last operand of `cp`, `install` and `ln`. Scripts and commands that run other commands,
+    such as `git apply` or `python x.py`, are not seen through.
+    """
+    segments = _segments(command)
+    if segments is None:
+        return None
+    targets: list[str] = []
+    for segment in segments:
+        targets += segment.targets
+        for index, word in enumerate(segment.words):
+            name = posixpath.basename(word)
+            rest = segment.words[index + 1 :]
+            operands = [arg for arg in rest if not arg.startswith('-')]
+            if name in _WRITE_EVERY_OPERAND or (
+                name in _WRITE_IN_PLACE and any(_IN_PLACE_OPTION.fullmatch(arg) for arg in rest)
+            ):
+                targets += operands
+            elif name in _WRITE_LAST_OPERAND:
+                targets += operands[-1:]
+            else:
+                continue
+            break
+    return targets
+
+
+def _writes_match(rule: PermissionRule[Any], *, command: str | None, path: str | None, posix: bool) -> bool:
+    """Whether the paths a call writes match `rule.writes`: one of them for ask and deny, a file write's for allow."""
+    if not rule.writes:
+        return True
+    if command is None:
+        written = [] if path is None else [path]
+    elif rule.verdict == 'allow':
+        return False
+    else:
+        targets = shell_write_targets(command) if posix else None
+        written = _loose([re.sub(r'[\'"\\]', '', command)]) if targets is None else targets
+    return any(any(_arg_matches(rule, value, glob, posix=posix) for glob in rule.writes) for value in written)
+
+
 def decide(
     rules: Sequence[PermissionRule[Any]],
     *,
     command: str | None,
     command_arg: str | None,
     args: Mapping[str, Any],
+    path: str | None = None,
     posix: bool,
 ) -> PermissionRule[Any] | None:
     """The rule deciding a call to a tool `rules` all apply to, or `None` when no rule does.
 
     An allow rule that globs the shell command argument (`command_arg`) is skipped: only `command` splits a command.
-    With `posix=False`, for a Windows workspace, a command is never split, since PowerShell quotes differently.
+    `path` is the file a file write tool writes. With `posix=False`, for a Windows workspace, a command is never
+    split, since PowerShell quotes differently.
     """
     applicable = [
         rule
         for rule in rules
         if not (rule.verdict == 'allow' and command_arg in rule.args)
         and all(_arg_matches(rule, args.get(name), glob, posix=posix) for name, glob in rule.args.items())
+        and _writes_match(rule, command=command, path=path, posix=posix)
     ]
     found = [rule for rule in applicable if rule.command is None]
     command_rules = [rule for rule in applicable if rule.command is not None]

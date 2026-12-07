@@ -128,6 +128,7 @@ Change these with `/set KEY VALUE`, or open `/set` to browse them. See
 | `run.speculative_code_mode` | `false` | Also start read-only calls in run_code before the model reaches them. Turns on code mode for its runs. Ctrl+X Ctrl+S toggles it. |
 | `run.permissions` | `"auto"` | What runs without asking: full runs everything; auto asks before commands that delete, push, install, or reach the network; read-only asks before every file write and command. /permissions sets it. |
 | `run.instructions` | `""` | Your own instructions, sent after Pax's built-in, AGENTS.md, and plugin instructions. /system_prompt edits them. |
+| `run.rule_files` | `["AGENTS.md", "CLAUDE.md", ".agents/skills/*", ".claude/skills/*", ".clai/*", ".pax/*"]` | User-only JSON list of globs for rule files (instruction files, skills, project config), matched at any depth. Outside full, every edit of one asks, and the approval is never remembered. Applies at next start. See [Rule files](#rule-files). |
 | `accounts.pool` | `false` | A model without @PROFILE runs on every signed-in account of its provider, in /accounts order, as @* does, instead of on the default account. PROVIDER@default:MODEL runs the default account alone. |
 | `sessions.naming` | `true` | Name saved sessions in the background using a model, at extra cost. By default only sessions held with the current model are named; once saved, even as true, every session from any workspace is. |
 | `sessions.naming_model` | `null` | Naming model override; null uses the current model. |
@@ -2601,6 +2602,22 @@ the run finishes. A session with the terminal picker or the web UI's approval ca
 sub-agent, or a delegation to `self` from an agent you supply (`pax --agent`), which gets `/permissions`
 per run rather than bound to the agent. The model is told to do the work itself instead. Outside `full` the model also gets no
 [`computer`](#computer-use-computer-use) tool.
+
+#### Rule files
+
+Outside `full`, Pax asks before every edit of a rule file: a file that steers later sessions, as
+`run.rule_files` lists them. By default that is `AGENTS.md` and `CLAUDE.md` at any depth, skills under
+`.agents/skills/` and `.claude/skills/`, and Pax's project config under `.pax/` and `.clai/`. The question,
+**Edit a rule file?**, shows the change as a diff (against the current file for a whole-file write), or the
+command and the files it writes, and for project settings which keys would still wait for `/project approve`.
+It offers **Approve** and **Deny** only: the answer covers that one call, so the next edit asks again.
+Commands are matched on a best-effort reading of their write targets (redirections, `tee`, `rm`, `mv`,
+`cp`, `sed -i`, ...); scripts, `git apply` and the like are not seen through. `run.rule_files` is user-only:
+a project file cannot set it, and removing a glob from it is how you let edits of those files run.
+
+With no one to ask, an edit of an instruction file or skill is denied, and the model is asked to say what it
+would change instead. A project settings edit (`.pax/settings.json` or `.clai/settings.json` by a file tool)
+runs only when every key it leaves widens nothing over your own settings; any other config edit is denied.
 
 ### Plan mode
 

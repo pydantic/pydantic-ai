@@ -5,16 +5,18 @@ the browser's question card both answer it; a typed answer denies the call with 
 plugin answers questions binds `approval_handler` with its answerer, an `ApprovalHandler` that asks it through
 harness `ask_permissions`. A call no handler answered, as in a session no one can be asked in, is denied by
 `DenyUnanswered`. A `SubAgents` delegation that the session's `Permissions` would not reach is refused outside
-`full` by `KeepDelegatesChecked`.
+`full` by `KeepDelegatesChecked`. Outside `full`, every write to a rule file (`run.rule_files`) asks, and is never
+remembered.
 """
 
 import difflib
 import unicodedata
 from collections.abc import Awaitable, Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import KW_ONLY, dataclass
+from pathlib import PurePosixPath
 from typing import Any, Literal, TypeGuard
 
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, JsonValue, TypeAdapter, ValidationError
 
 from pydantic_ai.capabilities import AbstractCapability, AgentCapability, HandleDeferredToolCalls, WrapperCapability
 from pydantic_ai.exceptions import ApprovalRequired, SkipToolExecution
@@ -29,6 +31,7 @@ from pydantic_ai.tools import (
     ToolDefinition,
     ToolDenied,
 )
+from pydantic_ai.workspaces import WorkspaceError
 from pydantic_ai_harness.ask_user import AskUserRequest, AskUserResponse, Question, QuestionOption
 from pydantic_ai_harness.deny_unanswered import DenyUnanswered
 from pydantic_ai_harness.permissions import (
@@ -36,14 +39,23 @@ from pydantic_ai_harness.permissions import (
     PermissionDecision,
     PermissionMode,
     PermissionRequest,
+    PermissionRule,
     Permissions,
     ask_permissions,
     permission_requests,
+    shell_write_targets,
 )
 from pydantic_ai_harness.plan_mode import PlanApprover, ask_plan_approval, plan_approval_requests
 from pydantic_ai_harness.sub_agents import SELF_AGENT_NAME, SubAgents
 from pydantic_ai_pax.cli.command_context import CommandContext
-from pydantic_ai_pax.config import PERMISSION_MODES, PERMISSIONS_SETTING as SETTING
+from pydantic_ai_pax.config import (
+    DEFAULT_RULE_FILES,
+    PERMISSION_MODES,
+    PERMISSIONS_SETTING as SETTING,
+    SETTING_KEYS,
+    Settings,
+)
+from pydantic_ai_pax.config.project_settings import PROJECT_FILES, widens
 from pydantic_ai_pax.runtime.task_prompts import is_delegate_tool
 
 MODES: dict[PermissionMode, str] = {
@@ -53,6 +65,7 @@ MODES: dict[PermissionMode, str] = {
 }
 
 HEADER = 'Approve?'
+RULE_FILE_HEADER = 'Edit a rule file?'
 APPROVE = 'Approve'
 APPROVE_SESSION = 'Approve for this session'
 DENY = 'Deny'
@@ -61,6 +74,20 @@ TOOL_UNANSWERED = (
     'No one could be asked to approve it here; it runs without asking under /permissions full with plan mode off.'
 )
 PLAN_UNANSWERED = 'No one could be asked to approve the plan here; switch plan mode off with /plan off.'
+RULE_FILE_UNANSWERED = (
+    "`{path}` is a rule file, and editing one needs a person's approval, which no one could give in this session. "
+    'Say what you would change instead.'
+)
+RuleFileKind = Literal['instruction', 'skill', 'config']
+_RULE_FILE_KINDS: dict[RuleFileKind, str] = {
+    'instruction': 'instructs every future session in this project',
+    'skill': 'is a skill the agent can load',
+    'config': "is Pax's project config",
+}
+_RULE_FILE_REASONS: dict[str, RuleFileKind] = {
+    f'This rule file {what}.': kind for kind, what in _RULE_FILE_KINDS.items()
+}
+_RULE_FILE_KEY = 'pax_rule_file'
 _QUESTION_LENGTH = 500
 """What an `ask_user` question may hold; a longer command is cut, so the terminal prints it in full first."""
 
@@ -78,13 +105,20 @@ def permissions_command(context: CommandContext, args: list[str]) -> str:
 
 def session_permissions(
     mode: Callable[[], PermissionMode],
+    *,
+    rule_files: Sequence[str] = DEFAULT_RULE_FILES,
+    saved: Callable[[], Settings] = Settings,
 ) -> 'tuple[Permissions[AgentDepsT], DenyUnanswered[AgentDepsT], KeepDelegatesChecked[AgentDepsT]]':
     """What a session binds: `Permissions` reading `mode` on each call, and its two backstops.
 
-    The runtime keeps them for the session, so approvals remembered for its conversations end with it. It binds the
-    `DenyUnanswered` backstop only to runs no one can be asked in: see `unattended_only`.
+    Outside `full`, writes to `rule_files` ask once per edit; `saved` is your own settings, which say whether a
+    project config edit widens what the agent may do. The runtime keeps them for the session, so approvals
+    remembered for its conversations end with it. It binds the `DenyUnanswered` backstop only to runs no one can be
+    asked in: see `unattended_only`.
     """
-    permissions = Permissions[AgentDepsT](lambda ctx: mode())
+    permissions = RuleFilePermissions[AgentDepsT](
+        lambda ctx: mode(), rules=rule_file_rules(rule_files, mode), saved=saved
+    )
     return (
         permissions,
         DenyUnansweredInSession[AgentDepsT](),
@@ -105,12 +139,121 @@ class DenyUnansweredInSession(DenyUnanswered[AgentDepsT]):
         results = await super().handle_deferred_tool_calls(ctx, requests=requests)
         if results is not None:
             for held in permission_requests(requests):
-                results.approvals[held.call.tool_call_id] = ToolDenied(UNANSWERED)
+                note = _rule_file_note(requests, held)
+                results.approvals[held.call.tool_call_id] = (
+                    ToolDenied(UNANSWERED)
+                    if note is None
+                    else ToolApproved()
+                    if note.widening == []
+                    else ToolDenied(RULE_FILE_UNANSWERED.format(path=note.paths or held.subject))
+                )
             for tool_call in _tool_call_requests(requests):
                 results.approvals[tool_call.call.tool_call_id] = ToolDenied(TOOL_UNANSWERED)
             for plan in plan_approval_requests(requests):
                 results.approvals[plan.call.tool_call_id] = ToolDenied(PLAN_UNANSWERED)
         return results
+
+
+def _glob_kind(glob: str) -> RuleFileKind:
+    if glob.startswith(tuple(f'{file.parts[0]}/' for file in PROJECT_FILES)):
+        return 'config'
+    return 'skill' if '/skills/' in f'/{glob}' else 'instruction'
+
+
+def rule_file_rules(globs: Sequence[str], mode: Callable[[], PermissionMode]) -> list[PermissionRule[Any]]:
+    """Ask rules for writes to `globs` outside `full`, never remembered; instruction files first, as the strictest."""
+
+    def checked(ctx: RunContext[Any], tool_def: ToolDefinition) -> bool:
+        return mode() != 'full'
+
+    return [
+        PermissionRule('ask', tools=checked, writes=kind_globs, remember=False, reason=reason)
+        for reason, kind in _RULE_FILE_REASONS.items()
+        if (kind_globs := [glob for glob in globs if _glob_kind(glob) == kind])
+    ]
+
+
+class _RuleFileNote(BaseModel):
+    kind: RuleFileKind
+    paths: str
+    """The rule files written, as the question names them; empty for a command too complex to split."""
+    diff: str | None = None
+    widening: list[str] | None = None
+    """For project settings, the keys that widen what the agent may do; `None` when that can't be known."""
+
+
+@dataclass
+class RuleFilePermissions(Permissions[AgentDepsT]):
+    """`Permissions` that notes, on a held rule-file write, what the question about it shows."""
+
+    _: KW_ONLY
+    saved: Callable[[], Settings] = Settings
+    """Your own settings, which `widens` compares a project config edit against."""
+
+    async def before_tool_execute(
+        self, ctx: RunContext[AgentDepsT], *, call: ToolCallPart, tool_def: ToolDefinition, args: dict[str, Any]
+    ) -> dict[str, Any]:
+        try:
+            return await super().before_tool_execute(ctx, call=call, tool_def=tool_def, args=args)
+        except ApprovalRequired as held:
+            metadata = held.metadata or {}
+            held_requests = permission_requests(
+                DeferredToolRequests(approvals=[call], metadata={call.tool_call_id: metadata})
+            )
+            kind = _RULE_FILE_REASONS.get(held_requests[0].reason) if held_requests else None
+            if kind is None:
+                raise
+            note = await _note(ctx, held_requests[0], kind, self.saved())
+            raise ApprovalRequired(metadata={**metadata, _RULE_FILE_KEY: note.model_dump()}) from None
+
+
+async def _note(ctx: RunContext[Any], request: PermissionRequest, kind: RuleFileKind, saved: Settings) -> _RuleFileNote:
+    if request.action == 'command':
+        return _RuleFileNote(kind=kind, paths=', '.join(shell_write_targets(request.subject) or ()))
+    path = request.subject
+    try:
+        current = await ctx.workspace.read_text(path)
+    except (OSError, UnicodeDecodeError, WorkspaceError):
+        current = ''
+    write = _write(request)
+    written = None if write is None else write.applied(current)
+    settings = PurePosixPath(path.replace('\\', '/')).parts[-2:] in _SETTINGS_PARTS
+    widening = _widening(written, saved) if kind == 'config' and settings and written is not None else None
+    return _RuleFileNote(kind=kind, paths=path, diff=_diff(request, current), widening=widening)
+
+
+_SETTINGS_PARTS = tuple(file.parts for file in PROJECT_FILES)
+_SETTINGS_FILE: TypeAdapter[dict[str, JsonValue]] = TypeAdapter(dict[str, JsonValue])
+
+
+def _widening(text: str, saved: Settings) -> list[str] | None:
+    """The keys a project settings file holding `text` would set that widen what the agent may do."""
+    try:
+        raw = _SETTINGS_FILE.validate_json(text)
+    except ValidationError:
+        return None
+    found: list[str] = []
+    for name, value in raw.items():
+        try:
+            if name not in SETTING_KEYS or widens(SETTING_KEYS[name], value, saved=saved):
+                found.append(name)
+        except ValueError:
+            found.append(name)
+    return found
+
+
+def _rule_file_note(requests: DeferredToolRequests, request: PermissionRequest) -> _RuleFileNote | None:
+    try:
+        return _RuleFileNote.model_validate(requests.metadata.get(request.call.tool_call_id, {})[_RULE_FILE_KEY])
+    except (KeyError, ValidationError):
+        return None
+
+
+@dataclass(frozen=True, kw_only=True)
+class _RuleFileRequest(PermissionRequest):
+    """A held rule-file write, with what its question shows."""
+
+    note: _RuleFileNote
 
 
 @dataclass
@@ -223,7 +366,12 @@ def approval_handler(approve: Approver, *, approve_plan: PlanApprover | None = N
 
     async def ask(ctx: RunContext[AgentDepsT], requests: DeferredToolRequests, token: str) -> DeferredToolResults:
         del ctx, token
-        answered = [await ask_permissions(requests, approve), await _ask_tool_calls(requests, approve)]
+
+        async def approve_noted(request: PermissionRequest) -> PermissionDecision:
+            note = _rule_file_note(requests, request)
+            return await approve(request if note is None else _RuleFileRequest(**vars(request), note=note))
+
+        answered = [await ask_permissions(requests, approve_noted), await _ask_tool_calls(requests, approve)]
         if approve_plan is not None:
             answered.append(await ask_plan_approval(requests, approve_plan))
         results = [result for result in answered if result is not None]
@@ -272,12 +420,12 @@ def _is_approval_handler(capability: AbstractCapability[AgentDepsT]) -> bool:
 
 def approval_question(request: PermissionRequest) -> AskUserRequest:
     """`request` as a question: approve once, approve for the session, or deny; a typed answer denies with it."""
-    text = _question_text(request)
+    text = approval_text(request)
     if len(text) > _QUESTION_LENGTH:
         text = text[: _QUESTION_LENGTH - 1] + '…'
     noun = 'command' if request.action == 'command' else 'file'
     options: list[QuestionOption] = [QuestionOption(label=APPROVE, description='Run it this once.')]
-    if not isinstance(request, _ToolCallRequest):
+    if request.remember and not isinstance(request, _ToolCallRequest):
         options.append(
             QuestionOption(label=APPROVE_SESSION, description=f'Run it on this {noun} without asking again.')
         )
@@ -288,7 +436,7 @@ def approval_question(request: PermissionRequest) -> AskUserRequest:
         id=request.call.tool_call_id,
         questions=(
             Question(
-                header=HEADER,
+                header=RULE_FILE_HEADER if isinstance(request, _RuleFileRequest) else HEADER,
                 question=text,
                 options=tuple(options),
             ),
@@ -352,15 +500,34 @@ async def ask_call_approvals(
 
 def shown_in_full(request: PermissionRequest) -> bool:
     """Whether `approval_question` shows all of `request`'s command or path, rather than cutting it."""
-    return len(_question_text(request)) <= _QUESTION_LENGTH
+    return len(approval_text(request)) <= _QUESTION_LENGTH
 
 
-def _question_text(request: PermissionRequest) -> str:
+def approval_text(request: PermissionRequest) -> str:
+    """The whole text of `approval_question` about `request`, before it is cut to fit."""
+    if isinstance(request, _RuleFileRequest):
+        return printable(_rule_file_text(request))
     if isinstance(request, _ToolCallRequest):
         return printable(f'{request.reason} Allow this tool call?\n{request.subject}')
     if request.action == 'command':
         return printable(f'{request.reason} Run this command?\n{request.subject}')
     return printable(f'{request.reason} Write {request.subject}?')
+
+
+def _rule_file_text(request: _RuleFileRequest) -> str:
+    note = request.note
+    what = f'`{note.paths}`' if note.paths else 'a rule file'
+    lines = [
+        f'The agent wants to change {what}, which {_RULE_FILE_KINDS[note.kind]}. '
+        'Approve only if you want this as a standing instruction:'
+    ]
+    if note.widening:
+        keys = ', '.join(f'`{key}`' for key in note.widening)
+        lines.append(f'Keys that widen what the agent may do ({keys}) still wait for `/project approve`.')
+    elif note.widening == []:
+        lines.append('This only narrows what the agent may do.')
+    lines.append(f'```diff\n{note.diff}```' if note.diff else f'```\n{request.subject}\n```')
+    return '\n'.join(lines)
 
 
 def decision(response: AskUserResponse) -> PermissionDecision:
@@ -387,19 +554,43 @@ class _Write(BaseModel):
     new_text: str | None = None
     replacements: list[_Edit] | None = None
 
+    def pairs(self, current: str = '') -> list[tuple[str, str]]:
+        """Old and new text for each change, a whole-file write's against `current`."""
+        pairs = [(current, self.content)] if self.content is not None else []
+        if self.old_text is not None and self.new_text is not None:
+            pairs.append((self.old_text, self.new_text))
+        return pairs + [(edit.old_text, edit.new_text) for edit in self.replacements or ()]
+
+    def applied(self, current: str) -> str | None:
+        """The file after the write, or `None` when an edit's old text isn't in `current` exactly once."""
+        if self.content is not None:
+            return self.content
+        for old, new in self.pairs():
+            if current.count(old) != 1:
+                return None
+            current = current.replace(old, new)
+        return current
+
+
+def _write(request: PermissionRequest) -> _Write | None:
+    try:
+        return _Write.model_validate(request.call.args_as_dict())
+    except ValidationError:
+        return None
+
 
 def proposed_diff(request: PermissionRequest) -> str | None:
     """The change a held file write would make, as a unified diff of its arguments; `None` for anything else."""
-    if request.action != 'write':
+    if isinstance(request, _RuleFileRequest):
+        return request.note.diff
+    return _diff(request) if request.action == 'write' else None
+
+
+def _diff(request: PermissionRequest, current: str = '') -> str | None:
+    write = _write(request)
+    if write is None:
         return None
-    try:
-        write = _Write.model_validate(request.call.args_as_dict())
-    except ValidationError:
-        return None
-    pairs = [('', write.content)] if write.content is not None else []
-    if write.old_text is not None and write.new_text is not None:
-        pairs.append((write.old_text, write.new_text))
-    pairs += [(edit.old_text, edit.new_text) for edit in write.replacements or ()]
+    pairs = write.pairs(current)
     path = request.subject
     diff = ''.join(
         line

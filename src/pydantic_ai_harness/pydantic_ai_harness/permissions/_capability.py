@@ -60,6 +60,7 @@ class _Asked(BaseModel):
     action: PermissionAction
     subject: str
     reason: str
+    remember: bool = True
 
 
 class _Decision(NamedTuple):
@@ -126,6 +127,9 @@ class PermissionRequest:
 
     reason: str
     """Why the current mode or a rule asks about this call, for the person deciding."""
+
+    remember: bool = True
+    """Whether an approval may be remembered: `False` when a rule with `remember=False` asks."""
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -247,7 +251,7 @@ class Permissions(AbstractCapability[AgentDepsT]):
 
     def _settle(self, ctx: RunContext[AgentDepsT], tool_name: str, decision: _Decision) -> _Decision:
         """Allow a call asked about that was approved, remembering it if asked to, or was remembered before."""
-        asked = decision.asked
+        asked = decision.asked if decision.asked is not None and decision.asked.remember else None
         if decision.verdict != 'ask':
             return decision
         if ctx.tool_call_approved:
@@ -279,7 +283,7 @@ class Permissions(AbstractCapability[AgentDepsT]):
         if not (ctx.tool_call_approved and in_durable_context(ctx) and _remember(ctx.tool_call_metadata)):
             return result
         asked = (await self._decide(ctx, self.mode_for(ctx), tool_def=tool_def, args=args)).asked
-        if asked is None or _nests_tool_return(result):
+        if asked is None or not asked.remember or _nests_tool_return(result):
             return result
         tool_return = cast(ToolReturn[Any], result) if isinstance(result, ToolReturn) else ToolReturn[Any](result)
         existing: object = {} if tool_return.metadata is None else tool_return.metadata
@@ -297,9 +301,12 @@ class Permissions(AbstractCapability[AgentDepsT]):
         command = shell_command(tool_def, args)
         rules = [rule for rule in self.rules if await matches_tool_selector(rule.tools, ctx, tool_def)]
         posix = ctx.workspace.platform != 'windows'
-        rule = decide(rules, command=command, command_arg=shell_command_arg(tool_def), args=args, posix=posix)
+        subject = _subject(tool_def, args, command)
+        path = subject[1] if subject is not None and subject[0] == 'write' else None
+        rule = decide(
+            rules, command=command, command_arg=shell_command_arg(tool_def), args=args, path=path, posix=posix
+        )
         if rule is not None and rule.verdict != 'allow':
-            subject = _subject(tool_def, args, command)
             if rule.verdict == 'ask':
                 return _Decision('ask', 'rule', _rule_asks(rule, subject), rule.reason)
             return _Decision('deny', 'rule', reason=rule.reason, action=None if subject is None else subject[0])
@@ -357,7 +364,7 @@ def _rule_asks(rule: PermissionRule[Any], subject: tuple[PermissionAction, str] 
     if subject is None:
         return None
     reason = rule.reason or f'A permission rule asks before this {_WHAT[subject[0]]}.'
-    return _Asked(action=subject[0], subject=subject[1], reason=reason)
+    return _Asked(action=subject[0], subject=subject[1], reason=reason, remember=rule.remember)
 
 
 def _refusal(decision: _Decision) -> SkipToolExecution | ApprovalRequired:
@@ -417,7 +424,11 @@ def permission_requests(requests: DeferredToolRequests) -> list[PermissionReques
             asked = _AskedMetadata.model_validate(requests.metadata.get(call.tool_call_id)).permissions
         except ValidationError:
             continue
-        found.append(PermissionRequest(call=call, action=asked.action, subject=asked.subject, reason=asked.reason))
+        found.append(
+            PermissionRequest(
+                call=call, action=asked.action, subject=asked.subject, reason=asked.reason, remember=asked.remember
+            )
+        )
     return found
 
 
@@ -440,7 +451,7 @@ async def ask_permissions(requests: DeferredToolRequests, approver: Approver) ->
             approvals[call_id] = ToolDenied(denial_message(request, reason=decision.reason))
             continue
         approvals[call_id] = ToolApproved()
-        if decision.remember:
+        if decision.remember and request.remember:
             metadata[call_id] = _AnsweredMetadata(permissions=_Answered(remember=True)).model_dump()
     return DeferredToolResults(approvals=approvals, metadata=metadata)
 
