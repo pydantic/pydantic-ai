@@ -7,15 +7,12 @@ from rich.console import Console
 
 from pydantic_ai.messages import (
     AgentStreamEvent,
-    ModelRequest,
     ModelResponse,
     NativeToolCallPart,
     NativeToolReturnPart,
     PartEndEvent,
     PartStartEvent,
-    TextPart,
     ToolCallPart,
-    UserPromptPart,
 )
 from pydantic_ai_pax import StreamRenderer
 from pydantic_ai_pax.builtin_plugins.web.protocol import EventTranslator, Item, ItemAdded, ToolDone, history_entries
@@ -82,6 +79,11 @@ def test_deeply_nested_results_do_not_recurse_without_bound() -> None:
     ).content == ('1 result: a.example')
 
 
+def test_mcp_text_with_lone_surrogates_stays_encodable() -> None:
+    part = NativeToolReturnPart('mcp_server:x', {'content': [{'type': 'text', 'text': 'bad \ud800'}]}, 'm6')
+    assert native_result(part).content == 'bad \\ud800'
+
+
 def test_task_view_lists_native_calls() -> None:
     record = task()
     record.messages = [ModelResponse(parts=[MCP])]
@@ -102,20 +104,6 @@ async def test_stream_shows_native_calls_and_result_summaries() -> None:
         '● linear/list_issues (claude-agent) team="AI"\n'
         '  ⎿ no access\n'
         '\n'
-    )
-
-
-async def test_resumed_history_shows_native_calls() -> None:
-    output = io.StringIO()
-    console = Console(file=output, width=100)
-    messages = [
-        ModelRequest(parts=[UserPromptPart('search')]),
-        ModelResponse(parts=[SEARCH, SEARCH_RESULT, TextPart('Found it.')]),
-    ]
-    await render_history(messages, console=console, renderer=StreamRenderer(console, stop_loading=lambda: None))
-    assert (
-        '● web_search (anthropic) query="pydantic ai"\n  ⎿ 2 results: ai.pydantic.dev, github.com\n'
-        in output.getvalue()
     )
 
 

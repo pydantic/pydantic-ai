@@ -12,10 +12,6 @@ from pydantic_ai.messages import (
 )
 
 
-class NativeToolCallEvent(FunctionToolCallEvent):
-    """A provider's native tool call, shown like a function tool call."""
-
-
 class NativeToolResultEvent(FunctionToolResultEvent):
     """A provider's native tool result, its content a short summary."""
 
@@ -37,10 +33,10 @@ def native_result(part: NativeToolReturnPart) -> ToolReturnPart:
     return ToolReturnPart(name, _summary(part), part.tool_call_id, outcome='failed' if failed else part.outcome)
 
 
-def native_stream_event(event: AgentStreamEvent) -> NativeToolCallEvent | NativeToolResultEvent | None:
+def native_stream_event(event: AgentStreamEvent) -> FunctionToolCallEvent | NativeToolResultEvent | None:
     """A native call once its arguments finished streaming, or its result as it arrives."""
     if isinstance(event, PartEndEvent) and isinstance(event.part, NativeToolCallPart):
-        return NativeToolCallEvent(native_call(event.part))
+        return FunctionToolCallEvent(native_call(event.part))
     if isinstance(event, PartStartEvent) and isinstance(event.part, NativeToolReturnPart):
         return NativeToolResultEvent(native_result(event.part))
     return None
@@ -58,7 +54,7 @@ def _summary(part: NativeToolReturnPart) -> str:
         if isinstance(text := _fields(item).get('text'), str)
     ]
     if texts:
-        return '\n'.join(texts)
+        return '\n'.join(texts).encode(errors='backslashreplace').decode()
     urls = list(dict.fromkeys(_urls(part.content)))
     if urls:
         domains = list(dict.fromkeys(_host(url) for url in urls))
