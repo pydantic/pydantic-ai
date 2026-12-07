@@ -56,7 +56,7 @@ if TYPE_CHECKING:
     from .durable_exec._base import BaseDurabilityCapability
     from .durable_exec._toolset import RunHeldToolset
     from .in_flight import InFlightRegistry
-    from .models import AbstractModel
+    from .models import AbstractModel, ModelRequestParameters
     from .realtime import RealtimeModelSettings, RealtimeSession
     from .settings import ModelSettings
     from .tool_manager import ToolManager
@@ -369,6 +369,16 @@ class RunContext(Generic[RunContextAgentDepsT]):
     During a realtime session this holds the merged
     [`RealtimeModelSettings`][pydantic_ai.realtime.RealtimeModelSettings] the session was opened
     with, for the whole session (realtime settings are fixed at connect time).
+    """
+    model_request_parameters: ModelRequestParameters | None = None
+    """The parameters of the model request in progress, read-only. Set only while
+    [`process_history`][pydantic_ai.capabilities.AbstractCapability.process_history] runs, and `None` elsewhere.
+
+    With [`model`][pydantic_ai.tools.RunContext.model] and
+    [`model_settings`][pydantic_ai.tools.RunContext.model_settings] it describes the request the history is
+    processed for, before any [`before_model_request`][pydantic_ai.capabilities.AbstractCapability.before_model_request]
+    hook has changed it. Treat it as read-only: it's the object the request is built from, so a change made here
+    would change the request.
     """
     workspace: Workspace = field(default_factory=no_workspace)
     """The run's [`Workspace`](../workspace.md): the one passed as `workspace=`, else the first a capability supplies.
