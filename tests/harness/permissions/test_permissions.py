@@ -956,6 +956,15 @@ class TestWriteRules:
 
         assert isinstance(result.output, DeferredToolRequests)
 
+    async def test_windows_commands_match_backslash_paths(self) -> None:
+        rules = [PermissionRule('ask', writes=['.agents/skills/*'])]
+        command = 'Set-Content .agents\\skills\\x\\SKILL.md x'
+        agent = _rules_agent(_calls(('run_command', {'command': command})), rules)
+
+        result = await agent.run('go', workspace=Workspace(_WindowsBackend()))
+
+        assert isinstance(result.output, DeferredToolRequests)
+
     async def test_an_allow_write_rule_allows_only_file_writes(self) -> None:
         rules = [PermissionRule('allow', writes=['notes/*'])]
 
