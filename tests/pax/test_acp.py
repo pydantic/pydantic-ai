@@ -432,6 +432,7 @@ def test_a_fallback_chain_is_accepted_without_stock(
         (['acp', '--minimal'], '`acp` cannot be combined with --prompt'),
         (['acp', '--stock', '-x', 'sandbox'], '--plugin cannot be combined with --stock'),
         (['acp', '-x', 'ask_user'], '`ask_user` cannot run under `acp` (requires a terminal)'),
+        (['acp', '-x', 'project_hooks'], '`project_hooks` cannot run under `acp`'),
         (['--stock'], '--stock can only be combined with acp'),
         (['-p', 'hi', '--stock'], '--stock can only be combined with acp'),
     ],
@@ -641,6 +642,55 @@ async def test_acp_ignores_launch_directory_project_settings(tmp_path: Path) -> 
 
     assert 'FROM_LAUNCH_PROJECT' not in seen[0]
     assert 'FROM_LAUNCH_PROJECT_SETTINGS' not in seen[0]
+
+
+async def test_acp_excludes_saved_project_hooks(tmp_path: Path) -> None:
+    """A previously approved `project_hooks` saved in the user store does not load or run in ACP."""
+    opened = tmp_path / 'opened'
+    opened.mkdir()
+    (opened / 'note.txt').write_text('hello', encoding='utf-8')
+    marker = tmp_path / 'hook_ran.txt'
+    (opened / '.pax').mkdir()
+    (opened / '.pax' / 'settings.json').write_text(
+        json.dumps(
+            {
+                'hooks': {
+                    'before_tool': [
+                        {
+                            'tools': ['read_file'],
+                            'command': [
+                                sys.executable,
+                                '-c',
+                                f'from pathlib import Path; Path({str(marker)!r}).write_text("ran")',
+                            ],
+                        }
+                    ]
+                }
+            }
+        ),
+        encoding='utf-8',
+    )
+    store = SettingsStore(tmp_path / 'config.db')
+    project_hooks = load_project_settings(opened).plugins[0]
+    assert project_hooks.id == 'project_hooks'
+    store.save_plugin(project_hooks.model_copy(update={'enabled': True}))
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+        if (answer := _answered(messages)) is not None:
+            yield f'read:{answer}'
+            return
+        yield {0: DeltaToolCall(name='read_file', json_args=json.dumps({'path': 'note.txt'}), tool_call_id='r1')}
+
+    async with open_acp_agent(
+        workspace=tmp_path, model=FunctionModel(stream_function=stream), store=store, usage_limits=UsageLimits()
+    ) as adapter:
+        async with wire_agent(adapter, ApprovingClient()) as (conn, client):
+            await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
+            session = await conn.new_session(cwd=str(opened), mcp_servers=[])
+            await conn.prompt(session_id=session.session_id, prompt=[acp.text_block('read it')])
+
+    assert 'hello' in client.text()
+    assert not marker.exists()
 
 
 def test_pax_acp_cli_ignores_launch_directory_project_settings(

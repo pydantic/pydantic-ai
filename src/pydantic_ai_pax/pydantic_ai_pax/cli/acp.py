@@ -37,6 +37,7 @@ from pydantic_ai_pax.cli.self_update import installed
 from pydantic_ai_pax.commands import Commands
 from pydantic_ai_pax.config import SETTING_FIELDS, Settings, resolve_settings
 from pydantic_ai_pax.config.builtins import STOCK_PLUGINS
+from pydantic_ai_pax.config.hooks import PROJECT_HOOKS
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.models.chains import chain_name
 from pydantic_ai_pax.models.context_window import saved_context_window
@@ -69,6 +70,13 @@ TERMINAL_AUTH_ARGS = ['--login']
 ACP's auth-methods RFD and Zed append it, giving `pax acp --login`; the ACP Registry's docs say it replaces the
 arguments, giving `pax --login`. Both sign in and exit, as the RFD asks.
 """
+
+
+_EXCLUDED_PLUGINS: dict[str, str] = {
+    'ask_user': 'requires a terminal',
+    PROJECT_HOOKS: 'project `.pax/settings.json` does not apply',
+}
+"""Plugins `pax acp` excludes before loading and rejects via `-x`/`--plugin`, with their error reasons."""
 
 
 class _SessionAgent(WrapperAgent[None, str]):
@@ -292,7 +300,7 @@ async def _open_session_agent(
     permissions = Permissions[None]('read-only')
     stack = AsyncExitStack()
     try:
-        await loader.load_all(exclude=('ask_user',))
+        await loader.load_all(exclude=tuple(_EXCLUDED_PLUGINS))
         # Drop plugin ApprovalHandler and AskUser capabilities (such as `web`'s) so held writes/commands
         # reach the ACP client and `ask_user_question` cannot hang without a terminal or browser.
         plugin_capabilities = without_interactive_handlers(loader.run_capabilities())
@@ -357,7 +365,7 @@ async def open_acp_agent(
 
     `workspace` is where `pax acp` started; each session loads its own `SessionPlugins` rooted at the folder
     the client opens (`session.cwd`) and closes it on `session/close` or when this context exits. By default,
-    loads the user's enabled, drop-in, and `-x` plugins (excluding `ask_user`, and without reading
+    loads the user's enabled, drop-in, and `-x` plugins (excluding `ask_user` and `project_hooks`, and without reading
     `.pax/settings.json`), applying their capabilities and model providers, with `coder`'s `sub_agents`
     governed by the user-only `acp.sub_agents` setting (off by default while delegated approvals cannot reach
     an ACP client). Pass `stock=True` to opt out and serve `open_stock_agent` alone.
@@ -390,8 +398,9 @@ async def open_acp_agent(
             )
         return
 
-    if 'ask_user' in launch_plugins:
-        raise ValueError('`ask_user` cannot run under `acp` (requires a terminal)')
+    for plugin_name in launch_plugins:
+        if (excluded_reason := _EXCLUDED_PLUGINS.get(plugin_name)) is not None:
+            raise ValueError(f'`{plugin_name}` cannot run under `acp` ({excluded_reason})')
     effective = (
         settings
         if settings is not None

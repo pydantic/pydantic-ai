@@ -4570,8 +4570,9 @@ What it serves:
   plugins, and `-x` / `--plugin` launches load per ACP session with `host.workspace` set to the
   folder the client opened (`session.cwd`). Their `get_capabilities()` and `get_model_providers()`
   apply, and `on_session_start` / `on_session_end` fire when each session opens and closes.
-  Terminal and shell-owned surfaces do not apply: `ask_user` is skipped (and `-x ask_user` is
-  rejected), project `.pax/settings.json` is not read, and `/commands`, `render`, status segments,
+  Terminal and shell-owned surfaces do not apply: `ask_user` and `project_hooks` are skipped (and
+  `-x ask_user` / `-x project_hooks` are rejected), project `.pax/settings.json` is not read, and
+  `/commands`, `render`, status segments,
   spinners, side panels, and shell turn moments do not run (leaving plugins that rely on them, such
   as `hooks` turn hooks, `persistence`, and `notifications`, inert). See
   [Serving over ACP](../PLUGINS.md#serving-over-acp) for the full contract. `coder`'s `sub_agents`

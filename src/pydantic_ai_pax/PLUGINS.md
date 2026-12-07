@@ -4956,7 +4956,7 @@ fire, no `/commands` run, and nothing renders: the host runs the agent. See
 
 `pax acp` loads the user's enabled saved plugins, drop-in plugins, and `-x` / `--plugin`
 launches using the same `SessionPlugins` loader as the shell, excluding `ask_user` and
-without reading project `.pax/settings.json` (each ACP session opens a folder of its own).
+`project_hooks`, without reading project `.pax/settings.json` (each ACP session opens a folder of its own).
 `coder`'s `sub_agents` is overridden to `false` unless the user-only `acp.sub_agents`
 setting is `true`. Pass `--stock` to opt out to `open_stock_agent` alone.
 
@@ -4980,6 +4980,7 @@ What does not apply under `pax acp`:
 - Shell-owned moments (`on_turn_start`, `on_turn_end`, `on_conversation_changed`,
   `on_command_end`, `on_task_progress`, `on_fork_end`, `on_install_progress`), so plugins
   that rely on them (such as `hooks`'s turn hooks, `persistence`, and `notifications`) are inert
-- Project `.pax/settings.json` declarations and overrides
+- Project `.pax/settings.json` declarations and overrides, including previously approved `project_hooks`
+  (skipped before loading and rejected via `-x project_hooks`)
 
 See [Serving it over ACP](docs/reference.md#serving-it-over-acp).
