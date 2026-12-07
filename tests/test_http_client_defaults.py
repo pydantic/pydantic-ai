@@ -7,11 +7,11 @@ transport without a public accessor, so the tests record what the client hands i
 
 from __future__ import annotations
 
-import asyncio
 import ssl
+import sys
 import threading
 from collections.abc import Generator
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager
 
 import anyio
 import httpx
@@ -84,34 +84,41 @@ def test_httpx2_client_rejects_transport_and_proxy_together() -> None:
         )
 
 
+def test_httpx2_client_rejects_proxy_on_emscripten(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sys, 'platform', 'emscripten')
+    with pytest.raises(UserError, match='not supported on Emscripten'):
+        create_async_httpx2_client(proxy='http://127.0.0.1:3128')
+
+
 async def test_httpx2_client_routes_string_proxy_and_ignores_env(monkeypatch: pytest.MonkeyPatch) -> None:
     """Passing a proxy URL string routes requests through that proxy and ignores `NO_PROXY`."""
     monkeypatch.setenv('NO_PROXY', '*')
     monkeypatch.setenv('no_proxy', '*')
     received: list[str] = []
 
-    async def handle_proxy(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-        try:
-            head = await reader.readuntil(b'\r\n\r\n')
-            received.append(head.decode('latin-1').split('\r\n', 1)[0])
-            writer.write(b'HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok')
-            await writer.drain()
-        finally:
-            writer.close()
-            with suppress(OSError):
-                await writer.wait_closed()
+    async def handle_proxy(stream: SocketStream) -> None:
+        async with stream:
+            buf = bytearray()
+            while b'\r\n\r\n' not in buf:
+                chunk = await stream.receive(4096)
+                if not chunk:  # pragma: no cover
+                    return
+                buf.extend(chunk)
+            received.append(bytes(buf).decode('latin-1').split('\r\n', 1)[0])
+            await stream.send(b'HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok')
 
-    proxy_server = await asyncio.start_server(handle_proxy, '127.0.0.1', 0)
-    port = proxy_server.sockets[0].getsockname()[1]
-    try:
-        async with create_async_httpx2_client(proxy=f'http://127.0.0.1:{port}') as client:
+    async with await anyio.create_tcp_listener(local_host='127.0.0.1') as listener:
+        port = listener.extra(SocketAttribute.local_port)
+        async with (
+            anyio.create_task_group() as server,
+            create_async_httpx2_client(proxy=f'http://127.0.0.1:{port}') as client,
+        ):
+            server.start_soon(listener.serve, handle_proxy)
             response = await client.get('http://origin.internal/hello')
-    finally:
-        proxy_server.close()
-        await proxy_server.wait_closed()
+            assert response.status_code == 200
+            assert response.text == 'ok'
+            server.cancel_scope.cancel()
 
-    assert response.status_code == 200
-    assert response.text == 'ok'
     assert received == ['GET http://origin.internal/hello HTTP/1.1']
 
 

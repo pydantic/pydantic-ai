@@ -43,7 +43,7 @@ egress = Egress(
 - `url`: `http://`, `https://`, `socks5://` or `socks5h://`. Credentials in the URL are sent as Basic auth (or SOCKS5
   username/password auth). For `httpx2`-backed HTTP fetches and clients, `socks5://` and `socks5h://` require `socksio`
   (`pip install "httpx2[socks]"`).
-- `headers`: extra headers sent to an `http://` or `https://` proxy, on `CONNECT` and on forwarded requests.
+- `headers`: extra headers sent to an `http://` or `https://` proxy on the proxy connection only.
 - `verify`: TLS verification for a `https://` proxy connection, as `True`, `False`, a CA bundle path or an
   `ssl.SSLContext`. It covers the hop to the proxy, not the destination.
 

@@ -20,8 +20,9 @@ from dataclasses import dataclass, field
 
 import pytest
 
-from pydantic_ai import EgressProxy, ModelRetry
+from pydantic_ai import ModelRetry
 from pydantic_ai._egress import set_current_egress_proxy
+from pydantic_ai.capabilities import EgressProxy
 from pydantic_ai.exceptions import UserError
 from pydantic_ai_harness._browser_egress import PRIVATE_ADDRESS_REASON, EgressPolicy, EgressRequest
 from pydantic_ai_harness._egress_tunnel import (
@@ -430,12 +431,30 @@ class TestOpenViaEgressProxy:
             await open_via_egress_proxy(EgressProxy('http://127.0.0.1:3128'), 'origin.internal', port)
 
     async def test_a_proxy_url_naming_no_host_is_an_error(self) -> None:
-        with pytest.raises(OSError, match='names no host'):
-            await open_via_egress_proxy(EgressProxy('http://:3128'), 'origin.internal', 443)
+        with pytest.raises(OSError, match='names no host') as exc_info:
+            await open_via_egress_proxy(EgressProxy('http://u:top-secret@:3128'), 'origin.internal', 443)
+        assert 'top-secret' not in str(exc_info.value)
 
     async def test_a_proxy_port_that_is_not_a_number_is_an_error(self) -> None:
-        with pytest.raises(OSError, match='invalid port'):
-            await open_via_egress_proxy(EgressProxy('http://127.0.0.1:not-a-port'), 'origin.internal', 443)
+        with pytest.raises(OSError, match='not a valid URL') as exc_info:
+            await open_via_egress_proxy(EgressProxy('http://u:top-secret@127.0.0.1:not-a-port'), 'origin.internal', 443)
+        assert 'top-secret' not in str(exc_info.value)
+        assert exc_info.value.__cause__ is None
+
+    async def test_a_unicode_proxy_host_dials_and_verifies_the_uts46_ascii_name(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        dialed: list[tuple[str, int, object]] = []
+
+        async def stop(host: str, port: int, **kwargs: object) -> object:
+            dialed.append((host, port, kwargs.get('server_hostname')))
+            raise OSError('stop here: the wire host is what this test is about')
+
+        monkeypatch.setattr(asyncio, 'open_connection', stop)
+        with pytest.raises(OSError, match='stop here'):
+            await open_via_egress_proxy(EgressProxy('https://faß.example:3128'), 'origin.internal', 443)
+
+        assert dialed == [('xn--fa-hia.example', 3128, 'xn--fa-hia.example')]
 
     async def test_a_proxy_url_without_a_port_gets_the_scheme_default(self, monkeypatch: pytest.MonkeyPatch) -> None:
         dialed: list[tuple[str, int]] = []
@@ -675,7 +694,14 @@ class TestEgressProxyTunnel:
 
         async with echo() as origin, connect_proxy(('127.0.0.1', origin.port)) as upstream:
             async with egress_proxy_tunnel(EgressProxy(upstream.url)) as port:
-                for metadata_host in ('169.254.169.254', '100.100.100.200', 'fd00:ec2::254', '::ffff:169.254.169.254'):
+                for metadata_host in (
+                    '169.254.169.254',
+                    '2852039166',
+                    '0xa9fea9fe',
+                    '100.100.100.200',
+                    'fd00:ec2::254',
+                    '::ffff:169.254.169.254',
+                ):
                     _, writer, reply = await socks5_connect(port, metadata_host, 80)
                     assert reply == REPLY_NOT_ALLOWED
                     writer.close()

@@ -13,7 +13,7 @@ import zlib
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
-from urllib.parse import unquote, urljoin, urlparse, urlunparse
+from urllib.parse import ParseResult, unquote, urljoin, urlparse, urlunparse
 
 import httpx2
 
@@ -21,8 +21,7 @@ from ._http import create_async_httpx2_client, legacy_httpx as _legacy_httpx
 from ._utils import run_in_executor
 
 if TYPE_CHECKING:
-    from ._egress import EgressProxyParam
-    from .capabilities.egress import EgressProxy
+    from .capabilities.egress import EgressProxy, EgressProxyParam
 
 __all__ = ['safe_download']
 
@@ -289,6 +288,44 @@ def _ipv4_at(packed: bytes, offsets: tuple[int, int, int, int]) -> ipaddress.IPv
     return ipaddress.IPv4Address(bytes(packed[i] for i in offsets))
 
 
+_OCTAL_DIGITS = frozenset('01234567')
+_DECIMAL_DIGITS = frozenset('0123456789')
+_HEX_DIGITS = frozenset('0123456789abcdefABCDEF')
+
+
+def _parse_inet_aton_part(part: str) -> int | None:
+    """Parse one dot-separated unsigned integer component under POSIX `inet_aton` rules."""
+    if not part:
+        return None
+    if part.startswith(('0x', '0X')):
+        return int(part[2:], 16) if len(part) > 2 and set(part[2:]) <= _HEX_DIGITS else None
+    if part.startswith('0') and len(part) > 1:
+        return int(part[1:], 8) if set(part[1:]) <= _OCTAL_DIGITS else None
+    return int(part, 10) if set(part) <= _DECIMAL_DIGITS else None
+
+
+def _parse_inet_aton_ipv4(host: str) -> ipaddress.IPv4Address | None:
+    """Parse non-canonical 1- to 4-part decimal, octal or hex IPv4 literals accepted by `inet_aton`."""
+    parts = host.split('.')
+    if not 1 <= len(parts) <= 4:
+        return None
+    values: list[int] = []
+    for part in parts:
+        val = _parse_inet_aton_part(part)
+        if val is None:
+            return None
+        values.append(val)
+    if any(v > 0xFF for v in values[:-1]):
+        return None
+    tail_bits = 8 * (5 - len(parts))
+    if values[-1] >= (1 << tail_bits):
+        return None
+    addr = 0
+    for val in values[:-1]:
+        addr = (addr << 8) | val
+    return ipaddress.IPv4Address((addr << tail_bits) | values[-1])
+
+
 def _parse_ip(ip_str: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
     """Parse an IP address for blocklist comparison, or return `None` if it is not one.
 
@@ -302,7 +339,7 @@ def _parse_ip(ip_str: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | No
     try:
         ip = ipaddress.ip_address(ip_str)
     except ValueError:
-        return None
+        return _parse_inet_aton_ipv4(ip_str)
     if isinstance(ip, ipaddress.IPv6Address) and ip.scope_id is not None:
         ip = ipaddress.IPv6Address(ip.packed)
     return ip
@@ -429,12 +466,9 @@ def extract_host_and_port(url: str) -> tuple[str, str, int, bool]:
     parsed = urlparse(url)
     hostname = parsed.hostname
 
-    if hostname and '[' not in parsed.netloc:
-        # `httpx2` percent-decodes reg-name hostnames when parsing the request URL, so decode and lowercase here first
-        # so domain lists, IP-literal checks, origin comparisons, and the dialed authority observe the exact same host.
-        hostname = unquote(hostname).lower()
-        if any(ord(c) <= 0x20 or ord(c) == 0x7F or c in '/?#@:[]\\%' for c in hostname):
-            raise ValueError(f'Invalid URL: invalid hostname in "{url}"')
+    bracketed = '[' in parsed.netloc or ']' in parsed.netloc
+    if hostname and not bracketed:
+        hostname = _decoded_hostname(hostname, url)
 
     if hostname:
         hostname = _normalized_host(hostname)
@@ -442,20 +476,38 @@ def extract_host_and_port(url: str) -> tuple[str, str, int, bool]:
     if not hostname:
         raise ValueError(f'Invalid URL: no hostname found in "{url}"')
 
+    if bracketed and not _is_ipv6_host(hostname):
+        raise ValueError(f'Invalid URL: invalid IPv6 literal in "{url}"')
+
     default_port = 443 if is_https else 80
     port = parsed.port or default_port
 
-    # Reconstruct path with query string
+    return hostname, _path_with_params(parsed), port, is_https
+
+
+def _decoded_hostname(hostname: str, url: str) -> str:
+    """Decode and lowercase a `reg-name` hostname, refusing one that cannot be an authority.
+
+    `httpx2` percent-decodes reg-name hostnames when parsing the request URL, so decoding and lowercasing here first
+    makes domain lists, IP-literal checks, origin comparisons, and the dialed authority observe the exact same host.
+    """
+    decoded = unquote(hostname).lower()
+    if any(ord(c) <= 0x20 or ord(c) == 0x7F or c in '/?#@:[]\\%' for c in decoded):
+        raise ValueError(f'Invalid URL: invalid hostname in "{url}"')
+    return decoded
+
+
+def _path_with_params(parsed: ParseResult) -> str:
+    """Rebuild the path a request names, with the `;params` segment `urlparse` split off it, and its query and fragment."""
     path = parsed.path or '/'
     if parsed.params:
-        # `urlparse` splits a `;params` segment off the path, and a server naming one wants it back.
+        # A server naming a `;params` segment wants it back.
         path = f'{path};{parsed.params}'
     if parsed.query:
         path = f'{path}?{parsed.query}'
     if parsed.fragment:
         path = f'{path}#{parsed.fragment}'
-
-    return hostname, path, port, is_https
+    return path
 
 
 def _decode_zone_id(host: str) -> str:
@@ -831,7 +883,9 @@ async def _download_client(timeout: httpx2.Timeout, proxy: EgressProxy | None) -
     if proxy is None:
         # The direct path calls the factory exactly as it always has, so a stubbed client still sees the same call.
         return create_async_httpx2_client(timeout=timeout)
-    return create_async_httpx2_client(timeout=timeout, proxy=await proxy.prepare_for_async())
+    from ._egress import prepare_egress_proxy_for_async
+
+    return create_async_httpx2_client(timeout=timeout, proxy=await prepare_egress_proxy_for_async(proxy))
 
 
 async def _hop_target(

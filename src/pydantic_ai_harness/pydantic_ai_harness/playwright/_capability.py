@@ -12,9 +12,8 @@ from dataclasses import KW_ONLY, dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Literal
 
 from pydantic_ai import AgentRunResult, RunContext
-from pydantic_ai._egress import EgressProxyParam, resolve_egress_proxy
-from pydantic_ai.capabilities import AbstractCapability, WrapRunHandler
-from pydantic_ai.capabilities.egress import EgressProxy
+from pydantic_ai._egress import resolve_egress_proxy, validate_egress_proxy
+from pydantic_ai.capabilities import AbstractCapability, EgressProxy, EgressProxyParam, WrapRunHandler
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.tools import AgentDepsT
 from pydantic_ai_harness._combine import one_per_id
@@ -316,7 +315,7 @@ class PlaywrightBrowser(AbstractCapability[AgentDepsT]):
             self.proxy = EgressProxy(self.proxy)
         if isinstance(self.proxy, EgressProxy):
             # A malformed proxy fails where it is written, not inside the first tool call.
-            self.proxy.validate()
+            validate_egress_proxy(self.proxy)
         if self.proxy is not None and self.proxy is not False and self.cdp_url is not None:
             raise UserError(
                 '`PlaywrightBrowser(cdp_url=...)` cannot route an external browser through `Egress`: configure the '

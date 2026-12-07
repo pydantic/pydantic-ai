@@ -121,20 +121,21 @@ def create_async_httpx2_client(
     from .models import get_user_agent
 
     if proxy is not None:
+        if sys.platform == 'emscripten':
+            raise UserError('Explicit egress proxies are not supported on Emscripten.')
         if transport is not None:
             raise UserError('Cannot specify both `transport` and `proxy` in `create_async_httpx2_client`.')
         # Imported here: this module is imported while `pydantic_ai` itself is still initializing.
+        from ._egress import to_httpx2_proxy
         from .capabilities.egress import EgressProxy
 
         egress_proxy = EgressProxy(proxy) if isinstance(proxy, str) else proxy
-        httpx_proxy = egress_proxy.to_httpx2_proxy()
+        httpx_proxy = to_httpx2_proxy(egress_proxy)
         # The transport keeps `trust_env` on for the destination's own TLS settings, such as
         # `SSL_CERT_FILE`; an explicit `proxy` is the only route it can take. `trust_env=False` on the
         # client then drops the `.netrc` credentials HTTPX would otherwise apply by itself.
-        if (
-            sys.platform != 'emscripten'
-            and httpx_proxy.url.scheme in ('http', 'https')
-            and any(name.lower() != b'proxy-authorization' for name, _ in httpx_proxy.headers.raw)
+        if httpx_proxy.url.scheme in ('http', 'https') and any(
+            name.lower() != b'proxy-authorization' for name, _ in httpx_proxy.headers.raw
         ):
             transport = _build_tunnel_only_http_proxy_transport(httpx_proxy, limits=limits)
         else:

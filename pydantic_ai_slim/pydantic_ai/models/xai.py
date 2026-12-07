@@ -1837,7 +1837,7 @@ def _get_tool_result_content(content: str) -> dict[str, Any] | str | None:
     if content:
         try:
             return json.loads(content)
-        except (json.JSONDecodeError, TypeError):
+        except (ValueError, RecursionError, TypeError):  # also integers past the digit limit, and deeply nested JSON
             return content
     return None
 
@@ -1853,7 +1853,7 @@ def _parse_tool_args(arguments: str) -> dict[str, Any]:
     """
     try:
         return json.loads(arguments)
-    except (json.JSONDecodeError, TypeError):
+    except (ValueError, RecursionError, TypeError):  # also integers past the digit limit, and deeply nested JSON
         return {}
 
 

@@ -2,17 +2,12 @@
 
 from __future__ import annotations
 
-import importlib.util
 import ssl
 from collections.abc import Mapping, Sequence
-from dataclasses import KW_ONLY, dataclass, replace
-from typing import TYPE_CHECKING, Any
-
-import httpx2
+from dataclasses import KW_ONLY, dataclass
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, TypeAlias
 
 from pydantic_ai._run_context import AgentDepsT
-from pydantic_ai._utils import run_in_executor
-from pydantic_ai.exceptions import UserError
 
 from .abstract import (
     AbstractCapability,
@@ -26,10 +21,8 @@ if TYPE_CHECKING:
 __all__ = (
     'Egress',
     'EgressProxy',
+    'EgressProxyParam',
 )
-
-_PROXY_SCHEMES = ('http', 'https', 'socks5', 'socks5h')
-_SOCKS_SCHEMES = ('socks5', 'socks5h')
 
 
 @dataclass(frozen=True)
@@ -68,9 +61,7 @@ class EgressProxy:
     headers: Mapping[str, str] | None = None
     """Extra headers sent to an `http://` or `https://` proxy on the proxy connection.
 
-    A credential belongs here when the proxy expects a header rather than Basic auth. When custom headers
-    other than `Proxy-Authorization` are set, plain `http://` destinations are tunneled via `CONNECT` as
-    well so custom proxy headers never reach the destination server.
+    A credential belongs here when the proxy expects a header rather than Basic auth.
     """
 
     verify: ssl.SSLContext | str | bool = True
@@ -81,77 +72,14 @@ class EgressProxy:
 
     def __post_init__(self) -> None:
         # Only normalized here, not validated: a spec builds this object from its fields, and a validation error that
-        # is not a `ValidationError` would escape the schema checks. Every surface that takes one calls `validate`.
+        # is not a `ValidationError` would escape the schema checks. Every surface that takes one validates it.
         if self.headers is not None:
             object.__setattr__(self, 'headers', dict(self.headers))
 
-    def validate(self) -> None:
-        """Raise [`UserError`][pydantic_ai.exceptions.UserError] unless this proxy can carry requests as written.
 
-        Every surface that takes an `EgressProxy` calls this where the proxy is written, so a typo fails there rather
-        than on the first fetch.
-        """
-        scheme = _parse_proxy_url(self.url).scheme
-        if scheme in _SOCKS_SCHEMES and self.headers:
-            raise UserError('`EgressProxy.headers` is only supported for `http://` and `https://` proxies.')
-        if scheme != 'https' and self.verify is not True:
-            raise UserError('`EgressProxy.verify` is only supported for `https://` proxies.')
-        for name, value in (self.headers or {}).items():
-            # A header that would split the proxy handshake or fail HTTP/1.1 wire encoding cannot be configured.
-            if not name or any(ord(c) <= 0x20 or ord(c) >= 0x7F or c == ':' for c in name):
-                raise UserError(f'`EgressProxy.headers` name {name!r} is not a valid HTTP header name.')
-            if any(c in '\r\n\0' or ord(c) > 0xFF for c in value):
-                raise UserError(
-                    f'`EgressProxy.headers` entry {name!r} contains a CR, LF, NUL or non-latin-1 character.'
-                )
-
-    async def prepare_for_async(self) -> EgressProxy:
-        """Validate this proxy and load any CA bundle path off the event loop."""
-        self.validate()
-        if isinstance(self.verify, str):
-            context = await run_in_executor(ssl.create_default_context, ssl.Purpose.SERVER_AUTH, cafile=self.verify)
-            return replace(self, verify=context)
-        return self
-
-    def to_httpx2_proxy(self) -> httpx2.Proxy:
-        """Build the `httpx2.Proxy` that sends a client's requests through this proxy."""
-        self.validate()
-        scheme = _parse_proxy_url(self.url).scheme
-        if scheme in _SOCKS_SCHEMES and importlib.util.find_spec('socksio') is None:
-            raise UserError('SOCKS5 egress proxies require `socksio`: install `httpx2[socks]`.')
-        ssl_context = _build_proxy_ssl_context(self.verify) if scheme == 'https' else None
-        return httpx2.Proxy(
-            self.url,
-            headers=dict(self.headers) if self.headers else None,
-            ssl_context=ssl_context,
-        )
-
-
-def _build_proxy_ssl_context(verify: ssl.SSLContext | str | bool) -> ssl.SSLContext:
-    """Build the `ssl.SSLContext` for a `https://` proxy hop without deprecated `httpx2` `verify=<str>` warnings."""
-    if isinstance(verify, ssl.SSLContext):
-        return verify
-    if verify is False:
-        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-        context.check_hostname = False
-        context.verify_mode = ssl.CERT_NONE
-        return context
-    if isinstance(verify, str):
-        return ssl.create_default_context(cafile=verify)
-    return httpx2.create_ssl_context(verify=True)
-
-
-def _parse_proxy_url(url: str) -> httpx2.URL:
-    """Parse a proxy URL, raising `UserError` for anything that is not a usable `EgressProxy` URL."""
-    try:
-        parsed = httpx2.URL(url)
-    except httpx2.InvalidURL as e:
-        raise UserError(f'`EgressProxy.url` is not a valid URL: {url!r}') from e
-    if parsed.scheme not in _PROXY_SCHEMES:
-        raise UserError(f'`EgressProxy.url` scheme must be one of {", ".join(_PROXY_SCHEMES)}, got {parsed.scheme!r}.')
-    if not parsed.host:
-        raise UserError(f'`EgressProxy.url` must name a host: {url!r}')
-    return parsed
+EgressProxyParam: TypeAlias = EgressProxy | str | Literal[False] | None
+"""A proxy argument of a surface that honors egress: an [`EgressProxy`][pydantic_ai.capabilities.EgressProxy], a proxy URL,
+`False` to opt out of the run's own, or `None` to inherit it."""
 
 
 @dataclass(init=False)
@@ -179,6 +107,10 @@ class Egress(AbstractCapability[AgentDepsT]):
     already running elsewhere owns its own network configuration.
     """
 
+    _undeferrable_reason: ClassVar[str | None] = (
+        "configures the run's network egress proxy, which applies for the whole run"
+    )
+
     proxy: EgressProxy
     """The proxy every covered request goes through."""
 
@@ -186,8 +118,10 @@ class Egress(AbstractCapability[AgentDepsT]):
     """Fixed, so a later `Egress` replaces an earlier one whole; pass distinct ids to keep both."""
 
     def __init__(self, proxy: EgressProxy | str, *, id: str | None = 'egress') -> None:
+        from pydantic_ai._egress import validate_egress_proxy
+
         self.proxy = EgressProxy(proxy) if isinstance(proxy, str) else proxy
-        self.proxy.validate()
+        validate_egress_proxy(self.proxy)
         self.id = id
 
     @classmethod

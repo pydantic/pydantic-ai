@@ -19,9 +19,9 @@ import ssl
 from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import asynccontextmanager, suppress
 from dataclasses import replace
-from urllib.parse import unquote, urlsplit
 
 import anyio
+import httpx2
 
 from pydantic_ai._ssrf import (
     _decode_zone_id,  # pyright: ignore[reportPrivateUsage]
@@ -259,23 +259,22 @@ async def open_via_egress_proxy(egress_proxy: EgressProxy, host: str, port: int)
 
 
 def _proxy_parts(url: str) -> tuple[str, str, int, tuple[str, str] | None]:
-    """Split a proxy URL into its scheme, host, port and percent-decoded credentials."""
-    parsed = urlsplit(url)
-    scheme = parsed.scheme.lower()
-    if not parsed.hostname:
-        raise OSError(f'proxy URL {url!r} names no host')
+    """Split a proxy URL into its scheme, ASCII wire host, port and percent-decoded credentials."""
+    try:
+        parsed = httpx2.URL(url)
+    except httpx2.InvalidURL:
+        raise OSError('proxy URL is not a valid URL') from None
+    scheme = parsed.scheme
     default_port = {'http': 80, 'https': 443, 'socks5': 1080, 'socks5h': 1080}.get(scheme)
     if default_port is None:
-        raise OSError(f'proxy URL {url!r} has an unsupported scheme')
-    try:
-        parsed_port = parsed.port
-    except ValueError:
-        raise OSError(f'proxy URL {url!r} has an invalid port') from None
-    port = parsed_port if parsed_port is not None else default_port
-    credentials = None
-    if parsed.username is not None:
-        credentials = (unquote(parsed.username), unquote(parsed.password or ''))
-    return scheme, parsed.hostname, port, credentials
+        raise OSError('proxy URL has an unsupported scheme')
+    raw_host = parsed.raw_host
+    if not raw_host:
+        raise OSError('proxy URL names no host')
+    host = raw_host.decode('ascii').strip('[]')
+    port = parsed.port if parsed.port is not None else default_port
+    credentials = (parsed.username, parsed.password) if parsed.userinfo else None
+    return scheme, host, port, credentials
 
 
 async def _proxy_ssl_context(egress_proxy: EgressProxy) -> ssl.SSLContext:

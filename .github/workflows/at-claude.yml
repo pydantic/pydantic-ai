@@ -137,16 +137,21 @@ jobs:
       needs.get-pr-info.outputs.included_comment_authors != ''
     runs-on: ubuntu-24.04
     timeout-minutes: 60
+    # The action pushes with the app token it exchanges `id-token` for, so this job's token needs only
+    # `contents: read`, for the checkout.
     permissions:
-      contents: write
+      contents: read
       pull-requests: write
       issues: write
       id-token: write
       actions: read
     steps:
+      # Check out the default branch on every event, so the setup steps below run its `Makefile` and
+      # local action. claude-code-action checks out the PR head itself, after them.
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.event.repository.default_branch }}
           fetch-depth: 1
           persist-credentials: false
 

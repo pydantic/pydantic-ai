@@ -23,7 +23,6 @@ from .capabilities import (
     AgentInstructions,
     Capability,
     CapabilityFunc,
-    EgressProxy,
     SourcedInstruction,
 )
 from .concurrency import (
@@ -557,7 +556,6 @@ __all__: tuple[str, ...] = (
     'AgentCapability',
     'Capability',
     'CapabilityFunc',
-    'EgressProxy',
     # instructions
     'AgentInstructions',
     'SourcedInstruction',

@@ -20,10 +20,10 @@ import httpx2
 from anyio.lowlevel import RunVar
 from typing_extensions import TypedDict
 
-from pydantic_ai._egress import EgressProxyParam
+from pydantic_ai._egress import validate_egress_proxy
 from pydantic_ai._ssrf import safe_download
 from pydantic_ai._utils import is_text_like_media_type, run_in_executor
-from pydantic_ai.capabilities.egress import EgressProxy
+from pydantic_ai.capabilities.egress import EgressProxy, EgressProxyParam
 from pydantic_ai.exceptions import ModelRetry
 from pydantic_ai.messages import BinaryContent
 from pydantic_ai.tools import Tool
@@ -151,7 +151,7 @@ class WebFetchLocalTool:
         if isinstance(self.proxy, str):
             self.proxy = EgressProxy(self.proxy)
         if isinstance(self.proxy, EgressProxy):
-            self.proxy.validate()
+            validate_egress_proxy(self.proxy)
 
     async def __call__(self, url: str) -> WebFetchResult | BinaryContent:
         """Fetches the content of a web page at the given URL and returns it as markdown.

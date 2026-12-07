@@ -23,16 +23,26 @@ import certifi
 import httpx2
 import pytest
 
+import pydantic_ai
 import pydantic_ai._ssrf
 import pydantic_ai.capabilities.egress as egress_module
-from pydantic_ai import Agent, EgressProxy
+from pydantic_ai import Agent
 from pydantic_ai._egress import (
     current_egress_proxy,
     egress_proxy_cache_key,
     restore_run_egress_proxy,
     set_current_egress_proxy,
+    to_httpx2_proxy,
 )
-from pydantic_ai.capabilities import CapabilityOrdering, CombinedCapability, Egress, WebFetch, WrapperCapability
+from pydantic_ai.capabilities import (
+    CapabilityOrdering,
+    CombinedCapability,
+    Egress,
+    EgressProxy,
+    EgressProxyParam,
+    WebFetch,
+    WrapperCapability,
+)
 from pydantic_ai.common_tools.web_fetch import web_fetch_tool
 from pydantic_ai.durable_exec import DurableRunContext
 from pydantic_ai.exceptions import UserError
@@ -424,6 +434,11 @@ class TestEgressProxyRouting:
             for bad_url in ('http://evil.internal%2f/', 'http://evil.internal%25x/', 'http://evil.internal%00/'):
                 with pytest.raises(ValueError, match='invalid hostname'):
                     await pydantic_ai._ssrf.safe_download(bad_url, proxy=proxy.url)
+            for bad_bracketed in ('http://[v1.evil.internal:80]/', 'http://[127.0.0.1]/'):
+                with pytest.raises(ValueError, match=r'invalid IPv6 literal|cannot be in brackets'):
+                    await pydantic_ai._ssrf.safe_download(
+                        bad_bracketed, proxy=proxy.url, blocked_domains=['evil.internal']
+                    )
 
         assert proxy.requests == []
         assert origin.hits == []
@@ -444,6 +459,11 @@ class TestEgressProxyRouting:
             for metadata_url in (
                 'http://169.254.169.254/latest/meta-data/',
                 'http://169.254.%31%36%39.254/latest/meta-data/',
+                'http://2852039166/latest/meta-data/',
+                'http://0xa9fea9fe/latest/meta-data/',
+                'http://0251.0376.0251.0376/latest/meta-data/',
+                'http://169.254.43518/latest/meta-data/',
+                'http://100.6579400/latest/meta-data/',
                 'http://100.100.100.200/latest/meta-data/',
                 'http://[::ffff:169.254.169.254]/latest/meta-data/',
                 'http://[fd00:ec2::254%25eth0]/latest/meta-data/',
@@ -454,9 +474,19 @@ class TestEgressProxyRouting:
             assert proxy.requests == []
 
             origin.redirects['/to-imds'] = 'http://169.254.169.254/latest/meta-data/'
-            with pytest.raises(ValueError, match='Access to cloud metadata service'):
-                await pydantic_ai._ssrf.safe_download('http://origin.internal/to-imds', proxy=proxy.url)
-            assert [r.target for r in proxy.requests] == ['http://origin.internal/to-imds']
+            origin.redirects['/to-imds-dec'] = 'http://2852039166/latest/meta-data/'
+            origin.redirects['/to-imds-hex'] = 'http://0xa9fea9fe/latest/meta-data/'
+            for hop_path in ('/to-imds', '/to-imds-dec', '/to-imds-hex'):
+                with pytest.raises(ValueError, match='Access to cloud metadata service'):
+                    await pydantic_ai._ssrf.safe_download(f'http://origin.internal{hop_path}', proxy=proxy.url)
+            assert [r.target for r in proxy.requests] == [
+                'http://origin.internal/to-imds',
+                'http://origin.internal/to-imds-dec',
+                'http://origin.internal/to-imds-hex',
+            ]
+
+            for non_ip in ('169..1.1', '1.2.3.4.5', '0x', '08.1.1.1', '300.1.1.1', '169.254.70000', '4294967296'):
+                assert pydantic_ai._ssrf.is_cloud_metadata_ip(non_ip) is False
 
             proxy.origins[('10.0.0.5', 80)] = ('127.0.0.1', origin.port)
             proxy.origins[('127.0.0.1', 80)] = ('127.0.0.1', origin.port)
@@ -619,12 +649,15 @@ class TestEgressConstruction:
             web_fetch_tool(proxy='ftp://proxy.internal:21')
 
     def test_a_proxy_url_that_does_not_parse_fails_where_it_is_written(self) -> None:
-        with pytest.raises(UserError, match='not a valid URL'):
-            Egress('http://proxy.internal:not-a-port')
+        with pytest.raises(UserError, match='not a valid URL') as exc_info:
+            Egress('http://admin:top-secret@proxy.internal:not-a-port')
+        assert 'top-secret' not in str(exc_info.value)
+        assert exc_info.value.__cause__ is None
 
     def test_a_proxy_url_that_names_no_host_fails_where_it_is_written(self) -> None:
-        with pytest.raises(UserError, match='name a host'):
-            Egress('http://:3128')
+        with pytest.raises(UserError, match='name a host') as exc_info:
+            Egress('http://admin:top-secret@:3128')
+        assert 'top-secret' not in str(exc_info.value)
 
     def test_headers_are_refused_on_a_socks_proxy(self) -> None:
         with pytest.raises(UserError, match='headers'):
@@ -638,10 +671,17 @@ class TestEgressConstruction:
 
         monkeypatch.setattr(importlib.util, 'find_spec', missing_socksio)
         with pytest.raises(UserError, match=r'httpx2\[socks\]'):
-            EgressProxy('socks5h://proxy.internal:1080').to_httpx2_proxy()
+            to_httpx2_proxy(EgressProxy('socks5h://proxy.internal:1080'))
 
-    def test_public_egress_module_exports_only_egress_and_egress_proxy(self) -> None:
-        assert egress_module.__all__ == ('Egress', 'EgressProxy')
+    def test_public_egress_module_exports_only_egress_types(self) -> None:
+        assert egress_module.__all__ == ('Egress', 'EgressProxy', 'EgressProxyParam')
+        assert EgressProxyParam is not None
+        assert 'EgressProxy' not in pydantic_ai.__all__
+        assert [name for name in dir(EgressProxy('http://proxy.internal:3128')) if not name.startswith('_')] == [
+            'headers',
+            'url',
+            'verify',
+        ]
 
     @pytest.mark.skipif(importlib.util.find_spec('socksio') is None, reason='socksio is not installed')
     async def test_socks5h_proxy_routes_safe_download_with_remote_hostname(self) -> None:
@@ -750,12 +790,12 @@ class TestEgressConstruction:
 
     def test_to_httpx2_proxy_verify_variants(self) -> None:
         """`to_httpx2_proxy` handles `verify=True`, `False`, `SSLContext` and a CA bundle path without deprecation."""
-        assert EgressProxy('https://proxy.internal:8443', verify=True).to_httpx2_proxy().ssl_context is not None
-        unverified = EgressProxy('https://proxy.internal:8443', verify=False).to_httpx2_proxy().ssl_context
+        assert to_httpx2_proxy(EgressProxy('https://proxy.internal:8443', verify=True)).ssl_context is not None
+        unverified = to_httpx2_proxy(EgressProxy('https://proxy.internal:8443', verify=False)).ssl_context
         assert unverified is not None and unverified.verify_mode == ssl.CERT_NONE
         custom_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-        assert EgressProxy('https://proxy.internal:8443', verify=custom_ctx).to_httpx2_proxy().ssl_context is custom_ctx
-        ca_ctx = EgressProxy('https://proxy.internal:8443', verify=certifi.where()).to_httpx2_proxy().ssl_context
+        assert to_httpx2_proxy(EgressProxy('https://proxy.internal:8443', verify=custom_ctx)).ssl_context is custom_ctx
+        ca_ctx = to_httpx2_proxy(EgressProxy('https://proxy.internal:8443', verify=certifi.where())).ssl_context
         assert isinstance(ca_ctx, ssl.SSLContext) and ca_ctx.verify_mode == ssl.CERT_REQUIRED
 
     async def test_safe_download_loads_ca_bundle_off_the_event_loop(self, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -789,21 +829,24 @@ class TestEgressConstruction:
 
     def test_egress_proxy_cache_key_distinguishes_proxies_without_leaking_credentials(self) -> None:
         base = EgressProxy('http://user:secret-pass@proxy.internal:3128', headers={'X-Token': 'alpha'})
-        same = EgressProxy('HTTP://user:secret-pass@proxy.internal:3128', headers={'x-token': 'alpha'})
-        diff_auth = EgressProxy('http://user:other-pass@proxy.internal:3128', headers={'X-Token': 'alpha'})
-        diff_hdr = EgressProxy('http://user:secret-pass@proxy.internal:3128', headers={'X-Token': 'beta'})
+        same = EgressProxy('HTTP://user:other-pass@proxy.internal:3128', headers={'x-token': 'beta'})
+        no_pass = EgressProxy('http://user@proxy.internal:3128', headers={'X-Token': 'alpha'})
+        diff_hdr = EgressProxy('http://user:secret-pass@proxy.internal:3128', headers={'X-Other': 'alpha'})
         ctx_a = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
         ctx_b = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
         tls_a = EgressProxy('https://proxy.internal:8443', verify=ctx_a)
         tls_b = EgressProxy('https://proxy.internal:8443', verify=ctx_b)
+        tls_default = EgressProxy('https://proxy.internal:8443', verify=True)
 
         key_base = egress_proxy_cache_key(base)
         assert key_base == egress_proxy_cache_key(same)
         assert 'secret-pass' not in key_base
         assert 'alpha' not in key_base
-        assert key_base != egress_proxy_cache_key(diff_auth)
+        assert key_base != egress_proxy_cache_key(no_pass)
         assert key_base != egress_proxy_cache_key(diff_hdr)
-        assert egress_proxy_cache_key(tls_a) != egress_proxy_cache_key(tls_b)
+        # Cross-process deterministic: distinct `SSLContext` instances match across workers, while differing from `verify=True`.
+        assert egress_proxy_cache_key(tls_a) == egress_proxy_cache_key(tls_b)
+        assert egress_proxy_cache_key(tls_a) != egress_proxy_cache_key(tls_default)
 
     @pytest.mark.skipif(importlib.util.find_spec('prefect') is None, reason='prefect is not installed')
     def test_prefect_run_context_projection_includes_egress_proxy_digest(self) -> None:

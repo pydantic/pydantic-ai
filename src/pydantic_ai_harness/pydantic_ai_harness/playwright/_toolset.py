@@ -153,7 +153,8 @@ from urllib.parse import quote, quote_plus, unquote, unquote_plus, urlparse
 import anyio
 from opentelemetry import trace
 
-from pydantic_ai._egress import EgressProxyParam, resolve_egress_proxy
+from pydantic_ai._egress import resolve_egress_proxy
+from pydantic_ai.capabilities import EgressProxyParam
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import BinaryContent, ToolReturn
 from pydantic_ai.tools import AgentDepsT

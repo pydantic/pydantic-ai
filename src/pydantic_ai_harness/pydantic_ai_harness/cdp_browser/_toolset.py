@@ -14,7 +14,8 @@ import anyio
 from pydantic import Field
 
 from pydantic_ai import RunContext
-from pydantic_ai._egress import EgressProxyParam, resolve_egress_proxy
+from pydantic_ai._egress import resolve_egress_proxy
+from pydantic_ai.capabilities import EgressProxyParam
 from pydantic_ai.exceptions import ModelRetry
 from pydantic_ai.messages import BinaryContent, ToolReturn
 from pydantic_ai.tools import AgentDepsT

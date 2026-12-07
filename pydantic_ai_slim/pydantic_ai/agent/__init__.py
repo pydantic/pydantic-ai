@@ -84,7 +84,6 @@ from .._cancel import (
 )
 from .._compaction_requests import RequestedCompaction, claim_compaction_only_run
 from .._deferred_capabilities import registered_loaded_capability_ids
-from .._egress import has_deferred_egress
 from .._instructions import AgentInstructions, lowered_block_id
 from .._output import OutputToolset
 from .._run_context import (
@@ -6137,12 +6136,28 @@ def _reject_nested_deferral(capability: AbstractCapability[Any]) -> None:
             )
 
 
+def _find_deferred_undeferrable(
+    root: AbstractCapability[Any], *, deferred: bool = False
+) -> AbstractCapability[Any] | None:
+    """Return a capability inside `root` placed under `defer_loading=True` that forbids deferral."""
+    is_deferred = deferred or root.defer_loading is True
+    if is_deferred and root._undeferrable_reason is not None:  # pyright: ignore[reportPrivateUsage]
+        return root
+    if isinstance(root, WrapperCapability):
+        return _find_deferred_undeferrable(root.wrapped, deferred=is_deferred)
+    if isinstance(root, CombinedCapability):
+        for child in root.capabilities:
+            if (found := _find_deferred_undeferrable(child, deferred=is_deferred)) is not None:
+                return found
+    return None
+
+
 def _validate_deferred_capability(cap: AbstractCapability[Any]) -> None:
     """Validate `defer_loading` rules on `cap` and its wrapped or grouped subtree."""
-    if has_deferred_egress(cap):
+    if (undeferrable := _find_deferred_undeferrable(cap)) is not None:
+        reason = undeferrable._undeferrable_reason  # pyright: ignore[reportPrivateUsage]
         raise exceptions.UserError(
-            "`Egress` configures the run's network egress proxy, which applies for the whole run, so it "
-            "can't be deferred. Remove `defer_loading=True`."
+            f"`{type(undeferrable).__name__}` {reason}, so it can't be deferred. Remove `defer_loading=True`."
         )
     if cap.defer_loading is not True:
         return
