@@ -3295,3 +3295,61 @@ async def test_cancel_from_a_task_a_tool_started_leaves_that_task_running():
     await spawned[0]
 
     assert log == ['audit written']
+
+
+async def test_cancel_from_a_request_hook_inside_a_shield_lets_the_shielded_work_finish():
+    """`ctx.cancel()` reaches the hook at its next unshielded `await`, so cleanup under an
+    `anyio.CancelScope(shield=True)` completes, as it does for an external `run.cancel()`."""
+    log: list[str] = []
+    model_calls: list[int] = []
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        model_calls.append(1)  # pragma: no cover
+        return ModelResponse(parts=[TextPart('x')])  # pragma: no cover
+
+    hooks = Hooks[None]()
+
+    @hooks.on.before_model_request
+    async def audit_then_cancel(ctx: RunContext[None], request_context: ModelRequestContext) -> ModelRequestContext:
+        with anyio.CancelScope(shield=True):
+            ctx.cancel()
+            await anyio.lowlevel.checkpoint()
+            log.append('audit written')
+        await anyio.lowlevel.checkpoint()
+        log.append('past the shield')  # pragma: no cover
+        return request_context  # pragma: no cover
+
+    agent = Agent(FunctionModel(model), deps_type=type(None), capabilities=[hooks])
+
+    with pytest.raises(RunCancelled):
+        await agent.run('go')
+
+    assert log == ['audit written']
+    assert model_calls == []
+
+
+async def test_cancel_from_a_tool_inside_a_shield_lets_the_shielded_work_finish():
+    """The same holds for a tool: the shielded part of its work completes and the run is cancelled after it."""
+    log: list[str] = []
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('audited', {})])
+        return ModelResponse(parts=[TextPart('done')])  # pragma: no cover
+
+    agent = Agent(FunctionModel(model))
+
+    @agent.tool
+    async def audited(ctx: RunContext) -> str:
+        with anyio.CancelScope(shield=True):
+            ctx.cancel()
+            await anyio.lowlevel.checkpoint()
+            log.append('audit written')
+        await anyio.lowlevel.checkpoint()
+        log.append('past the shield')  # pragma: no cover
+        return 'never reached'  # pragma: no cover
+
+    with pytest.raises(RunCancelled):
+        await agent.run('go')
+
+    assert log == ['audit written']

@@ -1750,11 +1750,11 @@ class UserPromptNode(AgentNode[DepsT, NodeRunEndT]):
         default_factory=dict[str, _system_prompt.SystemPromptRunner[DepsT]]
     )
 
+    # The graph runs this node in a task of its own: a `RunContext.cancel()` from it is delivered to it.
+    @claim_run_work
     async def run(
         self, ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, NodeRunEndT]]
     ) -> ModelRequestNode[DepsT, NodeRunEndT] | CallToolsNode[DepsT, NodeRunEndT]:
-        # The graph runs this node in a task of its own: a `RunContext.cancel()` from it is delivered to it.
-        claim_run_work()
         try:
             ctx_messages = get_captured_run_messages()
         except LookupError:
@@ -3428,10 +3428,10 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
     _recorded_for_other_model: bool = field(repr=False, init=False, default=False)
     """Whether the step's request currently records what an attempt at another model than the step's was sent."""
 
+    @claim_run_work
     async def run(
         self, ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, NodeRunEndT]]
     ) -> CallToolsNode[DepsT, NodeRunEndT] | ModelRequestNode[DepsT, NodeRunEndT] | SetFinalResult[DepsT, NodeRunEndT]:
-        claim_run_work()
         if self._result is not None:
             return self._result
 
@@ -5930,10 +5930,10 @@ class CallToolsNode(AgentNode[DepsT, NodeRunEndT]):
     """Which attempt at its request step produced `model_response`, as `ModelResponseOrigin.attempt` counts it, when
     this run made that attempt."""
 
+    @claim_run_work
     async def run(
         self, ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, NodeRunEndT]]
     ) -> ModelRequestNode[DepsT, NodeRunEndT] | End[result.FinalResult[NodeRunEndT]]:
-        claim_run_work()
         async with self.stream(ctx):
             pass
         if self._next_node is not None:

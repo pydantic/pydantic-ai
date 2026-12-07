@@ -985,13 +985,13 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
                 if self._is_retry_wins_trigger(part, kind=kind):
                     self.retry_wins_triggered = True
 
+    @claim_run_work
     async def _call_tool(
         self,
         tool_call: ValidatedToolCall[DepsT] | _messages.ToolCallPart,
         *,
         tool_call_result: DeferredToolResult | None,
     ) -> tuple[_FunctionCallParts, str | Sequence[_messages.UserContent] | None]:
-        claim_run_work()
         if isinstance(tool_call, ValidatedToolCall):
             validated = tool_call
             call = tool_call.call
