@@ -2575,59 +2575,37 @@ async def test_a_wrapper_overriding_file_methods_gets_move_and_copy_through_them
 
 
 @posix_only
-async def test_a_refused_write_leaves_a_symlink_at_the_destination(tmp_path: Path) -> None:
-    """The file methods replace a link by removing it and writing a file, so the write must be allowed first."""
+async def test_a_wrapper_refuses_a_symlink_at_the_destination_before_touching_anything(tmp_path: Path) -> None:
+    """Removing the link and writing the file aren't one step a wrapper checks, so a refused write would lose it."""
     (tmp_path / 'a.txt').write_text('a')
     (tmp_path / 'b.txt').write_text('b')
     (tmp_path / 'to_b').symlink_to('b.txt')
     before = _local_tree(tmp_path)
 
-    class NoWrites(WrapperWorkspace):
-        async def write_bytes(self, path: str, data: bytes) -> None:
-            raise WorkspaceReadOnlyError(f'no writes to {path!r}')
+    class RefusesTheDestination(_LoggedWrites):
+        """Allows a write beside the link, and removing it, but not a write to the link's own path."""
 
-    blocked = NoWrites(Workspace(LocalWorkspaceBackend(tmp_path)))
-    for operation in (blocked.copy, blocked.move):
-        with pytest.raises(WorkspaceReadOnlyError, match='no writes'):
-            await operation('a.txt', 'to_b')
-    assert _local_tree(tmp_path) == before
-
-
-class _RecordingBackend(LocalWorkspaceBackend):
-    """A local backend that records every removal it is asked for."""
-
-    def __init__(self, root: Path) -> None:
-        super().__init__(root)
-        self.calls: list[tuple[str, str]] = []
-
-    async def remove(self, path: str) -> None:
-        self.calls.append(('remove', path))
-        await super().remove(path)
-
-
-@posix_only
-async def test_a_wrapper_replaces_a_symlink_only_through_its_own_methods(tmp_path: Path) -> None:
-    """A wrapper such as a sandbox may see other files at a path, so the backend is never asked directly."""
-    (tmp_path / 'a.txt').write_text('a')
-    (tmp_path / 'b.txt').write_text('b')
-    (tmp_path / 'to_b').symlink_to('b.txt')
-    backend = _RecordingBackend(tmp_path)
-
-    class RecordedWrapper(_LoggedWrites):
         def __init__(self, wrapped: Workspace) -> None:
             super().__init__(wrapped)
             self.removed: list[str] = []
 
-        async def remove(self, path: str) -> None:
+        async def write_bytes(self, path: str, data: bytes) -> None:  # pragma: no cover
+            if path.endswith('to_b'):
+                raise WorkspaceReadOnlyError(f'no writes to {path!r}')
+            await super().write_bytes(path, data)
+
+        async def remove(self, path: str) -> None:  # pragma: no cover
             self.removed.append(path)
             await self.wrapped.remove(path)
 
-    wrapper = RecordedWrapper(Workspace(backend))
-    await wrapper.copy('a.txt', 'to_b')
+    wrapper = RefusesTheDestination(Workspace(LocalWorkspaceBackend(tmp_path)))
+    link = tmp_path.resolve() / 'to_b'
+    for operation in (wrapper.copy, wrapper.move, Workspace(wrapper).copy):
+        with pytest.raises(
+            FileExistsError,
+            match=rf"^cannot replace a symlink at '{re.escape(str(link))}' through RefusesTheDestination; remove it first$",
+        ):
+            await operation('a.txt', 'to_b')
 
-    root = tmp_path.resolve()
-    assert _local_tree(tmp_path) == {'a.txt': 'a', 'b.txt': 'b', 'to_b': 'a'}
-    # Every backend call came through the wrapper's own methods.
-    assert [path for kind, path in backend.calls if kind == 'remove'] == wrapper.removed
-    assert [kind for kind, _ in backend.calls] == ['remove', 'remove']
-    assert wrapper.removed[0] == str(root / 'to_b')
+    assert _local_tree(tmp_path) == before
+    assert (wrapper.writes, wrapper.removed) == ([], [])

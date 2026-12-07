@@ -108,7 +108,8 @@ class RootedWrites(WrapperWorkspace):
 - A wrapper that overrides `read_bytes`, `write_bytes`, `make_dir` or `remove` gets
   [`move`][pydantic_ai.workspaces.Workspace.move] and [`copy`][pydantic_ai.workspaces.Workspace.copy] built
   from its own file methods, so `RootedWrites` also checks every path a move or copy writes, creates or
-  removes. Override `move` and `copy` too to keep the backend's own, which can be atomic.
+  removes. A symlink at `dst` then raises `FileExistsError` rather than being removed before a write that
+  might be refused. Override `move` and `copy` too to keep the backend's own, which can be atomic.
 - The check and the write are separate calls, so a symlink swapped in between is not caught. Use a sandbox
   for untrusted commands, not path checks.
 - `ctx.workspace.backend` reaches the provider's own API and bypasses every wrapper, `read_only` included.

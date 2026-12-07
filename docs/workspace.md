@@ -225,6 +225,9 @@ How atomic they are depends on the backend:
   never by running a command. A move then copies and removes `src`, so it isn't atomic. File operations can't
   make a symlink, so a symlink is replaced by a copy of what it leads to, and a symlink to a directory inside a
   tree raises `OSError` before anything is written.
+- A [wrapper](workspace-custom.md#wrapping-a-workspace) that overrides file operations moves and copies
+  through them. It can't remove a symlink at `dst` and write the new file as one checked step, so a symlink there
+  raises `FileExistsError` before anything changes: remove it first.
 
 ## Pick up where you left off {#continuing-in-the-same-workspace}
 

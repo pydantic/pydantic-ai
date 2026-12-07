@@ -749,7 +749,9 @@ class Workspace(WorkspaceBackend):
 
         The file methods can't make a symlink, so without the backend's own copy a symlink is replaced by a copy
         of what it leads to, and a symlink to a directory inside a copied tree raises `OSError` before anything is
-        written. If a tree copy fails partway, the part of `dst` it wrote is removed.
+        written. A wrapper that overrides the file methods copies through them, and a symlink at `dst` then raises
+        `FileExistsError` before anything changes, as removing the link and writing the file aren't one step it
+        checks. If a tree copy fails partway, the part of `dst` it wrote is removed.
         """
         source, destination = await self.resolve(src), await self.resolve(dst)
         backend = self._backend
@@ -865,17 +867,21 @@ class Workspace(WorkspaceBackend):
         self, source: str, destination: str, *, mover: SupportsMove | None
     ) -> None:
         paths = self.paths
-        data = await self.read_bytes(source)
         temporary = paths.join(paths.dirname(destination), f'.pydantic-ai-{uuid.uuid4().hex}.tmp')
         if mover is None:
             # `write_bytes` writes through a symlink, so a link at `destination` is replaced rather than its target.
             real_parent = await self.realpath(paths.dirname(destination))
             if await self.realpath(destination) == paths.join(real_parent, paths.basename(destination)):
-                return await self.write_bytes(destination, data)
-            # Stage the data beside the link first, so a write this workspace refuses fails while the link is
-            # still there. The link is then removed through this workspace's own methods, never the backend's, so a
-            # wrapper's policy and view of the filesystem apply; a write allowed beside the link but refused at
-            # `destination` therefore leaves no link there.
+                return await self.write_bytes(destination, await self.read_bytes(source))
+            if isinstance(self._backend, Workspace):
+                # A wrapper can't remove the link and write a file as one step it authorizes, so a write it refuses
+                # at `destination` after the removal would lose the link: refuse before touching anything.
+                raise FileExistsError(
+                    f'cannot replace a symlink at {destination!r} through {type(self).__name__}; remove it first'
+                )
+            data = await self.read_bytes(source)
+            # Stage the data beside the link first, so a write the backend refuses fails while the link is still
+            # there.
             try:
                 await self.write_bytes(temporary, data)
                 await self.remove(destination)
@@ -885,6 +891,7 @@ class Workspace(WorkspaceBackend):
                 with anyio.move_on_after(_SHELL_CLEANUP_TIMEOUT, shield=True), suppress(Exception):
                     await self.remove(temporary)
             return
+        data = await self.read_bytes(source)
         try:
             await self.write_bytes(temporary, data)
             await mover.move(temporary, destination)

@@ -338,7 +338,7 @@ class HostWorkspaceBackend(
         await run_in_executor(remove)
 
     async def move(self, src: str, dst: str) -> None:
-        """Move with `os.replace`, which is atomic within one filesystem, or else copy, keeping the group, and remove.
+        """Move with `os.replace`, which is atomic within one filesystem, or else copy, keeping who can read it, and remove.
 
         A move across filesystems whose group can't be kept raises `PermissionError` and leaves `src` in place.
         """
@@ -354,7 +354,7 @@ class HostWorkspaceBackend(
                     raise
                 # Across filesystems, copy beside `dst` and replace it, as `copy` does, so a symlink at `dst` is
                 # replaced rather than written through; only then is `src` removed.
-                _replace_with_copy(source, destination, keep_groups=True)
+                _replace_with_copy(source, destination, keep_access=True)
                 if source.is_dir() and not source.is_symlink():
                     shutil.rmtree(source)
                 else:
@@ -364,9 +364,10 @@ class HostWorkspaceBackend(
             await run_in_executor(move)
 
     async def copy(self, src: str, dst: str) -> None:
-        """Copy beside `dst` with `shutil.copy2` or `shutil.copytree`, then `os.replace` the copy into place.
+        """Copy beside `dst`, then `os.replace` the copy into place.
 
-        `dst` changes at once, symlinks are copied as symlinks, and, as with `cp`, setuid and setgid bits are not.
+        `dst` changes at once and symlinks are copied as symlinks. Only data, mode and timestamps are copied: no
+        extended attributes, and, as with `cp`, no setuid and setgid bits.
         """
 
         def copy() -> None:
@@ -597,31 +598,41 @@ def _refuse_non_regular_files(source: Path) -> None:
             raise OSError(f'not a regular file: {str(entry)!r}')
 
 
-def _clear_special_bits(copy: Path) -> None:
-    """Clear setuid and setgid, and a file's sticky bit, at or inside `copy`, as `cp` without `-p` does.
+_ACCESS_ACL = 'system.posix_acl_access'
+"""The extended attribute Linux keeps a file's POSIX access ACL in."""
 
-    `copy2` keeps them, but the copy belongs to this process, so a setuid program copied would run as it.
+
+def _copy_entry(source: Path, copy: Path) -> None:
+    """Copy `source` to `copy` with only its data, mode and timestamps, and a symlink as a symlink.
+
+    No extended attributes are copied, so neither Linux file capabilities nor ACLs, and, as with `cp` without
+    `-p`, setuid and setgid are cleared, and a file's sticky bit: the copy belongs to this process, so a setuid
+    program copied would run as it.
     """
-    entries = [copy]
-    if copy.is_dir() and not copy.is_symlink():
-        entries += [Path(root, name) for root, dirs, files in os.walk(copy) for name in (*dirs, *files)]
-    for entry in entries:
-        mode = entry.lstat().st_mode
-        if stat_module.S_ISLNK(mode):
-            continue
-        special = stat_module.S_ISUID | stat_module.S_ISGID
-        if not stat_module.S_ISDIR(mode):
-            special |= stat_module.S_ISVTX
-        if mode & special:
-            os.chmod(entry, stat_module.S_IMODE(mode) & ~special)
+    if source.is_symlink():
+        # Windows makes a file symlink unless told otherwise, and the target may not exist from `copy`.
+        copy.symlink_to(os.readlink(source), target_is_directory=source.is_dir())
+        return
+    status = source.stat()
+    special = stat_module.S_ISUID | stat_module.S_ISGID
+    if source.is_dir():
+        copy.mkdir()
+        for entry in source.iterdir():
+            _copy_entry(entry, copy / entry.name)
+    else:
+        special |= stat_module.S_ISVTX
+        shutil.copyfile(source, copy)
+    # After the entries, so a read-only directory can still be filled and its times are the source's.
+    os.chmod(copy, stat_module.S_IMODE(status.st_mode) & ~special)
+    os.utime(copy, ns=(status.st_atime_ns, status.st_mtime_ns))
 
 
-def _keep_groups(source: Path, copy: Path) -> None:
-    """Give each entry at or inside `copy` the group of its counterpart in `source`.
+def _keep_access(source: Path, copy: Path) -> None:
+    """Give each entry at or inside `copy` the group and POSIX access ACL of its counterpart in `source`.
 
-    A moved file keeps its access: `copy2` keeps the mode but not the group, so a `0640` file copied into a
-    setgid directory would be readable by that directory's group. A group this process can't set raises
-    `PermissionError`.
+    A moved file keeps who can read it. The copy gets this process's group, or a setgid directory's, so a `0640`
+    file would be readable by that group, and, on Linux, an access ACL made from its directory's default ACL,
+    which may let others read it. A group this process can't set raises `PermissionError`.
     """
     pairs = [(source, copy)]
     if copy.is_dir() and not copy.is_symlink():
@@ -631,29 +642,42 @@ def _keep_groups(source: Path, copy: Path) -> None:
         group = original.lstat().st_gid
         if copied.lstat().st_gid != group:
             os.chown(copied, -1, group, follow_symlinks=False)
+        if hasattr(os, 'getxattr') and not copied.is_symlink():
+            _keep_access_acl(original, copied)
 
 
-def _replace_with_copy(source: Path, destination: Path, *, keep_groups: bool = False) -> None:
+def _keep_access_acl(source: Path, copy: Path) -> None:
+    """Give `copy` the POSIX access ACL of `source`, or none when `source` has none."""
+    try:
+        acl = os.getxattr(source, _ACCESS_ACL)
+    except OSError as error:
+        if error.errno not in (errno.ENODATA, errno.ENOTSUP):
+            raise
+        try:
+            os.removexattr(copy, _ACCESS_ACL)
+        except OSError as removal_error:
+            if removal_error.errno not in (errno.ENODATA, errno.ENOTSUP):
+                raise
+    else:
+        os.setxattr(copy, _ACCESS_ACL, acl)
+
+
+def _replace_with_copy(source: Path, destination: Path, *, keep_access: bool = False) -> None:
     """Copy `source` beside `destination`, then `os.replace` it into place, so `destination` changes at once.
 
     The copy is made in a fresh `0700` directory, so no one else can open it before its mode is copied from
-    `source`, less setuid and setgid, and with `keep_groups`, as for a move, its group. A symlink is copied as a
-    symlink, at the top and inside a tree, and a symlink at `destination` is replaced rather than written through.
+    `source`, less setuid and setgid, and with `keep_access`, as for a move, its group and access ACL. A symlink is
+    copied as a symlink, at the top and inside a tree, and a symlink at `destination` is replaced rather than
+    written through.
     """
     _refuse_non_regular_files(source)
     staging = Path(tempfile.mkdtemp(prefix='.pydantic-ai-', suffix='.tmp', dir=destination.parent))
     try:
-        temporary = staging / destination.name
-        if source.is_symlink():
-            # Windows makes a file symlink unless told otherwise, and the target may not exist from `destination`.
-            temporary.symlink_to(os.readlink(source), target_is_directory=source.is_dir())
-        elif source.is_dir():
-            shutil.copytree(source, temporary, symlinks=True)
-        else:
-            shutil.copy2(source, temporary)
-        if keep_groups:
-            _keep_groups(source, temporary)
-        _clear_special_bits(temporary)
+        # A fixed name, never `destination`'s: on Windows, joining a name such as `C:report.txt` leaves `staging`.
+        temporary = staging / 'payload'
+        _copy_entry(source, temporary)
+        if keep_access:
+            _keep_access(source, temporary)
         os.replace(temporary, destination)
     finally:
         shutil.rmtree(staging, ignore_errors=True)
