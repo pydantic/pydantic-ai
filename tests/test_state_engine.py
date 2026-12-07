@@ -67,7 +67,7 @@ async def test_statements_of_keys_changing_together_are_appended_in_fold_order()
     ]
     first_id = InstructionId(CapabilityInstructionSource('first'))
     second_id = InstructionId(CapabilityInstructionSource('second'))
-    assert [(id_, content.rsplit('\n', 1)[-1]) for id_, content in stated] == [
+    assert [(id_, (content or '').rsplit('\n', 1)[-1]) for id_, content in stated] == [
         (first_id, 'First count is 1.'),
         (second_id, 'Second count is 1.'),
         (first_id, 'First count is 2.'),
