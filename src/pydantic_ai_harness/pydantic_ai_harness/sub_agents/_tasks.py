@@ -1380,11 +1380,11 @@ class DelegationTasks:
             return await pending.answer
         finally:
             record.pending_question = None
-            if self._questions.get(task_id) is pending:
-                del self._questions[task_id]
             # The delegating run may have ended while the task waited.
             with suppress(UserError):
                 self._track(pending.tracker or (tracked and tracked.tracker), record)
+            if self._questions.get(task_id) is pending:
+                del self._questions[task_id]
 
     def answer(
         self,
