@@ -561,16 +561,21 @@ def test_document_url_invalid():
     with pytest.raises(ValueError, match=re.escape('Could not infer media type from document URL: foobar.potato')):
         DocumentUrl('foobar.potato').media_type
 
-    with pytest.raises(ValueError, match='Unknown document media type: application/custom'):
-        DocumentUrl('foobar', media_type='application/custom').format
+    with pytest.raises(ValueError, match='Unknown document media type: image/custom'):
+        DocumentUrl('foobar', media_type='image/custom').format
 
 
 def test_binary_content_unknown_media_type():
+    """Unit test: classification and `format` come from the media type alone, with no request."""
+    # Any `application/*` type is a document, with the generic `bin` format where the table has no extension for it.
     binary_content = BinaryContent(data=b'Hello, world!', media_type='application/custom')
-    # No extension is known for it, so it is no document: the model adapter refuses it as it did before
-    assert binary_content.is_document is False
-    with pytest.raises(ValueError, match='Unknown media type: application/custom'):
-        binary_content.format
+    assert binary_content.is_document is True
+    assert binary_content.format == 'bin'
+    # Another unknown top-level type is still not.
+    other = BinaryContent(data=b'Hello, world!', media_type='model/custom')
+    assert other.is_document is False
+    with pytest.raises(ValueError, match='Unknown media type: model/custom'):
+        other.format
 
 
 def test_binary_content_text_like_is_not_a_document():

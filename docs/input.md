@@ -284,7 +284,7 @@ If you want to introduce portability into your agent logic to allow the same pro
 
 ### Media Type Inference
 
-For [`FileUrl`][pydantic_ai.messages.FileUrl] subclasses, [`BinaryContent.from_path`][pydantic_ai.messages.BinaryContent.from_path] and [`UploadedFile`][pydantic_ai.messages.UploadedFile], the media type is inferred from the file extension using a table that ships with Pydantic AI. It doesn't read the operating system's MIME database (such as `/etc/mime.types` or the Windows registry) or depend on the Python version, so the same URL gets the same media type on every machine. For an extension the table doesn't have, pass `media_type` explicitly. The same table decides whether a `BinaryContent` with a media type outside the known document types counts as a document: it does when the table has an extension for that type.
+For [`FileUrl`][pydantic_ai.messages.FileUrl] subclasses, [`BinaryContent.from_path`][pydantic_ai.messages.BinaryContent.from_path] and [`UploadedFile`][pydantic_ai.messages.UploadedFile], the media type is inferred from the file extension using a table that ships with Pydantic AI. It doesn't read the operating system's MIME database (such as `/etc/mime.types` or the Windows registry) or depend on the Python version, so the same URL gets the same media type on every machine. For an extension the table doesn't have, pass `media_type` explicitly. A `BinaryContent` with an explicit `application/*` media type outside the known document types is sent as a document either way, with the table's extension where it has one and `bin` otherwise.
 
 The `media_type` parameter is optional for [`UploadedFile`][pydantic_ai.messages.UploadedFile]. If not specified, Pydantic AI will attempt to infer it from the `file_id`:
 

@@ -883,10 +883,10 @@ class BinaryContent:
     def is_document(self) -> bool:
         """Return `True` if the media type is a document type.
 
-        A known document type is one, and so is any other media type that Pydantic AI's media type table has a file
-        extension for and that isn't audio, image, video or text-like. Text-like content outside the known types
-        (JSON, YAML, XML, ...) is left to the model adapter, which inlines it as text where the API has no file part,
-        and so is a media type no extension is known for.
+        A known document type is one, and so is any other media type that isn't audio, image, video or text-like and
+        that is either an `application/*` type or one Pydantic AI's media type table has a file extension for.
+        Text-like content outside the known types (JSON, YAML, XML, ...) is left to the model adapter, which inlines it
+        as text where the API has no file part.
         """
         if self.media_type in _document_format_lookup:
             return True
@@ -1515,12 +1515,18 @@ def _document_format(media_type: str) -> str | None:
     `_document_format_lookup` holds the formats model APIs expect for the types they name (Bedrock's `format`, the
     `filename` OpenAI reads the type from); any other media type is looked up in Pydantic AI's fixed media type table
     (`MEDIA_TYPE_EXTENSIONS`), so a document of any type in it can be sent, and a model that doesn't read it rejects
-    it. The table holds one canonical extension per media type.
+    it. The table holds one canonical extension per media type. An `application/*` type the table doesn't list is
+    still a document, under the generic `bin` format, so an explicit media type works without a table entry; a `+yaml`
+    type is not, so adapters that can inline it as text.
     """
     if format := _document_format_lookup.get(media_type):
         return format
-    extension = MEDIA_TYPE_EXTENSIONS.get(media_type)
-    return extension.removeprefix('.') if extension else None
+    if extension := MEDIA_TYPE_EXTENSIONS.get(media_type):
+        return extension.removeprefix('.')
+    # A `+yaml` type is left out: the adapters that can, inline it as text instead.
+    if media_type.startswith('application/') and not _utils.has_yaml_structured_suffix(media_type):
+        return 'bin'
+    return None
 
 
 _audio_format_lookup: dict[str, AudioFormat] = {
