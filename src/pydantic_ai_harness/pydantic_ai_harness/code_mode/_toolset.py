@@ -81,6 +81,7 @@ from pydantic_ai_harness._monty_exec import (
     in_temporal_workflow,
     module_attrs,
     module_functions,
+    replay_safe_limits,
     resolve_limits,
     unbounded_replay_engine,
     worker_failure,
@@ -230,16 +231,6 @@ def _active_durability(ctx: RunContext[object]) -> list[BaseDurabilityCapability
 def in_durable_execution(ctx: RunContext[object]) -> bool:
     """Whether a durable executor is active, where streamed execution tiers must stay disabled."""
     return bool(_active_durability(ctx))
-
-
-def _replay_safe_limits(configured: ResourceLimits, *, replayed: bool) -> ResourceLimits:
-    """`configured` without the elapsed-time limit when `run_code` executes in code a durable engine replays.
-
-    An elapsed timer may make the original run and replay take different branches, so they call tools in
-    another order. Inside a Temporal workflow `replayed` also covers the deprecated `TemporalAgent`, which
-    has no durability capability.
-    """
-    return configured | {'max_feed_duration_secs': None} if replayed else configured
 
 
 def _durable_run_ending_error_types(ctx: RunContext[object]) -> tuple[type[BaseException], ...]:
@@ -1743,7 +1734,7 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
         # woken from Monty's thread, so Monty is called through a portal (see `call_monty`).
         replays = in_temporal_workflow() or in_durable_task_orchestration()
         configured = _resolve_resource_limits(self.resource_limits)
-        limits = _replay_safe_limits(configured, replayed=replays or in_durable_execution(ctx))
+        limits = replay_safe_limits(configured, replayed=replays or in_durable_execution(ctx))
         reraise = _durable_run_ending_error_types(ctx)
         if repl is not None and await repl.restore(run_state, limits=limits, use_portal=replays):
             # The type checker would reject the names the restored state defines.

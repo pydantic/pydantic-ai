@@ -108,10 +108,11 @@ def in_durable_task_orchestration() -> bool:
 
 
 def unbounded_replay_engine(ctx: RunContext[object]) -> DurabilityEngineSpec | None:
-    """The engine running this code, when it replays the code but doesn't stop it when it blocks; else `None`.
+    """The engine running this code, when it replays the code on a loop of its own but doesn't stop it when it blocks.
 
     Sandboxed code there can't have an elapsed-time limit, since every replay must take the recorded
-    path, and nothing else stops a snippet that computes forever, so it must not run there.
+    path, and nothing else stops a snippet that computes forever, so it must not run there. Engines that
+    replay code on an ordinary loop, such as DBOS, keep running it there as before.
     """
     spec = next(
         (
@@ -126,9 +127,23 @@ def unbounded_replay_engine(ctx: RunContext[object]) -> DurabilityEngineSpec | N
         from pydantic_ai_harness.azure_durable_task import AzureDurableTaskDurability
 
         spec = AzureDurableTaskDurability.engine_spec
-    if spec is None or not spec.replays_orchestrator_code or spec.bounds_blocking_orchestrator_code:
+    if (
+        spec is None
+        or not spec.replays_orchestrator_code
+        or spec.thread_wakeable_loop
+        or spec.bounds_blocking_orchestrator_code
+    ):
         return None
     return spec
+
+
+def replay_safe_limits(configured: ResourceLimits, *, replayed: bool) -> ResourceLimits:
+    """`configured` without the elapsed-time limit when sandboxed code runs in code a durable engine replays.
+
+    An elapsed timer may fire on the original run but not on its replay, and engines match recorded
+    units by position and type, not input, so the replay would silently take another branch.
+    """
+    return configured | {'max_feed_duration_secs': None} if replayed else configured
 
 
 # Running Monty inside a Temporal workflow or a Durable Task orchestration

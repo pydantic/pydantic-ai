@@ -60,6 +60,7 @@ from pydantic_ai_harness._monty_exec import (
     WorkerFailure,
     check_monty_sandbox,
     in_temporal_workflow,
+    replay_safe_limits,
     resolve_limits,
     unbounded_replay_engine,
     worker_failure,
@@ -98,8 +99,9 @@ class WorkflowResourceLimits(TypedDict, total=False):
     step, so time spent awaiting sub-agents does not count against it -- neither a single `await`
     nor a concurrent `asyncio.gather` batch, because during that wait the script is suspended on
     the host, not running sandbox code. There is no default cap. Set one to bound a pure-CPU
-    `while True` loop, which would otherwise burn a core in the sandbox worker (and block the
-    workflow thread under Temporal) -- the one runaway the sub-agent budgets do not catch.
+    `while True` loop, which would otherwise burn a core in the sandbox worker -- the one runaway the
+    sub-agent budgets do not catch. It doesn't apply in Temporal workflow code, where a timer could fire
+    on the run but not on replay, and Temporal's deadlock detector fails a workflow task that blocks.
     Sleeping is not execution time either, so when set, the script may also sleep for up to this
     long in total."""
 
@@ -1086,7 +1088,7 @@ class DynamicWorkflowToolset(AbstractToolset[AgentDepsT]):
         branches = _LambdaBranches(bridge, self.tool_name) if bridge is not None else None
         sequential = any(_runs_under_dbos(w.agent) for w in self._by_name.values())
         scheduled_dispatch, flush = self._schedule(ctx, dispatch, branches, sequential=sequential)
-        limits = _resolve_resource_limits(self.resource_limits)
+        limits = replay_safe_limits(_resolve_resource_limits(self.resource_limits), replayed=in_temporal)
         capture = PrintCapture()
         type_check_stubs = self._build_type_check_stubs()
         in_workflow_token = _in_workflow.set(True)
