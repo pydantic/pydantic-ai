@@ -48,6 +48,7 @@ from pydantic_ai import (
     FunctionToolResultEvent,
     FunctionToolset,
     InstructionBaselinePart,
+    InstructionDeltaPart,
     InstructionId,
     InstructionPart,
     ModelMessage,
@@ -129,6 +130,7 @@ from pydantic_ai.exceptions import (
 )
 from pydantic_ai.messages import (
     AgentInstructionSource,
+    Authority,
     CapabilitySource,
     DataCapabilityPart,
     InstructionCapabilityPart,
@@ -261,6 +263,19 @@ def test_durability_codecs() -> None:
     assert IDENTITY_CODEC.load(list[int], value) is value
     assert JSON_CODEC.dump(list[int], value) == value
     assert JSON_CODEC.load(list[int], value) == value
+
+
+def test_prefect_durability_engine_spec_declares_how_flow_code_runs() -> None:
+    """Flow code doesn't replay, runs on an ordinary loop, and nothing stops it when it blocks.
+
+    Not a VCR test: the spec is a static declaration that involves no provider request for a cassette to cover.
+    """
+    spec = PrefectDurability.engine_spec
+    assert (spec.replays_orchestrator_code, spec.thread_wakeable_loop, spec.bounds_blocking_orchestrator_code) == (
+        False,
+        True,
+        False,
+    )
 
 
 def test_durability_engine_spec_rejects_missing_lifecycle() -> None:
@@ -2825,6 +2840,30 @@ def test_cache_policy_keys_for_instruction_ids_are_pinned():
     )
 
 
+def test_cache_policy_key_for_an_operator_instruction_change_is_pinned():
+    """An instruction change's default `authority` stays out of the key, so a flow retried across the upgrade that added it hits.
+
+    The digest was computed before the field existed. A lowered authority changes how the block is rendered, so it
+    still forks the key. A unit test, since a recorded run can't show that a key matches one computed by an earlier
+    version.
+    """
+    cache_policy = PrefectAgentInputs()
+    mock_task_ctx = MagicMock()
+
+    def key_for(authority: Authority) -> str | None:
+        change = InstructionDeltaPart(
+            id=InstructionId(CapabilityInstructionSource('notes')), content='Keep notes short.', authority=authority
+        )
+        return cache_policy.compute_key(
+            task_ctx=mock_task_ctx, inputs={'messages': [ModelRequest(parts=[change])]}, flow_parameters={}
+        )
+
+    # The digest the part had before `authority` existed: it changes if an operator authority is keyed.
+    assert key_for('operator') == snapshot('b490880dd502839ab7a05e30c97de020')
+    assert key_for('none') != key_for('operator')
+    assert key_for('user') not in {key_for('operator'), key_for('none')}
+
+
 def test_cache_policy_keys_for_unset_ui_visibility_are_pinned():
     """An unset `ui_visibility` stays out of the key, so a flow retried across the upgrade that added it hits.
 
@@ -2864,6 +2903,21 @@ def test_cache_policy_keys_for_unset_ui_visibility_are_pinned():
         ),
     ]
     assert key_for(stamped_history) != key_for(history)
+
+
+def test_cache_policy_keeps_a_set_pricing_provider_in_the_key():
+    """An unset `pricing_provider` stays out of the key, as an unset `ui_visibility` does; a set one stays in.
+
+    The cached model response carries it, so a response priced as one provider must not be reused for another.
+    """
+    cache_policy = PrefectAgentInputs()
+    mock_task_ctx = MagicMock()
+
+    def key_for(value: Any) -> str | None:
+        return cache_policy.compute_key(task_ctx=mock_task_ctx, inputs={'value': value}, flow_parameters={})
+
+    response = ModelResponse(parts=[TextPart('Paris.')])
+    assert key_for(replace(response, pricing_provider='doubleword')) != key_for(response)
 
 
 def test_cache_policy_keys_leave_out_a_responses_request_timing():
@@ -3487,6 +3541,7 @@ def test_cache_key_run_context_projection_is_exhaustive():
         '_capability',  # live capability instance used only while dispatching workflow-side hooks
         'realtime_session',  # live RealtimeSession, not hashable run state; sessions don't run inside Prefect tasks
         '_cancellation',  # runtime-only cancellation controller; carries no run inputs and must not fork the cache key
+        '_in_flight',  # runtime-only in-flight work registry; carries no run inputs and must not fork the cache key
         '_durable_operations',  # runtime callables are derived from the static agent and do not vary cache identity
         '_run_capabilities_by_id',  # live instances are represented by their projected capability state instead
         '_output_submitter',  # live view of the run's graph state; carries no inputs and must not fork the cache key
@@ -5989,6 +6044,45 @@ async def test_prefect_task_wrapped_tool_enqueue_reaches_the_model() -> None:
 
     assert await run_agent() == ['run', 'later']
     assert _user_prompts((await agent.run('run')).all_messages()) == ['run', 'later']
+
+
+async def test_prefect_allows_in_flight_in_flow_code_and_rejects_it_in_tasks() -> None:
+    """`ctx.in_flight` works in flow code, such as a capability hook, and raises in a task."""
+    errors: list[str] = []
+    live: list[int] = []
+
+    def record(ctx: RunContext[object]) -> None:
+        with pytest.raises(UserError) as exc_info:
+            _ = ctx.in_flight
+        errors.append(str(exc_info.value))
+
+    class InFlightInFlowCode(AbstractCapability[object]):
+        async def before_run(self, ctx: RunContext[object]) -> None:
+            live.append(len(ctx.in_flight.live()))
+
+    async def in_task(ctx: RunContext[object]) -> str:
+        record(ctx)
+        return 'checked'
+
+    agent = Agent(
+        TestModel(),
+        deps_type=object,
+        name='prefect_in_flight',
+        tools=[in_task],
+        capabilities=[InFlightInFlowCode(), PrefectDurability()],
+    )
+
+    @flow
+    async def run_agent() -> None:
+        await agent.run('run')
+
+    await run_agent()
+    assert live == [0]
+    assert errors == snapshot(
+        [
+            "`ctx.in_flight` is not supported inside a durable task: the durable runtime replays the task's recorded result without re-running your code, so work it started or registered would be lost.",
+        ]
+    )
 
 
 @dataclass(kw_only=True)

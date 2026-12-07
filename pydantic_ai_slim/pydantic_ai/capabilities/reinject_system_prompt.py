@@ -98,6 +98,9 @@ class ReinjectSystemPrompt(AbstractCapability[AgentDepsT]):
     """The parts this run last put at the head of the history, or `None` while the head is still the
     agent's own system prompt, opening the first request of a fresh conversation."""
 
+    _reinjected: bool = field(default=False, init=False, repr=False)
+    """With `replace_existing=True`, whether this run has put the system prompt at the head of the history yet."""
+
     async def for_run(self, ctx: RunContext[AgentDepsT]) -> ReinjectSystemPrompt[AgentDepsT]:
         if not self.replace_existing:
             return self
@@ -180,9 +183,14 @@ class ReinjectSystemPrompt(AbstractCapability[AgentDepsT]):
             model_settings=cast('ModelSettings | None', ctx.model_settings),
         )
         if self.replace_existing:
+            if self._keeps_head(sys_parts, request_messages, persistent_messages):
+                # What this capability put at the head on an earlier step is still there and renders the same.
+                # Leaving the request as it is keeps it the object the run's message tracking holds.
+                return request_context
             replaced = [*replaceable, *self._repeating_parts(sys_parts, persistent_messages)]
             foreign = [part for part in self._foreign_parts if part not in replaced]
             self._head = sys_parts
+            self._reinjected = True
             request_messages = _lowered(_without_parts(request_messages, replaced), foreign)
             persistent_messages = _lowered(_without_parts(persistent_messages, replaced), foreign)
         request_context.messages = _reinject_system_prompt(
@@ -217,6 +225,25 @@ class ReinjectSystemPrompt(AbstractCapability[AgentDepsT]):
             if part.dynamic_ref in configured_refs or part.content in configured_texts
         ]
         return repeated
+
+    def _keeps_head(
+        self,
+        sys_parts: Sequence[SystemPromptPart],
+        request_messages: Sequence[ModelMessage],
+        persistent_messages: Sequence[ModelMessage],
+    ) -> bool:
+        """Whether the head this capability put there on an earlier step is in place in both histories and unchanged."""
+        head = self._head
+        if not self._reinjected or head is None or len(sys_parts) != len(head):
+            return False
+        # Rendered again, the prompt is a new part, equal to the one put there in everything but its timestamp.
+        if any(replace(part, timestamp=put.timestamp) != put for part, put in zip(sys_parts, head)):
+            return False
+        return all(
+            len(standing := _standing_system_prompt(messages)) == len(head)
+            and all(kept is put for kept, put in zip(standing, head))
+            for messages in (request_messages, persistent_messages)
+        )
 
 
 def _has_system_prompt(messages: Sequence[ModelMessage]) -> bool:
