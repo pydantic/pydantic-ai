@@ -609,3 +609,42 @@ async def test_read_bytes_enforces_max_size_limit(
     big.write_bytes(b'x' * 32)
     with pytest.raises(WorkspaceError, match='exceeds the 10 MiB limit'):
         await backend.read_bytes(str(big))
+
+
+async def test_create_recovers_ref_when_followup_get_or_reply_fails(
+    host: FakeInstabox,
+) -> None:
+    # Simulate server accepting POST /v1/machines, then returning 503 on the follow-up GET.
+    backend = InstaboxSandboxBackend()
+    backend._create_name = 'pydantic-ai-recovered-503'  # pyright: ignore[reportPrivateUsage]
+    accepted = host.add(name='pydantic-ai-recovered-503', state='creating', ready=False)
+    host.create_errors.append(instabox.ServerError('503 on follow-up GET', code='internal', status=503))
+    res = await backend.run(['printf', 'recovered'])
+    assert res.stdout == 'recovered'
+    assert backend.ref == WorkspaceRef(provider='instabox', id=accepted.id)
+
+    # Also recover on WaitTimeoutError when the machine was already created under _create_name.
+    backend2 = InstaboxSandboxBackend()
+    backend2._create_name = 'pydantic-ai-recovered-timeout'  # pyright: ignore[reportPrivateUsage]
+    accepted2 = host.add(name='pydantic-ai-recovered-timeout', state='creating', ready=False)
+    host.create_errors.append(instabox.WaitTimeoutError('lost reply'))
+    res2 = await backend2.run(['printf', 'recovered2'])
+    assert res2.stdout == 'recovered2'
+    assert backend2.ref == WorkspaceRef(provider='instabox', id=accepted2.id)
+
+
+async def test_destroy_machine_retries_operation_conflict(host: FakeInstabox, monkeypatch: pytest.MonkeyPatch) -> None:
+    async def _no_sleep(_delay: float) -> None:
+        return None
+
+    monkeypatch.setattr('pydantic_ai_harness.instabox_sandbox._backend.anyio.sleep', _no_sleep)
+    machine = host.add()
+    host.delete_errors.append(instabox.ConflictError('create still active', code='operation_conflict', status=409))
+    await destroy_machine(None, machine.id)
+    assert machine.state == 'deleted'
+
+    # Non-operation_conflict ConflictError is not retried.
+    machine2 = host.add()
+    host.delete_errors.append(instabox.ConflictError('bad confirm', code='delete_confirmation_required', status=409))
+    with pytest.raises(instabox.ConflictError):
+        await destroy_machine(None, machine2.id)

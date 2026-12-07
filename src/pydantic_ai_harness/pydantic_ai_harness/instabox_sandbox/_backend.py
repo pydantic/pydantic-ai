@@ -276,15 +276,47 @@ def _stop_script(pid_file: str) -> str:
     )
 
 
+async def _find_created(client: Client, name: str) -> Machine | None:
+    """Look up a sandbox created under `name` after a lost reply or follow-up GET error."""
+    try:
+        with anyio.fail_after(_REQUEST_TIMEOUT):
+            return await anyio.to_thread.run_sync(client.machines.get, name, abandon_on_cancel=True)
+    except Exception:
+        return None
+
+
+async def _delete_until_accepted(client: Client, machine_id: str) -> None:
+    """Delete `machine_id`, retrying briefly if a creation/start operation is still in flight."""
+    delay = 0.25
+    while True:
+        try:
+            await anyio.to_thread.run_sync(
+                partial(
+                    client.machines.delete,
+                    machine_id,
+                    confirm=machine_id,
+                    wait=True,
+                    timeout=_LIFECYCLE_TIMEOUT,
+                ),
+                abandon_on_cancel=True,
+            )
+            return
+        except instabox.ConflictError as error:
+            if error.code != 'operation_conflict':
+                raise
+            await anyio.sleep(delay)
+            delay = min(delay * 2, 2.0)
+
+
 async def destroy_machine(client: Client | None, machine_id: str) -> None:
-    """Delete an InstaBox sandbox by id, whatever state it is in.
+    """Delete an InstaBox sandbox by canonical id (`m_...`), whatever state it is in.
 
     A sandbox that no longer exists returns quietly; rejected credentials raise
     `WorkspaceUnavailableError`, like any other operation. Without `client`, one is opened from the
     environment and closed afterwards.
 
     Raises:
-        ValueError: `machine_id` is empty.
+        ValueError: `machine_id` is empty or not a canonical `m_...` machine id.
         WorkspaceUnavailableError: Credentials are missing or rejected.
     """
     if not machine_id.strip():
@@ -297,15 +329,7 @@ async def destroy_machine(client: Client | None, machine_id: str) -> None:
     try:
         with anyio.fail_after(_LIFECYCLE_TIMEOUT):
             try:
-                await anyio.to_thread.run_sync(
-                    partial(
-                        client.machines.delete,
-                        machine_id,
-                        confirm=machine_id,
-                        wait=True,
-                        timeout=_LIFECYCLE_TIMEOUT,
-                    )
-                )
+                await _delete_until_accepted(client, machine_id)
             except instabox.NotFoundError:
                 return
             except instabox.InstaboxError as error:
@@ -481,11 +505,16 @@ class InstaboxSandboxBackend(WorkspaceBackend, SupportsCommands, SupportsFilesys
             with anyio.fail_after(_LIFECYCLE_TIMEOUT):
                 return await anyio.to_thread.run_sync(create_call, abandon_on_cancel=True)
         except (instabox.WaitTimeoutError, TimeoutError) as error:
+            if (found := await _find_created(client, self._create_name)) is not None:
+                return found
             raise TimeoutError(
                 f'InstaBox did not create the sandbox within {_LIFECYCLE_TIMEOUT:g}s; '
                 'the InstaBox control plane may be unreachable.'
             ) from error
         except Exception as error:
+            if isinstance(error, (instabox.APIConnectionError, instabox.ServerError, instabox.ConflictError)):
+                if (found := await _find_created(client, self._create_name)) is not None:
+                    return found
             translated = _translate(error, 'InstaBox refused to create the sandbox')
             if translated is error:
                 raise
