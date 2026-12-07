@@ -436,6 +436,30 @@ async def test_checkout_name_ending_in_a_space_is_kept(tmp_path: Path) -> None:
     assert [f.path for f in bundle.uncommitted.files] == ['a.py']
 
 
+@pytest.mark.skipif(os.name == 'nt', reason='POSIX symlink fixture')
+async def test_type_changes_and_ignored_submodule_commits_are_shown(repo: Path) -> None:
+    sub = repo / 'sub'
+    sub.mkdir()
+    git(sub, 'init', '-q', '-b', 'main')
+    git(sub, 'commit', '-q', '--allow-empty', '-m', 'one')
+    (repo / '.gitmodules').write_text('[submodule "sub"]\n\tpath = sub\n\turl = ./sub\n\tignore = all\n')
+    git(repo, 'add', '.gitmodules', 'sub')
+    git(repo, 'commit', '-q', '-m', 'submodule')
+    git(sub, 'commit', '-q', '--allow-empty', '-m', 'two')
+    (repo / 'keep.py').unlink()
+    (repo / 'keep.py').symlink_to('a.py')
+
+    bundle = await load_review_bundle(repo, conversation_id='types-1', persistent=True)
+    by_path = {f.path: f for f in bundle.uncommitted.files}
+    assert set(by_path) == {'keep.py', 'sub'}
+    assert [(e.kind, e.raw) for e in by_path['keep.py'].lines if e.kind != 'hunk'] == [
+        ('remove', '-stay = 1'),
+        ('meta', '\\ new file mode 120000'),
+        ('add', '+a.py'),
+        ('meta', '\\ No newline at end of file'),
+    ]
+
+
 async def test_uncommitted_badge_survives_display_cap_and_snapshot_excludes_concurrent_edits(
     repo: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

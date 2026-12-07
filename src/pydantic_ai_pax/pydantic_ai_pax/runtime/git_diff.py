@@ -41,10 +41,12 @@ DIFF_OPTIONS = (
     '--no-ext-diff',
     '--no-textconv',
     '--no-renames',
+    '--ignore-submodules=dirty',
     '--src-prefix=a/',
     '--dst-prefix=b/',
 )
-"""Git diff flags pinning plain unified output, disabling external/textconv helpers, and fixing `a/`/`b/` prefixes."""
+"""Git diff flags pinning plain unified output, disabling external/textconv helpers, reporting submodule commits
+even when `.gitmodules` ignores them, and fixing `a/`/`b/` prefixes."""
 
 _MAX_STDERR_BYTES = 65_536
 _PATHSPEC_BATCH_CHARS = 8_000
@@ -462,14 +464,20 @@ def split_patches(patch: str, known_paths: set[str]) -> dict[str, str]:
     """Map each repo-relative path to its unified diff body from `--- ` onward."""
     found: dict[str, str] = {}
     for block in patch.split('\ndiff --git '):
-        body = block.partition('\n--- ')[2]
+        header, _, body = block.partition('\n--- ')
         if not body:
             continue
         old, _, rest = body.partition('\n+++ ')
         new = rest.partition('\n')[0]
         prefix, raw_name = ('a/', old) if new == '/dev/null' else ('b/', new)
         path = _normalize_patch_path(raw_name, prefix, known_paths)
-        found[path] = f'--- {body}'
+        if path in found:
+            # A type change, such as a file becoming a symlink, is a deletion and an addition of one path: keep both.
+            modes = ''.join(f'\\ {line}\n' for line in header.split('\n') if line.startswith('new file mode'))
+            hunks = body.partition('\n@@')[2]
+            found[path] = found[path].removesuffix('\n') + f'\n{modes}' + (f'@@{hunks}' if hunks else '')
+        else:
+            found[path] = f'--- {body}'
     return found
 
 

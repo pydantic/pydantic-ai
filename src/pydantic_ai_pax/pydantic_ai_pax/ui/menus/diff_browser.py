@@ -269,6 +269,7 @@ class DiffBrowser:
         self.editing_anchor: NoteAnchor | None = None
         self.editing_context: tuple[str, ...] = ()
         self.editing_line = ''
+        self._confirming_mark = False
         self.notes: dict[NoteAnchor, ReviewNote] = {}
         self._next_outdated_id = 0
         self.notice = self._omitted_notice()
@@ -840,6 +841,7 @@ class DiffBrowser:
         return self._handle_browse_key(key)
 
     def _handle_browse_key(self, key: str) -> BrowserAction | None:
+        confirming, self._confirming_mark = self._confirming_mark, False
         if self._handle_nav_key(key):
             return None
         match key:
@@ -850,7 +852,7 @@ class DiffBrowser:
             case 'ctrl-v' | 'v':
                 self._cycle_scope()
             case 'ctrl-a':
-                self._mark_reviewed()
+                self._mark_reviewed(confirmed=confirming)
             case 'ctrl-n' | 'n':
                 self._start_note()
             case '/' | 'ctrl-f':
@@ -984,7 +986,14 @@ class DiffBrowser:
         self._rebuild_rows(keep_position=True)
         self.notice = self._omitted_notice() or f'Viewing {_SCOPE_LABELS[self.scope]}.'
 
-    def _mark_reviewed(self) -> None:
+    def _mark_reviewed(self, *, confirmed: bool) -> None:
+        if not confirmed and (self.snapshot.omitted or any(file.truncated for file in self.snapshot.files)):
+            # The checkpoint covers the whole tree, so marking a cut-short view would hide what it left out.
+            self._confirming_mark = True
+            self.notice = (
+                'This view leaves out files or cuts diffs short. Press Ctrl+A again to mark everything reviewed.'
+            )
+            return
         try:
             dropped = self.reload(mark_reviewed=True)
         except ReviewError as exc:

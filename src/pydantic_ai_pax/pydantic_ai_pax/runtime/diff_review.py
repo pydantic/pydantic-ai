@@ -401,7 +401,16 @@ def _nul_split(raw: bytes) -> list[bytes]:
 async def _dirty_tracked_statuses(root: Path, filter_args: Sequence[str]) -> dict[bytes, FileStatus]:
     """Return tracked paths whose working-tree state differs from the index, without running filters."""
     parts = _nul_split(
-        await git_diff.run_git(root, *filter_args, 'diff-files', '--name-status', '--no-renames', '-z', isolated=True)
+        await git_diff.run_git(
+            root,
+            *filter_args,
+            'diff-files',
+            '--name-status',
+            '--no-renames',
+            '--ignore-submodules=dirty',
+            '-z',
+            isolated=True,
+        )
     )
     return {parts[idx + 1]: ('D' if parts[idx] == b'D' else 'M') for idx in range(0, len(parts) - 1, 2)}
 

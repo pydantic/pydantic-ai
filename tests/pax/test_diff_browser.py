@@ -595,6 +595,12 @@ def test_navigation_views_and_review_checkpoint_hotkey(tmp_path: Path) -> None:
     # Bare `a` does not silently overwrite the checkpoint; Ctrl+A marks reviewed and updates Since review to (0).
     browser.handle_key('a')
     assert events == []
+    # The view cuts a diff short, so Ctrl+A asks again, and any other key in between cancels it.
+    browser.handle_key('ctrl-a')
+    assert events == [] and 'Press Ctrl+A again' in browser.notice
+    browser.handle_key('a')
+    browser.handle_key('ctrl-a')
+    assert events == []
     browser.handle_key('ctrl-a')
     assert events == ['mark_reviewed']
     assert browser.notice == 'Marked reviewed.'
@@ -878,6 +884,7 @@ def test_open_in_editor_loop_and_error_handling(tmp_path: Path, monkeypatch: pyt
     errored, _ = make_browser(tmp_path, refresh_error='git failed', mark_error='cannot write ref')
     errored.handle_key('ctrl-g')
     assert errored.notice == 'git failed'
+    errored.handle_key('ctrl-a')
     errored.handle_key('ctrl-a')
     assert errored.notice == 'cannot write ref'
     assert isinstance(errored.handle_key('q'), CloseReview)
