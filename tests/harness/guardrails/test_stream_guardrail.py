@@ -810,6 +810,32 @@ class TestStreamGuardrail:
             (None, 'rejected'),
         ]
 
+    async def test_a_later_response_end_loses_its_digest_once_the_guard_redacted_a_part(self):
+        """A later response's digest covers the earlier parts as sent, so it goes once the guard changed any."""
+        first = ModelResponseOrigin(run_id='run', run_step=1)
+        second = ModelResponseOrigin(run_id='run', run_step=2)
+        secret = TextPart(content='SSN 123')
+        kept = TextPart(content='fine')
+
+        async def events() -> AsyncIterator[AgentStreamEvent]:
+            for origin, part, digest in ((first, secret, 'first'), (second, kept, 'second')):
+                yield ModelResponseStartEvent(origin=origin, model_name='a', provider_name=None)
+                yield PartStartEvent(index=0, part=part)
+                yield PartEndEvent(index=0, part=part)
+                yield ModelResponseEndEvent(
+                    origin=origin, status='complete', response=ModelResponse(parts=[part], history_digest=digest)
+                )
+
+        ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage())
+        guardrail = StreamGuardrail(guard=_redact_ssn)
+        released = [event async for event in guardrail.wrap_run_event_stream(ctx, stream=events())]
+        digests = [
+            event.response.history_digest
+            for event in released
+            if isinstance(event, ModelResponseEndEvent) and event.response is not None
+        ]
+        assert digests == [None, None]
+
     async def test_a_superseded_response_end_passes_through_without_a_response(self):
         """A `'superseded'` end carries no response, so there are no parts to screen."""
         origin = ModelResponseOrigin(run_id='run', run_step=1)

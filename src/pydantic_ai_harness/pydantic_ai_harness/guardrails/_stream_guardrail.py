@@ -13,6 +13,7 @@ from pydantic_ai.capabilities import AbstractCapability, CapabilityOrdering, Ins
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
     AgentStreamEvent,
+    ModelRequestAttempt,
     ModelResponseEndEvent,
     ModelResponseRejectedEvent,
     ModelResponseStartEvent,
@@ -97,6 +98,11 @@ def _drop_part(events: list[AgentStreamEvent], index: int) -> list[AgentStreamEv
 _Screen = Callable[[int, StreamGuardrailPart, list[AgentStreamEvent]], Awaitable[list[AgentStreamEvent]]]
 
 
+def _error_types_only(attempts: list[ModelRequestAttempt]) -> list[ModelRequestAttempt]:
+    """`attempts` with each error cut to the exception's type, as its message can quote an unreleased part."""
+    return [replace(a, error=a.error.partition(':')[0]) if a.error is not None else a for a in attempts]
+
+
 @dataclass
 class _Hold:
     """The events of one model response's stream that wait on a verdict.
@@ -108,7 +114,8 @@ class _Hold:
     The response a `ModelResponseEndEvent` carries is released as screened too: each screened part as the guard
     left it, and without a part the guard never saw complete. When that changes its parts, it loses its
     `history_digest`, which covers the parts as the model sent them, and its `provider_details`, which can quote
-    them. A `'failed'` end's `error`, and the `error` of each of its response's
+    them. Once the guard has replaced or dropped a part, every later response loses its `history_digest` too, as it
+    covers the earlier parts as sent. A `'failed'` end's `error`, and the `error` of each of its response's
     `failed_attempts`, keep only the exception's type, as the message can quote a part too.
     """
 
@@ -119,6 +126,8 @@ class _Hold:
     released: set[int] = field(default_factory=set[int])
     screened: dict[int, StreamGuardrailPart] = field(default_factory=dict[int, StreamGuardrailPart])
     """The current response's screened parts by index, as the guard left them."""
+    redacted: bool = False
+    """Whether the guard has replaced or dropped a part so far in this run."""
 
     async def feed(self, event: AgentStreamEvent) -> list[AgentStreamEvent]:
         """Take `event` and return the events that can be released now."""
@@ -181,6 +190,7 @@ class _Hold:
         end = next(event for event in reversed(self.held) if isinstance(event, PartEndEvent) and event.index == index)
         assert _is_part(end.part)
         self.screened[index] = end.part
+        self.redacted = self.redacted or end.part != part
 
     def _release(self) -> list[AgentStreamEvent]:
         if self.streaming or self.calls:
@@ -200,22 +210,21 @@ class _Hold:
             return event
         response = event.response
         if response.failed_attempts:
-            # Each attempt's error is `'ExceptionType: message'` too, and its message can quote an unreleased part.
-            attempts = [
-                replace(attempt, error=attempt.error.partition(':')[0]) if attempt.error is not None else attempt
-                for attempt in response.failed_attempts
-            ]
-            response = replace(response, failed_attempts=attempts)
+            response = replace(response, failed_attempts=_error_types_only(response.failed_attempts))
         parts = [
             self.screened[index] if _is_part(part) else part
             for index, part in enumerate(response.parts)
             if not _is_part(part) or index in self.screened
         ]
         if parts != response.parts:
+            self.redacted = True
             # The digest covers the parts as the model sent them, and would let a reader check a guess at what was
             # redacted, and provider details can quote them, like the logprobs of an OpenAI Chat model, so a copy
             # whose parts the guard changed keeps neither.
-            response = replace(response, parts=parts, history_digest=None, provider_details=None)
+            response = replace(response, parts=parts, provider_details=None)
+        if self.redacted:
+            # A later response's digest also covers the earlier parts as sent, so it goes too.
+            response = replace(response, history_digest=None)
         return replace(event, response=response)
 
 
