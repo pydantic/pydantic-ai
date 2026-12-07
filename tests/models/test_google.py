@@ -1085,6 +1085,8 @@ async def test_google_cloud_sends_penalties(allow_model_requests: None, vertex_p
         ('gemini-3.5-flash-lite', False),
         ('gemini-3.8-flash', False),
         ('gemini-4-argon', False),
+        ('gemini-nano-banana-2.1', False),
+        ('gemini-nano-banana-3', False),
         # An unrecognized name, like a tuned model's endpoint, keeps sending them.
         ('projects/p/locations/l/endpoints/123', True),
     ],

@@ -105,6 +105,8 @@ async def test_google_image_generation_text_model_runs_local_fallback(
     [
         ('gemini-2.5-flash', None, False),
         ('gemini-3.1-flash-image', None, True),
+        ('gemini-nano-banana-2.1', None, True),
+        ('gemini-nano-banana-3', None, True),
         ('gemini-2.5-flash', ModelProfile(supports_image_output=True), True),
     ],
 )
@@ -416,6 +418,37 @@ async def test_google_2_5_flash_image_ignores_thinking(
     assert result.output == snapshot('Hi!')
     body = request_capture.body(':generateContent')
     assert body['generationConfig'] == snapshot({'responseModalities': ['TEXT', 'IMAGE']})
+
+
+@pytest.mark.parametrize('model_name', ['gemini-nano-banana-2.1', 'gemini-nano-banana-3'])
+async def test_google_nano_banana_calls_tools_and_returns_an_image(
+    allow_model_requests: None, gemini_api_key: str, request_capture: RequestCapture, model_name: str
+):
+    """Nano Banana models call function tools and output images, and `thinking='low'` snaps to a level they accept."""
+    provider = GoogleProvider(api_key=gemini_api_key, http_client=request_capture.http_client(timeout=120))
+    agent = Agent(
+        GoogleModel(model_name, provider=provider), output_type=BinaryImage, model_settings={'thinking': 'low'}
+    )
+
+    @agent.tool_plain
+    def favorite_color() -> str:
+        return 'teal'
+
+    result = await agent.run('Call `favorite_color`, then draw a kite in that color.')
+
+    assert result.output.media_type == 'image/jpeg'
+    assert [body['generationConfig'] for body in request_capture.bodies()] == snapshot(
+        [
+            {
+                'responseModalities': ['IMAGE'],
+                'thinkingConfig': {'include_thoughts': True, 'thinking_level': 'MINIMAL'},
+            },
+            {
+                'responseModalities': ['IMAGE'],
+                'thinkingConfig': {'include_thoughts': True, 'thinking_level': 'MINIMAL'},
+            },
+        ]
+    )
 
 
 THOUGHT_IMAGE_PROMPT = 'Create a labeled infographic of the axolotl life cycle, with four stages and a title banner.'

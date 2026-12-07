@@ -319,7 +319,16 @@ def _google_cloud_supports_penalties(model_name: str) -> bool:
     """Whether Google Cloud accepts penalties for the model; apart from `google_model_profile` to keep it simple enough."""
     if model_name.startswith(_GOOGLE_CLOUD_PENALTY_REJECTING_MODELS):
         return False
+    if model_name.startswith(_NANO_BANANA_MODELS):
+        return False
     return not ('image' in model_name and model_name.startswith('gemini-3'))
+
+
+_NANO_BANANA_MODELS = ('gemini-nano-banana-2.1', 'gemini-nano-banana-3')
+"""Image models whose ids don't say `image`.
+
+Unlike the `*-image` models, they call function tools and think by default. They don't honor JSON mode.
+"""
 
 
 _GEMINI_IMAGE_MEDIA_TYPES = KNOWN_IMAGE_MEDIA_TYPES | {'image/heic', 'image/heif', 'image/avif', 'image/bmp'}
@@ -356,6 +365,7 @@ def _thinks_by_default(
 def google_model_profile(model_name: str) -> ModelProfile | None:
     """Get the model profile for a Google model."""
     is_image_model = 'image' in model_name
+    is_nano_banana = model_name.startswith(_NANO_BANANA_MODELS)
 
     # Older models (Gemini 2.5, Gemini 2.0, Gemini 1.x) or non-Gemini models (Gemma)
     is_gemini_2_5 = 'gemini-2.5' in model_name
@@ -410,9 +420,9 @@ def google_model_profile(model_name: str) -> ModelProfile | None:
     # user-set TTL, which isn't a model-family fact. https://ai.google.dev/gemini-api/docs/caching
     profile = GoogleModelProfile(
         json_schema_transformer=GoogleJsonSchemaTransformer,
-        supports_image_output=is_image_model,
-        supports_json_schema_output=is_modern_gemini or not is_image_model,
-        supports_json_object_output=is_modern_gemini or not is_image_model,
+        supports_image_output=is_image_model or is_nano_banana,
+        supports_json_schema_output=(is_modern_gemini or not is_image_model) and not is_nano_banana,
+        supports_json_object_output=(is_modern_gemini or not is_image_model) and not is_nano_banana,
         supports_tools=not is_image_model,
         supports_tool_return_schema=not is_image_model,
         supports_video_input=not is_image_model,

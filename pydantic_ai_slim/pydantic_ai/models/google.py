@@ -190,6 +190,8 @@ LatestGoogleModelNames = Literal[
     'gemini-3-pro-image',
     'gemini-3.1-flash-image',
     'gemini-3.1-flash-lite-image',
+    'gemini-nano-banana-2.1',
+    'gemini-nano-banana-3',
 ]
 """Latest Gemini models: per line, the newest model of the newest generation and of the previous one."""
 
@@ -229,7 +231,7 @@ _FINISH_REASON_MAP: dict[str, FinishReason | None] = {
     'MODEL_ARMOR': 'content_filter',
 }
 
-_GOOGLE_IMAGE_SIZE = Literal['512', '1K', '2K', '4K']
+_GOOGLE_IMAGE_SIZE = Literal['512', '1K', '2K', '4K', '8K']
 _GOOGLE_IMAGE_SIZES: tuple[_GOOGLE_IMAGE_SIZE, ...] = get_args(_GOOGLE_IMAGE_SIZE)
 
 _GOOGLE_IMAGE_OUTPUT_FORMAT = Literal['png', 'jpeg', 'webp']

@@ -290,7 +290,7 @@ class ImageGeneration(NativeOrLocalTool[AgentDepsT]):
     """Size of the generated image for the native tool.
 
     Supported by: OpenAI Responses (`'auto'`, `'1024x1024'`, `'1024x1536'`, `'1536x1024'`),
-    Google Gemini 3 Pro Image and later (`'512'` on Gemini 3.1 Flash Image only, `'1K'`, `'2K'`, `'4K'`).
+    Google Gemini 3 Pro Image and later (`'512'` on Gemini 3.1 Flash Image only, `'1K'`, `'2K'`, `'4K'`, `'8K'` on Nano Banana 3 only).
 
     Direct image APIs use provider-prefixed size or resolution settings.
     """

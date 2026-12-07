@@ -60,6 +60,8 @@ LatestGoogleImageGenerationModelNames = Literal[
     'gemini-3-pro-image',
     'gemini-3.1-flash-image',
     'gemini-3.1-flash-lite-image',
+    'gemini-nano-banana-2.1',
+    'gemini-nano-banana-3',
 ]
 """Latest Gemini image generation models, served identically by the Gemini API and Google Cloud (Vertex AI).
 

@@ -480,6 +480,8 @@ def test_known_google_image_generation_model_names():
         'google:gemini-3-pro-image',
         'google:gemini-3.1-flash-image',
         'google:gemini-3.1-flash-lite-image',
+        'google:gemini-nano-banana-2.1',
+        'google:gemini-nano-banana-3',
     }
 
 
@@ -491,6 +493,8 @@ def test_known_google_cloud_image_generation_model_names():
         'google-cloud:gemini-3-pro-image',
         'google-cloud:gemini-3.1-flash-image',
         'google-cloud:gemini-3.1-flash-lite-image',
+        'google-cloud:gemini-nano-banana-2.1',
+        'google-cloud:gemini-nano-banana-3',
     }
 
 
@@ -2383,6 +2387,61 @@ async def test_google_flash_21_9_512_dimensions_vcr(request_capture: RequestCapt
     generated_image = result.images[0].content
     assert generated_image.media_type == 'image/jpeg'
     assert _jpeg_dimensions(generated_image.data) == (784, 336)
+
+
+@pytest.mark.parametrize(
+    ('aspect_ratio', 'nano_banana_21', 'nano_banana_3'),
+    [
+        # 1K, 2K and 4K for Nano Banana 2.1; 1K, 2K, 4K and 8K for Nano Banana 3.
+        ('1:1', '1024x1024 2048x2048 4096x4096', '1024x1024 2048x2048 4096x4096 8192x8192'),
+        ('2:3', '848x1264 1696x2528 3392x5056', '832x1248 1664x2496 3328x4992 6656x9984'),
+        ('3:2', '1264x848 2528x1696 5056x3392', '1248x832 2496x1664 4992x3328 9984x6656'),
+        ('3:4', '896x1200 1792x2400 3584x4800', '864x1152 1752x2336 3504x4672 7008x9344'),
+        ('4:3', '1200x896 2400x1792 4800x3584', '1152x864 2336x1752 4672x3504 9344x7008'),
+        ('4:5', '928x1152 1856x2304 3712x4608', '895x1120 1817x2272 3634x4544 7268x9088'),
+        ('5:4', '1152x928 2304x1856 4608x3712', '1120x895 2272x1817 4544x3634 9088x7268'),
+        ('9:16', '768x1376 1536x2752 3072x5504', '756x1344 1530x2720 3060x5440 6120x10880'),
+        ('16:9', '1376x768 2752x1536 5504x3072', '1344x756 2720x1530 5440x3060 10880x6120'),
+        ('21:9', '1584x672 3168x1344 6336x2688', '1493x640 3061x1312 6122x2624 12244x5248'),
+        ('1:4', '512x2064 1024x4128 2048x8256', '512x2048 1024x4096 2048x8192 4096x16384'),
+        ('4:1', '2064x512 4128x1024 8256x2048', '2048x512 4096x1024 8192x2048 16384x4096'),
+        ('1:8', '352x2928 704x5856 1408x11712', '352x2816 704x5632 1408x11264 2816x22528'),
+        ('8:1', '2928x352 5856x704 11712x1408', '2816x352 5632x704 11264x1408 22528x2816'),
+    ],
+)
+def test_google_nano_banana_dimensions(aspect_ratio: str, nano_banana_21: str, nano_banana_3: str):
+    """Every Nano Banana shape resolves back to the ratio and size tier the live API returned it for."""
+    for model_name, shapes in (('gemini-nano-banana-2.1', nano_banana_21), ('gemini-nano-banana-3', nano_banana_3)):
+        for image_size, shape in zip(('1K', '2K', '4K', '8K'), shapes.split()):
+            width, height = shape.split('x')
+            resolved = google_geometry.resolve_google_dimensions(model_name, (int(width), int(height)))
+            assert resolved == (aspect_ratio, image_size)
+
+
+@pytest.mark.skipif(not google_imports_successful(), reason='Google Gen AI SDK not installed')
+@pytest.mark.vcr
+@pytest.mark.parametrize(
+    ('model_name', 'dimensions'),
+    [('gemini-nano-banana-2.1', (1376, 768)), ('gemini-nano-banana-3', (1344, 756))],
+)
+async def test_google_nano_banana_image_generation_vcr(
+    model_name: str, dimensions: tuple[int, int], request_capture: RequestCapture
+):
+    """The portable `dimensions` map onto each model's own `16:9` shape, which the model then returns."""
+    provider = GoogleProvider(
+        api_key=os.getenv('GOOGLE_API_KEY', os.getenv('GEMINI_API_KEY', 'mock-api-key')),
+        http_client=request_capture.http_client(timeout=120),
+    )
+    generator = ImageGenerator(GoogleImageGenerationModel(model_name, provider=provider))
+
+    result = await generator.generate(
+        'A watercolor of an otter juggling three teapots beside a lighthouse.', settings={'dimensions': dimensions}
+    )
+
+    assert [body['generationConfig'] for body in request_capture.bodies()] == snapshot(
+        [{'responseModalities': ['IMAGE'], 'imageConfig': {'aspectRatio': '16:9', 'imageSize': '1K'}}]
+    )
+    assert _jpeg_dimensions(result.images[0].content.data) == dimensions
 
 
 @pytest.mark.skipif(not google_imports_successful(), reason='Google Gen AI SDK not installed')
