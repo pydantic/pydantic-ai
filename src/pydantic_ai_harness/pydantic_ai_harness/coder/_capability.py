@@ -309,8 +309,7 @@ class Coder(CombinedCapability[AgentDepsT]):
             usage limit or the run's `timeout=` is about to stop the run. A `delegate_task` child shares
             the parent's budget and can still spend the last request on its own answer, causing the
             parent to raise. Pass a `WrapUpAtLimits` to use it in place of the bundled one, or `False`
-            to leave it out, such as when the agent binds its own (for example, after a capability like
-            `SummarizingCompaction` that spends from the run's usage before a request).
+            to leave it out, such as when the agent binds its own.
     """
 
     def __init__(

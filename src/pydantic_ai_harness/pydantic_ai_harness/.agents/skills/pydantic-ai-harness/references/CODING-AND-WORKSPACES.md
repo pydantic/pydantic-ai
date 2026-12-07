@@ -168,9 +168,8 @@ are passed on the `SubAgents` instance instead when supplying one), `caching=Tru
   to `Coder` runs twice; a second `WrapUpAtLimits` combines at the later position, taking the later custom `prompt` and
   the larger `timeout_margin`). `ReportRemainingBudget` is not bundled, since it adds a status to every request.
 - Your own `ClearToolResults` / `TieredCompaction` / `WarnNearLimits` next to `Coder` run as well (no id
-  clash), each at its own trigger. When binding a capability that spends from the run's usage before a request (such
-  as `SummarizingCompaction`) after `Coder`, list `WrapUpAtLimits()` after it (with `Coder(wrap_up_at_limits=False)` or
-  combined) so it decides after that request is counted. List your
+  clash), each at its own trigger. `WrapUpAtLimits` runs inside compactions that make model requests (such as
+  `SummarizingCompaction`) wherever they are listed, so it counts what they spent. List your
   `ToolOutputLimits` **after** `Coder` so it sees raw returns; listed before, it sees Coder's 64,000-char
   result. For `shell`, bands must sit under ~16,000 chars.
 

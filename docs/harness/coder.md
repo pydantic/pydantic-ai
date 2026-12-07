@@ -188,9 +188,9 @@ Then capabilities that shape the run without adding tools:
 11. [`WrapUpAtLimits`](wrap-up-at-limits.md)`()`, which makes the last request a usage limit allows give a final answer
    instead of the run raising `UsageLimitExceeded` (see [Loops and usage limits](#loops-and-usage-limits)). A
    `delegate_task` child shares the parent's budget and can still spend that last request on its own answer, causing
-   the parent to raise. Pass `wrap_up_at_limits=False` to leave it out (including when you bind a capability that
-   spends from the run's usage before a request, such as `SummarizingCompaction`, and list `WrapUpAtLimits()` after it),
-   or your own `WrapUpAtLimits` to use it in its place.
+   the parent to raise. It runs inside compactions that make model requests, such as
+   `SummarizingCompaction`, wherever they are listed, so it counts what they spent. Pass `wrap_up_at_limits=False` to
+   leave it out, or your own `WrapUpAtLimits` to use it in its place.
 12. Prompt caching, the same as [`Caching()`](../capabilities/caching.md) unless the model, the agent, or a capability listed before
    `Coder` already sets `cache` (see below). Pass `caching=False` to leave it out.
 13. Strict mode off for `Coder`'s own tools (see below). Pass `strict=None` to leave it out.
@@ -391,14 +391,15 @@ trigger them sends the same requests it would send without them.
 Pass your own instance to configure either, or `False` to leave it out. `WrapUpAtLimits` has a default `id`, so a
 second `WrapUpAtLimits()` listed after `Coder` [combines into one](wrap-up-at-limits.md#usage) at the later position
 (keeping the later custom `prompt` and the larger `timeout_margin`; pass `Coder(wrap_up_at_limits=...)` or
-`wrap_up_at_limits=False` to turn off timeout wrap-up with `timeout_margin=None`). When you bind a capability after
-`Coder` that spends from the run's usage before a request (such as `SummarizingCompaction`), list `WrapUpAtLimits()`
-after it (with `wrap_up_at_limits=False` or combined) so it decides after that request is counted:
+`wrap_up_at_limits=False` to turn off timeout wrap-up with `timeout_margin=None`). `WrapUpAtLimits` runs inside
+the compactions that can make model requests (`SummarizingCompaction`, `RelevanceCompaction`, `TieredCompaction`,
+`FallbackCompaction` and `ResetCompaction`), wherever they are listed, so a summary they spend is counted before it
+decides:
 
 ```python
 from pydantic_ai import Agent
 from pydantic_ai.capabilities import LocalWorkspace
-from pydantic_ai_harness import DetectLoops, WrapUpAtLimits
+from pydantic_ai_harness import DetectLoops
 from pydantic_ai_harness.coder import Coder
 from pydantic_ai_harness.compaction import SummarizingCompaction
 
@@ -406,9 +407,8 @@ agent = Agent(
     '{{ anthropic:large }}',
     capabilities=[
         LocalWorkspace('.'),
-        Coder(detect_loops=DetectLoops(action='error'), wrap_up_at_limits=False),
+        Coder(detect_loops=DetectLoops(action='error')),
         SummarizingCompaction(max_fraction=0.8),
-        WrapUpAtLimits(),
     ],
 )
 ```
@@ -416,6 +416,43 @@ agent = Agent(
 [`ReportRemainingBudget`](report-remaining-budget.md) is not bundled: it adds the remaining budget to every
 request, which costs tokens on every step of a run that is nowhere near its limits. Bind it next to `Coder` if
 the model should plan around its budget.
+
+## How Pax configures `Coder`
+
+[Pax](pax.md) builds this `Coder` with other settings and binds more next to it. These stay Pax's choices, not
+`Coder` defaults:
+
+| | `Coder()` | Pax | Why `Coder` differs |
+|---|---|---|---|
+| Compaction | `ClearToolResults(max_fraction=0.7)` | adds `FallbackCompaction` over `SummarizingCompaction` then `SlidingWindowCompaction`, at 85% of the window | Summaries are model requests a library shouldn't spend unasked. |
+| `unrestricted_filesystem` | `False` | `True` | Pax runs on your machine for you; `Coder` also runs in sandboxes and servers. |
+| `agent_folders` | `None` | `agents`, in the project's and your home's `.agents`, `.claude` and `.codex` | Delegates a repository defines load only when you opt in. |
+| `task_control` | `None` | `TaskControl()` | Background tasks add tools and need a host to steer them. |
+| Strict mode | off for `Coder`'s tools | off for every tool and output tool | `Coder` leaves tools bound next to it alone. |
+
+To compact like Pax, bind the chain next to `Coder`:
+
+```python
+from pydantic_ai import Agent
+from pydantic_ai.capabilities import LocalWorkspace
+from pydantic_ai_harness.coder import Coder
+from pydantic_ai_harness.compaction import FallbackCompaction, SlidingWindowCompaction, SummarizingCompaction
+
+agent = Agent(
+    '{{ anthropic:large }}',
+    capabilities=[
+        LocalWorkspace('.'),
+        Coder(),
+        FallbackCompaction(
+            fallback_chain=[
+                SummarizingCompaction(max_messages=1, keep_tokens=50_000),
+                SlidingWindowCompaction(max_messages=1, keep_tokens=50_000),
+            ],
+            max_fraction=0.85,
+        ),
+    ],
+)
+```
 
 ## Durable execution
 
