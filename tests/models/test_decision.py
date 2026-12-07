@@ -268,6 +268,40 @@ async def test_decision_model_keeps_structured_tool_return_items_beside_an_image
     )
 
 
+async def test_decision_model_notes_a_partial_tool_return_beside_an_image(allow_model_requests: None):
+    """A partial result beside an image keeps the incomplete note, once, after its labelled content; a failed one gets none."""
+    image = BinaryContent(b'tool', media_type='image/png')
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('Check the weather.')]),
+        ModelResponse(parts=[ToolCallPart('weather', {}, tool_call_id='tool-1')]),
+        ModelRequest(parts=[ToolReturnPart('weather', [{'temp': 20}, image], tool_call_id='tool-1', complete=False)]),
+        ModelResponse(parts=[ToolCallPart('weather', {}, tool_call_id='tool-2')]),
+        ModelRequest(
+            parts=[
+                ToolReturnPart(
+                    'weather', [{'temp': 20}, image], tool_call_id='tool-2', outcome='failed', complete=False
+                )
+            ]
+        ),
+    ]
+    model = ImageEnabledDecisionModel()
+
+    await Agent(model, output_type=bool, instructions='Is it warm?').run('Decide.', message_history=history)
+
+    [request] = model.requests
+    assert isinstance(request.state, dict) and isinstance(request.state['history'], list)
+    assert [entry for entry in request.state['history'] if isinstance(entry, dict) and 'tool_return' in entry] == [
+        {
+            'tool_return': {
+                'name': 'weather',
+                'content': '[{"temp":20},"<image 1>"]\n\n'
+                "[This result is incomplete: it doesn't contain all the data the tool could return.]",
+            }
+        },
+        {'tool_return': {'name': 'weather', 'content': '{"error":"[{\\"temp\\":20},\\"<image 2>\\"]"}'}},
+    ]
+
+
 async def test_decision_model_serializes_tool_return_items_beside_an_image_as_alone(allow_model_requests: None):
     """Each item beside an image is serialized as it is alone: own settings, keys as dumped, no extra nesting level."""
     items = items_serialized_differently_inside_a_list()

@@ -22,6 +22,7 @@ from pydantic_ai.messages import (
     InstructionDeltaPart,
     ModelResponse,
     RunInstructionSource,
+    ToolReturnPart,
     ToolsetInstructionSource,
 )
 from pydantic_ai.tools import RunContext, ToolDefinition
@@ -254,6 +255,9 @@ def _excluded_fields(obj: object, *, is_framework: bool) -> frozenset[str]:
         # Left out while unset, so keys stay what they were before the field was added; a set stamp stays in the key,
         # since the model task's cached response carries it.
         excluded_fields |= {'ui_visibility'}
+    if isinstance(obj, ToolReturnPart) and obj.complete is None:
+        # Likewise left out while unset; a tool's `complete=False` changes what the model sees, so it stays in the key.
+        excluded_fields |= {'complete'}
     if isinstance(obj, ModelResponse) and obj.pricing_provider is None:
         # Left out while unset, for the same reason: keys stay what they were before the field was added.
         excluded_fields |= {'pricing_provider'}

@@ -61,6 +61,7 @@ from ..messages import (
     UserPromptPart,
     _tool_return_items_json,  # pyright: ignore[reportPrivateUsage]
     _translate_legacy_retry_part,  # pyright: ignore[reportPrivateUsage]
+    _with_incomplete_note,  # pyright: ignore[reportPrivateUsage]
     is_multi_modal_content,
     tool_return_ta,
 )
@@ -2685,7 +2686,7 @@ def _labelled_tool_return_text(part: BaseToolReturnPart, labelled: Iterable[obje
     """
     text = _tool_return_items_json(labelled)
     if part.outcome not in ERROR_OUTCOMES:
-        return text
+        return _with_incomplete_note(part, text)
     error = text if part.outcome == 'retried' else tool_return_ta.dump_json(text).decode()
     return f'{{"error":{error}}}'
 

@@ -110,6 +110,7 @@ from pydantic_ai.realtime._utils import (
     seed_pcm_audio,
     seed_speech_content,
     session_instructions,
+    without_media,
 )
 from pydantic_ai.realtime.codec import (
     AppendVoiceInstructions,
@@ -13333,3 +13334,21 @@ async def test_tool_rounds_the_connection_keeps_stay_in_the_replay() -> None:
             await _until(lambda: conn.attempts == 1)
         replayed = session._core.replayable_messages()  # pyright: ignore[reportPrivateUsage]
         assert any(isinstance(part, ToolCallPart) for message in replayed for part in message.parts)
+
+
+def test_without_media_keeps_one_incomplete_note():
+    """A partial result replayed without its image keeps `complete`, so it's rendered with the note once."""
+    image = BinaryImage(data=b'png', media_type='image/png', identifier='img')
+    part = ToolReturnPart('get_rows', ['rows', image], tool_call_id='c', complete=False)
+    replayed = without_media(ModelRequest(parts=[part]))
+    assert isinstance(replayed, ModelRequest)
+    [replayed_part] = replayed.parts
+    assert isinstance(replayed_part, ToolReturnPart)
+    assert replayed_part.complete is False
+    assert replayed_part.model_response_str() == snapshot(
+        """\
+rows
+
+[This result is incomplete: it doesn't contain all the data the tool could return.]\
+"""
+    )

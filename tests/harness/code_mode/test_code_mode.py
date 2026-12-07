@@ -3101,7 +3101,7 @@ class TestCodeMode:
 
         def fancy() -> Any:
             """Return a ToolReturn with metadata."""
-            return ToolReturnMsg(return_value=42, metadata={'source': 'test'})
+            return ToolReturnMsg(return_value=42, metadata={'source': 'test'}, complete=False)
 
         wrapper = CodeMode[object]().get_wrapper_toolset(_build_function_toolset(fancy))
         assert isinstance(wrapper, CodeModeToolset)
@@ -3116,6 +3116,8 @@ class TestCodeMode:
         # The nested ToolReturnPart carries the ToolReturn metadata.
         returns = result.metadata['tool_returns']
         assert returns['pyd_ai_code_mode__1'].metadata == {'source': 'test'}
+        # And its `complete`, as a direct call's return would.
+        assert returns['pyd_ai_code_mode__1'].complete is False
 
     async def test_approval_required_surfaces_as_model_retry(self) -> None:
         """Tools that raise ApprovalRequired inside the sandbox surface as ModelRetry."""

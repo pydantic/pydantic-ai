@@ -173,6 +173,19 @@ def _summary(text: str, chars: int = 100) -> str:
     return f'[summary of {chars:,} chars of output; rerun the original tool for the full output]\n{text}'
 
 
+def _reduced(value: object) -> ToolReturn[object]:
+    """A plain result after a lossy action: the reduced value, marked incomplete."""
+    return ToolReturn(return_value=value, complete=False)
+
+
+def _reduced_text(out: object) -> str:
+    """The text of a plain result a lossy action reduced, checking it's marked incomplete."""
+    assert isinstance(out, ToolReturn) and out.complete is False
+    text = out.return_value
+    assert isinstance(text, str)
+    return text
+
+
 async def _run(cap: ToolOutputLimits[object], result: Any, *, ctx: Any = None, tool_name: str = 'big_tool') -> Any:
     return await cap.after_tool_execute(
         ctx if ctx is not None else _make_ctx(),
@@ -541,7 +554,7 @@ class TestCombine:
         )
         assert isinstance(merged, ToolOutputLimits)
         assert [b.over for b in merged._bands] == [1000, 100]  # pyright: ignore[reportPrivateUsage]
-        assert await _run(merged, 'x' * 1500) == _summary('summary', 1_500)
+        assert await _run(merged, 'x' * 1500) == _reduced(_summary('summary', 1_500))
 
     def test_later_band_wins_a_shared_threshold(self):
         later = Truncate(max_chars=20)
@@ -597,7 +610,8 @@ class TestPassthrough:
             tool_filter=lambda ctx, td: td.name == 'big_tool',
         )
         out = await _run(cap, 'x' * 300)
-        assert isinstance(out, str) and 'truncated' in out
+        out = _reduced_text(out)
+        assert 'truncated' in out
 
     async def test_below_threshold_passthrough(self):
         cap: ToolOutputLimits[object] = ToolOutputLimits(bands=[Band(over=1000, action=Truncate())])
@@ -735,7 +749,8 @@ class TestTruncate:
             bands=[Band(over=5, action=Truncate(max_chars=1000))], strip_ansi=True
         )
         out = await _run(cap, '\x1b[31m' + 'red text ' * 10 + '\x1b[0m')
-        assert isinstance(out, str) and '\x1b[' not in out
+        # Within the budget, nothing but the escape codes is dropped, so the result isn't marked incomplete.
+        assert out == 'red text ' * 10
 
     async def test_binary_truncate_falls_back_to_passthrough(self):
         cap: ToolOutputLimits[object] = ToolOutputLimits(bands=[Band(over=1, action=Truncate())])
@@ -761,7 +776,8 @@ class TestTruncate:
 
         assert await _run(limits(300), payload) == payload
         out = await _run(limits(200), payload)
-        assert isinstance(out, str) and len(out) == 50 and out == payload[:20] + payload[-30:]
+        out = _reduced_text(out)
+        assert len(out) == 50 and out == payload[:20] + payload[-30:]
 
 
 # ---------------------------------------------------------------------------
@@ -834,7 +850,8 @@ class TestSpill:
         assert await _run(plain, value) is value
         cap: ToolOutputLimits[object] = ToolOutputLimits(bands=bands, serializer=indented_json)
         out = await _run(cap, value)
-        assert isinstance(out, str) and out.startswith('{\n  "a": 1')
+        out = _reduced_text(out)
+        assert out.startswith('{\n  "a": 1')
 
     async def test_serializer_error_warns_and_falls_back_to_compact(self):
         def broken(value: object) -> str:
@@ -846,7 +863,8 @@ class TestSpill:
         )
         with pytest.warns(UserWarning, match='serializer raised'):
             out = await _run(cap, {'rows': list(range(100))})
-        assert isinstance(out, str) and out.startswith('{"rows":[0,1,')
+        out = _reduced_text(out)
+        assert out.startswith('{"rows":[0,1,')
 
     async def test_serializer_non_text_return_warns_and_falls_back_to_compact(self):
         cap: ToolOutputLimits[object] = ToolOutputLimits(
@@ -855,7 +873,8 @@ class TestSpill:
         )
         with pytest.warns(UserWarning, match='non-text'):
             out = await _run(cap, {'rows': list(range(100))})
-        assert isinstance(out, str) and out.startswith('{"rows":[0,1,')
+        out = _reduced_text(out)
+        assert out.startswith('{"rows":[0,1,')
 
     async def test_spill_serializer_skips_strings(self, tmp_path: Path):
         store = LocalFileOverflowStore(base_dir=tmp_path)
@@ -872,7 +891,8 @@ class TestSpill:
             bands=[Band(over=10, action=Spill(then=Truncate(max_chars=150)))], store=_BrokenStore()
         )
         out = await _run(cap, 'a' * 300)
-        assert isinstance(out, str) and 'truncated' in out
+        out = _reduced_text(out)
+        assert 'truncated' in out
 
     async def test_spill_failure_logs_warning(self, caplog: pytest.LogCaptureFixture):
         cap: ToolOutputLimits[object] = ToolOutputLimits(
@@ -880,7 +900,8 @@ class TestSpill:
         )
         with caplog.at_level('WARNING', logger='pydantic_ai_harness.tool_output_limits'):
             out = await _run(cap, 'a' * 300)
-        assert isinstance(out, str) and 'truncated' in out
+        out = _reduced_text(out)
+        assert 'truncated' in out
         [record] = caplog.records
         assert record.levelname == 'WARNING'
         assert 'OSError' in record.getMessage()
@@ -943,18 +964,20 @@ class TestFilesInReturnValue:
         value = ['header', self.image]
         assert await _run(cap, value) is value
 
-    async def test_data_beside_files_is_reduced_and_the_files_kept(self):
+    async def test_data_beside_files_is_reduced_marked_incomplete_and_the_files_kept(self):
         cap: ToolOutputLimits[object] = ToolOutputLimits(bands=[Band(over=10, action=Truncate(max_chars=150))])
-        assert await _run(cap, ['A' * 300, self.image, 'B' * 300]) == [
-            snapshot("""\
+        assert await _run(cap, ['A' * 300, self.image, 'B' * 300]) == _reduced(
+            [
+                snapshot("""\
 ["AAAA
 
 [truncated: 592 chars omitted from the middle; showing first 6 + last 9 of 607 chars; rerun the original tool for the full output]
 
 BBBBBBB"]\
 """),
-            self.image,
-        ]
+                self.image,
+            ]
+        )
 
     async def test_data_beside_a_file_spills(self, tmp_path: Path):
         store = LocalFileOverflowStore(base_dir=tmp_path)
@@ -973,29 +996,33 @@ AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
 
     async def test_structured_data_beside_a_file_is_reduced_and_the_file_kept(self):
         cap: ToolOutputLimits[object] = ToolOutputLimits(bands=[Band(over=10, action=Truncate(max_chars=150))])
-        assert await _run(cap, [{'rows': list(range(1_000))}, self.image, b'raw bytes']) == [
-            snapshot("""\
+        assert await _run(cap, [{'rows': list(range(1_000))}, self.image, b'raw bytes']) == _reduced(
+            [
+                snapshot("""\
 [{"r
 
 [truncated: 3,902 chars omitted from the middle; showing first 4 + last 8 of 3,914 chars; rerun the original tool for the full output]
 
  bytes"]\
 """),
-            self.image,
-        ]
+                self.image,
+            ]
+        )
 
     async def test_raw_bytes_beside_a_file_are_reduced_as_text(self):
         cap: ToolOutputLimits[object] = ToolOutputLimits(bands=[Band(over=10, action=Truncate(max_chars=150))])
-        assert await _run(cap, [b'R' * 5_000, self.image]) == [
-            snapshot("""\
+        assert await _run(cap, [b'R' * 5_000, self.image]) == _reduced(
+            [
+                snapshot("""\
 "RRR
 
 [truncated: 4,990 chars omitted from the middle; showing first 4 + last 8 of 5,002 chars; rerun the original tool for the full output]
 
 RRRRRRR"\
 """),
-            self.image,
-        ]
+                self.image,
+            ]
+        )
 
     async def test_content_beside_a_file_is_still_reduced(self):
         cap: ToolOutputLimits[object] = ToolOutputLimits(bands=[Band(over=10, action=Truncate(max_chars=150))])
@@ -1074,7 +1101,7 @@ class TestSummarize:
 
         out = await _run(cap, 'x' * 100)
 
-        assert out == _summary('THE SUMMARY')
+        assert out == _reduced(_summary('THE SUMMARY'))
 
     @pytest.mark.usefixtures('instrument_all_agents')
     async def test_summarizer_run_is_named_after_the_capability(self, capfire: CaptureLogfire):
@@ -1160,7 +1187,7 @@ class TestSummarize:
             bands=[Band(over=5, action=Summarize(summarize=lambda name, text: f'{name}:{len(text)}'))]
         )
         out = await _run(cap, 'x' * 100)
-        assert out == _summary('big_tool:100')
+        assert out == _reduced(_summary('big_tool:100'))
 
     async def test_custom_async_summarizer(self):
         async def summ(name: str, text: str) -> str:
@@ -1168,14 +1195,14 @@ class TestSummarize:
 
         cap: ToolOutputLimits[object] = ToolOutputLimits(bands=[Band(over=5, action=Summarize(summarize=summ))])
         out = await _run(cap, 'x' * 100)
-        assert out == _summary('async:100')
+        assert out == _reduced(_summary('async:100'))
 
     async def test_inherited_model_and_usage(self):
         # model=None resolves to ctx.model, and the call threads usage=ctx.usage.
         ctx = _make_ctx(model=_fixed_model('THE SUMMARY'))
         cap: ToolOutputLimits[object] = ToolOutputLimits(bands=[Band(over=5, action=Summarize())])
         out = await _run(cap, 'x' * 100, ctx=ctx)
-        assert out == _summary('THE SUMMARY')
+        assert out == _reduced(_summary('THE SUMMARY'))
         assert ctx.usage.requests == 1
 
     async def test_inherited_model_reserves_parent_usage_limits(self):
@@ -1191,7 +1218,7 @@ class TestSummarize:
         with patch('pydantic_ai.Agent', return_value=mock_agent):
             out = await _run(cap, 'x' * 100, ctx=ctx)
 
-        assert out == _summary('THE SUMMARY')
+        assert out == _reduced(_summary('THE SUMMARY'))
         assert mock_agent.run.call_args.kwargs['usage_limits'] == UsageLimits(request_limit=4, tool_calls_limit=2)
 
     async def test_explicit_model_overrides_ctx(self):
@@ -1200,7 +1227,7 @@ class TestSummarize:
             bands=[Band(over=5, action=Summarize(model=_fixed_model('FROM EXPLICIT MODEL')))]
         )
         out = await _run(cap, 'x' * 100, ctx=ctx)
-        assert out == _summary('FROM EXPLICIT MODEL')
+        assert out == _reduced(_summary('FROM EXPLICIT MODEL'))
         assert ctx.usage.requests == 1
 
     async def test_explicit_model_name_overrides_ctx(self):
@@ -1211,7 +1238,7 @@ class TestSummarize:
         mock_agent.run.return_value = mock_result
 
         with patch('pydantic_ai.Agent', return_value=mock_agent) as agent_type:
-            assert await _run(cap, 'x' * 100, ctx=ctx) == _summary('FROM NAMED MODEL')
+            assert await _run(cap, 'x' * 100, ctx=ctx) == _reduced(_summary('FROM NAMED MODEL'))
 
         agent_type.assert_called_once_with(
             'test:summary', name='tool_output_limits', instructions='You summarize oversized tool output.'
@@ -1251,7 +1278,8 @@ class TestSummarize:
             bands=[Band(over=5, action=Summarize(summarize=boom, then=Truncate(max_chars=150)))]
         )
         out = await _run(cap, 'a' * 300)
-        assert isinstance(out, str) and 'truncated' in out
+        out = _reduced_text(out)
+        assert 'truncated' in out
 
     async def test_summarize_failure_logs_warning(self, caplog: pytest.LogCaptureFixture):
         def boom(name: str, text: str) -> str:
@@ -1275,7 +1303,7 @@ class TestSummarize:
             store=_BrokenStore(),
         )
 
-        assert await _run(cap, 'x' * 100) == _summary('NESTED SUMMARY')
+        assert await _run(cap, 'x' * 100) == _reduced(_summary('NESTED SUMMARY'))
 
 
 # ---------------------------------------------------------------------------
@@ -1832,6 +1860,54 @@ class TestAgentIntegration:
         assert isinstance(part.content, str) and 'too large' in part.content
         assert part.metadata is not None and 'overflow_handle' in part.metadata
         assert await store.read(part.metadata['overflow_handle']) == ('data line\n' * 500).encode('utf-8')
+
+    async def test_spill_leaves_complete_unset_and_truncate_marks_it_false(self, tmp_path: Path):
+        """A spill keeps all the data behind its handle; a truncation loses some, so the model is told."""
+        store = LocalFileOverflowStore(base_dir=tmp_path)
+        spill: ToolOutputLimits[object] = ToolOutputLimits(bands=[Band(over=100, action=Spill())], store=store)
+        truncate: ToolOutputLimits[object] = ToolOutputLimits(bands=[Band(over=100, action=Truncate(max_chars=200))])
+
+        async def big_tool_part(cap: ToolOutputLimits[object]) -> ToolReturnPart:
+            agent = Agent(TestModel(call_tools=['big_tool']), capabilities=[cap])
+
+            @agent.tool_plain
+            def big_tool() -> str:
+                return 'data line\n' * 500
+
+            return _big_tool_return((await agent.run('go')).all_messages())
+
+        spilled = await big_tool_part(spill)
+        assert spilled.complete is None
+        assert 'incomplete' not in spilled.model_response_str()
+
+        truncated = await big_tool_part(truncate)
+        assert truncated.complete is False
+        assert truncated.model_response_str().endswith(
+            "[This result is incomplete: it doesn't contain all the data the tool could return.]"
+        )
+
+    @pytest.mark.parametrize('complete', [None, True, False])
+    async def test_a_lossy_action_overrides_what_the_tool_said(self, complete: bool | None):
+        cap: ToolOutputLimits[object] = ToolOutputLimits(bands=[Band(over=10, action=Truncate(max_chars=150))])
+        out = await _run(cap, ToolReturn(return_value='a' * 300, complete=complete))
+        assert isinstance(out, ToolReturn) and out.complete is False
+
+    @pytest.mark.parametrize('complete', [None, True, False])
+    async def test_a_truncate_within_its_budget_keeps_what_the_tool_said(self, complete: bool | None):
+        """A band can pick `Truncate` for a result that already fits its `max_chars`: nothing is dropped."""
+        cap: ToolOutputLimits[object] = ToolOutputLimits(bands=[Band(over=10, action=Truncate(max_chars=1_000))])
+        out = await _run(cap, ToolReturn(return_value='a' * 300, complete=complete))
+        assert isinstance(out, ToolReturn) and out.complete is complete
+        image = BinaryContent(data=b'png', media_type='image/png')
+        beside_files = await _run(cap, ToolReturn(return_value=['a' * 300, image], complete=complete))
+        assert isinstance(beside_files, ToolReturn) and beside_files.complete is complete
+
+    @pytest.mark.parametrize('complete', [None, True, False])
+    async def test_a_spill_keeps_what_the_tool_said(self, tmp_path: Path, complete: bool | None):
+        store = LocalFileOverflowStore(base_dir=tmp_path)
+        cap: ToolOutputLimits[object] = ToolOutputLimits(bands=[Band(over=10, action=Spill())], store=store)
+        out = await _run(cap, ToolReturn(return_value='a' * 300, complete=complete))
+        assert isinstance(out, ToolReturn) and out.complete is complete
 
     @pytest.mark.parametrize('action', [Truncate(max_chars=200), Spill()], ids=['truncate', 'spill'])
     async def test_reduction_keeps_revealed_tools(self, tmp_path: Path, action: Truncate | Spill, anyio_backend: str):

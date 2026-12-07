@@ -707,6 +707,7 @@ class TestPeers:
         "timestamp": "<datetime>",
         "outcome": "success",
         "retry": null,
+        "complete": null,
         "part_kind": "tool-return"
       }
     ],
