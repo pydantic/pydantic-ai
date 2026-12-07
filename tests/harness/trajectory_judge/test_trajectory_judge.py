@@ -205,7 +205,7 @@ def _ctx() -> Any:
 
 
 async def _end_run(ctx: Any) -> None:
-    """Settle the run's in-flight work as the agent does when a run ends."""
+    """Settle the in-flight work as a run does when it ends: these direct-hook tests have no run to do it."""
     await ctx.in_flight._aclose(raise_callback_errors=True)
 
 
