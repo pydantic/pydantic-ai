@@ -3214,7 +3214,7 @@ def _output_submitted(ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[Any, 
 
 
 async def _deliver_requested_cancellation(ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[Any, Any]]) -> None:
-    """Let a cancellation a request hook asked for land before the request attempt is dispatched.
+    """Let a cancellation a request hook asked for land before the attempt calls a model.
 
     A `before_model_request` or `prepare_model_request` hook that calls `ctx.cancel()` and returns without awaiting
     would otherwise reach a model that answers without suspending.
@@ -4072,7 +4072,6 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
             capture_model_request_span_context(request_context)
             retry_overflow = self._overflow_retry(ctx, run_context, request_context, prepared, compaction)
             try:
-                await _deliver_requested_cancellation(ctx)
                 response = await self._request_attempt(
                     ctx, run_context, request_context, state, failed, compaction, retry_overflow
                 )
@@ -4900,6 +4899,8 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         root_capability = ctx.deps.root_capability
         processed_context = await root_capability.prepare_model_request(run_context, request_context)
         _raise_if_output_submitted(ctx)
+        # Before compacting, counting tokens or sending the attempt, which may all call a model.
+        await _deliver_requested_cancellation(ctx)
         # Like the before-chain, a hook may return a copy: keep the object outer wrappers hold.
         attempt_model = processed_context.model
         request_context.model = attempt_model
@@ -5259,7 +5260,6 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
             attempt_stack = AsyncExitStack()
             opened: _ContinuationStreamedResponse | None = None
             try:
-                await _deliver_requested_cancellation(ctx)
                 compaction.raise_error()
                 # `model_request_stream` stitches the (possibly suspended → complete) segments
                 # into one continuous stream, so the whole chain is presented as a single
