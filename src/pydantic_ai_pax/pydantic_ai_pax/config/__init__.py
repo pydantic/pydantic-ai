@@ -202,8 +202,7 @@ class Settings(BaseModel):
         pattern=r'^(system-one|typesafe)(@[^:]+)?:.+',
         description=(
             'Decision model, such as system-one:nimble or typesafe:jev-latest, that judges smart_search and '
-            'relevance compaction, answers the system_one tool, and drives browser_drive when cdp_browser turns it on; '
-            'null turns them off. '
+            'relevance compaction and answers the system_one tool; null turns them off. '
             'Its /model settings set its base_url and api_key. Applies at next start or /reload.'
         ),
     )
