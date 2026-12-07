@@ -77,7 +77,7 @@ def answer(leader: int, reply: bytes) -> tuple[threading.Thread, list[bytes]]:
 def test_reads_the_reported_background(reply: bytes, expected: str | None) -> None:
     with on_a_terminal() as leader:
         responder, read = answer(leader, reply)
-        assert terminal_background() == expected
+        assert terminal_background() == (expected, expected is not None)
         responder.join()
         assert read == [QUERY]
         restored = termios.ICANON | termios.ECHO
@@ -89,21 +89,21 @@ def test_falls_back_to_colorfgbg(value: str, expected: str | None, monkeypatch: 
     monkeypatch.setenv('COLORFGBG', value)
     with on_a_terminal() as leader:
         responder, _ = answer(leader, DA1)
-        assert terminal_background() == expected
+        assert terminal_background() == (expected, False)  # Not the terminal's own word.
         responder.join()
 
 
 def test_a_silent_terminal_is_waited_on_briefly(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(background_module, '_TIMEOUT', 0.01)
     with on_a_terminal():
-        assert terminal_background() is None
+        assert terminal_background() == (None, False)
 
 
 def test_a_reply_after_the_wait_does_not_reach_the_prompt(monkeypatch: pytest.MonkeyPatch) -> None:
     """A terminal that answers after the wait: its reply is dropped before the prompt, typed keys are kept."""
     monkeypatch.setattr(background_module, '_TIMEOUT', 0.01)
     with on_a_terminal() as leader:
-        assert terminal_background() is None
+        assert terminal_background() == (None, False)
         os.write(leader, b'\x1b]11;rgb:ffff/ffff/ffff\x07' + DA1 + b'ok')
         drain_late_reply()
     assert [key.data for key in get_typeahead(get_app_session().input)] == ['o', 'k']
@@ -114,7 +114,7 @@ def test_keys_typed_during_the_query_are_kept_for_the_prompt() -> None:
     with on_a_terminal() as leader:
         os.write(leader, b'hi')
         responder, _ = answer(leader, b'\r\x1b]11;rgb:ffff/ffff/ffff\x07' + DA1)  # Enter, as the reply comes.
-        assert terminal_background() == '#FFFFFF'
+        assert terminal_background() == ('#FFFFFF', True)
         responder.join()
     assert [key.data for key in get_typeahead(get_app_session().input)] == ['h', 'i', '\r']
 
@@ -122,7 +122,7 @@ def test_keys_typed_during_the_query_are_kept_for_the_prompt() -> None:
 def test_not_asked_on_a_dumb_terminal(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv('TERM', 'dumb')
     with on_a_terminal() as leader:
-        assert terminal_background() is None
+        assert terminal_background() == (None, False)
         assert select.select([leader], [], [], 0)[0] == []  # No query was written.
 
 
@@ -132,7 +132,7 @@ def test_not_asked_without_a_terminal(monkeypatch: pytest.MonkeyPatch) -> None:
     saved = os.dup(0)
     os.dup2(reader, 0)
     try:
-        assert terminal_background() == '#FFFFFF'
+        assert terminal_background() == ('#FFFFFF', False)
         drain_late_reply()  # Reads nothing from the pipe.
         os.write(writer, b'x')
         assert os.read(reader, 1) == b'x'
