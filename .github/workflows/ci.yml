@@ -1856,8 +1856,9 @@ jobs:
       - run: mkdir .coverage
 
       # See the matching step in `test-durable-exec`: the Temporal replay suite below downloads the dev-server binary.
-      - name: cache Temporal dev-server binary
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      # Restore-only: this job installs `browser-use` outside `uv.lock`, so it never saves the shared cache.
+      - name: restore Temporal dev-server binary
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/temporal-dev-server
           key: temporal-cli-${{ runner.os }}-${{ runner.arch }}-locked-${{ hashFiles('**/uv.lock') }}
