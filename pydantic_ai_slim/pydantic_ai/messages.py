@@ -3586,7 +3586,11 @@ class InstructionPart:
 
     `'rewrite'` replaces the instruction prefix on each request. `'append'` preserves the initial
     prefix and appends full replacements to trusted message history when this block changes,
-    including withdrawal when it stops contributing content. Requires an addressable `id`;
+    including withdrawal when it stops contributing content. An instruction function registered without
+    `on_change='append'` that returns an empty `'rewrite'` part with an `id` removes the block instead: the next
+    request's instructions are rewritten without it, and no withdrawal is recorded. That rewrite moves the cached
+    prefix, so it's meant for a block whose text depends on the model, as with
+    [`ModelInstructions`][pydantic_ai.capabilities.ModelInstructions]. Requires an addressable `id`;
     otherwise a warning is emitted and the part uses `'rewrite'`. Evaluation frequency is unchanged.
     Since an appending block doesn't change the prefix, it's placed after the static parts but ahead of the
     `dynamic` parts that rewrite it, and providers that take several cache points get one after the appending
@@ -5057,7 +5061,7 @@ class OperatorText(str):
         return text
 
 
-_ContentAuthor: TypeAlias = Literal['user', 'tool', 'file', 'model', 'application']
+_ContentAuthor: TypeAlias = Literal['user', 'tool', 'file', 'model', 'imported', 'application']
 """Who wrote content from a `CapabilityPartSource`, as the lookalike note names them: the application writes its own."""
 
 
@@ -5183,6 +5187,27 @@ class ModelSource:
 
 
 @dataclass(frozen=True)
+class ImportedSource:
+    """A [`CapabilityPart`][pydantic_ai.messages.CapabilityPart] whose content another agent harness added to a conversation that was then imported, such as Claude Code's `<system-reminder>` blocks or Codex's environment context."""
+
+    harness: str
+    """The harness the conversation was imported from, as the notes about its content name it, such as `'Claude Code'`."""
+
+    _: KW_ONLY
+
+    source_kind: Literal['imported'] = 'imported'
+    """Source type identifier, used as a discriminator."""
+
+    _author: ClassVar[_ContentAuthor] = 'imported'
+    """Who wrote content from this source, for the lookalike note."""
+
+    @property
+    def authority(self) -> Authority:
+        """Always `'none'`: framework-made source for imported content, which came from another harness's session, whose instructions don't apply here."""
+        return 'none'
+
+
+@dataclass(frozen=True)
 class CapabilitySource:
     """A [`CapabilityPart`][pydantic_ai.messages.CapabilityPart] whose source was lowered to its capability's authority ceiling.
 
@@ -5214,14 +5239,14 @@ class CapabilitySource:
 
 
 CapabilityPartSource = Annotated[
-    OperatorSource | WorkspaceSource | ToolResultSource | UserSource | ModelSource | CapabilitySource,
+    OperatorSource | WorkspaceSource | ToolResultSource | UserSource | ModelSource | ImportedSource | CapabilitySource,
     pydantic.Discriminator('source_kind'),
 ]
 """Where a [`CapabilityPart`][pydantic_ai.messages.CapabilityPart]'s content came from, which gives it its [`Authority`][pydantic_ai.messages.Authority].
 
 An [`OperatorSource`][pydantic_ai.messages.OperatorSource] has `'operator'` authority, a
 [`UserSource`][pydantic_ai.messages.UserSource] `'user'`, and a [`ToolResultSource`][pydantic_ai.messages.ToolResultSource]
-or [`ModelSource`][pydantic_ai.messages.ModelSource] `'none'`. A [`WorkspaceSource`][pydantic_ai.messages.WorkspaceSource]
+[`ModelSource`][pydantic_ai.messages.ModelSource] or [`ImportedSource`][pydantic_ai.messages.ImportedSource] `'none'`. A [`WorkspaceSource`][pydantic_ai.messages.WorkspaceSource]
 has its file's [authority][pydantic_ai.workspaces.Workspace.authority_of], and a
 [`CapabilitySource`][pydantic_ai.messages.CapabilitySource] its capability's authority ceiling.
 """
@@ -5500,6 +5525,8 @@ class CapabilityPart:
             # A kind defined after a message schema was built still loads as itself, so code that finds its parts by
             # type finds them whatever the import order. Dumped with `ModelMessagesTypeAdapter`'s config.
             late_registration=pydantic.ConfigDict(ser_json_bytes='base64', val_json_bytes='base64'),
+            # A part whose class can't be built could only be saved without its fields, so it fails the schema instead.
+            skip_unbuildable=False,
         )
 
 
@@ -6088,6 +6115,15 @@ class ModelResponse:
     provider_url: str | None = None
     """The base URL of the LLM provider that generated the response."""
 
+    pricing_provider: str | None = None
+    """The [`genai-prices`](https://github.com/pydantic/genai-prices) provider to price this response as, when it isn't `provider_name`.
+
+    Set by the model when its provider's prices are another provider's, such as a Pydantic AI Gateway route that
+    serves Doubleword models over the OpenAI API (`gateway/doubleword:...`): `provider_name` stays `'openai'`, which
+    history replay keys on, and [`cost()`][pydantic_ai.messages.ModelResponse.cost] looks the model up under
+    `'doubleword'`. When set, it decides the prices outright, even if `genai-prices` recognises `provider_url`.
+    """
+
     canonical_system: str | None = None
     """The system whose keys verify the stateless signed or encrypted data in this response, when it isn't evident from `provider_name`.
 
@@ -6268,11 +6304,12 @@ class ModelResponse:
         already holds the gateway-reported cost when available, whereas `cost()` always computes a local estimate
         via `genai-prices`.
 
-        If `cost()` raises `LookupError` because the provider wasn't matched, call `genai_prices.calc_price` directly
-        with an explicit `provider_id`:
+        If `cost()` raises `LookupError` because the provider wasn't matched, set
+        [`pricing_provider`][pydantic_ai.messages.ModelResponse.pricing_provider] to the `genai-prices` provider whose
+        prices apply:
 
         ```python
-        from genai_prices import calc_price
+        from dataclasses import replace
 
         from pydantic_ai import ModelResponse, RequestUsage, TextPart
 
@@ -6284,24 +6321,14 @@ class ModelResponse:
             provider_name='openai',
         )
 
-        try:
-            price = response.cost()
-        except LookupError:
-            assert response.model_name
-            price = calc_price(
-                response.usage,
-                response.model_name,
-                provider_id='doubleword',
-                genai_request_timestamp=response.timestamp,
-                price_context=response.provider_details,
-            )
+        price = replace(response, pricing_provider='doubleword').cost()
         ```
 
         Raises:
             ValueError: If the response has no `model_name`, omitted usage (`usage.unmeasured_requests` is non-zero)
                 or contains inconsistent usage counts.
             LookupError: If `genai-prices` has no pricing data for the provider or model — for example, on a custom
-                OpenAI-compatible endpoint whose provider `genai-prices` can't infer.
+                OpenAI-compatible endpoint whose provider `genai-prices` can't infer. Set `pricing_provider`, as above.
         """
         if not self.model_name:
             raise ValueError('Model name is required to calculate price')
@@ -6315,6 +6342,7 @@ class ModelResponse:
             model_name=self.model_name,
             provider_api_url=self.provider_url,
             provider_name=self.provider_name,
+            pricing_provider=self.pricing_provider,
             genai_request_timestamp=self.timestamp,
             price_context=self.provider_details,
         )
