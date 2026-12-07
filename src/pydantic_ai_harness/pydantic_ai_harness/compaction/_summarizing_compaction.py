@@ -74,6 +74,7 @@ from pydantic_ai_harness.compaction._handler import (
     nested_usage,
     reject_trigger_fields,
     settle_nested_usage,
+    split_standing_prompt,
     traced_compaction,
     with_receipts,
 )
@@ -433,22 +434,6 @@ def _harness_data_element(origin: str, content: str, max_chars: int | None) -> s
     if max_chars is not None:
         body = _truncate_with_marker(body, max_chars)
     return f'<harness_data origin="{html.escape(origin)}">\n{body}\n</harness_data>'
-
-
-def _extract_system_prompts(messages: list[ModelMessage]) -> list[SystemPromptPart]:
-    """Extract leading system-prompt parts from the conversation."""
-    parts: list[SystemPromptPart] = []
-    for message in messages:
-        if not isinstance(message, ModelRequest):
-            break
-        for part in message.parts:
-            if isinstance(part, SystemPromptPart) and not is_legacy_summary(part):
-                parts.append(part)
-            elif is_pinned(part) or is_receipt_part(part):
-                continue
-            else:
-                return parts
-    return parts
 
 
 def _is_user_turn_part(part: ModelRequestPart) -> bool:
@@ -895,7 +880,9 @@ class SummarizingCompaction(AbstractCapability[AgentDepsT]):
         if cutoff <= 0 or cutoff >= len(messages):
             return None
 
-        system_parts = _extract_system_prompts(messages)
+        # The standing system prompt as core counts it, verbatim: a history from an earlier release can hold its
+        # summaries there as `SystemPromptPart`s, which stay (they are already sent on every request) until a reset.
+        system_parts, after_standing = split_standing_prompt(messages)
         # Same length as `messages`: only parts inside a message are split.
         split = split_legacy_memory(messages)
         to_summarize = split[:cutoff]
@@ -910,7 +897,9 @@ class SummarizingCompaction(AbstractCapability[AgentDepsT]):
             # re-summarizing only the earlier summary would then cost a model call on every request.
             return None
 
-        previous_summary = extract_previous_summary(messages) if self.incremental else None
+        # A summary in the standing prompt is sent as it is, so the new one is written from what it summarizes rather
+        # than as an update of it, which would send its text twice.
+        previous_summary = extract_previous_summary(after_standing) if self.incremental else None
         inherited_settings = inherit_run_model_settings(ctx.model_settings) if self.model is None else None
         written = await self._summarize(
             to_summarize,
