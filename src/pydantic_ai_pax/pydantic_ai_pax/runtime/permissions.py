@@ -8,11 +8,12 @@ harness `ask_permissions`. A call no handler answered, as in a session no one ca
 `full` by `KeepDelegatesChecked`.
 """
 
+import copy
 import difflib
 import inspect
 import unicodedata
 from collections.abc import Awaitable, Callable, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from typing import Any, Literal, TypeGuard
 
 from pydantic import BaseModel, ValidationError
@@ -288,10 +289,10 @@ def _strip_interactive(capability: AbstractCapability[AgentDepsT]) -> AbstractCa
         if _is_approval_handler(cap) or _is_ask_user(cap):
             return None
         if isinstance(cap, DynamicCapability):
-            authority = cap._effective_authority  # pyright: ignore[reportPrivateUsage]
-            return replace(cap, capability_func=_filter_callable_capability(cap.capability_func)).with_authority(
-                authority
-            )
+            rebuilt = copy.copy(cap)
+            object.__setattr__(rebuilt, 'capability_func', _filter_callable_capability(cap.capability_func))
+            rebuilt.__post_init__()
+            return rebuilt
         return cap
 
     return capability.visit_and_replace(visit)
