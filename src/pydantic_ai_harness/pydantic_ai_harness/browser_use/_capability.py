@@ -318,9 +318,9 @@ class BrowserUse(AbstractCapability[AgentDepsT]):
         return _INSTRUCTIONS
 
     def durable_unsupported_reason(self, spec: DurabilityEngineSpec) -> str | None:
-        """Refuse an engine whose tool units may run in another process when `llm` is unset.
+        """Refuse an engine that enters function toolsets outside its container, when `llm` is unset.
 
-        The browser agent then runs on the run's model, which such a unit's run context doesn't carry.
+        Such a unit may run in another process, and its run context has no `model` for the browser agent.
         """
         if self.llm is None and spec.toolset_lifecycles.get('function') == 'enter-outside-durable':
             return f"without `llm`, `browse_web` needs the run's model, which a {spec.durable_unit_noun} doesn't carry"

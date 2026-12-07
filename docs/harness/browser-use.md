@@ -350,8 +350,12 @@ alone (without keeping a browser process alive), a `browser_profile` with a
 Temporal, DBOS, or Prefect: its live browser session and lock cannot survive an
 activity, process, or replay boundary. If composing this capability with
 durable execution, use the default `'call'` scope so each tool invocation owns
-its browser, and validate that composition for the durability integration you
-use; the capability does not currently include durability integration tests.
+its browser. Under an engine that runs tools in another process, such as
+Temporal or Hatchet, also set `llm`: the tool's unit has no run's model for the
+browser agent, so the capability refuses it otherwise. Under DBOS,
+`browse_web` runs outside a recorded step, so recovering a workflow runs the
+browser agent again ([#14885](https://github.com/pydantic/pydantic-ai/issues/14885)):
+keep its tasks read-only or idempotent.
 
 The `browse_web` toolset's `id` is the capability's `id`, or `'browser_use'` when that is unset. A durable
 engine such as Temporal names the toolset's activities after it.
