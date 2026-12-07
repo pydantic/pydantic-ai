@@ -51,12 +51,11 @@ def find_queued(entries: list[QueuedPrompt], input_id: str) -> QueuedPrompt:
 
 
 def enqueue(entries: deque[Any], entry: QueuedPrompt, runs_ahead: Callable[[str], bool]) -> None:
-    """Append `entry`, or, if it runs ahead, put it before the first queued prompt that does not."""
+    """Append `entry`, or, if it runs ahead, put it before the prompts queued since the last command or shell line."""
     index = len(entries)
     if runs_ahead(entry.text):
-        index = next(
-            (i for i, item in enumerate(entries) if isinstance(item, QueuedPrompt) and not runs_ahead(item.text)), index
-        )
+        while index and isinstance(item := entries[index - 1], QueuedPrompt) and input_kind(item.text) == 'prompt':
+            index -= 1
     entries.insert(index, entry)
 
 

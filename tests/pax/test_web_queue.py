@@ -321,7 +321,7 @@ async def test_the_terminal_hands_a_prompt_it_edits_back_to_the_inbox(tmp_path: 
 
 
 async def test_compaction_runs_ahead_of_queued_prompts(tmp_path: Path) -> None:
-    """A queued `/compact` or `/auto-compact` runs before queued prompts, in the inbox and in the editor alike."""
+    """A queued `/compact` runs before prompts queued after the last command, never before a command, in the inbox and editor."""
     shell = create_shell(
         Agent(TestModel()),
         deps=None,
@@ -337,7 +337,7 @@ async def test_compaction_runs_ahead_of_queued_prompts(tmp_path: Path) -> None:
     shell.commands.register_many(make_plugin().commands)
     for text in ('first', '/help', 'second', '/compact', '/auto-compact 70%'):
         shell.send_input(text)
-    expected = ['/compact', '/auto-compact 70%', 'first', '/help', 'second']
+    expected = ['first', '/help', '/compact', '/auto-compact 70%', 'second']
     assert [entry.text for entry in shell.live_session.queue] == expected
     async with editor() as (live, _, _):
         live.commands = shell.commands
@@ -348,11 +348,11 @@ async def test_compaction_runs_ahead_of_queued_prompts(tmp_path: Path) -> None:
         live.buffer.replace('/compact keep the tests')
         live.feed('enter')
         assert live.queued_messages == (
+            'first',
+            '/help',
             '/compact',
             '/auto-compact 70%',
             '/compact keep the tests',
-            'first',
-            '/help',
             'second',
             'third',
         )
