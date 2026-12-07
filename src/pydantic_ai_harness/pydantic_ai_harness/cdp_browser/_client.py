@@ -31,6 +31,7 @@ import os
 import re
 import shutil
 import signal
+import socket
 import stat
 import subprocess
 import sys
@@ -40,6 +41,7 @@ from contextlib import AbstractAsyncContextManager, AsyncExitStack, asynccontext
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import anyio
 from anyio.abc import Process
@@ -135,7 +137,7 @@ async def launch_chrome(
         process = await start_process(args)
         try:
             ws_url = await read_devtools_url(profile, process)
-            async with connect(ws_url, max_size=MAX_MESSAGE_SIZE) as ws:
+            async with connect_devtools(ws_url) as ws:
                 client = CDPClient(ws)
                 async with client.run():
                     if user_data_dir is not None:
@@ -353,13 +355,27 @@ def devtools_url(lines: Sequence[str]) -> str | None:
 
 
 @asynccontextmanager
+async def connect_devtools(ws_url: str) -> AsyncGenerator[ClientConnection]:
+    """Open the DevTools websocket on a socket connected to it directly, so a proxy from the environment never sees it."""
+    sock = socket.socket()
+    try:
+        sock.setblocking(False)
+        await asyncio.get_running_loop().sock_connect(sock, ('127.0.0.1', urlsplit(ws_url).port))
+    except BaseException:
+        sock.close()
+        raise
+    async with connect(ws_url, sock=sock, max_size=MAX_MESSAGE_SIZE) as ws:
+        yield ws
+
+
+@asynccontextmanager
 async def attach_chrome(ws_url: str) -> AsyncGenerator[CDPClient]:
     """Connect to a running Chrome and leave it running on exit.
 
     The download denial is left to the launching connection: Chrome resets it to its default when the connection that
     set it closes, so an attaching run that set it again would lift it for every other run on leaving.
     """
-    async with connect(ws_url, max_size=MAX_MESSAGE_SIZE) as ws:
+    async with connect_devtools(ws_url) as ws:
         client = CDPClient(ws)
         async with client.run():
             yield client

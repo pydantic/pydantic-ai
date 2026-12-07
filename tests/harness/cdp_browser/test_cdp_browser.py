@@ -156,6 +156,15 @@ class TestCDPBrowser:
         await Agent(calls_then_reply(), capabilities=[CDPBrowser()]).run('hi')
         assert {'--disable-features=FedCm', '--disable-extensions'} <= set(chrome.launches[0])
 
+    async def test_devtools_skips_a_proxy_from_the_environment(
+        self, chrome: FakeChrome, monkeypatch: pytest.MonkeyPatch
+    ):
+        monkeypatch.setenv('http_proxy', f'http://127.0.0.1:{reserve_loopback_port()}')
+        for name in ('no_proxy', 'NO_PROXY'):
+            monkeypatch.delenv(name, raising=False)
+        result = await Agent(calls_then_reply(evaluate('document.title')), capabilities=[CDPBrowser()]).run('hi')
+        assert tool_returns(result.all_messages()) == [{'result': {'type': 'string', 'value': 'Example Domain'}}]
+
     async def test_disallowed_commands_and_urls_are_refused(self, chrome: FakeChrome):
         agent = Agent(
             calls_then_reply(
