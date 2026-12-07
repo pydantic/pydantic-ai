@@ -11,7 +11,7 @@ import anyio
 import pytest
 
 try:
-    from temporalio import workflow
+    from temporalio import activity, workflow
     from temporalio.client import Client, WorkflowHistory
     from temporalio.common import RetryPolicy
     from temporalio.testing import WorkflowEnvironment
@@ -46,11 +46,6 @@ pytestmark = [pytest.mark.temporal, pytest.mark.xdist_group(name='harness-tempor
 TEMPORAL_PORT = 7253
 TASK_QUEUE = 'pydantic-ai-harness-background-tools'
 _tool_calls = 0
-_research_done = asyncio.Event()
-"""Set when `research` finishes: activities run on the worker's event loop, which waits on it.
-
-A test that waits on it replaces it first, as an event binds to the loop of its first wait and each test has its own.
-"""
 
 
 def _research_result_seen(messages: list[ModelRequest | ModelResponse]) -> bool:
@@ -87,7 +82,6 @@ async def research() -> str:
     global _tool_calls
     _tool_calls += 1
     await asyncio.sleep(0.05)
-    _research_done.set()
     return 'durable result'
 
 
@@ -170,9 +164,15 @@ def _sibling_model(messages: list[ModelRequest | ModelResponse], info: AgentInfo
 
 
 async def lookup() -> str:
-    # Outlasts `research`, so the background result arrives while this foreground sibling is still running.
+    # Returns only once the workflow's history records `research` as completed, after the first model request: the
+    # workflow then sees the background result arrive while this foreground sibling is still running.
+    handle = activity.client().get_workflow_handle(activity.info().workflow_id)
+    completed = 0
     with anyio.fail_after(READINESS_WAIT_TIMEOUT):
-        await _research_done.wait()
+        async for event in handle.fetch_history_events(wait_new_event=True):
+            completed += event.HasField('activity_task_completed_event_attributes')
+            if completed == 2:
+                break
     return 'looked up'
 
 
@@ -310,9 +310,8 @@ async def test_result_arriving_during_a_foreground_sibling_gets_its_own_request_
     shape histories recorded before `BackgroundTools` moved onto `ctx.in_flight` have, so they replay the same model
     activities.
     """
-    global _tool_calls, _research_done
+    global _tool_calls
     _tool_calls = 0
-    _research_done = asyncio.Event()
     workflow_id = 'test_background_tools_temporal_sibling'
     # `debug_mode=True` for the reason given in `test_background_result_survives_temporal_history_replay`.
     async with Worker(
@@ -354,6 +353,9 @@ async def test_result_arriving_during_a_foreground_sibling_gets_its_own_request_
 HISTORIES = Path(__file__).parent / 'histories'
 
 
+# `WorkflowHistory.from_json` parses the payloads' standard Base64 with `protobuf`'s URL-safe decoder, which Python 3.15
+# warns about; it decodes them the same.
+@pytest.mark.filterwarnings('ignore:invalid character .* in URL-safe Base64 data:FutureWarning')
 @pytest.mark.parametrize(
     ('workflow_id', 'workflow_cls'),
     [
