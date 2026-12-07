@@ -9,6 +9,7 @@ Mock transports use `localhost` base URLs, which VCR ignores.
 from __future__ import annotations as _annotations
 
 import json
+import sys
 from collections.abc import AsyncIterator, Callable
 from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
@@ -34,6 +35,7 @@ from pydantic_ai import (
     ModelTimeoutError,
     ModelUnavailableError,
 )
+from pydantic_ai._model_errors import aws_credential_retrieval_errors
 from pydantic_ai.capabilities import ModelFallback
 from pydantic_ai.exceptions import UnsupportedSettingWarning
 from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, TextPart
@@ -3269,6 +3271,17 @@ async def test_bedrock_error_category(
     for attr, expected in attrs.items():
         assert getattr(exc, attr) == expected, attr
     assert exc.__cause__ is error
+
+
+def test_aws_credential_retrieval_errors_does_not_import_botocore(monkeypatch: pytest.MonkeyPatch):
+    """Model adapters call this in `except` clauses on the event loop, where a first `botocore` import would block.
+
+    Not a VCR test: no request is involved.
+    """
+    monkeypatch.delitem(sys.modules, 'botocore.exceptions')
+
+    assert aws_credential_retrieval_errors() == ()
+    assert 'botocore.exceptions' not in sys.modules
 
 
 def _rpc_error(status: str, details: str) -> grpc.RpcError:

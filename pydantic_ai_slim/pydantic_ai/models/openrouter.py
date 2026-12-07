@@ -4,6 +4,7 @@ from collections.abc import AsyncGenerator, Iterable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import timedelta
+from decimal import Decimal
 from itertools import chain
 from typing import Annotated, Any, Literal, TypeAlias, cast
 
@@ -42,11 +43,11 @@ from ..tools import ToolDefinition
 from . import (
     ModelRequestParameters,
     StreamedResponse,
+    _download_item,  # pyright: ignore[reportPrivateUsage]
     _effort_window_baseline,  # pyright: ignore[reportPrivateUsage]
     _request_scoped_suffix_start,  # pyright: ignore[reportPrivateUsage]
     _request_scoped_tail_texts,  # pyright: ignore[reportPrivateUsage]
     _without_model_settings_deltas,  # pyright: ignore[reportPrivateUsage]
-    download_item,
 )
 from ._prompt_cache import (
     excess_cache_points,
@@ -772,18 +773,28 @@ def _map_openrouter_usage(
         request_usage.cache_write_tokens = cache_write_tokens
 
     # OpenRouter's reported cost takes precedence over the `genai-prices` estimate, as the Pydantic AI Gateway's does.
-    # `cost` is what OpenRouter charged. With a BYOK key the upstream provider bills the inference to that key
-    # instead: that's `cost_details.upstream_inference_cost`, and `cost` only holds OpenRouter's BYOK fee.
-    if (cost := parse_cost(response_usage.cost)) is not None:
-        if (
-            response_usage.is_byok
-            and response_usage.cost_details
-            and (upstream_cost := parse_cost(response_usage.cost_details.upstream_inference_cost)) is not None
-        ):
-            cost += upstream_cost
+    cost_details = response_usage.cost_details
+    if (
+        cost := _reported_cost(
+            response_usage.cost, response_usage.is_byok, cost_details.upstream_inference_cost if cost_details else None
+        )
+    ) is not None:
         request_usage.cost = cost
 
     return request_usage
+
+
+def _reported_cost(cost: object, is_byok: bool | None, upstream_inference_cost: object) -> Decimal | None:
+    """What a request cost, from the `usage` OpenRouter reports on it, or `None` if it reports no cost.
+
+    `cost` is what OpenRouter charged. With a BYOK key the upstream provider bills the inference to that key
+    instead: that's `cost_details.upstream_inference_cost`, and `cost` only holds OpenRouter's BYOK fee.
+    """
+    if (total := parse_cost(cost)) is None:
+        return None
+    if is_byok and (upstream_cost := parse_cost(upstream_inference_cost)) is not None:
+        total += upstream_cost
+    return total
 
 
 def _openrouter_settings_to_openai_settings(
@@ -1623,7 +1634,7 @@ class OpenRouterModel(OpenAIChatModel):
         """Map a VideoUrl to a chat completion content part for OpenRouter."""
         video_url: _VideoURL = {'url': item.url}
         if item.force_download:
-            video_content = await download_item(item, data_format='base64_uri', type_format='extension')
+            video_content = await _download_item(item, data_format='base64_uri', type_format='extension')
             video_url['url'] = video_content['data']
         # OpenRouter extends OpenAI's API to support video_url, but it's not in the OpenAI client types.
         # At runtime, the OpenAI client accepts dicts that match the expected structure.
