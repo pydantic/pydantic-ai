@@ -467,7 +467,7 @@ def exported(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> list[dict[str, 
     (tmp_path / 'workspace' / 'pr-head').mkdir(parents=True)
     stubs: dict[str, object] = {
         'changed_files': [],
-        'select': {'general': ['a.py']},
+        'select_checks': {'general': ['a.py']},
         'write_context': tmp_path,
         'build_prompt': '',
     }
