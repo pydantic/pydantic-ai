@@ -66,7 +66,6 @@ from pydantic_ai import (
     WebCitationSource,
     capture_run_messages,
 )
-from pydantic_ai._output import is_tool_call_cut_off
 from pydantic_ai.agent import Agent
 from pydantic_ai.capabilities import (
     AbstractCapability,
@@ -1892,58 +1891,6 @@ async def _collect_function_call_stream(
         events = [event async for event in streamed]
 
     return events, streamed.get()
-
-
-@pytest.mark.parametrize('status', ['completed', 'incomplete'])
-async def test_openai_responses_stream_ended_after_function_call_item_done(
-    allow_model_requests: None, status: Literal['completed', 'incomplete']
-):
-    """A stream that ends after a call's `output_item.done` only runs the call when that item completed.
-
-    A max-tokens cut sends `output_item.done` with status 'incomplete' before `response.incomplete`, so a stream
-    that dies in between must not run a call whose arguments the limit may have cut short.
-    """
-    base = response_message([]).model_copy(update={'status': 'in_progress'})
-    item = _function_call_item('fc_1', '{"city":"Paris"}').model_copy(update={'status': status})
-    stream: list[resp.ResponseStreamEvent] = [
-        resp.ResponseCreatedEvent(response=base, type='response.created', sequence_number=0),
-        resp.ResponseOutputItemAddedEvent(
-            item=item.model_copy(update={'arguments': ''}),
-            output_index=0,
-            type='response.output_item.added',
-            sequence_number=1,
-        ),
-        resp.ResponseOutputItemDoneEvent(
-            item=item,
-            output_index=0,
-            type='response.output_item.done',
-            sequence_number=2,
-        ),
-    ]
-    model = OpenAIResponsesModel(
-        'gpt-4o', provider=OpenAIProvider(openai_client=MockOpenAIResponses.create_mock_stream(stream))
-    )
-    async with model.request_stream(
-        [ModelRequest(parts=[UserPromptPart(content='call a tool')])],
-        model_settings=None,
-        model_request_parameters=ModelRequestParameters(),
-    ) as streamed:
-        _ = [event async for event in streamed]
-
-    response = streamed.get()
-    assert response.state == 'incomplete'
-    assert is_tool_call_cut_off(response) == (status == 'incomplete')
-
-    if status == 'incomplete':
-        agent = Agent(model)
-
-        @agent.tool_plain
-        def lookup(city: str) -> str:
-            raise AssertionError('The cut-off call must not run')  # pragma: no cover
-
-        with pytest.raises(IncompleteToolCall):
-            async with agent.run_stream('call a tool'):
-                pass  # pragma: no cover
 
 
 @pytest.mark.parametrize('args_event', ['function_call_arguments.done', 'output_item.done'])

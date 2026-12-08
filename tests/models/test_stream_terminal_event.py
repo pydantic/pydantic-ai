@@ -9,7 +9,7 @@ from __future__ import annotations as _annotations
 import json
 from collections.abc import AsyncIterable, Callable, Sequence
 from dataclasses import dataclass, replace
-from typing import Any
+from typing import Any, Literal
 
 import httpx2
 import pytest
@@ -17,8 +17,16 @@ import pytest
 from pydantic_ai import Agent, DeferredToolRequests, RunContext
 from pydantic_ai._output import is_tool_call_cut_off
 from pydantic_ai.exceptions import IncompleteToolCall, UserError
-from pydantic_ai.messages import AgentStreamEvent, FinishReason, ModelMessage, ModelResponse, ModelResponseState
-from pydantic_ai.models import Model
+from pydantic_ai.messages import (
+    AgentStreamEvent,
+    FinishReason,
+    ModelMessage,
+    ModelRequest,
+    ModelResponse,
+    ModelResponseState,
+    UserPromptPart,
+)
+from pydantic_ai.models import Model, ModelRequestParameters
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.toolsets import ExternalToolset
 
@@ -451,3 +459,70 @@ async def test_tool_call_whose_block_did_not_finish_raises_on_stream_without_ter
     """The stream stops inside the call's own block, so its arguments may be incomplete and it doesn't run."""
     with pytest.raises(IncompleteToolCall, match='response stream ended'):
         await _run_tool_use_stream(_anthropic_tool_use_events(block_stops=False))
+
+
+@pytest.mark.skipif(not openai_available(), reason='openai not installed')
+@pytest.mark.parametrize('status', ['completed', 'incomplete'])
+async def test_openai_responses_stream_ended_after_function_call_item_done(
+    allow_model_requests: None, status: Literal['completed', 'incomplete']
+):
+    """A stream that ends after a call's `output_item.done` only runs the call when that item completed.
+
+    A max-tokens cut sends `output_item.done` with status 'incomplete' before `response.incomplete`, so a stream
+    that dies in between must not run a call whose arguments the limit may have cut short.
+    """
+    item: dict[str, Any] = {
+        'id': 'fc_1',
+        'type': 'function_call',
+        'call_id': 'call_fc_1',
+        'name': 'lookup',
+        'arguments': '{"city":"Paris"}',
+        'status': status,
+    }
+    body = ''.join(
+        (
+            _sse(
+                'response.created',
+                {'type': 'response.created', 'sequence_number': 0, 'response': _openai_response('in_progress', [])},
+            ),
+            _sse(
+                'response.output_item.added',
+                {
+                    'type': 'response.output_item.added',
+                    'sequence_number': 1,
+                    'output_index': 0,
+                    'item': {**item, 'arguments': '', 'status': 'in_progress'},
+                },
+            ),
+            _sse(
+                'response.output_item.done',
+                {'type': 'response.output_item.done', 'sequence_number': 2, 'output_index': 0, 'item': item},
+            ),
+        )
+    ).encode()
+    transport = httpx2.MockTransport(
+        lambda _: httpx2.Response(200, headers={'content-type': 'text/event-stream'}, content=body)
+    )
+    async with httpx2.AsyncClient(transport=transport) as http_client:
+        model = _openai_responses(http_client)
+        async with model.request_stream(
+            [ModelRequest(parts=[UserPromptPart(content='call a tool')])],
+            model_settings=None,
+            model_request_parameters=ModelRequestParameters(),
+        ) as streamed:
+            _ = [event async for event in streamed]
+
+        response = streamed.get()
+        assert response.state == 'incomplete'
+        assert is_tool_call_cut_off(response) == (status == 'incomplete')
+
+        if status == 'incomplete':
+            agent = Agent(model)
+
+            @agent.tool_plain
+            def lookup(city: str) -> str:
+                raise AssertionError('The cut-off call must not run')  # pragma: no cover
+
+            with pytest.raises(IncompleteToolCall):
+                async with agent.run_stream('call a tool'):
+                    pass  # pragma: no cover
