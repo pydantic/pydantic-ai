@@ -125,7 +125,7 @@ class _EnterCountingToolset(FunctionToolset[object]):
         def invoice_status() -> str:
             return 'Invoice paid.'
 
-    async def __aenter__(self) -> Self:
+    async def __aenter__(self) -> Self:  # pragma: no cover - the tests assert it's never entered
         self.enters += 1
         return await super().__aenter__()
 
