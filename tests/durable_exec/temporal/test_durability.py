@@ -4765,7 +4765,8 @@ async def test_per_run_capability_needing_registration_rejected_inside_workflow(
     """A per-run capability is only allowed when nothing it adds needs registering when the agent is built.
 
     Durable operations are registered for construction-time capabilities only, and only the model ID crosses into
-    the model request activity, so per-run capabilities that choose the model are refused too.
+    the model request activity, so per-run capabilities that choose the model are refused too. Not a VCR test: the
+    workflow context is faked to reach the guard, which makes no provider request.
     """
     agent = Agent(
         TestModel(),

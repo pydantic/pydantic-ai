@@ -950,10 +950,16 @@ def _build_per_run(hatchet: Hatchet, name: str, capability: AbstractCapability[A
 
 def _build_registered_model(hatchet: Hatchet) -> Scenario:
     """A test model registered after the agent was built, selected by key for the run."""
+    calls: list[str] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        calls.append(type(hatchet.current_context).__name__)
+        return ModelResponse(parts=[TextPart('from the registered model')])
+
     durability = HatchetDurability[Any](hatchet)
     agent = Agent(TestModel(), name='registered_model', capabilities=[durability])
-    durability.register_model('test', TestModel(custom_output_text='from the registered model'))
-    return _scenario(hatchet, agent, durability, model='test')
+    durability.register_model('test', FunctionModel(respond))
+    return _scenario(hatchet, agent, durability, calls, model='test')
 
 
 def _fail_once(calls: list[str], error: Exception) -> FunctionModel:
@@ -1684,6 +1690,7 @@ async def test_per_run_capability_with_durable_operation_is_refused(app: App):
 
 async def test_model_registered_after_construction_runs_in_the_model_task(app: App):
     assert await _run(app, 'registered_model') == {'output': 'from the registered model'}
+    assert app.scenarios['registered_model'].calls == ['Context']
 
 
 async def test_tool_with_false_metadata_runs_in_the_durable_task(app: App):
