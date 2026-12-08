@@ -6332,7 +6332,11 @@ def test_unknown_tool_per_tool_retries_exceeded():
     ],
 )
 def test_tool_retries_exceeded(call: ToolCallPart, max_retries: int, last_cause: str):
-    """A tool that runs out of retries raises `ToolRetriesExceeded`, naming the tool, the limit and the last cause."""
+    """A tool that runs out of retries raises `ToolRetriesExceeded`, naming the tool, the limit and the last cause.
+
+    A scripted `FunctionModel` repeats the same call until the limit, which no recorded provider can be made to do on
+    demand, so this is a unit test, not a VCR test.
+    """
 
     def call_tool(_: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
         return ModelResponse(parts=[call])
@@ -6383,7 +6387,11 @@ def _reject_output(value: str) -> str:
     ],
 )
 def test_output_retries_exceeded(output_type: Any, part: ModelResponsePart, tool_name: str | None, last_cause: str):
-    """Output that runs out of retries raises `OutputRetriesExceeded`, for an output tool call and for text alike."""
+    """Output that runs out of retries raises `OutputRetriesExceeded`, for an output tool call and for text alike.
+
+    A scripted `FunctionModel` sends the same rejected output until the limit, which no recorded provider can be made
+    to do on demand, so this is a unit test, not a VCR test.
+    """
 
     def respond(_: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
         return ModelResponse(parts=[part])
@@ -6419,7 +6427,11 @@ def _output_tool_agent_raising_from_hook(error: Exception) -> Agent[None, Foo]:
 
 
 def test_output_retries_exceeded_cause_from_hook_retry():
-    """A retry an output hook raises ready-made has no underlying error, so its own part says why it was needed."""
+    """A retry an output hook raises ready-made has no underlying error, so its own part says why it was needed.
+
+    The retry only comes from a hook raising it, not from anything a provider sends, so this is a unit test, not a VCR
+    test.
+    """
     retry = ToolReturnPart(
         tool_name='final_result', content='no', outcome='retried', retry=RetryInfo(cause='validation_error')
     )
@@ -6433,7 +6445,11 @@ def test_output_retries_exceeded_cause_from_hook_retry():
 
 
 def test_output_hook_unexpected_model_behavior_is_not_retries_exceeded():
-    """An `UnexpectedModelBehavior` an output hook raises isn't a retry limit, so it doesn't become `OutputRetriesExceeded`."""
+    """An `UnexpectedModelBehavior` an output hook raises isn't a retry limit, so it doesn't become `OutputRetriesExceeded`.
+
+    The error only comes from a hook raising it, not from anything a provider sends, so this is a unit test, not a VCR
+    test.
+    """
     agent = _output_tool_agent_raising_from_hook(UnexpectedModelBehavior('boom'))
 
     with pytest.raises(UnexpectedModelBehavior, match=r'Exceeded maximum output retries \(1\)') as exc_info:
