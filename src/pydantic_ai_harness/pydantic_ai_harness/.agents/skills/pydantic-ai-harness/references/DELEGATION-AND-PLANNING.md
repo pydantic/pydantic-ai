@@ -306,7 +306,8 @@ orchestrator = Agent(
   every delegate must be durable on that engine, and on Temporal registered with the worker (`AgentPlugin`).
   Combined with `include_self`, `inherit_tools`, `models`, `shared_capabilities`, `event_stream_handler`,
   `dynamic_agents`, `task_control`, or `max_calls`, a delegation raises `UserError`.
-  The delegate's usage isn't reliably counted in the parent's usage or bounded by its limits.
+  With `forward_usage=True`, the delegate's usage is added to the parent's when the child workflow returns;
+  inside the child, limits see the usage as of its start.
   Depth isn't carried across, so nested opt-ins reset `max_depth` per child workflow.
 - Under durable execution with `include_self=True`, `delegate_task` runs outside a durable unit on every
   engine: delegations to `self` record the child's requests as the parent's own units, and delegations to
@@ -436,6 +437,14 @@ Gotchas:
 - Agent `name` must be a valid Python identifier; `WorkflowAgent(agent, name=..., description=...)`
   (from `pydantic_ai_harness.dynamic_workflow`) renames without editing the agent.
 - `task` is keyword-only in the script. A structured `output_type` arrives as a `dict`: `r['field']`.
+- `WorkflowAgent(agent, allow_output_schema=True)` lets the script pass `output_schema=` (an object JSON
+  schema with inline nested objects; `$ref`, `$defs`, `pattern` and `uniqueItems` are rejected, as is
+  more than 1,000 values, 64,000 bytes, 32 nesting levels, 16 `anyOf`/`allOf`/`oneOf` options, 64 `enum`
+  entries, or 64 `properties`/`required` entries under `items` in total; after 8 rejected schemas in one
+  `run_workflow` call, further `output_schema` calls fail with `RuntimeError` and return an error result
+  without spending `max_agent_calls`) to replace the child's `output_type` for that call with
+  `StructuredDict(schema, validate=True)`. The `dict` result is validated against it, and a mismatch is
+  retried. A child with output validators fails such a call.
 - Without `sub_agent_usage_limits`, children sharing usage run under the parent `run(usage_limits=...)`;
   with `forward_usage=False` they get pydantic-ai's default `request_limit=50`. For an exact ceiling use
   `max_agent_calls`. With shared usage and concurrent fan-out, limits are best-effort.
