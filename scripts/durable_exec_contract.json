@@ -3024,7 +3024,7 @@
         "attribute_read"
       ],
       "sites": [
-        "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::BaseDurabilityCapability._validate_runtime_capabilities.needs_registration"
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::BaseDurabilityCapability._needs_registration"
       ]
     },
     "AbstractCapability._can_wrap_model": {
@@ -3035,7 +3035,7 @@
         "attribute_read"
       ],
       "sites": [
-        "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::BaseDurabilityCapability._validate_runtime_capabilities.needs_registration"
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::BaseDurabilityCapability._needs_registration"
       ]
     },
     "AbstractCapability._can_wrap_toolset": {
@@ -3046,7 +3046,7 @@
         "attribute_read"
       ],
       "sites": [
-        "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::BaseDurabilityCapability._validate_runtime_capabilities.needs_registration"
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::BaseDurabilityCapability._needs_registration"
       ]
     },
     "AbstractCapability._cancellation_error_types": {
@@ -3102,7 +3102,7 @@
         "attribute_read"
       ],
       "sites": [
-        "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::BaseDurabilityCapability._validate_runtime_capabilities.needs_registration"
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::BaseDurabilityCapability._needs_registration"
       ]
     },
     "AbstractCapability._one_per_agent": {
@@ -3405,7 +3405,7 @@
         "attribute_read"
       ],
       "sites": [
-        "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::BaseDurabilityCapability._validate_runtime_capabilities.contributes_executing_toolset"
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::BaseDurabilityCapability._needs_registration"
       ]
     },
     "AbstractCapability.get_wrapper_toolset": {
@@ -3432,7 +3432,7 @@
         "attribute_read"
       ],
       "sites": [
-        "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::BaseDurabilityCapability._validate_runtime_capabilities.needs_registration"
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::BaseDurabilityCapability._needs_registration"
       ]
     },
     "AbstractCapability.has_wrap_run_event_stream": {
@@ -3965,9 +3965,9 @@
       ],
       "sites": [
         "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::BaseDurabilityCapability._find_in",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::BaseDurabilityCapability._needs_registration",
         "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::BaseDurabilityCapability._validate_override_capabilities",
         "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::_holds_durability",
-        "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::_operation_holders",
         "pydantic_ai_slim/pydantic_ai/durable_exec/_utils.py::has_retry_on_model_errors.visit"
       ]
     }
@@ -8648,7 +8648,7 @@
         "attribute_read"
       ],
       "sites": [
-        "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::BaseDurabilityCapability._validate_runtime_capabilities.is_non_executing"
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::BaseDurabilityCapability._needs_registration"
       ]
     },
     "AbstractToolset._explicit_id": {

@@ -11,7 +11,6 @@ from collections.abc import (
     Awaitable,
     Callable,
     Generator,
-    Iterator,
     Mapping,
     Sequence,
 )
@@ -317,15 +316,6 @@ def _same_attributes(values: dict[str, object], registered: dict[str, object], *
     """Whether the values compare equal: a function only to itself, a method to one of the same object and function."""
     names = values.keys() - exclude
     return names == registered.keys() - exclude and all(values[name] == registered[name] for name in names)
-
-
-def _operation_holders(capability: AbstractCapability[AgentDepsT]) -> Iterator[AbstractCapability[AgentDepsT]]:
-    """The leaf capabilities, and the capabilities a leaf wrapper stands in for, that may declare durable operations."""
-    for leaf in leaf_capabilities(capability):
-        yield leaf
-        while isinstance(leaf, WrapperCapability):
-            leaf = leaf.wrapped
-            yield leaf
 
 
 def _toolset_leaves(toolset: AbstractToolset[AgentDepsT]) -> list[AbstractToolset[AgentDepsT]]:
@@ -1187,6 +1177,39 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
             tool_config_key=self.engine_spec.tool_config_key,
         )
 
+    def _needs_registration(self, capability: AbstractCapability[AgentDepsT]) -> bool:
+        """Whether a per-run capability needs durable units registered when the agent is built."""
+        toolset = capability.get_toolset()
+        # Durable operations are only registered at construction, so a wrapper's wrapped capability counts too.
+        holders = leaf_capabilities(capability)
+        for holder in holders[:]:
+            while isinstance(holder, WrapperCapability):
+                holder = holder.wrapped
+                holders.append(holder)
+        # A dynamic toolset is unknown until runtime; other leaves count only if known not to execute tools,
+        # trusting wrapper toolsets to delegate as `_reject_runtime_toolsets` does. A per-run
+        # `get_wrapper_toolset` wraps outside the durable wrapping, units rebuild the workspace from the agent's
+        # own capabilities, and only the model ID crosses into the model request unit.
+        return (
+            callable(toolset)
+            or (
+                toolset is not None
+                and any(
+                    leaf._executes_tools  # pyright: ignore[reportPrivateUsage]
+                    and not (
+                        isinstance(leaf, FunctionToolset) and all_tools_opt_out(leaf, self.engine_spec.tool_config_key)
+                    )
+                    for leaf in _toolset_leaves(toolset)
+                )
+            )
+            or any(collect_capability_operations(holder) for holder in holders)
+            or capability._can_wrap_toolset
+            or capability._has_get_workspace
+            or capability.has_resolve_model_id
+            or capability._can_supply_model
+            or capability._can_wrap_model
+        )
+
     def _validate_runtime_capabilities(
         self, ctx: RunContext[AgentDepsT], capabilities: Sequence[AbstractCapability[AgentDepsT]]
     ) -> None:
@@ -1201,44 +1224,10 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
         ):
             return
 
-        tool_config_key = self.engine_spec.tool_config_key
-
-        def is_non_executing(leaf: AbstractToolset[AgentDepsT]) -> bool:
-            # Only leaves known not to execute tools in the workflow are allowed; like `_reject_runtime_toolsets`,
-            # this trusts wrapper toolsets to delegate to the leaves they wrap.
-            return not leaf._executes_tools or (  # pyright: ignore[reportPrivateUsage]
-                isinstance(leaf, FunctionToolset) and all_tools_opt_out(leaf, tool_config_key)
-            )
-
-        def contributes_executing_toolset(capability: AbstractCapability[AgentDepsT]) -> bool:
-            toolset = capability.get_toolset()
-            if toolset is None:
-                return False
-            if callable(toolset):
-                # A dynamic toolset's contents are not known until runtime.
-                return True
-            return not all(is_non_executing(leaf) for leaf in _toolset_leaves(toolset))
-
-        def needs_registration(capability: AbstractCapability[AgentDepsT]) -> bool:
-            # Durable operations are only registered for capabilities bound at construction, and only the
-            # model ID crosses into the model request unit, so a per-run capability that chooses or wraps the
-            # model there would be bypassed.
-            # A per-run `get_wrapper_toolset` wraps outside this capability's, so `_reject_runtime_toolsets` misses it.
-            return (
-                contributes_executing_toolset(capability)
-                or capability._can_wrap_toolset
-                or any(collect_capability_operations(leaf) for leaf in _operation_holders(capability))
-                # Units rebuild the workspace from the construction-time capabilities, losing a per-run policy.
-                or capability._has_get_workspace
-                or capability.has_resolve_model_id
-                or capability._can_supply_model
-                or capability._can_wrap_model
-            )
-
         unsafe_capabilities = [
             capability
             for capability in capabilities
-            if not capability._safe_at_runtime and needs_registration(capability)
+            if not capability._safe_at_runtime and self._needs_registration(capability)
         ]
         if not unsafe_capabilities:
             return
