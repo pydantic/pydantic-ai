@@ -572,6 +572,14 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         """
         return True
 
+    async def _refuses_output_while_pending(self, ctx: RunContext[AgentDepsT]) -> bool:
+        """Whether an output tool call is refused while `'drain'` work runs or content is queued for the model.
+
+        Asked only when that holds. A durability capability answers `False` for a run its engine recorded before
+        the refusal existed, when the run ended on such an output, so the run replays as recorded.
+        """
+        return True
+
     @property
     def has_wrap_run_event_stream(self) -> bool:
         """Whether this capability (or any sub-capability) overrides wrap_run_event_stream."""

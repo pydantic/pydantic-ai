@@ -29,3 +29,19 @@ TOOL_STATUS_TEXTS: Final = frozenset(
     }
 )
 """Every status message above, to tell them from text a tool returned, in history from any run."""
+
+
+def pending_output_refusal(work: list[str], *, queued: bool, tool_name: str) -> str:
+    """The retry an output tool call gets while work the run waits for is running, or content is queued for the model.
+
+    Names the work, so the model knows what it's waiting for.
+    """
+    pending: list[str] = []
+    if work:
+        pending.append(f'work this run started is still running ({", ".join(work)})')
+    if queued:
+        pending.append('new messages arrived for you')
+    return (
+        f'Output not used as the final result - {" and ".join(pending)}. '
+        f'Call `{tool_name}` again with your final result once you have read what follows.'
+    )

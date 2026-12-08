@@ -48,7 +48,9 @@ InFlightOnEnd: TypeAlias = Literal['drain', 'cancel', 'detach']
 - `'drain'`: for work whose result belongs to this run. The run waits for it: when the run ends with output,
     until content has been queued or all draining work has finished, so the model gets another turn on what
     was queued; when the run pauses with [`DeferredToolRequests`][pydantic_ai.tools.DeferredToolRequests] or a
-    [`PendingModelResponse`][pydantic_ai.output.PendingModelResponse], until all of it has.
+    [`PendingModelResponse`][pydantic_ai.output.PendingModelResponse], until all of it has. While it runs, an
+    output tool call doesn't end the run: it's refused, and the model gives its output again once it has the
+    work's result (see [`end_strategy`](../output.md#parallel-output-tool-calls)).
 - `'cancel'`: for best-effort work that is worthless once the run is over. The run cancels it when it ends.
 - `'detach'`: for work that lives in a resource that outlives the run, like a shell job, a process in a
     workspace that is kept, or a task an application-owned object runs. The run lists it while it lives, but
@@ -71,7 +73,8 @@ InFlightWorkPhase: TypeAlias = Literal['started', 'settled', 'draining', 'draine
 
 - `'started'`: a piece of work was started or registered.
 - `'settled'`: a piece of work finished, failed or was cancelled.
-- `'draining'`: the run is about to end and is waiting for its `'drain'` work.
+- `'draining'`: the run is waiting for its `'drain'` work: as it's about to end, or before the request after an
+    output tool call it refused while that work ran.
 - `'drained'`: the run stopped waiting.
 """
 
@@ -334,7 +337,13 @@ class InFlightRegistry:
         self._starting: set[str] = set()
         """The IDs of work `start()` is adding, which an eager task factory may run before it's added."""
         self._waited: dict[InFlightWork[Any], None] | None = None
-        """While the run waits to end, the draining work it waited for, including work started during the wait."""
+        """While the run waits, the draining work it waited for, including work started during the wait."""
+        self._hold_next_request = False
+        """Whether the step refused an output while work ran and nothing was queued yet.
+
+        The request after it then waits as the run's end does, so the model's next turn brings what arrived rather
+        than another chance at the same refusal.
+        """
 
     def start(
         self,
@@ -585,15 +594,18 @@ class InFlightRegistry:
 
         Runs after every capability hook of the step and before the pending messages are drained, so the drain
         handles content the work queued while the run waited, as it does any content queued when a run ends.
+        The request after an output refused while work ran waits the same way, so the model's next turn brings the
+        work's result instead of the same refusal.
         """
         self._raise_failure()
-        if not isinstance(result, End) or not (waiting := self._draining()):
+        hold, self._hold_next_request = self._hold_next_request, False
+        if not (isinstance(result, End) or hold) or not (waiting := self._draining()):
             return result
         # A pause hands control back to the caller without another model request, so no later step would take
         # a result that arrives after it. Ending with output, the model gets another turn as soon as content has
         # been queued, which work that keeps running after reporting may do. Work that settles without queuing
         # anything only wakes the wait: ending then would cancel the draining work that's still running.
-        pause = isinstance(result.data.output, (DeferredToolRequests, PendingModelResponse))
+        pause = isinstance(result, End) and isinstance(result.data.output, (DeferredToolRequests, PendingModelResponse))
         queue = run_queue(ctx)
         if not pause and queue:
             return result

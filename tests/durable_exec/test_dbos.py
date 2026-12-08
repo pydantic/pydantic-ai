@@ -227,6 +227,7 @@ from .preamble_text import (
     preamble_text_before_output_tool,
     run_and_stream,
 )
+from .queued_output import output_outcomes, queued_output_agent
 from .streamed_deferred_call import run_stream_output, streamed_deferred_call_agent
 
 # `DBOSAgent` is deprecated in favor of `capabilities=[DBOSDurability(...)]`.
@@ -1158,6 +1159,64 @@ async def test_dbos_workflow_that_recorded_a_rejection_before_the_patch_recovers
     assert handled.count('model_response_rejected') == 1
     # Recovery replays the recorded steps, so neither workflow hands the handler anything again.
     assert [event.event_kind for event in _rejection_events] == handled
+
+
+_queued_output_agent = queued_output_agent('queued_output_agent', DBOSDurability())
+
+
+@pytest.mark.parametrize('patch', ['patched', 'recorded before the patch', 'probe interrupted'])
+async def test_dbos_refuses_an_output_with_queued_content_behind_a_patch(
+    allow_model_requests: None, dbos: DBOS, monkeypatch: pytest.MonkeyPatch, patch: str
+) -> None:
+    """Only a workflow with the patch marker refuses an output tool call made while content is queued.
+
+    A workflow recorded before accepted that output, and the end-of-run drain sent the content in another model
+    request: the same steps with a different request, so the gate is what keeps it recovering as it ran. Faking
+    `DBOS.patch_async` stands in for the code before the upgrade, which never called it, and for a probe another
+    step interrupted, which records nothing.
+
+    Not a VCR test: it pins the steps DBOS records; the model is a `FunctionModel`.
+    """
+    workflow_id = str(uuid.uuid4())
+
+    async def before_the_patch(patch_name: str) -> bool:
+        return False
+
+    async def interrupted(patch_name: str) -> bool:
+        raise DBOSPatchNondeterminismError(workflow_id, patch_name, 'another step started during the probe')
+
+    if patch == 'recorded before the patch':
+        monkeypatch.setattr(DBOS, 'patch_async', before_the_patch)
+    elif patch == 'probe interrupted':
+        monkeypatch.setattr(DBOS, 'patch_async', interrupted)
+
+    @DBOS.workflow()
+    async def queued_output_workflow() -> list[str]:
+        return await output_outcomes(_queued_output_agent)
+
+    with SetWorkflowID(workflow_id):
+        outcomes = await queued_output_workflow()
+
+    steps = [step['function_name'] for step in await dbos.list_workflow_steps_async(workflow_id)]
+    if patch == 'patched':
+        assert outcomes == ['retried', 'success']
+        assert steps == snapshot(
+            [
+                'queued_output_agent__model.request',
+                'DBOS.patch-pydantic_ai:refuse_output_while_pending',
+                'queued_output_agent__model.request',
+            ]
+        )
+    else:
+        assert outcomes == ['success', 'success']
+        assert steps == snapshot(['queued_output_agent__model.request', 'queued_output_agent__model.request'])
+
+
+async def test_dbos_refuses_an_output_with_queued_content_outside_a_workflow(
+    allow_model_requests: None, dbos: DBOS
+) -> None:
+    """Outside a workflow nothing was recorded, so the output is refused without a patch probe."""
+    assert await output_outcomes(_queued_output_agent) == ['retried', 'success']
 
 
 _streamed_deferred_call_agent = streamed_deferred_call_agent('streamed_deferred_call_agent', DBOSDurability())

@@ -253,6 +253,12 @@ Under `'graceful'` and `'exhaustive'`, a structured output (`NativeOutput`/`Prom
 image) returned alongside function tool calls does *not* end the run early: the function tools run and
 the run continues, so their results can inform the model's eventual output. Only `'early'` skips them.
 
+Under every strategy, an output tool result doesn't end the run while `'drain'` work in
+[`ctx.in_flight`][pydantic_ai.tools.RunContext.in_flight] runs or content is queued for the model: it's refused,
+and the model gives its output again once it has that work's result or content. Under `'graceful'` and
+`'exhaustive'` that includes work a function tool in the same response started. See
+[Output while work or messages are pending](../output.md#output-while-work-is-pending).
+
 The default changed from `'early'` to `'graceful'` in v2. Set `end_strategy='early'` to keep the v1
 behavior where the run ends the instant an output tool succeeds.
 """

@@ -521,6 +521,24 @@ A [deferred tool](deferred-tools.md) call in a response that ends on a final res
 
 Under the `'graceful'` and `'exhaustive'` [end strategies](#parallel-output-tool-calls), function tools requested alongside an output tool still run. If one of them raises [`ModelRetry`][pydantic_ai.exceptions.ModelRetry] (or its arguments fail validation) in the same response as a successful output tool, the output result is **not** used as the final result. Instead, the retry is sent back to the model so it can correct the problem, since the output may have been based on the failed tool call. This does not apply under `'early'`, where function tools don't run once an output succeeds, nor when [streaming](#parallel-output-tool-calls), where the first matching output is committed immediately.
 
+##### Output while work or messages are pending {#output-while-work-is-pending}
+
+An output tool call doesn't end the run while the run is still waiting for something:
+
+- [`'drain'` work](capabilities/custom.md#in-flight-work) is running, such as a background tool or a delegated sub-agent task;
+- or content [enqueued](message-history.md#injecting-messages-mid-run) for the model hasn't reached it yet.
+
+The output was produced without that work's result or that content, so, like an output beside a retried tool above, it isn't used.
+
+- This applies under every end strategy. Under `'graceful'` and `'exhaustive'`, work that a function tool in the same response starts counts. Under `'early'` those tools don't run, so only work or content from earlier steps does.
+- The model gets a retry for the call, with [`cause='unavailable_tool'`][pydantic_ai.messages.ToolRetryCause], naming what's pending. It doesn't use up the output tool's retries.
+- Queued content goes into the next model request, whatever its priority.
+- With only work pending, the next request waits until the work queues its result or finishes. The model gets that result before it gives its output again, rather than another turn in which nothing has changed.
+
+A plain text output already works this way: a model that ends its turn with text while `'drain'` work runs gets another turn once the work's result is queued. [`run_stream()`][pydantic_ai.agent.AbstractAgent.run_stream] checks before it commits a streamed output tool call, so it refuses one the same way.
+
+To let an output win over a piece of work, start that work with `on_end='cancel'` (cancelled when the run ends), or register it with `on_end='detach'` (left running).
+
 ##### Controlling output tool parallelism
 
 Like function tools, [output tools](#tool-output) run concurrently. Under the `'exhaustive'` [end strategy](#parallel-output-tool-calls), where multiple output tools can run in parallel, you can make an output tool a barrier with [`ToolOutput(sequential=True)`][pydantic_ai.output.ToolOutput] — useful when you want all of a response's function tools to finish before the output tool runs. This is the output-tool counterpart of the `sequential=True` flag for function tools; see [Parallel tool calls & concurrency](tools-advanced.md#parallel-tool-calls-concurrency) for how the barrier behaves and how to run an entire run's tools serially.
