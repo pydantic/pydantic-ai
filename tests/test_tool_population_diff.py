@@ -20,6 +20,8 @@ from pydantic_ai.messages import (
     ModelMessage,
     ModelRequest,
     ModelResponse,
+    NativeToolSearchCallPart,
+    NativeToolSearchReturnPart,
     SystemPromptPart,
     TextPart,
     ToolAvailabilityDeltaPart,
@@ -46,7 +48,7 @@ with try_import() as imports_successful:
     from openai.types.responses import ResponseFunctionToolCall, ResponseOutputMessage, ResponseOutputText
 
     from pydantic_ai.mcp import MCPToolset
-    from pydantic_ai.models.anthropic import AnthropicModel
+    from pydantic_ai.models.anthropic import AnthropicModel, AnthropicModelSettings
     from pydantic_ai.models.openai import OpenAIResponsesModel
     from pydantic_ai.providers.anthropic import AnthropicProvider
     from pydantic_ai.providers.openai import OpenAIProvider
@@ -1216,3 +1218,44 @@ async def test_newcomer_left_out_for_its_native_tool_is_not_announced(
         for part in message.parts
         if isinstance(part, SystemPromptPart)
     ] == announced
+
+
+async def test_anthropic_search_hit_on_a_loaded_tool_leaves_it_in_the_cached_tools_section(allow_model_requests: None):
+    """A native tool search can name a tool that was never deferred; the next run keeps declaring it as before.
+
+    Only a tool an earlier delta named is a newcomer at a run's first request. Treating a search hit the same way
+    would move a plainly declared tool to the deferred tail, and the tools cache breakpoint with it.
+    """
+    client = MockAnthropic.create_mock(
+        [completion_message([BetaTextBlock(text='again', type='text')], BetaUsage(input_tokens=1, output_tokens=1))]
+    )
+    model = AnthropicModel('claude-opus-5-5', provider=AnthropicProvider(anthropic_client=client))
+    agent = Agent(model, model_settings=AnthropicModelSettings(anthropic_cache_tool_definitions=True))
+    agent.tool_plain(name='first')(lambda: 'first ran')
+    agent.tool_plain(name='rare', defer_loading=True)(lambda: 'rare ran')
+    agent.tool_plain(name='last')(lambda: 'last ran')
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('go')]),
+        ModelResponse(
+            parts=[
+                NativeToolSearchCallPart(args={'queries': ['q']}, tool_call_id='s1', provider_name='anthropic'),
+                NativeToolSearchReturnPart(
+                    content={'discovered_tools': [{'name': 'last'}, {'name': 'rare'}]},
+                    tool_call_id='s1',
+                    provider_name='anthropic',
+                ),
+                TextPart('found them'),
+            ],
+            provider_name='anthropic',
+        ),
+    ]
+
+    await agent.run('once more', message_history=history)
+
+    (request,) = get_mock_chat_completion_kwargs(client)
+    assert [
+        (tool.get('name', tool.get('type')), bool(tool.get('defer_loading')), 'cache_control' in tool)
+        for tool in request['tools']
+    ] == snapshot(
+        [('first', False, False), ('last', False, True), ('rare', True, False), ('tool_search_tool_bm25', False, False)]
+    )

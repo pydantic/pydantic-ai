@@ -6829,10 +6829,18 @@ def _record_tool_population_changes(
     without a delta.
     """
     immediate = [tool.name for tool in parameters.function_tools if not tool.defer_loading]
-    discovered = parse_discovered_tools(messages)
     established = ctx.deps.established_tool_names
     if established is None:
-        established = ctx.deps.established_tool_names = {name for name in immediate if name not in discovered}
+        # Only a delta makes a newcomer: a tool search hit can also name a tool that was never deferred.
+        announced_before = {
+            name
+            for message in _messages.post_compaction_window(messages)
+            if isinstance(message, _messages.ModelRequest)
+            for part in message.parts
+            if isinstance(part, _messages.ToolAvailabilityDeltaPart)
+            for name in part.tools_added
+        }
+        established = ctx.deps.established_tool_names = {name for name in immediate if name not in announced_before}
     if established.isdisjoint(immediate) and not parameters.output_tools and not parameters.native_tools:
         # Nothing plainly visible is declared — none yet, or every established tool has since left — so
         # there is no `tools` section to protect, and a request whose only tools are deferred is one
@@ -6842,6 +6850,7 @@ def _record_tool_population_changes(
     if not introduced:
         return parameters
 
+    discovered = parse_discovered_tools(messages)
     announced = [name for name in introduced if name not in discovered]
     if announced and requests:
         _record_tool_availability_delta(ctx, announced, messages, requests)
