@@ -537,6 +537,35 @@ async def test_every_on_deactivate_callback_of_one_hooks_runs_when_one_fails() -
     assert log == ['first', 'second']
 
 
+async def test_several_failing_on_deactivate_callbacks_of_one_hooks_are_raised_together() -> None:
+    hooks = Hooks[Any]()
+
+    @hooks.on.deactivate
+    def first(ctx: RunContext[Any]) -> None:
+        raise RuntimeError('first failed')
+
+    @hooks.on.deactivate
+    def second(ctx: RunContext[Any]) -> None:
+        raise RuntimeError('second failed')
+
+    with pytest.raises(ExceptionGroup) as exc_info:
+        await Agent(FunctionModel(_answers([])), capabilities=[hooks]).run('hi')
+
+    assert sorted(str(error) for error in exc_info.value.exceptions) == ['first failed', 'second failed']
+
+
+async def test_a_load_that_fails_and_cannot_deactivate_what_it_activated_reports_both_failures() -> None:
+    log: list[str] = []
+    capability = _recorder('billing', log, deferred=True, fail_relisting=True, fail_deactivate=True)
+    agent = Agent(FunctionModel(_loads(log, 'billing')), capabilities=[capability])
+
+    result = await agent.run('hi')
+
+    assert "Couldn't load capability 'billing'" in str(result.output)
+    assert 'billing: deactivate' in log
+    assert log.count('billing: toolset exit') == 1
+
+
 async def test_wrappers_and_hooks_receive_the_pair() -> None:
     log: list[str] = []
     hooks = Hooks[Any]()
