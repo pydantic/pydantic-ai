@@ -1618,11 +1618,19 @@ class PlaywrightBrowserSession:
         if reason is None:
             await cdp.send('Fetch.continueRequest', {'requestId': request_id})
             return
-        # A default-context URL can belong to a tab the agent does not see, so only its origin is recorded.
-        recorded = _url_origin(url) if self._cdp_context == 'default' else url
-        self.record(BrowserEvent(kind='request_blocked', level='warning', message=reason, url=recorded))
+        self._record_refusal(str(event['frameId']), url, reason)
         # `Failed` reads as `_ABORTED_FAILURE`, so the refusal is not recorded a second time.
         await cdp.send('Fetch.failRequest', {'requestId': request_id, 'errorReason': 'Failed'})
+
+    def _record_refusal(self, frame_id: str, url: str, reason: str) -> None:
+        """Record a refused paused request, with less detail in the default context."""
+        if self._cdp_context == 'default':
+            # The URL can belong to a tab the agent does not see, so only its origin is recorded,
+            # and the reason, which can quote the URL, is kept only for the session's own tabs.
+            url = _url_origin(url)
+            if frame_id not in self._frame_ids:
+                reason = 'refused by the egress policy'
+        self.record(BrowserEvent(kind='request_blocked', level='warning', message=reason, url=url))
 
     async def _continue_response(self, cdp: _CDPSession, event: dict[str, object]) -> None:
         """Pass a document on without the response header that asks Chromium to load other URLs itself."""

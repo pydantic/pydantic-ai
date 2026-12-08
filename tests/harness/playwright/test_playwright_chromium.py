@@ -87,7 +87,7 @@ def server() -> Iterator[_Server]:
             state.requests.append(f'{self.command} {url.path}')
             if url.path == '/forward':
                 self.send_response(int(query['status']))
-                self.send_header('Location', query['to'])
+                self.send_header('Location', f'http://127.0.0.1:{state.port}/refused')
                 self.end_headers()
                 return
             self.send_response(200)
@@ -150,8 +150,7 @@ async def _browser(
 def _urls(server: _Server, status: int) -> tuple[str, str]:
     """The permitted origin, and a URL on it that forwards to the refused address."""
     origin = f'http://origin.test:{server.port}'
-    to = quote(f'http://127.0.0.1:{server.port}/refused', safe='')
-    return origin, f'{origin}/forward?status={status}&to={to}'
+    return origin, f'{origin}/forward?status={status}'
 
 
 @pytest.mark.parametrize('status', [301, 302, 307, 308])
@@ -364,8 +363,7 @@ async def test_another_context_is_left_alone_while_the_session_starts(server: _S
 
 @pytest.mark.parametrize('cdp_context', ['new', 'default'])
 async def test_a_frame_inside_an_embedded_frame_is_checked(cdp_context: CdpContextMode, server: _Server) -> None:
-    to = quote(f'http://127.0.0.1:{server.port}/refused', safe='')
-    inner = f"<body><script>fetch('/forward?status=307&to={to}')</script>"
+    inner = "<body><script>fetch('/forward?status=307')</script>"
     add = f"const f = document.createElement('iframe'); f.src = '/inner?body={quote(inner, safe='')}';"
     middle = f'<body><script>{add} document.body.append(f)</script>'
     other = f'http://other.test:{server.port}/middle?body={quote(middle, safe="")}'

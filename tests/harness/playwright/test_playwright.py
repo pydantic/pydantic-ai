@@ -5981,6 +5981,27 @@ class TestBrowserWideRequestCheck:
 
         assert [event.url for event in session.events if event.kind == 'request_blocked'] == ['http://127.0.0.1']
 
+    @pytest.mark.parametrize(
+        ('frame_id', 'message'),
+        [('frame', 'no http://127.0.0.1/private'), ('unknown', 'refused by the egress policy')],
+        ids=['own', 'other'],
+    )
+    async def test_the_default_context_keeps_the_reason_for_its_own_tabs(
+        self, frame_id: str, message: str, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        async def refusing(session: PlaywrightBrowserSession, request: EgressRequest) -> str:
+            return f'no {request.url}'
+
+        async with _cdp_browser(monkeypatch, cdp_url='http://cdp.example', cdp_context='default') as (session, browser):
+            # Patched once attached, so the inherited tab is admitted under the real policy.
+            monkeypatch.setattr(PlaywrightBrowserSession, 'decide', refusing)
+            browser.cdp.targets = [{'targetId': frame_id, 'type': 'page', 'browserContextId': 'context'}]
+            await browser.cdp.emit(
+                'Fetch.requestPaused', _paused('http://127.0.0.1/private', frame_id=frame_id, resource_type='Document')
+            )
+
+        assert [e.message for e in session.events if e.kind == 'request_blocked'] == [message]
+
     async def test_another_contexts_response_is_passed_on(self, monkeypatch: pytest.MonkeyPatch) -> None:
         async with _cdp_browser(monkeypatch, cdp_url='http://cdp.example') as (_, browser):
             response = {'responseStatusCode': 200, 'responseHeaders': [{'name': 'Speculation-Rules', 'value': '"/r"'}]}
