@@ -411,7 +411,7 @@ async def test_multi_turn_external_registry_wakes_between_turns() -> None:
                 )
             return ModelResponse(parts=[TextPart('Scheduled check.')])
 
-        timer_work: list[InFlightWork] = []
+        timer_work: list[InFlightWork[None]] = []
 
         async def capture_work(ctx: RunContext[None], *, result: AgentRunResult[str]) -> AgentRunResult[str]:
             timer_work.extend(ctx.in_flight.live(kind='timer'))
