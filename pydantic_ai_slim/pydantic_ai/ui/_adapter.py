@@ -79,6 +79,7 @@ from pydantic_ai.run import AgentRunResult, AgentRunResultEvent
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import AgentDepsT, RunContext, ToolDefinition
 from pydantic_ai.toolsets import AbstractToolset
+from pydantic_ai.toolsets._deferred_capability_loader import LOAD_CAPABILITY_TOOL_NAME
 from pydantic_ai.usage import RunUsage, UsageLimits
 from pydantic_ai.workspaces import WorkspaceBackend, WorkspaceRef
 
@@ -635,7 +636,9 @@ def _take_new_turn(
     the client doesn't own the history they would cut off. See `_drop_compaction_parts`. Nor are
     `CapabilityLoadDeltaPart`s: the stored history has the loads the server recorded, and a client-supplied one would
     load a capability no part of the run loaded, as a client-made `load_capability` exchange would if it weren't
-    dropped with the response it's in.
+    dropped with the response it's in. For the same reason, a result for a pending `load_capability` call is dropped
+    with a warning: only the server's loader completes a load, after its checks, such as the user's approval for a
+    capability with `defer_loading='require-approval'`. The call stays pending, so the run executes or pauses it again.
 
     `waiting_on` is the stored conversation's deferred tool requests, when a conversation store says what
     each pending call is waiting for: a tool result is then kept only for a call waiting on one, not for a
@@ -660,7 +663,9 @@ def _take_new_turn(
 
     calls = {call.tool_call_id: call for call in pending_tool_calls(history)}
     pending = set(calls)
-    answerable = _waiting_for_results(pending, waiting_on)
+    answerable = _waiting_for_results(pending, waiting_on) - {
+        tool_call_id for tool_call_id, call in calls.items() if call.tool_name == LOAD_CAPABILITY_TOOL_NAME
+    }
     kept: list[ModelMessage] = []
     dropped = 0
     for message in new_turn:
