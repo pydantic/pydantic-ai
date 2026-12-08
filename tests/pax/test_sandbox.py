@@ -3382,16 +3382,31 @@ async def test_resuming_saves_the_trust_the_history_recorded_before_a_rewind_can
     assert await _trusted_run(checkout, older_session.messages[:started], database) == ['none']
 
 
-async def test_a_failing_trust_database_holds_the_sandbox_to_no_trust(
-    checkout: Path, provider: FakeProvider, tmp_path: Path
+@pytest.mark.parametrize('trusted', [False, True])
+async def test_a_sandbox_run_stops_when_its_trust_cannot_be_read_or_saved(
+    checkout: Path, provider: FakeProvider, tmp_path: Path, trusted: bool
 ) -> None:
-    """A `sessions.db` that can't be read fails closed, and neither the plugin load nor the turn fails."""
-    (tmp_path / 'sessions.db').mkdir()
-    loaded = load(checkout)
-    loaded.host.conversation = transcript = Transcript()
-    await plugin_of(loaded).command(['fake'])
+    """A failing `sessions.db` stops the run before the model, but not the plugin load or the session start."""
 
-    assert await _trusted_run(checkout, transcript.messages, tmp_path / 'settings.db') == ['none']
+    async def respond(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        raise AssertionError('the model must not run')  # pragma: no cover
+        yield  # pragma: no cover
+
+    (tmp_path / 'sessions.db').mkdir()
+    loaded = load(checkout, database=tmp_path / 'settings.db')
+    session = Session(
+        Agent(FunctionModel(stream_function=respond), deps_type=type(None)),
+        deps=None,
+        plugins=loaded.capabilities,
+        workspace=checkout,
+    )
+    session.trust = WorkspaceTrust(scope=trust_scope(checkout), trusted=trusted)
+    loaded.host.conversation = session
+    await plugin_of(loaded).command(['fake'])
+    await plugin_of(loaded).on_session_start(SessionStart(agent=session.agent))
+
+    with pytest.raises(UserError, match="Could not read or save this sandbox's trust"):
+        await session.prompt('go')
 
 
 @pytest.mark.parametrize('existing', [False, True])

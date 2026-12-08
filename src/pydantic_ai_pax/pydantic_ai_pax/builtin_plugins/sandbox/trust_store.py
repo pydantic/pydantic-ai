@@ -5,13 +5,13 @@ Rewinding past the run that recorded a trust can't remove it there, and it only 
 
 from __future__ import annotations
 
-import logging
 import sqlite3
 from contextlib import closing
 from pathlib import Path
 
 from anyio.to_thread import run_sync
 
+from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import Authority
 from pydantic_ai.workspaces import WorkspaceRef
 from pydantic_ai_harness.step_persistence._helpers import ensure_private_file
@@ -19,14 +19,13 @@ from pydantic_ai_harness.step_persistence._helpers import ensure_private_file
 TRUST_ORDER: tuple[Authority, ...] = ('none', 'user', 'operator')
 """The authority levels, least trusted first."""
 
-logger = logging.getLogger(__name__)
-
 
 class SandboxTrustStore:
     """Each sandbox's saved trust, read and lowered one sandbox at a time, off the event loop.
 
     The file and table are only made by the first lowering. A database that fails, as when locked by another Pax
-    process past the timeout, read-only or corrupt, is logged and reads as `'none'`, so trust fails closed.
+    process past the timeout, read-only or corrupt, raises `UserError`: the run it is for stops, as its trust can't be
+    known or kept where a rewind can't remove it.
     """
 
     def __init__(self, database: Path) -> None:
@@ -61,9 +60,6 @@ class SandboxTrustStore:
                 row: tuple[int] | None = connection.execute(
                     'SELECT level FROM pax_sandbox_trust WHERE provider = ? AND id = ?', (ref.provider, ref.id)
                 ).fetchone()
-        except (OSError, sqlite3.Error):
-            logger.warning(
-                'Could not read the saved sandbox trust in %s; holding it to none', self.database, exc_info=True
-            )
-            return 'none'
+        except (OSError, sqlite3.Error) as exc:
+            raise UserError(f"Could not read or save this sandbox's trust in {self.database}: {exc}") from exc
         return 'operator' if row is None else TRUST_ORDER[row[0]]

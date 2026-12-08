@@ -521,7 +521,11 @@ class SandboxPlugin(Plugin[SandboxSettings]):
         """Save the trust the history recorded for the conversation's sandbox, before anything can rewind past it."""
         messages = self.host.conversation.messages
         if (ref := history_sandbox(messages)) is not None:
-            await self.sync_trust(ref, *_recorded_authority(messages))
+            try:
+                await self.sync_trust(ref, *_recorded_authority(messages))
+            except UserError:
+                # The history still holds it; the next run saves it before it starts, or stops.
+                logger.warning('Could not save the sandbox trust the history recorded', exc_info=True)
 
     async def sync_trust(self, ref: WorkspaceRef, *levels: Authority) -> None:
         """Lower the saved trust of the sandbox `ref` names to `levels`, and hold the sandbox to what is saved."""
