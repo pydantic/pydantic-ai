@@ -1444,7 +1444,7 @@ class TestSafeDownload:
     async def test_unbounded_download_leaves_content_encoding_to_httpx2(
         self, serve_requests: Callable[[RequestHandler], None], coding: str, encoded: bytes
     ) -> None:
-        """Without `max_bytes`, codings other than a single gzip are httpx2's to decode.
+        """With `max_bytes=None` (the unbounded opt-in), codings other than a single gzip are httpx2's to decode.
 
         httpx2 decodes what it supports on this install and passes the rest through, so the
         download matches what httpx2 makes of the same response on its own.
@@ -1485,7 +1485,7 @@ class TestSafeDownload:
     async def test_unbounded_download_sends_the_client_default_accept_encoding(
         self, serve_requests: Callable[[RequestHandler], None]
     ) -> None:
-        """Without `max_bytes`, the client's default `Accept-Encoding` goes out unchanged."""
+        """With `max_bytes=None`, the client's default `Accept-Encoding` goes out unchanged."""
         seen: list[str] = []
 
         def handle_request(request: httpx2.Request) -> httpx2.Response:
