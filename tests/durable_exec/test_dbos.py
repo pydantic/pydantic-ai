@@ -1218,6 +1218,10 @@ async def test_dbos_agent_event_stream_handler_property_outside_workflow(dbos: D
     assert dbos_agent.event_stream_handler is runtime_event_stream_handler
 
 
+@pytest.mark.subprocess(
+    reason="starts `tests.mcp_server` over stdio unless an earlier test left `complex_agent`'s server running",
+    conditional=True,
+)
 async def test_mcp_tools_not_cached_when_disabled(allow_model_requests: None, dbos: DBOS) -> None:
     """Verify that wrapper-level caching is skipped when cache_tools=False.
 
@@ -1255,6 +1259,10 @@ async def test_mcp_tools_not_cached_when_disabled(allow_model_requests: None, db
 
 
 # Test sequential tool call works
+@pytest.mark.subprocess(
+    reason="starts `tests.mcp_server` over stdio unless an earlier test left `complex_agent`'s server running",
+    conditional=True,
+)
 async def test_complex_agent_run_sequential_tool(allow_model_requests: None, dbos: DBOS) -> None:
     # Set a workflow ID for testing list steps
     wfid = str(uuid.uuid4())
@@ -1295,6 +1303,10 @@ async def test_complex_agent_run_sequential_tool(allow_model_requests: None, dbo
     )
 
 
+@pytest.mark.subprocess(
+    reason="starts `tests.mcp_server` over stdio unless an earlier test left `complex_agent`'s server running",
+    conditional=True,
+)
 async def test_multiple_agents(allow_model_requests: None, dbos: DBOS):
     """Test that multiple agents can run in a DBOS workflow."""
     # This is just a smoke test to ensure that multiple agents can run in a DBOS workflow.
@@ -2677,7 +2689,11 @@ def return_mcp_instructions(messages: list[ModelMessage], agent_info: AgentInfo)
 
 
 _uninit_instructions_toolset = dbosify_mcp_toolset(
-    MCPToolset(StdioTransport(command='python', args=['-m', 'tests.mcp_server']), include_instructions=True),
+    MCPToolset(
+        StdioTransport(command='python', args=['-m', 'tests.mcp_server']),
+        include_instructions=True,
+        init_timeout=READINESS_WAIT_TIMEOUT,
+    ),
     step_name_prefix='coverage_test',
     step_config={},
 )
@@ -2708,6 +2724,7 @@ async def test_dbos_mcp_toolset_get_instructions_uses_step_when_server_warm(dbos
         StdioTransport(command='python', args=['-m', 'tests.mcp_server']),
         include_instructions=True,
         id='warm_instructions_test',
+        init_timeout=READINESS_WAIT_TIMEOUT,
     )
     wrapper = dbosify_mcp_toolset(inner, step_name_prefix='warm_instructions_test', step_config={})
     run_context = RunContext(deps=0, model=TestModel(), usage=RunUsage())
@@ -2742,6 +2759,7 @@ mcptoolset_instructions_agent = Agent(
             StdioTransport(command='python', args=['-m', 'tests.mcp_server']),
             include_instructions=True,
             id='mcp',
+            init_timeout=READINESS_WAIT_TIMEOUT,
         )
     ],
 )
@@ -3925,7 +3943,11 @@ async def test_dbos_mcp_step_rejects_enqueue_in_workflow(dbos: DBOS, monkeypatch
     Unlike the `DBOSDurability` capability's steps, the wrapper's step result doesn't carry what the
     call enqueues, so the message would be dropped on recovery.
     """
-    mcp_toolset = MCPToolset(StdioTransport(command='python', args=['-m', 'tests.mcp_server']), id='enqueue_mcp')
+    mcp_toolset = MCPToolset(
+        StdioTransport(command='python', args=['-m', 'tests.mcp_server']),
+        id='enqueue_mcp',
+        init_timeout=READINESS_WAIT_TIMEOUT,
+    )
 
     async def enqueue_call_tool(
         tool_name: str, tool_args: dict[str, Any], ctx: RunContext[None], tool: ToolsetTool[None]
@@ -6274,6 +6296,7 @@ async def test_dbos_durability_mcp_operations_run_in_steps(dbos: DBOS) -> None:
                 StdioTransport(command='python', args=['-m', 'tests.mcp_server']),
                 include_instructions=True,
                 id='mcp',
+                init_timeout=READINESS_WAIT_TIMEOUT,
             ),
         ],
         capabilities=[DBOSDurability()],
@@ -6555,7 +6578,11 @@ async def test_dbos_durability_ignores_per_tool_metadata(dbos: DBOS, metadata: d
 @pytest.mark.subprocess(reason='connects to `tests.mcp_server` over stdio')
 async def test_dbos_durability_mcp_tool_metadata_false_is_rejected(dbos: DBOS, monkeypatch: pytest.MonkeyPatch) -> None:
     """MCP tools perform I/O and cannot opt out of their durable DBOS step."""
-    mcp_toolset = MCPToolset(StdioTransport(command='python', args=['-m', 'tests.mcp_server']), id='dbos_mcp_opt_out')
+    mcp_toolset = MCPToolset(
+        StdioTransport(command='python', args=['-m', 'tests.mcp_server']),
+        id='dbos_mcp_opt_out',
+        init_timeout=READINESS_WAIT_TIMEOUT,
+    )
     tool = ToolsetTool(
         toolset=mcp_toolset,
         tool_def=ToolDefinition(name='inline', metadata={'dbos': False}),
@@ -6624,6 +6651,7 @@ async def test_dbos_durability_dynamic_capability_mcp_runs_in_steps(dbos: DBOS) 
                 MCPToolset(
                     StdioTransport(command='python', args=['-m', 'tests.mcp_server']),
                     id='dynamic_mcp',
+                    init_timeout=READINESS_WAIT_TIMEOUT,
                 )
             ]
         )
