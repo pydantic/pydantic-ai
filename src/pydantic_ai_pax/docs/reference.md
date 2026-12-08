@@ -1423,7 +1423,7 @@ for that.
 
 `run.request_limit` caps the model requests of one prompt, its delegated tasks'
 included. The last request the limit allows asks the model to answer with what it
-has, tools unavailable ([Wrap Up At Limits](../../../docs/harness/wrap-up-at-limits.md)),
+has, with the provider asked not to call function tools ([Wrap Up At Limits](../../../docs/harness/wrap-up-at-limits.md)),
 so the turn ends on that answer instead of a request-limit error. An `--agent` of your
 own gets the same, since Pax runs it under the same limit. Pax does not add
 [Report Remaining Budget](../../../docs/harness/report-remaining-budget.md), which would

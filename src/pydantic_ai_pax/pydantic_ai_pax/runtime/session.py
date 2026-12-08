@@ -177,6 +177,23 @@ def local_workspace_provider() -> str:
     return 'local' if supports_local_workspace() else 'windows'
 
 
+def _has_capability_id(configured: Sequence[AgentCapability[DepsT]], capability_id: str) -> bool:
+    """Whether any capability in `configured` already registers `capability_id`."""
+    found = False
+
+    def visit(capability: AbstractCapability[DepsT]) -> None:
+        nonlocal found
+        if capability.id == capability_id:
+            found = True
+
+    for item in configured:
+        if isinstance(item, AbstractCapability):
+            cast('AbstractCapability[DepsT]', item).apply(visit)
+            if found:
+                return True
+    return False
+
+
 def _supplies_workspace(
     plugins: Sequence[AgentCapability[DepsT]],
     *,
@@ -1491,8 +1508,12 @@ class Session(Generic[DepsT, OutputT]):
             # A conversation resumed from another directory: work in this session's.
             workspace = 'new'
         if self.usage_limits is not None:
-            # Last, after compaction, so the wrap-up sees what a summary spent before the request.
-            capabilities.append(WrapUpAtLimits[DepsT]())
+            wrap_up = WrapUpAtLimits[DepsT]()
+            if wrap_up.id is None or not _has_capability_id(
+                [*(agent_capabilities(self.agent) or ()), *capabilities], wrap_up.id
+            ):
+                # Last, after compaction, so the wrap-up sees what a summary spent before the request.
+                capabilities.append(wrap_up)
         return run_model, capabilities, workspace
 
     async def prompt(self, text: str | None, *, images: Sequence[BinaryContent] = ()) -> AgentRunResult[OutputT]:

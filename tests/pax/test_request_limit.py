@@ -11,7 +11,7 @@ from pydantic_ai.exceptions import UsageLimitExceeded
 from pydantic_ai.messages import ModelMessage, ModelRequest, ToolReturnPart, UserPromptPart
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.usage import UsageLimits
-from pydantic_ai_harness.wrap_up_at_limits import DEFAULT_WRAP_UP_PROMPT, wrapped_up_by
+from pydantic_ai_harness.wrap_up_at_limits import DEFAULT_WRAP_UP_PROMPT, WrapUpAtLimits, wrapped_up_by
 from pydantic_ai_pax.app import create_stock_agent
 from pydantic_ai_pax.cli import headless
 from pydantic_ai_pax.config import Settings
@@ -138,3 +138,39 @@ async def test_no_usage_limits_add_nothing() -> None:
         await Session(_busy_agent(sent), deps=None).prompt('look around')
     assert len(sent) == UsageLimits().request_limit
     assert all(request.notes == [] and request.tool_choice is None for request in sent)
+
+
+async def test_session_keeps_configured_wrap_up_at_limits() -> None:
+    """An agent or plugin with its own `WrapUpAtLimits` keeps its configuration under `usage_limits`."""
+    agent_sent: list[Sent] = []
+    agent = Agent(
+        _busy_model(agent_sent, 'look'),
+        deps_type=type(None),
+        capabilities=[WrapUpAtLimits[None](prompt='Custom wrap up.')],
+    )
+
+    @agent.tool_plain
+    def look(path: str) -> str:
+        return f'more to look at in {path}'
+
+    result = await Session(agent, deps=None, usage_limits=UsageLimits(request_limit=2)).prompt('look around')
+    assert result.output == 'what I found so far'
+    assert wrapped_up_by(result.new_messages()) == 'request_limit'
+    assert [(request.notes, request.tool_choice) for request in agent_sent] == [
+        ([], None),
+        (['Custom wrap up.'], 'none'),
+    ]
+
+    plugin_sent: list[Sent] = []
+    result = await Session(
+        _busy_agent(plugin_sent),
+        deps=None,
+        plugins=[WrapUpAtLimits[None](prompt='Plugin wrap up.')],
+        usage_limits=UsageLimits(request_limit=2),
+    ).prompt('look around')
+    assert result.output == 'what I found so far'
+    assert wrapped_up_by(result.new_messages()) == 'request_limit'
+    assert [(request.notes, request.tool_choice) for request in plugin_sent] == [
+        ([], None),
+        (['Plugin wrap up.'], 'none'),
+    ]
