@@ -338,7 +338,7 @@ async def test_a_load_after_plugin_loading_is_disabled_is_refused(tmp_path: Path
     assert loaded is not None
     [loading] = loaded.capabilities
     await loader.disable('plugin_loading')
-    with pytest.raises(ValueError, match='Plugin loading is off'):
+    with pytest.raises(ValueError, match='asked for this load was unloaded'):
         await loader.reload_here('greeter', by=loading)
     await loader.close('exit')
 
