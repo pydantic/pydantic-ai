@@ -231,6 +231,14 @@ async def test_fishaudio_agents_error_preflight_and_session(
 ) -> None:
     """Default `fishaudio_agents_tool_sync='error'` matches the real server-normalized stored tool schema and creates a session."""
     calls = _capture_methods(request_capture)
+    tool_responses: dict[str, dict[str, Any]] = {}
+
+    async def _capture_tool_response(response: httpx2.Response) -> None:
+        if response.request.url.path.startswith('/v1/agent/tools/'):
+            await response.aread()
+            tool_responses[response.request.url.path] = response.json()
+
+    request_capture.client.event_hooks['response'].append(_capture_tool_response)
     provider = FishAudioProvider(api_key=fishaudio_api_key, http_client=request_capture.client)
     model = FishAudioAgentsRealtimeModel(
         AGENT_ID,
@@ -260,6 +268,25 @@ async def test_fishaudio_agents_error_preflight_and_session(
             ('GET', '/v1/agent/tools/6be6a78c8dba42d0aef3f45047534ce1'),
             ('POST', '/v1/agent/sessions'),
         ]
+    )
+    stored_tool = tool_responses['/v1/agent/tools/6be6a78c8dba42d0aef3f45047534ce1']
+    assert {
+        key: stored_tool[key]
+        for key in ('name', 'description', 'tool_type', 'parameters', 'parameter_mode', 'expects_response')
+    } == snapshot(
+        {
+            'name': 'get_weather',
+            'description': 'Look up the current weather for a city.',
+            'tool_type': 'client',
+            'parameters': {
+                'additionalProperties': False,
+                'properties': {'city': {'type': 'string'}},
+                'required': ['city'],
+                'type': 'object',
+            },
+            'parameter_mode': 'strict',
+            'expects_response': True,
+        }
     )
     assert request_capture.body('/v1/agent/sessions') == snapshot(
         {
@@ -473,10 +500,8 @@ async def test_fishaudio_agents_live_webrtc_session(
     final_transcript = ' '.join(p.transcript or '' for p in responses[-1].parts if isinstance(p, SpeechPart)).lower()
     assert 'done' in final_transcript
 
-
-async def test_fishaudio_agents_live_webrtc_cassette_conformance() -> None:
-    """Replay the recorded LiveKit WebRTC cassette through `FishAudioAgentsRealtimeConnection` and `LifecycleChecker`."""
-    cassette_path = LIVEKIT_CASSETTES_DIR / 'test_fishaudio_agents_live_webrtc_session.yaml'
+    # Replay the recording's inbound frames directly through `FishAudioAgentsRealtimeConnection` and
+    # verify the codec lifecycle contract with `LifecycleChecker`.
     replay = await _LiveKitReplayTransport.from_path(cassette_path)
     inbound = [entry for entry in replay._interactions if entry['direction'] == 'received']  # pyright: ignore[reportPrivateUsage]
     inputs_sent = sum(
@@ -489,9 +514,9 @@ async def test_fishaudio_agents_live_webrtc_cassette_conformance() -> None:
     await replay.close()
 
     inbound_only = _LiveKitReplayTransport(local_identity=replay.local_identity, interactions=inbound)
-    connection = FishAudioAgentsRealtimeConnection(inbound_only, session_id='sess_conformance')
+    conformance_conn = FishAudioAgentsRealtimeConnection(inbound_only, session_id='sess_conformance')
     checker = LifecycleChecker(lifecycle=True, inputs_sent=lambda: inputs_sent)
-    async for frame in connection.frames():
+    async for frame in conformance_conn.frames():
         for event in frame:
             assert not isinstance(event, StaleEvent)
             checker.feed(event)
