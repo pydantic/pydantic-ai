@@ -116,9 +116,10 @@ def build_agent(index: ChatIndex) -> Agent:
 
 What the source is responsible for:
 
-- **Scope.** Return only matches from `conversation_id` (`None` only under `scope='all'`) and, when given, `run_id`. The search drops a match labeled with another conversation or run, which catches a mistake but cannot check what the messages contain.
-- **Results.** Up to `limit` matches, best first, each with `context_lines` messages either side and no message repeated across matches.
-- **Corpus.** The original messages, not compaction summaries.
+- **Scope.** Return only matches from `conversation_id` (`None` only under `scope='all'`) and, when given, `run_id`, and scope the lookup of the surrounding messages the same way. The search drops a match labeled with another conversation or run, which catches a mistake but cannot check what the messages contain.
+- **Results.** Up to `limit` matches, best first, each with `context_lines` messages either side and no message repeated across matches. Ranking statistics an index computes across conversations, such as SQLite FTS5's `bm25()`, let other conversations change the order, so keep them inside the boundary that matters to you.
+- **Corpus.** The original messages, not compaction summaries. Index the text the model may recall rather than serialized messages, which also carry application-only fields such as `metadata`.
+- **Queries.** `query` and `run_id` come from the model: pass them to your backend as bound parameters, and use its literal-text search unless you mean to support query operators.
 - **Failures.** An exception from `search` propagates like any other tool error.
 - **Event loop.** `search` is awaited on the event loop, so run blocking index queries in a thread, for example with `asyncio.to_thread`.
 

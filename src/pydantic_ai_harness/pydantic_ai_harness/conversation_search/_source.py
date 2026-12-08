@@ -114,7 +114,7 @@ class SearchableHistorySource(Protocol):
     `HistorySource`.
 
     The source is what keeps conversations apart: search only the history `conversation_id` and `run_id`
-    allow. Like `HistorySource.run_history`, match the original messages, not compaction summaries.
+    allow, surrounding messages included. Like `HistorySource.run_history`, match the original messages, not compaction summaries.
     `search` is awaited on the event loop, so run blocking index queries in a thread.
     """
 
