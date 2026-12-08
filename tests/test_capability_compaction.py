@@ -38,6 +38,7 @@ from pydantic_ai.agent import AgentRunResult
 from pydantic_ai.capabilities import (
     AbstractCapability,
     BatchModelRequests,
+    Capability,
     CapabilityOrdering,
     CombinedCapability,
     CompactionRequest,
@@ -60,7 +61,12 @@ from pydantic_ai.exceptions import (
     UsageLimitExceeded,
     UserError,
 )
-from pydantic_ai.messages import CapabilityLoadDeltaPart, ModelMessagesTypeAdapter, ModelRequestPart
+from pydantic_ai.messages import (
+    CapabilityLoadDeltaPart,
+    InstructionDeltaPart,
+    ModelMessagesTypeAdapter,
+    ModelRequestPart,
+)
 from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.models._batch_model import BatchedModel
 from pydantic_ai.models.function import AgentInfo, FunctionModel
@@ -1798,6 +1804,57 @@ async def test_capability_loads_after_a_provider_compaction_end_the_kept_message
     assert (record.messages_before, record.messages_after, record.kept_from) == (7, 5, 3)
     assert recorded_load_ids(result.all_messages()[2:4]) == ['weather']
     assert 'get_forecast' in offered[-1]
+
+
+async def test_capability_loads_recorded_again_state_their_instructions_on_the_compacted_request():
+    """The request a compaction re-records a load for carries the capability's instructions along with its tools.
+
+    A regression test for #16742: they used to arrive one request after the tools. They're stated once, on the
+    record, so the request after the compacted one doesn't state them again.
+    """
+
+    def get_forecast(city: str) -> str:
+        return f'Sunny in {city}'  # pragma: no cover
+
+    weather = Capability[Any](
+        id='weather',
+        description='Weather forecasts.',
+        instructions='Weather runbook.',
+        tools=[get_forecast],
+        defer_loading=True,
+    )
+    sent: list[list[ModelMessage]] = []
+    offered: list[list[str]] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        step = len(sent)
+        sent.append(messages)
+        offered.append(sorted(tool.name for tool in info.function_tools))
+        if step == 0:
+            return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'weather'})])
+        if step <= 2:
+            return ModelResponse(parts=[ToolCallPart(['compact_now', 'noop'][step - 1], {})])
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent = Agent(FunctionModel(respond), capabilities=[weather, Summarize()])
+    compaction_tools(agent)
+    result = await agent.run('hi')
+
+    assert result.output == 'done'
+    assert len(result.compactions) == 1
+    # Request 2 is the compacted one: it offers the capability's tools and states its instructions with them.
+    assert 'get_forecast' in offered[2]
+    statements = [
+        [text for text in texts(messages) if 'Weather runbook.' in text and '<system>' in text] for messages in sent
+    ]
+    assert [len(found) for found in statements] == [0, 1, 1, 1]
+    # Stated on the record of the load, not again on the request after the compacted one.
+    assert [
+        (index, part.content)
+        for index, message in enumerate(result.all_messages())
+        for part in message.parts
+        if isinstance(part, InstructionDeltaPart)
+    ] == [(1, 'Weather runbook.')]
 
 
 # --- Request-only edits ---

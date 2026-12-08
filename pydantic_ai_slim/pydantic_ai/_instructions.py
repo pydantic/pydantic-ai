@@ -742,6 +742,38 @@ def _loaded_instruction_changes(
     return changes, restored
 
 
+def restate_loaded_instructions(original: Sequence[ModelMessage], compacted: list[ModelMessage]) -> list[ModelMessage]:
+    """State again in `compacted` the loaded capabilities' instructions a compaction of `original` dropped.
+
+    A load the compaction recorded again, or kept without the statement after it, is stated with the text the
+    model last received in `original`, on the request holding the load in `compacted`, as the request after a load
+    states it. The request then carries the instructions along with the tools, and the next one finds nothing to
+    state. A request is replaced with a copy, so a message the compaction kept isn't changed.
+    """
+    before = LoadedInstructionValues.of(original)
+    after = LoadedInstructionValues()
+    holders: dict[str, int] = {}
+    for index, part in loaded_window_parts(compacted):
+        if after.tracks(part):
+            after.apply(part)
+        else:
+            holders.update(dict.fromkeys(after.observe(part), index))
+    statements: dict[int, list[InstructionDeltaPart]] = {}
+    for capability_id, value in after.values.items():
+        if value is None and (text := before.values.get(capability_id)) is not None:
+            statements.setdefault(holders[capability_id], []).append(
+                _instruction_change(
+                    loaded_instruction_id(capability_id), None, text, authority=before.authority_of(capability_id)
+                )
+            )
+    if not statements:
+        return compacted
+    messages = list(compacted)
+    for index, restated in statements.items():
+        _restore_statements(messages, [], index, restated)
+    return messages
+
+
 def _holds_unstated_loads(message: ModelMessage) -> bool:
     """Whether `message` holds loads from a client's history, as `sanitize_messages` marked it."""
     namespace = (message.metadata or {}).get(_PYDANTIC_AI_METADATA_KEY)

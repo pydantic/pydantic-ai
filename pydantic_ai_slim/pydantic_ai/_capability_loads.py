@@ -7,7 +7,7 @@ code leaves. A strategy that summarizes or drops the record therefore unloads th
 leave the request and its instructions stop being delivered, while a summary of the same turns may still
 say it is loaded. So every shipped strategy that removes history records each such load again after what
 replaced it, as a `CapabilityLoadDeltaPart` rather than an exchange the model never made, and core then
-delivers the capability's current instructions again. With `preserve_loaded_capabilities=False`, it leaves
+states the capability's instructions again, on the request that offers its tools again. With `preserve_loaded_capabilities=False`, it leaves
 them unloaded and says so instead.
 
 Core's compaction step calls `keep_loaded_state` once per attempt, after whichever `compact_history` hook
