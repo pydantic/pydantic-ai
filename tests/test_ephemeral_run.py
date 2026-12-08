@@ -843,6 +843,14 @@ def test_durable_run_context_ephemeral_serialization():
     restored = DurableRunContext.deserialize_run_context(serialized_ephemeral, deps=None)
     assert restored.ephemeral_turn == turn
     assert restored.scope_conversation_id == 'conv-parent'
+    empty_parent = RunContext(
+        deps=None,
+        model=TestModel(),
+        usage=RunUsage(),
+        conversation_id='side',
+        ephemeral_turn=EphemeralTurn(grounding_conversation_id=''),
+    )
+    assert empty_parent.scope_conversation_id == ''
 
 
 async def test_ephemeral_inherits_from_ambient_durable_run_context():

@@ -688,8 +688,9 @@ class RunContext(Generic[RunContextAgentDepsT]):
         otherwise [`conversation_id`][pydantic_ai.tools.RunContext.conversation_id]. Capabilities keying
         conversation-scoped stores or budgets (such as `WorkLog`, `ConversationSearch` and `SpendLimits`) use it.
         """
-        turn = self.ephemeral_turn
-        return (turn.grounding_conversation_id if turn is not None else None) or self.conversation_id
+        if (turn := self.ephemeral_turn) is not None and turn.grounding_conversation_id is not None:
+            return turn.grounding_conversation_id
+        return self.conversation_id
 
     @property
     def in_durable_context(self) -> bool:

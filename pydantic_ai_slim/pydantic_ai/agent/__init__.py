@@ -4734,6 +4734,8 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             # functions and capability `for_run` hooks see the prior conversation. KEEP IN SYNC with `iter`.
             messages=list(message_history) if message_history else [],
             max_retries=max_tool_retries,
+            # A session started inside a side turn is nested in it, so persistence capabilities skip it too.
+            ephemeral_turn=resolve_ephemeral_turn(None),
             # Only a session is a run that `emit` can deliver into; signaling just resolves configuration.
             _event_stream_buffer=RealtimeEventBuffer() if run_lifecycle else None,
         )
