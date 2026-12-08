@@ -5,10 +5,10 @@ from __future__ import annotations
 import math
 import time
 import weakref
-from collections.abc import Awaitable, Callable, Coroutine, Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import KW_ONLY, dataclass, field, replace
 from functools import partial
-from typing import TYPE_CHECKING, Any, Self
+from typing import TYPE_CHECKING, Self
 
 import anyio
 
@@ -146,7 +146,7 @@ class Timers(AbstractCapability[AgentDepsT]):
             registry = TimerRegistry(clock=self.clock, sleep=self.sleep)
             on_end = 'cancel' if self.keep_run_alive is False else 'drain'
 
-            def start_local(record: ScheduledTimer, run: Callable[[], Coroutine[Any, Any, None]]) -> None:
+            def start_local(record: ScheduledTimer, run: Callable[[], Awaitable[None]]) -> None:
                 work = ctx.in_flight.start(run, kind=_KIND, name=_work_name(record), id=record.id, on_end=on_end)
                 if on_end == 'drain':
                     self._hold(work, lambda: None)

@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 import time
-from collections.abc import AsyncGenerator, Awaitable, Callable, Coroutine, Generator
+from collections.abc import AsyncGenerator, Awaitable, Callable, Generator
 from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass, field, replace
 from functools import partial
-from typing import Any, Literal
+from typing import Literal
 from uuid import uuid4
 
 import anyio
@@ -21,7 +21,7 @@ register_tag('scheduled_wakeup')
 _EnqueuePart = Callable[['TimerFiredPart', PendingMessagePriority], str | None]
 """Callback that enqueues a fired wake-up part into an active run, returning its enqueue ID or `None` if closed."""
 
-_StartTimer = Callable[['ScheduledTimer', Callable[[], Coroutine[Any, Any, None]]], None]
+_StartTimer = Callable[['ScheduledTimer', Callable[[], Awaitable[None]]], None]
 """Callback that runs a timer's task."""
 
 
@@ -281,8 +281,11 @@ class TimerRegistry:
             raise RuntimeError('`TimerRegistry` is already opened.')
         async with anyio.create_task_group() as group:
 
-            def start(record: ScheduledTimer, run: Callable[[], Coroutine[Any, Any, None]]) -> None:
-                group.start_soon(run, name=f'timer {record.id}')
+            def start(record: ScheduledTimer, run: Callable[[], Awaitable[None]]) -> None:
+                async def run_timer() -> None:
+                    await run()
+
+                group.start_soon(run_timer, name=f'timer {record.id}')
 
             self._start = start
             try:
