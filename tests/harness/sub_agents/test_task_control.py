@@ -2371,7 +2371,44 @@ class TestInFlight:
             ('detach', 'succeeded'),
         ]
 
+    async def test_an_untracked_task_is_tracked_by_the_run_that_answers_it(self) -> None:
+        asked, settled = anyio.Event(), anyio.Event()
+        recorder = InFlightRecorder()
+
+        async def observe(event: DelegationTaskEvent) -> None:
+            if event.task.pending_question is not None:
+                asked.set()
+            if event.task.status == 'finished':
+                settled.set()
+
+        async with DelegationTasks(observer=observe).opened() as owner:
+
+            async def ask(record: DelegationTask) -> str:
+                return await owner.ask(record.id, question_id='q', question='Which?')
+
+            receipt = await owner.delegate(
+                agent_name='worker', prompt='', conversation_id='c', model=None, background=True, resume=None, run=ask
+            )
+
+            async def answer_it(ctx: RunContext[Any]) -> str:
+                await asked.wait()
+                assert owner.answer(task_id_in(receipt), question_id='q', answer='this', in_flight=ctx.in_flight)
+                return 'answered'
+
+            parent = Agent(scripted(call('answer_it'), text('Done.')), tools=[answer_it], capabilities=[recorder])
+            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                await parent.run('Go.')
+                await settled.wait()
+        [(phase, work)] = [(event.phase, work) for event in recorder.events for work in event.work][:1]
+        assert (phase, work.id, work.on_end) == ('started', task_id_in(receipt), 'detach')
+
     async def test_a_task_whose_id_is_taken_in_the_registry_is_stopped(self) -> None:
+        calls: list[str] = []
+
+        def respond(messages: list[ModelMessage]) -> ModelResponse:
+            calls.append('researcher')
+            return text('unreachable')
+
         @dataclass
         class Squatter(AbstractCapability[Any]):
             @on_event(TaskAssignedEvent)
@@ -2380,10 +2417,11 @@ class TestInFlight:
 
         parent = Agent(
             scripted(call('delegate_task', agent_name='researcher', task='Find x.'), echo_last_return),
-            capabilities=[controlled(), Squatter()],
+            capabilities=[controlled(researcher(Agent(scripted(respond)))), Squatter()],
         )
         with anyio.fail_after(READINESS_WAIT_TIMEOUT), pytest.raises(UserError, match='is already running'):
             await parent.run('Go.')
+        assert calls == []
 
     async def test_a_question_left_unanswered_does_not_keep_the_run_waiting(self) -> None:
         asker = Agent(scripted(call('ask_parent', question='Which?'), text('unreachable')))

@@ -294,7 +294,7 @@ class _Question:
     answer: asyncio.Future[str]
     queued: bool = False
     tracker: _Tracker | None = None
-    """Tracks the task once answered, for the run that answered it."""
+    """What tracked the task before it asked, to track it again once answered."""
 
 
 def _question_part(record: DelegationTask, question: _Question) -> TaskQuestionPart:
@@ -980,14 +980,15 @@ class DelegationTasks:
     def _resume_tracking(self, record: DelegationTask, tracker: _Tracker | None) -> None:
         """Track an answered task with `tracker` from then on, unless that run has ended."""
         current = self._tracked.get(record.id)
-        if tracker is None or tracker.detach or current is None:
+        if tracker is None or (current is not None and tracker.detach):
             return
         try:
             tracked = self._register(tracker, record, record.id)
         except UserError:
             # The run has ended, so the task stays tracked as it waited.
             return
-        self._untrack(record.id, current.worker, finished=False)
+        if current is not None:
+            self._untrack(record.id, current.worker, finished=False)
         self._tracked[record.id] = tracked
 
     def _stop(self, task_id: str) -> asyncio.Task[str] | None:
@@ -1407,7 +1408,7 @@ class DelegationTasks:
             question_id=question_id, text=question, answer=asyncio.get_running_loop().create_future()
         )
         self._wake()
-        parked = self._park(record)
+        pending.tracker = self._park(record)
         self.queue_reports(conversation_id=record.conversation_id, parent_id=record.parent_id)
         # Saved, so a process exit while it waits leaves the question in the interrupted task's output.
         record.pending_question = question
@@ -1418,9 +1419,7 @@ class DelegationTasks:
                 await self.notify(record)
             except Exception:
                 logging.getLogger(__name__).exception('Task question observer failed for %s', record.id)
-            answer = await pending.answer
-            self._resume_tracking(record, pending.tracker or parked)
-            return answer
+            return await pending.answer
         finally:
             record.pending_question = None
             if self._questions.get(task_id) is pending:
@@ -1441,16 +1440,23 @@ class DelegationTasks:
         question = self._questions.get(task_id)
         if question is None or question.question_id != question_id or question.answer.done():
             return False
-        question.tracker = self._tracker(in_flight)
-        question.answer.set_result(answer)
+        self._resolve(task_id, question, answer, self._tracker(in_flight))
         return True
+
+    def _resolve(self, task_id: str, question: _Question, answer: str, tracker: _Tracker | None = None) -> None:
+        """Answer `question`, tracking the child with `tracker`, or as before it asked, first.
+
+        First, so the answering run can't end without waiting for it.
+        """
+        self._resume_tracking(self.records[task_id], tracker or question.tracker)
+        question.answer.set_result(answer)
 
     def request_stop(self, task_id: str) -> None:
         """Ask a running child to stop before its next model request, and to stop waiting for an answer."""
         self._stops.add(task_id)
         question = self._questions.get(task_id)
         if question is not None and not question.answer.done():
-            question.answer.set_result(CANCELLED_ANSWER)
+            self._resolve(task_id, question, CANCELLED_ANSWER)
 
     def stop_requested(self, task_id: str) -> bool:
         """Whether `request_stop` asked this child to stop."""
