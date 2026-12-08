@@ -26,6 +26,7 @@ with try_import() as imports_successful:
     from pydantic_ai.providers.anthropic import (
         AnthropicJsonSchemaTransformer,
         AnthropicProvider,
+        _ClaudeAPIJsonSchemaTransformer,  # pyright: ignore[reportPrivateUsage]
         _removed_keywords,  # pyright: ignore[reportPrivateUsage]
     )
 
@@ -183,6 +184,40 @@ def test_transformer_records_the_keywords_it_removed():
     not_strict = AnthropicJsonSchemaTransformer(_ORDER_SCHEMA, strict=None)
     not_strict.walk()
     assert not_strict.removed_keywords == ()
+
+
+def test_moved_definitions_keep_their_removed_keywords():
+    """A keyword lost inside a draft-07 `definitions` entry the Claude API transformer moves under `$defs` is reported.
+
+    A unit test of the transformer: the moved walk is a second transformer, and its keywords are what the warning uses.
+    """
+    schema: JsonSchema = {
+        'type': 'object',
+        'properties': {'order': {'$ref': '#/definitions/Order'}},
+        'required': ['order'],
+        'definitions': {
+            'Order': {
+                'type': 'object',
+                'properties': {'id': {'type': 'string', 'pattern': '^ORD-[0-9]{6}$'}},
+                'required': ['id'],
+            }
+        },
+    }
+    transformer = _ClaudeAPIJsonSchemaTransformer(schema, strict=True)
+    assert '$defs' in transformer.walk()
+    assert transformer.removed_keywords == ('pattern',)
+
+
+def test_warning_escapes_control_characters_in_keywords():
+    """A schema key with a newline can't forge a second line in the warning.
+
+    Unit (not VCR): the warning is raised while the request parameters are prepared, before any request is sent.
+    """
+    schema: JsonSchema = {'type': 'object', 'properties': {'id': {'type': 'string', 'x\nforged': 1}}}
+    parameters = ModelRequestParameters(function_tools=[_lookup('lookup', True, schema)])
+    with pytest.warns(UserWarning) as record:
+        _model().customize_request_parameters(parameters)
+    assert all('\n' not in str(w.message) for w in record)
 
 
 @pytest.mark.parametrize(

@@ -1519,7 +1519,8 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
             finally:
                 _COUNTING_STRICT_SCHEMAS.reset(token)
             if removed := schema_transformer.removed_keywords:
-                keywords = ', '.join(f'`{keyword}`' for keyword in removed)
+                # A schema key can come from a client-submitted tool, so control characters are escaped.
+                keywords = ', '.join(f'`{keyword.encode("unicode_escape").decode("ascii")}`' for keyword in removed)
                 warnings.warn(
                     f'Tool {tool.name!r}: the schema keywords {keywords} were removed or moved into the description by '
                     "Anthropic's strict-schema transformation, so the model may not enforce them.",
