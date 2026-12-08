@@ -82,7 +82,7 @@ class AWSLambdaEngine:
         def handler() -> str | BaseException:
             try:
                 return run_durable(lambda: agent.run(prompt), context=context).output
-            except Exception as error:
+            except Exception as error:  # pragma: lax no cover - no case raises mid-run under this engine since `PydanticAIDocs` is supported (#15623)
                 return error
 
         output = await anyio.to_thread.run_sync(handler)

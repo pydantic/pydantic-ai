@@ -114,7 +114,7 @@ class PrefectEngine:
             attempts += 1
             try:
                 output: str | BaseException = (await agent.run(prompt)).output
-            except Exception as error:
+            except Exception as error:  # pragma: lax no cover - no case raises mid-run under this engine since `PydanticAIDocs` is supported (#15623)
                 output = error
             if attempts == 1:
                 context = FlowRunContext.get()
@@ -147,7 +147,8 @@ class PrefectEngine:
 
     async def close(self) -> None:
         """Let every flow the suite didn't recover end, so none outlives the server."""
-        for started in self.flows.values():
+        # Every flow the suite starts is recovered, so this only catches one a failing case left behind.
+        for started in self.flows.values():  # pragma: lax no cover
             await self._retry(started)
         self.flows.clear()
 

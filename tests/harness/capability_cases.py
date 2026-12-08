@@ -1716,11 +1716,14 @@ CASES: dict[str, CapabilityCase] = {
     'BrowserUse': CapabilityCase(
         Collides('its toolset registers its browser tools under fixed names'),
         requires='browser_use',
-        # Only the browser-use CI job installs `browser_use`, and it doesn't run the durable suites, so neither checks
-        # this case in CI.
+        # Only the browser-use CI job installs `browser_use`, so only that job runs both durable suites for this
+        # case. Under DBOS its first run must make the `requests` below, and recovering it makes both again (its DBOS
+        # cell is `broken`, matching the repeat). Temporal refuses it without `llm` (its cell is `refused`), so it
+        # records nothing there.
         calls=Calls((('browse_web', {'task': 'Find the price of the Pro plan.'}),), build=_browser_use),
-        # Its browser agent's request, which the suite counts as `model.unprompted_request`.
-        durable_steps=DurableSteps(requests=('model.unprompted_request',)),
+        # Its stand-in browser agent's two requests, one per step: the suite counts a capability's own run on the
+        # run's model as `model.unprompted_request`, numbering each one after the first.
+        durable_steps=DurableSteps(requests=('model.unprompted_request', 'model.unprompted_request.2')),
     ),
     'SmartSearch': CapabilityCase(
         Narrows(
