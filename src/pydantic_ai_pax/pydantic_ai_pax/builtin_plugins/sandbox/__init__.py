@@ -556,10 +556,12 @@ class SandboxPlugin(Plugin):
         request = imported_context(
             f'The user ran /computer-use {state}.', source='clai', kind=f'computer-use-{state}', at=datetime.now(UTC)
         )
-        response = ModelResponse(parts=[], workspace_ref=sandbox.ref, metadata={COMPUTER_USE: on})
-        await self.host.conversation.commit_messages(
-            [*self.host.conversation.messages, ModelRequest(parts=[request]), response]
-        )
+        messages = self.host.conversation.messages
+        # The trust the sandbox is held to goes with this response too, since a `/compact` can keep it and drop every
+        # response that recorded the trust.
+        metadata = {COMPUTER_USE: on, SANDBOX_AUTHORITY: sandbox.hold(*_recorded_authority(messages))}
+        response = ModelResponse(parts=[], workspace_ref=sandbox.ref, metadata=metadata)
+        await self.host.conversation.commit_messages([*messages, ModelRequest(parts=[request]), response])
 
     def _progress(self, text: str) -> None:
         self.host.console.print(text, style=theme.color(theme.MUTED), markup=False)

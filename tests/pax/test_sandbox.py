@@ -73,6 +73,7 @@ from pydantic_ai_pax.builtin_plugins.sandbox import (
     SandboxPlugin,
     history_sandbox,
 )
+from pydantic_ai_pax.builtin_plugins.sandbox.computer_use import COMPUTER_USE
 from pydantic_ai_pax.builtin_plugins.sandbox.providers import (
     GITHUB_HOSTS,
     GitHubCredential,
@@ -3129,6 +3130,29 @@ async def test_resuming_a_sandbox_never_raises_the_trust_it_ran_with(
     await session.prompt('again')
 
     assert seen == [('operator' if started else 'none'), authority]
+
+
+async def test_a_computer_use_record_carries_the_trust_the_sandbox_is_held_to(
+    checkout: Path, provider: FakeProvider
+) -> None:
+    """`/compact` can keep this response and drop every one that recorded the trust, so it records it too."""
+
+    async def respond(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        yield 'done'
+
+    loaded = load(checkout)
+    agent = Agent(FunctionModel(stream_function=respond), deps_type=type(None))
+    session = Session(agent, deps=None, plugins=loaded.capabilities, workspace=checkout)
+    session.trust = WorkspaceTrust(scope=trust_scope(checkout), trusted=False)
+    loaded.host.conversation = session
+    await plugin_of(loaded).command(['fake'])
+    await session.prompt('go')
+    sandbox = plugin_of(loaded).sandbox(history_sandbox(session.messages), session.messages)
+
+    await plugin_of(loaded)._record_computer_use(sandbox, on=False)  # pyright: ignore[reportPrivateUsage]
+
+    last = session.messages[-1]
+    assert isinstance(last, ModelResponse) and last.metadata == {COMPUTER_USE: False, SANDBOX_AUTHORITY: 'none'}
 
 
 @pytest.mark.moves_cache_prefix(reason='the test rewinds a conversation past a run')
