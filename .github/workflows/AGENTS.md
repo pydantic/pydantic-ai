@@ -705,6 +705,7 @@ outside this table makes the whole value invalid:
 | Provider | `secret` | Plan the job log names |
 |---|---|---|
 | `opencode-go`, OpenCode Go | `OPENCODE_API_KEY` | `OpenCode Go` |
+| `opencode-go`, a second OpenCode Go subscription | `OPENCODE_API_KEY_2` | `OpenCode Go 2` |
 | `zai-coding-plan`, the GLM Coding Plan | `ZAI_API_KEY` | `the Coding Plan` |
 | `opencode`, OpenCode Zen | `null` | `the OpenCode Zen free tier` |
 | `mistral`, Mistral's API through Mistral's Vibe CLI | `MISTRAL_API_KEY` | `Mistral Vibe` |

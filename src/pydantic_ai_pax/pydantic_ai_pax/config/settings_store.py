@@ -5,7 +5,7 @@ import os
 import re
 import sqlite3
 import stat
-from collections.abc import Generator, Iterable, Mapping
+from collections.abc import Collection, Generator, Iterable, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -324,8 +324,10 @@ class SettingsStore:
         with self._connect() as connection:
             connection.execute('DELETE FROM accounts WHERE provider = ? AND profile = ?', (provider, profile or ''))
 
-    def move_account(self, *, provider: str, profile: str | None, offset: int) -> None:
-        """Move an account `offset` places within its provider, clamped to the ends."""
+    def move_account(
+        self, *, provider: str, profile: str | None, offset: int, fixed: Collection[str | None] = ()
+    ) -> None:
+        """Move an account `offset` places within its provider, clamped to the ends; `fixed` profiles keep their places."""
         with self._connect() as connection:
             connection.execute('BEGIN IMMEDIATE')
             order = [
@@ -334,10 +336,14 @@ class SettingsStore:
                     'SELECT profile FROM accounts WHERE provider = ? ORDER BY position, profile', (provider,)
                 )
             ]
-            if (profile or '') not in order:
+            pinned = {name or '' for name in fixed}
+            movable = [name for name in order if name not in pinned]
+            if (profile or '') not in movable:
                 return
-            index = order.index(profile or '')
-            order.insert(max(0, min(len(order) - 1, index + offset)), order.pop(index))
+            index = movable.index(profile or '')
+            movable.insert(max(0, min(len(movable) - 1, index + offset)), movable.pop(index))
+            moved = iter(movable)
+            order = [name if name in pinned else next(moved) for name in order]
             connection.executemany(
                 'UPDATE accounts SET position = ? WHERE provider = ? AND profile = ?',
                 [(position, provider, name) for position, name in enumerate(order)],

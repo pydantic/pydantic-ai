@@ -1689,6 +1689,7 @@ def test_model_json_schema_with_capabilities():
                                     'enum': [
                                         'gpt-image-2.6-flare',
                                         'gpt-image-2.6-sunburst',
+                                        'gpt-image-2.5-flare',
                                         'gpt-image-2',
                                         'gpt-image-1.5',
                                         'gpt-image-1-mini',
@@ -2184,6 +2185,7 @@ def test_model_json_schema_with_capabilities():
                                     'enum': [
                                         'gpt-image-2.6-flare',
                                         'gpt-image-2.6-sunburst',
+                                        'gpt-image-2.5-flare',
                                         'gpt-image-2',
                                         'gpt-image-1.5',
                                         'gpt-image-1-mini',
@@ -3075,6 +3077,9 @@ def test_model_json_schema_with_capabilities():
                             'title': 'Fallback On',
                         },
                         'sticky': {'title': 'Sticky', 'type': 'boolean'},
+                        'passes': {'title': 'Passes', 'type': 'integer'},
+                        'initial_delay': {'title': 'Initial Delay', 'type': 'number'},
+                        'max_delay': {'title': 'Max Delay', 'type': 'number'},
                     },
                     'required': ['models'],
                     'title': 'spec_params_ModelFallback',
@@ -3152,6 +3157,7 @@ def test_model_json_schema_with_capabilities():
                                     'enum': [
                                         'gpt-image-2.6-flare',
                                         'gpt-image-2.6-sunburst',
+                                        'gpt-image-2.5-flare',
                                         'gpt-image-2',
                                         'gpt-image-1.5',
                                         'gpt-image-1-mini',

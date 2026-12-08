@@ -47,7 +47,7 @@ pip/uv-add "pydantic-ai-harness[absurd]" "pydantic-ai-slim[openai]"
 Absurd stores its state in Postgres. Install the Absurd schema once per database (see the
 [Absurd repository](https://github.com/earendil-works/absurd)), then create a queue:
 
-```python {test="skip"}
+```python {test="skip - fragment: awaits at the top level; needs a Postgres database for Absurd"}
 from absurd_sdk import AsyncAbsurd
 
 absurd = AsyncAbsurd('postgresql://localhost/absurd', queue_name='agents')
@@ -59,7 +59,7 @@ await absurd.create_queue()
 Give the agent a `name`, register a task handler that runs it, then spawn tasks from a producer and
 execute them in a worker:
 
-```python {test="skip"}
+```python {test="skip - needs a Postgres database for Absurd"}
 from absurd_sdk import AsyncAbsurd, AsyncTaskContext, JsonValue
 from pydantic_ai import Agent
 from pydantic_ai_harness.absurd import AbsurdDurability
@@ -159,6 +159,12 @@ already in flight that used stateless `OpenAICompaction` and hits either case ca
 with extra steps; let it finish on the previous version before upgrading. Without `ModelFallback`, a
 hook that raises `RetryModelRequest`, or an overflow, a step makes one attempt and compacts once, as
 before.
+
+Upgrading Pydantic AI to a version in which `run_stream()` hands a streamed call to a tool that
+requires approval or is external to a capability that resolves deferred tool calls, such as
+`HandleDeferredToolCalls`, adds that handler's tool call and model request steps to a run that ended
+on the call before, so tasks already in flight that call `run_stream()` with such a capability resume
+with a different step sequence: let them finish on the previous version before upgrading.
 
 ## Constraints
 
