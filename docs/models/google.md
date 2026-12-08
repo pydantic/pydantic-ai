@@ -113,7 +113,7 @@ The full [`google_cloud_service_tier`][pydantic_ai.models.google.GoogleModelSett
 
 **Example**
 
-```python {test="skip"}
+```python {test="ci_only"}
 from pydantic_ai import Agent
 from pydantic_ai.models.google import GoogleModel, GoogleModelSettings
 from pydantic_ai.providers.google_cloud import GoogleCloudProvider
@@ -420,7 +420,7 @@ Gemini reads JPEG, PNG, GIF, WebP, HEIC, HEIF, AVIF and BMP images. On Google Cl
 
 YouTube video URLs can be passed directly to Google models:
 
-```py {title="youtube_input.py" test="skip" lint="skip"}
+```py {title="youtube_input.py" lint="skip"}
 from pydantic_ai import Agent, VideoUrl
 from pydantic_ai.models.google import GoogleModel
 
@@ -432,11 +432,12 @@ result = agent.run_sync(
     ]
 )
 print(result.output)
+#> It is the music video for "Never Gonna Give You Up" by Rick Astley.
 ```
 
 Files can be uploaded via the [Files API](https://ai.google.dev/gemini-api/docs/files) and passed as URLs:
 
-```py {title="file_upload.py" test="skip"}
+```py {title="file_upload.py" test="skip - uploads a local image to the Gemini Files API"}
 from pydantic_ai import Agent, DocumentUrl
 from pydantic_ai.models.google import GoogleModel
 from pydantic_ai.providers.google import GoogleProvider
@@ -463,7 +464,7 @@ Agentic video processing lets Gemini inspect relevant video segments on demand. 
 
 For [Gemini models that support agentic video processing](https://ai.google.dev/gemini-api/docs/video-understanding#agentic-video-understanding), set `media_processing` on a video input:
 
-```py {title="agentic_video.py" test="skip"}
+```py {title="agentic_video.py"}
 from pydantic_ai import Agent, VideoUrl
 from pydantic_ai.models.google import GoogleModel
 
@@ -478,6 +479,7 @@ result = agent.run_sync(
     ]
 )
 print(result.output)
+#> 0:00 intro, 0:43 first chorus, 1:50 second verse.
 ```
 
 Video source and processing mode are independent. A YouTube [`VideoUrl`][pydantic_ai.messages.VideoUrl] uses Gemini's [direct YouTube input](https://ai.google.dev/gemini-api/docs/generate-content/video-understanding#youtube): Pydantic AI sends the URL without downloading or uploading the video, including when agentic processing is enabled. Google lists YouTube URLs among the [supported agentic video sources](https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/capabilities/video-understanding#agentic-video-processing-support).
@@ -653,7 +655,7 @@ You can return logprobs from the model in your response by setting `google_logpr
 
 This feature is only supported for non-streaming requests and Google Cloud.
 
-```python {test="skip"}
+```python {test="ci_only"}
 from pydantic_ai import Agent
 from pydantic_ai.models.google import GoogleModel, GoogleModelSettings
 from pydantic_ai.providers.google_cloud import GoogleCloudProvider
@@ -683,7 +685,7 @@ See the [Google Dev Blog](https://developers.googleblog.com/unlock-gemini-reason
 
 You can configure it via `google_model_armor_config` in [`GoogleModelSettings`][pydantic_ai.models.google.GoogleModelSettings]:
 
-```python {test="skip"}
+```python {test="ci_only"}
 from pydantic_ai import Agent
 from pydantic_ai.models.google import GoogleModel, GoogleModelSettings
 from pydantic_ai.providers.google_cloud import GoogleCloudProvider
@@ -731,7 +733,7 @@ agent = Agent(GoogleModel('{{ google:medium.name }}'), model_settings=model_sett
 ??? example "Create a cached content resource"
     Pydantic AI doesn't wrap the cache-management API — create the resource with the underlying [google-genai](https://googleapis.github.io/python-genai/) SDK, then pass its name through `google_cached_content`:
 
-    ```python {test="skip"}
+    ```python {test="skip - creates a cache with the Gemini API"}
     from google.genai.types import Content, CreateCachedContentConfig, Part
 
     from pydantic_ai.providers.google import GoogleProvider
@@ -777,12 +779,13 @@ A job that fails or is cancelled before it writes any results doesn't report whi
 continuation token, and the `google-genai` SDK continues the response from it in another request, until the response
 is done or `max_tokens` is spent:
 
-```python {test="skip"}
+```python
 from pydantic_ai import Agent
 
 agent = Agent('google:gemini-4-argon', model_settings={'max_tokens': 100_000})
 result = agent.run_sync('Write the complete specification.')
 print(result.output)
+#> The complete specification follows, section by section.
 ```
 
 The SDK merges the requests into one [`ModelResponse`][pydantic_ai.messages.ModelResponse], so to Pydantic AI a long
@@ -843,7 +846,7 @@ its metadata under `reason`. Resolve it with a
 [`DeferredToolRequests`][pydantic_ai.tools.DeferredToolRequests] to the agent's `output_type` to end the run and resume
 it later. Without either, the run fails at the first flagged call.
 
-```python {test="skip" lint="skip" gateway_toggle="skip"}
+```python {test="skip - fragment: my_desktop_sandbox is your own sandbox" lint="skip" gateway_toggle="skip"}
 from pydantic_ai import Agent, DeferredToolRequests, DeferredToolResults, RunContext
 from pydantic_ai.capabilities import HandleDeferredToolCalls
 from pydantic_ai_harness import ComputerUse

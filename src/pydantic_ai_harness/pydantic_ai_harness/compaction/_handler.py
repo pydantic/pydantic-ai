@@ -17,7 +17,14 @@ from typing import Any, TypeVar
 
 from pydantic_ai.capabilities import CompactionRequest, CompactionResult
 from pydantic_ai.exceptions import UsageLimitExceeded
-from pydantic_ai.messages import CompactionPart, CompactionReason, ModelMessage, ModelRequest, SystemPromptPart
+from pydantic_ai.messages import (
+    CompactionPart,
+    CompactionReason,
+    ModelMessage,
+    ModelRequest,
+    ModelRequestPart,
+    SystemPromptPart,
+)
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.usage import RequestUsage, RunUsage
 from pydantic_ai_harness._usage import leaves_a_turn_after_nested_request
@@ -154,6 +161,61 @@ def split_standing_prompt(messages: Sequence[ModelMessage]) -> tuple[list[System
             rest = [replace(message, parts=message.parts[count:])] if count else [message]
             return standing, [*rest, *messages[index + 1 :]]
     return standing, []
+
+
+def current_standing(
+    standing: Sequence[SystemPromptPart], messages: Sequence[ModelMessage], kept: Sequence[ModelMessage]
+) -> list[SystemPromptPart]:
+    """*standing*, the standing system prompt of *messages*, as it reads now, for a compaction that keeps *kept*.
+
+    A dynamic prompt appended to as it changes (with a `context_id`) is restated in a later request, which the
+    compaction can leave out, so its opening statement takes the text of its latest one: the model isn't sent
+    superseded or withdrawn text. When that latest statement is *kept* as it was, or the prompt opened with more than
+    one statement, the opening is an empty statement, which sends nothing but keeps the prompt's function running.
+    Core keeps every part of the standing system prompt ahead of a compaction's part, so there are as many parts.
+    """
+    latest = _latest_statements(standing, messages)
+    kept_parts = {id(part) for message in kept for part in message.parts}
+    restated: set[str] = set()
+    current: list[SystemPromptPart] = []
+    for part in standing:
+        if not _is_appended(part):
+            current.append(part)
+            continue
+        assert part.context_id is not None
+        statement = latest[part.context_id]
+        repeated = part.context_id in restated or (statement is not part and id(statement) in kept_parts)
+        current.append(replace(statement, content='') if repeated else statement)
+        restated.add(part.context_id)
+    return current
+
+
+def _is_appended(part: ModelRequestPart) -> bool:
+    """Whether *part* states a standing prompt appended to as it changes."""
+    return isinstance(part, SystemPromptPart) and part.context_id is not None and part.scope != 'request'
+
+
+def _latest_statements(
+    standing: Sequence[SystemPromptPart], messages: Sequence[ModelMessage]
+) -> dict[str, SystemPromptPart]:
+    """The latest statement of each appended prompt in *messages*, by its `context_id`."""
+    opening = {id(part) for part in standing}
+    latest: dict[str, SystemPromptPart] = {}
+    for part in standing:
+        # An empty statement after another in the opening is the one an earlier compaction left in its place.
+        if _is_appended(part) and part.context_id is not None and (part.content or part.context_id not in latest):
+            latest[part.context_id] = part
+    later = (
+        part
+        for message in messages
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if id(part) not in opening
+    )
+    for part in later:
+        if isinstance(part, SystemPromptPart) and _is_appended(part) and part.context_id is not None:
+            latest[part.context_id] = part
+    return latest
 
 
 def with_part(standing: Sequence[SystemPromptPart], part: CompactionPart) -> ModelRequest:

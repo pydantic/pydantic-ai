@@ -244,6 +244,28 @@ class TestPruneToolResults:
         assert returns['g1'] == JUNK
         assert returns['p1'] == 'Not pruned: the summary is not shorter than the result.'
 
+    @pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
+    async def test_parallel_prunes_both_land(self) -> None:
+        greps = ModelResponse(
+            parts=[
+                ToolCallPart('grep', {'pattern': 'TODO'}, tool_call_id='g1'),
+                ToolCallPart('grep', {'pattern': 'FIXME'}, tool_call_id='g2'),
+            ]
+        )
+        summary = 'grep matched build fingerprints only'
+        prunes = ModelResponse(
+            parts=[
+                ToolCallPart('prune_tool_result', {'tool_call_id': g, 'summary': summary}, tool_call_id=f'p{g}')
+                for g in ('g1', 'g2')
+            ]
+        )
+        script = Script([greps, prunes, DONE])
+
+        result = await _agent(script, PruneToolResults()).run('find the TODOs')
+
+        returns = _returns(result.all_messages())
+        assert returns['g1'] == returns['g2'] == PRUNED
+
 
 @pytest.mark.skipif(not logfire_import_successful(), reason='logfire not installed')
 @pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
@@ -255,7 +277,7 @@ async def test_span_marks_the_prune_model_requested(capfire: CaptureLogfire) -> 
 
     [span] = [s for s in capfire.exporter.exported_spans_as_dict() if s['name'] == 'compact_messages']
     attributes = span['attributes']
-    assert attributes['compaction.strategy'] == 'PruneToolResults'
+    assert attributes['compaction.strategy'] == 'prune_tool_results'
     assert attributes['compaction.model_requested'] is True
     assert attributes['compaction.messages_before'] == attributes['compaction.messages_after'] == 4
     assert attributes['compaction.tokens_after'] < attributes['compaction.tokens_before']

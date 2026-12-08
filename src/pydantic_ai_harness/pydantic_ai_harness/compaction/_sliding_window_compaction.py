@@ -11,6 +11,7 @@ from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai_harness._warn import positional_args_deprecated
 from pydantic_ai_harness.compaction._handler import (
     TRIGGER_FIELDS,
+    current_standing,
     handler_result,
     latest_compaction,
     left_out_note,
@@ -63,6 +64,8 @@ class SlidingWindowCompaction(AbstractCapability[AgentDepsT]):
         ```
     """
 
+    strategy_id = 'sliding_window'
+
     _: KW_ONLY
     keep_messages: int = 40
     """Number of tail messages to retain after trimming.
@@ -105,7 +108,7 @@ class SlidingWindowCompaction(AbstractCapability[AgentDepsT]):
         """Leave out the oldest messages, down to the configured tail. A `focus` is ignored: nothing is written."""
         return await traced_compaction(
             ctx,
-            strategy='SlidingWindowCompaction',
+            strategy=self.strategy_id,
             request=request,
             compact=lambda: self._compact(ctx, request),
             tokenizer=self.tokenizer,
@@ -136,9 +139,9 @@ class SlidingWindowCompaction(AbstractCapability[AgentDepsT]):
             return None
         tail = messages[cutoff:]
         part = CompactionPart(content=self._note(ctx, dropped))
-        compacted = [with_part(standing, part), *head, *tail]
+        compacted = [with_part(current_standing(standing, messages, [*head, *tail]), part), *head, *tail]
         compacted = reinject_pinned(messages, compacted, protected_tail=len(tail))
-        return handler_result('sliding_window', request, compacted, part)
+        return handler_result(self.strategy_id, request, compacted, part)
 
     def _note(self, ctx: RunContext[AgentDepsT], dropped: list[ModelMessage]) -> str:
         """The text standing in for the *dropped* messages: how many, and how many tokens they held."""
@@ -148,7 +151,7 @@ class SlidingWindowCompaction(AbstractCapability[AgentDepsT]):
         handle = discover_transcript_handle(ctx)
         record_receipt(
             ReceiptInfo(
-                strategy='SlidingWindowCompaction',
+                strategy=self.strategy_id,
                 dropped_messages=len(dropped),
                 dropped_tokens=dropped_tokens,
                 by='the harness',

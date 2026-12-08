@@ -55,6 +55,8 @@ class FallbackCompaction(AbstractCapability[AgentDepsT]):
     to compact, not when: add `CompactionThreshold` to compact as the conversation grows.
     """
 
+    strategy_id = 'fallback'
+
     fallback_chain: Sequence[AbstractCapability[AgentDepsT]]
     fallback_on: tuple[type[Exception], ...] = (ModelAPIError, FallbackExceptionGroup, UnexpectedModelBehavior)
 
@@ -170,7 +172,7 @@ class FallbackCompaction(AbstractCapability[AgentDepsT]):
 
         return await compact_with_span(
             ctx,
-            strategy='FallbackCompaction',
+            strategy=self.strategy_id,
             messages=messages,
             compact=applied,
             tokenizer=self.tokenizer,
@@ -197,7 +199,7 @@ class FallbackCompaction(AbstractCapability[AgentDepsT]):
         """
         return await traced_compaction(
             ctx,
-            strategy='FallbackCompaction',
+            strategy=self.strategy_id,
             request=request,
             compact=lambda: self._compact(ctx, request),
             tokenizer=self.tokenizer,

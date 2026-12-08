@@ -34,6 +34,7 @@ from pydantic_ai.capabilities import (
     CompactionRequest,
     CompactionResult,
     CompactionThreshold,
+    FileUnderstanding,
     ModelFallback,
     ReinjectSystemPrompt,
     ToolSearch,
@@ -95,6 +96,7 @@ from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.models.wrapper import WrapperModel
+from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.settings import ModelSettings, ToolOrOutput, merge_model_settings
 from pydantic_ai.tools import RunContext
 from pydantic_ai.toolsets._tool_search import parse_discovered_tools
@@ -217,6 +219,8 @@ def _make_ctx(
         deps: None = None
         conversation_id: str | None = None
         tracer: Tracer = dataclasses.field(default_factory=NoOpTracer)
+        # Like a context outside an agent run's event stream, so no compaction events are emitted.
+        _event_stream_buffer: None = None
         # A declared field, like the real `RunContext`: a strategy reached from
         # `before_model_request` sees a context rebuilt for the request's model, and an
         # attribute merely assigned onto the fake would not survive that rebuild.
@@ -4395,7 +4399,7 @@ class TestCompactionSpan:
         assert len(spans) == 1
         attrs = spans[0]['attributes']
         assert attrs['gen_ai.conversation.compacted'] is True
-        assert attrs['compaction.strategy'] == 'SlidingWindowCompaction'
+        assert attrs['compaction.strategy'] == 'sliding_window'
         assert (attrs['compaction.handler'], attrs['compaction.reason']) == ('sliding_window', 'threshold')
         assert attrs['compaction.messages_before'] > attrs['compaction.messages_after']
         assert attrs['compaction.tokens_before'] > attrs['compaction.tokens_after']
@@ -4416,7 +4420,7 @@ class TestCompactionSpan:
 
         spans = _compact_spans(capfire)
         assert len(spans) == 1
-        assert spans[0]['attributes']['compaction.strategy'] == 'SummarizingCompaction'
+        assert spans[0]['attributes']['compaction.strategy'] == 'summarizing'
 
     @pytest.mark.usefixtures('instrument_all_agents')
     async def test_summarizer_run_is_named_after_the_capability(self, capfire: CaptureLogfire) -> None:
@@ -4443,7 +4447,7 @@ class TestCompactionSpan:
         await comp.before_model_request(_make_ctx_with_tracer(oversized), _make_request_context(oversized))
         spans = _compact_spans(capfire)
         assert len(spans) == 1
-        assert spans[0]['attributes']['compaction.strategy'] == 'ClampOversizedMessages'
+        assert spans[0]['attributes']['compaction.strategy'] == 'clamp_oversized_messages'
 
     async def test_clamp_emits_span_for_oversized_tool_call_args(self, capfire: CaptureLogfire) -> None:
         comp = ClampOversizedMessages(max_part_chars=4, keep_head_chars=1, keep_tail_chars=1, clamp_tool_call_args=True)
@@ -4454,7 +4458,7 @@ class TestCompactionSpan:
 
         spans = _compact_spans(capfire)
         assert len(spans) == 1
-        assert spans[0]['attributes']['compaction.strategy'] == 'ClampOversizedMessages'
+        assert spans[0]['attributes']['compaction.strategy'] == 'clamp_oversized_messages'
 
     async def test_clamp_no_span_for_non_oversized_or_skipped_parts(self, capfire: CaptureLogfire) -> None:
 
@@ -4490,7 +4494,7 @@ class TestCompactionSpan:
         spans = _compact_spans(capfire)
         # The orchestrator drives each tier's `compact` directly, so only one span is emitted.
         assert len(spans) == 1
-        assert spans[0]['attributes']['compaction.strategy'] == 'TieredCompaction'
+        assert spans[0]['attributes']['compaction.strategy'] == 'tiered'
 
     async def test_tiered_reports_a_target_its_tiers_cannot_reach(
         self, capfire: CaptureLogfire, caplog: pytest.LogCaptureFixture
@@ -4592,7 +4596,7 @@ class TestCompactionSpan:
 
         spans = _compact_spans(capfire)
         assert len(spans) == 1
-        assert spans[0]['attributes']['compaction.strategy'] == 'DeduplicateFileReads'
+        assert spans[0]['attributes']['compaction.strategy'] == 'deduplicate_file_reads'
 
     async def test_clear_tool_results_emits_span(self, capfire: CaptureLogfire) -> None:
         # ClearToolResults is otherwise only exercised inside TieredCompaction, which reports the
@@ -4608,7 +4612,7 @@ class TestCompactionSpan:
 
         spans = _compact_spans(capfire)
         assert len(spans) == 1
-        assert spans[0]['attributes']['compaction.strategy'] == 'ClearToolResults'
+        assert spans[0]['attributes']['compaction.strategy'] == 'clear_tool_results'
 
 
 # ---------------------------------------------------------------------------
@@ -5114,7 +5118,7 @@ class TestReceiptSpanEvent:
         receipt_events = [e for e in events if e['name'] == 'compaction.receipt']
         assert len(receipt_events) == 1
         attrs = receipt_events[0]['attributes']
-        assert attrs['compaction.receipt.strategy'] == 'SlidingWindowCompaction'
+        assert attrs['compaction.receipt.strategy'] == 'sliding_window'
         assert attrs['compaction.receipt.by'] == 'the harness'
         assert 'compaction.receipt.handle' not in attrs
 
@@ -7131,3 +7135,98 @@ def test_estimate_drops_loaded_capability_statements_from_before_a_compaction():
     without = estimate_token_count([ModelRequest(parts=[UserPromptPart('')]), compacted, window_opener])
 
     assert with_loaded == without
+
+
+@pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
+@pytest.mark.parametrize('with_file', [True, False], ids=['file', 'no_file'])
+async def test_sliding_window_keeps_a_resumed_request_file_understanding_rewrote_out_of_new_messages(with_file: bool):
+    """
+    When the resumed request holds a file the model can't read, `FileUnderstanding` replaces it in history with a copy
+    that records the file's description, after the resuming step tracked the request. When `SlidingWindowCompaction`
+    later drops messages after it, `new_messages()` still starts right after the rewritten request, as it does for the
+    same run without the file. Regression test for https://github.com/pydantic/pydantic-ai/issues/15232.
+
+    Not a VCR test: `new_messages()` depends only on how the run changes the history between model requests, which
+    no provider response affects.
+    """
+    call_count = 0
+
+    def model_function(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        nonlocal call_count
+        call_count += 1
+        if call_count < 3:
+            return ModelResponse(parts=[ToolCallPart('lookup', {}, tool_call_id=f'call_{call_count}')])
+        return ModelResponse(parts=[TextPart('done')])
+
+    def describe(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[TextPart('A chart.')])
+
+    agent = Agent(
+        FunctionModel(model_function, profile=ModelProfile(supports_image_input=False)),
+        capabilities=[
+            FileUnderstanding(fallback_subagent_model=FunctionModel(describe)),
+            CompactPastMessages(4),
+            SlidingWindowCompaction(keep_messages=2),
+        ],
+    )
+
+    @agent.tool_plain
+    def lookup() -> str:
+        return 'value'
+
+    content: list[str | BinaryContent] = ['Describe this.']
+    if with_file:
+        content.append(BinaryContent(b'\x89PNG', media_type='image/png'))
+    result = await agent.run(message_history=[ModelRequest(parts=[UserPromptPart(content)])])
+
+    # The compaction's note goes first, then the resumed request, which `FileUnderstanding` rewrote only when it held
+    # the file.
+    note, resumed, *_ = result.all_messages()
+    assert isinstance(note, ModelRequest) and isinstance(note.parts[0], CompactionPart)
+    assert isinstance(resumed, ModelRequest)
+    assert ('__pydantic_ai__' in (resumed.metadata or {})) == with_file
+    assert result.new_messages() == result.all_messages()[2:]
+
+
+@pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
+async def test_sliding_window_keeps_older_messages_out_of_new_messages_when_it_relocates_a_pinned_part():
+    """
+    When the resumed request holds a pinned part, `SlidingWindowCompaction` drops that request after a tool call and
+    gathers the pinned part into a request of its own ahead of the retained first user request. The system prompt the
+    older request carries goes ahead of the compaction's note, as the standing system prompt, and stays out of
+    `new_messages()`.
+
+    Not a VCR test: `new_messages()` depends only on how the run changes the history between model requests, which
+    no provider response affects.
+    """
+    call_count = 0
+
+    def model_function(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        nonlocal call_count
+        call_count += 1
+        if call_count < 3:
+            return ModelResponse(parts=[ToolCallPart('lookup', {}, tool_call_id=f'call_{call_count}')])
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent = Agent(
+        FunctionModel(model_function), capabilities=[CompactPastMessages(4), SlidingWindowCompaction(keep_messages=2)]
+    )
+
+    @agent.tool_plain
+    def lookup() -> str:
+        return 'value'
+
+    result = await agent.run(
+        message_history=[
+            ModelRequest(parts=[SystemPromptPart('Older system prompt'), UserPromptPart('first')]),
+            ModelResponse(parts=[TextPart('answer')]),
+            ModelRequest(parts=[pin('remember this')]),
+        ]
+    )
+
+    assert not any(
+        isinstance(part, SystemPromptPart)
+        for message in result.new_messages()
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+    )

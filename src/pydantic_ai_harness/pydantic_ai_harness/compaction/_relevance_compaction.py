@@ -90,11 +90,10 @@ from pydantic_ai_harness.compaction._summarizing_compaction import (
     bridge_summary,
     extract_previous_summary,
     format_transcript,
-    is_legacy_summary,
     record_summary_calls,
     write_summary,
 )
-from pydantic_ai_harness.compaction._summary import WrittenSummary, is_summary_part, summary_request
+from pydantic_ai_harness.compaction._summary import WrittenSummary, is_legacy_summary, is_summary_part, summary_request
 
 if TYPE_CHECKING:
     from opentelemetry.trace import Span
@@ -222,6 +221,8 @@ class RelevanceCompaction(AbstractCapability[AgentDepsT]):
         ```
     """
 
+    strategy_id = 'relevance'
+
     model: Model | KnownModelName | str
     """The judge: the model that judges each step, a decision model or any model that supports structured output."""
 
@@ -339,7 +340,7 @@ class RelevanceCompaction(AbstractCapability[AgentDepsT]):
         compaction_ctx = context_for_compaction(ctx, request)
         return await traced_compaction(
             ctx,
-            strategy='RelevanceCompaction',
+            strategy=self.strategy_id,
             request=request,
             compact=lambda: self._compact(compaction_ctx, request),
             tokenizer=self.tokenizer,
@@ -347,7 +348,7 @@ class RelevanceCompaction(AbstractCapability[AgentDepsT]):
 
     async def _compact(self, ctx: RunContext[AgentDepsT], request: CompactionRequest) -> CompactionResult | None:
         messages = request.messages
-        if declines_for_request_limit(ctx, 'RelevanceCompaction', request, self.tokenizer):
+        if declines_for_request_limit(ctx, self.strategy_id, request, self.tokenizer):
             return None
         try:
             result, receipts = await with_receipts(lambda: self._compacted(ctx, request))
@@ -356,7 +357,7 @@ class RelevanceCompaction(AbstractCapability[AgentDepsT]):
                 raise
             record_failed_compaction(
                 ctx,
-                strategy='RelevanceCompaction',
+                strategy=self.strategy_id,
                 skipped='summary_failed',
                 error=error,
                 messages=messages,
@@ -365,7 +366,7 @@ class RelevanceCompaction(AbstractCapability[AgentDepsT]):
             return None
         if result is None:
             return None
-        if not (is_manual(request.reason) or is_smaller(ctx, 'RelevanceCompaction', messages, result, self.tokenizer)):
+        if not (is_manual(request.reason) or is_smaller(ctx, self.strategy_id, messages, result, self.tokenizer)):
             # Unused, so no `CompactionResult` carries what writing it cost.
             ctx.usage.incr(result.usage)
             return None
@@ -572,7 +573,7 @@ class RelevanceCompaction(AbstractCapability[AgentDepsT]):
             protected_tail=len(tail),
             insert_at=1 + len(added),
         )
-        return handler_result('relevance', request, compacted, part, usage=sum_usage(usages) if usages else None)
+        return handler_result(self.strategy_id, request, compacted, part, usage=sum_usage(usages) if usages else None)
 
     def _note(
         self,
@@ -588,7 +589,7 @@ class RelevanceCompaction(AbstractCapability[AgentDepsT]):
             handle = discover_transcript_handle(ctx)
             record_receipt(
                 ReceiptInfo(
-                    strategy='RelevanceCompaction',
+                    strategy=self.strategy_id,
                     dropped_messages=len(removed),
                     dropped_tokens=dropped_tokens,
                     by='RelevanceCompaction',
@@ -661,7 +662,7 @@ class RelevanceCompaction(AbstractCapability[AgentDepsT]):
         handle = discover_transcript_handle(ctx)
         record_receipt(
             ReceiptInfo(
-                strategy='RelevanceCompaction',
+                strategy=self.strategy_id,
                 dropped_messages=len(removed),
                 dropped_tokens=dropped_tokens,
                 by='RelevanceCompaction',

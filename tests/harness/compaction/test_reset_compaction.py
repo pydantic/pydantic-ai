@@ -813,7 +813,8 @@ class TestResetCompaction:
             part.capability_id for message in known for part in message.parts if isinstance(part, ResetNoticePart)
         ] == snapshot(['reset_compaction'])
 
-    async def test_a_history_without_a_user_prompt_keeps_only_the_notice_and_the_tail(self) -> None:
+    async def test_a_history_without_a_user_prompt_keeps_its_system_prompt_the_notice_and_the_tail(self) -> None:
+        """A run started without a prompt sends its system prompt alone, and a reset mustn't drop it."""
         history: list[ModelMessage] = [
             ModelRequest(parts=[SystemPromptPart('Be brief.')]),
             _call('Paris', 'c1'),
@@ -1205,5 +1206,5 @@ async def test_the_span_records_the_reset_number(capfire: CaptureLogfire) -> Non
     await agent.run('Go on.', message_history=_history(), conversation_id=_CONVERSATION)
 
     [span] = [s for s in capfire.exporter.exported_spans_as_dict() if s['name'] == 'compact_messages']
-    assert span['attributes']['compaction.strategy'] == 'ResetCompaction'
+    assert span['attributes']['compaction.strategy'] == 'reset'
     assert span['attributes']['compaction.reset.number'] == 1

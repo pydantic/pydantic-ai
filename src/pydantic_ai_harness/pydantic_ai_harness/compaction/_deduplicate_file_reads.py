@@ -61,6 +61,8 @@ class DeduplicateFileReads(AbstractCapability[AgentDepsT]):
         ```
     """
 
+    strategy_id = 'deduplicate_file_reads'
+
     _: KW_ONLY
     file_key: Callable[[ToolCallPart], str | None]
     """Map a tool call to a stable file key, or `None` if it is not a file read."""
@@ -83,7 +85,7 @@ class DeduplicateFileReads(AbstractCapability[AgentDepsT]):
         """
         return await traced_compaction(
             ctx,
-            strategy='DeduplicateFileReads',
+            strategy=self.strategy_id,
             request=request,
             compact=lambda: self._compact(request),
             tokenizer=self.tokenizer,
@@ -117,4 +119,4 @@ class DeduplicateFileReads(AbstractCapability[AgentDepsT]):
         if not count:
             return None
         compacted, part = with_cleared_note(cleared, count)
-        return handler_result('deduplicate_file_reads', request, compacted, part)
+        return handler_result(self.strategy_id, request, compacted, part)

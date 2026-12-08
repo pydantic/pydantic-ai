@@ -186,16 +186,21 @@ Each reading carries `used_tokens`, `window_tokens`, `fraction`, and `resolved` 
 
 Between runs, such as when a user types `/compact`, call [`agent.compact_history()`][pydantic_ai.agent.AbstractAgent.compact_history] on your agent: it compacts with the agent's capabilities, instructions and instrumentation, with reason `'manual'`, and returns the compaction's record too. Or pass `compact=` to the next run, so the next message is answered from the compacted history. `compact_now` compacts with a strategy that isn't on an agent: it's a thin wrapper that calls `compact_history` on an `Agent(model, capabilities=[strategy])`:
 
-```python {test="skip"}
+```python
+from pydantic_ai import ModelMessage
 from pydantic_ai_harness import SummarizingCompaction
 from pydantic_ai_harness.compaction import compact_now
 
-history = await compact_now(
-    SummarizingCompaction(keep_messages=20),
-    history,
-    model='{{ anthropic:medium }}',
-    focus='the auth refactor, not the earlier CSS work',
-)
+strategy = SummarizingCompaction(keep_messages=20)
+
+
+async def compact_command(history: list[ModelMessage]) -> list[ModelMessage]:
+    return await compact_now(
+        strategy,
+        history,
+        model='{{ anthropic:medium }}',
+        focus='the auth refactor, not the earlier CSS work',
+    )
 ```
 
 It returns the `history` it was given when nothing was compacted. A `'manual'` compaction runs at any history size, a summary that fails raises, and `TieredCompaction` runs its tiers until one compacts, even when the history already fits its target. The strategy's `compact_messages` [span](#tracing) goes to the tracer of the instrumentation [`Agent.instrument_all()`][pydantic_ai.agent.Agent.instrument_all] set, or to `tracer=` when you pass one. `tokenizer=` is deprecated and ignored: the span measures with the strategy's own `tokenizer`.
@@ -364,7 +369,7 @@ agent = Agent(
 
 The replacement happens as soon as the call is accepted, in a hook after the tool runs, so it holds even when the run then ends or pauses for an approval. It persists in the run's message history as a cleared result does, and the tool call stays paired with it. Only results the model's latest response answered can be pruned, so the edit lands at the end of the history and the cached prefix before it is kept. The tool return tells the model when a call is refused: for an ID that is not one of those results, a typed result that `ClearToolResults` would also leave intact, or a summary that is not shorter than the result.
 
-A prune isn't a compaction request: it edits the one result, and compaction on a later request works on the pruned history. `CompactionThreshold` and `ReportContextUsage` anchor their estimates on the [usage of the latest response](#what-counts-toward-the-fraction), which still counts the pruned result, so a prune lowers those estimates from the following response on. A prune emits a `compact_messages` [span](#tracing) with `compaction.strategy` set to `PruneToolResults` and `compaction.model_requested` set. The original result is not kept in the history; with instrumentation that includes content, the tool's execution span still records it.
+A prune isn't a compaction request: it edits the one result, and compaction on a later request works on the pruned history. `CompactionThreshold` and `ReportContextUsage` anchor their estimates on the [usage of the latest response](#what-counts-toward-the-fraction), which still counts the pruned result, so a prune lowers those estimates from the following response on. A prune emits a `compact_messages` [span](#tracing) with `compaction.strategy` set to `prune_tool_results` and `compaction.model_requested` set. The original result is not kept in the history; with instrumentation that includes content, the tool's execution span still records it.
 
 ## `ClampOversizedMessages`: surviving a runaway generation
 
@@ -774,7 +779,7 @@ The span name is always `compact_messages`, with the strategy as an attribute, t
 | Attribute | Type | Meaning |
 |---|---|---|
 | `gen_ai.conversation.compacted` | bool | `true` when the history was compacted, absent on a skipped attempt |
-| `compaction.strategy` | str | Strategy class name, such as `SummarizingCompaction` |
+| `compaction.strategy` | str | Stable identifier of the strategy whose span it is, such as `summarizing`, `tiered` or `fallback` (see [events](#events)) |
 | `compaction.handler` | str | The [handler](../capabilities/compaction.md#compaction-events) id of the strategy that compacted, also on the run result's `compactions`: `summarizing`, `sliding_window`, `clear_tool_results`, `deduplicate_file_reads`, `relevance`, `reset` or `tiered`; `FallbackCompaction` reports its strategy's. Absent on a skipped attempt |
 | `compaction.reason` | str | Why compaction was requested: `threshold`, `manual`, `model_requested`, `context_overflow`, or another reason core or a capability gave. Absent on a skipped attempt |
 | `compaction.messages_before` | int | Message count before compaction |
@@ -798,6 +803,42 @@ Only `gen_ai.conversation.compacted` comes from the OpenTelemetry GenAI semantic
 `FallbackCompaction` with `background_start` also emits a `background_compaction` span around the background work, with `compaction.strategy` and `compaction.messages_before`. It ends with the work, possibly after the run that started it, and records a failure. The summary run inside it is the same `summarizing_compaction` agent run.
 
 `RelevanceCompaction` adds a `select compaction steps` span inside `compact_messages`, recording the step count and how many were judged rather than remembered (`relevance_compaction.steps`, `relevance_compaction.steps_judged`), each tier's steps and tokens (`relevance_compaction.keep.steps`, `relevance_compaction.keep.tokens`, and likewise for `reduce` and `drop`), and one `relevance_compaction.step` event per step with its position, size, both answers, whether it was remembered, and its tier. No message content is recorded. The judge's own runs are not instrumented, because their prompts carry the conversation.
+
+## Events
+
+Every strategy compacts from core's compaction step, as a [`compact_history`](../capabilities/compaction.md) handler, so core emits [`CompactionStartEvent`][pydantic_ai.messages.CompactionStartEvent] and [`CompactionEndEvent`][pydantic_ai.messages.CompactionEndEvent] around it, as it does for [provider-native compaction](../capabilities/compaction.md#compaction-events): one listener sees both. The start event comes before any strategy runs, with the request's `reason`: `'threshold'` from `CompactionThreshold`, `'model_requested'` with the model's `focus` from `CompactOnRequest`, `'manual'` from `compact_now` or [`agent.compact_history()`][pydantic_ai.agent.AbstractAgent.compact_history], or `'context_overflow'`. It's dispatched immediately: a capability listener ([`@on_event`][pydantic_ai.capabilities.on_event], `hooks.on.event`) or `@agent.on_event` can [`cancel()`][pydantic_ai.messages.CompactionStartEvent.cancel] it, which skips the compaction and drops the request. No strategy runs, so a cancelled attempt records no `compact_messages` span and no receipt, and `CompactionThreshold` asks again on the next request that's still over it.
+
+The end event follows when a strategy compacted, with the [`CompactionRecord`][pydantic_ai.messages.CompactionRecord] the run result lists in [`compactions`][pydantic_ai.agent.AgentRunResult.compactions]; its `handler` is the strategy's identifier. Every strategy leaves a [`CompactionPart`][pydantic_ai.messages.CompactionPart] for the record: a summary, or a note of the messages it left out or the results it cleared. A strategy that declines, because there was nothing to compact, leaves the start event without an end event.
+
+`TieredCompaction` is one handler, so its tiers emit one pair, with handler `tiered`, and cancelling the start event skips every tier. `FallbackCompaction` emits one pair too, with the handler of the strategy whose compaction it kept. `PruneToolResults` and `ClampOversizedMessages` aren't compaction handlers: they edit the history from their own hooks and emit no compaction events, only their `compact_messages` span. The work `FallbackCompaction(background_start=...)` runs in the background emits no events either; the compaction that takes its result does.
+
+The span's `compaction.strategy`, a receipt's strategy and the record's `handler` are the strategy's stable identifier, such as `summarizing` or `sliding_window`. A compaction capability of your own names itself with the `handler` of the `CompactionResult` it returns.
+
+```python
+from dataclasses import dataclass
+from typing import Any
+
+from pydantic_ai import Agent, RunContext
+from pydantic_ai.capabilities import AbstractCapability, CompactionThreshold, on_event
+from pydantic_ai.messages import CompactionStartEvent
+from pydantic_ai_harness import SlidingWindowCompaction
+
+
+@dataclass
+class HoldCompaction(AbstractCapability[Any]):
+    activity_in_progress: bool = False
+
+    @on_event(CompactionStartEvent)
+    async def hold(self, ctx: RunContext[Any], event: CompactionStartEvent) -> None:
+        if self.activity_in_progress:
+            event.cancel('activity state has not been saved')
+
+
+agent = Agent(
+    '{{ anthropic:medium }}',
+    capabilities=[CompactionThreshold(fraction=0.8), SlidingWindowCompaction(keep_messages=40), HoldCompaction()],
+)
+```
 
 ## Compaction receipts
 

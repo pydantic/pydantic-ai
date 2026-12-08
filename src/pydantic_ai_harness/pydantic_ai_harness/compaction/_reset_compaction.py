@@ -33,6 +33,7 @@ from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai_harness._work_log_kinds import WORK_LOG_READ_KIND, WORK_LOG_SEARCH_KIND
 from pydantic_ai_harness.compaction._handler import (
     TRIGGER_FIELDS,
+    current_standing,
     handler_result,
     latest_compaction,
     reject_trigger_fields,
@@ -211,6 +212,8 @@ class ResetCompaction(AbstractCapability[AgentDepsT]):
         ```
     """
 
+    strategy_id = 'reset'
+
     work_log: WorkLog[AgentDepsT]
     """The `WorkLog` registered on the same agent, whose log the notice points at."""
 
@@ -291,7 +294,7 @@ class ResetCompaction(AbstractCapability[AgentDepsT]):
             return None
         return await traced_compaction(
             ctx,
-            strategy='ResetCompaction',
+            strategy=self.strategy_id,
             request=request,
             compact=lambda: self._compact(ctx, request),
             tokenizer=self.tokenizer,
@@ -348,9 +351,10 @@ class ResetCompaction(AbstractCapability[AgentDepsT]):
         cleared_text = '1 earlier message was' if cleared == 1 else f'{cleared} earlier messages were'
         part = CompactionPart(content=f'{cleared_text} cleared.')
         notice = await self._notice_parts(ctx, facts, kept_responses=sum(isinstance(m, ModelResponse) for m in tail))
-        parts: list[ModelRequestPart] = [*standing, part, *notice]
+        kept = [*head, *turns, *tail]
+        parts: list[ModelRequestPart] = [*current_standing(standing, messages, kept), part, *notice]
         compacted = reinject_pinned(messages, [ModelRequest(parts=parts), *head, *turns, *tail], insert_at=1)
-        return handler_result('reset', request, compacted, part)
+        return handler_result(self.strategy_id, request, compacted, part)
 
     def _kept_turns(self, messages: list[ModelMessage], cutoff: int, first: ModelRequest | None) -> list[ModelRequest]:
         """The requests before *cutoff* that start a user turn after the first, with `keep_user_prompts`."""

@@ -586,15 +586,19 @@ class TestCommand:
         with pytest.raises(ValueError, match=r'^Add your Fake key in /keys\.$'):
             await plugin_of(load(checkout)).command(['fake'])
 
-    @pytest.mark.parametrize('args', [['nope'], ['fake', 'extra']])
+    @pytest.mark.parametrize(
+        'args', [['nope'], ['fake', 'extra'], ['bubblewrap', 'maybe'], ['bubblewrap', 'on', 'now']]
+    )
     async def test_usage(self, checkout: Path, provider: FakeProvider, args: list[str]) -> None:
-        with pytest.raises(ValueError, match=r'^Usage: /sandbox \[fake \| delete\]$'):
+        with pytest.raises(ValueError, match=r'^Usage: /sandbox \[fake \| bubblewrap \[on \| off\] \| delete\]$'):
             await plugin_of(load(checkout)).command(args)
 
     def test_complete(self, checkout: Path, provider: FakeProvider) -> None:
         plugin = plugin_of(load(checkout))
-        assert list(plugin.complete([])) == list(plugin.complete(['f'])) == ['fake', 'delete']
+        assert list(plugin.complete([])) == list(plugin.complete(['f'])) == ['fake', 'bubblewrap', 'delete']
         assert list(plugin.complete(['fake', ''])) == []
+        assert list(plugin.complete(['bubblewrap', ''])) == ['on', 'off']
+        assert list(plugin.complete(['bubblewrap', 'on', ''])) == []
 
     def test_complete_offers_the_shipped_providers(self, checkout: Path) -> None:
         assert list(plugin_of(load(checkout)).complete([])) == [
@@ -607,6 +611,7 @@ class TestCommand:
             'render',
             'sprites',
             'kubernetes',
+            'bubblewrap',
             'delete',
         ]
 
@@ -2540,7 +2545,8 @@ class TestLocal:
         assert computer_use_command.name == 'computer-use'
         assert command.description == (
             'Run a new conversation in a sandbox (local smol, local boxlite, e2b, boxd, daytona, opensandbox, modal, '
-            'render, sprites, kubernetes; local ones run a VM on this machine), or show where it runs'
+            "render, sprites, kubernetes; local ones run a VM on this machine), wrap this folder's commands in "
+            'bubblewrap on Linux, or show where it runs'
         )
         assert await plugin.command([]) == (
             'This conversation runs on this machine. /sandbox local smol or /sandbox local boxlite or /sandbox e2b or '

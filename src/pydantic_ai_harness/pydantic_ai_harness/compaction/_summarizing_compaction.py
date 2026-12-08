@@ -10,7 +10,7 @@ from collections.abc import AsyncIterable, Callable, Mapping, Sequence
 from dataclasses import KW_ONLY, dataclass, field, replace
 from datetime import UTC, datetime
 from string import Formatter
-from typing import TYPE_CHECKING, Any, ClassVar, Generic, Literal, TypeAlias, TypeGuard, cast
+from typing import TYPE_CHECKING, Any, ClassVar, Generic, Literal, TypeAlias, cast
 
 # `EventStreamHandler` holds the forward reference `'AsyncIterable[_messages.AgentStreamEvent]'`, which the
 # `AgentSpec` schema resolves against this module's globals.
@@ -55,7 +55,6 @@ from pydantic_ai_harness._inherited_settings import (
     inherited_settings_adapter,
 )
 from pydantic_ai_harness._message_text import capability_part_text, tool_return_text, user_prompt_text, with_text
-from pydantic_ai_harness._provenance import harness_origin
 from pydantic_ai_harness._usage import reserved_usage_limits
 from pydantic_ai_harness._warn import (
     HarnessDeprecationWarning,
@@ -106,7 +105,9 @@ from pydantic_ai_harness.compaction._shared import (
     tool_pair_boundaries,
 )
 from pydantic_ai_harness.compaction._summary import (
+    SUMMARY_PREFIX,
     WrittenSummary,
+    is_legacy_summary,
     is_summary_part,
     summary_request,
 )
@@ -155,12 +156,6 @@ preamble, no markdown fences.
 _DEFAULT_INSTRUCTIONS = (
     'You are a context summarization assistant. Extract the most important information from conversations.'
 )
-
-SUMMARY_PREFIX = 'Summary of previous conversation:\n\n'
-"""The text opening the summary `SystemPromptPart` that earlier releases wrote.
-
-Summaries are now a `CompactionPart`; this only recognizes ones in histories saved before that.
-"""
 
 # Anchored-incremental update instruction (opencode mechanism): the previous summary is fed
 # back as an anchor to update in place rather than a summary to re-summarize, which avoids
@@ -448,20 +443,6 @@ def _is_user_turn_part(part: ModelRequestPart) -> bool:
     )
 
 
-def is_legacy_summary(part: ModelRequestPart | ModelResponsePart) -> TypeGuard[SystemPromptPart]:
-    """Whether *part* is a summary written by a release that stored it as a system prompt.
-
-    Recognized by its text, since those releases set no metadata on it, so a user system prompt that opens with the
-    same sentence counts too. A system prompt a harness capability marked with its `origin`, such as a lasting
-    `SystemReminders` reminder, is that capability's and never a summary.
-    """
-    return (
-        isinstance(part, SystemPromptPart)
-        and part.content.startswith(SUMMARY_PREFIX)
-        and harness_origin(part.metadata) is None
-    )
-
-
 def extract_previous_summary(messages: list[ModelMessage]) -> str | None:
     """Extract the most recent compaction summary from the message history.
 
@@ -659,6 +640,8 @@ class SummarizingCompaction(AbstractCapability[AgentDepsT]):
         ```
     """
 
+    strategy_id = 'summarizing'
+
     model: Model | KnownModelName | str | None = None
     """Model used to generate summaries.
 
@@ -832,7 +815,7 @@ class SummarizingCompaction(AbstractCapability[AgentDepsT]):
         compaction_ctx = context_for_compaction(ctx, request)
         return await traced_compaction(
             ctx,
-            strategy='SummarizingCompaction',
+            strategy=self.strategy_id,
             request=request,
             compact=lambda: self._compact(compaction_ctx, request),
             tokenizer=self.tokenizer,
@@ -840,7 +823,7 @@ class SummarizingCompaction(AbstractCapability[AgentDepsT]):
 
     async def _compact(self, ctx: RunContext[AgentDepsT], request: CompactionRequest) -> CompactionResult | None:
         messages = request.messages
-        if declines_for_request_limit(ctx, 'SummarizingCompaction', request, self.tokenizer):
+        if declines_for_request_limit(ctx, self.strategy_id, request, self.tokenizer):
             return None
         try:
             result, receipts = await with_receipts(lambda: self._summarized(ctx, request))
@@ -849,7 +832,7 @@ class SummarizingCompaction(AbstractCapability[AgentDepsT]):
                 raise
             record_failed_compaction(
                 ctx,
-                strategy='SummarizingCompaction',
+                strategy=self.strategy_id,
                 skipped='summary_failed',
                 error=error,
                 messages=messages,
@@ -858,9 +841,7 @@ class SummarizingCompaction(AbstractCapability[AgentDepsT]):
             return None
         if result is None:
             return None
-        if not (
-            is_manual(request.reason) or is_smaller(ctx, 'SummarizingCompaction', messages, result, self.tokenizer)
-        ):
+        if not (is_manual(request.reason) or is_smaller(ctx, self.strategy_id, messages, result, self.tokenizer)):
             # Unused, so no `CompactionResult` carries what writing it cost.
             ctx.usage.incr(result.usage)
             return None
@@ -927,7 +908,7 @@ class SummarizingCompaction(AbstractCapability[AgentDepsT]):
         part = summary_message.parts[0]
         assert isinstance(part, CompactionPart)
         usage = None if isinstance(written, str) else written.usage
-        return handler_result('summarizing', request, result, part, usage=usage)
+        return handler_result(self.strategy_id, request, result, part, usage=usage)
 
     def _cutoff(self, messages: list[ModelMessage]) -> int | None:
         """Where the messages to summarize end, or `None` when there's nothing to summarize."""
@@ -1058,7 +1039,7 @@ class SummarizingCompaction(AbstractCapability[AgentDepsT]):
         by = summarizer or 'the summarizer model'
         record_receipt(
             ReceiptInfo(
-                strategy='SummarizingCompaction',
+                strategy=self.strategy_id,
                 dropped_messages=len(to_summarize),
                 dropped_tokens=dropped_tokens,
                 by=by,

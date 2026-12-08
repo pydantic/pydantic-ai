@@ -72,6 +72,8 @@ class TieredCompaction(AbstractCapability[AgentDepsT]):
         ```
     """
 
+    strategy_id = 'tiered'
+
     tiers: Sequence[AbstractCapability[AgentDepsT]]
     """Strategies to apply in order, cheap-to-expensive.  The last is typically a summarizer."""
 
@@ -143,7 +145,7 @@ class TieredCompaction(AbstractCapability[AgentDepsT]):
         """Apply tiers in order until the history fits the target or tiers run out. A `focus` reaches every tier."""
         return await traced_compaction(
             ctx,
-            strategy='TieredCompaction',
+            strategy=self.strategy_id,
             request=request,
             compact=lambda: self._escalate(ctx, request),
             tokenizer=self.tokenizer,
@@ -209,7 +211,7 @@ class TieredCompaction(AbstractCapability[AgentDepsT]):
         return CompactionResult(
             messages=last.messages,
             part=last.part,
-            handler='tiered',
+            handler=self.strategy_id,
             kept_from=kept_tail_start(last.messages, request.messages, last.part),
             usage=sum_usage([result.usage for result in results]),
             metadata={'tiers': [result.handler for result in results]},

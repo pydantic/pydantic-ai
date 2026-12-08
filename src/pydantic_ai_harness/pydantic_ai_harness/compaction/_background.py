@@ -14,6 +14,7 @@ from pydantic_ai.models import AbstractModel, Model, ModelRequestParameters
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.usage import RequestUsage
 from pydantic_ai_harness.compaction._handler import measured_by_caller, untraced
+from pydantic_ai_harness.compaction._shared import strategy_id
 
 _SPAN_NAME = 'background_compaction'
 
@@ -77,7 +78,7 @@ async def _compact_traced(
 ) -> CompactionResult | None:
     with ctx.tracer.start_as_current_span(
         _SPAN_NAME,
-        attributes={'compaction.strategy': type(strategy).__name__, 'compaction.messages_before': len(messages)},
+        attributes={'compaction.strategy': strategy_id(strategy), 'compaction.messages_before': len(messages)},
     ):
         # Ahead of the threshold: the result is only used once it's crossed, if it still fits. An early automatic
         # compaction, so `'threshold'`: a strategy declines one that would spend the run's last turn, and a reset one

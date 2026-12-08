@@ -512,7 +512,7 @@ agent = Agent(
 
 The replacement happens as soon as the call is accepted, in a hook after the tool runs, so it holds even when the run then ends or pauses for an approval. It persists in the run's message history as a cleared result does, and the tool call stays paired with it. Only results the model's latest response answered can be pruned, so the edit lands at the end of the history and the cached prefix before it is kept. The tool return tells the model when a call is refused: for an ID that is not one of those results, a typed result that `ClearToolResults` would also leave intact, or a summary that is not shorter than the result.
 
-A prune isn't a compaction request: it edits the one result, and compaction on a later request works on the pruned history. `CompactionThreshold` and `ReportContextUsage` anchor their estimates on the [usage of the latest response](#what-counts-toward-the-fraction), which still counts the pruned result, so a prune lowers those estimates from the following response on. A prune emits a `compact_messages` [span](#tracing) with `compaction.strategy` set to `PruneToolResults` and `compaction.model_requested` set. The original result is not kept in the history; with instrumentation that includes content, the tool's execution span still records it.
+A prune isn't a compaction request: it edits the one result, and compaction on a later request works on the pruned history. `CompactionThreshold` and `ReportContextUsage` anchor their estimates on the [usage of the latest response](#what-counts-toward-the-fraction), which still counts the pruned result, so a prune lowers those estimates from the following response on. A prune emits a `compact_messages` [span](#tracing) with `compaction.strategy` set to `prune_tool_results` and `compaction.model_requested` set. The original result is not kept in the history; with instrumentation that includes content, the tool's execution span still records it.
 
 ## `ClampOversizedMessages`: surviving a runaway generation
 
@@ -1280,7 +1280,7 @@ cardinality low:
 | Attribute | Type | Meaning |
 |---|---|---|
 | `gen_ai.conversation.compacted` | bool | `true` when the history was compacted, absent on a skipped attempt |
-| `compaction.strategy` | str | Strategy class name, such as `SummarizingCompaction` |
+| `compaction.strategy` | str | Stable identifier of the strategy whose span it is, such as `summarizing`, `tiered` or `fallback` (see "Events") |
 | `compaction.handler` | str | The handler id of the strategy that compacted, also on the run result's `compactions`: `summarizing`, `sliding_window`, `clear_tool_results`, `deduplicate_file_reads`, `relevance`, `reset` or `tiered`; `FallbackCompaction` reports its strategy's. Absent on a skipped attempt |
 | `compaction.reason` | str | Why compaction was requested: `threshold`, `manual`, `model_requested`, `context_overflow`, or another reason core or a capability gave. Absent on a skipped attempt |
 | `compaction.messages_before` | int | Message count before compaction |
@@ -1317,6 +1317,61 @@ step count and how many were judged rather than remembered (`relevance_compactio
 and `drop`), and one `relevance_compaction.step` event per step with its position, size, both
 answers, whether it was remembered, and its tier. No message content is recorded. The judge's own
 runs are not instrumented, because their prompts carry the conversation.
+
+## Events
+
+Every strategy compacts from core's compaction step, as a `compact_history` handler, so core emits
+`CompactionStartEvent` and `CompactionEndEvent` around it, as it does for provider-native
+compaction: one listener sees both. The start event comes before any strategy runs, with the
+request's `reason`: `'threshold'` from `CompactionThreshold`, `'model_requested'` with the model's
+`focus` from `CompactOnRequest`, `'manual'` from `compact_now` or `agent.compact_history()`, or
+`'context_overflow'`. It's dispatched immediately: a capability listener (`@on_event`,
+`hooks.on.event`) or `@agent.on_event` can `cancel()` it, which skips the compaction and drops the
+request. No strategy runs, so a cancelled attempt records no `compact_messages` span and no receipt,
+and `CompactionThreshold` asks again on the next request that's still over it.
+
+The end event follows when a strategy compacted, with the `CompactionRecord` the run result lists in
+`compactions`; its `handler` is the strategy's identifier. Every strategy leaves a `CompactionPart`
+for the record: a summary, or a note of the messages it left out or the results it cleared. A
+strategy that declines, because there was nothing to compact, leaves the start event without an end
+event.
+
+`TieredCompaction` is one handler, so its tiers emit one pair, with handler `tiered`, and cancelling
+the start event skips every tier. `FallbackCompaction` emits one pair too, with the handler of the
+strategy whose compaction it kept. `PruneToolResults` and `ClampOversizedMessages` aren't compaction
+handlers: they edit the history from their own hooks and emit no compaction events, only their
+`compact_messages` span. The work `FallbackCompaction(background_start=...)` runs in the background
+emits no events either; the compaction that takes its result does.
+
+The span's `compaction.strategy`, a receipt's strategy and the record's `handler` are the strategy's
+stable identifier, such as `summarizing` or `sliding_window`. A compaction capability of your own
+names itself with the `handler` of the `CompactionResult` it returns.
+
+```python
+from dataclasses import dataclass
+from typing import Any
+
+from pydantic_ai import Agent, RunContext
+from pydantic_ai.capabilities import AbstractCapability, CompactionThreshold, on_event
+from pydantic_ai.messages import CompactionStartEvent
+from pydantic_ai_harness import SlidingWindowCompaction
+
+
+@dataclass
+class HoldCompaction(AbstractCapability[Any]):
+    activity_in_progress: bool = False
+
+    @on_event(CompactionStartEvent)
+    async def hold(self, ctx: RunContext[Any], event: CompactionStartEvent) -> None:
+        if self.activity_in_progress:
+            event.cancel('activity state has not been saved')
+
+
+agent = Agent(
+    'anthropic:claude-sonnet-5',
+    capabilities=[CompactionThreshold(fraction=0.8), SlidingWindowCompaction(keep_messages=40), HoldCompaction()],
+)
+```
 
 ## Compaction receipts
 

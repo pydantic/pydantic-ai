@@ -140,7 +140,7 @@ class TestSummarizingCompaction:
         attributes = _compaction_attributes(span)
         assert attributes == snapshot(
             {
-                'compaction.strategy': 'SummarizingCompaction',
+                'compaction.strategy': 'summarizing',
                 'compaction.skipped': 'not_smaller',
                 'compaction.messages_before': 13,
                 'compaction.messages_after': IsInt(),
@@ -169,7 +169,7 @@ class TestSummarizingCompaction:
         [span] = _compact_spans(capfire)
         assert span['attributes']['error.type'] == f'pydantic_ai.exceptions.{error_type}'
         assert _compaction_attributes(span) == {
-            'compaction.strategy': 'SummarizingCompaction',
+            'compaction.strategy': 'summarizing',
             'compaction.skipped': 'summary_failed',
             'compaction.messages_before': 13,
             'compaction.tokens_before': 62,
@@ -283,7 +283,7 @@ class TestFallbackCompaction:
         skipped, compacted = _compact_spans(capfire)
         assert _compaction_attributes(skipped) == snapshot(
             {
-                'compaction.strategy': 'SummarizingCompaction',
+                'compaction.strategy': 'summarizing',
                 'compaction.skipped': 'not_smaller',
                 'compaction.messages_before': 13,
                 'compaction.messages_after': 4,
@@ -294,7 +294,7 @@ class TestFallbackCompaction:
         assert _compaction_attributes(compacted) == snapshot(
             {
                 'gen_ai.conversation.compacted': True,
-                'compaction.strategy': 'FallbackCompaction',
+                'compaction.strategy': 'fallback',
                 'compaction.handler': 'sliding_window',
                 'compaction.reason': 'threshold',
                 'compaction.messages_before': 13,
@@ -305,7 +305,7 @@ class TestFallbackCompaction:
         )
         # Only the strategy whose result was kept leaves a receipt.
         assert [event['attributes']['compaction.receipt.strategy'] for event in compacted['events']] == [
-            'SlidingWindowCompaction'
+            'sliding_window'
         ]
 
     async def test_a_summary_that_shrinks_the_history_is_kept(self, capfire: CaptureLogfire) -> None:
@@ -326,7 +326,7 @@ class TestFallbackCompaction:
         assert _compaction_attributes(span) == snapshot(
             {
                 'gen_ai.conversation.compacted': True,
-                'compaction.strategy': 'FallbackCompaction',
+                'compaction.strategy': 'fallback',
                 'compaction.handler': 'summarizing',
                 'compaction.reason': 'threshold',
                 'compaction.messages_before': 13,
@@ -352,7 +352,7 @@ class TestFallbackCompaction:
         [span] = _compact_spans(capfire)
         assert _compaction_attributes(span) == snapshot(
             {
-                'compaction.strategy': 'SummarizingCompaction',
+                'compaction.strategy': 'summarizing',
                 'compaction.skipped': 'not_smaller',
                 'compaction.messages_before': 13,
                 'compaction.messages_after': 3,

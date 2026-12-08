@@ -313,6 +313,15 @@ def record_failed_compaction(
         )
 
 
+def strategy_id(strategy: object) -> str:
+    """The stable identifier *strategy*'s span attributes, receipts and compaction records carry."""
+    declared = getattr(strategy, 'strategy_id', None)
+    if isinstance(declared, str) and declared:
+        return declared
+    name = type(strategy).__name__.removesuffix('Compaction') or type(strategy).__name__
+    return ''.join(f'_{c.lower()}' if c.isupper() else c for c in name).lstrip('_')
+
+
 # ---------------------------------------------------------------------------
 # Safe cutoff logic -- preserves tool-call / tool-return pairs
 # ---------------------------------------------------------------------------

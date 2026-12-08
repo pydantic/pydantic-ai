@@ -925,6 +925,9 @@ DURABLE_DBOS = Contract(
     'durable_dbos',
     applies=lambda _, case: case.calls is not None,
     exempt={
+        'BrowserUse': Exempt(
+            f"its browser agent's model requests don't run in DBOS steps, so recovery sends them again: {_ISSUES}14885"
+        ),
         'Timers': Exempt(
             'in-process timers cannot survive replay or worker restart; `Timers.durable_unsupported_reason` refuses every durable engine'
         ),
@@ -942,7 +945,7 @@ DURABLE_TEMPORAL = Contract(
     applies=lambda _, case: case.calls is not None,
     exempt={
         'BrowserUse': Exempt(
-            'it needs `browser_use`, which only the browser-use CI job installs, and that job runs no durable suite'
+            "without `llm`, `BrowserUse.durable_unsupported_reason` refuses Temporal: an activity has no run's model"
         ),
         'Timers': Exempt(
             'in-process timers cannot survive replay or worker restart; `Timers.durable_unsupported_reason` refuses every durable engine'

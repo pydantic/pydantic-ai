@@ -72,6 +72,8 @@ class ClearToolResults(AbstractCapability[AgentDepsT]):
         ```
     """
 
+    strategy_id = 'clear_tool_results'
+
     _: KW_ONLY
     keep_pairs: int = 3
     """Number of most-recent tool-call / tool-return pairs left untouched.
@@ -151,7 +153,7 @@ class ClearToolResults(AbstractCapability[AgentDepsT]):
         """
         return await traced_compaction(
             ctx,
-            strategy='ClearToolResults',
+            strategy=self.strategy_id,
             request=request,
             compact=lambda: self._compact(request),
             tokenizer=self.tokenizer,
@@ -186,7 +188,7 @@ class ClearToolResults(AbstractCapability[AgentDepsT]):
             if reclaimed < self.min_clear_tokens:
                 return None
         compacted, part = with_cleared_note(cleared, count)
-        return handler_result('clear_tool_results', request, compacted, part)
+        return handler_result(self.strategy_id, request, compacted, part)
 
     def _positions(self, pairs: list[ToolPair], start: int) -> tuple[set[PartPosition], set[PartPosition]]:
         """Where the results, and with `clear_tool_inputs` the calls, of *pairs* to clear are: after *start*."""

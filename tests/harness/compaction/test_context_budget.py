@@ -816,7 +816,7 @@ class TestCompactNow:
 
         [span] = [span for span in exporter.get_finished_spans() if span.name == 'compact_messages']
         assert span.attributes is not None
-        assert span.attributes['compaction.strategy'] == 'SlidingWindowCompaction'
+        assert span.attributes['compaction.strategy'] == 'sliding_window'
         assert span.attributes['compaction.reason'] == 'manual'
         assert span.attributes['compaction.handler'] == 'sliding_window'
         assert len(result) < 8
@@ -890,7 +890,7 @@ class TestCompactNowSpan:
         } == snapshot(
             {
                 'gen_ai.conversation.compacted': True,
-                'compaction.strategy': 'SlidingWindowCompaction',
+                'compaction.strategy': 'sliding_window',
                 'compaction.handler': 'sliding_window',
                 'compaction.reason': 'manual',
                 'compaction.messages_before': 9,
@@ -924,7 +924,7 @@ class TestCompactNowSpan:
 
         [span] = self._spans(capfire)
         assert (span['attributes']['compaction.strategy'], span['attributes']['compaction.handler']) == (
-            'TieredCompaction',
+            'tiered',
             'tiered',
         )
 
