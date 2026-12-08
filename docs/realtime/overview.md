@@ -262,10 +262,6 @@ See [Capabilities and hooks](capabilities.md) for the full mapping, and
 [hand off to a text agent](history.md#handing-off-to-a-text-agent) for structured output or deeper
 reasoning.
 
-Code shared by both kinds of run, such as a capability that skips token-based work in a session, can
-tell a realtime model apart with `isinstance(model, RealtimeModel)`, using
-[`RealtimeModel`][pydantic_ai.realtime.RealtimeModel] from `pydantic_ai.realtime`.
-
 ## Other ways to build voice
 
 The same realtime loop deploys to a browser or phone over [WebRTC or a WebSocket
