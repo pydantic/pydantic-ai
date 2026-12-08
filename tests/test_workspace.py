@@ -2386,9 +2386,6 @@ class _CaseFoldingWorkspace(FakeWorkspace):
     async def remove(self, path: str) -> None:
         await super().remove(self._stored(path))
 
-    async def exists(self, path: str) -> bool:
-        return await super().exists(self._stored(path))
-
 
 class _OwnWritesWorkspace(WrapperWorkspace):
     """A wrapper that overrides a file method, so `move` goes through its file methods."""
@@ -2397,12 +2394,13 @@ class _OwnWritesWorkspace(WrapperWorkspace):
         await super().write_bytes(path, data)
 
 
-async def test_a_move_to_another_case_keeps_the_file() -> None:
+@pytest.mark.parametrize('wrapped', [False, True])
+async def test_a_move_to_another_case_keeps_the_file(wrapped: bool) -> None:
     """On a filesystem that ignores case, writing the file onto its new spelling and removing the old one loses it."""
-    for wrap in (Workspace, lambda backend: _OwnWritesWorkspace(Workspace(backend))):
-        backend = _CaseFoldingWorkspace('case-folding', {'/workspace/notes.txt': b'notes'})
-        await wrap(backend).move('notes.txt', 'Notes.txt')
-        assert backend.files == {'/workspace/Notes.txt': b'notes'}
+    backend = _CaseFoldingWorkspace('case-folding', {'/workspace/notes.txt': b'notes'})
+    workspace = _OwnWritesWorkspace(Workspace(backend)) if wrapped else Workspace(backend)
+    await workspace.move('notes.txt', 'Notes.txt')
+    assert backend.files == {'/workspace/Notes.txt': b'notes'}
 
 
 async def test_a_move_to_another_case_replaces_that_file_where_case_matters() -> None:
