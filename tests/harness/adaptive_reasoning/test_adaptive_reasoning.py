@@ -124,6 +124,27 @@ class TestAdaptiveReasoning:
         )
         assert efforts == snapshot(['high', 'high'])
 
+    def test_approved_tool_with_prompt_is_deliberate(self):
+        efforts: list[object] = []
+        model = _model([_call('delete', '1')], efforts=efforts)
+        agent = _agent(model, AdaptiveReasoning())
+
+        @agent.tool_plain(requires_approval=True)
+        def delete(path: str) -> str:
+            return f'deleted {path}'
+
+        first = agent.run_sync('go', output_type=[str, DeferredToolRequests])
+        assert isinstance(first.output, DeferredToolRequests)
+        resumed = agent.run_sync(
+            'also check logs',
+            message_history=first.all_messages(),
+            deferred_tool_results=DeferredToolResults(approvals={'1': True}),
+        )
+        last_request = next(m for m in reversed(resumed.all_messages()) if isinstance(m, ModelRequest))
+        assert any(isinstance(p, ToolReturnPart) and p.outcome == 'success' for p in last_request.parts)
+        assert any(isinstance(p, UserPromptPart) for p in last_request.parts)
+        assert efforts == snapshot(['high', 'high'])
+
     def test_retry_feedback_is_deliberate(self):
         efforts: list[object] = []
         agent = Agent(_model([TextPart('first')], efforts=efforts), capabilities=[AdaptiveReasoning(routine='low')])
