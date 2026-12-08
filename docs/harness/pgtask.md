@@ -226,6 +226,12 @@ The suspension leaves `agent.run` as pgtask's own signal, as a durable sleep doe
 propagate to the worker. Changing a wait's `name`, or adding or removing a wait, changes the task's
 step names, so let in-flight tasks finish on the previous version before deploying it.
 
+Upgrading Pydantic AI to a version in which `run_stream()` hands a streamed call to a tool that
+requires approval or is external to a capability that resolves deferred tool calls, such as
+`HandleDeferredToolCalls`, adds that handler's tool call and model request steps to a run that ended
+on the call before, so tasks already in flight that call `run_stream()` with such a capability resume
+with a different step sequence: let them finish on the previous version before upgrading.
+
 ## Running tools at the same time
 
 By default the agent runs tool calls one at a time, inside a task or not. To run the tool calls from

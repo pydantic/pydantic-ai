@@ -232,6 +232,12 @@ they start, so pass `run_id=` to runs of one agent that start concurrently. A ru
 sub-agent called from a tool, takes its default from that task run's ID in the same way, so a retry of the chained task
 run gives it the same IDs. A run in a task that Render gives no task run ID gets a random ID.
 
+Upgrading Pydantic AI to a version in which `run_stream()` hands a streamed call to a tool that
+requires approval or is external to a capability that resolves deferred tool calls, such as
+`HandleDeferredToolCalls`, adds that handler's tool call and model request steps to a run that ended
+on the call before, so task runs already in flight that call `run_stream()` with such a capability retry
+with a different sequence of chained task runs: let them finish on the previous version before upgrading.
+
 ## 7. Call the agent from Python
 
 Your application decides when to start a run of `support`. It can send every request or only selected background jobs,
