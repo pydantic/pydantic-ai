@@ -1035,6 +1035,11 @@ with an effort override. A proxy that needs `chat_template_kwargs` instead of
 this native shape still needs custom parameters. Custom parameters win over the
 generated body on conflict.
 
+A `claude-agent` model offers the model only Pax's own tools by default. Its **Claude Code MCP
+Servers** setting also offers the MCP servers and claude.ai connectors set up for Claude Code.
+Claude Code runs those servers itself, so they don't appear in `/mcp` or Pax's tool lists, and
+neither Pax's tool approvals nor your Claude Code permission rules apply to them.
+
 Open `custom_params` for Code Puppy-style **Custom Params**. Enter adds or edits
 `key = value`; editing the key renames it, and clearing the text removes the pair. Esc goes back.
 Dotted keys nest in the request body's `extra_body`, for example:
