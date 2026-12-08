@@ -349,6 +349,17 @@ def _unit_durability(
     return durability, parent if parent is not None and parent.in_durable_context else None
 
 
+def _model_safe_error(agent_name: str, exc: Exception) -> RuntimeError:
+    """An error for the script naming the failing sub-agent and the error's type, without host internals.
+
+    File paths, deps and agent reprs and engine diagnostics stay on the host, unless the message is safe for the model.
+    """
+    message = f'sub-agent {agent_name!r} raised {type(exc).__name__}'
+    if isinstance(exc, _MODEL_SAFE_EXCEPTION_MESSAGE_TYPES):
+        message = f'{message}: {exc}'
+    return RuntimeError(message)
+
+
 async def _cannot_run_concurrently(ctx: RunContext[Any], agent: AbstractAgent[Any, object]) -> bool:
     """Whether the agent runs durably on an engine where concurrent runs could read each other's recorded results.
 
@@ -964,15 +975,22 @@ class DynamicWorkflowToolset(AbstractToolset[AgentDepsT]):
             if 'error' in recorded:
                 raise RuntimeError(recorded['error'])
             return recorded['output']
-        runner = None
-        if (found := _unit_durability(ctx, agent)) is not None and (parent := found[1]) is not None:
-            # Named by the parent run, in dispatch order, before the call first waits, so concurrent calls' units keep
-            # their results; the delegate's name keeps different delegates' units apart.
-            key = parent.next_concurrent_unit_key(ctx, f'sub-agent-{agent_name}')
-            runner = await found[0].dispatch_concurrent_unit(ctx, key)
         run = partial(self._run_sub_agent, agent_name, task, ctx)
-        # A unit shares the parent's live usage, so limits see every sibling's spending, as without one.
-        return await (runner(run) if runner is not None else run())
+        if (found := _unit_durability(ctx, agent)) is None or (parent := found[1]) is None:
+            return await run()
+        # Named by the parent run, in dispatch order, before the call first waits, so concurrent calls' units keep
+        # their results; the delegate's name keeps different delegates' units apart. A unit shares the parent's live
+        # usage, so limits see every sibling's spending, as without one.
+        key = parent.next_concurrent_unit_key(ctx, f'sub-agent-{agent_name}')
+        try:
+            runner = await found[0].dispatch_concurrent_unit(ctx, key)
+            return await (runner(run) if runner is not None else run())
+        except Exception as exc:
+            # The sub-agent's own error, as `_run_sub_agent` raised it, even unpickled from the unit's result, is safe
+            # for the model; the engine's own, such as a checkpoint mismatch naming internal steps, stays on the host.
+            if isinstance(exc, RuntimeError) and str(exc).startswith(f'sub-agent {agent_name!r} '):
+                raise
+            raise _model_safe_error(agent_name, exc) from exc
 
     async def _run_recorded(self, agent_name: str, task: str, ctx: RunContext[AgentDepsT]) -> dict[str, Any]:
         """Run one sub-agent with its failure carried as data, so its branch records it rather than failing."""
@@ -1012,12 +1030,7 @@ class DynamicWorkflowToolset(AbstractToolset[AgentDepsT]):
             # The script can't check on a request the sub-agent left pending, so it's cancelled.
             await cancel_pending_output(result.output, serving_model)
         except Exception as exc:
-            # Don't leak host internals (file paths, deps/agent reprs) to the model;
-            # surface the failing agent and error type by default.
-            message = f'sub-agent {agent_name!r} raised {type(exc).__name__}'
-            if isinstance(exc, _MODEL_SAFE_EXCEPTION_MESSAGE_TYPES):
-                message = f'{message}: {exc}'
-            raise RuntimeError(message) from exc
+            raise _model_safe_error(agent_name, exc) from exc
         raise RuntimeError(
             f'sub-agent {agent_name!r} {reason}; a workflow script cannot resume it, '
             'so do the task another way, or without this sub-agent'

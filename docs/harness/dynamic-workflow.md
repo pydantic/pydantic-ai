@@ -235,8 +235,9 @@ The script runs in Monty, a subset of Python. Knowing the edges matters:
   unseeded `random` fail. `time.sleep` and `asyncio.sleep` really wait; with `max_duration_seconds` set,
   a script may sleep for at most that long in total.
 - `asyncio.gather(...)` takes positional awaitables but no keyword arguments, including
-  `return_exceptions=True`. It runs sub-agents and `asyncio.sleep` calls concurrently, except in the cases under [Running under other durable engines](#running-under-other-durable-engines). Other task creation and wait APIs are
-  unavailable.
+  `return_exceptions=True`. It runs sub-agents and `asyncio.sleep` calls concurrently, except in the
+  cases under [Running under other durable engines](#running-under-other-durable-engines). Other task
+  creation and wait APIs are unavailable.
 
 Before a script runs it is statically type-checked against the sub-agent signatures. An ordinary, statically provable mistake such as a misspelled function, a positional `task`, or a wrong-typed argument costs one retry but no sub-agent budget or sandbox execution. Values typed as `Any` can reach runtime validation; they are still rejected before a sub-agent runs.
 
@@ -289,11 +290,10 @@ recover apart. The same goes for `AbsurdDurability` and `PGTaskDurability`, whos
 after each call. That takes the orchestrator carrying the same durability: when it doesn't, or in a
 DBOS workflow recorded before units existed, calls to those sub-agents run one at a time, and the
 `call_scheduler` factory isn't called. A sub-agent that carries `DBOSDurability` checkpoints its model
-requests,
-MCP tool calls, and tools decorated with `@DBOS.step`, DBOS checks the roles those `@DBOS.step`
-tools require, and recovery runs on from its last checkpoint. Its other function tools run again on
-recovery, so put side effects in `@DBOS.step` tools. A sub-agent without `DBOSDurability` keeps no
-checkpoints, so recovery runs its model requests again.
+requests, MCP tool calls, and tools decorated with `@DBOS.step`, DBOS checks the roles those
+`@DBOS.step` tools require, and recovery runs on from its last checkpoint. Its other function tools run
+again on recovery, so put side effects in `@DBOS.step` tools. A sub-agent without `DBOSDurability`
+keeps no checkpoints, so recovery runs its model requests again.
 
 When sub-agents carry `AWSLambdaDurability`, the calls a script makes before it next waits run as
 branches of one Lambda `parallel` operation, so they still run concurrently and each keeps its own

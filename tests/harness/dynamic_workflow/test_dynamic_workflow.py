@@ -1028,6 +1028,26 @@ async def test_durable_sub_agents_charge_usage_against_parent_limits(durability:
     assert usages[0] is ctx.usage
 
 
+class _FailingUnitDurability(RecordingDurability):
+    """Runs concurrent work as units whose engine fails with an error naming its internals."""
+
+    async def dispatch_concurrent_unit(self, ctx: RunContext[object], key: str) -> UnitRunner | None:
+        async def run(body: Callable[[], Awaitable[Any]]) -> Any:
+            raise RuntimeError(f'checkpoint mismatch at internal step {key}')
+
+        return run
+
+
+async def test_a_unit_engine_error_stays_on_the_host() -> None:
+    sub: Agent[object, str] = Agent(TestModel(), name='sub', capabilities=[_FailingUnitDurability()])
+    ts = DynamicWorkflowToolset[object](agents=[WorkflowAgent(agent=sub)])
+    ctx = replace(_ctx(), root_capability=RecordingDurability())
+    with pytest.raises(ModelRetry) as exc_info:
+        await _run_script(ts, "await sub(task='x')", ctx)
+    assert "sub-agent 'sub' raised RuntimeError" in str(exc_info.value)
+    assert 'internal step' not in str(exc_info.value)
+
+
 async def test_sub_agent_usage_limits_replace_parent_usage_limits() -> None:
     # An explicit `sub_agent_usage_limits` replaces the parent's limits rather than intersecting them:
     # a shared counter that already spent the parent's limit doesn't trip a sub-agent under its own cap.
