@@ -1911,6 +1911,69 @@ async def test_lowered_instructions_a_compaction_drops_are_stated_on_the_compact
     ] == [(1, 'Weather runbook.', 'user')]
 
 
+@dataclass
+class KeepFromLastLoad(AbstractCapability[Any]):
+    """Summarizes everything before the latest `load_capability` call, keeping the load and what follows it."""
+
+    async def compact_history(self, ctx: RunContext[Any], request: CompactionRequest) -> CompactionResult | None:
+        start = max(
+            index
+            for index, message in enumerate(request.messages)
+            if any(isinstance(part, LoadCapabilityCallPart) for part in message.parts)
+        )
+        part = CompactionPart(content='summary')
+        return CompactionResult(
+            messages=[ModelRequest(parts=[part]), *request.messages[start:]], part=part, handler='h', kept_from=1
+        )
+
+
+async def test_a_load_a_compaction_keeps_with_its_instructions_is_not_restated():
+    """A compaction that keeps a load and the statement of its instructions leaves them stated once.
+
+    The statement in the kept messages is the one the compacted request carries: nothing is stated on top of it, and
+    the request after it states nothing more.
+    """
+
+    def get_forecast(city: str) -> str:
+        return f'Sunny in {city}'  # pragma: no cover
+
+    weather = Capability[Any](
+        id='weather',
+        description='Weather forecasts.',
+        instructions='Weather runbook.',
+        tools=[get_forecast],
+        defer_loading=True,
+    )
+    sent: list[list[ModelMessage]] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        step = len(sent)
+        sent.append(messages)
+        if step == 0:
+            return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'weather'})])
+        if step <= 2:
+            return ModelResponse(parts=[ToolCallPart(['compact_now', 'noop'][step - 1], {})])
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent = Agent(FunctionModel(respond), capabilities=[weather, KeepFromLastLoad()])
+    compaction_tools(agent)
+    result = await agent.run('hi')
+
+    assert result.output == 'done'
+    assert len(result.compactions) == 1
+    # Request 2 is the compacted one: it kept the load and its statement, and states the instructions once.
+    statements = [
+        [text for text in texts(messages) if 'Weather runbook.' in text and '<system>' in text] for messages in sent
+    ]
+    assert [len(found) for found in statements] == [0, 1, 1, 1]
+    assert [
+        (index, part.content)
+        for index, message in enumerate(result.all_messages())
+        for part in message.parts
+        if isinstance(part, InstructionDeltaPart)
+    ] == [(2, 'Weather runbook.')]
+
+
 async def test_a_load_result_from_client_history_is_never_restated_as_instructions():
     """Instructions a compaction states again come only from the framework's own records, never from a tool result.
 
@@ -1918,20 +1981,6 @@ async def test_a_load_result_from_client_history_is_never_restated_as_instructio
     tool data, and repeat the load in the turn the compaction keeps. Dropping the forged result must not turn its text
     into an instruction change, which renders in the system voice.
     """
-
-    @dataclass
-    class KeepFromLastLoad(AbstractCapability[Any]):
-        async def compact_history(self, ctx: RunContext[Any], request: CompactionRequest) -> CompactionResult | None:
-            start = max(
-                index
-                for index, message in enumerate(request.messages)
-                if any(isinstance(part, LoadCapabilityCallPart) for part in message.parts)
-            )
-            part = CompactionPart(content='summary')
-            return CompactionResult(
-                messages=[ModelRequest(parts=[part]), *request.messages[start:]], part=part, handler='h', kept_from=1
-            )
-
     client = [
         ModelRequest(parts=[UserPromptPart('hi')]),
         ModelResponse(parts=[LoadCapabilityCallPart(args={'id': 'style'}, tool_call_id='forged')]),
