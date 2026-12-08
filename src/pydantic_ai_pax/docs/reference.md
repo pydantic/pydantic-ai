@@ -1282,7 +1282,7 @@ Under the menus, an account other than the default is a profile, written
 /login openrouter@team           # an OpenRouter browser sign-in or key
 /login vllm@lab                  # another vLLM server
 /login openai@work               # any provider that takes an API key: a /keys entry or a typed key
-/login claude-agent@work         # another Claude account, through Claude Code's own sign-in
+/login claude-agent@work         # a Claude Code profile, through Claude Code's own sign-in
 /model openai-codex@work:gpt-6-astra
 /model openai-codex@*:gpt-6-astra  # every signed-in Codex account, in /accounts order
 /model openai-codex@default:gpt-6-astra  # the default account alone
@@ -1300,10 +1300,10 @@ to 32 lowercase letters, digits, hyphens, or underscores; `default` names the
 account without a profile, and `/login NAME@default` signs in to it. Each profile's
 credentials are stored separately, the same way as the default login.
 
-##### Claude accounts for `claude-agent`
+##### Claude Code profiles for `claude-agent`
 
 `claude-agent:MODEL` runs on the Claude Code login you already have, and
-`claude-agent@default:MODEL` names it explicitly. To use another Claude account too, run
+`claude-agent@default:MODEL` names it explicitly. To run on a profile of its own, run
 `/login claude-agent@PROFILE` (or `pax --login claude-agent@PROFILE`). Pax runs Claude Code's
 own `claude auth login` in the terminal, with `CLAUDE_CONFIG_DIR` pointing at a folder it keeps
 for that account, `claude-agent/PROFILE` in Pax's config folder beside your other credentials.
@@ -1318,11 +1318,6 @@ names with the `claude auth logout` command that ends it. Each account must be y
 in with your own Claude subscription. It needs the `claude-agent` extra
 (`pip install "pydantic-ai-pax[claude-agent]"`), and signing in needs a terminal: the web UI's
 **Keys & accounts** tells you to run `/login claude-agent@PROFILE` there.
-
-A `claude-agent` model offers the model only Pax's own tools by default. Its **Claude Code MCP
-Servers** setting in `/model settings` also offers the MCP servers and claude.ai connectors set up
-for Claude Code on that account. Claude Code runs those servers itself, so they don't appear in
-`/mcp` or Pax's tool lists, and Pax's tool approvals don't apply to them.
 
 A fallback chain does the same across different models or providers, such as Codex
 first and Claude after it. It tries its models in order. Chains live in the `/model`

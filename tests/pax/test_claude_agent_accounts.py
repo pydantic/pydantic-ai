@@ -18,8 +18,6 @@ from pydantic_ai_pax.auth import CodexAuth, login_command
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.models import claude_agent
 from pydantic_ai_pax.models.accounts import accounts, login_choices, pool, sign_out
-from pydantic_ai_pax.models.model_options import model_options, validate_model_options
-from pydantic_ai_pax.models.model_settings import ModelSettingsForm
 from pydantic_ai_pax.models.resolver import ModelResolver
 from pydantic_ai_pax.paths import config_dir
 from pydantic_ai_pax.ui.menus.accounts_menu import sign_out_account
@@ -87,7 +85,7 @@ async def test_login_runs_claude_codes_own_sign_in_in_the_profile_directory(
     assert (item.provider, item.profile, item.label, item.signed_in) == (
         'claude-agent',
         'work',
-        'me@work.example',
+        None,
         True,
     )
     assert item.login == 'claude-agent@work'
@@ -246,16 +244,6 @@ async def test_claude_agent_accounts_pool_only_when_asked(tmp_path: Path, claude
     pooled = await resolver(store).resolve('claude-agent@*:claude-opus-5-5')
     assert isinstance(pooled, FallbackModel)
     assert [model.model_name for model in pooled.models] == ['claude-opus-5-5', 'claude-opus-5-5']
-
-
-def test_the_claude_code_mcp_servers_setting_is_offered_for_claude_agent_models_only() -> None:
-    form = ModelSettingsForm(claude_agent_inherit_mcp_servers=True)
-    assert form.to_model_settings() == {'claude_agent_inherit_mcp_servers': True}
-    assert ModelSettingsForm().to_model_settings() is None
-    assert 'claude_agent_inherit_mcp_servers' in model_options(model='claude-agent@work:claude-opus-5-5')
-    assert 'claude_agent_inherit_mcp_servers' not in model_options(model='anthropic:claude-opus-5-5')
-    with pytest.raises(ValueError, match='claude_agent_inherit_mcp_servers is not supported'):
-        validate_model_options(model='anthropic:claude-opus-5-5', form=form)
 
 
 def test_adding_an_account_offers_claude_agent_with_a_name(tmp_path: Path) -> None:

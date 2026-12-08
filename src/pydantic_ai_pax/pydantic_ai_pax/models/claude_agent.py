@@ -115,8 +115,9 @@ async def login(*, profile: str, store: SettingsStore | None, execute: Execute |
             await to_thread.run_sync(_remove_empty, directory)
         raise UserError(f'Claude Code did not sign in to {target}. Run /login {target} to try again.')
     if store is not None:
-        # Claude Code keeps the login, so Pax lists the account as a sign-in someone else owns.
-        store.add_account(StoredAccount(provider=ACCOUNT, profile=profile, label=status.email, plugin_login=ACCOUNT))
+        # Claude Code keeps the login, so Pax lists the account as a sign-in someone else owns. Its email stays with
+        # Claude Code: `/accounts` shows the profile name.
+        store.add_account(StoredAccount(provider=ACCOUNT, profile=profile, plugin_login=ACCOUNT))
     who = f' as {status.email}' if status.email else ''
     return f'Signed in to {target}{who}. Use {target}:MODEL.'
 

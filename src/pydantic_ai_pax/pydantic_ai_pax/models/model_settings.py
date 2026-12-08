@@ -21,7 +21,6 @@ if TYPE_CHECKING:
     )
 
     from pydantic_ai.models.anthropic import AnthropicModelSettings
-    from pydantic_ai.models.claude_agent import ClaudeAgentModelSettings
     from pydantic_ai.models.openai import OpenAIResponsesModelSettings
 
 ULTRAFAST_CODEX_MODELS = frozenset(
@@ -106,13 +105,6 @@ class ModelSettingsForm(BaseModel):
     )
     anthropic_cache: bool | Literal['5m', '1h'] | None = Field(
         default=None, description='Claude conversation caching: off, on (5 minutes), or a TTL.'
-    )
-    claude_agent_inherit_mcp_servers: bool | None = Field(
-        default=None,
-        description=(
-            'Also offer the MCP servers and claude.ai connectors set up for Claude Code. Claude Code runs them '
-            "itself, so they don't appear in /mcp or Pax's tool lists. Default: off."
-        ),
     )
     anthropic_cache_instructions: bool | Literal['5m', '1h'] | None = Field(
         default=None, description='Cache static Claude instructions.'
@@ -228,7 +220,6 @@ class ModelSettingsForm(BaseModel):
             settings['cache'] = self.cache
         settings.update(self._openai_settings())
         settings.update(self._anthropic_settings())
-        settings.update(self._claude_agent_settings())
         body = self._glm_body()
         if self.custom_params:
             body.update(expand_params(pairs=self.custom_params))
@@ -251,12 +242,6 @@ class ModelSettingsForm(BaseModel):
         if self.codex_speed is not None:
             openai['openai_service_tier'] = _CODEX_SERVICE_TIERS[self.codex_speed]
         return openai
-
-    def _claude_agent_settings(self) -> 'ClaudeAgentModelSettings':
-        claude_agent: ClaudeAgentModelSettings = {}
-        if self.claude_agent_inherit_mcp_servers is not None:
-            claude_agent['claude_agent_inherit_mcp_servers'] = self.claude_agent_inherit_mcp_servers
-        return claude_agent
 
     def _anthropic_settings(self) -> 'AnthropicModelSettings':
         anthropic: AnthropicModelSettings = {}
