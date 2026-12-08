@@ -180,7 +180,9 @@ that uses any other keyword (such as `$ref`, `$defs`, `pattern` or `uniqueItems`
 than 1,000 values, exceeds 64,000 bytes, nests more than 32 levels deep, has more than 16 `anyOf`,
 `allOf` and `oneOf` options in total, has more than 64 `enum` entries in total, or has more than 64
 `properties`/`required` entries under `items`, fails the call before it counts against
-`max_agent_calls` (up to 8 rejected schemas per `run_workflow` call). A sub-agent with
+`max_agent_calls` (up to 8 rejected schemas per `run_workflow` call; on the 9th, further
+`output_schema` calls in that script raise `RuntimeError` and end the call with an error result
+without spending `max_agent_calls`). A sub-agent with
 [output validators](https://pydantic.dev/docs/ai/core-concepts/output/#output-validator-functions)
 cannot take a per-run output type, so a call to it with `output_schema` raises a `RuntimeError` in
 the script.

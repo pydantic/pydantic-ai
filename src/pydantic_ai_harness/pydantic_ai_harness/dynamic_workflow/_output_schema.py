@@ -122,6 +122,13 @@ def _dict_children(node: dict[object, object], depth: int, in_items: bool) -> li
     return [(value, depth + 1, in_items or key == 'items') for key, value in node.items()]
 
 
+def _add_values(seen: int, added: int) -> int:
+    seen += added
+    if seen > _MAX_SCHEMA_VALUES:
+        raise ValueError(f'it has more than {_MAX_SCHEMA_VALUES} values')
+    return seen
+
+
 def _check_size(schema: object) -> None:
     """Raise `ValueError` if `schema` is too big to process and validate against on the host, counting each reuse.
 
@@ -131,21 +138,21 @@ def _check_size(schema: object) -> None:
     `properties` and `required` entries per element, so their caps bound the validation work per value.
     """
     stack: list[tuple[object, int, bool]] = [(schema, 0, False)]
-    count = options = enum_values = item_properties = total_bytes = 0
+    seen = 1
+    options = enum_values = item_properties = total_bytes = 0
     while stack:
-        count += 1
-        if count > _MAX_SCHEMA_VALUES:
-            raise ValueError(f'it has more than {_MAX_SCHEMA_VALUES} values')
         node, depth, in_items = stack.pop()
         if depth > _MAX_SCHEMA_DEPTH:
             raise ValueError(f'it nests more than {_MAX_SCHEMA_DEPTH} levels deep')
         if _is_dict(node):
+            seen = _add_values(seen, len(node))
             options, enum_values, item_properties = _check_dict_limits(
                 node, options, enum_values, item_properties, in_items=in_items
             )
             total_bytes = _add_keys_bytes(total_bytes, node)
             stack.extend(_dict_children(node, depth, in_items))
         elif _is_list(node):
+            seen = _add_values(seen, len(node))
             stack.extend([(item, depth + 1, in_items) for item in node])
         else:
             total_bytes = _add_bytes(total_bytes, node)

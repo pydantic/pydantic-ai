@@ -781,15 +781,21 @@ _KITCHEN_SINK_SCHEMA = {
 }
 
 
-@requires_jsonschema
-async def test_output_schema_reusing_a_dict_is_rejected_before_it_expands() -> None:
-    ts = DynamicWorkflowToolset[object](agents=[WorkflowAgent(_sub_agent(), allow_output_schema=True)])
-    # 12 levels that each reuse the level below twice: depth 25 (within the 32-level cap), 2**12 values once expanded.
-    code = """\
+@pytest.mark.parametrize(
+    'code',
+    [
+        """\
 s = {'type': 'string'}
 for _ in range(12):
     s = {'type': 'object', 'properties': {'a': s, 'b': s}}
-await sub(task='x', output_schema=s)"""
+await sub(task='x', output_schema=s)""",
+        "await sub(task='x', output_schema={'type': 'object', 'examples': [0] * 10_000})",
+    ],
+    ids=['shared-dict', 'wide-list'],
+)
+@requires_jsonschema
+async def test_output_schema_reusing_a_dict_is_rejected_before_it_expands(code: str) -> None:
+    ts = DynamicWorkflowToolset[object](agents=[WorkflowAgent(_sub_agent(), allow_output_schema=True)])
     with pytest.raises(ModelRetry, match='output_schema is not usable: it has more than 1000 values'):
         await _run_script(ts, code)
 
@@ -860,45 +866,60 @@ await researcher(task='x', output_schema={
 
 
 @requires_jsonschema
-async def test_repeated_rejected_output_schemas_stop_compiling(monkeypatch: pytest.MonkeyPatch) -> None:
-    import pydantic_ai_harness.dynamic_workflow._toolset as toolset_mod
-
-    compilations = 0
-    real_output_schema_type = toolset_mod.output_schema_type
-
-    def counting_output_schema_type(schema: object) -> Any:
-        nonlocal compilations
-        compilations += 1
-        return real_output_schema_type(schema)
-
-    monkeypatch.setattr(toolset_mod, 'output_schema_type', counting_output_schema_type)
+async def test_repeated_rejected_output_schemas_stop_compiling() -> None:
     ts = DynamicWorkflowToolset[object](
-        agents=[WorkflowAgent(_sub_agent(), allow_output_schema=True)], max_agent_calls=5
+        agents=[WorkflowAgent(_sub_agent(), allow_output_schema=True)], max_agent_calls=2
     )
-    code = """\
+    # Catching the error in a loop: 8 `TypeError`s from compilation, then `RuntimeError` from the cap.
+    caught_code = """\
+errors = []
 for _ in range(12):
     try:
         await sub(task='x', output_schema={'type': 'string'})
-    except (TypeError, RuntimeError):
+    except Exception as e:
+        errors.append(type(e).__name__)
+assert errors == ['TypeError'] * 8 + ['RuntimeError'] * 4, errors"""
+    out = await _run_script(ts, caught_code)
+    assert out == {
+        'error': (
+            'This workflow call hit the limit of 8 rejected output_schema attempts. '
+            'Fix the schema or call without output_schema in a new script.'
+        ),
+        'last_error': 'The workflow caught the schema-attempt limit error and completed.',
+        'completed': [],
+    }
+    # Leaving the 9th attempt uncaught returns the same error result with the traceback.
+    uncaught_code = """\
+for _ in range(8):
+    try:
+        await sub(task='x', output_schema={'type': 'string'})
+    except TypeError:
         pass
-'done'"""
-    out = await _run_script(ts, code)
-    assert isinstance(out, dict)
-    assert 'exhausted its sub-agent call budget' in out['error']
-    assert compilations == 8
-    assert ts._call_count == 0  # pyright: ignore[reportPrivateUsage]
+await sub(task='x', output_schema={'type': 'string'})"""
+    uncaught_out = await _run_script(ts, uncaught_code)
+    assert isinstance(uncaught_out, dict)
+    assert 'hit the limit of 8 rejected output_schema attempts' in uncaught_out['error']
+    assert 'hit the limit of 8 rejected output_schema attempts' in uncaught_out['last_error']
+    # Neither run spent the sub-agent call budget, so a fresh script can still call the sub-agent.
+    assert await _run_script(ts, "await sub(task='x')") == 'ok'
 
-    # Once `max_agent_calls` is spent, further `output_schema` calls also skip compilation.
+    # Once `max_agent_calls` is spent, an invalid `output_schema` hits the budget error instead of compiling.
     spent = DynamicWorkflowToolset[object](
         agents=[WorkflowAgent(_sub_agent(), allow_output_schema=True)], max_agent_calls=1
     )
-    spent_out = await _run_script(
-        spent,
-        "await sub(task='x')\ntry:\n    await sub(task='y', output_schema={'type': 'object'})\nexcept RuntimeError:\n    pass",
-    )
+    spent_code = """\
+await sub(task='x')
+try:
+    await sub(task='y', output_schema={'type': 'string'})
+except Exception as e:
+    assert type(e).__name__ == 'RuntimeError', type(e).__name__
+    assert 'budget' in str(e), str(e)"""
+    spent_out = await _run_script(spent, spent_code)
     assert isinstance(spent_out, dict)
     assert 'exhausted its sub-agent call budget' in spent_out['error']
-    assert compilations == 8
+    assert spent_out['last_error'] == (
+        'The workflow caught the budget error and completed after exhausting the sub-agent budget.'
+    )
 
 
 @pytest.mark.parametrize(

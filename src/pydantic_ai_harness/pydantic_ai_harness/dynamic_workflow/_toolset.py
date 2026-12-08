@@ -151,6 +151,16 @@ _WORKFLOW_ARGS_JSON_SCHEMA = _WORKFLOW_ARGS_ADAPTER.json_schema()
 _WORKFLOW_ARGS_VALIDATOR: SchemaValidatorProt = _WORKFLOW_ARGS_ADAPTER.validator  # pyright: ignore[reportAssignmentType]
 
 
+class _SchemaAttemptsExhaustedError(RuntimeError):
+    """A `run_workflow` call hit its rejected `output_schema` compilation cap."""
+
+    def __init__(self, limit: int) -> None:
+        super().__init__(
+            f'This workflow call hit the limit of {limit} rejected output_schema attempts; '
+            'fix the schema or call without output_schema in a new script.'
+        )
+
+
 class _CallSchemaGuard:
     """Bounds rejected `output_schema` compilations within a single `run_workflow` call."""
 
@@ -162,8 +172,10 @@ class _CallSchemaGuard:
         self, agent_name: str, kwargs: Mapping[str, object], *, allow_output_schema: bool, call_count: int
     ) -> tuple[str, type[JsonSchemaValue] | None]:
         has_schema = kwargs.get('output_schema') is not None
-        if has_schema and (call_count >= self._max_agent_calls or self._failed_attempts >= _MAX_SCHEMA_ERRORS_PER_CALL):
+        if has_schema and call_count >= self._max_agent_calls:
             raise _BudgetExhaustedError(self._max_agent_calls)
+        if has_schema and self._failed_attempts >= _MAX_SCHEMA_ERRORS_PER_CALL:
+            raise _SchemaAttemptsExhaustedError(_MAX_SCHEMA_ERRORS_PER_CALL)
         try:
             return _dispatched_call(agent_name, kwargs, allow_output_schema=allow_output_schema)
         except TypeError:
@@ -620,11 +632,28 @@ _WORKER_FAILURES: dict[WorkerFailure, tuple[str, str]] = {
 }
 
 
+def _schema_attempts_result(
+    *,
+    last_error: str,
+    completed_dispatches: list[_CompletedDispatch],
+) -> dict[str, object]:
+    """Build the result returned after a script hits the per-call rejected `output_schema` cap."""
+    return {
+        'error': (
+            f'This workflow call hit the limit of {_MAX_SCHEMA_ERRORS_PER_CALL} rejected output_schema '
+            'attempts. Fix the schema or call without output_schema in a new script.'
+        ),
+        'last_error': last_error,
+        'completed': _completed_dispatch_lines(completed_dispatches),
+    }
+
+
 def _failure_outcome(
     failure: MontyFailure,
     capture: PrintCapture,
     *,
     budget_exhausted: bool,
+    schema_attempts_exhausted: bool,
     max_agent_calls: int,
     completed_dispatches: list[_CompletedDispatch],
 ) -> ModelRetry | dict[str, object]:
@@ -646,6 +675,8 @@ def _failure_outcome(
                 return _budget_terminal_result(
                     max_agent_calls=max_agent_calls, last_error=error, completed_dispatches=completed_dispatches
                 )
+            if schema_attempts_exhausted:
+                return _schema_attempts_result(last_error=error, completed_dispatches=completed_dispatches)
             return ModelRetry(f'Runtime error in workflow:\n{error}{_completed_retry_section(completed_dispatches)}')
         case _:
             # The worker, its connection, or the host failed rather than the script. Completed sub-agent
@@ -666,14 +697,20 @@ def _completed_workflow_result(
     completed_output: object,
     printed: str,
     budget_exhausted: bool,
+    schema_attempts_exhausted: bool,
     max_agent_calls: int,
     completed_dispatches: list[_CompletedDispatch],
 ) -> object:
-    """Return a normal result unless the script caught a terminal budget error."""
+    """Return a normal result unless the script caught a terminal budget or schema-attempt error."""
     if budget_exhausted:
         return _budget_terminal_result(
             max_agent_calls=max_agent_calls,
             last_error='The workflow caught the budget error and completed after exhausting the sub-agent budget.',
+            completed_dispatches=completed_dispatches,
+        )
+    if schema_attempts_exhausted:
+        return _schema_attempts_result(
+            last_error='The workflow caught the schema-attempt limit error and completed.',
             completed_dispatches=completed_dispatches,
         )
     return _workflow_result(completed_output, printed)
@@ -1167,11 +1204,12 @@ class DynamicWorkflowToolset(AbstractToolset[AgentDepsT]):
     ) -> Any:
         code = tool_args['code']
         budget_exhausted = False
+        schema_attempts_exhausted = False
         completed_dispatches: list[_CompletedDispatch] = []
         schema_guard = _CallSchemaGuard(self.max_agent_calls)
 
         async def dispatch(agent_name: str, kwargs: dict[str, Any]) -> Any:
-            nonlocal budget_exhausted
+            nonlocal budget_exhausted, schema_attempts_exhausted
             try:
                 task, output_type = schema_guard.parse(
                     agent_name,
@@ -1182,6 +1220,9 @@ class DynamicWorkflowToolset(AbstractToolset[AgentDepsT]):
                 output = await self._run_one(agent_name, task, ctx, branches, output_type)
             except _BudgetExhaustedError:
                 budget_exhausted = True
+                raise
+            except _SchemaAttemptsExhaustedError:
+                schema_attempts_exhausted = True
                 raise
             completed_dispatches.append(_CompletedDispatch(agent_name=agent_name, task=task, result=output))
             return output
@@ -1223,6 +1264,7 @@ class DynamicWorkflowToolset(AbstractToolset[AgentDepsT]):
                     failure,
                     capture,
                     budget_exhausted=budget_exhausted,
+                    schema_attempts_exhausted=schema_attempts_exhausted,
                     max_agent_calls=self.max_agent_calls,
                     completed_dispatches=completed_dispatches,
                 )
@@ -1233,12 +1275,13 @@ class DynamicWorkflowToolset(AbstractToolset[AgentDepsT]):
             _in_workflow.reset(in_workflow_token)
             await monty.aclose()
 
-        # Monty lets workflow code catch host exceptions. Exhausting the budget remains
-        # terminal even if the script catches that error and otherwise finishes normally.
+        # Monty lets workflow code catch host exceptions. Exhausting the budget or schema-attempt
+        # cap remains terminal even if the script catches that error and otherwise finishes normally.
         return _completed_workflow_result(
             completed_output=completed.output,
             printed=capture.joined,
             budget_exhausted=budget_exhausted,
+            schema_attempts_exhausted=schema_attempts_exhausted,
             max_agent_calls=self.max_agent_calls,
             completed_dispatches=completed_dispatches,
         )
