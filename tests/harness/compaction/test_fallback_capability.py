@@ -1,14 +1,13 @@
 """`FallbackCompaction` as a chain of `compact_history` handlers, through real agent requests."""
 
 from dataclasses import dataclass, field
-from typing import Any
 
 import pytest
 
 from pydantic_ai import Agent, RunContext
 from pydantic_ai.capabilities import AbstractCapability, CompactionRequest, CompactionResult, CompactionThreshold
 from pydantic_ai.exceptions import ModelAPIError, UnexpectedModelBehavior
-from pydantic_ai.messages import CompactionPart, ModelMessage, ModelRequest, ModelResponse, TextPart
+from pydantic_ai.messages import CompactionPart, ModelMessage, ModelRequest, ModelResponse, TextPart, UserPromptPart
 from pydantic_ai.models import Model
 from pydantic_ai.models.test import TestModel
 from pydantic_ai_harness.compaction import FallbackCompaction, SummarizingCompaction, compact_now, pin
@@ -19,12 +18,12 @@ def history() -> list[ModelMessage]:
 
 
 @dataclass
-class Tail(AbstractCapability[Any]):
+class Tail(AbstractCapability[None]):
     """Keeps the request being answered after a note, recording each request's model and focus."""
 
     calls: list[tuple[Model, str | None]] = field(default_factory=list[tuple[Model, str | None]])
 
-    async def compact_history(self, ctx: RunContext[Any], request: CompactionRequest) -> CompactionResult | None:
+    async def compact_history(self, ctx: RunContext[None], request: CompactionRequest) -> CompactionResult | None:
         self.calls.append((request.conversation_request.model, request.focus))
         part = CompactionPart(content='Earlier messages were left out.')
         return CompactionResult(
@@ -33,19 +32,19 @@ class Tail(AbstractCapability[Any]):
 
 
 @dataclass
-class Decline(AbstractCapability[Any]):
+class Decline(AbstractCapability[None]):
     calls: int = 0
 
-    async def compact_history(self, ctx: RunContext[Any], request: CompactionRequest) -> CompactionResult | None:
+    async def compact_history(self, ctx: RunContext[None], request: CompactionRequest) -> CompactionResult | None:
         self.calls += 1
         return None
 
 
 @dataclass
-class Fail(AbstractCapability[Any]):
+class Fail(AbstractCapability[None]):
     error: Exception
 
-    async def compact_history(self, ctx: RunContext[Any], request: CompactionRequest) -> CompactionResult | None:
+    async def compact_history(self, ctx: RunContext[None], request: CompactionRequest) -> CompactionResult | None:
         raise self.error
 
 
@@ -106,10 +105,29 @@ async def test_pins_survive_and_compacted_history_persists() -> None:
     agent = Agent(TestModel(), capabilities=[CompactionThreshold(tokens=1), FallbackCompaction([summarizer])])
     result = await agent.run('new', message_history=messages)
     persisted = result.all_messages()
-    assert any(pinned in message.parts for message in persisted if isinstance(message, ModelRequest))
+    # The summary is where the compacted history starts, and the pin follows it, once.
+    assert _pinned_layout(persisted, pinned) == ['summary', 'pin', 'new', 'response']
     assert all(message not in persisted for message in history())
     next_result = await agent.run('next', message_history=persisted)
-    assert any(pinned in message.parts for message in next_result.all_messages() if isinstance(message, ModelRequest))
+    assert _pinned_layout(next_result.all_messages(), pinned) == ['summary', 'pin', 'next', 'response']
+
+
+def _pinned_layout(messages: list[ModelMessage], pinned: UserPromptPart) -> list[str]:
+    """What each message is: the summary, the pin alone, a prompt, or a response."""
+    layout: list[str] = []
+    for message in messages:
+        if isinstance(message, ModelResponse):
+            layout.append('response')
+        elif message.parts == [pinned]:
+            layout.append('pin')
+        elif [type(part) for part in message.parts] == [CompactionPart]:
+            layout.append('summary')
+        else:
+            assert pinned not in message.parts, 'the pin is in its own request, once'
+            [prompt] = message.parts
+            assert isinstance(prompt, UserPromptPart)
+            layout.append(str(prompt.content))
+    return layout
 
 
 @pytest.mark.parametrize(

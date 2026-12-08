@@ -32,12 +32,12 @@ with try_import() as logfire_import_successful:
 
 
 @dataclass
-class Tail(AbstractCapability[Any]):
+class Tail(AbstractCapability[None]):
     """A handler keeping the last two messages after a note, recording each request's reason and focus."""
 
     calls: list[tuple[str, str | None]] = field(default_factory=list[tuple[str, str | None]])
 
-    async def compact_history(self, ctx: RunContext[Any], request: CompactionRequest) -> CompactionResult | None:
+    async def compact_history(self, ctx: RunContext[None], request: CompactionRequest) -> CompactionResult | None:
         self.calls.append((request.reason, request.focus))
         part = CompactionPart(content='Earlier messages were left out.')
         return CompactionResult(

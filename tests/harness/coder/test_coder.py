@@ -543,12 +543,12 @@ async def test_coder_raises_when_request_limit_is_spent_inside_a_delegate(tmp_pa
 
 
 @dataclass
-class _RecordCompactionRequests(AbstractCapability[Any]):
+class _RecordCompactionRequests(AbstractCapability[object]):
     """Records the model of each attempt compaction was requested for, and leaves the history to the next handler."""
 
     models: list[str] = field(default_factory=list[str])
 
-    async def compact_history(self, ctx: RunContext[Any], request: CompactionRequest) -> CompactionResult | None:
+    async def compact_history(self, ctx: RunContext[object], request: CompactionRequest) -> CompactionResult | None:
         self.models.append(request.conversation_request.model.model_name)
         return None
 
