@@ -218,6 +218,8 @@ def conversation_text(messages: Sequence[ModelMessage]) -> str:
 
 _MEDIA_THRESHOLD = 64 * 1024
 _MESSAGE = TypeAdapter(ModelMessage, config=ConfigDict(ser_json_bytes='base64'))
+_KEEP_PREFIX = "CAST(ifnull(substr(CAST({0} AS BLOB), 1, ?), '') || ? AS TEXT)"
+"""A column's first UTF-8 bytes and then the bound ones, as text; text functions would stop at a NUL."""
 _WRITTEN_CONVERSATIONS = 64
 """How many conversations' last writes a store remembers, so a long-lived store doesn't grow with them."""
 
@@ -232,13 +234,15 @@ def _message_json(message: ModelMessage) -> bytes:
 
 @dataclass(frozen=True)
 class _Written:
-    """A conversation as a store last wrote it: per message, a digest of its JSON and where it ends in each column."""
+    """A conversation as a store last wrote it: per message, a digest of its JSON and its UTF-8 end in each column."""
 
     revision: int
     updated_at: datetime
     digests: tuple[bytes, ...]
     message_ends: tuple[int, ...]
     text_ends: tuple[int, ...]
+    size: tuple[int, int]
+    """Both columns' UTF-8 lengths."""
 
 
 class SqliteSessionStore:
@@ -315,37 +319,35 @@ class SqliteSessionStore:
         Returns `None` when the row is no longer the one `written` describes.
         """
         digests: list[bytes] = []
-        tail: list[tuple[str, str]] = []
+        tail: list[tuple[bytes, bytes]] = []
         for index, message in enumerate(messages):
             data = _message_json(message)
             digests.append(blake2b(data, digest_size=16).digest())
             if not tail and written and index < len(written.digests) and written.digests[index] == digests[-1]:
                 continue
-            tail.append((await self._fragment(message, data), conversation_text([message])))
+            tail.append((await self._fragment(message, data), conversation_text([message]).encode()))
         shared = len(messages) - len(tail)
         message_ends = list(written.message_ends[:shared]) if written else []
         text_ends = list(written.text_ends[:shared]) if written else []
-        message_end = message_ends[-1] if message_ends else 0
-        text_end = text_ends[-1] if text_ends else 0
-        message_tail: list[str] = []
-        text_tail: list[str] = []
+        prefix = (message_ends[-1], text_ends[-1]) if message_ends else (0, 0)
+        message_tail: list[bytes] = []
+        text_tail: list[bytes] = []
         for index, (fragment, text) in enumerate(tail, shared):
-            message_tail.append(('[' if index == 0 else ',') + fragment)
+            message_tail.append((b'[' if index == 0 else b',') + fragment)
             message_ends.append((message_ends[-1] if message_ends else 0) + len(message_tail[-1]))
             end = text_ends[-1] if text_ends else 0
             if text:
-                text_tail.append(('\n' if end else '') + text)
+                text_tail.append((b'\n' if end else b'') + text)
                 end += len(text_tail[-1])
             text_ends.append(end)
         saved = await run_sync(
             self._save,
             expected,
             summary,
-            message_end,
-            ''.join(message_tail) + ('' if messages else '[') + ']',
-            text_end,
-            ''.join(text_tail),
-            written.updated_at if written and shared else None,
+            prefix,
+            b''.join(message_tail) + (b'' if messages else b'[') + b']',
+            b''.join(text_tail),
+            written if shared else None,
         )
         if saved is None:
             return None
@@ -355,30 +357,34 @@ class SqliteSessionStore:
             digests=tuple(digests),
             message_ends=tuple(message_ends),
             text_ends=tuple(text_ends),
+            size=(message_ends[-1] + 1, text_ends[-1]) if messages else (2, 0),
         )
 
-    async def _fragment(self, message: ModelMessage, data: bytes) -> str:
+    async def _fragment(self, message: ModelMessage, data: bytes) -> bytes:
         """The stored JSON of `message`, whose JSON is `data`: with its large media and text in the media store."""
         if not may_externalize(data, threshold_bytes=_MEDIA_THRESHOLD):
-            return data.decode()
+            return data
         payload = await externalize_media(
             _MESSAGE.dump_python(message, mode='json'), media_store=self.media, threshold_bytes=_MEDIA_THRESHOLD
         )
-        return json.dumps(payload)
+        return json.dumps(payload).encode()
 
     def _save(
         self,
         expected: int,
         summary: ConversationSummary,
-        message_end: int,
-        messages: str,
-        text_end: int,
-        text: str,
-        written_at: datetime | None,
+        prefix: tuple[int, int],
+        messages: bytes,
+        text: bytes,
+        written: _Written | None,
     ) -> ConversationSummary | None:
         with self._connection() as conn:
             conn.execute('BEGIN IMMEDIATE')
-            row = conn.execute('SELECT metadata FROM conversations WHERE id = ?', (summary.id,)).fetchone()
+            row = conn.execute(
+                'SELECT metadata, length(CAST(messages AS BLOB)), length(CAST(search_text AS BLOB)) '
+                'FROM conversations WHERE id = ?',
+                (summary.id,),
+            ).fetchone()
             if row is None:
                 if expected != 0:
                     raise SessionConflict('Session was deleted. Start a new session before saving.')
@@ -389,8 +395,8 @@ class SqliteSessionStore:
                         summary.id,
                         summary.revision,
                         self._summary.dump_json(summary).decode(),
-                        messages,
-                        text,
+                        messages.decode(),
+                        text.decode(),
                         summary.updated_at.isoformat(),
                     ),
                 )
@@ -398,7 +404,7 @@ class SqliteSessionStore:
             prior = self._summary.validate_json(row[0])
             if prior.revision != expected:
                 raise SessionConflict('Session changed in another process. Resume it again before continuing.')
-            if written_at is not None and prior.updated_at != written_at:
+            if written is not None and (prior.updated_at, row[1:]) != (written.updated_at, written.size):
                 return None
             # Preserve a background naming commit which raced with this content save. New content is activity,
             # so it lists an archived conversation again.
@@ -415,14 +421,14 @@ class SqliteSessionStore:
                 created_at=prior.created_at or prior.updated_at,
             )
             conn.execute(
-                'UPDATE conversations SET revision=?, metadata=?, messages=substr(messages, 1, ?) || ?, '
-                'search_text=substr(search_text, 1, ?) || ?, updated_at=? WHERE id=?',
+                f'UPDATE conversations SET revision=?, metadata=?, messages={_KEEP_PREFIX.format("messages")}, '
+                f'search_text={_KEEP_PREFIX.format("search_text")}, updated_at=? WHERE id=?',
                 (
                     summary.revision,
                     self._summary.dump_json(summary).decode(),
-                    message_end,
+                    prefix[0],
                     messages,
-                    text_end,
+                    prefix[1],
                     text,
                     summary.updated_at.isoformat(),
                     summary.id,

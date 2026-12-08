@@ -1,5 +1,6 @@
 """Conversation content and decorative metadata have independent concurrency boundaries."""
 
+import json
 import os
 import sqlite3
 import subprocess
@@ -381,7 +382,7 @@ def test_the_old_session_store_names_are_deprecated_aliases() -> None:
         conversations_module.Unknown
 
 
-async def test_saving_more_messages_does_not_reserialize_the_saved_ones(tmp_path: Path) -> None:
+async def test_saving_more_messages_keeps_the_saved_ones_out_of_memory(tmp_path: Path) -> None:
     store = SqliteSessionStore(database=tmp_path / 'sessions.db')
     history: list[ModelMessage] = [ModelResponse(parts=[TextPart(f'{i} ' + 'x' * 10_000)]) for i in range(100)]
     summary = await store.save(summary=ConversationSummary(workspace='/w'), messages=history)
@@ -403,6 +404,9 @@ async def test_kept_prefix_matches_a_full_write(tmp_path: Path, monkeypatch: pyt
     store = SqliteSessionStore(database=tmp_path / 'sessions.db')
     other = SqliteSessionStore(database=store.database)
 
+    def dump(messages: list[ModelMessage]) -> str:
+        return json.dumps(ModelMessagesTypeAdapter.dump_python(messages, mode='json'))
+
     def row(conversation_id: str) -> tuple[str, str]:
         with closing(sqlite3.connect(store.database)) as conn:
             return conn.execute(
@@ -416,8 +420,7 @@ async def test_kept_prefix_matches_a_full_write(tmp_path: Path, monkeypatch: pyt
         )
         assert row(summary.id) == row(fresh.id)
         loaded = await saver.get(conversation_id=summary.id)
-        dump = ModelMessagesTypeAdapter.dump_python
-        assert dump(loaded.messages, mode='json') == dump(history, mode='json')
+        assert dump(loaded.messages) == dump(history)
         return summary
 
     history: list[ModelMessage] = []
@@ -426,7 +429,7 @@ async def test_kept_prefix_matches_a_full_write(tmp_path: Path, monkeypatch: pyt
         ModelRequest(
             parts=[UserPromptPart(['caf\u00e9', BinaryContent(data=b'\xff' * 70000, media_type='image/png')])]
         ),
-        ModelResponse(parts=[TextPart('first')]),
+        ModelResponse(parts=[TextPart('first \0 nul')]),
         ModelRequest(parts=[ToolReturnPart('tool', {'__harness_external_media__': True}, tool_call_id='c')]),
     ]
     summary = await check(store, summary)
@@ -446,10 +449,14 @@ async def test_kept_prefix_matches_a_full_write(tmp_path: Path, monkeypatch: pyt
     summary = await check(store, summary)
     history.clear()
     await check(store, summary)
-    # Recreated under the same ID and revision, so the row is not the one `store` last wrote.
+    # Recreated under the same ID, revision and time, so the row is not the one `store` last wrote.
     history.append(ModelResponse(parts=[TextPart('kept')]))
     first = await store.save(summary=ConversationSummary(workspace='/w'), messages=history)
+    with closing(sqlite3.connect(store.database)) as conn:
+        (metadata,) = conn.execute('SELECT metadata FROM conversations WHERE id=?', (first.id,)).fetchone()
     await other.delete(source=first)
     await other.save(summary=replace(first, revision=0), messages=[ModelResponse(parts=[TextPart('recreated')])])
+    with closing(sqlite3.connect(store.database)) as conn, conn:
+        conn.execute('UPDATE conversations SET metadata=? WHERE id=?', (metadata, first.id))
     history.append(ModelRequest(parts=[UserPromptPart('after recreation')]))
     await check(store, first)
