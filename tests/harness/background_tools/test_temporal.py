@@ -168,13 +168,11 @@ async def lookup() -> str:
     # workflow then sees the background result arrive while this foreground sibling is still running.
     workflow_id = activity.info().workflow_id
     assert workflow_id is not None  # Set for an activity a workflow scheduled.
-    handle = activity.client().get_workflow_handle(workflow_id)
+    events = activity.client().get_workflow_handle(workflow_id).fetch_history_events(wait_new_event=True)
     completed = 0
     with anyio.fail_after(READINESS_WAIT_TIMEOUT):
-        async for event in handle.fetch_history_events(wait_new_event=True):
-            completed += event.HasField('activity_task_completed_event_attributes')
-            if completed == 2:
-                break
+        while completed < 2:
+            completed += (await anext(events)).HasField('activity_task_completed_event_attributes')
     return 'looked up'
 
 
