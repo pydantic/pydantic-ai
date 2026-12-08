@@ -4,14 +4,14 @@ These evaluators compare the tool-call trajectory captured in OpenTelemetry
 spans against expectations. They are deterministic and require no LLM calls,
 so they are cheap to run and produce the same score for the same trace.
 
-All of the evaluators in this module ([`ToolCorrectness`][pydantic_evals.evaluators.ToolCorrectness],
+The evaluators in this module ([`ToolCorrectness`][pydantic_evals.evaluators.ToolCorrectness],
 [`TrajectoryMatch`][pydantic_evals.evaluators.TrajectoryMatch],
 [`ArgumentCorrectness`][pydantic_evals.evaluators.ArgumentCorrectness],
 [`MaxToolCalls`][pydantic_evals.evaluators.MaxToolCalls]) read from
 `ctx.span_tree` and gracefully degrade to a failing
 [`EvaluationReason`][pydantic_evals.evaluators.EvaluationReason] if spans were
-not captured (e.g. Logfire isn't configured). The one exception is
-[`MaxModelRequests`][pydantic_evals.evaluators.MaxModelRequests]: when the
+not captured (e.g. Logfire isn't configured).
+[`MaxModelRequests`][pydantic_evals.evaluators.MaxModelRequests] is the exception: when the
 `requests` metric is available in `ctx.metrics`, it evaluates that metric alone
 and does not need the span tree.
 

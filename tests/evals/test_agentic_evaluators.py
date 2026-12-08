@@ -1057,25 +1057,14 @@ def test_max_model_requests_metrics_only_within_budget():
     assert 'from ctx.metrics' in assertion.reason
 
 
-def test_max_model_requests_metrics_only_over_budget():
-    """Metrics-only evaluation rejects a count over budget without spans."""
+@pytest.mark.parametrize('requests,within_budget', [(2, True), (4, False)])
+def test_max_model_requests_metric_without_span_tree(requests: int, within_budget: bool):
+    ctx = _ctx(tree=SpanTreeRecordingError('x'), metrics={'requests': requests})
+    result = MaxModelRequests(max_requests=3).evaluate(ctx)
 
-    def task(inputs: str) -> str:
-        increment_eval_metric('requests', 4)
-        return inputs.upper()
-
-    dataset = Dataset[str, str, None](
-        name='max_model_requests',
-        cases=[Case(name='c1', inputs='hello')],
-        evaluators=[MaxModelRequests(max_requests=3)],
-    )
-    case = dataset.evaluate_sync(task, progress=False).cases[0]
-
-    assert case.metrics == {'requests': 4}
-    assertion = case.assertions['MaxModelRequests']
-    assert assertion.value is False
-    assert assertion.reason is not None
-    assert 'from ctx.metrics' in assertion.reason
+    assert result.value is within_budget
+    assert result.reason is not None
+    assert 'from ctx.metrics' in result.reason
 
 
 # ---------------------------------------------------------------------------
