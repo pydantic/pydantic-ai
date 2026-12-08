@@ -30,10 +30,10 @@ pytestmark = pytest.mark.skipif(os.name != 'posix', reason='the fake `ssh` and `
 
 
 async def _refuses_a_symlink_at_dst(backend: WorkspaceBackend, root: Path) -> None:
-    """Replaces the suite's rule that a symlink at `dst` is replaced.
+    """Where the suite's rule expects a symlink at `dst` replaced, `BubblewrapWorkspace` refuses it.
 
-    `BubblewrapWorkspace` checks each file operation, so it can't remove a link and write a file as one step it
-    checks: it refuses a symlink at `dst` before anything changes.
+    It checks each file operation, so it can't remove a link and write a file as one step it checks: it refuses a
+    symlink at `dst` before anything changes.
     """
     await anyio.Path(root / 'a.txt').write_text('a')
     await anyio.Path(root / 'b.txt').write_text('b')
@@ -57,9 +57,12 @@ class TestBubblewrapAroundSSH(ssh_conformance.TestSSHWorkspaceBackend):
     def backend(self, tmp_path: Path) -> WorkspaceBackend:
         return BubblewrapWorkspace(Workspace(SSHWorkspaceBackend('box', working_dir=str(tmp_path))))
 
-    async def test_move_and_copy_replace_a_symlink_at_dst_not_its_target(  # pyright: ignore[reportIncompatibleMethodOverride]
-        self, backend: WorkspaceBackend, tmp_path: Path
-    ) -> None:
+    @pytest.mark.skip(
+        reason='`BubblewrapWorkspace` refuses a symlink at `dst`, as `test_move_and_copy_refuse_a_symlink_at_dst` asserts'
+    )
+    async def test_move_and_copy_replace_a_symlink_at_dst_not_its_target(self, backend: WorkspaceBackend) -> None: ...
+
+    async def test_move_and_copy_refuse_a_symlink_at_dst(self, backend: WorkspaceBackend, tmp_path: Path) -> None:
         await _refuses_a_symlink_at_dst(backend, tmp_path)
 
 
@@ -73,9 +76,12 @@ class TestRealBubblewrap(WorkspaceBackendSuite):  # pragma: lax no cover - CI ho
     def backend(self, tmp_path: Path) -> WorkspaceBackend:
         return BubblewrapWorkspace(Workspace(LocalWorkspaceBackend(tmp_path)))
 
-    async def test_move_and_copy_replace_a_symlink_at_dst_not_its_target(  # pyright: ignore[reportIncompatibleMethodOverride]
-        self, backend: WorkspaceBackend, tmp_path: Path
-    ) -> None:
+    @pytest.mark.skip(
+        reason='`BubblewrapWorkspace` refuses a symlink at `dst`, as `test_move_and_copy_refuse_a_symlink_at_dst` asserts'
+    )
+    async def test_move_and_copy_replace_a_symlink_at_dst_not_its_target(self, backend: WorkspaceBackend) -> None: ...
+
+    async def test_move_and_copy_refuse_a_symlink_at_dst(self, backend: WorkspaceBackend, tmp_path: Path) -> None:
         await _refuses_a_symlink_at_dst(backend, tmp_path)
 
     @pytest.fixture

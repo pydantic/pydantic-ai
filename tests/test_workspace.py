@@ -2409,6 +2409,31 @@ async def test_a_move_to_another_case_replaces_that_file_where_case_matters() ->
     assert backend.files == {'/workspace/a.txt': b'A'}
 
 
+class _RefusesRemovingTheOldName(WrapperWorkspace):
+    async def remove(self, path: str) -> None:
+        if path == '/workspace/notes.txt':
+            raise WorkspaceReadOnlyError(f'no removing {path!r}')
+        await super().remove(path)
+
+
+class _RefusesWritingTheNewName(WrapperWorkspace):
+    async def write_bytes(self, path: str, data: bytes) -> None:
+        if path == '/workspace/Notes.txt':
+            raise WorkspaceReadOnlyError(f'no writing {path!r}')
+        await super().write_bytes(path, data)
+
+
+@pytest.mark.parametrize('wrapper', [_RefusesRemovingTheOldName, _RefusesWritingTheNewName])
+async def test_a_refused_move_to_another_case_leaves_the_file_where_it_was(wrapper: type[WrapperWorkspace]) -> None:
+    """The temporary sibling goes, and a file already removed from its old name is put back there."""
+    backend = FakeWorkspace('case-refused', {'/workspace/notes.txt': b'notes'})
+
+    with pytest.raises(WorkspaceReadOnlyError, match=r'^no '):
+        await wrapper(Workspace(backend)).move('notes.txt', 'Notes.txt')
+
+    assert backend.files == {'/workspace/notes.txt': b'notes'}
+
+
 class _FailingWriteBackend(FilesystemOnlyWorkspaceBackend):
     """A filesystem-only backend whose writes to one path fail."""
 
@@ -2650,3 +2675,76 @@ async def test_a_wrapper_refuses_a_symlink_at_the_destination_before_touching_an
 
     assert _local_tree(tmp_path) == before
     assert (wrapper.writes, wrapper.removed) == ([], [])
+
+
+class _RefusesMakingDirs(WrapperWorkspace):
+    async def make_dir(self, path: str) -> None:
+        raise PermissionError(f'no directory at {path!r}')
+
+
+class _RefusesReading(WrapperWorkspace):
+    async def read_bytes(self, path: str) -> bytes:
+        raise PermissionError(f'no reading {path!r}')
+
+
+class _HidesPrivate(WrapperWorkspace):
+    async def resolve(self, path: str, *, base: str | None = None) -> str:
+        resolved = await super().resolve(path, base=base)
+        if posixpath.basename(resolved) == 'private':
+            raise PermissionError(f'no access to {resolved!r}')
+        return resolved
+
+
+@posix_only
+@pytest.mark.parametrize('wrapper', [_RefusesMakingDirs, _RefusesReading, _HidesPrivate])
+async def test_a_wrapper_overriding_any_file_method_gets_move_and_copy_through_it(
+    tmp_path: Path, wrapper: type[WrapperWorkspace]
+) -> None:
+    """The local backend's own copy would succeed, skipping the wrapper's policy on directories, reads or paths."""
+    (tmp_path / 'dir' / 'private').mkdir(parents=True)
+    (tmp_path / 'dir' / 'x.txt').write_text('x')
+    (tmp_path / 'dir' / 'private' / 'y.txt').write_text('y')
+    before = _local_tree(tmp_path)
+    workspace = Workspace(wrapper(Workspace(LocalWorkspaceBackend(tmp_path))))
+
+    for operation in (workspace.copy, workspace.move):
+        with pytest.raises(PermissionError, match=r'^no '):
+            await operation('dir', 'copied')
+
+    assert _local_tree(tmp_path) == before
+
+
+class _GuardsTransfers(WrapperWorkspace):
+    """A wrapper whose policy is only its own `move` and `copy`."""
+
+    async def move(self, src: str, dst: str) -> None:
+        raise PermissionError(f'no moving {src!r}')
+
+    async def copy(self, src: str, dst: str) -> None:
+        raise PermissionError(f'no copying {src!r}')
+
+
+@posix_only
+async def test_an_outer_wrapper_never_builds_a_transfer_past_an_inner_transfer_policy(tmp_path: Path) -> None:
+    """Building `move` from file methods would skip the inner wrapper's own `move`, so it raises before any change."""
+    (tmp_path / 'a.txt').write_text('a')
+    guard = _GuardsTransfers(Workspace(LocalWorkspaceBackend(tmp_path)))
+    for operation in (guard.move, guard.copy):
+        with pytest.raises(PermissionError, match=r'^no '):
+            await operation('a.txt', 'b.txt')
+
+    logged = _LoggedWrites(guard)
+    for verb, operation in (('move', logged.move), ('copy', logged.copy), ('move', Workspace(logged).move)):
+        with pytest.raises(
+            UserError,
+            match=rf'^Cannot {verb} through `_LoggedWrites`: the wrapped `_GuardsTransfers` overrides `{verb}` but none',
+        ):
+            await operation('a.txt', 'b.txt')
+    assert _local_tree(tmp_path) == {'a.txt': 'a'}
+    assert logged.writes == []
+
+    # A wrapper that applies its policy in its file methods too is honored through them.
+    read_only = _LoggedWrites(ReadOnlyWorkspace(Workspace(LocalWorkspaceBackend(tmp_path))))
+    with pytest.raises(WorkspaceReadOnlyError):
+        await read_only.copy('a.txt', 'b.txt')
+    assert _local_tree(tmp_path) == {'a.txt': 'a'}

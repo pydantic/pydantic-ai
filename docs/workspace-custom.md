@@ -105,11 +105,13 @@ class RootedWrites(WrapperWorkspace):
 
 - `run()` bypasses file-method policies, and so do shell and grep tools built on it, unless the wrapper
   refuses or rewrites commands too. A `run()` override takes and forwards `cwd`.
-- A wrapper that overrides `read_bytes`, `write_bytes`, `make_dir` or `remove` gets
+- A wrapper that overrides `read_bytes`, `write_bytes`, `make_dir`, `remove` or `resolve` gets
   [`move`][pydantic_ai.workspaces.Workspace.move] and [`copy`][pydantic_ai.workspaces.Workspace.copy] built
   from its own file methods, so `RootedWrites` also checks every path a move or copy writes, creates or
   removes. A symlink at `dst` then raises `FileExistsError` rather than being removed before a write that
-  might be refused. Override `move` and `copy` too to keep the backend's own, which can be atomic.
+  might be refused. Override `move` and `copy` too to keep the backend's own, which can be atomic. If a
+  wrapper inside it puts its policy only in its own `move` or `copy`, the outer `move` or `copy` raises
+  `UserError` instead of bypassing that policy.
 - The check and the write are separate calls, so a symlink swapped in between is not caught. Use a sandbox
   for untrusted commands, not path checks.
 - `ctx.workspace.backend` reaches the provider's own API and bypasses every wrapper, `read_only` included.

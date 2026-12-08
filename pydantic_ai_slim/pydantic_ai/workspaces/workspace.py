@@ -725,9 +725,11 @@ class Workspace(WorkspaceBackend):
         """
         source, destination = await self.resolve(src), await self.resolve(dst)
         backend = self._backend
-        if isinstance(backend, Workspace) and not self._transfers_through_file_methods():
-            # The wrapped workspace checks the paths, and the policies of the wrappers inside it apply.
-            return await backend.move(source, destination)
+        if isinstance(backend, Workspace):
+            if not self._transfers_through_file_methods():
+                # The wrapped workspace checks the paths, and the policies of the wrappers inside it apply.
+                return await backend.move(source, destination)
+            self._refuse_bypassing_a_transfer_policy('move')
         source_is_dir = await self._check_transfer(source, destination, 'move')
         native = None if isinstance(backend, Workspace) else backend
         if isinstance(native, SupportsMove):
@@ -758,9 +760,11 @@ class Workspace(WorkspaceBackend):
         """
         source, destination = await self.resolve(src), await self.resolve(dst)
         backend = self._backend
-        if isinstance(backend, Workspace) and not self._transfers_through_file_methods():
-            # The wrapped workspace checks the paths, and the policies of the wrappers inside it apply.
-            return await backend.copy(source, destination)
+        if isinstance(backend, Workspace):
+            if not self._transfers_through_file_methods():
+                # The wrapped workspace checks the paths, and the policies of the wrappers inside it apply.
+                return await backend.copy(source, destination)
+            self._refuse_bypassing_a_transfer_policy('copy')
         source_is_dir = await self._check_transfer(source, destination, 'copy')
         native = None if isinstance(backend, Workspace) else backend
         if isinstance(native, SupportsCopy):
@@ -772,6 +776,20 @@ class Workspace(WorkspaceBackend):
     def _transfers_through_file_methods(self) -> bool:
         """Whether `move` and `copy` must use this workspace's own file methods rather than its backend's."""
         return False
+
+    def _refuse_bypassing_a_transfer_policy(self, verb: Literal['move', 'copy']) -> None:
+        """Refuse to build `verb` from file methods past a wrapped workspace whose policy is only its own `verb`."""
+        layer = self._backend
+        while isinstance(layer, Workspace):
+            overrides = getattr(type(layer), verb) is not getattr(Workspace, verb)
+            if overrides and not layer._transfers_through_file_methods():
+                outer, inner = type(self).__name__, type(layer).__name__
+                raise UserError(
+                    f'Cannot {verb} through `{outer}`: the wrapped `{inner}` overrides `{verb}` but none of its file '
+                    f'methods, so building `{verb}` from them would bypass its policy. Override `{verb}` in `{outer}` '
+                    f"too, or apply `{inner}`'s policy in its file methods."
+                )
+            layer = layer._backend
 
     async def _differ_only_in_case(self, source: str, destination: str) -> bool:
         """Whether `source` and `destination`, with their parents' symlinks resolved, differ only in case."""
@@ -790,10 +808,24 @@ class Workspace(WorkspaceBackend):
         paths = self.paths
         await self._replaces_symlink(destination)
         temporary = paths.join(paths.dirname(destination), f'.pydantic-ai-{uuid.uuid4().hex}.tmp')
-        await self.write_bytes(temporary, await self.read_bytes(source))
-        # Until `destination` is written, the temporary holds the only copy, so a failure keeps it.
-        await self.remove(source)
-        await self._copy_file_through_file_methods(temporary, destination, mover=None)
+        data = await self.read_bytes(source)
+        try:
+            await self.write_bytes(temporary, data)
+            await self.remove(source)
+        except BaseException:
+            # `source` is still there, so the temporary is only a duplicate. Shield only this bounded removal.
+            with anyio.move_on_after(_SHELL_CLEANUP_TIMEOUT, shield=True), suppress(Exception):
+                await self.remove(temporary)
+            raise
+        try:
+            await self._copy_file_through_file_methods(temporary, destination, mover=None)
+        except BaseException:
+            # Put the file back where it was. If the workspace refuses that too, the temporary holds the only copy
+            # and stays.
+            with anyio.move_on_after(_SHELL_CLEANUP_TIMEOUT, shield=True), suppress(Exception):
+                await self.write_bytes(source, data)
+                await self.remove(temporary)
+            raise
         await self.remove(temporary)
 
     async def _replaces_symlink(self, destination: str) -> bool:
@@ -976,7 +1008,12 @@ class WrapperWorkspace(Workspace):
     Override the operations to change, and the rest reach the wrapped workspace. A subclass that overrides
     `read_bytes`, `write_bytes`, `make_dir` or `remove` gets whichever of `move` and `copy` it doesn't override
     built from its own file methods, so its policy applies to them too, rather than from the wrapped workspace's
-    own, which would bypass it. Override `move` and `copy` as well to keep the backend's own, atomic ones.
+    own, which would bypass it. Override `move` and `copy` as well to keep the backend's own, atomic ones. So does
+    one that overrides `resolve`, which every file method calls with each path a tree copy reaches.
+
+    A wrapper whose policy is only its own `move` or `copy` can't be honored by an outer wrapper that builds them
+    from file methods: that outer `move` or `copy` raises `UserError` before changing anything. Apply such a policy
+    in the file methods too, or override `move` and `copy` in the outer wrapper.
     """
 
     _backend: Workspace
@@ -995,6 +1032,7 @@ class WrapperWorkspace(Workspace):
             or cls.write_bytes is not Workspace.write_bytes
             or cls.make_dir is not Workspace.make_dir
             or cls.remove is not Workspace.remove
+            or cls.resolve is not Workspace.resolve
         )
 
 
