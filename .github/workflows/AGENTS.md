@@ -364,7 +364,9 @@ A clean douwebot approval is the latest non-dismissed completed verdict on the c
 review-body findings on that head. The one exception is an inline finding that an approval marks optional with the
 `Optional:` prefix: it stops blocking once its review thread is resolved. Blocking findings, unresolved optional ones
 and review-body findings still block, resolved or not. A clean retry may
-supersede an empty incomplete review, but cannot erase earlier findings. PR Bots uses a read-only
+supersede an empty incomplete review, but cannot erase earlier findings. A maintainer can set aside a review's
+body findings by dismissing that review. Dismissal leaves its inline findings judged as above, and the head still
+needs a clean approval of its own. PR Bots uses a read-only
 reviewer and a trusted publisher that binds the result to its run and head. The gate verifies that
 receipt, so `CI Review` cannot stand in for douwebot even though both can use the same bot account.
 Maintainer-authorized protected-configuration reviews satisfy the same rule.

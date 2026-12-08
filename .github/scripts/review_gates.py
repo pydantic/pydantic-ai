@@ -426,6 +426,22 @@ def github_dir_push_failures(github: ReviewGitHub, pull: ReviewPullRequest, prot
     ]
 
 
+def _douwebot_body_failures(review: Review, marker: re.Match[str]) -> list[str]:
+    """Why the body of marked douwebot review `review` isn't a clean one, if it isn't."""
+    failures: list[str] = []
+    body = review.body[: marker.start()]
+    if (engine := marker[3]) in ('claude', 'opencode', 'opencode-zai', 'opencode-deepinfra'):
+        attributions = (REVIEW_ENGINES[engine], *EARLIER_REVIEW_ATTRIBUTIONS.get(engine, ()))
+        suffix = next((f'\n\n{text}' for text in attributions if body.endswith(f'\n\n{text}')), None)
+        if suffix:
+            body = body[: -len(suffix)]
+        else:
+            failures.append('Douwebot review engine attribution is missing.')
+    if body not in REVIEW_BODIES.values() or (review.state == 'APPROVED' and body != APPROVAL_BODY):
+        failures.append('Douwebot has discussion findings on this head.')
+    return failures
+
+
 def douwebot_approval(
     github: ReviewGitHub,
     pull: ReviewPullRequest,
@@ -450,16 +466,10 @@ def douwebot_approval(
         marker = DOUWEBOT_MARKER.search(review.body)
         if marker and marker[2] == pull.head.sha:
             marked_ids.add(review.id)
-            body = review.body[: marker.start()]
-            if (engine := marker[3]) in ('claude', 'opencode', 'opencode-zai', 'opencode-deepinfra'):
-                attributions = (REVIEW_ENGINES[engine], *EARLIER_REVIEW_ATTRIBUTIONS.get(engine, ()))
-                suffix = next((f'\n\n{text}' for text in attributions if body.endswith(f'\n\n{text}')), None)
-                if suffix:
-                    body = body[: -len(suffix)]
-                else:
-                    verdict.failures.append('Douwebot review engine attribution is missing.')
-            if body not in REVIEW_BODIES.values() or (review.state == 'APPROVED' and body != APPROVAL_BODY):
-                verdict.failures.append('Douwebot has discussion findings on this head.')
+            # A maintainer who dismisses a review sets its body findings aside. Every other review on the head,
+            # including one a later clean run followed, still counts.
+            if review.state != 'DISMISSED':
+                verdict.failures.extend(_douwebot_body_failures(review, marker))
             if github.verified_review_run(int(marker[1]), pull.head.sha):
                 own_reviews.append(review)
 
