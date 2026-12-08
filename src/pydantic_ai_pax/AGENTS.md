@@ -528,16 +528,23 @@ terminal UI, the web UI, a menu, a status or footer field, and a plugin's own pa
 A plugin with any visual part counts too. Reviewers judge a UI change by looking at it, not by reading the diff.
 
 - Render it with `scripts/screenshots/capture.sh` (VHS, fixed terminal size, a throwaway home, and the scripted
-  `demo:tour` model, so nothing private appears). Use the tape that already shows the feature, or add one under
-  `scripts/screenshots/tapes/` and to the tape list in `capture.sh` when none does. For the web UI, a browser
-  screenshot of `pax --web` against the same demo setup works too.
+  `demo:tour` model, so nothing private appears). Run `capture.sh <tape>` for only the tape you need: with no
+  arguments it re-renders every README image. Use the tape that already shows the feature, or add one under
+  `scripts/screenshots/tapes/`; add it to the default list in `capture.sh` only if a docs page shows it. For the
+  web UI, a browser screenshot of `pax --web` against the same demo setup works too.
+- `capture.sh` writes into `docs/images/`, overwriting the README images. Copy your PNG out, then run
+  `git checkout -- src/pydantic_ai_pax/docs/images` before committing. With `PAX_SHOTS_KEEP=1`, the shot also
+  stays in the kept temp directory's `shots/`.
 - Show the change itself: the new field, the menu state, the before and after when the PR changes something
   existing.
 - The PR description must be able to show the image without the PNG being in the PR's diff, unless a docs page
   uses it. GitHub strips inline `data:` images, so commit the PNG to the shared `pr-assets` branch, in a folder
   named after the PR number (`14730/picker.png` on `pr-assets`), and link it from the description as
   `https://raw.githubusercontent.com/pydantic/pydantic-ai/<that commit's SHA>/<PR number>/<file>`. Pin the
-  commit SHA, not the branch, so a later push to `pr-assets` can't change what the PR shows.
+  commit SHA, not the branch, so a later push to `pr-assets` can't change what the PR shows. If `pr-assets` is
+  missing, create it as an orphan branch (`git switch --orphan pr-assets`) so it doesn't carry `main`'s history.
+- Without push access to `pydantic/pydantic-ai` (a fork), drag the PNG into the PR description in the GitHub web
+  UI instead: it uploads as a `user-attachments` URL and stays out of the diff.
 - A PR with no visible change says so in one line instead ("No visible change.").
 
 ## Docs parity
