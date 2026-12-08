@@ -1721,14 +1721,14 @@ class TestStreamingHooks:
         agent = Agent(FunctionModel(simple_model_function, stream_function=stream_function))
 
         @agent.tool_plain
-        def do_work() -> str:
+        def do_work() -> str:  # pragma: no cover
             tools_run.append('do_work')
             return 'worked'
 
         with capture_run_messages() as messages:
             with pytest.raises(RuntimeError, match='stream broke'):
                 async with agent.run_stream('go') as result:
-                    await result.get_output()
+                    await result.get_output()  # pragma: no cover
 
         assert isinstance(messages[-1], ModelResponse)
         assert messages[-1].state == 'interrupted'
