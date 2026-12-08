@@ -1,11 +1,12 @@
-"""A `CompactionPart` that no provider produced is sent to every model as a framed assistant summary.
+"""A `CompactionPart` that no provider produced is sent to every model as data, in a `<conversation_summary>` frame.
 
 Provider-native compaction parts round-trip to the provider that produced them. A part without
 `provider_name` was written by the application or a capability (Pydantic AI Harness's
-`SummarizingCompaction`), so no API has a native block for it: each adapter's message mapping sends
-it as user-voice text inside `<pyai:conversation_summary>`, opening with a line saying where it came from,
-merged with the user turns around it. The recorded tests pin that the model actually
-reads it on providers that used to drop it.
+`SummarizingCompaction`), so no API has a native block for it: each adapter sends it on the user channel as a
+`<conversation_summary>` data frame, behind a note in the application's voice saying the earlier conversation was
+compacted and the summary stands in for it. `<pyai:conversation_summary>`, opening with a line saying where it came
+from, remains only for the models with no capability-part path (a realtime session, a decision model). The recorded
+tests pin that the model actually reads it on providers that used to drop it.
 """
 
 from __future__ import annotations as _annotations
