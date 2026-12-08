@@ -624,9 +624,9 @@ class BedrockAgentCoreSandboxBackend(WorkspaceBackend, SupportsCommands, Support
         argv = command_argv(command, shell)
         check_env(env)
         cwd = await self.working_dir()
+        # Always through `env`, so `argv[0]` runs the executable and never a shell builtin of the same name.
         merged_env = {**self._env, **(env or {})}
-        if merged_env:
-            argv = ['env', '--', *(f'{name}={value}' for name, value in merged_env.items()), *argv]
+        argv = ['env', '--', *(f'{name}={value}' for name, value in merged_env.items()), *argv]
         directory = f'/tmp/pydantic-ai-{uuid.uuid4().hex}'
         # The exit code file is written last, under a temporary name, so it is complete once it exists.
         script = (

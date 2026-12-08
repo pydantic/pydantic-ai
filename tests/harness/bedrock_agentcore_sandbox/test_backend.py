@@ -479,6 +479,7 @@ async def test_a_failed_start_still_cleans_up(fake_agentcore: FakeAgentCore) -> 
     with pytest.raises(ClientError, match='slow down'):
         await backend.run(['true'])
     assert 'stopTask' not in fake_agentcore.calls
+    assert {'executeCode:tail', 'executeCode:clean_up'} <= fake_agentcore.retrying_calls
 
 
 async def test_unexpected_service_replies_are_workspace_errors(fake_agentcore: FakeAgentCore) -> None:
