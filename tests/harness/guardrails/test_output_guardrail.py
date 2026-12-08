@@ -306,3 +306,14 @@ class TestOutputGuardrailOrdering:
         span = _only_span(exporter)
         assert span.name == 'guardrail redacted output'
         assert dict(span.attributes or {}) == {'guardrail.direction': 'output', 'guardrail.action': 'replace'}
+
+
+async def test_side_turn_summary_records_the_redacted_output():
+    agent = Agent(
+        TestModel(custom_output_text='mail me at a@b.c'),
+        capabilities=[OutputGuardrail(guard=lambda _: GuardrailResult.replace('mail me at [redacted]'))],
+    )
+    side = await agent.run_ephemeral('Contact?', record_summary=True)
+    note = str(side.new_messages())
+    assert 'a@b.c' not in note
+    assert 'Answer: mail me at [redacted]' in note

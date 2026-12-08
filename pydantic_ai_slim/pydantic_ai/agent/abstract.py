@@ -1207,9 +1207,10 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
                 (`DataCapabilityPart`, data voice / `'none'` authority, `ModelSource`) host note to
                 `result.all_messages()`, `result.new_messages()`, and `result.conversation`: `True` records the
                 prompt as the run recorded it (after input processing such as a guardrail's redaction) and the
-                answer as the model wrote it (its text, or its output tool call's arguments, never an output
-                function's return value), or only the answer when a capability answered in place of the model,
-                like a guardrail's block; a callable formats `result.output`.
+                answer, `result.output` after output functions, validators and guardrails (so an output guardrail's
+                redaction holds), or only the answer when a capability answered in place of the model, like a
+                guardrail's block. A callable formats `result.output`; pass one to choose what an output function's
+                return value puts in history.
             side_conversation_id: Optional explicit conversation ID for the side turn itself (exposed as
                 `result.side_conversation_id`); defaults to a fresh ID (`'new'`) so capabilities keyed by
                 `conversation_id` stay isolated from the parent conversation.
