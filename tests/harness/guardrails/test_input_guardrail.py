@@ -735,7 +735,7 @@ class TestInputGuardrailRedaction:
             seen_prompts.append(prompt)
             return GuardrailResult.replace('[redacted]') if 'secret' in prompt else GuardrailResult.allow()
 
-        seen, model = _recording_model()
+        _, model = _recording_model()
         agent = Agent(model, capabilities=[InputGuardrail(guard=guard)])
         task = ParentMessagePart(content='the secret task', source=ModelSource('agent that delegated your task to you'))
         history: list[ModelMessage] = [ModelRequest(parts=[task])]
