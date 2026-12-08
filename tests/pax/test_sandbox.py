@@ -3330,6 +3330,86 @@ async def test_a_restart_after_rewinding_past_a_run_never_raises_the_trust_the_s
     assert seen == ['none']
 
 
+async def _trusted_run(checkout: Path, messages: list[ModelMessage], database: Path | None) -> list[Authority]:
+    """The trust a run sees from a trusted `checkout`, after a fresh Pax loads with `messages` and `database`."""
+    seen: list[Authority] = []
+
+    class Probe(AbstractCapability[None]):
+        async def before_run(self, ctx: RunContext[None]) -> None:
+            seen.append(await ctx.workspace.authority_of('AGENTS.md'))
+
+    async def respond(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        yield 'done'
+
+    loaded = load(checkout, database=database)
+    agent = Agent(FunctionModel(stream_function=respond), deps_type=type(None))
+    session = Session(agent, deps=None, plugins=[*loaded.capabilities, Probe()], workspace=checkout)
+    session.trust = WorkspaceTrust(scope=trust_scope(checkout), trusted=True)
+    session.replace_messages(messages)
+    loaded.host.conversation = session
+    await plugin_of(loaded).on_session_start(SessionStart(agent=agent))
+    await session.prompt('again')
+    return seen
+
+
+@pytest.mark.moves_cache_prefix(reason='the test rewinds a conversation past a run')
+async def test_resuming_saves_the_trust_the_history_recorded_before_a_rewind_can_remove_it(
+    checkout: Path, provider: FakeProvider, tmp_path: Path
+) -> None:
+    """A history from a build that saved no trust has it saved when it is resumed, before it can be rewound."""
+
+    async def respond(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        yield 'done'
+
+    older = load(checkout)
+    older_session = Session(
+        Agent(FunctionModel(stream_function=respond), deps_type=type(None)),
+        deps=None,
+        plugins=older.capabilities,
+        workspace=checkout,
+    )
+    older_session.trust = WorkspaceTrust(scope=trust_scope(checkout), trusted=False)
+    older.host.conversation = older_session
+    await plugin_of(older).command(['fake'])
+    started = len(older_session.messages)
+    await older_session.prompt('go')
+
+    database = tmp_path / 'settings.db'
+    resumed = load(checkout, database=database)
+    resumed.host.conversation = Transcript(messages=older_session.messages)
+    await plugin_of(resumed).on_session_start(SessionStart(agent=older_session.agent))
+
+    assert await _trusted_run(checkout, older_session.messages[:started], database) == ['none']
+
+
+async def test_a_failing_trust_database_holds_the_sandbox_to_no_trust(
+    checkout: Path, provider: FakeProvider, tmp_path: Path
+) -> None:
+    """A `sessions.db` that can't be read fails closed, and neither the plugin load nor the turn fails."""
+    (tmp_path / 'sessions.db').mkdir()
+    loaded = load(checkout)
+    loaded.host.conversation = transcript = Transcript()
+    await plugin_of(loaded).command(['fake'])
+
+    assert await _trusted_run(checkout, transcript.messages, tmp_path / 'settings.db') == ['none']
+
+
+@pytest.mark.parametrize('existing', [False, True])
+async def test_trusted_sandbox_runs_save_nothing(
+    checkout: Path, provider: FakeProvider, tmp_path: Path, existing: bool
+) -> None:
+    """Only a lowered trust is saved: a session that never ran a sandbox untrusted makes no `sessions.db` or table."""
+    if existing:
+        (tmp_path / 'sessions.db').touch()
+    loaded = load(checkout)
+    loaded.host.conversation = transcript = Transcript()
+    await plugin_of(loaded).command(['fake'])
+
+    assert await _trusted_run(checkout, transcript.messages, tmp_path / 'settings.db') == ['operator']
+    assert (tmp_path / 'sessions.db').exists() == existing
+    assert not existing or (tmp_path / 'sessions.db').stat().st_size == 0
+
+
 @pytest.mark.moves_cache_prefix(reason='the test hand-edits a saved session by appending a response to its history')
 @pytest.mark.parametrize('recorded', [[], {}, 1, 'root'])
 async def test_a_recorded_trust_that_is_not_a_level_is_skipped(
