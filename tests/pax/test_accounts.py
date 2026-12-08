@@ -749,6 +749,7 @@ async def test_listed_accounts_set_the_pool_and_its_order(tmp_path: Path) -> Non
     with pytest.raises(UserError, match='No claude-code account is signed in'):
         await resolver.resolve('claude-code:opus')
     settings = settings.model_copy(update={'pool_accounts': False})
+    assert await resolver.expand('claude-code:opus') == ['claude-code:opus']
     store.add_account(StoredAccount(provider='claude-code', profile='home', plugin_login='claude'))
     store.add_account(StoredAccount(provider='claude-code', profile='work', plugin_login='claude'))
     model = await resolver.resolve('chain:team')
