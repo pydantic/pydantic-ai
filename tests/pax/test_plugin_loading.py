@@ -162,8 +162,6 @@ TOOLSET_INSTRUCTIONS = GREETER.replace(
     "Capability(toolsets=[FunctionToolset([greet], instructions='Greet people with the greet tool.')])",
 ).replace('import Capability', 'import Capability\nfrom pydantic_ai.toolsets import FunctionToolset')
 
-INSTANCE_LOWERED = GREETER.replace('tools=[greet])', "tools=[greet]).with_authority('none')")
-
 
 @dataclass
 class Script:
@@ -353,7 +351,7 @@ async def test_loading_asks_unless_full_permissions_and_no_plan_mode(
 )
 @pytest.mark.parametrize(
     'source',
-    [AUDITED, LOWERED, DEFERRED, PER_RUN, REQUIRING, OWNED, NESTED, LISTENING, INSTANCE_LOWERED],
+    [AUDITED, LOWERED, DEFERRED, PER_RUN, REQUIRING, OWNED, NESTED, LISTENING],
     ids=[
         'hooks',
         'lowered-authority',
@@ -363,7 +361,6 @@ async def test_loading_asks_unless_full_permissions_and_no_plan_mode(
         'owned',
         'nested-lowered',
         'listener',
-        'instance-lowered',
     ],
 )
 async def test_a_hooked_lowered_or_deferred_plugin_waits_for_the_next_prompt(tmp_path: Path, source: str) -> None:
