@@ -1197,6 +1197,8 @@ async def write_summary(
                     ),
                 )
             prompt, start = requests.next(start, summary)
+            if calls:
+                usage = usage.following(ctx, uncounted=uncounted_usage)
             with second_model_prompt():
                 result = await agent.run(
                     prompt,

@@ -442,6 +442,16 @@ class NestedUsage:
         """What the nested run counted."""
         return self.usage - self.baseline
 
+    def following(self, ctx: RunContext[Any], *, uncounted: RequestUsage | None = None) -> NestedUsage:
+        """What the nested run counted, on top of the run's usage as it is now, for its next request.
+
+        The run can make requests while the nested run is in flight, as it does next to a background compaction, so
+        each further request is checked against what the run spent meanwhile too.
+        """
+        current = nested_usage(ctx, uncounted=uncounted)
+        current.usage.incr(self.spent)
+        return current
+
 
 def nested_usage(ctx: RunContext[Any], *, uncounted: RequestUsage | None = None) -> NestedUsage:
     """Usage for a nested run, such as a summary, to count in, checked against the run's usage limits.

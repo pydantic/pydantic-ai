@@ -8,9 +8,9 @@ from collections.abc import Callable
 import pytest
 from inline_snapshot import snapshot
 
-from pydantic_ai import Agent
-from pydantic_ai.capabilities import CompactionThreshold
-from pydantic_ai.exceptions import ModelContextWindowExceededError
+from pydantic_ai import Agent, RunContext
+from pydantic_ai.capabilities import CompactionModelRequest, CompactionRequest, CompactionThreshold
+from pydantic_ai.exceptions import ModelContextWindowExceededError, UsageLimitExceeded
 from pydantic_ai.messages import (
     CompactionPart,
     ModelMessage,
@@ -21,10 +21,13 @@ from pydantic_ai.messages import (
     ToolReturnPart,
     UserPromptPart,
 )
+from pydantic_ai.models import ModelRequestParameters
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings
+from pydantic_ai.models.test import TestModel
 from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.settings import ModelSettings
+from pydantic_ai.usage import RunUsage, UsageLimits
 from pydantic_ai_harness.compaction import (
     FallbackCompaction,
     SlidingWindowCompaction,
@@ -431,3 +434,32 @@ class TestSummarizingCompaction:
 def _ours_metadata() -> dict[str, object]:
     """The metadata marking a `CompactionPart` as a summary `SummarizingCompaction` wrote."""
     return {'pydantic-ai-harness.compaction.summary.v1': True}
+
+
+class _SpendingSummarizer(_Summarizer):
+    """A summarizer during whose first request the run it compacts for makes its last requests."""
+
+    def __init__(self, usage: RunUsage) -> None:
+        self.usage = usage
+        super().__init__()
+
+    def _summarize(self, messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        self.usage.requests = 9
+        return super()._summarize(messages, info)
+
+
+async def test_each_chunk_is_checked_against_what_the_run_spent_meanwhile() -> None:
+    """A background summary runs next to the run that started it, so a later chunk sees the requests it made since."""
+    usage = RunUsage()
+    summarizer = _SpendingSummarizer(usage)
+    model = TestModel()
+    ctx = RunContext[None](deps=None, model=model, usage=usage, usage_limits=UsageLimits(request_limit=10))
+    request = CompactionRequest(
+        reason='manual',
+        messages=_turns(12),
+        conversation_request=CompactionModelRequest(model=model, settings=None, parameters=ModelRequestParameters()),
+    )
+
+    with pytest.raises(UsageLimitExceeded, match='request_limit'):
+        await _compaction(summarizer).compact_history(ctx, request)
+    assert len(summarizer.prompts) == 1
