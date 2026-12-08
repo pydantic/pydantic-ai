@@ -223,6 +223,7 @@ def _make_ctx(
         deps: None = None
         conversation_id: str | None = None
         tracer: Tracer = dataclasses.field(default_factory=NoOpTracer)
+        trace_include_content: bool = False
         # Like a context outside an agent run's event stream, so no compaction events are emitted.
         _event_stream_buffer: None = None
         # A declared field, like the real `RunContext`: a strategy reached from
@@ -5633,16 +5634,28 @@ class TestReceiptSpanEvent:
         sw = SlidingWindowCompaction(max_messages=3, keep_messages=1, receipts=True, preserve_first_user_message=False)
         messages: list[ModelMessage] = [_user('a'), _assistant('b'), _user('c'), _assistant('d')]
         ctx = _make_ctx_with_tracer(messages)
+        ctx.trace_include_content = True
         ctx.capabilities = {'sp': _FakeTranscriptStore('run-77')}
         await sw.before_model_request(ctx, _make_request_context(messages))
         events: list[dict[str, Any]] = _compact_spans(capfire)[0].get('events') or []
         receipt_events = [e for e in events if e['name'] == 'compaction.receipt']
         assert receipt_events[0]['attributes']['compaction.receipt.handle'] == 'run-77'
 
+    async def test_receipt_event_leaves_out_the_handle_without_content_capture(self, capfire: CaptureLogfire) -> None:
+        sw = SlidingWindowCompaction(max_messages=3, keep_messages=1, receipts=True, preserve_first_user_message=False)
+        messages: list[ModelMessage] = [_user('a'), _assistant('b'), _user('c'), _assistant('d')]
+        ctx = _make_ctx_with_tracer(messages)
+        ctx.capabilities = {'sp': _FakeTranscriptStore('run-77')}
+        await sw.before_model_request(ctx, _make_request_context(messages))
+        events: list[dict[str, Any]] = _compact_spans(capfire)[0].get('events') or []
+        receipt_events = [e for e in events if e['name'] == 'compaction.receipt']
+        assert 'compaction.receipt.handle' not in receipt_events[0]['attributes']
+
     async def test_receipt_event_carries_a_handle_the_receipt_leaves_out(self, capfire: CaptureLogfire) -> None:
         sw = SlidingWindowCompaction(max_messages=3, keep_messages=1, receipts=True, preserve_first_user_message=False)
         messages: list[ModelMessage] = [_user('a'), _assistant('b'), _user('c'), _assistant('d')]
         ctx = _make_ctx_with_tracer(messages)
+        ctx.trace_include_content = True
         ctx.capabilities = {'sp': _FakeTranscriptStore('run 77, not an id')}
         result = await sw.before_model_request(ctx, _make_request_context(messages))
         events: list[dict[str, Any]] = _compact_spans(capfire)[0].get('events') or []
