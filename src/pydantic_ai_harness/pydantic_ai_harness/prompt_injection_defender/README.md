@@ -226,6 +226,8 @@ treated this way whether or not it blocks. A result with no text to classify is 
 a failure. Report-only mode with `semantic_detection=True` continues the run after
 an inference failure. Tier 3 provider failures follow StackOne Defender's own
 handling.
+Under durable execution, the engine's retry policy applies to the failing `classify`
+operation before the run fails.
 
 ## Further reading
 

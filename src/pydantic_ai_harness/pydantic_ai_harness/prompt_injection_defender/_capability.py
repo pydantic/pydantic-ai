@@ -40,17 +40,6 @@ _ESCALATED_RISKS = ('high', 'critical')
 """Risk levels that indicate the defender escalated beyond its `'medium'` starting level."""
 
 
-_NOTHING_TO_CLASSIFY = frozenset(
-    {
-        'No strings found in tier2_fields',
-        'No strings extracted from tool result',
-        'All strings skipped by classifier',
-        'Text below minTextLength',
-        'No classifiable sentences',
-    }
-)
-"""`tier2_skip_reason` parts that mean there was no text to classify. Any other reason is a classifier failure."""
-
 OnDetection = Callable[[RunContext[AgentDepsT], ToolCallPart, DefenseResult], None | Awaitable[None]]
 """Signature of the `on_detection` callback.
 
@@ -61,13 +50,6 @@ return value and additional content. May be sync or async. Raising fails the run
 
 def _has_onnx_runtime() -> bool:
     return importlib.util.find_spec('onnxruntime') is not None
-
-
-def _classifier_failed(verdict: DefenseResult) -> bool:
-    reason = verdict.tier2_skip_reason
-    if reason is None:
-        return False
-    return not _NOTHING_TO_CLASSIFY.issuperset(reason.removeprefix('All strings skipped by classifier: ').split('; '))
 
 
 def _flagged(verdict: DefenseResult) -> bool:
@@ -354,9 +336,21 @@ class PromptInjectionDefender(AbstractCapability[AgentDepsT]):
         # Report-only mode has nothing to withhold. A supplied defense doesn't expose its blocking setting, so it
         # counts as blocking. Without ONNX Runtime it runs pattern detection only.
         if (self.block_high_risk or self.defense is not None) and _has_onnx_runtime():
+            # `tier2_skip_reason` parts that mean there was no text to classify; any other part is a failure.
+            nothing_to_classify = {
+                'No strings found in tier2_fields',
+                'No strings extracted from tool result',
+                'All strings skipped by classifier',
+                'Text below minTextLength',
+                'No classifiable sentences',
+            }
             for verdict in verdicts:
-                if verdict.allowed and _classifier_failed(verdict):
-                    raise RuntimeError(f'Semantic prompt injection detection failed: {verdict.tier2_skip_reason}')
+                reason = verdict.tier2_skip_reason
+                if not verdict.allowed or reason is None:
+                    continue
+                parts = reason.removeprefix('All strings skipped by classifier: ').split('; ')
+                if not nothing_to_classify.issuperset(parts):
+                    raise RuntimeError(f'Semantic prompt injection detection failed: {reason}')
         return verdicts
 
     async def _notify(self, ctx: RunContext[AgentDepsT], call: ToolCallPart, verdict: DefenseResult) -> None:
