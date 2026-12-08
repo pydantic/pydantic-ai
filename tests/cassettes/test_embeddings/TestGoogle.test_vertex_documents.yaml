@@ -3,7 +3,7 @@ interactions:
 - request:
     method: POST
     uri: >-
-      https://aiplatform.googleapis.com/v1beta1/projects/gen-lang-client-0784668768/locations/global/publishers/google/models/gemini-embedding-2:batchEmbedContents
+      https://aiplatform.googleapis.com/v1beta1/projects/pydantic-ai/locations/global/publishers/google/models/gemini-embedding-2:batchEmbedContents
     headers:
       accept:
       - "*/*"
@@ -6197,4 +6197,4 @@ interactions:
           promptTokensDetails:
           - modality: TEXT
             tokenCount: 20
-  recorded_at: 2026-12-08T17:43:23.399601+00:00
+  recorded_at: 2026-12-08T18:23:10.961996+00:00
