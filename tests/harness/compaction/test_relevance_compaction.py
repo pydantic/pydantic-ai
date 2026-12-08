@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
+from contextlib import AbstractAsyncContextManager
 from typing import Any, get_type_hints
 
 import httpx2
@@ -30,13 +31,15 @@ from pydantic_ai.messages import (
     ToolSearchReturnPart,
     UserPromptPart,
 )
+from pydantic_ai.models import ModelRequestParameters
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.models.system_one import SystemOneModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.providers.system_one import SystemOneProvider
-from pydantic_ai.realtime import RealtimeModel
+from pydantic_ai.realtime import RealtimeModel, RealtimeModelSettings
+from pydantic_ai.realtime.codec import RealtimeConnection
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import RunContext
 from pydantic_ai.usage import RequestUsage, RunUsage, UsageLimits
@@ -1010,7 +1013,13 @@ class _FakeRealtimeModel(RealtimeModel):
     def system(self) -> str:  # pragma: no cover
         return 'openai'
 
-    def connect(self, **kwargs: Any) -> Any:
+    def connect(
+        self,
+        *,
+        messages: Sequence[ModelMessage],
+        model_settings: RealtimeModelSettings | None,
+        model_request_parameters: ModelRequestParameters,
+    ) -> AbstractAsyncContextManager[RealtimeConnection]:
         raise NotImplementedError  # pragma: no cover
 
 

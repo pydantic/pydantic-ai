@@ -2993,35 +2993,13 @@ class TestIncrementalSummarization:
         assert 'Previous context here.' in prompt_text
 
     async def test_incremental_instruction_is_appended(self):
-        """Not a VCR test: it asserts on the internal summary prompt, which only a mocked inner agent exposes."""
-
-        comp = SummarizingCompaction(
-            model='test:m',
-            max_messages=4,
-            keep_messages=3,
-            preserve_first_user_message=False,
-            incremental_instruction='Keep the list of open PRs current.',
-        )
-        messages: list[ModelMessage] = [
-            ModelRequest(parts=[SystemPromptPart(content=f'{SUMMARY_PREFIX}Previous context here.')]),
-            _user('new input 1'),
-            _assistant('response 1'),
-            _user('new input 2'),
-            _assistant('response 2'),
-        ]
-        mock_result = AsyncMock()
-        mock_result.output = 'Extended summary.'
-
-        with patch('pydantic_ai.Agent') as MockAgent:
-            mock_agent_instance = AsyncMock()
-            mock_agent_instance.run.return_value = mock_result
-            MockAgent.return_value = mock_agent_instance
-
-            await comp.before_model_request(_make_ctx(messages), _make_request_context(messages))
-
-        prompt_text = mock_agent_instance.run.call_args[0][0]
-        assert 'Keep the list of open PRs current.\n\n<previous-summary>' in prompt_text
-        assert 'anchored summary from earlier compaction' in prompt_text
+        notes = 'Keep the list of open PRs current.'
+        prompts: list[str] = []
+        agent, _ = _recording_agent(_summarizing(prompts, incremental_instruction=notes))
+        await _continue(agent, [f'turn {n}' for n in range(1, 6)])
+        assert len(prompts) == 2
+        assert notes not in prompts[0]
+        assert f'{notes}\n\n<previous-summary>' in prompts[1]
 
     async def test_incremental_no_previous_summary(self):
         """When incremental=True but no prior summary exists, prompt should be plain."""
@@ -3149,7 +3127,9 @@ def _call_args(messages: list[ModelMessage]) -> list[object]:
     return out
 
 
-def _summarizing(prompts: list[str] | None = None, *, receipts: bool = False) -> SummarizingCompaction[None]:
+def _summarizing(
+    prompts: list[str] | None = None, *, receipts: bool = False, incremental_instruction: str | None = None
+) -> SummarizingCompaction[None]:
     """Compact every other run, numbering each summary and recording each summary request."""
     recorded = [] if prompts is None else prompts
 
@@ -3161,7 +3141,13 @@ def _summarizing(prompts: list[str] | None = None, *, receipts: bool = False) ->
         recorded.append(prompt.content)
         return ModelResponse(parts=[TextPart(f'Summary {len(recorded)}.')])
 
-    return SummarizingCompaction(model=FunctionModel(summarize), max_messages=4, keep_messages=1, receipts=receipts)
+    return SummarizingCompaction(
+        model=FunctionModel(summarize),
+        max_messages=4,
+        keep_messages=1,
+        receipts=receipts,
+        incremental_instruction=incremental_instruction,
+    )
 
 
 def _recording_agent(

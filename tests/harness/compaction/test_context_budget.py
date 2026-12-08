@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import dataclasses
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
+from contextlib import AbstractAsyncContextManager
 from typing import Any
 from unittest.mock import AsyncMock, patch
 from uuid import uuid4
@@ -38,7 +39,8 @@ from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentedModel
 from pydantic_ai.models.test import TestModel
-from pydantic_ai.realtime import RealtimeModel
+from pydantic_ai.realtime import RealtimeModel, RealtimeModelSettings
+from pydantic_ai.realtime.codec import RealtimeConnection
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.usage import RequestUsage, RunUsage, UsageLimits
@@ -94,7 +96,13 @@ class _FakeRealtimeModel(RealtimeModel):
     def system(self) -> str:
         return 'openai'
 
-    def connect(self, **kwargs: Any) -> Any:
+    def connect(
+        self,
+        *,
+        messages: Sequence[ModelMessage],
+        model_settings: RealtimeModelSettings | None,
+        model_request_parameters: ModelRequestParameters,
+    ) -> AbstractAsyncContextManager[RealtimeConnection]:
         raise NotImplementedError  # pragma: no cover
 
 

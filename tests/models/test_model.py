@@ -1,10 +1,11 @@
 import os
 import re
 import warnings
+from collections.abc import Sequence
+from contextlib import AbstractAsyncContextManager
 from copy import deepcopy
 from dataclasses import dataclass
 from importlib import import_module
-from typing import Any
 from unittest.mock import patch
 
 import pytest
@@ -38,7 +39,8 @@ from pydantic_ai.models import (
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.models.wrapper import WrapperModel
 from pydantic_ai.profiles import ModelProfile
-from pydantic_ai.realtime import RealtimeModel
+from pydantic_ai.realtime import RealtimeModel, RealtimeModelSettings
+from pydantic_ai.realtime.codec import RealtimeConnection
 from pydantic_ai.settings import ModelSettings
 
 from .._inline_snapshot import snapshot
@@ -1033,7 +1035,13 @@ def test_is_realtime_model():
         def system(self) -> str:
             return 'fake'
 
-        def connect(self, **kwargs: Any) -> Any:
+        def connect(
+            self,
+            *,
+            messages: Sequence[ModelMessage],
+            model_settings: RealtimeModelSettings | None,
+            model_request_parameters: ModelRequestParameters,
+        ) -> AbstractAsyncContextManager[RealtimeConnection]:
             raise NotImplementedError  # pragma: no cover
 
     assert is_realtime_model(_Realtime())
