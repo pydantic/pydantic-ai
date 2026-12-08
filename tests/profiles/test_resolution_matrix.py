@@ -3448,6 +3448,7 @@ def test_litellm_own_prefixes_resolve_like_the_vendor(litellm_name: str, vendor_
     """LiteLLM's own `gemini/` and `vertex_ai/` prefixes get the family profile the vendor's `google/` and
     `anthropic/` names get, thinking included. https://github.com/pydantic/pydantic-ai/issues/12075"""
     profile = LiteLLMProvider.model_profile(litellm_name)
+    assert profile is not None
     assert profile == LiteLLMProvider.model_profile(vendor_name)
     assert profile.get('supports_thinking') is True
 
