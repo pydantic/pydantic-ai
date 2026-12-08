@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from collections import UserList
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 
@@ -1013,8 +1014,10 @@ class TestParsePermissionRule:
 
     @pytest.mark.parametrize('rule', ['read_file(/secrets/**)', 'read_file(~/.ssh/*)', 'read_file(path=/etc/*)'])
     def test_an_absolute_or_home_path_raises(self, rule: str) -> None:
-        with pytest.raises(UserError, match='starts its path with'):
+        with pytest.raises(UserError, match='which matches the end of a longer path too'):
             parse_permission_rule(rule, 'deny')
+        with pytest.raises(UserError, match='which matches only a call that passes a relative path'):
+            parse_permission_rule(rule, 'allow')
 
     @pytest.mark.parametrize('rule', ['deploy(env=)', 'web_fetch(url = )', 'read_file(path=)'])
     def test_a_named_argument_without_a_glob_raises(self, rule: str) -> None:
@@ -1084,6 +1087,11 @@ class TestParsePermissionRules:
     def test_anything_but_a_list_of_strings_raises(self, strings: object) -> None:
         with pytest.raises(UserError, match="for 'deny' must be a list of strings"):
             parse_permission_rules({'deny': strings})  # pyright: ignore[reportArgumentType]
+
+    def test_any_sequence_of_strings_parses(self) -> None:
+        assert parse_permission_rules({'deny': UserList(['read_file'])}) == [
+            PermissionRule('deny', tools=['read_file'])
+        ]
 
     async def test_a_recursive_deny_refuses_a_file_at_the_top(self, tmp_path: Path) -> None:
         (tmp_path / 'app').mkdir()

@@ -520,9 +520,10 @@ def _path_glob(rule: str, glob: str, verdict: PermissionVerdict) -> str:
     without also matching a sibling such as `secrets-old`, so it raises.
     """
     if glob.startswith(('/', '~')):
+        reach = 'only a call that passes a relative path' if verdict == 'allow' else 'the end of a longer path too'
         raise UserError(
             f'Permission rule {rule!r} starts its path with {glob[0]!r}: write it relative, such as `secrets/**`, '
-            'which also matches the end of a longer path.'
+            f'which matches {reach}.'
         )
     while True:
         if glob.startswith('./'):
@@ -567,7 +568,11 @@ def parse_permission_rules(rules: Mapping[PermissionVerdict, Sequence[str]]) -> 
 
 
 def _check_strings(verdict: str, strings: object) -> None:
-    """Raise `UserError` unless `strings` is a list or tuple of strings."""
-    if isinstance(strings, (list, tuple)) and all(isinstance(rule, str) for rule in cast(Sequence[object], strings)):
+    """Raise `UserError` unless `strings` is a sequence of strings, not a single string."""
+    if (
+        isinstance(strings, Sequence)
+        and not isinstance(strings, str)
+        and all(isinstance(rule, str) for rule in cast(Sequence[object], strings))
+    ):
         return
     raise UserError(f'Permission rules for {verdict!r} must be a list of strings: {strings!r}.')
