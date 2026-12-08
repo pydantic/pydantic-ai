@@ -14,6 +14,7 @@ from pydantic_ai.exceptions import UserError
 _MAX_ERRORS = 10
 _MAX_SCHEMA_VALUES = 1_000
 _MAX_SCHEMA_OPTIONS = 16
+_MAX_SCHEMA_BYTES = 64_000
 _COMBINATORS = ('anyOf', 'allOf', 'oneOf')
 
 _JsonType = Literal['object', 'array', 'string', 'integer', 'number', 'boolean', 'null']
@@ -36,11 +37,11 @@ class OutputSchema(TypedDict, total=False):
     anyOf: list[OutputSchema]
     allOf: list[OutputSchema]
     oneOf: list[OutputSchema]
-    minimum: float
-    maximum: float
-    exclusiveMinimum: float
-    exclusiveMaximum: float
-    multipleOf: float
+    minimum: int | float
+    maximum: int | float
+    exclusiveMinimum: int | float
+    exclusiveMaximum: int | float
+    multipleOf: int | float
     minLength: int
     maxLength: int
     minItems: int
@@ -65,6 +66,34 @@ def _is_list(value: object) -> TypeGuard[list[object]]:
     return isinstance(value, list)
 
 
+def _scalar_bytes(value: object, remaining: int) -> int:
+    if isinstance(value, str):
+        # Every UTF-8 character is at least one byte, so reject oversized strings before encoding.
+        return len(value) if len(value) > remaining else len(value.encode('utf-8'))
+    if isinstance(value, (bytes, bytearray)):
+        return len(value)
+    if isinstance(value, int) and not isinstance(value, bool):
+        return (value.bit_length() + 2) // 3 + 1
+    return 0
+
+
+def _combinator_options(node: dict[object, object]) -> int:
+    return sum(len(value) for key in _COMBINATORS if _is_list(value := node.get(key)))
+
+
+def _add_bytes(total: int, value: object) -> int:
+    total += _scalar_bytes(value, _MAX_SCHEMA_BYTES - total)
+    if total > _MAX_SCHEMA_BYTES:
+        raise ValueError(f'it exceeds {_MAX_SCHEMA_BYTES} bytes')
+    return total
+
+
+def _add_keys_bytes(total: int, node: dict[object, object]) -> int:
+    for key in node:
+        total = _add_bytes(total, key)
+    return total
+
+
 def _check_size(schema: object) -> None:
     """Raise `ValueError` if `schema` is too big to process and validate against on the host, counting each reuse.
 
@@ -73,19 +102,22 @@ def _check_size(schema: object) -> None:
     against the same output value, so their total bounds the validation work per value.
     """
     stack = [schema]
-    count = options = 0
+    count = options = total_bytes = 0
     while stack:
         count += 1
         if count > _MAX_SCHEMA_VALUES:
             raise ValueError(f'it has more than {_MAX_SCHEMA_VALUES} values')
         node = stack.pop()
         if _is_dict(node):
-            options += sum(len(value) for key in _COMBINATORS if _is_list(value := node.get(key)))
+            options += _combinator_options(node)
             if options > _MAX_SCHEMA_OPTIONS:
                 raise ValueError(f'it has more than {_MAX_SCHEMA_OPTIONS} anyOf, allOf and oneOf options')
+            total_bytes = _add_keys_bytes(total_bytes, node)
             stack.extend(node.values())
         elif _is_list(node):
             stack.extend(node)
+        else:
+            total_bytes = _add_bytes(total_bytes, node)
 
 
 def output_schema_type(schema: object) -> type[JsonSchemaValue]:

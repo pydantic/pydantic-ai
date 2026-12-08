@@ -674,19 +674,34 @@ async def test_tool_description_is_unchanged_without_output_schema() -> None:
 async def test_output_schema_fails_the_call_on_an_agent_with_output_validators() -> None:
     validated = _sub_agent(name='validated')
     validated.output_validator(lambda output: output)
-    ts = DynamicWorkflowToolset[object](agents=[WorkflowAgent(agent=validated, allow_output_schema=True)])
+
+    def failing_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        raise UserError('unrelated configuration failure')
+
+    misconfigured: Agent[object, str] = Agent(FunctionModel(failing_model), name='misconfigured')
+    ts = DynamicWorkflowToolset[object](
+        agents=[
+            WorkflowAgent(agent=validated, allow_output_schema=True),
+            WorkflowAgent(agent=misconfigured, allow_output_schema=True),
+        ]
+    )
     code = """\
 plain = await validated(task='x')
 try:
     await validated(task='x', output_schema={'type': 'object'})
 except RuntimeError as e:
-    error = str(e)
-[plain, error]"""
+    validator_error = str(e)
+try:
+    await misconfigured(task='x', output_schema={'type': 'object'})
+except RuntimeError as e:
+    other_error = str(e)
+[plain, validator_error, other_error]"""
     assert await _run_script(ts, code) == snapshot(
         [
             'ok',
-            "sub-agent 'validated' raised UserError; if it has output validators, it cannot take output_schema, "
+            "sub-agent 'validated' raised UserError; it has output validators and cannot take output_schema, "
             'so call it without one',
+            "sub-agent 'misconfigured' raised UserError",
         ]
     )
 
@@ -781,6 +796,54 @@ await sub(task='x', output_schema={'type': 'object', 'anyOf': options, 'properti
         ModelRetry, match='output_schema is not usable: it has more than 16 anyOf, allOf and oneOf options'
     ):
         await _run_script(ts, code)
+
+
+@pytest.mark.parametrize(
+    'code',
+    [
+        "await sub(task='x', output_schema={'type': 'object', 'description': 'a' * 65_000})",
+        "await sub(task='x', output_schema={'type': 'object', 'properties': {'k' * 65_000: {'type': 'string'}}})",
+        "await sub(task='x', output_schema={'type': 'object', 'description': '😀' * 20_000})",
+        "await sub(task='x', output_schema={'type': 'object', 'properties': {'n': {'const': 10 ** 70_000}}})",
+        "await sub(task='x', output_schema={'type': 'object', 'properties': {'b': {'const': b'x' * 65_000}}})",
+    ],
+    ids=['large-description', 'large-key', 'multibyte-utf8', 'large-int', 'large-bytes'],
+)
+@requires_jsonschema
+async def test_output_schema_exceeding_byte_limit_is_rejected(code: str) -> None:
+    ts = DynamicWorkflowToolset[object](
+        agents=[WorkflowAgent(_sub_agent(), allow_output_schema=True)], max_agent_calls=1
+    )
+    with pytest.raises(ModelRetry, match='output_schema is not usable: it exceeds 64000 bytes'):
+        await _run_script(ts, code)
+    assert await _run_script(ts, "await sub(task='x')") == 'ok'
+
+
+@requires_jsonschema
+async def test_output_schema_preserves_integer_constraint_precision() -> None:
+    attempts = 0
+    bad = {'min_val': 9_007_199_254_740_992, 'even_val': 9_007_199_254_740_993}
+    good = {'min_val': 9_007_199_254_740_993, 'even_val': 9_007_199_254_740_994}
+
+    def researcher_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        nonlocal attempts
+        attempts += 1
+        (output_tool,) = info.output_tools
+        return ModelResponse(parts=[ToolCallPart(output_tool.name, bad if attempts == 1 else good)])
+
+    researcher: Agent[object, str] = Agent(FunctionModel(researcher_fn), name='researcher')
+    ts = DynamicWorkflowToolset[object](agents=[WorkflowAgent(researcher, allow_output_schema=True)])
+    code = """\
+await researcher(task='x', output_schema={
+    'type': 'object',
+    'properties': {
+        'min_val': {'type': 'integer', 'minimum': 9007199254740993},
+        'even_val': {'type': 'integer', 'multipleOf': 2},
+    },
+    'required': ['min_val', 'even_val'],
+})"""
+    assert await _run_script(ts, code) == good
+    assert attempts == 2
 
 
 @requires_jsonschema

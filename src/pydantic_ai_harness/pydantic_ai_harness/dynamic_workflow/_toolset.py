@@ -120,6 +120,7 @@ _RESOURCE_LIMIT_KEYS = frozenset(WorkflowResourceLimits.__annotations__) - {'max
 # The backstop; no duration cap -- see `WorkflowResourceLimits.max_duration_seconds`.
 _DEFAULT_RESOURCE_LIMITS: WorkflowResourceLimits = {'max_memory': 256 * 1024 * 1024}
 _MODEL_SAFE_EXCEPTION_MESSAGE_TYPES = (UsageLimitExceeded,)
+_OUTPUT_VALIDATOR_CONFLICT = 'Cannot set a custom run `output_type` when the agent has output validators'
 _MAX_COMPLETED_DISPATCHES = 20
 _MAX_TASK_PREVIEW_CHARS = 120
 _MAX_RESULT_PREVIEW_CHARS = 300
@@ -1084,10 +1085,8 @@ class DynamicWorkflowToolset(AbstractToolset[AgentDepsT]):
             message = f'sub-agent {agent_name!r} raised {type(exc).__name__}'
             if isinstance(exc, _MODEL_SAFE_EXCEPTION_MESSAGE_TYPES):
                 message = f'{message}: {exc}'
-            elif output_type is not None and isinstance(exc, UserError):
-                message = (
-                    f'{message}; if it has output validators, it cannot take output_schema, so call it without one'
-                )
+            elif output_type is not None and isinstance(exc, UserError) and str(exc) == _OUTPUT_VALIDATOR_CONFLICT:
+                message = f'{message}; it has output validators and cannot take output_schema, so call it without one'
             raise RuntimeError(message) from exc
         raise RuntimeError(
             f'sub-agent {agent_name!r} {reason}; a workflow script cannot resume it, '
