@@ -50,7 +50,7 @@ class TerminalAnswerer:
         self,
         *,
         full_screen: FullScreen,
-        console: Console | Callable[[], Console] | None = None,
+        console: Console | None = None,
         runner: Callable[[QuestionMenu], tuple[str, ...] | str | None] | None = None,
         composer: ComposerAnswerer | None = None,
     ) -> None:
@@ -59,17 +59,20 @@ class TerminalAnswerer:
         With `composer`, usually `host.ask_in_composer`, a request goes to the session's composer instead, and to
         the picker only when no composer serves the session. When `composer` is set and `console` is a Pax session
         console (`host.console`), it resolves to the asking session's console across focus switches; any other
-        explicit `Console` is kept as given, and a callable `console` resolves dynamically on each prompt.
+        explicit `Console` is kept as given.
         """
         self._full_screen = full_screen
-        self._console: Console | Callable[[], Console] = console if console is not None else Console()
+        self._console = console if console is not None else Console()
         self._runner = runner
         self._composer = composer
         self._terminal = anyio.Lock(fast_acquire=True)
 
+    def _session_hidden(self) -> bool:
+        if (session := handled_session()) is not None:
+            return is_hidden(session.host.console)
+        return is_hidden(self._console)
+
     def _resolve_console(self) -> Console:
-        if callable(self._console):
-            return self._console()
         if (
             self._composer is not None
             and (session := handled_session()) is not None
@@ -110,7 +113,7 @@ class TerminalAnswerer:
                 response = await self._composer(request, approval=approval, preamble=held)
                 if response is not None:
                     return response
-                if is_hidden(self._resolve_console()):
+                if self._session_hidden():
                     # Line-mode and headless sessions never open a picker (`is_terminal` is False); park so a racing browser can answer.
                     await anyio.sleep_forever()
             if (response := await self._ask(request, held=held)) is not None:
@@ -118,9 +121,9 @@ class TerminalAnswerer:
 
     async def _ask(self, request: AskUserRequest, *, held: Text | None = None) -> AskUserResponse | None:
         async with self._terminal, self._full_screen():
-            console = self._resolve_console()
-            if self._runner is None and self._composer is not None and is_hidden(console):
+            if self._runner is None and self._composer is not None and self._session_hidden():
                 return None
+            console = self._resolve_console()
             with picker_scope() as scope:
                 if scope.cancel_called:
                     return None

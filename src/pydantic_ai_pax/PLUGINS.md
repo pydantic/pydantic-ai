@@ -3457,8 +3457,7 @@ Pax with no terminal or one that reads lines: ask in a picker of your own then. 
 the terminal does not show gets `None` only once the terminal shows it, so your picker never reads keys
 typed for another session.
 `TerminalAnswerer(full_screen=self.host.full_screen, console=self.host.console, composer=self.host.ask_in_composer)`
-does all of this, including resolving the asking session's console in a process-scoped plugin; `console` also
-accepts a zero-argument callable `() -> Console` for custom console routing.
+does all of this, including resolving the asking session's console in a process-scoped plugin.
 
 ### Take the whole screen mid-run: `async with self.host.full_screen()`
 
@@ -4524,7 +4523,7 @@ What changes for a process-scoped plugin:
   any moment, sees that session too. Its other attributes, such as
   `conversation`, `status`, and `console`, always belong to the session that loaded it
   (`TerminalAnswerer` follows the asking session's console automatically when given
-  `composer=self.host.ask_in_composer`, or via a callable `console=`).
+  `composer=self.host.ask_in_composer`).
   Reach any other session through `host.live`.
 
 `self.host.live` is a `LiveSessions`; a plugin with the default scope gets `None`:

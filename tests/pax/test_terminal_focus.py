@@ -897,6 +897,52 @@ async def test_terminal_answerer_keeps_an_explicit_non_session_console_when_comp
         assert await desk.run(body) == 'exit'
 
 
+async def test_a_custom_console_picker_does_not_open_after_focus_moves_while_waiting_for_the_screen(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Focus moving away while `_ask()` waits for the screen stops a custom-console picker from reading shared keys."""
+    desk = Desk(tmp_path, settings=Settings(model=None, question_placement='picker'))
+    home, terminal = desk.home, desk.terminal
+    private = io.StringIO()
+
+    with create_pipe_input() as qpipe:
+        monkeypatch.setattr('pydantic_ai_pax.ui.prompt.question_input.create_input', lambda: qpipe)
+
+        async def body() -> None:
+            b = await desk.live.new(workspace=desk.folder('b'))
+            other = desk.runtimes[b.id]
+            await settle(lambda: home.editor is not None)
+            answerer = TerminalAnswerer(
+                full_screen=home.screen.full, console=Console(file=private), composer=home.ask_in_composer
+            )
+            responses: list[AskUserResponse] = []
+            ask_now = anyio.Event()
+
+            async def ask() -> None:
+                await ask_now.wait()
+                with handling(home.live_session):
+                    responses.append(await answerer(question_request()))
+
+            async with anyio.create_task_group() as group:
+                group.start_soon(ask)
+                async with home.screen.overlay():
+                    ask_now.set()
+                    await anyio.wait_all_tasks_blocked()
+                    await terminal.show(other)
+                await anyio.wait_all_tasks_blocked()
+                assert private.getvalue() == '' and responses == [], 'hidden session must not open a picker'
+                qpipe.send_text('\r')
+                await anyio.wait_all_tasks_blocked()
+                assert responses == [], 'Enter while another session is shown never answers the hidden session'
+                await terminal.show(home)
+                await anyio.wait_all_tasks_blocked()
+            assert len(responses) == 1 and not responses[0].cancelled
+            assert 'Which approach?' in private.getvalue()
+            home.live_session.send_input('/exit')
+
+        assert await desk.run(body) == 'exit'
+
+
 async def test_a_picker_entering_during_a_pending_release_backs_off_instead_of_blocking_resume(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
