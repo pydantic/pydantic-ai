@@ -32,12 +32,12 @@ from ..exceptions import (
     ToolRetryError,
     UserError,
 )
-from ..messages import (  # pyright: ignore[reportPrivateUsage]
+from ..messages import (
     Authority,
     InstructionPart,
     ToolCallPart,
     ToolReturnPart,
-    _lower_authority,
+    _lower_authority,  # pyright: ignore[reportPrivateUsage]
 )
 from ..tool_manager import ToolManager, _drop_superseded_tools  # pyright: ignore[reportPrivateUsage]
 from ..tools import ToolDefinition, ToolDenied, ToolUIVisibility

@@ -541,7 +541,7 @@ async def test_a_tool_that_became_available_after_the_gate_was_prepared_is_not_c
         return responses.pop(0) if responses else ModelResponse(parts=[TextPart('Done.')])
 
     agent = Agent(FunctionModel(respond, profile=INLINE), deps_type=Deps, toolsets=[lowered])
-    agent.tool(unlock, sequential=True)
+    agent.tool(sequential=True)(unlock)
 
     result = await agent.run('Hi', deps=Deps())
 

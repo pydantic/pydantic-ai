@@ -2316,8 +2316,10 @@ async def _add_gate_catalogs(
             # Its own block is delivered when it loads, below `'operator'`, and carries its catalog.
             continue
         # A deferred capability's own block key is its loaded block's, so its catalog is named for the gate instead.
-        keyed_by_owner = owner is not None and owner.defer_loading is not True
-        block_id = lowered_block_id(owner) if keyed_by_owner else f':toolset.{group.namespace}'
+        if owner is not None and owner.defer_loading is not True:
+            block_id = lowered_block_id(owner)
+        else:
+            block_id = f':toolset.{group.namespace}'
         if not any(owner is capability for capability in resolved):
             parts.setdefault(block_id, []).append(
                 replace(

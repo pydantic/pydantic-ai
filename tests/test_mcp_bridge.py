@@ -822,7 +822,8 @@ async def test_bridge_calls_made_together_count_toward_tool_calls_limit_before_t
         return ModelResponse(parts=[ToolCallPart('call_docs_tool', args, tool_call_id=f'call{i}') for i in range(2)])
 
     capability = MCP(local=docs_server(), id='docs').with_authority('none')
-    agent = Agent(FunctionModel(model_fn, profile=INLINE), deps_type=type(None), capabilities=[capability, observer])
+    capabilities: list[AbstractCapability[None]] = [capability, observer]
+    agent = Agent(FunctionModel(model_fn, profile=INLINE), deps_type=type(None), capabilities=capabilities)
     with pytest.raises(UsageLimitExceeded, match='tool_calls_limit of 3'):
         await agent.run('hi', usage_limits=UsageLimits(tool_calls_limit=3))
     assert [name for name, _ in observer.seen].count('add') == 1
