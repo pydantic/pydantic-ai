@@ -231,9 +231,22 @@ async def test_load_failure_in_report_only_mode_passes_through() -> None:
 
 
 @requires_onnx
-@pytest.mark.parametrize('result', [{'count': 1}, {'note': 'ok'}])
-async def test_result_without_classifiable_text_passes_through(result: dict[str, object]) -> None:
-    assert await _run(PromptInjectionDefender(block_high_risk=True, semantic_detection=True), result) == result
+@pytest.mark.parametrize(
+    ('result', 'tier2_fields', 'reason'),
+    [
+        ({'count': 1}, None, 'No strings extracted from tool result'),
+        ({'note': 'ok'}, None, 'All strings skipped by classifier: Text below minTextLength'),
+        ({'note': 'a. ' * 600}, None, 'All strings skipped by classifier: No classifiable sentences'),
+        (PLAIN, ['body'], 'No strings found in tier2_fields'),
+    ],
+)
+async def test_result_without_classifiable_text_passes_through(
+    result: dict[str, object], tier2_fields: list[str] | None, reason: str
+) -> None:
+    """Pins `stackone-defender`'s wording, so an upgrade that rewords a reason fails here."""
+    defense = PromptDefense(block_high_risk=True, tier2_fields=tier2_fields)
+    assert (await defense.defend_tool_result_async(result, 'fetch')).tier2_skip_reason == reason
+    assert await _run(PromptInjectionDefender(defense), result) == result
 
 
 async def test_supplied_defense_without_onnx_runtime_uses_patterns(monkeypatch: pytest.MonkeyPatch) -> None:

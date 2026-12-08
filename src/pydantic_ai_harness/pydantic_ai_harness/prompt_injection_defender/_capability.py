@@ -344,7 +344,6 @@ class PromptInjectionDefender(AbstractCapability[AgentDepsT]):
             nothing_to_classify = {
                 'No strings found in tier2_fields',
                 'No strings extracted from tool result',
-                'All strings skipped by classifier',
                 'Text below minTextLength',
                 'No classifiable sentences',
             }
