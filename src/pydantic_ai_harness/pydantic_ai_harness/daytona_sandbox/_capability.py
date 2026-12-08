@@ -11,6 +11,7 @@ from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import Authority
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.workspaces import WorkspaceBackend, WorkspaceRef
+from pydantic_ai_harness._warn import warn_argument_renamed
 from pydantic_ai_harness._workspace import innermost_backend, with_authority
 from pydantic_ai_harness._workspace_provider import (
     check_integer,
@@ -64,10 +65,13 @@ class DaytonaSandbox(AbstractCapability[AgentDepsT]):
     """Daytona snapshot a newly created sandbox starts from; Daytona's default when `None`.
     An unknown snapshot raises `WorkspaceUnavailableError` on first use."""
 
-    auto_stop_interval: int | None = None
-    """Idle minutes before Daytona stops a newly created sandbox; `0` disables it, and `None`
-    keeps Daytona's default (15 minutes for a container; a VM pauses after 60 instead). Attaching
+    idle_timeout: int | None = None
+    """Idle seconds before Daytona stops a newly created sandbox, a whole number of minutes; `0` disables it, and
+    `None` keeps Daytona's default (15 minutes for a container; a VM pauses after 60 instead). Attaching
     starts a stopped or paused sandbox again."""
+
+    auto_stop_interval: int | None = None
+    """Deprecated: pass `idle_timeout`, in seconds."""
 
     allow_internet_access: bool = True
     """Whether a newly created sandbox may reach the internet. When `False`, Daytona's Tier 3 and 4
@@ -106,7 +110,15 @@ class DaytonaSandbox(AbstractCapability[AgentDepsT]):
         # Checked here rather than at the first workspace operation, so a bad value fails where it is written.
         check_working_dir(self.working_dir)
         check_path_authority(self.path_authority)
-        check_integer('auto_stop_interval', self.auto_stop_interval, minimum=0, optional=True)
+        if self.auto_stop_interval is not None:
+            if self.idle_timeout is not None:
+                raise TypeError('Pass `idle_timeout` only: `auto_stop_interval` is its deprecated form, in minutes.')
+            check_integer('auto_stop_interval', self.auto_stop_interval, minimum=0)
+            warn_argument_renamed('DaytonaSandbox', 'auto_stop_interval', 'idle_timeout', stacklevel=4)
+            self.idle_timeout, self.auto_stop_interval = self.auto_stop_interval * 60, None
+        check_integer('idle_timeout', self.idle_timeout, minimum=0, optional=True)
+        if self.idle_timeout is not None and self.idle_timeout % 60:
+            raise UserError('Daytona stops idle sandboxes in whole minutes: pass `idle_timeout` as a multiple of 60.')
         checked_desktop_size(self.desktop)
         if (error := secrets_error(self.secrets, self.env)) is not None:
             raise UserError(f'{error}.')
@@ -119,6 +131,7 @@ class DaytonaSandbox(AbstractCapability[AgentDepsT]):
         description: str | None = None,
         defer_loading: bool = False,
         snapshot: str | None = None,
+        idle_timeout: int | None = None,
         auto_stop_interval: int | None = None,
         allow_internet_access: bool = True,
         working_dir: str | None = None,
@@ -139,6 +152,7 @@ class DaytonaSandbox(AbstractCapability[AgentDepsT]):
             description=description,
             defer_loading=defer_loading,
             snapshot=snapshot,
+            idle_timeout=idle_timeout,
             auto_stop_interval=auto_stop_interval,
             allow_internet_access=allow_internet_access,
             working_dir=working_dir,
@@ -176,7 +190,7 @@ class DaytonaSandbox(AbstractCapability[AgentDepsT]):
             client=self.client,
             ref=ref,
             snapshot=self.snapshot,
-            auto_stop_interval=self.auto_stop_interval,
+            auto_stop_interval=None if self.idle_timeout is None else self.idle_timeout // 60,
             allow_internet_access=self.allow_internet_access,
             working_dir=self.working_dir,
             env=self.env,
