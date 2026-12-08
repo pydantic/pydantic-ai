@@ -383,3 +383,42 @@ async def test_approval_handler_prompts_with_browser_tool_arguments_in_auto(chro
     assert result.output == 'done'
     assert len(seen) == 1
     assert 'navigate' in seen[0].subject and '169.254.169.254' in seen[0].subject
+
+
+@needs_playwright
+@pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
+async def test_settings_forwarded_and_approval_guard_preserved(chromium: Path) -> None:
+    from pydantic_ai_harness.playwright import PlaywrightBrowser
+
+    loaded = load_plugin(
+        BrowserPlugin,
+        _host(
+            {
+                'headless': False,
+                'chromium_sandbox': False,
+                'block_private_addresses': False,
+                'allowed_domains': ['example.com'],
+            },
+            permission_mode='read-only',
+        ),
+    )
+    browsers: list[PlaywrightBrowser[None]] = [cap for cap in loaded.capabilities if isinstance(cap, PlaywrightBrowser)]
+    [browser] = browsers
+    assert browser.headless is False
+    assert browser.chromium_sandbox is False
+    assert browser.block_private_addresses is False
+    assert browser.allowed_domains == ['example.com']
+
+    result = await Agent(
+        FunctionModel(_navigate_once),
+        deps_type=type(None),
+        capabilities=[*loaded.capabilities, DenyUnanswered[None]()],
+    ).run('open page')
+    assert result.output == 'done'
+    [returned] = [
+        part
+        for message in result.all_messages()
+        for part in message.parts
+        if isinstance(part, ToolReturnPart) and part.tool_name == 'navigate'
+    ]
+    assert returned.outcome == 'denied'

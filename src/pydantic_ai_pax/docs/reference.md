@@ -4101,8 +4101,9 @@ as an alternative to `cdp_browser`'s raw DevTools Protocol tool on your installe
 Chrome. It needs the `playwright` extra (`uv tool install 'pydantic-ai-pax[playwright]'`)
 and Playwright's Chromium; enabling without the extra prints the install command, and a
 missing Chromium is reported when the model loads the capability. It holds calls for
-approval outside `full` mode and in plan mode, refuses private and loopback addresses,
-and its `allowed_domains` setting limits it to the sites you list. See
+approval outside `full` mode and in plan mode, refuses private and loopback addresses
+by default, and accepts `allowed_domains`, `headless`, `chromium_sandbox`, and
+`block_private_addresses` settings. See
 [PLUGINS.md](../PLUGINS.md#browser-a-headless-chromium-the-model-drives).
 
 ### Plugins for one launch

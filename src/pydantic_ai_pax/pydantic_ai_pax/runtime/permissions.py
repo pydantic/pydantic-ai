@@ -16,8 +16,14 @@ from typing import Any, Literal, TypeGuard
 
 from pydantic import BaseModel, ValidationError
 
-from pydantic_ai.capabilities import AbstractCapability, AgentCapability, HandleDeferredToolCalls, WrapperCapability
-from pydantic_ai.exceptions import ApprovalRequired, SkipToolExecution
+from pydantic_ai.capabilities import (
+    AbstractCapability,
+    AgentCapability,
+    HandleDeferredToolCalls,
+    ValidatedToolArgs,
+    WrapperCapability,
+)
+from pydantic_ai.exceptions import ApprovalRequired, ModelRetry, SkipToolExecution
 from pydantic_ai.messages import ToolCallPart
 from pydantic_ai.tools import (
     AgentDepsT,
@@ -186,6 +192,37 @@ def holds_outside_full(ctx: RunContext[Any], fallback_mode: Callable[[], str]) -
         return True
     modes = [capability.mode_for(ctx) for capability in bound if isinstance(capability, Permissions)]
     return any(mode != 'full' for mode in modes or [fallback_mode()])
+
+
+@dataclass
+class BrowserGuard(AbstractCapability[AgentDepsT]):
+    """Check browser availability on capability load, and hold its tools outside `full` or while planning.
+
+    Internal to built-ins (`cdp_browser`, `browser`).
+    """
+
+    capability_id: str
+    permission_mode: Callable[[], str]
+    check_available: Callable[[], Awaitable[str | None]]
+
+    async def before_tool_execute(
+        self,
+        ctx: RunContext[AgentDepsT],
+        *,
+        call: ToolCallPart,
+        tool_def: ToolDefinition,
+        args: ValidatedToolArgs,
+    ) -> ValidatedToolArgs:
+        if tool_def.tool_kind == 'capability-load' and args.get('id') == self.capability_id:
+            if (error := await self.check_available()) is not None:
+                raise ModelRetry(error)
+        elif (
+            tool_def.capability_id == self.capability_id
+            and not ctx.tool_call_approved
+            and holds_outside_full(ctx, self.permission_mode)
+        ):
+            raise require_tool_approval('Browser access can reach external hosts.')
+        return args
 
 
 def approval_action(request: PermissionRequest) -> Literal['command', 'write', 'tool']:

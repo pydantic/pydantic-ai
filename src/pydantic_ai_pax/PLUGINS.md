@@ -2789,19 +2789,22 @@ the model reads pages you do not control and you want it kept to known sites.
 **In a sandbox.** Chromium runs where Pax runs, also for a [`/sandbox`](docs/reference.md#sandboxes-sandbox)
 conversation: pages load over this machine's network, not the sandbox's, and a
 server the model starts in the sandbox is out of the browser's reach. Chromium's
-own renderer sandbox stays on.
+own renderer sandbox stays on unless you set `chromium_sandbox: false`.
 
-The plugin has no other settings. For a visible window, screenshots on every
-navigation, other timeouts, a local app (`block_private_addresses: false`), or a
-container where Chromium's renderer sandbox cannot start (`chromium_sandbox: false`),
-declare `PlaywrightBrowser` under the same id, which takes the built-in's place:
+Besides `allowed_domains`, the built-in accepts `headless` (for a visible window),
+`block_private_addresses` (set `false` to reach a local dev server), and
+`chromium_sandbox` (set `false` in a container where Chromium's renderer sandbox
+cannot start), keeping Pax's approval hold, deferred loading, and Chromium check:
 
 ```text
-/plugins add browser pydantic_ai_harness.playwright:PlaywrightBrowser '{"headless": false}'
+/plugins add browser pydantic_ai_pax.builtin_plugins.browser '{"headless": false}'
 ```
 
-Add `"defer_loading": true` to keep it deferred; without it, its tools are in every request.
-`/plugins remove browser` brings the built-in back.
+For other `PlaywrightBrowser` knobs (such as `screenshot_on_navigate` or custom
+timeouts), you can declare `pydantic_ai_harness.playwright:PlaywrightBrowser` under
+the same id, which takes the built-in's place. Replacing the built-in bypasses
+Pax's approval hold and Chromium check, and puts its tools in every request unless
+you add `"defer_loading": true`. `/plugins remove browser` brings the built-in back.
 
 ## Managing plugins
 
