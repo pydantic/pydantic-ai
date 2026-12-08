@@ -684,31 +684,48 @@ async def test_gemini_batch_results_survive_failing_to_delete_the_input_file(
     assert result.status == 'succeeded'
 
 
-async def test_gemini_batch_caller_built_client_api_version(
-    allow_model_requests: None, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A client the caller built without a version runs batch jobs on `v1beta`, as the provider's own does.
+async def test_gemini_batch_caller_built_client_api_version(allow_model_requests: None) -> None:
+    """A client the caller built without a version runs every batch call on `v1beta`, as the provider's own does.
 
     Not a VCR test: the claim is about the request paths. See `caller_client_api_version`.
     """
-    created_by = GoogleModel('gemini-2.5-flash-lite', provider=GoogleProvider(api_key='test-key'))
-    _fake_jobs(monkeypatch, created_by, {'state': 'JOB_STATE_RUNNING'})
-    batch = await created_by.batch_create([await created_by.batch_encode(_request())])
     paths: list[str] = []
 
     def handle(request: httpx2.Request) -> httpx2.Response:
         paths.append(f'{request.method} {request.url.path}')
-        return httpx2.Response(200, json={'name': 'batches/1', 'metadata': {'state': 'BATCH_STATE_RUNNING'}})
+        path = request.url.path
+        if path.startswith('/upload/'):
+            upload_url = 'https://generativelanguage.googleapis.com/upload-session'
+            return httpx2.Response(200, headers={'x-goog-upload-url': upload_url})
+        if path == '/upload-session':
+            return httpx2.Response(
+                200, headers={'x-goog-upload-status': 'final'}, json={'file': {'name': 'files/input'}}
+            )
+        if path.endswith(':download'):
+            return httpx2.Response(200, content=json.dumps({'key': 'item', 'response': _OK_RESPONSE}).encode())
+        if request.method == 'DELETE' or path.endswith(':cancel'):
+            return httpx2.Response(200, json={})
+        state = 'BATCH_STATE_PENDING' if path.endswith(':batchGenerateContent') else 'BATCH_STATE_SUCCEEDED'
+        metadata = {'name': 'batches/1', 'state': state, 'output': {'responsesFile': 'files/out'}}
+        return httpx2.Response(200, json={'name': 'batches/1', 'metadata': metadata})
 
     async with httpx2.AsyncClient(transport=httpx2.MockTransport(handle)) as http_client:
         client = Client(api_key='test-key', http_options=HttpOptions(httpx_async_client=http_client))
         model = GoogleModel('gemini-2.5-flash-lite', provider=GoogleProvider(client=client))
-        await model.batch_status(batch)
+        batch = await model.batch_status(await model.batch_create([await model.batch_encode(_request())]))
+        [result] = await model.batch_results(batch)
         await model.batch_cancel(batch)
 
+    assert result.status == 'succeeded'
     api_version = caller_client_api_version()
     assert paths == [
+        f'POST /upload/{api_version}/files',
+        'POST /upload-session',
+        f'POST /{api_version}/models/gemini-2.5-flash-lite:batchGenerateContent',
         f'GET /{api_version}/batches/1',
+        f'GET /{api_version}/batches/1',
+        f'DELETE /{api_version}/files/input',
+        f'GET /{api_version}/files/out:download',
         f'POST /{api_version}/batches/1:cancel',
         f'GET /{api_version}/batches/1',
     ]

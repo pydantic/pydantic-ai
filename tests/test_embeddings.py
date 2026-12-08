@@ -2256,13 +2256,16 @@ class TestGoogle:
     ):  # pragma: lax no cover
         """Several documents on Google Cloud report their input tokens.
 
-        google-genai 3 sends them to `:batchEmbedContents`, which reports the tokens once for the request.
+        google-genai 3 sends them to `:batchEmbedContents`, which reports the tokens once for the request. Few
+        `dimensions` keep the recording short.
         """
         model = GoogleEmbeddingModel('gemini-embedding-2', provider=vertex_provider)
-        result = await Embedder(model).embed_documents(['Hello, world!', 'Goodbye, world!'])
+        result = await Embedder(model).embed_documents(
+            ['Hello, world!', 'Goodbye, world!'], settings={'dimensions': 128}
+        )
         assert result == snapshot(
             EmbeddingResult(
-                embeddings=IsList(IsList(IsFloat(), length=3072), length=2),
+                embeddings=IsList(IsList(IsFloat(), length=128), length=2),
                 inputs=['Hello, world!', 'Goodbye, world!'],
                 input_type='document',
                 usage=RequestUsage(input_tokens=20),
