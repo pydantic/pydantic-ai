@@ -126,13 +126,20 @@ _BEDROCK_HOST = re.compile(r'bedrock-runtime\.[a-z0-9-]+\.amazonaws\.com')
 _VERTEX_HOST = re.compile(r'[a-z0-9-]+-aiplatform\.googleapis\.com')
 _VERTEX_LOCATION = re.compile(r'/locations/[a-z0-9-]+/')
 _VERTEX_PROJECT = re.compile(r'/projects/[a-z0-9-]+/')
-# A Google Cloud URI names the project in its path, or in a `project` query parameter. Cloud Storage writes `_` for
+# A Google Cloud URI names the project in its path, or in a `project` or billing `userProject` query parameter. Cloud Storage writes `_` for
 # "any project", which the character class leaves alone.
-_GOOGLE_PROJECT_IN_URI = re.compile(r'(/projects(?:/|%2F)|[?&]project=)(?!123456789012)[a-z0-9-]+')
+_GOOGLE_PROJECT_IN_URI = re.compile(
+    r'(/projects(?:/|%2F)|[?&](?:project|(?:\$|%24)?userProject)=)(?!123456789012)[a-z0-9-]+'
+)
 # Project numbers, as resource names, error messages and storage metadata spell them.
 _GOOGLE_PROJECT_NUMBER = re.compile(
     r"""((?<![a-zA-Z])(?:projects(?:/|%2F)|[Pp]roject(?:_number|Number)?["']?\s*[ :=#]\s*["']?))\d{9,}"""
 )
+# Service account addresses carry the project number, or the project id as their domain. `gcp-sa-*` domains are Google's.
+_GOOGLE_SERVICE_ACCOUNT_NUMBER = re.compile(
+    r'(?<=service-)\d{9,}(?=@[a-z0-9.-]*gserviceaccount\.com)|\d{9,}(?=-compute@developer\.gserviceaccount\.com)'
+)
+_GOOGLE_SERVICE_ACCOUNT_PROJECT = re.compile(r'(?<=@)(?!gcp-sa-)[a-z0-9-]+(?=\.iam\.gserviceaccount\.com)')
 # Response hooks aren't told the host, so these only match shapes that are Google's own.
 _GOOGLE_PROJECT_IN_TEXT = re.compile(
     r"""(googleapis\.com/projects/|\.google\.com/[^\s"']*[?&]project="""
@@ -178,6 +185,8 @@ def scrub_vertex_project_in_text(text: str) -> str:
     text = _GOOGLE_PROJECT_NUMBER.sub(r'\g<1>123456789012', text)
     text = _GOOGLE_PROJECT_IN_TEXT.sub(r'\1pydantic-ai', text)
     text = _AI_STUDIO_PROJECT.sub('pydantic-ai', text)
+    text = _GOOGLE_SERVICE_ACCOUNT_NUMBER.sub('123456789012', text)
+    text = _GOOGLE_SERVICE_ACCOUNT_PROJECT.sub('pydantic-ai', text)
     for variable in ('GOOGLE_PROJECT', 'GOOGLE_CLOUD_PROJECT'):
         if project := os.getenv(variable):
             label = r"""((?<![a-zA-Z])[Pp]roject(?:_?[Ii][Dd])?["']?\s*[ :=]\s*["']?)"""

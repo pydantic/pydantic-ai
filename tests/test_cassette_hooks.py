@@ -280,6 +280,9 @@ def test_scrub_vertex_project_uri_forms():
     assert scrub_vertex_project('https://aiplatform.googleapis.com/v1/projects/111122223333') == snapshot(
         'https://aiplatform.googleapis.com/v1/projects/123456789012'
     )
+    assert scrub_vertex_project(
+        'https://storage.googleapis.com/b/o?userProject=my-project-123&%24userProject=my-project-123'
+    ) == snapshot('https://storage.googleapis.com/b/o?userProject=pydantic-ai&%24userProject=pydantic-ai')
     for uri in (
         'https://storage.googleapis.com/storage/v1/projects/_/buckets/b',
         'https://api.example.com/v1/projects/my-project-123/items',
@@ -298,6 +301,8 @@ consumer: projects/111122223333, project_number:111122223333, "projectNumber": "
 project 111122223333: https://console.developers.google.com/apis?project=my-project-123
 projects/111122223333/locations/global
 gen-lang-client-0000000000
+service-111122223333@gcp-sa-aiplatform.iam.gserviceaccount.com 111122223333-compute@developer.gserviceaccount.com
+runner@my-project-123.iam.gserviceaccount.com
 Permission denied on resource project my-env-project.
 "projectId": "my-env-project"
 kept: gs://my-env-project/file.png {"bucket": "my-env-project"} /projects/my-project-123/items
@@ -310,6 +315,8 @@ consumer: projects/123456789012, project_number:123456789012, "projectNumber": "
 project 123456789012: https://console.developers.google.com/apis?project=pydantic-ai
 projects/123456789012/locations/global
 pydantic-ai
+service-123456789012@gcp-sa-aiplatform.iam.gserviceaccount.com 123456789012-compute@developer.gserviceaccount.com
+runner@pydantic-ai.iam.gserviceaccount.com
 Permission denied on resource project pydantic-ai.
 "projectId": "pydantic-ai"
 kept: gs://my-env-project/file.png {"bucket": "my-env-project"} /projects/my-project-123/items

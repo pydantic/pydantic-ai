@@ -715,7 +715,7 @@ class RecordingWebSocket:
         self._cassette.interactions.append(
             CassetteClose(
                 code=close.code if close is not None else 1000,
-                reason=close.reason if close is not None else '',
+                reason=_scrub(close.reason) if close is not None else '',
                 ok=ok,
                 at=self._cassette.elapsed(),
             )
