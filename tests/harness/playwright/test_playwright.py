@@ -4832,12 +4832,15 @@ class TestEnforcedPolicyPageApis:
             'webkitRTCPeerConnection',
             'WebTransport',
             'WebSocketStream',
+            'SharedWorker',
             'IdentityCredential',
             'IdentityProvider',
         ):
             assert f'delete self.{name};' in script
         assert 'container.prototype.get = function (options)' in script
         assert 'copy.identity !== undefined' in script
+        assert 'script[type="speculationrules" i]' in script
+        assert 'script.remove();' in script
 
     @pytest.mark.parametrize('cdp_url', [None, 'http://localhost:9222'], ids=['launched', 'cdp-new-context'])
     async def test_the_first_page_opens_with_the_script_in_place(
