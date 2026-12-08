@@ -428,6 +428,13 @@ async def test_background_run_keeps_nested_agents_and_threaded_ui_in_its_convers
     assert foreground_ui.parent == roots[0].context
 
 
+async def roots_ended(recorder: Recorder, count: int) -> None:
+    """Wait for `count` session roots to be exported, as `ROOT_LIFETIME` ends them."""
+    with anyio.fail_after(5):
+        while len([span for span in recorder.spans() if span.name == 'Pax session']) < count:
+            await anyio.sleep(0)
+
+
 async def test_roots_end_within_their_lifetime_even_when_idle_until_exit(
     recorder: Recorder, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -449,9 +456,7 @@ async def test_roots_end_within_their_lifetime_even_when_idle_until_exit(
         return [span for span in recorder.spans() if span.name == 'Pax session']
 
     async def ended(count: int) -> None:
-        with anyio.fail_after(5):
-            while len(roots()) < count:
-                await anyio.sleep(0)
+        await roots_ended(recorder, count)
 
     @agent.tool_plain
     async def delegate() -> str:
@@ -525,16 +530,23 @@ async def test_leaving_a_conversation_ends_its_root_and_resuming_continues_its_t
 
 
 @pytest.mark.parametrize('forget', ['rotate', 'delete'])
-async def test_rotation_and_deletion_forget_left_conversations(recorder: Recorder, forget: str) -> None:
+async def test_rotation_and_deletion_forget_left_conversations(
+    recorder: Recorder, monkeypatch: pytest.MonkeyPatch, forget: str
+) -> None:
+    """A left conversation resumed after its trace expired, or after it was deleted, starts a new trace."""
+    if forget == 'rotate':
+        monkeypatch.setattr(logfire_session, 'ROOT_LIFETIME', 0.5)
     session_id = 'first'
     plugin = load_logfire(
         PluginHost(
             name='observability', console=Console(file=io.StringIO()), settings={}, session_id=lambda: session_id
         )
     )
-    tracing = plugin.capabilities[0]
-    assert isinstance(tracing, logfire_session.SessionTracing)
     agent = Agent(TestModel(), deps_type=type(None))
+
+    def roots() -> list[ReadableSpan]:
+        return [span for span in recorder.spans() if span.name == 'Pax session']
+
     await plugin.dispatch(SessionStart(agent=agent))
     try:
         await agent.run('first', capabilities=plugin.capabilities, conversation_id=session_id)
@@ -542,18 +554,16 @@ async def test_rotation_and_deletion_forget_left_conversations(recorder: Recorde
         await plugin.dispatch(ConversationChanged(conversation_id=session_id, title=None))
         await agent.run('second', capabilities=plugin.capabilities, conversation_id=session_id)
         if forget == 'rotate':
-            tracing._rotate()  # pyright: ignore[reportPrivateUsage]
+            await roots_ended(recorder, 2)
         else:
             await plugin.dispatch(ConversationDeleted(conversation_id='first'))
-        assert set(tracing._turns) == {'second'}  # pyright: ignore[reportPrivateUsage]
         session_id = 'first'
         await plugin.dispatch(ConversationChanged(conversation_id=session_id, title=None))
         await agent.run('again', capabilities=plugin.capabilities)
     finally:
         await close(plugin)
-    roots = [span for span in recorder.spans() if span.name == 'Pax session']
-    assert [(span.attributes or {})['agent_session_id'] for span in roots] == ['first', 'second', 'first']
-    assert all(span.parent is None for span in roots)
+    assert [(span.attributes or {})['agent_session_id'] for span in roots()] == ['first', 'second', 'first']
+    assert all(span.parent is None for span in roots())
 
 
 async def test_switching_keeps_the_roots_of_conversations_other_live_sessions_hold(recorder: Recorder) -> None:
