@@ -3,7 +3,7 @@
 from __future__ import annotations as _annotations
 
 import warnings
-from typing import cast
+from typing import TYPE_CHECKING, cast
 
 from anthropic import Omit, omit as OMIT
 from anthropic.types.beta import BetaThinkingBlockBindingParam, BetaThinkingConfigParam
@@ -13,6 +13,9 @@ from ...messages import ModelMessage, ModelRequest, ModelResponse
 from ...profiles import ModelProfile
 from ...profiles.anthropic import AnthropicModelProfile
 from ._errors import reported_error_body
+
+if TYPE_CHECKING:
+    from .. import StreamedResponse
 
 ANTHROPIC_THINKING_BINDING_BETA = 'thinking-binding-controls-2026-08-01'
 
@@ -24,6 +27,9 @@ _STALE_THINKING_BLOCK_MARKER = 'The block is bound to a different conversation'
 
 
 _PYDANTIC_AI_METADATA_KEY = '__pydantic_ai__'
+
+
+_ANTHROPIC_DROPPED_STALE_THINKING_BLOCKS_METADATA_KEY = 'anthropic_dropped_stale_thinking_blocks'
 
 
 _ANTHROPIC_COUNT_TOKENS_DROP_STALE_THINKING_BLOCKS_METADATA_KEY = 'anthropic_count_tokens_drop_stale_thinking_blocks'
@@ -115,17 +121,35 @@ def history_dropped_stale_thinking_blocks(
                 and namespace.get(_ANTHROPIC_COUNT_TOKENS_DROP_STALE_THINKING_BLOCKS_METADATA_KEY) is True
             ):
                 return True
-        if message is compaction_boundary or not isinstance(message, ModelResponse) or not message.provider_details:
+        if message is compaction_boundary or not isinstance(message, ModelResponse):
             continue
-        transformations: object = message.provider_details.get('input_transformations')
-        if isinstance(transformations, list) and any(
-            _utils.is_str_dict(transformation)
-            and transformation.get('type') == 'thinking_dropped'
-            and transformation.get('reason') == 'prefix_binding_mismatch'
-            for transformation in cast(list[object], transformations)
+        # Read the mark Pydantic AI set, never `provider_details['input_transformations']`: that is only the report,
+        # and `sanitize_messages` keeps it on client history, which must not choose to drop blocks on a first request.
+        namespace = (message.metadata or {}).get(_PYDANTIC_AI_METADATA_KEY)
+        if (
+            _utils.is_str_dict(namespace)
+            and namespace.get(_ANTHROPIC_DROPPED_STALE_THINKING_BLOCKS_METADATA_KEY) is True
         ):
             return True
     return False
+
+
+def mark_dropped_stale_thinking_blocks(response: ModelResponse | StreamedResponse) -> None:
+    """Record in the response's reserved metadata that Anthropic dropped a stale thinking block from its request.
+
+    Later requests of the conversation read this mark, not the `input_transformations` reported in
+    `provider_details`, which `sanitize_messages` keeps on client-held history.
+    """
+    transformations: object = (response.provider_details or {}).get('input_transformations')
+    if isinstance(transformations, list) and any(
+        _utils.is_str_dict(transformation)
+        and transformation.get('type') == 'thinking_dropped'
+        and transformation.get('reason') == 'prefix_binding_mismatch'
+        for transformation in cast(list[object], transformations)
+    ):
+        metadata = response.metadata or {}
+        metadata.setdefault(_PYDANTIC_AI_METADATA_KEY, {})[_ANTHROPIC_DROPPED_STALE_THINKING_BLOCKS_METADATA_KEY] = True
+        response.metadata = metadata
 
 
 def mark_history_to_drop_stale_thinking_blocks_for_count_tokens(messages: list[ModelMessage]) -> None:

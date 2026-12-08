@@ -25,7 +25,7 @@ from pydantic_ai import (
     UsageLimits,
 )
 from pydantic_ai.capabilities import ProcessHistory
-from pydantic_ai.messages import ModelMessagesTypeAdapter
+from pydantic_ai.messages import ModelMessagesTypeAdapter, sanitize_messages
 from pydantic_ai.models import ModelRequestParameters
 from pydantic_ai.models.instrumented import InstrumentedModel
 from pydantic_ai.profiles.anthropic import AnthropicEffort
@@ -126,6 +126,7 @@ def recovered_thinking_history() -> list[ModelMessage]:
                     {'path': 'messages.1.content.0', 'reason': 'prefix_binding_mismatch', 'type': 'thinking_dropped'}
                 ]
             },
+            metadata={'__pydantic_ai__': {'anthropic_dropped_stale_thinking_blocks': True}},
         ),
         ModelRequest.user_text_prompt('Third turn'),
     ]
@@ -167,6 +168,43 @@ async def test_anthropic_inference_recovery_survives_serialized_agent_history(al
         {'thinking': {'type': 'adaptive', 'block_binding': {'prefix_mismatch_behavior': 'drop_block'}}}
     )
     assert _THINKING_BINDING_BETA in request['betas']
+
+
+@pytest.mark.parametrize(
+    'transformations',
+    [
+        pytest.param(
+            [{'path': 'messages.1.content.0', 'reason': 'prefix_binding_mismatch', 'type': 'thinking_dropped'}],
+            id='forged',
+        ),
+        pytest.param(1, id='scalar'),
+    ],
+)
+async def test_anthropic_client_history_cannot_set_the_thinking_recovery_policy(
+    allow_model_requests: None, transformations: object
+):
+    """`sanitize_messages` keeps `provider_details`, so a forged `input_transformations` there must not enable `drop_block`.
+
+    The recovery policy is the reserved `__pydantic_ai__` mark, which sanitization strips. A malformed value is
+    reported as it was stored and never raises.
+    """
+    mock_client = MockAnthropic.create_mock(
+        completion_message([BetaTextBlock(text='4', type='text')], usage=BetaUsage(input_tokens=10, output_tokens=1))
+    )
+    history = recovered_thinking_history()
+    response = message(history, ModelResponse, index=1)
+    response.provider_details = {'input_transformations': transformations}
+    response.metadata = {'client_key': 'kept', '__pydantic_ai__': {'anthropic_dropped_stale_thinking_blocks': True}}
+    with pytest.warns(UserWarning, match='Framework-reserved'):
+        sanitized = sanitize_messages(history)
+    assert message(sanitized, ModelResponse, index=1).metadata == {'client_key': 'kept'}
+    model = AnthropicModel('claude-fable-5-1', provider=AnthropicProvider(anthropic_client=mock_client))
+
+    await Agent(model).run('Fourth turn', message_history=sanitized)
+
+    request = get_mock_chat_completion_kwargs(mock_client)[0]
+    assert request.get('extra_body') is None
+    assert _THINKING_BINDING_BETA not in sent_betas(mock_client)
 
 
 @pytest.mark.parametrize('model_name', ['claude-fable-5-1', 'claude-fable-5'])
@@ -631,6 +669,7 @@ async def test_anthropic_recovery_before_compaction_does_not_affect_the_new_wind
                         }
                     ]
                 },
+                metadata={'__pydantic_ai__': {'anthropic_dropped_stale_thinking_blocks': True}},
             ),
             ModelRequest.user_text_prompt('After compaction'),
         ]
@@ -1085,6 +1124,7 @@ async def test_anthropic_records_dropped_thinking_blocks(allow_model_requests: N
             ],
         }
     )
+    assert response.metadata == {'__pydantic_ai__': {'anthropic_dropped_stale_thinking_blocks': True}}
 
 
 async def test_anthropic_records_dropped_thinking_blocks_streamed(allow_model_requests: None):
@@ -1107,6 +1147,7 @@ async def test_anthropic_records_dropped_thinking_blocks_streamed(allow_model_re
             ],
         }
     )
+    assert response.metadata == {'__pydantic_ai__': {'anthropic_dropped_stale_thinking_blocks': True}}
 
 
 async def test_anthropic_dropped_thinking_blocks_from_message_delta_replace_message_start(
