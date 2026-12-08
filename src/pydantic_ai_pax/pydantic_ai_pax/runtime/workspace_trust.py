@@ -19,7 +19,7 @@ plugin, which doesn't take this decision yet.
 
 import contextlib
 import os
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Self
@@ -167,7 +167,7 @@ def lowered_folder_workspaces(
     found = _local_workspaces(capabilities)
     winners = {workspace.id: original for original, workspace in found}
     return [
-        _lowered_copy(original, workspace, registered, authority)
+        _lowered_copy(original, workspace, registered, authority, launch_directory)
         for original, workspace in found
         if winners[workspace.id] is original and _is_pax_pick(workspace, launch_directory)
     ]
@@ -178,6 +178,7 @@ def _lowered_copy(
     workspace: LocalWorkspace[Any],
     registered: Sequence[AbstractCapability[Any]],
     authority: Authority,
+    launch_directory: Path,
 ) -> AbstractCapability[Any]:
     """`original` with `workspace` at `authority`, giving way to a workspace the agent lists before it."""
     before = registered[: registered.index(original)] if original in registered else []
@@ -186,8 +187,28 @@ def _lowered_copy(
         for capability in before
         if _supplies_workspace_itself(capability) and not _same_workspace(capability, workspace)
     )
-    copy = _rebuilt(original, workspace, replace(workspace, authority=authority))
+    grants = _grants_outside(workspace.path_authority, launch_directory)
+    copy = _rebuilt(original, workspace, replace(workspace, authority=authority, path_authority=grants))
     return _YieldsToEarlier(copy, earlier=earlier) if earlier else copy
+
+
+def _grants_outside(
+    path_authority: Mapping[str, Authority] | None, launch_directory: Path
+) -> dict[str, Authority] | None:
+    """The per-path grants that leave the untrusted folder alone: the answer is a ceiling no grant can exceed inside it.
+
+    A grant on the folder, a folder above it (`'~'`) or a path in it is dropped, as it would give its files back the
+    authority "No" took away; one for a file elsewhere stays.
+    """
+    if not path_authority:
+        return None
+    launch = launch_directory.resolve()
+    kept: dict[str, Authority] = {}
+    for path, level in path_authority.items():
+        granted = Path(path).expanduser().resolve()
+        if not (launch.is_relative_to(granted) or granted.is_relative_to(launch)):
+            kept[path] = level
+    return kept or None
 
 
 def _same_workspace(capability: AbstractCapability[Any], workspace: LocalWorkspace[Any]) -> bool:

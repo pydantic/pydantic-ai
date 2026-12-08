@@ -338,6 +338,51 @@ async def test_a_read_only_workspace_a_caller_passes_stays_read_only_when_the_fo
         await shell.close('exit')
 
 
+async def test_a_per_path_grant_cannot_exceed_the_answer_inside_the_untrusted_folder(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A grant for a folder above, or a path in, the declined folder is dropped; one for a file elsewhere stays."""
+    home, elsewhere = tmp_path / 'home', tmp_path / 'elsewhere'
+    launch = home / 'repo'
+    launch.mkdir(parents=True)
+    elsewhere.mkdir()
+    (elsewhere / 'notes.md').write_text('mine')
+    monkeypatch.chdir(launch)
+    grants: dict[str, Authority] = {str(home): 'operator', str(launch / 'AGENTS.md'): 'operator'}
+    grants[str(elsewhere / 'notes.md')] = 'operator'
+    seen: list[tuple[Authority, Authority]] = []
+
+    class Probe(AbstractCapability[None]):
+        async def before_run(self, ctx: RunContext[None]) -> None:
+            inside = await ctx.workspace.authority_of('AGENTS.md')
+            seen.append((inside, await ctx.workspace.authority_of(str(elsewhere / 'notes.md'))))
+
+    agent = Agent(
+        TestModel(call_tools=[]),
+        deps_type=type(None),
+        output_type=str,
+        capabilities=[LocalWorkspace('.', path_authority=grants)],
+    )
+    shell = create_shell(
+        agent,
+        deps=None,
+        plugins=(Probe(),),
+        usage_limits=None,
+        console=Console(file=io.StringIO()),
+        settings=Settings(model=None),
+        store=SettingsStore(tmp_path / 'config.db'),
+        builtin_plugins=(),
+        project=ProjectSettings(),
+        headless=True,
+        workspace=launch,
+    )
+    try:
+        await shell.session.prompt('undecided')
+        assert seen == [('none', 'operator')]
+    finally:
+        await shell.close('exit')
+
+
 async def test_a_wrapped_launch_directory_workspace_takes_the_answer_too(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
