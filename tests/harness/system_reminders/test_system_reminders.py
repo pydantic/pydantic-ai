@@ -1034,7 +1034,8 @@ class TestLLMReminder:
         assert isinstance(result, GeneratedReminder)
         assert result.data == _llm_data(escaped)
 
-    def test_renderings_are_deprecated_with_their_output_unchanged(self) -> None:
+    def test_deprecated_renderings_warn(self) -> None:
+        """Each deprecated rendering warns once and renders the current note, which includes the task-scope sentence."""
         reminder = GeneratedReminder('refocus', 'some-model')
         with pytest.warns(
             HarnessDeprecationWarning, match=r'`GeneratedReminder\.note` is deprecated.*\.text'

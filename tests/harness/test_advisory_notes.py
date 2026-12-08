@@ -100,7 +100,11 @@ def _module_texts() -> list[tuple[str, str]]:
 
 def test_every_kind_is_registered() -> None:
     """The walk registers the kinds the checks below rely on, so an empty registry can't pass them vacuously."""
-    assert {'system_reminders.generated_reminder', 'trajectory_judge.feedback'} <= _registered_kinds().keys()
+    assert {
+        'system_reminders.generated_reminder',
+        'trajectory_judge.feedback',
+        'trajectory_judge.scope',
+    } <= _registered_kinds().keys()
 
 
 def test_advisory_notes_are_scoped_to_the_users_task() -> None:

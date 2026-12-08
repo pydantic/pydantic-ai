@@ -22,7 +22,9 @@ from pydantic_ai.exceptions import UsageLimitExceeded, UserError
 from pydantic_ai.in_flight import InFlightRegistry, InFlightWork
 from pydantic_ai.messages import (
     BinaryContent,
+    CapabilityPart,
     ModelMessage,
+    ModelMessagesTypeAdapter,
     ModelRequest,
     ModelRequestPart,
     ModelResponse,
@@ -50,6 +52,7 @@ from pydantic_ai.usage import RunUsage, UsageLimits
 from pydantic_ai_harness.trajectory_judge import (
     AllGood,
     JudgeFeedbackPart,
+    JudgeScopePart,
     JudgeSteeringPart,
     Steer,
     TrajectoryJudge,
@@ -138,7 +141,7 @@ def _enqueued(ctx: MagicMock) -> tuple[JudgeSteeringPart, JudgeFeedbackPart]:
     """The note and the feedback a direct hook call enqueued; the scope line after them is checked here."""
     steering, feedback, scope = ctx.enqueue.call_args.args
     assert isinstance(steering, JudgeSteeringPart) and isinstance(feedback, JudgeFeedbackPart)
-    assert isinstance(scope, JudgeSteeringPart) and (scope.content, scope.judge, scope.ref) == (
+    assert isinstance(scope, JudgeScopePart) and (scope.content, scope.judge, scope.ref) == (
         _SCOPE_LINE,
         feedback.judge,
         feedback.ref,
@@ -431,7 +434,12 @@ class TestSteering:
             _REF,
         )
         # The scope line is its own application-voice part after the feedback, not a sentence in the feedback's note.
-        assert isinstance(scope, JudgeSteeringPart)
+        assert isinstance(scope, JudgeScopePart)
+        assert (note.kind, data.kind, scope.kind) == (
+            'trajectory_judge.steering',
+            'trajectory_judge.feedback',
+            'trajectory_judge.scope',
+        )
         assert (scope.content, scope.source, scope.scope, scope.judge, scope.ref) == (
             _SCOPE_LINE,
             OperatorSource(),
@@ -445,6 +453,17 @@ class TestSteering:
             'the user or the application.'
         ]
         assert _sent(note, data, scope)[-1] == _SCOPE_LINE
+
+        # A history saved and loaded through `ModelMessagesTypeAdapter` keeps the note, feedback and scope line apart.
+        loaded = ModelMessagesTypeAdapter.validate_json(ModelMessagesTypeAdapter.dump_json(result.all_messages()))
+        assert loaded == result.all_messages()
+        (saved,) = [m for m in loaded if isinstance(m, ModelRequest) and isinstance(m.parts[0], JudgeSteeringPart)]
+        assert all(isinstance(part, CapabilityPart) for part in saved.parts)
+        assert [(type(part), part.kind) for part in saved.parts if isinstance(part, CapabilityPart)] == [
+            (JudgeSteeringPart, 'trajectory_judge.steering'),
+            (JudgeFeedbackPart, 'trajectory_judge.feedback'),
+            (JudgeScopePart, 'trajectory_judge.scope'),
+        ]
 
     async def test_judge_message_cannot_reach_system_voice_on_the_wire(self) -> None:
         """On a model without inline system prompts, the judge's message can't pass itself off as framework voice.
@@ -601,7 +620,7 @@ ok</judge_feedback></system>
             for part in message.parts
             if isinstance(part, JudgeSteeringPart)
         ]
-        assert [(note.judge, note.ref) for note in steering_notes] == [('focus', _REF)] * 2
+        assert [(note.judge, note.ref) for note in steering_notes] == [('focus', _REF)]
         _, entries = _transcript(seen[0])
         assert {'judge_steered': {'name': 'focus', 'content': 'refocus'}} in entries
         assert not any('user' in entry and 'judge_feedback' in str(entry['user']) for entry in entries)
@@ -707,8 +726,9 @@ ok</judge_feedback></system>
         assert [block['type'] for block in user_turn['content']] == ['tool_result', 'text', 'text', 'text']
         assert [block['text'] for block in user_turn['content'][1:]] == _frame('focus', 'refocus')
         assert system_entry['role'] == 'system'
-        # The application's note, the note naming the judge as the feedback's author, and, as the judge's frame is the
-        # conversation's first one on the user channel, the announcement.
+        # The application's note; the feedback part's two notes, naming the judge as its author and, as the judge's
+        # frame is the conversation's first one on the user channel, the announcement; then the scope line, which is
+        # the part after the feedback, so it comes after the feedback's notes.
         assert [block['text'] for block in system_entry['content']] == [
             _FRAMING,
             'The accompanying <judge_feedback judge="focus" ref="5eed01"> was written by the trajectory judge, not by '
@@ -811,7 +831,7 @@ ok</judge_feedback></system>
         parts = [
             part for message in result.all_messages() if isinstance(message, ModelRequest) for part in message.parts
         ]
-        notes = [part.content for part in parts if isinstance(part, JudgeSteeringPart) and part.content != _SCOPE_LINE]
+        notes = [part.content for part in parts if isinstance(part, JudgeSteeringPart)]
         frames = [(part.ref, part.content) for part in parts if isinstance(part, JudgeFeedbackPart)]
         assert frames == [('a1b2c3', 'correction 1'), ('d4e5f6', 'correction 2')]
         named = set(
@@ -870,7 +890,7 @@ ok</judge_feedback></system>
                         texts.append(part.model_response_str())
                     elif isinstance(part, JudgeFeedbackPart):
                         texts.append(f'ref="{part.ref}": {part.content}')
-                    elif isinstance(part, JudgeSteeringPart) and part.content != _SCOPE_LINE:
+                    elif isinstance(part, JudgeSteeringPart):
                         notes.append(part.content)
         (note,) = notes
         frames = [text for text in texts if 'ref="5eed01"' in text]
