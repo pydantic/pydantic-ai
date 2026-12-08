@@ -30,6 +30,7 @@ from pydantic_ai_harness.media import (
     externalize_media,
     restore_media,
 )
+from pydantic_ai_harness.step_persistence._context import incremental_save_hint
 from pydantic_ai_harness.step_persistence._messages import keyed_messages
 from pydantic_ai_harness.step_persistence._types import (
     ContinuableSnapshot,
@@ -1503,24 +1504,17 @@ class SqliteStepStore:
         return [_event_from_row(row) for row in rows]
 
     async def save_snapshot(self, snapshot: ContinuableSnapshot) -> None:
+        hint = incremental_save_hint.get()
+        if hint is not None and hint.store is self and hint.snapshot is snapshot and hint.messages is snapshot.messages:
+            parent = self._last_saved.get(snapshot.run_id)
+            if parent is not None and parent[1] == hint.parent_idempotency_key:
+                await self._save(snapshot, hint.unchanged_prefix, parent[0])
+            else:
+                await self._save(snapshot, 0, 0)
+            return
         await self._save(snapshot, 0, 0)
-        # Only an incremental save's snapshot may be built on, as `_save_snapshot_incremental` knows its prefix.
+        # Only a hinted save's snapshot may be built on, as `StepPersistence` knows its prefix.
         self._last_saved.pop(snapshot.run_id, None)
-
-    async def _save_snapshot_incremental(
-        self, snapshot: ContinuableSnapshot, unchanged_prefix: int, *, parent_idempotency_key: str | None = None
-    ) -> None:
-        """Save `snapshot` whose first `unchanged_prefix` messages equal those of `parent_idempotency_key`.
-
-        `StepPersistence` knows that exactly, and uses this instead of `save_snapshot` so a step serializes
-        only what it added. The prefix is referenced by copying the previous snapshot's reference rows when
-        this store committed that exact save; otherwise, or when those rows are gone, the full history is stored.
-        """
-        parent = self._last_saved.get(snapshot.run_id)
-        if parent is not None and parent[1] == parent_idempotency_key:
-            await self._save(snapshot, unchanged_prefix, parent[0])
-        else:
-            await self._save(snapshot, 0, 0)
 
     async def _save(self, snapshot: ContinuableSnapshot, shared: int, parent_seq: int) -> None:
         run_id = snapshot.run_id

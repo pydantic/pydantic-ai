@@ -24,7 +24,9 @@ from pydantic_ai.run import AgentRunResult
 from pydantic_ai.tools import AgentDepsT, RunContext, ToolDefinition
 from pydantic_ai_harness._warn import positional_args_deprecated
 from pydantic_ai_harness.step_persistence._context import (
+    IncrementalSaveHint,
     current_run_id,
+    incremental_save_hint,
     live_run_history,
 )
 from pydantic_ai_harness.step_persistence._events import SnapshotSavedEvent
@@ -396,19 +398,13 @@ class StepPersistence(AbstractCapability[AgentDepsT]):
         parent_idempotency_key: str | None = None,
     ) -> None:
         store = self.store
-        # A subclass overriding `save_snapshot` keeps its public override unless it also overrides
-        # `_save_snapshot_incremental` to opt in.
-        incremental: SqliteStepStore | None = None
-        if isinstance(store, SqliteStepStore):
-            owner = [cls for cls in type(store).__mro__ if 'save_snapshot' in cls.__dict__][0]
-            if '_save_snapshot_incremental' in owner.__dict__:
-                incremental = store
+        is_sqlite = isinstance(store, SqliteStepStore)
         snapshot = ContinuableSnapshot(
             run_id=run_id,
             step_index=step_index,
-            # `messages` share their unchanged part with earlier snapshots. A store that serializes at once can
-            # take them as they are; any other may keep what it is given, so each snapshot gets its own copy.
-            messages=list(messages) if incremental is not None else deepcopy(messages),
+            # `messages` share their unchanged part with earlier snapshots. `SqliteStepStore` serializes at once,
+            # so it can take them as they are; any other store may keep what it is given and needs its own copy.
+            messages=list(messages) if is_sqlite else deepcopy(messages),
             conversation_id=conversation_id,
             parent_run_id=parent_run_id,
             agent_name=agent_name,
@@ -422,12 +418,22 @@ class StepPersistence(AbstractCapability[AgentDepsT]):
             # advances to a key no earlier write has used.
             idempotency_key=_snapshot_key(snapshot_index, step_index, state),
         )
-        if incremental is not None:
-            await incremental._save_snapshot_incremental(  # pyright: ignore[reportPrivateUsage]
-                snapshot, unchanged_prefix, parent_idempotency_key=parent_idempotency_key
-            )
-        else:
+        if not is_sqlite:
             await store.save_snapshot(snapshot)
+            return
+        token = incremental_save_hint.set(
+            IncrementalSaveHint(
+                store=store,
+                snapshot=snapshot,
+                messages=snapshot.messages,
+                unchanged_prefix=unchanged_prefix,
+                parent_idempotency_key=parent_idempotency_key,
+            )
+        )
+        try:
+            await store.save_snapshot(snapshot)
+        finally:
+            incremental_save_hint.reset(token)
 
     def _freeze(self, messages: list[ModelMessage]) -> tuple[list[ModelMessage], int]:
         """Copy `messages` so later changes to the live history can't reach the saved one.

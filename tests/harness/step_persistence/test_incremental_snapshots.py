@@ -10,7 +10,6 @@ import sqlite3
 from contextlib import closing
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
 
 import anyio
 import pytest
@@ -260,7 +259,7 @@ class TestIncrementalSnapshots:
                         locked = True
                     return result
 
-                async def on_run_error(self, ctx: RunContext[None], *, error: BaseException) -> AgentRunResult[Any]:
+                async def on_run_error(self, ctx: RunContext[None], *, error: BaseException) -> AgentRunResult[None]:
                     nonlocal locked, puts_before_rescue
                     assert locked
                     await anyio.to_thread.run_sync(writer.execute, 'COMMIT')
@@ -448,6 +447,60 @@ class TestIncrementalSnapshots:
         first = latest.messages[0]
         assert isinstance(first, ModelRequest) and isinstance(first.parts[0], UserPromptPart)
         assert first.parts[0].content == ('edited' if edit else 'start')
+
+
+async def test_a_subclass_wrapping_save_snapshot_keeps_incremental_saves(tmp_path: Path) -> None:
+    calls = 0
+
+    class LoggingStore(SqliteStepStore):
+        async def save_snapshot(self, snapshot: ContinuableSnapshot) -> None:
+            nonlocal calls
+            calls += 1
+            await super().save_snapshot(snapshot)
+
+    media = CountingMediaStore(database=tmp_path / 'media.db')
+    store = LoggingStore(database=tmp_path / 'runs.db', media_store=media, media_threshold_bytes=1)
+    agent = Agent(FunctionModel(lookup_twice), deps_type=type(None), capabilities=[StepPersistence(store=store)])
+
+    @agent.tool_plain
+    def lookup(q: str) -> str:
+        return q
+
+    result = await agent.run('start')
+    assert calls == 3
+    assert media.puts == 6  # full snapshots across 3 boundaries would serialize 9 parts
+    runs = await store.list_runs()
+    latest = await store.latest_snapshot(run_id=runs[0].run_id)
+    assert latest is not None
+    assert latest.messages == result.all_messages()
+
+
+async def test_a_subclass_replacing_snapshot_messages_falls_back_to_full_save(tmp_path: Path) -> None:
+    class ReplacingStore(SqliteStepStore):
+        async def save_snapshot(self, snapshot: ContinuableSnapshot) -> None:
+            replaced: list[ModelMessage] = [
+                ModelRequest(parts=[UserPromptPart(content='replaced')]) if isinstance(m, ModelRequest) else m
+                for m in snapshot.messages
+            ]
+            snapshot.messages = replaced
+            await super().save_snapshot(snapshot)
+
+    media = CountingMediaStore(database=tmp_path / 'media.db')
+    store = ReplacingStore(database=tmp_path / 'runs.db', media_store=media, media_threshold_bytes=1)
+    agent = Agent(FunctionModel(lookup_twice), deps_type=type(None), capabilities=[StepPersistence(store=store)])
+
+    @agent.tool_plain
+    def lookup(q: str) -> str:
+        return q
+
+    await agent.run('start')
+    assert media.puts == 9  # every boundary serializes the replaced list in full (2 + 3 + 4 text parts)
+    runs = await store.list_runs()
+    latest = await store.latest_snapshot(run_id=runs[0].run_id)
+    assert latest is not None
+    first = latest.messages[0]
+    assert isinstance(first, ModelRequest) and isinstance(first.parts[0], UserPromptPart)
+    assert first.parts[0].content == 'replaced'
 
 
 async def test_a_subclass_save_snapshot_override_is_used(tmp_path: Path) -> None:
