@@ -4484,8 +4484,8 @@ async def test_deferred_group_holds_back_a_user_member_instructions_until_loaded
     """A `'user'`-authority member of a deferred group states its instructions only once the group is loaded."""
 
     @dataclass
-    class UserNote(AbstractCapability[None]):
-        authority = 'user'  # pyright: ignore[reportAssignmentType]
+    class UserNote(AbstractCapability[object]):
+        authority = 'user'
 
         def get_instructions(self) -> str:
             return 'USER-MEMBER-INSTRUCTION'
@@ -4498,7 +4498,7 @@ async def test_deferred_group_holds_back_a_user_member_instructions_until_loaded
             return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'notes'})])
         return ModelResponse(parts=[TextPart('ok')])
 
-    group = CombinedCapability[None]([UserNote()], id='notes', description='Notes group.', defer_loading=True)
+    group = CombinedCapability[object]([UserNote()], id='notes', description='Notes group.', defer_loading=True)
     await Agent(FunctionModel(respond), capabilities=[group]).run('hi')
 
     assert 'USER-MEMBER-INSTRUCTION' not in seen[0]
@@ -4509,8 +4509,8 @@ async def test_loading_a_deferred_group_states_a_user_member_at_its_own_authorit
     """Loading a deferred group states a `'user'` member's instructions as data at `'user'` authority, not the group's."""
 
     @dataclass
-    class UserNote(AbstractCapability[None]):
-        authority = 'user'  # pyright: ignore[reportAssignmentType]
+    class UserNote(AbstractCapability[object]):
+        authority = 'user'
 
         def get_instructions(self) -> str:
             return 'USER-MEMBER-INSTRUCTION'
@@ -4523,7 +4523,7 @@ async def test_loading_a_deferred_group_states_a_user_member_at_its_own_authorit
             return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'notes'})])
         return ModelResponse(parts=[TextPart('ok')])
 
-    group = CombinedCapability[None]([UserNote()], id='notes', description='Notes group.', defer_loading=True)
+    group = CombinedCapability[object]([UserNote()], id='notes', description='Notes group.', defer_loading=True)
     await Agent(FunctionModel(respond), capabilities=[group]).run('hi')
 
     sent = repr(seen[1])
