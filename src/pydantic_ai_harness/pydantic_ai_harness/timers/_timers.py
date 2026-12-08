@@ -307,8 +307,8 @@ class TimerRegistry:
             raise RuntimeError('`TimerRegistry` is not opened; enter `async with registry.opened():` first.')
         now = self.clock()
         timer_id = uuid4().hex[:8]
-        # Random 32-bit hex collision guard; unreachable under normal timer counts.
-        while timer_id in self._active:  # pragma: no branch
+        # Random 32-bit hex collision guard, also against a cancelled timer not yet settled; unreachable in practice.
+        while timer_id in self._active or timer_id in self._state.settlers:  # pragma: no branch
             timer_id = uuid4().hex[:8]  # pragma: no cover
         record = ScheduledTimer(
             id=timer_id,
