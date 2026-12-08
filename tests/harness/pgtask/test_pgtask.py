@@ -113,6 +113,14 @@ _RUNTIME_TOOLSET_ERROR = 'cannot be added at runtime with pgtask'
 
 
 class TestConstruction:
+    def test_engine_spec_declares_how_task_code_runs(self) -> None:
+        """Task code replays against its checkpoints on an ordinary loop.
+
+        Not a VCR test: the spec is a static declaration that involves no provider request for a cassette to cover.
+        """
+        spec = PGTaskDurability.engine_spec
+        assert (spec.replays_orchestrator_code, spec.thread_wakeable_loop) == (True, True)
+
     async def test_requires_name(self) -> None:
         with pytest.raises(UserError, match='unique `name`'):
             Agent(_make_model(), capabilities=[PGTaskDurability()])
