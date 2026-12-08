@@ -2910,12 +2910,15 @@ def test_cache_policy_keys_for_unset_may_add_deferred_tools_are_pinned():
 
     The digest is the one `test_cache_policy_keys_for_unset_ui_visibility_are_pinned` pins, computed before the field
     existed. The flag is derived from `deferred_capability_ids`, which stays in the key, so a set one doesn't fork it.
+
+    A unit test of `compute_key`, not a VCR test: a recorded run can't show that a key matches one computed before the
+    field existed.
     """
     cache_policy = PrefectAgentInputs()
     mock_task_ctx = MagicMock()
     tool_def = ToolDefinition(name='get_weather', parameters_json_schema={'type': 'object'})
 
-    def key_for(value: Any) -> str | None:
+    def key_for(value: ModelRequestParameters) -> str | None:
         return cache_policy.compute_key(task_ctx=mock_task_ctx, inputs={'value': value}, flow_parameters={})
 
     parameters = ModelRequestParameters(function_tools=[tool_def])
