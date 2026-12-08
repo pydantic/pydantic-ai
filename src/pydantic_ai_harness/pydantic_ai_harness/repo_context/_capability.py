@@ -799,6 +799,15 @@ class RepoContext(AbstractCapability[AgentDepsT]):
         if context_file is None or source is None:
             return
         assert self._cached_working_dir is not None, 'a note is only rendered once the directory is resolved'
+        # A configured name such as `.github/copilot-instructions.md` can be a link into a vendored directory, so the
+        # exclusion applies to where the file really sits as well as to the directory the traversal named.
+        file_directory = context_file.path.parent
+        real_directory = Path(await ctx.workspace.realpath(str(file_directory)))
+        real_working_dir = Path(await ctx.workspace.realpath(str(self._cached_working_dir)))
+        if self._nested_excluded(real_directory, real_working_dir) or self._nested_excluded(
+            file_directory, self._cached_working_dir
+        ):
+            return
         label = context_file_label(context_file.path, self._cached_working_dir)
         raw = context_file_part_content(context_file)
         # A configured name such as `.github/copilot-instructions.md` can sit in a clone of its own inside `directory`.

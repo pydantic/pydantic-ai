@@ -2022,6 +2022,34 @@ NESTED BODY
 
         assert isinstance(await self._nested_copilot_note(tmp_path), ContextFilePart)
 
+    async def test_a_symlinked_instruction_path_into_an_excluded_directory_surfaces_nothing(
+        self, tmp_path: Path
+    ) -> None:
+        """`pkg/.github` links into `pkg/vendor/dep/.github`: the exclusion covers where the file really is."""
+        _write(tmp_path / 'pkg' / 'vendor' / 'dep' / '.github' / 'copilot-instructions.md', 'VENDORED BODY')
+        _write(tmp_path / 'pkg' / 'one.py', 'one')
+        (tmp_path / 'pkg' / '.github').symlink_to(
+            tmp_path / 'pkg' / 'vendor' / 'dep' / '.github', target_is_directory=True
+        )
+
+        async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls | str]:
+            if _tool_returns(messages) == 0:
+                yield {0: DeltaToolCall(name='read_file', json_args='{"path": "pkg/one.py"}', tool_call_id='read0')}
+            else:
+                yield 'done'
+
+        result = await Agent(
+            FunctionModel(stream_function=stream),
+            capabilities=[
+                FileSystem(root_dir=tmp_path),
+                RepoContext(
+                    autoload_instructions=False, filenames=('.github/copilot-instructions.md',), nested_traversal=True
+                ),
+            ],
+        ).run('go', workspace=LocalWorkspaceBackend(working_dir=tmp_path))
+
+        assert self._note_parts(result.all_messages()) == []
+
     @pytest.mark.parametrize('authority', ['user', 'none'])
     async def test_a_nested_file_below_operator_authority_is_sent_as_data(
         self, tmp_path: Path, authority: Authority
