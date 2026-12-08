@@ -60,6 +60,7 @@ from pydantic_ai.realtime.codec import (
 )
 from pydantic_ai.settings import ToolOrOutput
 
+from .._timeouts import READINESS_WAIT_TIMEOUT
 from ..conftest import no_leaked_tasks, try_import
 
 with try_import() as imports_successful:
@@ -3095,3 +3096,37 @@ async def test_session_exit_after_failed_hangup_ends_session_over_rest(monkeypat
         monkeypatch.setattr(transport, 'publish_data', _fail_publish)
 
     assert ('POST', '/v1/agent/sessions/sess_123/end') in [(m, p) for m, p, _, _ in rest.requests]
+
+
+async def test_hanging_session_end_rest_bounded_on_cancelled_connect(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A hanging `POST /v1/agent/sessions/{id}/end` is bounded by `_SESSION_END_REST_TIMEOUT` on cancel."""
+    monkeypatch.setattr(rt_fish, '_SESSION_END_REST_TIMEOUT', 0.02)
+    rest = FakeFishRest()
+    end_started = asyncio.Event()
+    never = asyncio.Event()
+
+    async def _async_handler(request: httpx2.Request) -> httpx2.Response:
+        if request.method == 'POST' and request.url.path.endswith('/end'):
+            end_started.set()
+            await never.wait()
+            raise AssertionError('unreachable')  # pragma: no cover
+        return rest._handle(request)  # pyright: ignore[reportPrivateUsage]
+
+    client = httpx2.AsyncClient(transport=httpx2.MockTransport(_async_handler))
+    model = FishAudioAgentsRealtimeModel(
+        AGENT_ID,
+        provider=FishAudioProvider(api_key='fish_test_key', http_client=client),
+        settings=FishAudioAgentsRealtimeModelSettings(fishaudio_agents_tool_sync='off'),
+    )
+
+    @asynccontextmanager
+    async def _cancel_open(*_args: Any, **_kwargs: Any) -> AsyncGenerator[_LiveKitTransport]:
+        raise asyncio.CancelledError()
+        yield  # pragma: no cover
+
+    model._open_transport = _cancel_open  # pyright: ignore[reportPrivateUsage]
+    agent = Agent()
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT), pytest.raises(asyncio.CancelledError):
+        async with agent.realtime(model).session():
+            pass  # pragma: no cover
+    assert end_started.is_set()

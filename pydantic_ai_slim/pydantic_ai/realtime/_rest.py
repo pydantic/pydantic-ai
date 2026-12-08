@@ -29,19 +29,21 @@ REST_TRANSPORT_ERRORS: tuple[type[Exception], ...] = (
 
 
 @contextmanager
-def map_rest_errors(model_name: str, provider_label: str) -> Generator[None]:
+def map_rest_errors(model_name: str, provider_label: str, *, redact: bool = False) -> Generator[None]:
     """Map REST transport failures to [`RealtimeError`][pydantic_ai.realtime.RealtimeError].
 
-    Omits the raw exception text so HTTP client errors (e.g. invalid header values containing bearer
-    tokens) cannot leak credentials into error messages.
+    When `redact=True`, omits the raw exception text and cause chain so HTTP client errors (e.g.
+    invalid header values containing bearer tokens) cannot leak credentials into error messages.
     """
     try:
         yield
     except REST_TRANSPORT_ERRORS as e:
-        raise RealtimeError(
-            model_name=model_name,
-            message=f'Could not reach the {provider_label} API ({type(e).__name__}).',
-        ) from None
+        if redact:
+            raise RealtimeError(
+                model_name=model_name,
+                message=f'Could not reach the {provider_label} API ({type(e).__name__}).',
+            ) from None
+        raise RealtimeError(model_name=model_name, message=f'Could not reach the {provider_label} API: {e}') from e
 
 
 def http_status_error(

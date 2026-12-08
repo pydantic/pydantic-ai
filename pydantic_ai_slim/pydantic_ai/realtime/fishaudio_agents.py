@@ -92,7 +92,7 @@ from ._rest import (
     deep_merge as _deep_merge,
     loads_obj as _loads_obj,
     map_rest_errors as _shared_map_rest_errors,
-    partition_workspace_tools as _shared_partition_workspace_tools,
+    partition_workspace_tools as _partition_workspace_tools,
     raise_for_status as _raise_for_status,
     set_override as _set_override,
     tool_mismatches as _shared_tool_mismatches,
@@ -151,6 +151,9 @@ _TOOL_CALL_BATCH_WINDOW = 0.05
 
 _TRANSCRIPT_TAIL_GRACE = 0.5
 """How long a spoken reply whose `lk.agent.state` left `'speaking'` waits for its open transcript stream to close."""
+
+_SESSION_END_REST_TIMEOUT = 5.0
+"""Bound in seconds on best-effort `POST /v1/agent/sessions/{id}/end` teardown so slow networks cannot stall cancel."""
 
 _CLEAN_END_REASONS = frozenset({'user_hangup', 'agent_hangup', 'escalated'})
 """`session.ended` reasons representing a clean end of conversation rather than an error or timeout."""
@@ -875,7 +878,7 @@ async def _connect_livekit(
 @contextmanager
 def _map_rest_errors(model_name: str) -> Generator[None]:
     """Map REST transport failures to [`RealtimeError`][pydantic_ai.realtime.RealtimeError]."""
-    with _shared_map_rest_errors(model_name, 'Fish Audio'):
+    with _shared_map_rest_errors(model_name, 'Fish Audio', redact=True):
         yield
 
 
@@ -1452,7 +1455,12 @@ class FishAudioAgentsRealtimeModel(RealtimeModel):
 
         workspace_tools = await self._workspace_tool_listing()
         draft_tool_ids = draft.tool_ids
-        preserved_ids, attached_client_ids, adoptable = _partition_workspace_tools(draft_tool_ids, workspace_tools)
+        preserved_ids, attached_client_ids, adoptable = _partition_workspace_tools(
+            draft_tool_ids,
+            workspace_tools,
+            is_client=lambda t: t.tool_type == 'client',
+            tool_name=lambda t: t.name,
+        )
         live_by_id = live_resolved
 
         target_tool_ids = list(preserved_ids)
@@ -1507,7 +1515,7 @@ class FishAudioAgentsRealtimeModel(RealtimeModel):
 
     async def _end_session_rest(self, session_id: str) -> None:
         """Best-effort server-side session teardown via REST when LiveKit join or hangup could not complete."""
-        with anyio.CancelScope(shield=True), contextlib.suppress(*_REST_TRANSPORT_ERRORS):
+        with anyio.move_on_after(_SESSION_END_REST_TIMEOUT, shield=True), contextlib.suppress(*_REST_TRANSPORT_ERRORS):
             await self._http_client.post(
                 f'{self._provider.base_url}/v1/agent/sessions/{session_id}/end',
                 headers=self._rest_headers(),
@@ -1584,20 +1592,8 @@ class FishAudioAgentsRealtimeModel(RealtimeModel):
             yield connection
         finally:
             await opening.__aexit__(None, None, None)
-            if not connection._session_ended and not connection._hangup_sent:  # pyright: ignore[reportPrivateUsage]
+            if not connection.ended_cleanly:
                 await self._end_session_rest(session.session_id)
-
-
-def _partition_workspace_tools(
-    attached_ids: Sequence[str], workspace_tools: dict[str, _WorkspaceToolSummary]
-) -> tuple[list[str], dict[str, str], dict[str, list[_WorkspaceToolSummary]]]:
-    """Split attached ids into preserved server-side ids + attached client ids, and list adoptable orphans."""
-    return _shared_partition_workspace_tools(
-        attached_ids,
-        workspace_tools,
-        is_client=lambda t: t.tool_type == 'client',
-        tool_name=lambda t: t.name,
-    )
 
 
 # --- Connection & Codec --------------------------------------------------------------------------
@@ -1661,6 +1657,11 @@ class FishAudioAgentsRealtimeConnection(RealtimeConnection):
     def end_reason(self) -> str | None:
         """The announced `session.ended` reason, if the server sent one before disconnecting."""
         return self._end_reason
+
+    @property
+    def ended_cleanly(self) -> bool:
+        """Whether the server announced `session.ended` or the connection delivered `user.hangup`."""
+        return self._session_ended or self._hangup_sent
 
     @property
     def reconnect_restores_in_flight_state(self) -> bool:

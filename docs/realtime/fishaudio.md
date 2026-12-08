@@ -158,8 +158,8 @@ Of the shared settings:
 - `output_modality='text'` skips publishing a microphone track at connect time and sends `"audio": false`
   on every `user.message` frame so the agent answers in text without synthesizing audio.
 - `tool_choice` cannot restrict or force tools per session: `'required'`, a tool-name list, `'none'`
-  when tools are registered, and [`ToolOrOutput`][pydantic_ai.settings.ToolOrOutput] allow-lists that
-  drop any registered tool all raise a [`UserError`][pydantic_ai.exceptions.UserError].
+  (hosted server-side tools would still run), and [`ToolOrOutput`][pydantic_ai.settings.ToolOrOutput]
+  allow-lists that drop any registered tool all raise a [`UserError`][pydantic_ai.exceptions.UserError].
 - `turn_detection=False` raises a [`UserError`][pydantic_ai.exceptions.UserError]: Fish Audio's
   server-side turn model is always on, so there is no [push-to-talk](turns.md#push-to-talk).
   [`TurnDetection`][pydantic_ai.realtime.TurnDetection] knobs are ignored.
