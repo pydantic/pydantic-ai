@@ -2266,37 +2266,35 @@ async def _get_loaded_instructions(
 async def _get_lowered_instructions(
     ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, NodeRunEndT]],
     run_context: RunContext[DepsT],
-) -> tuple[dict[str, list[_messages.InstructionPart]], dict[str, _messages.Authority], dict[str, str]]:
+    loaded: Collection[str],
+) -> tuple[dict[str, list[_messages.InstructionPart]], dict[str, _messages.Authority], set[str | None]]:
     """Resolve the instructions of the capabilities below operator authority, each as one block, by the block's id.
 
     They reach the model through history, as framed data at their authority, rather than in the prefix: like a loaded
     capability's, they go into `instruction_parts` marked `'via_history'`, and `update_lowered_instruction_history`
-    records their changes. Also returns each block's authority: the lowest of the capabilities stating it, and the id
-    of the deferred group holding back each block a group gates.
+    records their changes. Also returns each block's authority: the lowest of the capabilities stating it, and the ids
+    of the deferred groups that hold back some of them. A source in a deferred group is left out unless the group is
+    among the `loaded` capabilities.
     """
     parts: dict[str, list[_messages.InstructionPart]] = {}
     authorities: dict[str, _messages.Authority] = {}
-    gates: dict[str, str] = {}
-    active_capability_ids = run_context.active_capability_ids
+    gate_ids: set[str | None] = set()
     for source in ctx.deps.root_capability._lowered_instruction_sources():  # pyright: ignore[reportPrivateUsage]
         capability = source.capability
-        # By `id` or identity, as `load_capability` resolves a registered capability.
-        gate_id: str | None = None
         if source.gate is not None:
+            # By `id` or identity, as `load_capability` resolves a registered capability.
             gate_id = next(
                 (
                     capability_id
                     for capability_id, registered in run_context.capabilities.items()
-                    if capability_id in active_capability_ids
-                    and (registered is source.gate or capability_id == source.gate.id)
+                    if registered is source.gate or capability_id == source.gate.id
                 ),
                 None,
             )
-            if gate_id is None:
+            gate_ids.add(gate_id)
+            if gate_id not in loaded:
                 continue  # Held back until the deferred group it belongs to is loaded.
         block_id = lowered_block_id(capability)
-        if gate_id is not None:
-            gates[block_id] = gate_id
         parts.setdefault(block_id, []).extend(
             await resolve_capability_block_instructions(
                 capability, block_id, ctx.deps.tool_manager.toolset, run_context, own=source.own
@@ -2304,7 +2302,7 @@ async def _get_lowered_instructions(
         )
         authority = capability._effective_authority  # pyright: ignore[reportPrivateUsage]
         authorities[block_id] = _messages._lower_authority(authorities.get(block_id, authority), authority)  # pyright: ignore[reportPrivateUsage]
-    return parts, authorities, gates
+    return parts, authorities, gate_ids
 
 
 def _split_loaded_instruction_parts(
@@ -3400,8 +3398,10 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         repr=False, init=False, default_factory=dict[str, _messages.Authority]
     )
     """The capabilities below operator authority whose instructions this request resolved, by their block's id."""
-    _lowered_gates: dict[str, str] = field(repr=False, init=False, default_factory=dict[str, str])
-    """The id of the deferred group holding back each lowered block, by the block's id; blocks no group gates are left out."""
+    _lowered_gate_ids: set[str | None] = field(repr=False, init=False, default_factory=set[str | None])
+    """The ids of the deferred groups that hold back some of the lowered blocks' instructions."""
+    _lowered_loaded_gates: set[str | None] = field(repr=False, init=False, default_factory=set[str | None])
+    """Those of `_lowered_gate_ids` whose groups the lowered blocks were resolved as loaded."""
     _attempt_start: AttemptStart | None = field(default=None, init=False, repr=False)
     """When the attempt whose stream was handed to the consumer started."""
     _attempt_stream: _ContinuationStreamedResponse | None = field(default=None, init=False, repr=False)
@@ -4378,9 +4378,10 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
             ctx, run_context, LoadedInstructionValues.of(ctx.state.message_history).values
         )
         # Instructions below operator authority are delivered through history too, so hooks see them as loaded ones.
-        lowered_parts, self._lowered_authorities, self._lowered_gates = await _get_lowered_instructions(
-            ctx, run_context
+        lowered_parts, self._lowered_authorities, self._lowered_gate_ids = await _get_lowered_instructions(
+            ctx, run_context, run_context.active_capability_ids
         )
+        self._lowered_loaded_gates = self._lowered_gate_ids & run_context.active_capability_ids
         # A lowered block's key is never a loaded capability's (`lowered_block_id`), so neither replaces the other.
         assert not lowered_parts.keys() & self._resolved_loaded_parts.keys()
         self._resolved_loaded_parts |= lowered_parts
@@ -4758,18 +4759,35 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
             run_context,
             [capability_id for capability_id in loaded if capability_id not in self._resolved_loaded_parts],
         )
+        # What a deferred group's members state waits on the processed history loading the group, whichever way it got
+        # there: a hook that loaded it adds its members' instructions, and a history processor that dropped its load
+        # takes them away. A block that's no longer stated stays resolved, so a part a hook saw of it isn't left in the
+        # prefix.
+        loaded_gates = self._lowered_gate_ids & loaded.keys()
+        # What the hooks were shown of a block that's resolved again: they no longer stand for it.
+        replaced_parts: list[_messages.InstructionPart] = []
+        if loaded_gates != self._lowered_loaded_gates:
+            lowered_parts, self._lowered_authorities, _ = await _get_lowered_instructions(
+                ctx, run_context, loaded.keys()
+            )
+            replaced_parts = [
+                part for block_id in lowered_parts for part in self._resolved_loaded_parts.get(block_id, [])
+            ]
+            self._resolved_loaded_parts |= lowered_parts
+            self._lowered_loaded_gates = loaded_gates
         # The blocks delivered through history: the loaded capabilities', then those below operator authority.
-        # A block a deferred group gates is delivered only while the processed history still loads that group.
-        lowered_authorities: dict[str, _messages.Authority] = {
-            block_id: authority
-            for block_id, authority in self._lowered_authorities.items()
-            if block_id not in self._lowered_gates or self._lowered_gates[block_id] in loaded
-        }
-        loaded_capability_ids = [*loaded, *lowered_authorities]
+        loaded_capability_ids = [*loaded, *self._lowered_authorities]
         hook_parameters = request_context.model_request_parameters
         resolved_loaded_parts = [part for parts in self._resolved_loaded_parts.values() for part in parts]
         prefix_parts, loaded_parts = _split_loaded_instruction_parts(
-            hook_parameters, resolved_loaded_parts, loaded_capability_ids
+            replace(
+                hook_parameters,
+                instruction_parts=None
+                if hook_parameters.instruction_parts is None
+                else [part for part in hook_parameters.instruction_parts if part not in replaced_parts],
+            ),
+            resolved_loaded_parts,
+            loaded_capability_ids,
         )
         recording_targets = _history_recording_targets(ctx, messages)
         instructions_before = {id(target): target.instructions for target in [*recording_targets, self.request]}
@@ -4809,7 +4827,7 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
             },
         )
         update_lowered_instruction_history(
-            messages, loaded_parts, lowered_authorities, recording_targets, loaded=loaded
+            messages, loaded_parts, self._lowered_authorities, recording_targets, loaded=loaded
         )
         # A hook that rewrote the history (`ctx.messages[:] = ...`) with a copy of this request left
         # `self.request` out of it, so the instructions sent are recorded where the history now holds them.
