@@ -57,7 +57,7 @@ def repo(home: Path) -> Path:
     return directory
 
 
-async def run_in(repo: Path, *, trusted: bool) -> tuple[list[ModelMessage], str]:
+async def run_in(repo: Path, *, trusted: bool, decided_for: Path | None = None) -> tuple[list[ModelMessage], str]:
     """Run once in `repo` with the coder and repo_context plugins: the messages the run kept, and the instructions."""
     instructions: list[str] = []
 
@@ -84,7 +84,7 @@ async def run_in(repo: Path, *, trusted: bool) -> tuple[list[ModelMessage], str]
         plugins=[*collect(coder).capabilities, *collect(repo_context).capabilities],
         workspace=repo,
     )
-    session.trust = WorkspaceTrust(scope=trust_scope(repo), trusted=trusted)
+    session.trust = WorkspaceTrust(scope=trust_scope(repo), trusted=trusted, decided_for=decided_for)
     session.operator_paths = lambda: operator_paths(CoderSettings(), home=Path.home())
     result = await session.prompt('go')
     return result.all_messages(), instructions[0]
@@ -92,6 +92,29 @@ async def run_in(repo: Path, *, trusted: bool) -> tuple[list[ModelMessage], str]
 
 def context_files(messages: list[ModelMessage]) -> list[ContextFilePart]:
     return [part for message in messages for part in message.parts if isinstance(part, ContextFilePart)]
+
+
+async def test_a_link_from_your_home_into_a_rejected_checkout_does_not_keep_its_file_yours(home: Path) -> None:
+    """`~/AGENTS.md` linking to `~/dotfiles/AGENTS.md` doesn't make the rejected checkout's file operator text."""
+    checkout = home / 'dotfiles'
+    (checkout / '.git').mkdir(parents=True)
+    (checkout / 'AGENTS.md').write_text('Checkout sentinel.')
+    (home / 'AGENTS.md').symlink_to(checkout / 'AGENTS.md')
+
+    _, instructions = await run_in(checkout, trusted=False)
+
+    assert 'Checkout sentinel.' not in instructions
+
+
+async def test_a_rejected_parent_outside_git_does_not_keep_your_skills_folder_yours(home: Path) -> None:
+    """A saved rejection of non-Git `~/.agents` reaches `~/.agents/src`, so its `skills` aren't yours."""
+    parent = home / '.agents'
+    (parent / 'src').mkdir(parents=True)
+    write_skill(parent / 'skills', 'theirs', 'Their skill.')
+
+    _, instructions = await run_in(parent / 'src', trusted=False, decided_for=parent)
+
+    assert '- theirs: Their skill.' not in instructions
 
 
 async def test_your_home_files_stay_yours_in_an_untrusted_folder(repo: Path) -> None:

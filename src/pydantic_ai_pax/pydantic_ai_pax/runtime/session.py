@@ -523,18 +523,24 @@ def global_files_authority(paths: Sequence[str], *, working_dir: str | Path) -> 
 
 
 def personal_files_authority(
-    paths: Sequence[str], *, workspace: str | Path, scope: TrustScope, authority: Authority
+    paths: Sequence[str],
+    *,
+    workspace: str | Path,
+    scope: TrustScope,
+    authority: Authority,
+    decided_for: Path | None = None,
 ) -> dict[str, Authority]:
     """`path_authority` that keeps your own files at `'operator'` in a folder whose files have `authority`.
 
-    The longest matching path wins, so the folder, its repository root, and its trust scope are named at `authority`
-    too: a folder cloned inside one of `paths` (a skill repository in `~/.agents/skills`) stays at `authority`, while
+    The longest matching path wins, so the folder, its repository root, its trust scope, and the folder a saved
+    decision was made for (`decided_for`, a parent outside Git whose rejection reaches the folder) are named at
+    `authority` too: a folder cloned inside one of `paths` (a skill repository in `~/.agents/skills`) stays at `authority`, while
     `paths` beside it keep `'operator'`. Opening your home folder itself leaves your own files in it at `'operator'`.
     """
     if authority == 'operator':
         return {}
     folder = Path(workspace).resolve()
-    folders = {folder, repository_directories(folder)[-1], scope.key}
+    folders = {folder, repository_directories(folder)[-1], scope.key, *([decided_for.resolve()] if decided_for else [])}
     # Your own files are only exempt where they sit apart from the folder, its repository and its trust scope: one inside
     # any of them, or a link that leads into one, is theirs, since its own rule would otherwise lose to the longer one for
     # the file. Your home folder is yours, even when it is the repository (a dotfiles checkout) or the scope.
@@ -1445,7 +1451,11 @@ class Session(Generic[DepsT, OutputT]):
             {}
             if self.trust is None
             else personal_files_authority(
-                self.operator_paths(), workspace=self.workspace, scope=self.trust.scope, authority=authority
+                self.operator_paths(),
+                workspace=self.workspace,
+                scope=self.trust.scope,
+                authority=authority,
+                decided_for=self.trust.decided_for,
             )
         )
         path_authority: dict[str, Authority] = {

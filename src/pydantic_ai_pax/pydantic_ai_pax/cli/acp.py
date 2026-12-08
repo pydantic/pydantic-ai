@@ -107,6 +107,7 @@ async def _session_config(
         workspace=folder,
         scope=trust.scope,
         authority=trust.authority,
+        decided_for=trust.decided_for,
     )
     # With nothing configured beside it, this is the folder's `LocalWorkspace`, which replaces the launch directory's.
     path_authority: dict[str, Authority] = {
