@@ -87,7 +87,8 @@ from pydantic_ai_harness.experimental.acp._serialize import (
     chunk_text,
 )
 from pydantic_ai_harness.experimental.acp._session import SessionState
-from pydantic_ai_harness.file_system import FileSystemToolset, FileWrittenEvent
+from pydantic_ai_harness.file_system import FILE_SYSTEM_TOOL_NAMES, FileSystemToolset, FileWrittenEvent
+from pydantic_ai_harness.shell import SHELL_TOOL_NAMES
 from tests.harness.experimental.acp._acp_clients import (
     RecordingClient,
     RecordingClientBase,
@@ -1981,7 +1982,11 @@ class TestSessionClose:
         # uncancellable (cancel no longer finds it) and would persist over the closed session.
         with pytest.raises(RequestError) as excinfo:
             await asyncio.wait_for(queued, timeout=5)
-        assert excinfo.value.code == -32602
+        assert excinfo.value.code == -32002
+        assert excinfo.value.data == {
+            'sessionId': session_id,
+            'reason': 'session was closed while the prompt was queued',
+        }
         assert await store.load(session_id) == snapshot
 
     async def test_close_awaits_the_in_flight_turn_before_returning(self) -> None:
@@ -2018,12 +2023,13 @@ class TestSessionClose:
 
 
 class TestErrors:
-    async def test_prompt_for_unknown_session_raises_invalid_params(self) -> None:
+    async def test_prompt_for_unknown_session_raises_resource_not_found(self) -> None:
         adapter: PydanticAIACPAgent[None, str] = PydanticAIACPAgent(Agent(TestModel()))
         adapter.on_connect(FakeClient())
         with pytest.raises(RequestError) as excinfo:
             await adapter.prompt(prompt=[acp.text_block('hi')], session_id='missing')
-        assert excinfo.value.code == -32602  # invalid_params
+        assert excinfo.value.code == -32002  # resource_not_found
+        assert excinfo.value.data == {'sessionId': 'missing'}
 
     async def test_empty_prompt_is_handled(self) -> None:
         adapter: PydanticAIACPAgent[None, str] = PydanticAIACPAgent(Agent(TestModel(custom_output_text='ok')))
@@ -2368,11 +2374,11 @@ class TestDefaultCodingPresenter:
     def test_handler_names_match_the_filesystem_and_shell_tools(self) -> None:
         # Recognition couples to tool names, so a rename in those capabilities would silently
         # degrade rich rendering to generic JSON. This fails loudly instead.
-        filesystem = FileSystem[None]().get_toolset()
+        filesystem = FileSystem[None](tools=FILE_SYSTEM_TOOL_NAMES).get_toolset()
         assert isinstance(filesystem, FileSystemToolset)
         fs_tools = set(filesystem.tools)
-        shell_tools = set(Shell[None]().get_toolset().tools)
-        assert set(_HANDLERS) <= fs_tools | shell_tools
+        shell_tools = set(Shell[None](tools=SHELL_TOOL_NAMES).get_toolset().tools)
+        assert set(_HANDLERS) == fs_tools | shell_tools
 
     def test_edit_file_yields_edit_kind_location_and_diff(self) -> None:
         presentation = default_coding_presenter(
@@ -2542,6 +2548,8 @@ class TestPresenterArgValidation:
     def test_execute_requires_a_command(self) -> None:
         assert default_coding_presenter(_tool_call('run_command', {'foo': 'bar'})) is None
         assert default_coding_presenter(_tool_call('start_command', {})) is None
+        assert default_coding_presenter(_tool_call('shell', {'command': ''})) is None
+        assert default_coding_presenter(_tool_call('shell', {'command': 'pwd'})) == ToolCallPresentation(kind='execute')
 
     def test_command_ref_requires_a_command_id(self) -> None:
         assert default_coding_presenter(_tool_call('check_command', {'command_id': 'abc'})) is not None
@@ -2551,11 +2559,21 @@ class TestPresenterArgValidation:
     def test_grep_requires_a_pattern(self) -> None:
         assert default_coding_presenter(_tool_call('search_files', {'junk': 'x'})) is None
         assert default_coding_presenter(_tool_call('find_files', {})) is None
+        assert default_coding_presenter(_tool_call('grep', {'pattern': ''})) is None
+        assert default_coding_presenter(_tool_call('grep', {'pattern': 'TODO', 'path': 'src'})) == ToolCallPresentation(
+            kind='search', locations=(schema.ToolCallLocation(path='src'),)
+        )
 
     def test_list_directory_matches_by_name_alone(self) -> None:
-        # Its only argument is optional, so it cannot be arg-validated -- documented exception.
+        # Their arguments are all optional, so they cannot be arg-validated -- documented exception.
         presentation = default_coding_presenter(_tool_call('list_directory', {'unrelated': 1}))
         assert presentation is not None and presentation.kind == 'search'
+        list_files = default_coding_presenter(_tool_call('list_files', {'glob': '*.py'}))
+        assert list_files == ToolCallPresentation(kind='search')
+        list_files_in_dir = default_coding_presenter(_tool_call('list_files', {'path': 'src', 'glob': '*.py'}))
+        assert list_files_in_dir == ToolCallPresentation(
+            kind='search', locations=(schema.ToolCallLocation(path='src'),)
+        )
 
     def test_empty_path_falls_back(self) -> None:
         assert default_coding_presenter(_tool_call('read_file', {'path': ''})) is None

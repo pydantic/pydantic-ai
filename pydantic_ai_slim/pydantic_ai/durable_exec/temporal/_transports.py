@@ -33,7 +33,6 @@ from pydantic_ai.durable_exec._toolset import (
     CallToolResult,
     DynamicToolsResult,
     Instructions,
-    dump_json_function_args,
     revalidate_function_call,
 )
 from pydantic_ai.durable_exec._workspace import WorkspaceCall, WorkspaceCallParams, WorkspaceCallResult
@@ -94,8 +93,7 @@ class _FunctionCallTransport(TemporalParameterTransport[ToolsetCallToolParams, t
         return (
             CallToolParams(
                 name=params.name,
-                # `PydanticAIPayloadConverter` dumps with `to_json`'s defaults.
-                tool_args=dump_json_function_args(self._toolset, tool, params.tool_args, by_alias=None),
+                tool_args=params.tool_args,
                 serialized_run_context=self._durability.run_context_type.serialize_run_context(params.ctx),
                 tool_def=tool.tool_def,
                 original_name=tool.original_name if isinstance(tool, FunctionToolsetTool) else None,
@@ -223,6 +221,7 @@ class _RequestParams:
     telemetry_mcp_url_tool_names: set[str] | None = None
     serialized_run_context: Any
     model_id: str | None = None
+    attempt: int = 1
 
 
 @dataclass(kw_only=True)
@@ -383,6 +382,7 @@ class _ModelRequestTransport(TemporalParameterTransport[ModelRequestParams, tupl
                 telemetry_mcp_url_tool_names=params.model_request_parameters._telemetry_mcp_url_tool_names,  # pyright: ignore[reportPrivateUsage]
                 serialized_run_context=self._durability.run_context_type.serialize_run_context(ctx),
                 model_id=params.model_id,
+                attempt=params.attempt,
             ),
             ctx.deps,
         )
@@ -403,6 +403,7 @@ class _ModelRequestTransport(TemporalParameterTransport[ModelRequestParams, tupl
             model_settings=cast(ModelSettings | None, request.model_settings),
             model_request_parameters=request.model_request_parameters,
             run_context=ctx,
+            attempt=request.attempt,
         )
 
 
@@ -545,6 +546,9 @@ class _WorkspaceCallTransport(TemporalParameterTransport[WorkspaceCallParams, tu
 
 class TemporalParameterTransports(ParameterTransports):
     """Carry every operation's parameters into a Temporal activity."""
+
+    # `PydanticAIPayloadConverter` dumps with `to_json`, which dumps by alias by default.
+    _function_args_by_alias = True
 
     def __init__(self, durability: TemporalDurability[Any]) -> None:
         self._durability = durability

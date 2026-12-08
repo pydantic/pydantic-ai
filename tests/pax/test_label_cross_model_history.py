@@ -23,7 +23,7 @@ from pydantic_ai_pax.runtime import claude_code_sessions
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
 
 [DECLARATION] = [plugin for plugin in DEFAULT_PLUGINS if plugin.id == 'label_cross_model_history']
-VOLATILE = {'timestamp', 'run_id', 'conversation_id'}
+VOLATILE = {'timestamp', 'request_timestamp', 'duration', 'run_id', 'conversation_id'}
 
 
 @dataclass

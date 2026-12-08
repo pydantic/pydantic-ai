@@ -1,4 +1,7 @@
+import importlib
 import inspect
+import pkgutil
+import warnings
 from pathlib import Path
 
 import pytest
@@ -6,9 +9,12 @@ import pytest
 import pydantic_ai.models
 import pydantic_ai_harness
 from pydantic_ai import Agent
+from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.models.test import TestModel
 from pydantic_ai_harness import LLM_API_KEY_ENV_PATTERNS, Coder, FileSystem, Researcher, Shell
+
+from ..capability_cases import caused_by_missing_dependency
 
 
 def test_import():
@@ -42,6 +48,34 @@ def test_all_exports_are_importable(
             assert 'pydantic-ai-harness[' in str(exc) or 'pydantic-ai-slim[' in str(exc)
             continue
         assert export is not None
+
+
+def test_root_exports_every_capability():
+    """Every capability a public subpackage defines and exports is exported from the root too."""
+    missing: list[str] = []
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore')
+        for info in pkgutil.iter_modules(pydantic_ai_harness.__path__):
+            if info.name.startswith('_') or not info.ispkg:
+                continue
+            prefix = f'pydantic_ai_harness.{info.name}'
+            try:
+                module = importlib.import_module(prefix)
+            except Exception as exc:  # pragma: lax no cover
+                if not caused_by_missing_dependency(exc):
+                    raise
+                continue
+            for name in getattr(module, '__all__', ()):
+                obj = getattr(module, name)
+                # A deprecated module re-exports a class defined elsewhere, so only the subpackage's own count.
+                if (
+                    inspect.isclass(obj)
+                    and issubclass(obj, AbstractCapability)
+                    and obj.__module__.startswith(f'{prefix}.')
+                    and name not in pydantic_ai_harness.__all__
+                ):
+                    missing.append(f'{prefix}.{name}')  # pragma: no cover
+    assert not missing, f'Export these from `pydantic_ai_harness`: {missing}'
 
 
 def test_lazy_import_filesystem():

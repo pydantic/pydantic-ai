@@ -45,6 +45,7 @@ from pydantic_ai import (
     ExternalToolset,
     RunContext,
     Tool,
+    ToolAnnotations,
     ToolDefinition,
     capture_run_messages,
 )
@@ -91,6 +92,7 @@ from pydantic_ai.usage import RequestUsage, RunUsage, UsageLimits
 from pydantic_ai_harness import CodeMode, HarnessDeprecationWarning, ToolOutputLimits
 from pydantic_ai_harness._code_tools import sanitize_tool_name
 from pydantic_ai_harness._monty_exec import MontyExecutor
+from pydantic_ai_harness._plan_mode_kinds import EXIT_PLAN_MODE_KIND
 from pydantic_ai_harness.code_mode import (
     FOLD_INTO_CODE_MODE,
     CodeModeResourceLimits,
@@ -1193,15 +1195,15 @@ class TestCodeMode:
         assert '(50 items total)' in message  # long list cut to its first few
         assert '(10000 items total)' in message  # mapping items are cut before rendering
 
-    async def test_temporal_disables_elapsed_time_limits_but_keeps_memory_limit(
+    async def test_durable_execution_disables_elapsed_time_limits_but_keeps_memory_limit(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Temporal replays `run_code`, so its elapsed timer cannot decide workflow control flow."""
+        """Durable engines replay `run_code`, so its elapsed timer cannot decide workflow control flow."""
 
-        def in_temporal_workflow() -> bool:
+        def in_durable_execution(ctx: object) -> bool:
             return True
 
-        monkeypatch.setattr('pydantic_ai_harness.code_mode._toolset.in_temporal_workflow', in_temporal_workflow)
+        monkeypatch.setattr('pydantic_ai_harness.code_mode._toolset.in_durable_execution', in_durable_execution)
         options: tuple[CodeModeResourceLimits | None, ...] = (
             None,
             {'max_duration_seconds': 0.001, 'max_memory': 8 * 1024 * 1024},
@@ -2018,7 +2020,9 @@ class TestCodeMode:
             return_schema={'type': 'string'},
             tool_kind='capability-load',
         )
-        static = _StaticToolset([_make_address_tool_def('get_user', 'Get a user.', 'street'), td_loader])
+        # Neither definition sets `model_facing`, so both stay native through the fallback on the framework's kinds.
+        td_search = dc_replace(_search_tool_def(), annotations=None)
+        static = _StaticToolset([_make_address_tool_def('get_user', 'Get a user.', 'street'), td_loader, td_search])
         wrapper = CodeMode[object](dynamic_catalog=False).get_wrapper_toolset(static)
         assert isinstance(wrapper, CodeModeToolset)
 
@@ -2030,9 +2034,79 @@ class TestCodeMode:
         assert 'load_capability' not in description
         assert 'load_capability' in tools
         assert tools['load_capability'].tool_def.tool_kind == 'capability-load'
+        assert f'async def {_SEARCH_TOOLS_NAME}' not in description
+        assert _SEARCH_TOOLS_NAME in tools
+
+    async def test_model_facing_tool_not_sandboxed(self) -> None:
+        """A tool annotated `model_facing=True` stays native under `tools='all'`: the model has to see its result."""
+
+        def show_chart() -> str:
+            """Show the model a chart."""
+            return 'chart'  # pragma: no cover
+
+        toolset = FunctionToolset[object](
+            tools=[Tool(add), Tool(show_chart, annotations=ToolAnnotations(model_facing=True))]
+        )
+        wrapper = CodeMode[object](tools='all', dynamic_catalog=False).get_wrapper_toolset(toolset)
+        assert isinstance(wrapper, CodeModeToolset)
+
+        tools = await wrapper.get_tools(build_run_context(None))
+
+        description = tools['run_code'].tool_def.description
+        assert description is not None
+        assert 'async def add' in description
+        assert 'show_chart' not in description
+        assert 'show_chart' in tools
+        assert 'add' not in tools
+
+    @pytest.mark.parametrize(
+        'tool_def',
+        [
+            pytest.param(ToolDefinition(name='get_chart', return_schema={'type': 'string'}), id='unannotated'),
+            pytest.param(
+                ToolDefinition(
+                    name='get_chart', return_schema={'type': 'string'}, annotations=ToolAnnotations(read_only=True)
+                ),
+                id='model_facing_unset',
+            ),
+            pytest.param(
+                ToolDefinition(
+                    name='get_chart', return_schema={'type': 'string'}, annotations=ToolAnnotations(model_facing=False)
+                ),
+                id='model_facing_false',
+            ),
+            pytest.param(
+                ToolDefinition(
+                    name='computer',
+                    return_schema={'type': 'string'},
+                    tool_kind=COMPUTER_KIND,
+                    annotations=ToolAnnotations(model_facing=False),
+                ),
+                id='framework_kind_model_facing_false',
+            ),
+        ],
+    )
+    async def test_tool_not_model_facing_is_sandboxed(self, tool_def: ToolDefinition) -> None:
+        """A tool that isn't annotated `model_facing=True` is sandboxed under `tools='all'`.
+
+        An explicit `model_facing=False` also overrides the fallback that keeps the framework's tool kinds native.
+        """
+        static = _StaticToolset([tool_def])
+        wrapper = CodeMode[object](tools='all', dynamic_catalog=False).get_wrapper_toolset(static)
+        assert isinstance(wrapper, CodeModeToolset)
+
+        tools = await wrapper.get_tools(build_run_context(None))
+
+        description = tools['run_code'].tool_def.description
+        assert description is not None
+        assert f'async def {tool_def.name}' in description
+        assert tool_def.name not in tools
 
     async def test_computer_tool_not_sandboxed(self) -> None:
-        """`ComputerUse`'s `computer` tool stays native: the model itself has to see the screenshot it returns."""
+        """`ComputerUse`'s `computer` tool stays native: the model itself has to see the screenshot it returns.
+
+        The definition here leaves `model_facing` unset, so this covers the fallback on the framework's tool kinds.
+        """
         td_computer = ToolDefinition(name='computer', description='Run actions on the screen.', tool_kind=COMPUTER_KIND)
         static = _StaticToolset([_make_address_tool_def('get_user', 'Get a user.', 'street'), td_computer])
         wrapper = CodeMode[object](dynamic_catalog=False).get_wrapper_toolset(static)
@@ -2045,6 +2119,19 @@ class TestCodeMode:
         assert 'async def get_user' in description
         assert 'async def computer' not in description
         assert tools['computer'].tool_def.tool_kind == COMPUTER_KIND.id
+
+    async def test_exit_plan_mode_not_sandboxed_even_if_not_model_facing(self) -> None:
+        """`PlanMode`'s `exit_plan_mode` stays native whatever `model_facing` says, so plan approval stays a direct call."""
+        td_exit = ToolDefinition(
+            name='exit_plan_mode', tool_kind=EXIT_PLAN_MODE_KIND, annotations=ToolAnnotations(model_facing=False)
+        )
+        wrapper = CodeMode[object](tools='all', dynamic_catalog=False).get_wrapper_toolset(_StaticToolset([td_exit]))
+        assert isinstance(wrapper, CodeModeToolset)
+
+        tools = await wrapper.get_tools(build_run_context(None))
+
+        assert 'exit_plan_mode' in tools
+        assert 'exit_plan_mode' not in (tools['run_code'].tool_def.description or '')
 
     async def test_code_execution_tool_not_sandboxed(self) -> None:
         """A tool that is itself a code sandbox (carries `code_arg_name` metadata) stays native.
@@ -2632,6 +2719,7 @@ class TestCodeMode:
 
         # The bootstrap tool is a native call alongside `run_code`, not buried in the sandbox.
         assert 'load_capability' in by_name
+        assert by_name['load_capability'].annotations == ToolAnnotations(model_facing=True)
         assert 'run_code' in by_name
 
         # The deferred member tool stays hidden until loaded: not folded into `run_code`
@@ -3421,6 +3509,110 @@ class TestCodeMode:
         assert add_span['attributes']['gen_ai.tool.name'] == 'add'
         assert 'gen_ai.tool.call.id' in add_span['attributes']
 
+    @pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
+    @pytest.mark.parametrize(
+        ('include_binary_content', 'expected'),
+        [
+            pytest.param(
+                False,
+                snapshot(
+                    (
+                        {'type': 'blob', 'mime_type': 'image/png', 'modality': 'image'},
+                        {'media_type': 'image/png', 'vendor_metadata': None, 'kind': 'binary', 'identifier': 'b9e1dd'},
+                        {
+                            'mcp_app': {
+                                'resource_uri': 'ui://charts/view',
+                                'tool_input': {},
+                                'result': {
+                                    'content': [{'type': 'image', 'mimeType': 'image/png'}],
+                                    'isError': False,
+                                },
+                                'toolset_id': 'charts',
+                            }
+                        },
+                    )
+                ),
+                id='binary-excluded',
+            ),
+            pytest.param(
+                True,
+                snapshot(
+                    (
+                        {'type': 'blob', 'mime_type': 'image/png', 'modality': 'image', 'content': 'iVBORyBuZXN0ZWQ='},
+                        {
+                            'data': 'iVBORyBuZXN0ZWQ=',
+                            'media_type': 'image/png',
+                            'vendor_metadata': None,
+                            'kind': 'binary',
+                            'identifier': 'b9e1dd',
+                        },
+                        {
+                            'mcp_app': {
+                                'resource_uri': 'ui://charts/view',
+                                'tool_input': {},
+                                'result': {
+                                    'content': [{'type': 'image', 'data': 'aGk=', 'mimeType': 'image/png'}],
+                                    'isError': False,
+                                },
+                                'toolset_id': 'charts',
+                            }
+                        },
+                    )
+                ),
+                id='binary-included',
+            ),
+        ],
+    )
+    async def test_run_code_span_records_nested_tool_return_binary_content(
+        self, include_binary_content: bool, expected: object, capfire: CaptureLogfire
+    ) -> None:
+        """Without binary content, the return part `CodeMode` keeps for a nested call drops its binary data.
+
+        That covers an image and the base64 an MCP Apps record in the part's metadata keeps in wire form.
+        With binary content, the part keeps its own serialization.
+
+        The record is the one `MCPToolset` attaches to an MCP App tool's return, built by hand so this
+        module stays out of the CI lane that runs every module importing FastMCP under FastMCP 3.
+        """
+
+        def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if len(messages) == 1:
+                return ModelResponse(parts=[ToolCallPart(tool_name='run_code', args={'code': 'await gen_image()'})])
+            return ModelResponse(parts=[TextPart('done')])
+
+        agent: Agent[object, str] = Agent(
+            FunctionModel(model_fn),
+            capabilities=[
+                CodeMode[object](),
+                Instrumentation(settings=InstrumentationSettings(include_binary_content=include_binary_content)),
+            ],
+        )
+
+        @agent.tool_plain
+        def gen_image() -> ToolReturnMsg:
+            """Generate an image."""
+            return ToolReturnMsg(
+                return_value=BinaryContent(data=b'\x89PNG nested', media_type='image/png'),
+                metadata={
+                    'mcp_app': {
+                        'resource_uri': 'ui://charts/view',
+                        'tool_input': {},
+                        'result': {
+                            'content': [{'type': 'image', 'data': 'aGk=', 'mimeType': 'image/png'}],
+                            'isError': False,
+                        },
+                        'toolset_id': 'charts',
+                    }
+                },
+            )
+
+        await agent.run('test')
+
+        spans = capfire.exporter.exported_spans_as_dict(parse_json_attributes=True)
+        result = next(s for s in spans if s['name'] == 'execute_tool run_code')['attributes']['gen_ai.tool.call.result']
+        [nested] = result['metadata']['tool_returns'].values()
+        assert (result['return_value'], nested['content'], nested['metadata']) == expected
+
     # ---------------------------------------------------------------------------
     # Error handling improvements
     # ---------------------------------------------------------------------------
@@ -4100,7 +4292,8 @@ class TestToolSearchIntegration:
         tools = await ToolSearchToolset(wrapped=base).get_tools(build_run_context(None))
 
         real, fixture = tools[_SEARCH_TOOLS_NAME].tool_def, _search_tool_def()
-        assert (real.name, real.tool_kind) == (fixture.name, fixture.tool_kind)
+        assert (real.name, real.tool_kind, real.annotations) == (fixture.name, fixture.tool_kind, fixture.annotations)
+        assert real.annotations == ToolAnnotations(model_facing=True)
 
     def test_code_mode_ordering(self) -> None:
         """CodeMode declares ordering: outermost position, wraps ToolSearch."""
@@ -5681,8 +5874,8 @@ class TestCodeModeOSAccess:
 def _search_tool_def(description: str = 'Search for tools.', name: str = _SEARCH_TOOLS_NAME) -> ToolDefinition:
     """Create a ToolDefinition mimicking the search_tools tool from ToolSearchToolset.
 
-    Carries `tool_kind='tool-search'`, matching what pydantic-ai emits (since 1.95.0);
-    CodeMode routes it native off `tool_kind`, not its name.
+    Carries `tool_kind='tool-search'` and `model_facing=True`, matching what pydantic-ai emits;
+    CodeMode routes it native off the annotation, not its name.
     `test_search_tool_def_fixture_matches_tool_search_toolset` fails if the real tool drifts from it.
     """
 
@@ -5691,6 +5884,7 @@ def _search_tool_def(description: str = 'Search for tools.', name: str = _SEARCH
         description=description,
         parameters_json_schema={'type': 'object', 'properties': {'keywords': {'type': 'string'}}},
         tool_kind='tool-search',
+        annotations=ToolAnnotations(model_facing=True),
     )
 
 

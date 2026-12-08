@@ -26,7 +26,6 @@ from pydantic_ai.durable_exec import (
     WorkspaceCallParams,
     revalidate_function_call,
 )
-from pydantic_ai.durable_exec._toolset import dump_json_function_args
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import AgentStreamEvent, ModelMessage, ModelResponse
 from pydantic_ai.models import Model, ModelRequestContext, ModelRequestParameters
@@ -142,10 +141,9 @@ def function_transport(
     def dump(params: ToolsetCallToolParams) -> _Call:
         tool = params.tool
         assert tool is not None
-        tool_args = dump_json_function_args(toolset, tool, params.tool_args, by_alias=True, round_trip=True)
         return _Call(
             name=params.name,
-            tool_args=_FUNCTION_TOOL_ARGS.dump_python(tool_args, mode='json', by_alias=True, round_trip=True),
+            tool_args=_FUNCTION_TOOL_ARGS.dump_python(params.tool_args, mode='json', by_alias=True, round_trip=True),
             context=ContextSnapshot.capture(params.ctx),
             tool_def=tool.tool_def,
             original_name=tool.original_name if isinstance(tool, FunctionToolsetTool) else None,
@@ -229,6 +227,7 @@ class _Request:
     context: ContextSnapshot
     streaming: bool = False
     instructions: str | None = None
+    attempt: int = 1
 
 
 _REQUEST = TypeAdapter(_Request)
@@ -243,6 +242,7 @@ def request_transport(restore: RestoreContext) -> _Transport[ModelRequestParams,
             model_settings=dict(params.model_settings) if params.model_settings is not None else None,
             model_request_parameters=params.model_request_parameters,
             context=ContextSnapshot.capture(params.run_context),
+            attempt=params.attempt,
         ),
         lambda wire: ModelRequestParams(
             wire.model_id,
@@ -250,6 +250,7 @@ def request_transport(restore: RestoreContext) -> _Transport[ModelRequestParams,
             model_settings=cast(ModelSettings | None, wire.model_settings),
             model_request_parameters=wire.model_request_parameters,
             run_context=restore(wire.context),
+            attempt=wire.attempt,
         ),
     )
 
@@ -375,6 +376,10 @@ def workspace_transport(restore: RestoreContext) -> _Transport[WorkspaceCallPara
 
 
 class AzureDurableTaskParameterTransports(ParameterTransports):
+    # `function_transport` dumps the arguments by alias, in round-trip mode.
+    _function_args_by_alias = True
+    _function_args_round_trip = True
+
     def __init__(
         self,
         restore: RestoreContext,

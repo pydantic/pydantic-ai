@@ -17,7 +17,7 @@ from rich.ansi import AnsiDecoder
 from rich.console import Console, Group
 from rich.text import Text
 
-from pydantic_ai import AgentStreamEvent, FunctionToolCallEvent, FunctionToolResultEvent
+from pydantic_ai import AgentStreamEvent, FunctionToolCallEvent, FunctionToolResultEvent, ToolCallPart
 from pydantic_ai_harness.file_system import FileChangeRequestedEvent, FileEditedEvent, FileWrittenEvent
 from pydantic_ai_harness.shell import CommandFinishedEvent, CommandOutputEvent, CommandStartedEvent
 from pydantic_ai_harness.shell._persistent import command_output
@@ -26,6 +26,7 @@ from pydantic_ai_pax.ui.prompt.prompt_surface import PromptSurface
 from pydantic_ai_pax.ui.prompt.prompt_transcript import MarkdownBlock
 from pydantic_ai_pax.ui.rendering import theme
 from pydantic_ai_pax.ui.rendering.command_syntax import highlight_command
+from pydantic_ai_pax.ui.rendering.native_tool_calls import NativeToolResultEvent
 
 ColorSystemName = Literal['standard', '256', 'truecolor', 'windows']
 
@@ -209,6 +210,32 @@ class DisplayArgs(BaseModel):
     recursive: bool = True
 
 
+def inspection_argument(part: ToolCallPart) -> str | None:
+    """What a `read_file` or `list_files` call reads or lists, with only the arguments the model set.
+
+    `None` for another tool, or for arguments that do not validate.
+    """
+    if part.tool_name not in ('read_file', 'list_files'):
+        return None
+    try:
+        args = DisplayArgs.model_validate_json(part.args_as_json_str())
+    except ValueError:
+        return None
+    if part.tool_name == 'read_file':
+        if args.path is None:
+            return None
+        details = ''
+        if args.limit is not None:
+            # The default read limit is 2000 lines, whatever the model asks for.
+            details = f' lines {args.offset}-{args.offset + min(args.limit, 2000) - 1}'
+        elif args.offset > 1:
+            details = f' from line {args.offset}'
+        return args.path + details
+    first = None if args.limit is None else f'first {args.limit}'
+    parts = (args.path or '.', args.glob, None if args.recursive else 'not recursive', first)
+    return ' '.join(part for part in parts if part)
+
+
 @dataclass
 class ShellPreview:
     """Count displayed logical lines across output chunks."""
@@ -326,14 +353,18 @@ class ToolOutput:
     def render_call(self, event: FunctionToolCallEvent) -> bool:
         """Show arguments once, before execution, including for failed calls."""
         name = event.part.tool_name
-        if name not in ('shell', 'write_file', 'edit_file', 'read_file', 'list_files'):
+        if name in ('read_file', 'list_files'):
+            inspected = inspection_argument(event.part)
+            if inspected is None:
+                return False
+            self.header(event.part.tool_call_id, name=name, argument=inspected)
+            return True
+        if name not in ('shell', 'write_file', 'edit_file'):
             return False
         try:
             args = DisplayArgs.model_validate_json(event.part.args_as_json_str())
         except ValueError:
             return False
-        if name in ('read_file', 'list_files'):
-            return self._inspection_header(event.part.tool_call_id, name, args)
         argument = args.command if name == 'shell' else args.path
         if argument is None:
             return False
@@ -341,38 +372,13 @@ class ToolOutput:
         self._headers.add((event.part.tool_call_id, name))
         return True
 
-    def _inspection_header(self, tool_call_id: str, name: str, args: DisplayArgs) -> bool:
-        """Name what is read or listed, with only the arguments the model set."""
-        if name == 'read_file':
-            if args.path is None:
-                return False
-            details = ''
-            if args.limit is not None:
-                # The default read limit is 2000 lines, whatever the model asks for.
-                details = f' lines {args.offset}-{args.offset + min(args.limit, 2000) - 1}'
-            elif args.offset > 1:
-                details = f' from line {args.offset}'
-            argument = args.path + details
-        else:
-            first = None if args.limit is None else f'first {args.limit}'
-            parts = (args.path or '.', args.glob, None if args.recursive else 'not recursive', first)
-            argument = ' '.join(part for part in parts if part)
-        self.header(tool_call_id, name=name, argument=argument)
-        return True
+    def name_call(self, tool_call_id: str, label: str) -> None:
+        """Name a call whose header was not printed, for a result row that lands under other output."""
+        self._labels[tool_call_id] = label
 
     def render_result(self, event: FunctionToolResultEvent) -> None:
-        """Mark a call that failed, was refused, was interrupted, or has to be retried; a success shows nothing more."""
-        if event.part.outcome != 'success':
-            lines = event.part.model_response_str(wrap_if_error=False).strip().splitlines()
-            reason = lines[0] if lines else event.part.outcome
-            if event.part.retry is not None and event.part.retry.cause == 'validation_error':
-                # Its reason is a dump of validation errors, not a sentence.
-                reason = 'invalid arguments'
-        else:
-            # A refused file change still succeeds, telling the model why nothing changed.
-            request = self._changes.get(event.part.tool_call_id)
-            refusal = (request.cancel_reason or '').strip().split('\n', 1)[0] if request else ''
-            reason = f'refused: {refusal or "not approved"}' if request and request.cancelled else ''
+        """Mark a call that failed, was refused, was interrupted, or has to be retried; a success shows only a native call's summary."""
+        reason = self._failure_reason(event)
         pending = self._outputs.pop(event.part.tool_call_id, None)
         if pending is not None and isinstance(event.part.content, str):
             block, pid = pending
@@ -381,6 +387,24 @@ class ToolOutput:
         if reason:
             self._row(event.part.tool_call_id, reason, role=theme.ERROR, name=event.part.tool_name)
             self.console.print()
+        elif isinstance(event, NativeToolResultEvent):
+            summary = event.part.model_response_str().strip().split('\n', 1)[0]
+            self._row(event.part.tool_call_id, summary, role=theme.MUTED, name=event.part.tool_name)
+            self.console.print()
+
+    def _failure_reason(self, event: FunctionToolResultEvent) -> str:
+        if event.part.outcome != 'success':
+            if event.part.retry is not None and event.part.retry.cause == 'validation_error':
+                # Its reason is a dump of validation errors, not a sentence.
+                return 'invalid arguments'
+            lines = event.part.model_response_str(wrap_if_error=False).strip().splitlines()
+            return lines[0] if lines else event.part.outcome
+        # A refused file change still succeeds, telling the model why nothing changed.
+        request = self._changes.get(event.part.tool_call_id)
+        if not (request and request.cancelled):
+            return ''
+        refusal = (request.cancel_reason or '').strip().split('\n', 1)[0]
+        return f'refused: {refusal or "not approved"}'
 
     def _shell_chunk(self, event: CommandOutputEvent) -> None:
         preview = self._shells.setdefault(event.tool_call_id, ShellPreview())

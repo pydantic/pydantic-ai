@@ -12,6 +12,7 @@ from temporalio import activity, workflow
 from temporalio.workflow import ActivityConfig
 
 from pydantic_ai import ModelMessage, ModelResponse, models
+from pydantic_ai._context_size import mark_context_window
 from pydantic_ai._instrumentation import model_request_telemetry_url_ids
 from pydantic_ai._run_context import get_current_run_context
 from pydantic_ai.agent import EventStreamHandler
@@ -127,11 +128,13 @@ class TemporalModel(WrapperModel):
                     model_for_request, owned=not self._is_registered_model(model_for_request)
                 ) as active_model:
                     messages = self._reprepare_messages(params, active_model)
-                    return await active_model.request(
+                    response = await active_model.request(
                         messages,
                         cast(ModelSettings | None, params.model_settings),
                         params.model_request_parameters,
                     )
+                    mark_context_window(response, active_model.model_name, active_model.context_window)
+                    return response
 
         # Set type hint explicitly so that Temporal can take care of serialization and deserialization
         # Union with None for backward compatibility with activity payloads created before deps was added
@@ -169,7 +172,9 @@ class TemporalModel(WrapperModel):
 
                         async for _ in streamed_response:
                             pass
-            return streamed_response.get()
+                    response = streamed_response.get()
+                    mark_context_window(response, active_model.model_name, active_model.context_window)
+            return response
 
         # Set type hint explicitly so that Temporal can take care of serialization and deserialization
         # Union with None for backward compatibility with activity payloads created before deps was added
@@ -582,7 +587,7 @@ class TemporalModel(WrapperModel):
         `prepare_messages` decides from `self.profile`, and a registered model is the same instance on
         both sides of the boundary, so its workflow-side pass already saw the right profile. A runtime
         model *string* isn't: the workflow infers it without constructing a provider, and a client can
-        narrow the inferred profile — `AsyncAnthropicFoundry` turns off `supports_inline_system_prompts`,
+        narrow the inferred profile — `AsyncAnthropicFoundry` turns off `supports_mid_conversation_effort`,
         which the string-inferred profile advertises. Whatever the workflow prepared was decided against
         a profile the request is not being sent under.
 

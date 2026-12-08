@@ -582,6 +582,7 @@ async def ask_agent(
                     usage_limits=usage_limits,
                     toolsets=toolsets,
                     usage=turn_usage,
+                    infer_name=False,
                 )
             content = str(result.output)
             console.print(Markdown(content, code_theme=code_theme))
@@ -597,6 +598,7 @@ async def ask_agent(
                 usage_limits=usage_limits,
                 toolsets=toolsets,
                 usage=turn_usage,
+                infer_name=False,
             ) as agent_run:
                 live = Live('', refresh_per_second=15, console=console, vertical_overflow='ellipsis')
                 display = _StreamedRunDisplay(live, code_theme)
