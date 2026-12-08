@@ -10,9 +10,10 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import Any
 
 from pydantic_ai.capabilities import AbstractCapability, AgentCapability, DynamicCapability
+from pydantic_ai.capabilities.abstract import DeferLoading
 from pydantic_ai.durable_exec import DurabilityEngineSpec
 from pydantic_ai.tools import RunContext
 
@@ -22,7 +23,7 @@ class DurableUnsupportedCapability(AbstractCapability[Any]):
     """Refuses every durable engine, wording its reason with the engine's durable unit noun."""
 
     id: str | None = None
-    defer_loading: bool | Literal['requires_approval'] = False
+    defer_loading: DeferLoading = False
 
     def durable_unsupported_reason(self, spec: DurabilityEngineSpec) -> str | None:
         return f'it holds live state that {spec.durable_unit_noun} replay cannot restore'

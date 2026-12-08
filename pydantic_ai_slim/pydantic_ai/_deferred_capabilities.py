@@ -25,17 +25,17 @@ if TYPE_CHECKING:
 
 
 LOAD_APPROVAL_CATALOG_SUFFIX = " (needs the user's approval to load)"
-"""Ends the catalog line of a capability with `defer_loading='requires_approval'`."""
+"""Ends the catalog line of a capability with `defer_loading='require-approval'`."""
 
 
 def is_deferred(capability: AbstractCapability[Any]) -> bool:
-    """Whether `capability` stays hidden until loaded: `defer_loading` is `True` or `'requires_approval'`."""
-    return capability.defer_loading is True or capability.defer_loading == 'requires_approval'
+    """Whether `capability` stays hidden until loaded: `defer_loading` is `True` or `'require-approval'`."""
+    return capability.defer_loading is True or capability.defer_loading == 'require-approval'
 
 
 def requires_load_approval(capability: AbstractCapability[Any]) -> bool:
     """Whether the model's `load_capability` call for `capability` needs the user's approval."""
-    return capability.defer_loading == 'requires_approval'
+    return capability.defer_loading == 'require-approval'
 
 
 @pydantic.with_config(extra='allow')

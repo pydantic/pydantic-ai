@@ -106,7 +106,7 @@ class Capability(AbstractCapability[AgentDepsT]):
             description: Static string or callable description, returned from `get_description()`.
                 For a deferred capability it is shown to the model so it can decide whether to load it.
             defer_loading: When `True`, the capability's tools and instructions stay hidden until the
-                model loads it on demand via the `load_capability` tool; requires `id`. `'requires_approval'`
+                model loads it on demand via the `load_capability` tool; requires `id`. `'require-approval'`
                 also needs the user's approval for the model's load.
         """
         resolved_toolsets: tuple[AgentToolset[AgentDepsT], ...]

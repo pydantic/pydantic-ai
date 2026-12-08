@@ -131,7 +131,7 @@ WrapOutputValidateHandler: TypeAlias = Callable[[RawOutput], Awaitable[Any]]
 WrapOutputProcessHandler: TypeAlias = Callable[[Any], Awaitable[Any]]
 """Handler type for wrap_output_process."""
 
-DeferLoading: TypeAlias = bool | Literal['requires_approval']
+DeferLoading: TypeAlias = bool | Literal['require-approval']
 """The values of [`AbstractCapability.defer_loading`][pydantic_ai.capabilities.AbstractCapability.defer_loading].
 
 Annotate a `defer_loading` parameter of your own capability's `__init__` with it.
@@ -390,7 +390,7 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
     run — including the fresh instance a [`for_run`][pydantic_ai.capabilities.AbstractCapability.for_run]
     override may return — rather than a specific object.
 
-    Required when `defer_loading` is `True` or `'requires_approval'`. If omitted for an always-on
+    Required when `defer_loading` is `True` or `'require-approval'`. If omitted for an always-on
     capability, the run derives a local id from the class name.
     """
 
@@ -407,7 +407,7 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
     """If True, model-facing tools and instructions are hidden until the model explicitly
     loads the capability via the `load_capability` tool.
 
-    `'requires_approval'` defers the capability the same way, and the model's `load_capability` call for it
+    `'require-approval'` defers the capability the same way, and the model's `load_capability` call for it
     also needs the user's approval: it pauses the run with a
     [`DeferredToolRequests`][pydantic_ai.output.DeferredToolRequests] approval, and a denial leaves the
     capability unloaded. The catalog line says so. A load from code, such as

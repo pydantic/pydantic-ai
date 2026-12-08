@@ -1,4 +1,4 @@
-"""`defer_loading='requires_approval'`: the model's load of a deferred capability needs the user's approval."""
+"""`defer_loading='require-approval'`: the model's load of a deferred capability needs the user's approval."""
 
 from __future__ import annotations
 
@@ -33,7 +33,7 @@ from .conftest import iter_message_parts
 APPROVAL_SUFFIX = " (needs the user's approval to load)"
 
 
-def _browser(defer_loading: DeferLoading = 'requires_approval') -> Capability[object]:
+def _browser(defer_loading: DeferLoading = 'require-approval') -> Capability[object]:
     def open_page(url: str) -> str:
         return f'opened {url}'
 
@@ -181,7 +181,7 @@ async def test_load_from_code_is_not_gated() -> None:
 
 async def test_catalog_line_says_loading_needs_approval() -> None:
     plain = Capability[object](id='plain', description='Plain.', defer_loading=True)
-    bare = Capability[object](id='bare', defer_loading='requires_approval')
+    bare = Capability[object](id='bare', defer_loading='require-approval')
     instructions: list[str] = []
 
     def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -219,8 +219,8 @@ async def test_resume_from_history_keeps_an_approved_load() -> None:
     assert parse_loaded_capabilities(resumed.all_messages()) == {'browser'}
 
 
-def test_requires_approval_validation_matches_true() -> None:
-    for value in (True, 'requires_approval'):
+def test_require_approval_validation_matches_true() -> None:
+    for value in (True, 'require-approval'):
         with pytest.raises(UserError, match='stable explicit `id` values'):
             Agent(FunctionModel(_model_requests_load), capabilities=[Capability[object](defer_loading=value)])
 
@@ -236,8 +236,8 @@ def test_requires_approval_validation_matches_true() -> None:
             )
 
 
-def test_misspelled_requires_approval_is_rejected() -> None:
-    """A typo like `'require_approval'` would leave the capability always on, so it's an error.
+def test_misspelled_require_approval_is_rejected() -> None:
+    """A typo like `'require_approval'`, with an underscore, would leave the capability always on, so it's an error.
 
     The server is native only, so no local MCP toolset is built, which would need the `mcp` package.
     """
@@ -253,7 +253,7 @@ def test_misspelled_requires_approval_is_rejected() -> None:
         Agent.from_spec({'model': 'test', 'capabilities': [{'MCP': mcp}]})
 
 
-def test_requires_approval_round_trips_through_a_spec() -> None:
+def test_require_approval_round_trips_through_a_spec() -> None:
     pytest.importorskip('mcp', reason='mcp package not installed')
     agent = Agent.from_spec(
         {
@@ -264,11 +264,11 @@ def test_requires_approval_round_trips_through_a_spec() -> None:
                         'url': 'https://mcp.example.com/sse',
                         'id': 'search-mcp',
                         'description': 'Search MCP server.',
-                        'defer_loading': 'requires_approval',
+                        'defer_loading': 'require-approval',
                     }
                 }
             ],
         }
     )
     children = agent.root_capability.capabilities
-    assert next(c for c in children if isinstance(c, MCP)).defer_loading == 'requires_approval'
+    assert next(c for c in children if isinstance(c, MCP)).defer_loading == 'require-approval'
