@@ -410,6 +410,13 @@ async def test_only_remembered_writes_keep_their_prefix(tmp_path: Path, monkeypa
     a = await store.save(summary=ConversationSummary(workspace='/w'), messages=first)
     a, kept = await grow(a, first)
     assert kept
+    # The store's own metadata writes leave the transcript's prefix in place.
+    assert await store.name(source=a, title='named', manual=True)
+    a, kept = await grow(a, first)
+    assert kept
+    await store.set_archived(conversation_id=a.id, archived=True)
+    a, kept = await grow(a, first)
+    assert kept
     second = large(10)
     b = await store.save(summary=ConversationSummary(workspace='/w'), messages=second)
     b, kept = await grow(b, second)
@@ -483,6 +490,7 @@ async def test_kept_prefix_matches_a_full_write(tmp_path: Path, encoding: str) -
         ModelRequest(parts=[UserPromptPart('more')]),
     ]
     summary = await check(store, summary)
+    summary = await check(store, summary)  # Nothing new: only the closing bracket is rewritten.
     part = history[1].parts[0]
     assert isinstance(part, TextPart)
     part.content = 'changed in place'
