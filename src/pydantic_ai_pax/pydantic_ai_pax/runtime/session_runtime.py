@@ -167,6 +167,7 @@ from pydantic_ai_pax.ui.rendering.history import render_history
 from pydantic_ai_pax.ui.rendering.rendering import StreamRenderer, print_prompt
 from pydantic_ai_pax.ui.rendering.spinners import Spinner, Spinners
 from pydantic_ai_pax.ui.rendering.status import Status, StatusLine
+from pydantic_ai_pax.ui.rendering.tool_output import terminal_text
 from pydantic_ai_pax.ui.rendering.usage_report import session_usage
 from pydantic_ai_pax.ui.rendering.welcome import print_welcome
 
@@ -1079,7 +1080,12 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         ]
         if dropped:
             self.console.print(
-                '\n'.join(['Input that never ran is dropped:', *(f'  {text}' for text in dropped)]),
+                '\n'.join(
+                    [
+                        'Input that never ran is dropped:',
+                        *(f'  {" ".join(terminal_text(text).split())}' for text in dropped),
+                    ]
+                ),
                 style=theme.color(theme.WARNING),
                 markup=False,
             )

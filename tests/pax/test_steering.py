@@ -1159,11 +1159,12 @@ async def test_closing_names_the_queued_input_and_steering_it_drops(tmp_path: Pa
         tasks.start_soon(shell.session.prompt, 'start')
         await started.wait()
         assert shell.steer('also the parser')
-        shell.send_input('then the lexer')
+        shell.send_input('then the\x1bc lexer\nand tests')
         tasks.cancel_scope.cancel()
     await shell.close('exit')
     dropped = transcript.getvalue().partition('dropped')[2]
-    assert 'also the parser (steering)' in dropped and 'then the lexer' in dropped
+    assert 'also the parser (steering)' in dropped and 'then the\\x1bc lexer and tests' in dropped
+    assert '\x1b' not in dropped, 'queued text is made inert'
 
 
 async def test_closing_with_nothing_queued_says_nothing(tmp_path: Path) -> None:
