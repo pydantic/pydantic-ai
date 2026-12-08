@@ -1000,7 +1000,8 @@ class RunContext(Generic[RunContextAgentDepsT]):
         if self._in_unit() is not self:
             raise UserError(
                 '`submit_output` cannot be called from a tool call that runs in a durable unit of its own: replaying '
-                'the unit restores its result but not the submission.'
+                'the unit restores its result but not the submission. Mark the tool `sequential=True` or '
+                '`durable=False` to run it in the run itself.'
             )
         submitter = self._live_output_submitter
         if submitter is None:

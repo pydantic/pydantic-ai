@@ -536,5 +536,7 @@ async def submit_workflow() -> bool:
 async def test_dbos_submit_output_is_refused_in_a_unit(dbos: DBOS) -> None:
     """Replaying a unit restores its result but not a submission, so a tool call in one can't submit the output."""
     provider.reset()
-    with pytest.raises(UserError, match='cannot be called from a tool call that runs in a durable unit'):
+    with pytest.raises(
+        UserError, match='cannot be called from a tool call that runs in a durable unit.*sequential=True'
+    ):
         await submit_workflow()
