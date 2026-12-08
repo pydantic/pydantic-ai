@@ -540,13 +540,27 @@ def test_a_surface_replaced_by_a_reload_is_not_kept_by_its_markdown_parts() -> N
     part = old.markdown(render=render, width=40)
     part.extend('kept')
     part.write('kept\n')
-    PromptSurface(output=io.StringIO(), size=lambda: (40, 10), transcript=transcript)
+    PromptSurface(output=io.StringIO(), size=lambda: (40, 10), transcript=transcript).paint(ROWS)
     TranscriptBuffer.rebind(transcript)
     released = weakref.ref(old)
     del old
     gc.collect()
     assert released() is None
     assert transcript.frame(width=20, height=10).rows[0] == 'kept'
+
+
+def test_a_surface_that_never_paints_leaves_markdown_repaints_with_the_painted_one() -> None:
+    screen = Screen()
+    screen.surface.paint(ROWS)
+    PromptSurface(output=io.StringIO(), size=lambda: (80, 24), transcript=screen.surface.transcript)
+
+    def render(*, source: str, width: int) -> str:
+        return source
+
+    block = screen.surface.markdown(render=render, width=80)
+    screen.now += FRAME_INTERVAL
+    block.write('streamed\n')
+    assert screen.lines()[0] == 'streamed', 'a reload that failed before painting keeps the old surface repainting'
 
 
 def test_transcript_scrolls_rows_within_one_wrapped_item_and_skips_empty_parts() -> None:

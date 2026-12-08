@@ -495,6 +495,7 @@ class TranscriptBuffer:
             else:
                 _Line.rebind(item)
         transcript._lines = sum(_size(item)[1] for item in transcript._items)
+        transcript._count((0, 0))
         return transcript
 
     @property

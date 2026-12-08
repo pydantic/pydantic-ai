@@ -444,6 +444,14 @@ def test_live_transcript_rebinds_nested_markdown_state_without_resetting_output(
     assert transcript.printed(width=40) == 'latest\n'
 
 
+def test_rebind_prunes_a_transcript_over_its_line_limit() -> None:
+    transcript = TranscriptBuffer(max_lines=3)
+    transcript.write('one\ntwo\nthree\n')
+    transcript.max_lines = 1
+    TranscriptBuffer.rebind(transcript)
+    assert plain(transcript) == ['three', '']
+
+
 @pytest.mark.parametrize('repaint', ['width', 'theme'])
 def test_markdown_repaint_respects_configured_character_and_line_limits(repaint: str) -> None:
     transcript = TranscriptBuffer(max_chars=8, max_lines=1)

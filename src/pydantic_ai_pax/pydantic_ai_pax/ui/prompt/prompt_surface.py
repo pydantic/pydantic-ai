@@ -93,7 +93,6 @@ class PromptSurface(io.StringIO):
         self.clock = clock
         self.open_url = open_url
         self.transcript = transcript if transcript is not None else TranscriptBuffer()
-        self.transcript.changed = self.changed
         self.view = TranscriptView(self.transcript)
         self._lock = RLock()
         self._rows: tuple[str, ...] = ()
@@ -372,6 +371,7 @@ class PromptSurface(io.StringIO):
             )
             self._rows = pinned
             self._live = True
+            self.transcript.changed = self.changed
             if not unchanged:
                 self._paint(modes=True)
 
