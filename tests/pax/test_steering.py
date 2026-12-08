@@ -1200,7 +1200,8 @@ async def test_closing_names_steering_sent_before_the_first_request(tmp_path: Pa
     assert 'early (steering)' in dropped and '[image] (steering)' in dropped
 
 
-async def test_a_new_conversation_forgets_steering_dropped_from_the_last(tmp_path: Path) -> None:
+@pytest.mark.parametrize('switch', ['clear', 'fork', 'resume'])
+async def test_a_new_conversation_forgets_steering_dropped_from_the_last(tmp_path: Path, switch: str) -> None:
     transcript = StringIO()
     shell = create_shell(
         Agent(TestModel()),
@@ -1214,8 +1215,18 @@ async def test_a_new_conversation_forgets_steering_dropped_from_the_last(tmp_pat
         project=ProjectSettings(),
         headless=True,
     )
+    await shell.session.prompt('hi')
+    saved = shell.session.conversation_id
+    if switch == 'resume':
+        await shell.session.clear()
     shell.session.unread_steering = ['stale']
-    await shell.session.clear()
+    if switch == 'clear':
+        await shell.session.clear()
+    elif switch == 'fork':
+        await shell.session.fork()
+    else:
+        await shell.session.resume(saved)
+    assert shell.session.unread_steering == []
     await shell.close('exit')
     assert 'stale' not in transcript.getvalue()
 
