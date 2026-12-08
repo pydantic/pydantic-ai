@@ -485,6 +485,8 @@ _TOOL_RETURN_CONTENT_TA: TypeAdapter[Any] = TypeAdapter(ToolReturnContent)
 # natively and JSON would utf-8 decode them, which arbitrary bytes fail. `Ellipsis`
 # is here because Monty holds it and JSON has no form for it at all.
 _SANDBOX_NATIVE_SCALARS = (str, bytes, bytearray, bool, int, float, type(None), type(Ellipsis))
+# Leaves `_jsonable_for_sandbox` returns as they are, so they skip the call.
+_PLAIN_SANDBOX_SCALARS = frozenset({str, bool, int, float, type(None)})
 
 
 def _jsonable_key(key: Any) -> Any:
@@ -495,6 +497,8 @@ def _jsonable_key(key: Any) -> Any:
     key is rejected by Monty and an `int` key silently contradicts that stub, so a
     snippet indexing with the declared `str` raises `KeyError` at runtime.
     """
+    if type(key) is str:
+        return key
     (jsonable_key,) = to_jsonable_python({key: None})
     return jsonable_key
 
@@ -515,20 +519,25 @@ def _jsonable_for_sandbox(value: Any) -> Any:
     if isinstance(value, _SANDBOX_NATIVE_SCALARS):
         return value
     if isinstance(value, Mapping):
-        jsonable: dict[Any, Any] = {}
-        for key, item in value.items():  # pyright: ignore[reportUnknownVariableType]
-            jsonable_key = _jsonable_key(key)
-            if jsonable_key in jsonable:
-                raise UserError(
-                    f'A tool returned a mapping where key {key!r} renders as the JSON key '
-                    f'{jsonable_key!r}, which an earlier key already produced. The sandbox holds '
-                    'one entry per JSON key, so one of the two values would be dropped.'
-                )
-            jsonable[jsonable_key] = _jsonable_for_sandbox(item)
-        return jsonable
+        return _jsonable_mapping_for_sandbox(value)  # pyright: ignore[reportUnknownArgumentType]
     if isinstance(value, (list, tuple, set, frozenset)):
-        return [_jsonable_for_sandbox(item) for item in value]  # pyright: ignore[reportUnknownVariableType]
+        return [item if type(item) in _PLAIN_SANDBOX_SCALARS else _jsonable_for_sandbox(item) for item in value]  # pyright: ignore[reportUnknownVariableType, reportUnknownArgumentType]
     return to_jsonable_python(value)
+
+
+def _jsonable_mapping_for_sandbox(value: Mapping[Any, Any]) -> dict[Any, Any]:
+    """`_jsonable_for_sandbox` for a mapping, refusing two keys that render as the same JSON key."""
+    jsonable: dict[Any, Any] = {}
+    for key, item in value.items():
+        jsonable_key = _jsonable_key(key)
+        if jsonable_key in jsonable:
+            raise UserError(
+                f'A tool returned a mapping where key {key!r} renders as the JSON key '
+                f'{jsonable_key!r}, which an earlier key already produced. The sandbox holds '
+                'one entry per JSON key, so one of the two values would be dropped.'
+            )
+        jsonable[jsonable_key] = item if type(item) in _PLAIN_SANDBOX_SCALARS else _jsonable_for_sandbox(item)
+    return jsonable
 
 
 # Every module the sandbox imports, as `test_advertised_modules_cover_every_importable_module` checks against

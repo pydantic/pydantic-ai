@@ -193,6 +193,7 @@ _CAPABILITY_PAGE_META = {
     'computer-use.md': ('computer_use', 'Computer Use'),
     'youdotcom.md': ('youdotcom', 'You.com'),
     'keenable-search.md': ('keenable', 'Keenable Search'),
+    'firecrawl-search.md': ('firecrawl', 'Firecrawl Search'),
     'macroscope.md': ('macroscope', 'Macroscope'),
     'browser-use.md': ('browser_use', 'Browser Use'),
     'cdp-browser.md': ('cdp_browser', 'CDP Browser'),
