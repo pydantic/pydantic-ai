@@ -900,6 +900,7 @@ class TestAdvisor:
             ('2h', 'Unknown `caching` retention'),
             ({'ttl': '1h'}, 'Unknown `caching` option'),
             ({'retention': '1h', 'messages': False}, 'would cache nothing'),
+            ({'retention': '1h', 'messages': 'false'}, 'takes a bool for `messages`'),
         ],
     )
     def test_caching_rejects_what_it_cannot_honor(self, caching: Any, match: str) -> None:

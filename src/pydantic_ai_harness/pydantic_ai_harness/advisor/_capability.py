@@ -80,7 +80,10 @@ def _cache_ttl(caching: CacheSetting | None) -> Literal['5m', '1h', False] | Non
     config: CacheConfig = {} if caching is True else {'retention': caching} if isinstance(caching, str) else caching
     if unknown := sorted(set(config) - set(CacheConfig.__annotations__)):
         raise UserError(f'Unknown `caching` option(s) {unknown}. Use `retention` and `messages`.')
-    if not config.get('messages', True):
+    messages = config.get('messages', True)
+    if not isinstance(messages, bool):
+        raise UserError(f'`Advisor(caching=...)` takes a bool for `messages`, got {messages!r}.')
+    if not messages:
         raise UserError(
             "`Advisor(caching=...)` caches the advisor's transcript, its conversation, so `messages=False` would "
             'cache nothing. Pass `caching=False` to turn caching off.'
