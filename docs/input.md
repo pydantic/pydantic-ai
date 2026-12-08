@@ -93,7 +93,7 @@ This document is the technical report introducing Gemini 1.5, Google's latest la
 """
 ```
 
-Which document formats are supported varies by model. Pydantic AI sends a document of any media type that Python's `mimetypes` knows a file extension for, carrying the media type and, where the API wants one, the extension (such as `pdf` or `pptx`), and a model that can't read a format rejects it. Text-like content such as JSON or XML is inlined as text instead where the API has no file part.
+Which document formats are supported varies by model. Pydantic AI sends a document of any `application/*` media type, or any other media type its own media type table has a file extension for, carrying the media type and, where the API wants one, the extension (such as `pdf` or `pptx`, or `bin` for an `application/*` type the table doesn't list), and a model that can't read a format rejects it. This includes an `application/*` type no MIME database lists, such as `application/x-foo` on a [`BinaryContent`][pydantic_ai.messages.BinaryContent]: it's sent to the model as a `bin` document rather than refused before the request, so the request goes out and the model decides whether it can read it. Text-like content such as JSON or XML is inlined as text instead where the API has no file part.
 
 You can also use [`BinaryContent`][pydantic_ai.BinaryContent] to pass document data directly:
 
@@ -297,6 +297,8 @@ When using [`UploadedFile`][pydantic_ai.messages.UploadedFile] you must set the 
 If you want to introduce portability into your agent logic to allow the same prompt history to work with different provider backends, you can use a [history processor](message-history.md#processing-message-history) to remove or rewrite `UploadedFile` parts from messages before sending them to a provider that does not support them. Be aware that stripping out `UploadedFile` instances might confuse the model, especially if references to those files remain in the text.
 
 ### Media Type Inference
+
+For [`FileUrl`][pydantic_ai.messages.FileUrl] subclasses, [`BinaryContent.from_path`][pydantic_ai.messages.BinaryContent.from_path] and [`UploadedFile`][pydantic_ai.messages.UploadedFile], the media type is inferred from the file extension using a table that ships with Pydantic AI. It doesn't read the operating system's MIME database (such as `/etc/mime.types` or the Windows registry) or depend on the Python version, so the same URL gets the same media type on every machine. For an extension the table doesn't have, pass `media_type` explicitly. A `BinaryContent` with an explicit `application/*` media type outside the known document types is sent as a document either way, with the table's extension where it has one and `bin` otherwise.
 
 The `media_type` parameter is optional for [`UploadedFile`][pydantic_ai.messages.UploadedFile]. If not specified, Pydantic AI will attempt to infer it from the `file_id`:
 
