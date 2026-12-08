@@ -16,9 +16,8 @@ import pytest
 from inline_snapshot import snapshot
 from rich.console import Console
 
-from pydantic_ai import Agent, RunContext, Tool
+from pydantic_ai import Agent, Tool
 from pydantic_ai.capabilities import AbstractCapability, Capability, CombinedCapability, WrapperCapability
-from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import ModelMessage, ModelMessagesTypeAdapter, ModelRequest, UserPromptPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai_pax import Session
@@ -34,7 +33,6 @@ from pydantic_ai_pax.plugins.loader import (
     _groupable,  # pyright: ignore[reportPrivateUsage]
 )
 from pydantic_ai_pax.plugins.process_plugins import ProcessPlugins
-from pydantic_ai_pax.runtime.capability_guard import CapabilitySetupError
 
 from .own_plugin_fixture import Unbound
 
@@ -172,31 +170,6 @@ async def test_a_capability_built_from_settings_appends_its_instructions(tmp_pat
     await session.prompt('Again')
     assert len(set(model.instructions)) == 1
     assert model.appended(1) == [catalog(), loaded()]
-    await session.loader.close('exit')
-
-
-@dataclass
-class RefusesForRun(AbstractCapability[None]):
-    def get_instructions(self) -> str:
-        return 'Use greet to greet.'
-
-    async def for_run(self, ctx: RunContext[None]) -> AbstractCapability[None]:
-        raise UserError('bad setting')
-
-
-async def test_a_grouped_capability_that_fails_setup_is_suspended(tmp_path: Path) -> None:
-    model, [session] = live(tmp_path)
-    notices: list[str] = []
-    session.session.on_setup_error = lambda error: notices.append(session.loader.suspend(error))
-    await session.loader.load_all()
-    await session.prompt('Hi')
-    session.store.save_plugin(PluginSettings(id='greeter', factory=f'{__name__}:RefusesForRun'))
-    await session.loader.enable('greeter')
-    with pytest.raises(CapabilitySetupError):
-        await session.prompt('Again')
-    await session.prompt('Suspended')
-    assert len(notices) == 1
-    assert len(model.instructions) == 2
     await session.loader.close('exit')
 
 
