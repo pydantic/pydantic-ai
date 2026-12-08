@@ -331,7 +331,10 @@ class SessionPlugins(Generic[DepsT]):
         # Plugins loaded after the conversation began, bound as a deferred group loaded from code, so their
         # instructions are appended to the conversation and the prompt prefix stays as it was.
         self._deferred: set[str] = set()
-        self._groups: dict[str, tuple[list[AbstractCapability[DepsT]], CombinedCapability[DepsT]]] = {}
+        self._groups: dict[
+            str,
+            tuple[list[AgentCapability[DepsT]], list[AbstractCapability[DepsT]], CombinedCapability[DepsT] | None],
+        ] = {}
         self._loads = PluginLoads[DepsT]()
         # The mode a plugin being loaded again keeps, so an unchanged reload leaves the prefix as it was.
         self._carried: dict[str, bool] = {}
@@ -480,6 +483,10 @@ class SessionPlugins(Generic[DepsT]):
         guarded, and only when nothing in it is a `Hooks`: there a setup `UserError` can only mean
         those settings are wrong. Capabilities a plugin's `get_capabilities` returns, and any policy hook, stay
         unguarded, so whatever they raise still fails closed every turn.
+
+        A plugin loaded mid-conversation has its instructions-only capabilities bound as one deferred `plugin_<name>`
+        group after its others, and `PluginLoads` comes last to load the groups, so membership and order differ from
+        `capabilities()`.
         """
         bound: list[AgentCapability[DepsT]] = []
         groups: list[str] = []
@@ -502,28 +509,28 @@ class SessionPlugins(Generic[DepsT]):
         capabilities = [self._guarded(name, capability) for capability in raw]
         if name not in self._deferred:
             return capabilities, None
-        # Judged unguarded: a guard only reports setup errors, and a groupable capability sets nothing up.
-        members = [
-            cast('AbstractCapability[DepsT]', guarded)
-            for capability, guarded in zip(raw, capabilities)
-            if _groupable(capability)
-        ]
-        # Without instructions, binding it doesn't move the prefix, and a group would add the loader.
-        if not any(member.get_instructions() for member in members):
-            return capabilities, None
-        return [c for c in capabilities if not any(c is m for m in members)], self._group(name, members)
-
-    def _group(self, name: str, members: list[AbstractCapability[DepsT]]) -> CombinedCapability[DepsT]:
-        """`name`'s capabilities as one deferred group, kept while they are the same so a run's snapshot holds."""
         kept = self._groups.get(name)
-        if kept is None or len(kept[0]) != len(members) or any(a is not b for a, b in zip(kept[0], members)):
-            kept = self._groups[name] = (
-                members,
+        if kept is None or len(kept[0]) != len(raw) or any(a is not b for a, b in zip(kept[0], raw)):
+            # Judged unguarded: a guard only reports setup errors, and a groupable capability sets nothing up.
+            members = [
+                cast('AbstractCapability[DepsT]', guarded)
+                for capability, guarded in zip(raw, capabilities)
+                if _groupable(capability)
+            ]
+            # Without instructions, binding it doesn't move the prefix, and a group would add the loader.
+            group = (
                 CombinedCapability(
                     members, id=group_id(name), description=f'The `{name}` plugin; already loaded.', defer_loading=True
-                ),
+                )
+                if any(member.get_instructions() for member in members)
+                else None
             )
-        return kept[1]
+            # Kept while its capabilities are the same, so a run's snapshot holds and nothing is judged again.
+            kept = self._groups[name] = (raw, members, group)
+        _, members, group = kept
+        if group is None:
+            return capabilities, None
+        return [c for c in capabilities if not any(c is m for m in members)], group
 
     def _note_mode(self, name: str) -> None:
         """Defer `name` if it joins a conversation that began, or a resumed one whose history records its load."""
