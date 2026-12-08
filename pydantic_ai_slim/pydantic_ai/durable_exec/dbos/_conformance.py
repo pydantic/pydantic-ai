@@ -19,7 +19,11 @@ SUPPORT: Mapping[str, Support] = {
     'BrowserUse': Support(
         'broken',
         "its browser agent's model requests don't run in DBOS steps, so recovery sends them again",
-        match='recovery made a request again',
+        # Recovery repeats exactly the browser agent's two requests, so it counts as the third and fourth.
+        match=(
+            r'recovery made a request again: \{(.*)\} became '
+            r"\{\1, 'model\.unprompted_request\.3': 1, 'model\.unprompted_request\.4': 1\}$"
+        ),
         issue=14885,
     ),
     'IPythonCodeMode': Support(
