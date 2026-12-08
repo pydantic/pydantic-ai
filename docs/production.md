@@ -34,6 +34,73 @@ The rest of the page answers the questions teams ask before shipping an agent, e
 
 For systems already running Pydantic AI in production, with their code or case studies, see [Built with Pydantic AI](built-with.md).
 
+## What it looks like deployed {#architecture}
+
+The questions above each have an answer. This is where those answers sit once the system is running,
+and **who operates each piece**, which is the part a reader otherwise has to assemble from a dozen
+pages.
+
+**There is no single shape**, so this is not a list of blessed topologies. Runs begin in the ways
+described at the top of this page, and the pieces below combine differently for an agent inside a web
+request, a worker pulling a queue, an internal agent service that your other services call, or an
+agent with a sandboxed computer of its own. What holds across all of them is the boundaries: which
+process the agent loop runs in, which state is yours to keep, and which services you have chosen to
+depend on. For systems already doing this, with their code, see [Built with Pydantic AI](built-with.md).
+
+```mermaid
+flowchart TB
+    accTitle: What a Pydantic AI deployment is made of, and who operates each piece
+    accDescr: Three groups. In your process: your web route, worker or job starts Agent.run(), which uses capabilities such as tools, file and shell access, permissions and compaction, and the limits that bound cost and failover. In your infrastructure: your database holds each run's Conversation, and a durable engine you operate replays steps after a crash. Outside, if you choose it: a model provider or the Gateway answers model requests, Logfire or any OpenTelemetry backend receives traces, and a sandbox or container host runs shell and file calls away from your machine.
+    subgraph proc["Your process, whatever starts it"]
+        entry["your web route,<br/>worker or job"]
+        agent(["Agent.run()"])
+        caps["tools, file and shell access,<br/>permissions, compaction"]:::capability
+        limits["UsageLimits, SpendLimits,<br/>FallbackModel"]:::capability
+    end
+    subgraph infra["Your infrastructure"]
+        db[("your database:<br/>each run's Conversation")]:::external
+        engine["durable engine:<br/>Temporal, DBOS, Prefect, ..."]:::external
+    end
+    subgraph theirs["Outside, where you choose it"]
+        prov(["model provider,<br/>or the Gateway"]):::external
+        obs[("Logfire, or any<br/>OpenTelemetry backend")]:::external
+        box["sandbox or container host"]:::external
+    end
+    entry --> agent
+    agent --> caps
+    agent --> limits
+    agent -->|"model requests"| prov
+    agent -->|"traces"| obs
+    agent -->|"messages, after each run"| db
+    caps -->|"shell and file calls"| box
+    engine -->|"replays finished steps<br/>after a crash"| agent
+    classDef capability stroke:#E520E9,stroke-width:2px
+    classDef external stroke:#0E9C86,stroke-width:2px
+```
+
+Read the boundary, not the box count. Everything in the first group is your own Python process, so it
+scales and fails the way that process does. Everything in the second is state you keep. Everything in
+the third is a service you opted into, and each one has a way to run without it.
+
+| Piece | Where it runs | Who operates it | Answered in |
+|---|---|---|---|
+| The agent loop, tools, output validation | Your process | Built in | the table above |
+| File and shell access | Your process, or a sandbox you point it at | [`LocalWorkspace`](workspace.md#supported-workspaces) is built in; Docker, a micro-VM, Modal, E2B and the rest are optional extras that **you** run or pay for | [limiting what the agent can touch](#safety) |
+| Model access and keys | Your process | **Yours**: a key per provider, or one [Gateway](gateway.md) key for all of them | [where API keys go](#keys) |
+| Approving a risky action | Your process, plus whatever asks the person | Deferred tools are built in; the thing that asks, and the waiting, are **yours** | [how a human approves](#approval) |
+| Conversation state | Your database | **Yours entirely.** We give you the types, you own the rows | [keeping conversation state](#state) |
+| Surviving a crash mid-run | Nothing, a snapshot, or an engine you operate | [`StepPersistence`](#checkpointer) needs no engine; a durable engine is **yours** to run or buy | [when the process crashes](#crash) |
+| Cost and loop bounds | Your process | Built in | [bounding cost](#cost) |
+| A provider being down | Your process, or the Gateway | Built in; the Gateway is a hosted option | [when a provider is down](#outages) |
+| Observability | Your process exports, the backend is elsewhere | Instrumentation is built in; the backend is [Logfire](logfire.md) or any OTel collector, **your choice** | [seeing what happened](#observability) |
+| Evals | Wherever you run tests | A separate package, **yours** to run | [testing and evaluating](#quality) |
+| Streaming to a frontend | Your ASGI app | The adapters are built in; the frontend is **yours** | [serving a frontend](#frontend) |
+| Where the process itself lives | Your infrastructure | **Yours** | [deploying it](#deploy) |
+
+**Nothing here is a Pydantic-hosted agent runtime**, as the opening of this page says: the only hosted
+pieces are [Logfire](logfire.md) and the [Gateway](gateway.md), each optional and each with a way to do
+without it.
+
 ## An end-to-end service {#end-to-end}
 
 One file with the pieces most production agents need: an HTTP API, a tool that waits for a person to approve it, durable execution on [DBOS](durable_execution/dbos.md), and OpenTelemetry traces. It needs a model provider's API key and nothing else: DBOS keeps its state in a SQLite file here (use Postgres in production), and traces go to [Logfire](logfire.md) when a Logfire token is available, from `LOGFIRE_TOKEN` or the credentials the Logfire CLI saved locally, or to any OTel collector named by `OTEL_EXPORTER_OTLP_ENDPOINT`. To stay short, it leaves out what you add before exposing it: authentication and checks that the caller owns the run, deduplication of repeated requests, and [usage limits](#cost).
