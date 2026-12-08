@@ -476,7 +476,7 @@ scenario such as an event emitted from a tool. It runs the agent, recovers the r
 and checks the recovered run repeats no completed work and observes the same events and messages. The built-in
 engines run the same suite, and the [compatibility tables](compatibility.md) show their results.
 
-```python {test="skip" lint="skip"}
+```python {test="skip - fragment: MyEngine's methods and MyDurability stand for your engine's code" lint="skip"}
 import pytest
 from pydantic_ai.durable_exec.conformance import DurableEngineSuite, EngineRun, Support
 
@@ -567,7 +567,7 @@ The cases are the [`Calls`][pydantic_ai.capabilities.conformance.Calls] in
 [`SCENARIO_RUNS`][pydantic_ai.capabilities.conformance.SCENARIO_RUNS]. To also check a capability of your own, add
 its calls to `cases`:
 
-```python {test="skip" lint="skip"}
+```python {test="skip - fragment: MyCapability and my_tool stand for your own capability" lint="skip"}
 from pydantic_ai.capabilities.conformance import Calls
 from pydantic_ai_harness.conformance import HarnessDurableEngineSuite
 
