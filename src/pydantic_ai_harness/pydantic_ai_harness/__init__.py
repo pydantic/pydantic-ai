@@ -19,7 +19,7 @@ if TYPE_CHECKING:
     from .browser_use import BrowserUse
     from .bubblewrap_sandbox import BubblewrappedWorkspace, BubblewrapWorkspace
     from .capability_creation import CapabilityCreation
-    from .cdp_browser import CDPBrowser
+    from .cdp_browser import CDPBrowser, CDPDriver
     from .code_mode import CodeMode
     from .coder import BenchmarkInstructions, Coder
     from .compaction import (
@@ -39,6 +39,7 @@ if TYPE_CHECKING:
     )
     from .computer_use import ComputerUse
     from .conversation_search import ConversationSearch
+    from .convert_files import ConvertFiles
 
     # Deprecated names: the redundant aliases type them for users; at runtime they resolve lazily, with a warning.
     from .current_time import CurrentTime as CurrentTime  # pyright: ignore[reportDeprecated]
@@ -49,6 +50,7 @@ if TYPE_CHECKING:
     from .detect_loops import DetectLoops
     from .docker_container import DockerContainer, DockerContainerBackend
     from .docker_sandbox import DockerSandbox as DockerSandbox, DockerSandboxBackend as DockerSandboxBackend  # pyright: ignore[reportDeprecated]
+    from .dynamic_output import DynamicOutput
     from .dynamic_workflow import DynamicWorkflow
     from .e2b_sandbox import E2BSandbox, E2BSandboxBackend
     from .exa import ExaAgent, ExaSearch
@@ -84,6 +86,7 @@ if TYPE_CHECKING:
     from .permissions import Permissions
     from .pgtask import PGTaskDurability
     from .pixeltable import Pixeltable
+    from .plan_mode import DEFAULT_PLAN_MODE_INSTRUCTIONS, PlanMode
     from .planning import Planning
     from .posthog import PostHog
     from .prefect import PrefectDurability
@@ -111,6 +114,7 @@ if TYPE_CHECKING:
     from .sub_agents import SubAgent, SubAgents
     from .system_reminders import SystemReminders
     from .temporal import TemporalDurability
+    from .timers import Timers
     from .tool_bridge import ToolBridge
     from .tool_budgets import ToolBudgets
     from .tool_call_judge import ToolCallJudge
@@ -141,6 +145,7 @@ __all__ = [
     'BubblewrapWorkspace',
     'CapabilityCreation',
     'CDPBrowser',
+    'CDPDriver',
     'ClampOversizedMessages',
     'ClearToolResults',
     'CodeMode',
@@ -148,7 +153,9 @@ __all__ = [
     'CompactOnRequest',
     'ComputerUse',
     'ConversationSearch',
+    'ConvertFiles',
     'DEFAULT_CROSS_MODEL_NOTICE',
+    'DEFAULT_PLAN_MODE_INSTRUCTIONS',
     'DEFAULT_REFINE_OUTPUT_INSTRUCTIONS',
     'DEFAULT_REQUIRE_VERIFICATION_INSTRUCTIONS',
     'DEFAULT_RESEARCHER_INSTRUCTIONS',
@@ -162,6 +169,7 @@ __all__ = [
     'DetectLoops',
     'DockerContainer',
     'DockerContainerBackend',
+    'DynamicOutput',
     'DynamicWorkflow',
     'E2BSandbox',
     'E2BSandboxBackend',
@@ -203,6 +211,7 @@ __all__ = [
     'Peers',
     'Permissions',
     'Pixeltable',
+    'PlanMode',
     'Planning',
     'PostHog',
     'PrefectDurability',
@@ -224,6 +233,7 @@ __all__ = [
     'RequireVerification',
     'Researcher',
     'ResetCompaction',
+    'Timers',
     'SSHWorkspace',
     'SSHWorkspaceBackend',
     'Shell',
@@ -280,6 +290,7 @@ _LAZY_EXPORTS = {
     'BubblewrapWorkspace': 'bubblewrap_sandbox',
     'CapabilityCreation': 'capability_creation',
     'CDPBrowser': 'cdp_browser',
+    'CDPDriver': 'cdp_browser',
     'ClampOversizedMessages': 'compaction',
     'ClearToolResults': 'compaction',
     'CodeMode': 'code_mode',
@@ -287,12 +298,14 @@ _LAZY_EXPORTS = {
     'CompactOnRequest': 'compaction',
     'ComputerUse': 'computer_use',
     'ConversationSearch': 'conversation_search',
+    'ConvertFiles': 'convert_files',
     'DayAI': 'day_ai',
     'DaytonaSandbox': 'daytona_sandbox',
     'DaytonaSandboxBackend': 'daytona_sandbox',
     'DBOSDurability': 'dbos',
     'DeduplicateFileReads': 'compaction',
     'DEFAULT_CROSS_MODEL_NOTICE': 'label_cross_model_history',
+    'DEFAULT_PLAN_MODE_INSTRUCTIONS': 'plan_mode',
     'DEFAULT_REFINE_OUTPUT_INSTRUCTIONS': 'refine_output',
     'DEFAULT_REQUIRE_VERIFICATION_INSTRUCTIONS': 'require_verification',
     'DEFAULT_RESEARCHER_INSTRUCTIONS': 'researcher',
@@ -301,6 +314,7 @@ _LAZY_EXPORTS = {
     'DetectLoops': 'detect_loops',
     'DockerContainer': 'docker_container',
     'DockerContainerBackend': 'docker_container',
+    'DynamicOutput': 'dynamic_output',
     'DynamicWorkflow': 'dynamic_workflow',
     'E2BSandbox': 'e2b_sandbox',
     'E2BSandboxBackend': 'e2b_sandbox',
@@ -340,6 +354,7 @@ _LAZY_EXPORTS = {
     'Peers': 'peers',
     'Permissions': 'permissions',
     'Pixeltable': 'pixeltable',
+    'PlanMode': 'plan_mode',
     'Planning': 'planning',
     'PostHog': 'posthog',
     'PrefectDurability': 'prefect',
@@ -361,6 +376,7 @@ _LAZY_EXPORTS = {
     'RequireVerification': 'require_verification',
     'Researcher': 'researcher',
     'ResetCompaction': 'compaction',
+    'Timers': 'timers',
     'Shell': 'shell',
     'Skills': 'skills',
     'SlidingWindowCompaction': 'compaction',

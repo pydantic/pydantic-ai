@@ -10,9 +10,9 @@ import re
 import sys
 import time
 from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, Mapping, Sequence
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import asynccontextmanager, contextmanager, suppress
 from contextvars import ContextVar
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields, replace
 from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
@@ -37,6 +37,7 @@ from pydantic_ai.messages import (
     ModelResponsePart,
     TextPart,
     ToolCallPart,
+    ToolReturnPart,
     UserPromptPart,
 )
 from pydantic_ai.output import OutputContext
@@ -150,6 +151,12 @@ class DelegationTask:
     owner_pid: int | None = None
     """The process that saved the task while it was running, so an owner opening the same directory in another
     process leaves it to that process while it runs. `None` once settled, and in a task saved by an older version."""
+    usage: RunUsage | None = None
+    """What the task's runs used, saved when it settled so reading it doesn't need the saved history.
+
+    `None` while it runs, on a task not saved to a directory, and in a task saved by an older version;
+    `DelegationTasks.usage` reads it from `messages` or the saved history in those cases.
+    """
 
     def report(self) -> TaskOutputPart:
         """The settled task's report: the child's output, as `<task_output>` data on the user channel.
@@ -166,6 +173,21 @@ class DelegationTask:
             outcome=self.outcome or 'ok',
             generation=self.generation,
         )
+
+
+def _history_usage(messages: Sequence[ModelMessage]) -> RunUsage:
+    """What the runs in `messages` used, counting tool calls as a run counts them."""
+    usage = RunUsage()
+    for message in messages:
+        if isinstance(message, ModelResponse):
+            usage.incr(message.usage)
+            usage.requests += 1
+        else:
+            # As a run counts them: the calls that returned, not those retried or still waiting.
+            usage.tool_calls += sum(
+                isinstance(part, ToolReturnPart) and part.outcome != 'retried' for part in message.parts
+            )
+    return usage
 
 
 def _run_responses(record: DelegationTask) -> list[ModelResponse]:
@@ -271,12 +293,119 @@ _ADAPTER = TypeAdapter(DelegationTask)
 _SAFE_ID = re.compile(r'[0-9a-f]{32}\Z')
 
 
+def _valid_identity(record: DelegationTask, file_name: str) -> bool:
+    """Whether `record` has safe IDs and is the task the file named `file_name` should hold."""
+    return (
+        bool(_SAFE_ID.fullmatch(record.id) and _SAFE_ID.fullmatch(record.run_id)) and file_name == f'{record.id}.json'
+    )
+
+
 async def _read(path: anyio.Path) -> DelegationTask:
     """A saved task, checked to have the identity its file name gives it."""
     record = _ADAPTER.validate_json(await path.read_bytes(), context=STORED_HISTORY_CONTEXT)
-    if not _SAFE_ID.fullmatch(record.id) or not _SAFE_ID.fullmatch(record.run_id) or path.name != f'{record.id}.json':
+    if not _valid_identity(record, path.name):
         raise ValueError(f'Invalid saved task identity in {path.name!r}')
     return record
+
+
+_INDEX = '.index'
+"""The file in a task directory holding each settled task without its history, so an owner opening the directory
+doesn't parse every saved history. Its name doesn't match the `*.json` task files, so discovery and older versions
+pass over it."""
+
+_INDEX_VERSION = '1:' + ','.join(task_field.name for task_field in fields(DelegationTask))
+"""Changes with `DelegationTask`'s fields, so an index another version wrote, whose entries may lack a field the
+saved files have, is rebuilt rather than trusted."""
+
+
+@dataclass(kw_only=True)
+class _IndexEntry:
+    """A settled task without its history, as saved in the file of this size, modification time and inode."""
+
+    size: int
+    mtime_ns: int
+    inode: int
+    task: DelegationTask
+
+    @staticmethod
+    def of(record: DelegationTask, stat: os.stat_result) -> _IndexEntry:
+        return _IndexEntry(
+            size=stat.st_size, mtime_ns=stat.st_mtime_ns, inode=stat.st_ino, task=replace(record, messages=[])
+        )
+
+    def describes(self, stat: os.stat_result, file_name: str) -> bool:
+        """Whether this entry is the task in the file with this `stat` and name."""
+        unchanged = (self.size, self.mtime_ns, self.inode) == (stat.st_size, stat.st_mtime_ns, stat.st_ino)
+        return unchanged and _valid_identity(self.task, file_name)
+
+
+@dataclass(kw_only=True)
+class _Index:
+    version: str
+    tasks: dict[str, _IndexEntry]
+    """The entries by task ID."""
+
+
+_INDEX_ADAPTER = TypeAdapter(_Index)
+
+
+def _read_index(directory: Path) -> dict[str, _IndexEntry]:
+    """The entries of `directory`'s index, or none when it is missing, damaged, or from another version."""
+    try:
+        index = _INDEX_ADAPTER.validate_json((directory / _INDEX).read_bytes(), context=STORED_HISTORY_CONTEXT)
+    except (OSError, ValidationError):
+        return {}
+    return index.tasks if index.version == _INDEX_VERSION else {}
+
+
+def _write_index(directory: Path, entries: dict[str, _IndexEntry]) -> None:
+    """Replace `directory`'s index atomically, logging rather than raising when it can't be written.
+
+    Processes sharing the directory may replace it at the same time, each through its own temporary file. The last
+    one wins, and a task only the replaced index held is read from its file on the next load.
+    """
+    temporary = directory / f'{_INDEX}.{uuid4().hex}.tmp'
+    try:
+        payload = _INDEX_ADAPTER.dump_json(_Index(version=_INDEX_VERSION, tasks=entries))
+        with os.fdopen(os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), 'wb') as file:
+            file.write(payload)
+        temporary.replace(directory / _INDEX)
+    except OSError:
+        logging.getLogger(__name__).warning('Could not save the delegation task index in %r', str(directory))
+        with suppress(OSError):
+            temporary.unlink(missing_ok=True)
+
+
+def _update_index(directory: Path, entry: _IndexEntry) -> None:
+    """Add or replace one task's entry in `directory`'s index, keeping the entries other owners saved."""
+    entries = _read_index(directory)
+    entries[entry.task.id] = entry
+    _write_index(directory, entries)
+
+
+@dataclass(kw_only=True)
+class _IndexedReader:
+    """Reads an owner's saved tasks, taking a settled task from `index` while its file is unchanged since indexed.
+
+    A task read from its file has its history emptied unless it is still running: a saved history can be far
+    larger than the rest of its task, so emptying it per file keeps a large task directory from being held in
+    memory at once. `entries` collects the settled tasks loaded, for the index to save.
+    """
+
+    index: Mapping[str, _IndexEntry]
+    entries: dict[str, _IndexEntry] = field(default_factory=dict[str, _IndexEntry])
+
+    async def __call__(self, path: anyio.Path) -> DelegationTask:
+        # Taken before the file is read, so a file replaced in between doesn't match the entry made from it.
+        stat = await path.stat()
+        entry = self.index.get(path.stem)
+        if entry is None or not entry.describes(stat, path.name):
+            record = await _read(path)
+            if record.status == 'running':
+                return record
+            entry = _IndexEntry.of(record, stat)
+        self.entries[path.stem] = entry
+        return entry.task
 
 
 def _ancestry_loops(record: DelegationTask, tasks: Mapping[str, DelegationTask]) -> bool:
@@ -291,18 +420,14 @@ def _ancestry_loops(record: DelegationTask, tasks: Mapping[str, DelegationTask])
     return False
 
 
-async def _discover(directory: Path, *, keep_history: Callable[[DelegationTask], bool]) -> SavedTasks:
-    """`DelegationTasks.discover`, emptying each task's `messages` as it loads unless `keep_history` says to keep them.
-
-    A saved history can be far larger than the rest of its task, so emptying it per file keeps a large task
-    directory from being held in memory at once.
-    """
+async def _discover(directory: Path, *, read: Callable[[anyio.Path], Awaitable[DelegationTask]]) -> SavedTasks:
+    """`DelegationTasks.discover`, loading each task file with `read`."""
     tasks: dict[str, DelegationTask] = {}
     problems: list[SavedTaskProblem] = []
     paths = sorted([path async for path in anyio.Path(directory).glob('*.json')], key=lambda path: path.name)
     for path in paths:
         try:
-            record = await _read(path)
+            record = await read(path)
         except ValidationError as exc:
             problems.append(SavedTaskProblem(path=Path(path), reason=_validation_reason(exc)))
         except OSError as exc:
@@ -310,8 +435,6 @@ async def _discover(directory: Path, *, keep_history: Callable[[DelegationTask],
         except ValueError:
             problems.append(SavedTaskProblem(path=Path(path), reason='Invalid saved task identity'))
         else:
-            if not keep_history(record):
-                record.messages = []
             tasks[record.id] = record
 
     for task_id in [task_id for task_id, record in tasks.items() if _ancestry_loops(record, tasks)]:
@@ -383,6 +506,7 @@ class DelegationTasks:
         self._unsteered: dict[str, list[str]] = {}
         self._queued: dict[str, tuple[str, int]] = {}
         self._save_locks: dict[str, anyio.Lock] = {}
+        self._index_lock = anyio.Lock()
         self._holding: set[str] = set()
         """Settling tasks whose history `save` keeps in memory until their observers have been told."""
         self._history_on_disk: dict[str, tuple[Path, bytes]] = {}
@@ -418,7 +542,7 @@ class DelegationTasks:
         still load. Nothing is written. A task saved as `running` is returned as saved, since the process that
         owns it may still be running it.
         """
-        return await _discover(directory, keep_history=lambda _: True)
+        return await _discover(directory, read=_read)
 
     @contextmanager
     def bind(self) -> Generator[None]:
@@ -487,7 +611,10 @@ class DelegationTasks:
     async def _load_saved(self, directory: Path) -> None:
         """Load the tasks saved under `directory`, leaving each settled one's history in its file."""
         await anyio.Path(directory).mkdir(parents=True, exist_ok=True)
-        saved = await _discover(directory, keep_history=lambda record: record.status == 'running')
+        reader = _IndexedReader(index=await to_thread.run_sync(_read_index, directory))
+        saved = await _discover(directory, read=reader)
+        if reader.entries != reader.index:
+            await to_thread.run_sync(_write_index, directory, reader.entries)
         self.problems = saved.problems
         for problem in saved.problems:
             logging.getLogger(__name__).warning(
@@ -520,6 +647,7 @@ class DelegationTasks:
         )
         record.pending_question = None
         record.finished_at = time.time()
+        record.usage = _history_usage(record.messages)
 
     def persistence_capabilities(self) -> list[AbstractCapability[object]]:
         """Capture child steps using the application's existing persistence store."""
@@ -611,8 +739,15 @@ class DelegationTasks:
                     record.messages = (await _read(anyio.Path(saved))).messages
                 self._history_on_disk.pop(record.id, None)
                 record.owner_pid = os.getpid() if record.status == 'running' else None
+                record.usage = _history_usage(record.messages) if record.status == 'finished' else None
                 await temporary.write_bytes(_ADAPTER.dump_json(record))
+                # Taken before the replace, so it is this content's even if another process replaces it next.
+                stat = await temporary.stat()
                 await temporary.replace(destination)
+                if record.status == 'finished':
+                    entry = _IndexEntry.of(record, stat)
+                    async with self._index_lock:
+                        await to_thread.run_sync(_update_index, self.directory, entry)
 
     @contextmanager
     def _holding_history(self, record: DelegationTask) -> Generator[None]:
@@ -932,6 +1067,20 @@ class DelegationTasks:
         if (path := self._saved_history(record)) is not None:
             return _ADAPTER.validate_json(path.read_bytes(), context=STORED_HISTORY_CONTEXT).messages
         return copy.deepcopy(record.messages)
+
+    def usage(self, task_id: str) -> RunUsage:
+        """What the task's runs used, counting tool calls as a run counts them.
+
+        A settled task saved by this version carries it, so reading it takes no history. For one saved by an older
+        version, whose history is in its file only, this parses that file, so async code should call it in a worker
+        thread, as `anyio.to_thread.run_sync(owner.usage, task_id)`.
+        """
+        record = self.records[task_id]
+        if record.messages:
+            return _history_usage(record.messages)
+        if record.status == 'finished' and record.usage is not None:
+            return copy.deepcopy(record.usage)
+        return _history_usage(self.history(task_id))
 
     def _saved_history(self, record: DelegationTask) -> Path | None:
         """The file holding `record`'s history when the owner doesn't hold it, as after a settled task was saved.

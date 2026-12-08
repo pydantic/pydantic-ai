@@ -198,6 +198,7 @@ _CANONICAL_DEFAULTS: dict[str, Any] = {
     'openai_supports_reasoning': False,
     'openai_supports_reasoning_effort_none': False,
     'openai_chat_function_tools_require_reasoning_off': False,
+    'openai_responses_rejects_cut_off_reasoning': False,
     'openai_supports_minimal_reasoning_effort': True,
     'openai_responses_supports_reasoning_mode': False,
     'openai_responses_supports_reasoning_context': False,
@@ -494,6 +495,7 @@ def test_openai_gpt_5_4():
             'supported_cache_retentions': (),
             'openai_chat_supports_allowed_tools': True,
             'openai_supports_batch_api': True,
+            'openai_responses_rejects_cut_off_reasoning': True,
             'may_tokenize_special_tokens_in_content': False,
             'supports_compaction_on_demand': True,
             'compaction_instructions': 'system_prompt',
@@ -578,6 +580,7 @@ def test_openai_gpt_5_6():
             'openai_responses_supports_prompt_cache_diagnostics': True,
             'openai_chat_supports_allowed_tools': True,
             'openai_supports_batch_api': True,
+            'openai_responses_rejects_cut_off_reasoning': True,
             'may_tokenize_special_tokens_in_content': False,
             'supports_compaction_on_demand': True,
             'compaction_instructions': 'system_prompt',
@@ -643,6 +646,7 @@ def test_openai_gpt_6_astra():
             'openai_chat_supports_allowed_tools': True,
             'supports_mid_conversation_effort': True,
             'openai_supports_batch_api': True,
+            'openai_responses_rejects_cut_off_reasoning': True,
             'may_tokenize_special_tokens_in_content': False,
             'supports_compaction_on_demand': True,
             'compaction_instructions': 'system_prompt',
@@ -870,6 +874,7 @@ def test_openai_gpt_4o():
             'supports_audio_file_input': False,
             'supported_cache_retentions': (),
             'openai_chat_supports_allowed_tools': True,
+            'openai_responses_rejects_cut_off_reasoning': True,
             'openai_supports_batch_api': True,
             'may_tokenize_special_tokens_in_content': False,
             'supports_compaction_on_demand': True,
@@ -907,6 +912,7 @@ def test_openai_o3_mini():
             'supports_audio_file_input': False,
             'supported_cache_retentions': (),
             'openai_chat_supports_allowed_tools': True,
+            'openai_responses_rejects_cut_off_reasoning': True,
             'openai_supports_batch_api': True,
             'may_tokenize_special_tokens_in_content': False,
             'supports_compaction_on_demand': True,
@@ -960,6 +966,7 @@ def test_openai_codex_gpt_5_6():
             'supported_cache_retentions': (),
             'openai_chat_supports_allowed_tools': True,
             'openai_supports_batch_api': False,
+            'openai_responses_rejects_cut_off_reasoning': True,
             'may_tokenize_special_tokens_in_content': False,
             'supports_compaction_on_demand': False,
             'compaction_instructions': 'system_prompt',
@@ -1280,7 +1287,13 @@ def test_gateway_gpt_oss_inline_defs():
         {'json_schema_transformer': _GptOssJsonSchemaTransformer, 'supports_json_schema_output': True}
     )
     assert _normalize(SambaNovaProvider.model_profile('gpt-oss-120b')) == snapshot(
-        {'json_schema_transformer': _GptOssJsonSchemaTransformer, 'may_tokenize_special_tokens_in_content': True}
+        {
+            'json_schema_transformer': _GptOssJsonSchemaTransformer,
+            'openai_supports_strict_tool_definition': False,
+            'supports_json_schema_output': True,
+            'supports_json_object_output': True,
+            'may_tokenize_special_tokens_in_content': True,
+        }
     )
     assert _normalize(HuggingFaceProvider.model_profile('openai/gpt-oss-120b')) == snapshot(
         {
@@ -2867,8 +2880,8 @@ def test_azure_openai_gpt_oss():
             ),
             'default_framing_announcement': 'always',
             'openai_chat_supports_multiple_system_messages': False,
-            'supports_compaction_on_demand': True,
-            'compaction_instructions': 'system_prompt',
+            'supports_forced_tool_choice': False,
+            'ignore_streamed_leading_whitespace': True,
             'openai_chat_supports_document_input': False,
             'openai_responses_supports_websocket': False,
             'may_tokenize_special_tokens_in_content': True,
@@ -2876,6 +2889,7 @@ def test_azure_openai_gpt_oss():
     )
 
 
+@pytest.mark.skipif(not openai_imports(), reason='openai not installed')
 def test_azure_mistral_prefix():
     profile = AzureProvider.model_profile('mistral-large-latest')
     assert _normalize(profile) == snapshot(
@@ -4117,7 +4131,13 @@ def test_together_vendor_family(model_name: str, expected: dict[str, Any]):
 def test_sambanova_llama():
     profile = SambaNovaProvider.model_profile('Meta-Llama-3.3-70B-Instruct')
     assert _normalize(profile) == snapshot(
-        {'json_schema_transformer': InlineDefsJsonSchemaTransformer, 'may_tokenize_special_tokens_in_content': True}
+        {
+            'json_schema_transformer': InlineDefsJsonSchemaTransformer,
+            'openai_supports_strict_tool_definition': False,
+            'supports_json_schema_output': True,
+            'supports_json_object_output': True,
+            'may_tokenize_special_tokens_in_content': True,
+        }
     )
 
 
@@ -4252,6 +4272,9 @@ def test_openai_compatible_qwen3_next():
                 'json_schema_transformer': InlineDefsJsonSchemaTransformer,
                 'ignore_streamed_leading_whitespace': True,
                 'needs_json_string_tool_returns': True,
+                'openai_supports_strict_tool_definition': False,
+                'supports_json_schema_output': True,
+                'supports_json_object_output': True,
                 'may_tokenize_special_tokens_in_content': True,
             },
         }
@@ -5065,6 +5088,26 @@ def test_crusoe_deepseek():
             'json_schema_transformer': OpenAIJsonSchemaTransformer,
             'supports_json_schema_output': True,
             'supports_json_object_output': True,
+            'may_tokenize_special_tokens_in_content': True,
+        }
+    )
+
+
+@pytest.mark.skipif(not openai_imports(), reason='openai not installed')
+def test_crusoe_qwen():
+    """Qwen on Crusoe takes a system message only at index 0, so its leading system messages are merged into one.
+
+    It rejects any non-leading system message too, so `supports_inline_system_prompts` stays unset and mid-conversation
+    system prompts stay in the user turn.
+    """
+    profile = CrusoeProvider.model_profile('Qwen/Qwen3.8-27B')
+    assert _normalize(profile) == snapshot(
+        {
+            'json_schema_transformer': InlineDefsJsonSchemaTransformer,
+            'ignore_streamed_leading_whitespace': True,
+            'supports_json_schema_output': True,
+            'supports_json_object_output': True,
+            'openai_chat_supports_multiple_system_messages': False,
             'may_tokenize_special_tokens_in_content': True,
         }
     )

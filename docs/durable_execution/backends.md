@@ -213,6 +213,14 @@ Function tool arguments arrive as JSON-decoded values, not the Python values the
 produces. Override `ParameterTransports.prepare_function_call` to return
 [`revalidate_function_call`][pydantic_ai.durable_exec.revalidate_function_call]'s result, which
 looks the tool up again when it wasn't transported and validates the arguments worker-side.
+When you override it, Pydantic AI prepares the arguments of a function tool whose parameters take a
+`Json` value or a secret before your `function_call` transport dumps them: each `Json` value is a JSON
+string again, and each `SecretStr`, `SecretBytes` or `Secret[T]` is its value rather than the
+`'**********'` Pydantic writes in JSON mode, so the tool gets what it would outside a durable engine.
+Your engine then stores those secrets as it stores the arguments; see
+[Secrets in tool arguments](overview.md#secrets-in-tool-arguments). Only revalidation turns these
+values back into the ones the tool takes, so override `prepare_function_call` only to revalidate:
+return `revalidate_function_call`'s result, or call it first.
 Reading a field that wasn't carried raises a `UserError` instead of returning a default that could
 be mistaken for run state. Override `unavailable_field_message` to word that error for your engine.
 Your users can subclass your context and override `serialize_run_context` to carry more fields.
@@ -407,6 +415,20 @@ so the configured backoff applies. Temporal sets the result as the failed activi
 `next_retry_delay`. An engine with no way to set the delay of one retry, or no durable timer to wait
 it with, should say in its documentation that it doesn't wait `retry_after`, rather than sleep in the
 process that runs the unit.
+
+## Errors a retry can't fix
+
+Some errors fail a durable unit the same way on every attempt: a misconfiguration (`UserError`), a
+usage limit checked against the usage the unit started with (`UsageLimitExceeded`), an expired
+suspended response, a workspace timeout.
+[`NON_RETRYABLE_ERRORS`][pydantic_ai.durable_exec.NON_RETRYABLE_ERRORS] lists them, and
+[`is_non_retryable(error)`][pydantic_ai.durable_exec.is_non_retryable] says whether the exception a
+unit failed with is one of them or a subclass of one, an `UnsupportedSettingWarning` a model raised
+for a `fallback_on` that names it, or a `FallbackExceptionGroup` whose every error is one of these.
+Check it where your engine decides whether to retry a failed unit, such as a step's retry predicate,
+and fail the unit once when it returns `True`. If the engine's retry policy can't be told to skip an
+error, have the unit return the failure as its result and raise it again outside the unit, so the
+engine records the unit as finished rather than retrying it.
 
 ## Replays and telemetry
 

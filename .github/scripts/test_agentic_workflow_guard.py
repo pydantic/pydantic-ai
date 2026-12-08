@@ -31,6 +31,7 @@ from agentic_workflow_guard import (
     check_ai_credits_accounting,
     check_assigned_alert_metadata_gate,
     check_at_claude_maintainer_threads,
+    check_at_claude_setup_checkout,
     check_awf_binary_version,
     check_compiled_runner_contract,
     check_compiler_version_compatibility,
@@ -3337,3 +3338,118 @@ jobs:
     violations = check_at_claude_maintainer_threads(workflows)
 
     assert [violation.message for violation in violations] == expected
+
+
+@pytest.mark.parametrize(
+    ('ref', 'count', 'jobs'),
+    [
+        pytest.param(None, 1, '`at-claude`', id='no-ref'),
+        pytest.param('${{ github.sha }}', 1, '`at-claude`', id='event-sha'),
+        pytest.param('${{ github.event.pull_request.head.sha }}', 1, '`at-claude`', id='pr-head'),
+        pytest.param(None, -1, '`at-claude`, `at-claude-fork`', id='both-jobs'),
+        pytest.param(
+            '${{ github.event.repository.default_branch }}\n          repository: other/repo',
+            1,
+            '`at-claude`',
+            id='other-repository',
+        ),
+        pytest.param(
+            '${{ github.event.repository.default_branch }}\n          Repository: other/repo',
+            1,
+            '`at-claude`',
+            id='other-repository-case',
+        ),
+        pytest.param(
+            '${{ github.event.repository.default_branch }}\n          github-server-url: https://example.com',
+            1,
+            '`at-claude`',
+            id='other-server',
+        ),
+        pytest.param(
+            '${{ github.event.repository.default_branch }}\n          GITHUB-SERVER-URL: https://example.com',
+            1,
+            '`at-claude`',
+            id='other-server-case',
+        ),
+    ],
+)
+def test_at_claude_setup_checkout_requires_the_default_branch(tmp_path: Path, ref: str | None, count: int, jobs: str):
+    """Every checkout in `at-claude.yml` sets the default branch as its `ref:`."""
+    source = (WORKFLOWS_DIR / 'at-claude.yml').read_text(encoding='utf-8')
+    workflows = tmp_path / '.github' / 'workflows'
+    _write(workflows / 'at-claude.yml', source)
+    assert check_at_claude_setup_checkout(workflows) == []
+
+    line = '\n          ref: {}'
+    replacement = '' if ref is None else line.format(ref)
+    _write(
+        workflows / 'at-claude.yml',
+        source.replace(line.format('${{ github.event.repository.default_branch }}'), replacement, count),
+    )
+    (violation,) = check_at_claude_setup_checkout(workflows)
+    assert violation.check == 'at-claude-setup-checkout'
+    assert violation.message.endswith(f'Jobs: {jobs}.')
+
+
+@pytest.mark.parametrize(
+    'action',
+    [
+        pytest.param('Actions/Checkout', id='case'),
+        pytest.param('actions/checkout/', id='trailing-slash'),
+        pytest.param('actions//checkout', id='double-slash'),
+        pytest.param('/actions/checkout', id='leading-slash'),
+        pytest.param('actions\\checkout', id='backslash'),
+    ],
+)
+def test_at_claude_setup_checkout_matches_every_spelling_of_the_action(tmp_path: Path, action: str):
+    """A checkout is checked however its action path is spelled."""
+    source = (WORKFLOWS_DIR / 'at-claude.yml').read_text(encoding='utf-8')
+    workflows = tmp_path / '.github' / 'workflows'
+    _write(
+        workflows / 'at-claude.yml',
+        source.replace('actions/checkout@', f'{action}@', 1).replace(
+            'ref: ${{ github.event.repository.default_branch }}', 'ref: ${{ github.sha }}', 1
+        ),
+    )
+    (violation,) = check_at_claude_setup_checkout(workflows)
+    assert violation.message.endswith('Jobs: `at-claude`.')
+
+
+@pytest.mark.parametrize('depth', [pytest.param(1, id='one-level'), pytest.param(2, id='two-levels')])
+def test_at_claude_setup_checkout_reads_parallel_groups(tmp_path: Path, depth: int):
+    """A checkout inside `parallel:` groups is checked at any depth."""
+    step: dict[str, object] = {'uses': 'actions/checkout@v7', 'with': {'ref': '${{ github.sha }}'}}
+    for _ in range(depth):
+        step = {'parallel': [step]}
+    workflows = tmp_path / '.github' / 'workflows'
+    _write(workflows / 'at-claude.yml', yaml.safe_dump({'jobs': {'at-claude': {'steps': [step]}}}))
+    (violation,) = check_at_claude_setup_checkout(workflows)
+    assert violation.message.endswith('Jobs: `at-claude`.')
+
+
+@pytest.mark.parametrize(
+    ('ref', 'flagged'),
+    [
+        pytest.param('${{ github.event.repository.default_branch }}', False, id='pinned'),
+        pytest.param('${{ github.sha }}', True, id='unpinned'),
+    ],
+)
+def test_at_claude_setup_checkout_stops_on_a_self_referencing_group(tmp_path: Path, ref: str, flagged: bool):
+    """A `parallel:` group that contains itself is read once, and its checkouts are still checked."""
+    workflows = tmp_path / '.github' / 'workflows'
+    _write(
+        workflows / 'at-claude.yml',
+        f"""
+jobs:
+  at-claude:
+    steps:
+      - &group
+        parallel:
+          - *group
+          - uses: actions/checkout@v7
+            with:
+              ref: {ref}
+""",
+    )
+    violations = check_at_claude_setup_checkout(workflows)
+    assert [violation.check for violation in violations] == ['at-claude-setup-checkout'] * flagged

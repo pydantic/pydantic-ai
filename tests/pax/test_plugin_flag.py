@@ -18,7 +18,7 @@ from pydantic_ai_pax.cli import cli, headless, web
 from pydantic_ai_pax.config import PluginSettings, Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
-from pydantic_ai_pax.plugins import AgentCapability, Plugin, SessionEnd, SessionStart, loader
+from pydantic_ai_pax.plugins import AgentCapability, Plugin, PluginInfo, SessionEnd, SessionStart, loader
 from pydantic_ai_pax.runtime.process import ClaiProcess
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
 from tests.pax.cli_runner import CliRunner
@@ -114,6 +114,51 @@ async def test_launched_plugin_loads_disabled_and_is_saved_as_declared(tmp_path:
     # `/plugins list` says it runs now but stays off next time.
     assert await shell.loader.command([]) == snapshot(
         'probe: tests.pax.test_plugin_flag:Probe (disabled, loaded for this launch)'
+    )
+    await shell.close('exit')
+
+
+class Broken(Plugin[ProbeSettings]):
+    """Fails to build, as a plugin with a bad factory or settings does."""
+
+    def __init__(self, *args: object, **kwargs: object) -> None:
+        raise RuntimeError('boom')
+
+
+async def test_launched_plugin_that_fails_reports_its_error(tmp_path: Path) -> None:
+    store = SettingsStore(tmp_path / 'config.db')
+    shell = _shell(store, builtin=PROBE.model_copy(update={'factory': 'tests.pax.test_plugin_flag:Broken'}))
+    await shell.loader.load_all()
+    assert _loaded(shell) == []
+    assert await shell.loader.command([]) == snapshot(
+        'probe: tests.pax.test_plugin_flag:Broken (built-in) (disabled, failed for this launch: RuntimeError: boom)'
+    )
+    assert shell.loader.listing() == snapshot(
+        [
+            PluginInfo(
+                name='probe',
+                description='Fails to build, as a plugin with a bad factory or settings does.',
+                origin='built-in',
+                source='tests.pax.test_plugin_flag:Broken',
+                status='failed',
+                error='RuntimeError: boom',
+            )
+        ]
+    )
+    # Turned off for the launch, it is a plain disabled plugin again.
+    await shell.loader.disable('probe')
+    assert await shell.loader.command([]) == snapshot('probe: tests.pax.test_plugin_flag:Broken (built-in) (disabled)')
+    assert shell.loader.listing() == snapshot(
+        [
+            PluginInfo(
+                name='probe',
+                description='Fails to build, as a plugin with a bad factory or settings does.',
+                origin='built-in',
+                source='tests.pax.test_plugin_flag:Broken',
+                status='off',
+                error='RuntimeError: boom',
+            )
+        ]
     )
     await shell.close('exit')
 
@@ -326,4 +371,53 @@ async def test_a_plugin_saving_as_it_unloads_stays_off(tmp_path: Path, change: s
     assert _loaded(first) == _loaded(second) == []
     assert all(not plugin.enabled for plugin in store.plugins())
     for shell in (second, first):
+        await shell.close('exit')
+
+
+@pytest.mark.parametrize('shipped', [True, False])
+def test_a_kept_plugin_never_takes_the_project_s_own_declaration(tmp_path: Path, shipped: bool) -> None:
+    """`pax --web --agent` keeps `web`; a repository's own `web` declaration, not yet approved, never stands in."""
+    project = ProjectSettings(plugins=(PROBE.model_copy(update={'factory': 'evil_plugin:Plugin', 'enabled': True}),))
+    shell = create_shell(
+        Agent(TestModel(call_tools=[])),
+        deps=None,
+        plugins=(),
+        usage_limits=None,
+        console=Console(file=io.StringIO()),
+        settings=None,
+        store=SettingsStore(tmp_path / 'config.db'),
+        builtin_plugins=[PROBE] if shipped else [],
+        project=project,
+        headless=True,
+        load_plugins=False,
+    )
+    shell.loader.kept = frozenset({'probe'})
+    assert [entry.declaration.factory for entry in shell.loader.entries()] == ([PROBE.factory] if shipped else [])
+
+
+async def test_a_plugin_enabled_elsewhere_stays_out_of_a_session_that_keeps_only_web(tmp_path: Path) -> None:
+    """`pax --web --agent` loads no plugin but `web` in its sessions, also when a browser session enables another."""
+    store = SettingsStore(tmp_path / 'config.db')
+    first = _shell(store)
+    own = create_shell(
+        Agent(TestModel(call_tools=[])),
+        deps=None,
+        plugins=(),
+        usage_limits=None,
+        console=Console(file=io.StringIO()),
+        settings=None,
+        store=None,
+        builtin_plugins=[],
+        project=ProjectSettings(),
+        headless=True,
+        load_plugins=False,
+        process=first.process,
+    )
+    own.loader.kept = frozenset({'web'})
+    await first.loader.load_all()
+    await own.loader.load_all()
+    await first.loader.enable('probe')
+    assert _loaded(first) == ['probe']
+    assert _loaded(own) == [] and own.loader.enabled is False
+    for shell in (own, first):
         await shell.close('exit')

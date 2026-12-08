@@ -21,7 +21,7 @@ import time
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Literal, Self
+from typing import Literal
 
 import anyio
 from anyio.to_thread import run_sync
@@ -460,9 +460,7 @@ class _Reporting(AbstractCapability[None]):
 class AoePlugin(Plugin[AoeSettings]):
     """Report to Agent of Empires only inside its tmux sessions. Nothing happens anywhere else."""
 
-    @classmethod
-    def from_host(cls, host: PluginHost[None]) -> Self:
-        return cls(host, host.settings(AoeSettings, requires={'titles': [TITLES_FEATURE]}))
+    requires = {'titles': [TITLES_FEATURE]}
 
     def __init__(self, host: PluginHost[None], settings: AoeSettings) -> None:
         super().__init__(host, settings)
