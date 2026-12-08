@@ -118,24 +118,24 @@ def protected_paths(store: SettingsStore | None = None) -> tuple[str, ...]:
 
     The user's Pax folder (its settings database, credential files, and plugins folder) under its name and its
     name before the rename, the `store`'s settings database and plugins folder when they are elsewhere, every
-    project's `.pax/` and `.clai/` folders, and every repository's `.git/hooks/` and `.git/config`, each as written
-    and resolved.
+    project's `.pax/` and `.clai/` folders, the user's Git config files, and every repository's `.git/hooks/` and
+    Git config files, each as written and resolved.
     """
     # Both names whichever `config_dir` returns, as a folder under the other one would be used on the next start.
     folder = config_dir()
     directories = [folder.with_name(DIRECTORY_NAME), folder.with_name(LEGACY_DIRECTORY_NAME)]
     if store is not None:
         directories.append(store.plugins_dir)
-    patterns: list[str] = []
-    for directory in directories:
-        for form in _spellings(directory):
-            patterns.append(form)
+    # Git reads these too: `core.hooksPath` set in one points every repository's hooks at any folder.
+    directories += [Path.home() / '.gitconfig', folder.parent / 'git' / 'config']
+    patterns = [form for directory in directories for form in _spellings(directory)]
     if store is not None:
         # The database's `-wal`, `-shm`, and `-journal` files too.
         patterns += [f'{form}*' for form in _spellings(store.path)]
     patterns += [*(file.parent.name for file in PROJECT_FILES), '.git/hooks']
-    # `core.hooksPath` in a repository's config can point its hooks at any folder, around `.git/hooks/`.
-    patterns.append('.git/config')
+    # `core.hooksPath` in a repository's config can point its hooks at any folder, around `.git/hooks/`; a linked
+    # worktree's own config, with `extensions.worktreeConfig`, is in `.git/worktrees/<name>/`.
+    patterns += ['.git/config', '.git/config.worktree', '.git/worktrees/*/config.worktree']
     return tuple(dict.fromkeys(patterns))
 
 

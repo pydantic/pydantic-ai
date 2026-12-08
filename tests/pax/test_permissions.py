@@ -503,6 +503,7 @@ def test_settings_copy_the_harness_permission_mode() -> None:
 def config_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     """The user's Pax folder, inside the workspace so the file tools can reach it."""
     monkeypatch.setenv('XDG_CONFIG_HOME', str(tmp_path / 'xdg'))
+    monkeypatch.setenv('HOME', str(tmp_path / 'home'))
     return tmp_path / 'xdg' / 'pydantic-ai-pax'
 
 
@@ -578,6 +579,10 @@ def write(path: str) -> tuple[str, Mapping[str, object]]:
         pytest.param('sub/.clai/settings.json', id='legacy-project-folder'),
         pytest.param('.git/hooks/pre-commit', id='git-hooks'),
         pytest.param('.git/config', id='git-config'),
+        pytest.param('.git/config.worktree', id='git-worktree-config'),
+        pytest.param('.git/worktrees/wt/config.worktree', id='linked-git-worktree-config'),
+        pytest.param('home/.gitconfig', id='user-git-config'),
+        pytest.param('xdg/git/config', id='xdg-git-config'),
         pytest.param('db/config.db-wal', id='database-elsewhere'),
         pytest.param('db/plugins/mine.py', id='plugins-next-to-database-elsewhere'),
     ],

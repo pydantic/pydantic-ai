@@ -87,7 +87,7 @@ _WILDCARD_LIMIT = 64
 """A word with more wildcards, or `[`s, each read to the word's end, isn't globbed: it counts as protected."""
 
 _PATTERN_LIMIT = 64
-"""How many words of a command may hold a wildcard to be globbed, each costing a walk per glob: more count as protected."""
+"""How many words of a command may hold a wildcard to be globbed, each a walk per glob: more count as protected."""
 
 _EXPANSION_LIMIT = 4 * COMMAND_LIMIT
 """How many characters a command's words may expand to, braces and short options multiplied: more count as protected."""
@@ -109,7 +109,7 @@ class _Char(NamedTuple):
 
 
 def matches_any(locations: Sequence[str], globs: Sequence[str], *, posix: bool, pattern: bool = False) -> bool:
-    """Whether `matches` holds for one of `locations`; with `pattern`, also when more than `_PATTERN_LIMIT` hold a wildcard.
+    """Whether `matches` holds for one of `locations`; with `pattern`, also when over `_PATTERN_LIMIT` hold a wildcard.
 
     A command's words are up to its length limit in number, so those with wildcards, which cost a walk per glob, are
     bounded: past the limit the command isn't checked, and counts as protected.
@@ -363,8 +363,9 @@ async def command_locations(
     as `cat` or `grep`, run by name rather than path and without redirection, names none.
 
     `None` when the paths can't be known, which counts as protected: with a word whose braces expand to more than
-    `_BRACE_LIMIT` words, words that expand to more than `_EXPANSION_LIMIT` characters in all, a pattern that could name `.` or `..`, as `.*` can, which moves where the rest of it
-    leads, or a mention of an option that lets patterns match a leading `.`, such as `dotglob`. With
+    `_BRACE_LIMIT` words, words that expand to more than `_EXPANSION_LIMIT` characters in all, a pattern that could
+    name `.` or `..`, as `.*` can, which moves where the rest of it leads, or a mention of an option that lets
+    patterns match a leading `.`, such as `dotglob`. With
     `expand=False`, as inside a durable run, where this process's environment may differ on replay and is not the
     workspace's, nothing is expanded, and `None` too when a word would need it.
     """

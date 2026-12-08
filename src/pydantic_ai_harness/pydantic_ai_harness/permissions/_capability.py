@@ -107,7 +107,7 @@ class _Reviewed(BaseModel):
 
 
 class _ReviewedMetadata(BaseModel):
-    """What an `ApprovalReviewer` attaches to a call it approved, so `Permissions` can tell it from a person's approval."""
+    """What an `ApprovalReviewer` attaches to a call it approved, so `Permissions` tells it from a person's approval."""
 
     approval_reviewer: _Reviewed
 
@@ -124,7 +124,7 @@ class _RememberedMetadata(BaseModel):
 
 
 class RememberedApproval(NamedTuple):
-    """A call approved with `remember=True`: the same tool on the same subject runs without asking in its conversation."""
+    """A call approved with `remember=True`: the same tool on the same subject runs unasked in its conversation."""
 
     conversation_id: str | None
     """The conversation the approval holds for."""
@@ -387,7 +387,7 @@ class Permissions(AbstractCapability[AgentDepsT]):
     async def _decide(
         self, ctx: RunContext[AgentDepsT], mode: PermissionMode, *, tool_def: ToolDefinition, args: dict[str, Any]
     ) -> _Decision:
-        """Whether the rules, protected paths, or mode allow, ask about, or deny this call, before approvals and memory."""
+        """Whether the rules, protected paths or mode allow, ask about or deny this call, before approvals and memory."""
         command = shell_command(tool_def, args)
         rules = [rule for rule in self.rules if await matches_tool_selector(rule.tools, ctx, tool_def)]
         posix = ctx.workspace.platform != 'windows'
@@ -577,7 +577,7 @@ def marks_reviewer_approvals(ctx: RunContext[Any]) -> bool:
 
 
 def reviewed_approval_metadata() -> dict[str, Any]:
-    """The metadata an `ApprovalReviewer` attaches to a call it approves, so `Permissions` won't take it for a person's."""
+    """The metadata an `ApprovalReviewer` attaches to a call it approves, so `Permissions` won't take it for a person."""
     return _ReviewedMetadata(approval_reviewer=_Reviewed(approved=True)).model_dump()
 
 
