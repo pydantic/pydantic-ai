@@ -808,6 +808,61 @@ class TestInputGuardrailRedaction:
         assert 'also the secret' not in sent[0]
         assert steering.content == '[redacted]'
 
+    async def test_a_copied_delegated_task_is_screened_as_sent_and_its_stored_original_redacted(self):
+        """A task copied by saving and loading the history is found by `record_id`, like a user prompt's copy."""
+        sent: list[str] = []
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            sent.append(str(messages))
+            return ModelResponse(parts=[TextPart(content='ok')])
+
+        class RoundTrip(AbstractCapability[None]):
+            async def before_model_request(
+                self, ctx: RunContext[None], request_context: ModelRequestContext
+            ) -> ModelRequestContext:
+                request_context.messages = ModelMessagesTypeAdapter.validate_json(
+                    ModelMessagesTypeAdapter.dump_json(request_context.messages)
+                )
+                return request_context
+
+        guard = InputGuardrail(
+            guard=lambda prompt: (
+                GuardrailResult.replace('[redacted]') if 'secret' in prompt else GuardrailResult.allow()
+            )
+        )
+        agent = Agent(FunctionModel(respond), capabilities=[RoundTrip(), guard])
+        task = ParentMessagePart(content='the secret task', source=ModelSource('agent that delegated your task to you'))
+
+        await agent.run(None, message_history=[ModelRequest(parts=[task])])
+
+        assert 'secret' not in sent[0]
+        assert task.content == '[redacted]'
+
+    async def test_a_resume_with_a_user_message_and_a_steering_message_screens_both_once(self):
+        """The user's message fills `ctx.prompt`, and the delegating agent's message in the same request is screened too."""
+        seen_prompts: list[str] = []
+
+        def guard(prompt: str) -> GuardrailResult:
+            seen_prompts.append(prompt)
+            return GuardrailResult.replace('[redacted]') if 'secret' in prompt else GuardrailResult.allow()
+
+        _, model = _recording_model()
+        agent = Agent(model, capabilities=[InputGuardrail(guard=guard)])
+        steering = ParentMessagePart(
+            content='the secret steering', source=ModelSource('agent that delegated your task to you')
+        )
+        user = UserPromptPart('the user message')
+        history: list[ModelMessage] = [
+            ModelRequest(parts=[ParentMessagePart(content='the task', source=steering.source)]),
+            ModelResponse(parts=[TextPart('working')]),
+            ModelRequest(parts=[user, steering]),
+        ]
+
+        await agent.run(None, message_history=history)
+
+        assert sorted(seen_prompts) == ['the secret steering', 'the user message']
+        assert (user.content, steering.content) == ('the user message', '[redacted]')
+
     async def test_replace_on_a_prompt_of_several_parts_is_a_usage_error(self):
         """One replacement cannot be split back over the parts the guard saw as one text."""
         seen, model = _recording_model()
@@ -1865,17 +1920,6 @@ class TestFindPromptPart:
         (part,), original = _find_prompt_part(run_ctx, request)
         assert part is copied
         assert original is prompt
-
-    def test_a_copied_delegated_task_is_found_with_its_history_original(self):
-        """A sub-agent's task is held as a `ParentMessagePart`, so its copy is found like a user prompt's."""
-        task = ParentMessagePart(content='the task', source=ModelSource('agent that delegated your task to you'))
-        copied = dataclasses.replace(task)
-        history: list[ModelMessage] = [ModelRequest(parts=[task])]
-        request: list[ModelMessage] = [ModelRequest(parts=[copied])]
-        run_ctx, _ = _build_ctx_and_req(prompt=None, messages=history)
-        (part,), original = _find_prompt_part(run_ctx, request)
-        assert part is copied
-        assert original is task
 
     def test_a_copied_prompt_is_found_before_a_part_appended_after_it(self):
         prompt = UserPromptPart(content='the prompt')

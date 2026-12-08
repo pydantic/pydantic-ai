@@ -234,6 +234,12 @@ def _delegated_messages(messages: Sequence[ModelMessage]) -> list[_PromptPart]:
     return [part for message in messages for part in message.parts if isinstance(part, delegated)]
 
 
+def _delegated_in_latest_request(messages: Sequence[ModelMessage]) -> list[_PromptPart]:
+    """The messages a delegating agent sent that are in the history's last request, in order."""
+    delegated = _parent_message_type()
+    return [part for part in messages[-1].parts if isinstance(part, delegated)] if messages else []
+
+
 def _sent_copies(messages: Sequence[ModelMessage], held: Sequence[_PromptPart]) -> list[_PromptPart]:
     """What this request sends for each part of `held`: its copies in `messages`, found by `record_id`, else the part itself.
 
@@ -479,6 +485,18 @@ class InputGuardrail(AbstractCapability[AgentDepsT]):
             return None
         return _require_prompt_text(verdict.replacement, position)
 
+    async def _screen_delegated(
+        self, ctx: RunContext[Any], messages: Sequence[ModelMessage], held: Sequence[_PromptPart]
+    ) -> None:
+        """Screen each of `held`, as `messages` sends it, on its own, and redact the history part it was made from too."""
+        history = {getattr(part, 'record_id', ''): part for part in held}
+        for part in _sent_copies(messages, held):
+            # A copy sent to the model is screened as sent, and the part in the history it was made from is redacted too.
+            original = history.get(getattr(part, 'record_id', ''))
+            await self._run_guard(
+                ctx, [part], None if original is part else original, _prompt_text(part.content), prompt_parts=1
+            )
+
     async def wrap_model_request(
         self,
         ctx: RunContext[AgentDepsT],
@@ -504,17 +522,11 @@ class InputGuardrail(AbstractCapability[AgentDepsT]):
             return await handler(request_context)
         if _all_delegated(parts):
             # Messages a delegating agent sent: each is screened, and redacted, on its own.
-            held = {
-                getattr(part, 'record_id', ''): part
-                for part in _latest_prompt_parts(ctx.messages, skip_harness_data=ctx.prompt is None)
-            }
-            for part in parts:
-                # A copy sent to the model is screened as sent, and the part in the history it was made from is redacted too.
-                original = held.get(getattr(part, 'record_id', ''))
-                await self._run_guard(
-                    ctx, [part], None if original is part else original, _prompt_text(part.content), prompt_parts=1
-                )
+            await self._screen_delegated(ctx, request_context.messages, parts)
             return await handler(request_context)
+        if ctx.prompt is not None:
+            # A user prompt doesn't leave out the delegating agent's messages that enter the same request.
+            await self._screen_delegated(ctx, request_context.messages, _delegated_in_latest_request(ctx.messages))
         prompt = _prompt_text(content)
         if not self.parallel:
             await self._run_guard(ctx, parts, original, prompt, prompt_parts=prompt_parts)
