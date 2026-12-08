@@ -65,7 +65,15 @@ from pydantic_ai_pax.plugins import (
     bare_screen,
     collect,
 )
-from pydantic_ai_pax.plugins.compatibility import AGENT_OWNER, INCLUDED, agent_skip_notice, binds, included_by
+from pydantic_ai_pax.plugins.compatibility import (
+    AGENT_OWNER,
+    INCLUDED,
+    agent_skip_notice,
+    binds,
+    filter_yielded,
+    included_by,
+    yielded_to,
+)
 from pydantic_ai_pax.plugins.describe import describe
 from pydantic_ai_pax.plugins.factories import build, scope, settings_capability
 from pydantic_ai_pax.plugins.git import ADD_USAGE, CHECKOUTS_DIR, checkout_dir, install_git_plugin
@@ -206,6 +214,7 @@ class SessionPlugins(Generic[DepsT]):
         composer: ComposerAnswerer | None = None,
         append_to_draft: Callable[[str], bool] | None = None,
         agent_includes: frozenset[str] = frozenset(),
+        agent_yields: frozenset[str] = frozenset(),
     ) -> None:
         """Join `process`, the plugins every live session of this Pax shares.
 
@@ -264,6 +273,7 @@ class SessionPlugins(Generic[DepsT]):
         self._retired: list[tuple[str, LoadedPlugin[DepsT], SessionEndReason]] | None = None
         self.enabled = enabled
         self._agent_includes = agent_includes
+        self._agent_yields = agent_yields
         self.kept: frozenset[str] = frozenset()
         """Plugins still listed with `enabled=False`, and never taken from an unapproved project declaration."""
         self._base = PluginHost[None](
@@ -301,6 +311,7 @@ class SessionPlugins(Generic[DepsT]):
             changed=lambda: self._process.live.changed(self.live_session),
             inputs=inputs,
             forks=forks,
+            consoles=lambda: (session.live_session.host.console for session in self._process.sessions),
         )
         """This session as `host.live` lists it to process-scoped plugins; it joins the process as it loads."""
 
@@ -418,13 +429,20 @@ class SessionPlugins(Generic[DepsT]):
             self._guards[name] = PluginGuard[DepsT](built, plugin=name)
         return self._guards[name]
 
-    def _active_capabilities(self) -> list[tuple[str, AgentCapability[DepsT]]]:
+    def _raw_active_capabilities(self) -> list[tuple[str, AgentCapability[DepsT]]]:
         return [
             (name, capability)
             for name, host in self._loaded.items()
             for capability in host.capabilities
             if not any(capability is suspended for suspended in self._suspended.get(name, ()))
         ]
+
+    def _active_capabilities(self) -> list[tuple[str, AgentCapability[DepsT]]]:
+        return filter_yielded(self._raw_active_capabilities(), self._factory, agent_yields=self._agent_yields)
+
+    def _factory(self, name: str) -> str | None:
+        entry = self._entries.get(name)
+        return None if entry is None else entry.declaration.factory
 
     def suspend(self, error: CapabilitySetupError) -> str:
         """Leave the failed capability out of later runs until its plugin loads again; return the notice."""
@@ -611,7 +629,7 @@ class SessionPlugins(Generic[DepsT]):
             name=entry.name,
             console=self._console,
             settings=declaration.settings,
-            full_screen=self._full_screen,
+            full_screen=(lambda: here().full_screen()) if process else self._full_screen,
             conversation=self._conversation,
             settings_database=self._process.store.path,
             session_id=(lambda: here().session_id) if process else self._session_id,
@@ -1030,7 +1048,16 @@ class SessionPlugins(Generic[DepsT]):
 
     def listing(self) -> list[PluginInfo]:
         """Every plugin as `/plugins` shows it, for `host.plugins`; see `PluginCatalog`."""
-        return [_info(entry) for entry in self.entries()]
+        active = self._raw_active_capabilities()
+        return [
+            _info(
+                entry,
+                yielded_to=yielded_to(
+                    entry.declaration.factory, active, self._factory, agent_yields=self._agent_yields
+                ),
+            )
+            for entry in self.entries()
+        ]
 
     async def save_settings(self, name: str, settings: BaseModel) -> None:
         """Save a loaded plugin's settings through its host, then load it again if they changed, as `configure` does."""
@@ -1285,7 +1312,7 @@ def _has_render_task(plugin: Plugin[BaseModel, DepsT]) -> bool:
     return type(plugin).render_task is not Plugin.render_task
 
 
-def _info(entry: PluginEntry[DepsT]) -> PluginInfo:
+def _info(entry: PluginEntry[DepsT], *, yielded_to: str | None = None) -> PluginInfo:
     """A `/plugins` row for `host.plugins`, with the settings model and saved settings of a loaded plugin."""
     loaded = entry.loaded
     model = loaded.plugin.settings_type if loaded is not None else NoSettings
@@ -1297,6 +1324,7 @@ def _info(entry: PluginEntry[DepsT]) -> PluginInfo:
         source=entry.declaration.factory if entry.path is None else str(entry.path),
         status=entry.status,
         included_in=entry.included_in,
+        yielded_to=yielded_to,
         error=entry.error,
         notice=entry.ignored,
         provides=loaded.summary() if loaded is not None else '',
