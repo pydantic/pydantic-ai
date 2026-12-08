@@ -10,6 +10,7 @@ from collections import deque
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
+from itertools import takewhile
 from typing import (
     TYPE_CHECKING,
     Generic,
@@ -53,6 +54,7 @@ from pydantic_ai.messages import (
     ModelResponse,
     ModelResponsePart,
     RetryPromptPart,  # pyright: ignore[reportDeprecated]  # TODO(v3): remove RetryPromptPart
+    SystemPromptPart,
     TextContent,
     ToolCallPart,
     ToolReturnPart,
@@ -72,6 +74,7 @@ from pydantic_ai_harness.compaction._receipts import (
     record_receipt,
     reset_receipt_scope,
 )
+from pydantic_ai_harness.compaction._summary import is_legacy_summary
 from pydantic_ai_harness.file_system import READ_FILE_KIND
 
 if TYPE_CHECKING:
@@ -936,6 +939,96 @@ def find_first_user_message(messages: list[ModelMessage]) -> ModelRequest | None
         if starts_user_turn(message):
             return message
     return None
+
+
+def keep_standing_system_prompt(
+    original: Sequence[ModelMessage], kept_tail: Sequence[ModelMessage], compacted: list[ModelMessage]
+) -> list[ModelMessage]:
+    """Keep the system prompt *original* opens with ahead of *compacted*, if the compaction dropped it.
+
+    The agent's system prompt goes in the run's first request, and a run doesn't add it again to a history that isn't
+    empty. When that request holds no user prompt, as in a run started without one, or it isn't kept, a compaction
+    that drops it would send every later request without the operator's instructions.
+
+    The parts *compacted* lacks go first in its first request when that request is the compaction's own, where an
+    appended prompt's earlier statement is swapped for its latest, or in a request of their own ahead of it when it's
+    one of *kept_tail*, which are kept as they were.
+    """
+    present = _part_ids(compacted)
+    missing = [
+        part for part in _standing_system_prompts(original, present, _part_ids(kept_tail)) if id(part) not in present
+    ]
+    if not missing:
+        return compacted
+    first = compacted[0] if compacted else None
+    if isinstance(first, ModelRequest) and not any(first is message for message in kept_tail):
+        parts = _with_latest_statements(first.parts, missing, present)
+        missing = [part for part in missing if id(part) not in present]
+        return [replace(first, parts=[*missing, *parts]), *compacted[1:]]
+    return [ModelRequest(parts=missing), *compacted]
+
+
+def _with_latest_statements(
+    parts: Sequence[ModelRequestPart], restored: Sequence[SystemPromptPart], present: set[int]
+) -> list[ModelRequestPart]:
+    """*parts* with each appended prompt's first statement swapped for its *restored* latest, and later ones dropped."""
+    latest = {part.context_id: part for part in restored if part.context_id is not None}
+    out: list[ModelRequestPart] = []
+    for part in parts:
+        context_id = part.context_id if isinstance(part, SystemPromptPart) else None
+        if context_id not in latest:
+            out.append(part)
+        elif id(statement := latest[context_id]) not in present:
+            present.add(id(statement))
+            out.append(statement)
+    return out
+
+
+def _part_ids(messages: Sequence[ModelMessage]) -> set[int]:
+    return {id(part) for message in messages if isinstance(message, ModelRequest) for part in message.parts}
+
+
+def _standing_system_prompts(
+    messages: Sequence[ModelMessage], present: set[int], kept: set[int]
+) -> list[SystemPromptPart]:
+    """The system prompt a history opens with, before its first response or other request part, as it stands now.
+
+    A prompt for one request only, or a summary an earlier release stored as a system prompt, isn't standing. A
+    dynamic prompt appended to as it changes (with a `context_id`) is its latest statement, so a compaction doesn't
+    send superseded or withdrawn text again; an empty one sends nothing but keeps its function running. One whose
+    latest statement is *kept* as it was without its opening is an empty statement, to open it again once that's
+    dropped.
+    """
+    requests = takewhile(lambda message: isinstance(message, ModelRequest), messages)
+    opening = takewhile(
+        lambda part: isinstance(part, SystemPromptPart) or is_pinned(part) or is_receipt_part(part),
+        (part for message in requests if isinstance(message, ModelRequest) for part in message.parts),
+    )
+    latest = {
+        part.context_id: part
+        for message in messages
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, SystemPromptPart) and part.context_id is not None and part.scope != 'request'
+    }
+    standing = (standing for part in opening if (standing := _as_standing(part, latest, present, kept)) is not None)
+    return list({part.context_id or id(part): part for part in standing}.values())
+
+
+def _as_standing(
+    part: ModelRequestPart, latest: Mapping[str, SystemPromptPart], present: set[int], kept: set[int]
+) -> SystemPromptPart | None:
+    """*part* as the standing system prompt has it now, given each appended prompt's `latest` statement."""
+    if not isinstance(part, SystemPromptPart) or part.scope == 'request':
+        return None
+    if part.context_id is None:
+        if part.dynamic_ref is None and is_legacy_summary(part):
+            return None
+        return part
+    current = latest[part.context_id]
+    if id(current) in kept and id(part) not in present:
+        return replace(current, content='')
+    return current
 
 
 def prepend_first_user_message(

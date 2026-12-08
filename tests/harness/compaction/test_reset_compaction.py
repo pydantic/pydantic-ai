@@ -870,7 +870,8 @@ class TestResetCompaction:
             ]
         )
 
-    async def test_a_history_without_a_user_prompt_keeps_only_the_notice_and_the_tail(self) -> None:
+    async def test_a_history_without_a_user_prompt_keeps_its_system_prompt_the_notice_and_the_tail(self) -> None:
+        """A run started without a prompt sends its system prompt alone, and a reset mustn't drop it."""
         history: list[ModelMessage] = [
             ModelRequest(parts=[SystemPromptPart('Be brief.')]),
             _call('Paris', 'c1'),
@@ -882,7 +883,7 @@ class TestResetCompaction:
             ResetCompaction(WorkLog[None](InMemoryWorkLogStore()), keep_messages=1), history, model=Script().model()
         )
 
-        assert _shape(compacted) == ['request: notice #1', "response: text 'Paris is sunny.'"]
+        assert _shape(compacted) == ["request: system 'Be brief.', notice #1", "response: text 'Paris is sunny.'"]
         [(_, text)] = _notices(compacted)
         assert text.endswith('read a file again before you edit it.')
 

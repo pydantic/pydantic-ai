@@ -11,7 +11,7 @@ from collections.abc import AsyncIterable, Callable, Mapping, Sequence
 from dataclasses import KW_ONLY, dataclass, field, replace
 from datetime import UTC, datetime
 from string import Formatter
-from typing import TYPE_CHECKING, Any, ClassVar, Generic, Literal, TypeAlias, TypeGuard, cast
+from typing import TYPE_CHECKING, Any, ClassVar, Generic, Literal, TypeAlias, cast
 
 # `EventStreamHandler` holds the forward reference `'AsyncIterable[_messages.AgentStreamEvent]'`, which the
 # `AgentSpec` schema resolves against this module's globals.
@@ -59,7 +59,6 @@ from pydantic_ai_harness._inherited_settings import (
     inherited_settings_adapter,
 )
 from pydantic_ai_harness._message_text import capability_part_text, tool_return_text, user_prompt_text, with_text
-from pydantic_ai_harness._provenance import harness_origin
 from pydantic_ai_harness._usage import reserved_usage_limits
 from pydantic_ai_harness._warn import (
     HarnessDeprecationWarning,
@@ -99,7 +98,9 @@ from pydantic_ai_harness.compaction._shared import (
     validate_token_trigger,
 )
 from pydantic_ai_harness.compaction._summary import (
+    SUMMARY_PREFIX,
     WrittenSummary,
+    is_legacy_summary,
     is_summary_part,
     summary_request,
     without_summaries,
@@ -147,12 +148,6 @@ preamble, no markdown fences.
 _DEFAULT_INSTRUCTIONS = (
     'You are a context summarization assistant. Extract the most important information from conversations.'
 )
-
-SUMMARY_PREFIX = 'Summary of previous conversation:\n\n'
-"""The text opening the summary `SystemPromptPart` that earlier releases wrote.
-
-Summaries are now a `CompactionPart`; this only recognizes ones in histories saved before that.
-"""
 
 # Anchored-incremental update instruction (opencode mechanism): the previous summary is fed
 # back as an anchor to update in place rather than a summary to re-summarize, which avoids
@@ -488,20 +483,6 @@ def _kept_first_user_message(message: ModelRequest, system_parts: list[SystemPro
         and not (is_legacy_summary(part) or (isinstance(part, SystemPromptPart) and part.content in carried))
     ]
     return message if len(kept) == len(message.parts) else replace(message, parts=kept)
-
-
-def is_legacy_summary(part: ModelRequestPart | ModelResponsePart) -> TypeGuard[SystemPromptPart]:
-    """Whether *part* is a summary written by a release that stored it as a system prompt.
-
-    Recognized by its text, since those releases set no metadata on it, so a user system prompt that opens with the
-    same sentence counts too. A system prompt a harness capability marked with its `origin`, such as a lasting
-    `SystemReminders` reminder, is that capability's and never a summary.
-    """
-    return (
-        isinstance(part, SystemPromptPart)
-        and part.content.startswith(SUMMARY_PREFIX)
-        and harness_origin(part.metadata) is None
-    )
 
 
 def extract_previous_summary(messages: list[ModelMessage]) -> str | None:
