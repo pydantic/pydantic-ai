@@ -13,6 +13,7 @@ from dataclasses import dataclass, replace
 from itertools import takewhile
 from typing import (
     TYPE_CHECKING,
+    Any,
     Generic,
     Literal,
     NamedTuple,
@@ -20,6 +21,7 @@ from typing import (
     Self,
     TypeAlias,
     TypeGuard,
+    cast,
     runtime_checkable,
 )
 
@@ -64,6 +66,7 @@ from pydantic_ai.messages import (
 from pydantic_ai.models import AbstractModel, Model
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai_harness._provenance import harness_origin
+from pydantic_ai_harness._typeguards import is_object_dict
 from pydantic_ai_harness.compaction._context_window import DEFAULT_CONTEXT_WINDOW, resolve_context_window
 from pydantic_ai_harness.compaction._pinning import is_pinned
 from pydantic_ai_harness.compaction._receipts import (
@@ -1203,13 +1206,32 @@ def cleared_return(part: ToolReturnPart, placeholder: str) -> ToolReturnPart | N
     if metadata is None:
         metadata = {CLEARED_TOOL_RESULT_METADATA: True}
     elif is_str_dict(metadata):
-        metadata = {**metadata, CLEARED_TOOL_RESULT_METADATA: True}
+        metadata = {**_with_cleared_nested_returns(metadata, placeholder), CLEARED_TOOL_RESULT_METADATA: True}
     elif not is_plain:
         # `is_cleared_return` only falls back to the content for plain parts, so a cleared typed part
         # without the mark would go unrecognized, and `ClearToolResults` would count from the start of
         # history again on every request.
         return None
     return replace(part, content=placeholder, metadata=metadata)
+
+
+def _with_cleared_nested_returns(metadata: dict[str, Any], placeholder: str) -> dict[str, Any]:
+    """*metadata* with the nested returns a carrier keeps under `tool_returns`, like Code Mode's `run_code`, cleared too.
+
+    The model never sees them, but they hold every nested call's full result, so a cleared carrier would keep
+    them in history. Each is a `ToolReturnPart` in memory, or a dict after a JSON round trip.
+    """
+    returns = metadata.get('tool_returns')
+    if not is_object_dict(returns):
+        return metadata
+    return {**metadata, 'tool_returns': {key: _cleared_nested(nested, placeholder) for key, nested in returns.items()}}
+
+
+def _cleared_nested(nested: object, placeholder: str) -> object:
+    if isinstance(nested, ToolReturnPart):
+        part = cast(ToolReturnPart[Any], nested)
+        return cleared_return(part, placeholder) or part
+    return {**nested, 'content': placeholder} if is_str_dict(nested) else nested
 
 
 def has_cleared_mark(part: ToolReturnPart) -> bool:
@@ -1257,8 +1279,9 @@ def _clear_once(part: ToolReturnPart, placeholder: str | Callable[[ToolReturnPar
     metadata: object = {} if part.metadata is None else part.metadata
     if not is_str_dict(metadata) or has_cleared_mark(part) or not _has_clearable_type(part):
         return None
+    content = placeholder(part)
     marks = {CLEARED_TOOL_RESULT_METADATA: True, PLACEHOLDER_FUNCTION_METADATA: True}
-    return replace(part, content=placeholder(part), metadata={**metadata, **marks})
+    return replace(part, content=content, metadata={**_with_cleared_nested_returns(metadata, content), **marks})
 
 
 def rebuild_with_cleared(
