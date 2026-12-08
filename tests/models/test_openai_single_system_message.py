@@ -711,18 +711,15 @@ async def test_a_compaction_item_does_not_keep_the_current_instructions_out(
     new_instructions = 'End every answer with the code word YAK.'
     async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler)) as client:
         model = flagged_compatible_responses(OpenAIModelProfile())(client)
+        compaction = CompactionPart(
+            id='cmp_1', provider_name=model.system, provider_details={'encrypted_content': 'encrypted'}
+        )
+        compacted = ModelResponse(parts=[compaction], provider_name=model.system)
         history: list[ModelMessage] = [
             ModelRequest(parts=[UserPromptPart('Earlier question')], instructions=INSTRUCTIONS),
-            ModelResponse(
-                parts=[
-                    CompactionPart(
-                        id='cmp_1', provider_name=model.system, provider_details={'encrypted_content': 'encrypted'}
-                    )
-                ],
-                provider_name=model.system,
-            ),
+            compacted,
         ]
-        assert model.accepts_stateless_artifacts(history[1], history[1].parts[0])
+        assert model.accepts_stateless_artifacts(compacted, compaction)
         agent = Agent(model, instructions=new_instructions, model_settings=settings)
         await agent.run('What color is the sky?', message_history=history)
 
