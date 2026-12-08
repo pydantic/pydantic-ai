@@ -2,7 +2,9 @@
 
 A limit that fires on one execution but not on its replay would make them diverge, so it's turned off only in
 durable code the engine replays. Engines that run container code once, such as Prefect and Render Workflows, keep it.
-Each fake engine copies one built-in engine's field; the engines' own test modules pin the real values.
+Each fake engine copies one built-in engine's field. The engines' own test modules pin the real values, for
+example `tests/durable_exec/test_prefect.py` (`False`) and `tests/durable_exec/test_dbos.py` (`True`), and
+`tests/durable_exec/test_durable_exec_compat.py` pins the default (`True`).
 """
 
 from __future__ import annotations
@@ -54,6 +56,7 @@ async def test_elapsed_time_limit_applies_only_where_durable_code_is_not_replaye
     agent = Agent[object, str](
         FunctionModel(_model),
         name='replayed_time_limit',
+        deps_type=type(None),
         capabilities=[
             CodeMode[object](resource_limits={'max_duration_seconds': 1e-6}),
             _durability(engine, replays=replays),

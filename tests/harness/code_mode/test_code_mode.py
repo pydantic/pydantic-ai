@@ -1201,7 +1201,7 @@ class TestCodeMode:
     async def test_durable_execution_disables_elapsed_time_limits_but_keeps_memory_limit(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Durable engines replay `run_code`, so its elapsed timer cannot decide workflow control flow."""
+        """Engines that replay `run_code` drop its elapsed timer, so it cannot decide workflow control flow."""
 
         def in_durable_execution(ctx: object) -> bool:
             return True
