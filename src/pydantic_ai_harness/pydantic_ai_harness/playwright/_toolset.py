@@ -2533,6 +2533,8 @@ class PlaywrightBrowserToolset(FunctionToolset[AgentDepsT]):
                 await page.locator(selector).press_sequentially(text, timeout=deadlines.action)
             else:
                 await page.fill(selector, text, timeout=deadlines.action)
+            if (blocked := await self._enforce_before_read(page, 'type_text', deadlines.navigation)) is not None:
+                return blocked
             return self._truncate_output(f"Typed into '{selector}'.\n\n{await self._page_text(page, deadlines.action)}")
 
         return await self._in_operation('type_text', timeout_ms, _type_text)
@@ -2616,6 +2618,8 @@ class PlaywrightBrowserToolset(FunctionToolset[AgentDepsT]):
 
         async def _hover(page: _Page, deadlines: _Deadlines) -> str:
             await page.hover(selector, timeout=deadlines.action)
+            if (blocked := await self._enforce_before_read(page, 'hover', deadlines.navigation)) is not None:
+                return blocked
             return self._truncate_output(f"Hovered '{selector}'.\n\n{await self._page_text(page, deadlines.action)}")
 
         return await self._in_operation('hover', timeout_ms, _hover)
@@ -2729,14 +2733,15 @@ class PlaywrightBrowserToolset(FunctionToolset[AgentDepsT]):
                 # hold the operation lock for the rest of the run.
                 await self._await_with_timeout(page.mouse.move(x, y), deadlines.action)
                 await self._await_with_timeout(page.mouse.wheel(*delta), deadlines.action)
+                done = f'Scrolled {direction}.'
             else:
                 # `evaluate` has no `timeout` parameter and hangs if the page's
                 # main thread is blocked, so it is bounded externally.
                 reported = await self._await_with_timeout(page.evaluate(_scroll_script(move)), deadlines.action)
-                return self._truncate_output(
-                    f'Scrolled {direction}. {_scroll_position(reported)}\n\n{await self._page_text(page, deadlines.action)}'
-                )
-            return self._truncate_output(f'Scrolled {direction}.\n\n{await self._page_text(page, deadlines.action)}')
+                done = f'Scrolled {direction}. {_scroll_position(reported)}'
+            if (blocked := await self._enforce_before_read(page, 'scroll', deadlines.navigation)) is not None:
+                return blocked
+            return self._truncate_output(f'{done}\n\n{await self._page_text(page, deadlines.action)}')
 
         return await self._in_operation('scroll', timeout_ms, _scroll)
 
@@ -2879,6 +2884,8 @@ class PlaywrightBrowserToolset(FunctionToolset[AgentDepsT]):
         async def _wait_for(page: _Page, deadlines: _Deadlines) -> str:
             await self._wait_in_any_frame(page, query, deadlines.action, gone=gone)
             settled = 'Gone' if gone else 'Found'
+            if (blocked := await self._enforce_before_read(page, 'wait_for', deadlines.navigation)) is not None:
+                return blocked
             return self._truncate_output(f"{settled} '{label}'.\n\n{await self._page_text(page, deadlines.action)}")
 
         return await self._in_operation('wait_for', timeout_ms, _wait_for)

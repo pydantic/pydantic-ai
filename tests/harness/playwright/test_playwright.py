@@ -20,6 +20,7 @@ import sys
 from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
+from functools import partial
 from typing import Literal, Protocol, get_args
 from unittest.mock import Mock
 
@@ -6143,6 +6144,18 @@ class TestBrowserWideRequestCheck:
         read = {'get_text': toolset.get_text, 'snapshot': toolset.snapshot, 'screenshot': toolset.screenshot}[tool]
 
         assert str(await read()).startswith(f'Error: {tool} reached a')
+
+    @pytest.mark.parametrize('tool', ['wait_for', 'type_text', 'hover', 'scroll'])
+    async def test_tools_that_act_then_read_refuse_a_page_the_policy_refuses(self, tool: str) -> None:
+        toolset = _toolset(_FakePage(url='http://127.0.0.1/'))
+        act = {
+            'wait_for': partial(toolset.wait_for, selector='#a'),
+            'type_text': partial(toolset.type_text, '#a', 'x'),
+            'hover': partial(toolset.hover, '#a'),
+            'scroll': partial(toolset.scroll, 'down'),
+        }[tool]
+
+        assert str(await act()).startswith(f'Error: {tool} reached a')
 
     async def test_read_tools_leave_the_page_alone_with_nothing_to_enforce(self) -> None:
         page = _FakePage(url='http://127.0.0.1/')
