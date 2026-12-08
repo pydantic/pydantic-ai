@@ -100,6 +100,8 @@ export interface Questions {
   asker: string | null
   /** Set when the question asks to approve a held tool call: answer it with one of its labels, or a reason to deny. */
   approval: ApprovalInfo | null
+  /** Set on every approval the server asks for (a held tool call or a plan), which only the user answers. */
+  needs_user_approval: boolean
 }
 
 export interface SessionInfo {
