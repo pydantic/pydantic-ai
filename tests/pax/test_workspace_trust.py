@@ -402,19 +402,23 @@ def test_the_callers_occurrence_of_an_agent_workspace_wins_where_the_caller_put_
     assert isinstance(lowered, LocalWorkspace) and lowered.read_only and lowered.authority == 'none'
 
 
-def test_a_wrapper_around_the_workspace_is_not_an_earlier_one(tmp_path: Path) -> None:
-    """A wrapper resolves to the workspace it holds, so the lowered copy doesn't stand aside for it.
+def test_a_wrapper_around_the_workspace_is_lowered_in_place(tmp_path: Path) -> None:
+    """An enclosing wrapper, such as a sandbox's, is kept around the lowered workspace, and doesn't count as earlier.
 
     Not a VCR test: pure decision logic, with no model request.
     """
     launch = tmp_path / 'launch'
     launch.mkdir()
+    other = LocalWorkspace(tmp_path, read_only=True, id='other')
+    wrapper = WrapperCapability[None](CombinedCapability([LocalWorkspace(launch), other]))
 
-    [(_, lowered)] = lowered_folder_workspaces(
-        [WrapperCapability[None](CombinedCapability([LocalWorkspace(launch)]))], launch, 'none', lambda capability: True
-    )
+    [(target, lowered)] = lowered_folder_workspaces([wrapper], launch, 'none', lambda capability: True)
 
-    assert isinstance(lowered, LocalWorkspace) and lowered.authority == 'none'
+    assert target is wrapper
+    assert isinstance(lowered, WrapperCapability) and isinstance(lowered.wrapped, CombinedCapability)
+    first, second = lowered.wrapped.capabilities
+    assert isinstance(first, LocalWorkspace) and first.authority == 'none'
+    assert second is other
 
 
 async def test_a_caller_workspace_passed_twice_is_lowered_everywhere(tmp_path: Path) -> None:

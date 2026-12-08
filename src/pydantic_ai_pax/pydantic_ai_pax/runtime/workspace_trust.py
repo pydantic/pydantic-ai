@@ -172,43 +172,49 @@ def lowered_folder_workspaces(
     agent = _local_workspaces(capabilities)
     found = [*agent, *_local_workspaces(run)]
     winners = {original.id: i for i, (original, _) in enumerate(found) if original.id is not None}
+    lowered: dict[int, AbstractCapability[DepsT]] = {}
+    targets: dict[int, tuple[AbstractCapability[DepsT], bool]] = {}
+    for i, (original, workspace) in enumerate(found):
+        if (original.id is None or winners[original.id] == i) and _is_pax_pick(workspace, launch_directory):
+            grants = _grants_outside(workspace.path_authority, launch_directory, Path(workspace.working_dir))
+            copy = replace(workspace, authority=authority, path_authority=grants)
+            lowered[id(original)] = _rebuilt(original, workspace, copy)
+            # The caller's are replaced where they are in the run; an agent's is added to it, with what encloses it.
+            target = _enclosing(original, registered) if i < len(agent) else original
+            targets.setdefault(id(target), (target, i < len(agent)))
     return [
-        (
-            original,
-            _lowered_copy(
-                original,
-                workspace,
-                registered if i < len(agent) else (),
-                authority,
-                launch_directory,
-                supplies_workspace,
-            ),
-        )
-        for i, (original, workspace) in enumerate(found)
-        if (original.id is None or winners[original.id] == i) and _is_pax_pick(workspace, launch_directory)
+        (target, _guarded(target, lowered, registered, supplies_workspace) if of_agent else lowered[id(target)])
+        for target, of_agent in targets.values()
     ]
 
 
-def _lowered_copy(
-    original: AbstractCapability[DepsT],
-    workspace: LocalWorkspace[DepsT],
+def _enclosing(
+    original: AbstractCapability[DepsT], registered: Sequence[AbstractCapability[DepsT]]
+) -> AbstractCapability[DepsT]:
+    """The outermost capability the agent registers whose subtree holds `original`, else `original` itself.
+
+    Lowering it in place keeps what an enclosing wrapper adds, such as a sandbox's network rules.
+    """
+    return next(
+        (capability for capability in registered if any(inner is original for inner in _registered([capability]))),
+        original,
+    )
+
+
+def _guarded(
+    target: AbstractCapability[DepsT],
+    lowered: Mapping[int, AbstractCapability[DepsT]],
     registered: Sequence[AbstractCapability[DepsT]],
-    authority: Authority,
-    launch_directory: Path,
     supplies_workspace: Callable[[AbstractCapability[DepsT]], bool],
 ) -> AbstractCapability[DepsT]:
-    """`original` with `workspace` at `authority`, giving way to a workspace the agent lists before it."""
-    before = next((registered[:i] for i, capability in enumerate(registered) if capability is original), ())
-    # A wrapper around `original` resolves to it, so it is no earlier workspace; its other children are listed alone.
+    """`target` with its lowered workspaces in place, giving way to a workspace the agent lists before it."""
+    copy = target.visit_and_replace(lambda capability: lowered.get(id(capability), capability)) or target
+    before = next((registered[:i] for i, capability in enumerate(registered) if capability is target), ())
     earlier = tuple(
         capability
         for capability in before
-        if supplies_workspace(capability)
-        and (original.id is None or capability.id != original.id)
-        and not any(inner is original for inner in _registered([capability]))
+        if supplies_workspace(capability) and (target.id is None or capability.id != target.id)
     )
-    grants = _grants_outside(workspace.path_authority, launch_directory, Path(workspace.working_dir))
-    copy = _rebuilt(original, workspace, replace(workspace, authority=authority, path_authority=grants))
     return _YieldsToEarlier[DepsT](copy, earlier=earlier) if earlier else copy
 
 
