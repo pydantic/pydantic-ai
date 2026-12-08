@@ -35,6 +35,7 @@ from pydantic_ai_pax.runtime.plan_mode import (
 from pydantic_ai_pax.ui.menus.menu_worker import run_worker
 from pydantic_ai_pax.ui.menus.question_menu import QuestionMenu
 from pydantic_ai_pax.ui.prompt.question_input import QuestionKey, question_input
+from pydantic_ai_pax.ui.prompt.screen import picker_scope
 from pydantic_ai_pax.ui.prompt.terminal import NOWHERE
 from pydantic_ai_pax.ui.rendering import theme
 from pydantic_ai_pax.ui.rendering.rendering import prompt_line
@@ -110,14 +111,18 @@ class TerminalAnswerer:
             console = self._resolve_console()
             if self._runner is None and self._composer is not None and console.file is NOWHERE:
                 return None
-            child_id = DelegationTasks.child_id()
-            asker = None if child_id is None else f'Task [{child_id[:8]}]'
-            if asker is not None:
-                console.print(f'{asker} requests your input', markup=False)
-            if held is not None:
-                console.print(held)
-            with question_input() if self._runner is None else nullcontext(None) as key_source:
-                return await self.answer_questions(request=request, key_source=key_source, asker=asker, console=console)
+            with picker_scope():
+                child_id = DelegationTasks.child_id()
+                asker = None if child_id is None else f'Task [{child_id[:8]}]'
+                if asker is not None:
+                    console.print(f'{asker} requests your input', markup=False)
+                if held is not None:
+                    console.print(held)
+                with question_input() if self._runner is None else nullcontext(None) as key_source:
+                    return await self.answer_questions(
+                        request=request, key_source=key_source, asker=asker, console=console
+                    )
+        return None
 
     async def answer_questions(
         self,

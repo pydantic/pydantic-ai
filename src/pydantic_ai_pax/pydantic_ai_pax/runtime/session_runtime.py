@@ -950,6 +950,8 @@ class SessionRuntime(Generic[DepsT, OutputT]):
     """The questions and approvals asked in this session's composer, shown while the terminal shows it."""
     _editor_bound: Event = field(init=False, repr=False)
     """Set while an editor reads for this session, so a request asked while hidden waits for it."""
+    _redrawn: Event = field(init=False, repr=False)
+    """Set outside `redrawn`, so a picker asked during a show redraw waits for it to finish."""
     _redrawing: bool = field(default=False, init=False, repr=False)
     """Whether the terminal redraws this session to show it; see `redrawn`."""
     forks: Forks[DepsT, OutputT] = field(init=False)
@@ -1139,6 +1141,8 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             show=lambda preamble: None if self.editor is None or self._redrawing else self.console.print(preamble),
         )
         self._editor_bound = Event()
+        self._redrawn = Event()
+        self._redrawn.set()
         self._question_status = QuestionStatus(self.live_session)
         # Stable capability identity keeps the stock agent bound across turns and layout edits.
         self._footer_activity = FooterActivity(status=self.status, run_id=lambda: self.session.summary.run_id)
@@ -1293,8 +1297,8 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         if self.editor is None and (self.terminal is not None or not self.process.live.composer):
             # Shown before its editor opens, or in a Pax whose terminal, if any, never opens one.
             return None
-        while self.editor is None:
-            await self._editor_bound.wait()
+        while self.editor is None or (self._redrawing and self.context.settings.question_placement != 'composer'):
+            await (self._editor_bound if self.editor is None else self._redrawn).wait()
         if self.context.settings.question_placement != 'composer':
             return None
         return await self.questions.ask(request, approval=approval, preamble=preamble)
@@ -1307,10 +1311,12 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         asked meanwhile takes the composer at once; one asked while the session was hidden wakes once the redraw ends.
         """
         self._redrawing = True
+        self._redrawn = Event()
         try:
             yield
         finally:
             self._redrawing = False
+            self._redrawn.set()
             if self.editor is not None:
                 self._editor_bound.set()
                 self.questions.show_preamble()

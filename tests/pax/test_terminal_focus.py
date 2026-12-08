@@ -687,19 +687,28 @@ async def test_resuming_another_session_stops_a_background_forks_open_picker(
     )
     home, terminal = desk.home, desk.terminal
     opened, closed = anyio.Event(), anyio.Event()
+    order: list[str] = []
 
     with create_pipe_input() as qpipe:
         original_close = qpipe.close
+        original_attach = terminal.attach
 
         def open_input() -> object:
             opened.set()
             return qpipe
 
         def track_close() -> None:
+            order.append('closed')
             closed.set()
             original_close()
 
+        def track_attach(runtime: SessionRuntime[None, str]) -> None:
+            if runtime is not home:
+                order.append('attached')
+            original_attach(runtime)
+
         monkeypatch.setattr(qpipe, 'close', track_close)
+        monkeypatch.setattr(terminal, 'attach', track_attach)
         monkeypatch.setattr('pydantic_ai_pax.ui.prompt.question_input.create_input', open_input)
 
         async def body() -> None:
@@ -717,7 +726,7 @@ async def test_resuming_another_session_stops_a_background_forks_open_picker(
             assert terminal.editor is not None and terminal.editor._suspended  # pyright: ignore[reportPrivateUsage]
             home.send_input(f'/resume {b.conversation.conversation_id}')
             await until(desk.live, lambda: terminal.shown is other and not home.handling)
-            assert closed.is_set(), 'the fork picker detached its key reader before focus moved'
+            assert closed.is_set() and order == ['closed', 'attached'], 'key reader detaches before focus moves'
             assert terminal.editor is not None and not terminal.editor._suspended  # pyright: ignore[reportPrivateUsage]
             assert answerer.questions and ran == [], 'the browser approval stays open'
             (card,) = answerer.questions
@@ -727,6 +736,76 @@ async def test_resuming_another_session_stops_a_background_forks_open_picker(
             b.send_input('/exit')
 
         assert await desk.run(body) == 'exit'
+
+
+async def test_resuming_another_session_does_not_cancel_a_non_picker_full_screen_owner(tmp_path: Path) -> None:
+    """`Terminal.show` only cancels an open picker, leaving other `host.full_screen()` owners untouched."""
+    desk = Desk(tmp_path, settings=Settings(model=None, question_placement='picker'))
+    home, terminal = desk.home, desk.terminal
+    entered, finish = anyio.Event(), anyio.Event()
+    result: list[str] = []
+
+    async def body() -> None:
+        b = await desk.live.new(workspace=desk.folder('b'))
+        other = desk.runtimes[b.id]
+        await settle(lambda: home.editor is not None)
+
+        async def plugin_menu() -> None:
+            async with home.screen.full():
+                entered.set()
+                await finish.wait()
+                value = 'chosen'
+            result.append(value)
+
+        async with anyio.create_task_group() as group:
+            group.start_soon(plugin_menu)
+            await entered.wait()
+            await terminal.show(other)
+            assert result == [], 'the non-picker full_screen() owner was not cancelled'
+            finish.set()
+        assert result == ['chosen']
+        b.send_input('/exit')
+
+    assert await desk.run(body) == 'exit'
+
+
+async def test_a_picker_asked_during_resume_redraw_waits_for_the_redraw_to_finish(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An approval arriving while `/resume` redraws the incoming session waits until the redraw finishes."""
+    desk = Desk(tmp_path, settings=Settings(model=None, question_placement='picker'))
+    home, terminal = desk.home, desk.terminal
+    redraw_entered, finish_redraw = anyio.Event(), anyio.Event()
+
+    async def body() -> None:
+        b = await desk.live.new(workspace=desk.folder('b'))
+        other = desk.runtimes[b.id]
+        await settle(lambda: home.editor is not None)
+        original_show = other.sessions.show_resumed
+
+        async def slow_redraw() -> None:
+            redraw_entered.set()
+            await finish_redraw.wait()
+            await original_show()
+
+        monkeypatch.setattr(other.sessions, 'show_resumed', slow_redraw)
+        responses: list[AskUserResponse | None] = []
+
+        async def ask() -> None:
+            responses.append(await other.ask_in_composer(question_request(), approval=True, preamble=None))
+
+        async with anyio.create_task_group() as group:
+            group.start_soon(terminal.show, other)
+            await redraw_entered.wait()
+            assert other.editor is not None
+            group.start_soon(ask)
+            await anyio.wait_all_tasks_blocked()
+            assert responses == [], 'the picker must not open before show_resumed() finishes clearing the screen'
+            finish_redraw.set()
+        assert responses == [None]
+        b.send_input('/exit')
+
+    assert await desk.run(body) == 'exit'
 
 
 @pytest.mark.parametrize('answered_in', ['browser', 'terminal'])
