@@ -6,7 +6,7 @@ change appended to the conversation, not spliced into the prompt.
 
 import io
 import json
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, cast
@@ -394,6 +394,7 @@ async def test_a_file_written_after_the_hold_check_still_asks(tmp_path: Path, mo
 async def test_a_hold_left_by_an_earlier_call_with_the_same_id_does_not_count(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Unit test: the stale hold is left by a denied call, and `converse()` approves every call it is asked about."""
     _, _, loader = await converse(tmp_path, mode='auto')
     builtin = loader.loaded('plugin_loading')
     assert builtin is not None
@@ -622,8 +623,23 @@ async def test_a_loaded_plugin_that_hooks_the_run_is_left_to_the_user(tmp_path: 
     await loader.close('exit')
 
 
-async def test_a_hooking_plugin_the_user_enabled_mid_run_is_left_to_the_user(tmp_path: Path) -> None:
-    script, _, loader = await converse(tmp_path, source=AUDITED, operator_loads=True)
+class _UserReloadsFirst(PluginLoader[None]):
+    async def reload_here(
+        self,
+        name: str,
+        *,
+        by: AgentCapability[None] | None = None,
+        refuse: Callable[[], str | None] | None = None,
+    ) -> None:
+        # The user's `/plugins reload` takes the lock between the tool's check and its reload.
+        await self.reload(name)
+        await super().reload_here(name, by=by, refuse=refuse)
+
+
+@pytest.mark.parametrize('race', [False, True], ids=['before-call', 'during-call'])
+async def test_a_hooking_plugin_the_user_enabled_mid_run_is_left_to_the_user(tmp_path: Path, race: bool) -> None:
+    loader_type = _UserReloadsFirst if race else PluginLoader[None]
+    script, _, loader = await converse(tmp_path, source=AUDITED, operator_loads=not race, loader_type=loader_type)
     assert returns(script.requests[2]) == [
         'greeter hooks every run, so only the user reloads it, with /plugins reload greeter. Nothing was loaded.'
     ]

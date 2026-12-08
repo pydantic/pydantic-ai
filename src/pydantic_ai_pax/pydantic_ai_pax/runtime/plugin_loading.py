@@ -140,11 +140,15 @@ class LoadAuthoredPlugin(AbstractCapability[DepsT]):
         if isinstance(path := await self._found(name), str):
             return path
         run = ctx.run_id or ''
+        mine = self._mine(run, name)
+        # Before the host-code question: the user isn't asked about a load that can't happen.
+        if (why := self._held_policy(name, mine)) is not None:
+            return f'{why} Nothing was loaded.'
         # Again here: a file written after `before_tool_execute` found none still loads only with approval.
         self._approve(ctx, path)
         self._held.get(run, {}).pop(ctx.tool_call_id or '', None)
-        # Checked under the reload lock, against what this run loaded before the pop below.
-        refuse = partial(self._held_policy, name, self._mine(run, name))
+        # Checked again under the reload lock, against what this run loaded before the pop below.
+        refuse = partial(self._held_policy, name, mine)
         # Reloading unloads it first, so the tools this run served for it go now, whether or not the new file loads.
         loaded = self._loaded_in_run.setdefault(run, {})
         loaded.pop(name, None)
