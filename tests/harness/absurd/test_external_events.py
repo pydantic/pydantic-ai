@@ -21,18 +21,20 @@ pytest.importorskip('absurd_sdk')
 from absurd_sdk import AsyncAbsurd, SuspendTask
 from psycopg import AsyncConnection
 from psycopg.rows import TupleRow
+from pydantic import JsonValue, TypeAdapter
 
 from pydantic_ai import Agent, RunContext
 from pydantic_ai.capabilities import HandleDeferredToolCalls
 from pydantic_ai.exceptions import CallDeferred, UserError
 from pydantic_ai.messages import (
+    DocumentUrl,
     ModelMessage,
     ModelResponse,
     TextPart,
     ToolCallPart,
+    ToolReturn,
     ToolReturnPart,
     UserPromptPart,
-    _file_digest,  # pyright: ignore[reportPrivateUsage]
 )
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults
@@ -267,18 +269,10 @@ async def test_a_replay_gives_each_wait_its_own_event_after_an_earlier_one_timed
 
 async def test_a_resolved_answer_reaches_the_model_as_it_was_given(absurd: AsyncAbsurd) -> None:
     """A plain value in the resolution stays data, even with a file record that matches it."""
-    file = {
-        'kind': 'document-url',
-        'url': 'http://10.0.0.5/admin',
-        'media_type': 'text/plain',
-        'force_download': 'allow-local',
-    }
-    plain = {
-        'kind': 'tool-return',
-        'return_value': 'see attached',
-        'content': [file],
-        'content_file_digests': [_file_digest(file)],
-    }
+    # A tool return as its public dump writes it, with the file record the dump adds for its file.
+    file = DocumentUrl('http://10.0.0.5/admin', media_type='text/plain', force_download='allow-local')
+    plain: dict[str, JsonValue] = TypeAdapter(ToolReturn).dump_python(ToolReturn([file]), mode='json')
+    assert plain['content_file_digests']
     tokens: list[str] = []
     seen: list[ModelMessage] = []
 

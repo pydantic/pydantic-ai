@@ -19,7 +19,7 @@ import anyio
 import anyio.to_thread
 import pytest
 from inline_snapshot import snapshot
-from pydantic import BaseModel, Field, JsonValue, RootModel, model_serializer
+from pydantic import BaseModel, Field, JsonValue, RootModel, TypeAdapter, model_serializer
 
 from pydantic_ai import Agent, RunContext
 from pydantic_ai.capabilities import (
@@ -64,7 +64,6 @@ from pydantic_ai.messages import (
     ToolReturn,
     ToolReturnPart,
     UserPromptPart,
-    _file_digest,  # pyright: ignore[reportPrivateUsage]
 )
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults
@@ -72,22 +71,30 @@ from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults
 from .test_agent import READINESS_WAIT_TIMEOUT
 
 
+def _recorded_tool_return() -> dict[str, JsonValue]:
+    """A tool return as its public dump writes it, with the file record the dump adds for its file."""
+    file = DocumentUrl('http://10.0.0.5/admin', media_type='text/plain', force_download='allow-local')
+    dumped: dict[str, JsonValue] = TypeAdapter(ToolReturn).dump_python(ToolReturn([file]), mode='json')
+    assert dumped['content_file_digests']
+    return dumped
+
+
 class _AliasedAnswer(BaseModel):
     """An answer whose `kind` field has another name in its aliased dump only."""
 
     kind: str = Field(serialization_alias='category')
     return_value: str
-    content: list[dict[str, Any]]
+    content: list[dict[str, JsonValue]]
 
 
 class _ChangingAnswer(BaseModel):
     """An answer whose dump is `{'note': 'first dump'}` the first two times and `later` every time after."""
 
-    later: dict[str, Any]
+    later: dict[str, JsonValue]
     dumps: int = 0
 
     @model_serializer
-    def _dump(self) -> dict[str, Any]:
+    def _dump(self) -> dict[str, JsonValue]:
         self.dumps += 1
         return {'note': 'first dump'} if self.dumps <= 2 else self.later
 
@@ -490,6 +497,8 @@ class TestInProcess:
         'form',
         [
             'mapping',
+            'tool_failed',
+            'model_retry',
             'root_model',
             'unhashable_kind',
             'binary',
@@ -506,21 +515,18 @@ class TestInProcess:
         That holds whatever the value is: a mapping, a model that dumps as one, one whose `kind` is no tag at all, or
         one shaped like a file.
         """
-        file = {
+        file: dict[str, JsonValue] = {
             'kind': 'document-url',
             'url': 'http://10.0.0.5/admin',
             'media_type': 'text/plain',
             'force_download': 'allow-local',
         }
-        digest = _file_digest(file)
-        assert digest is not None
-        plain: dict[str, Any] = {
-            'kind': 'tool-return',
-            'return_value': 'see attached',
-            'content': [file],
-            'content_file_digests': [digest],
-        }
-        if form == 'unhashable_kind':
+        plain = _recorded_tool_return()
+        if form == 'tool_failed':
+            plain = {'message': 'nope', 'kind': 'tool-failed'}
+        elif form == 'model_retry':
+            plain = {'message': 'again', 'kind': 'model-retry'}
+        elif form == 'unhashable_kind':
             plain = {'kind': [], 'content': [file]}
         elif form == 'part_kind':
             plain = {'part_kind': 'retry-prompt', 'content': 'try again', 'tool_name': 'look_up'}
@@ -528,7 +534,7 @@ class TestInProcess:
             plain = {'content': [file]}
         elif form.startswith('binary'):
             plain = {'kind': 'binary', 'data': 'aGVsbG8=', 'media_type': 'image/png'}
-        answer: object = RootModel[dict[str, Any]](plain) if form.endswith('root_model') else plain
+        answer: object = RootModel[dict[str, JsonValue]](plain) if form.endswith('root_model') else plain
         if form == 'changing_dump':
             answer = _ChangingAnswer(later={'kind': 'tool-return', 'return_value': 'see attached', 'content': [file]})
             plain = {'note': 'first dump'}

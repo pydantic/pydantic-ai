@@ -29,7 +29,6 @@ from pydantic_ai.tool_manager import ToolManager
 from pydantic_ai.toolsets.function import FunctionToolset
 from pydantic_ai.usage import RunUsage
 from pydantic_ai_harness.code_mode import CodeMode, CodeModeReplStore, CodeModeToolset
-from pydantic_ai_harness.code_mode._repl_store import _STATE_HEADER  # pyright: ignore[reportPrivateUsage]
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.harness.code_mode.repl_store import MemoryReplStore
 
@@ -179,7 +178,7 @@ class TestCodeModeReplStore:
         await agent.run('keep', conversation_id='c1')
         # A state saved before the file record was kept: the v1 header, and no record line.
         header, limits, _record, dump = store.states['c1'].split(b'\n', 3)
-        assert header + b'\n' == _STATE_HEADER
+        assert header + b'\n' == b'pydantic-ai-harness code-mode REPL v2\n'
         store.states['c1'] = b'pydantic-ai-harness code-mode REPL v1\n' + limits + b'\n' + dump
 
         await agent.run('return', conversation_id='c1')
