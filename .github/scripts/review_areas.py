@@ -90,7 +90,7 @@ AREAS: tuple[Area, ...] = (
         doc='pydantic_ai_slim/pydantic_ai/toolsets/AGENTS.md, native_tools/AGENTS.md',
         floor=_floor(
             rf'{_SLIM}(tools|tool_manager|mcp|_mcp|_mcp_apps|_mcp_compat|_function_schema|_tool_execution'
-            rf'|_tool_search|_json_schema[^/]*)\.py'
+            rf'|_ssrf|_tool_search|_json_schema[^/]*)\.py'
             rf'|{_SLIM}(toolsets|native_tools|common_tools)/.*'
             r'|docs/mcp/.*'
         ),

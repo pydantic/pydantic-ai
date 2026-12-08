@@ -73,6 +73,7 @@ class FakeGitHub:
     permissions: dict[str, str] = field(default_factory=lambda: {'maintainer': 'write', 'contributor': 'read'})
     reject_inline: bool = False
     reject_all: bool = False
+    post_error: bool = False
     files: list[PullFile] = field(
         default_factory=lambda: [PullFile(filename='a.py', patch='@@ -3 +3 @@\n-old = 1\n+fixed = 1')]
     )
@@ -118,6 +119,8 @@ class FakeGitHub:
         self.statuses.append((head, state, description, url))
 
     def post_review(self, payload: str) -> str | None:
+        if self.post_error:
+            raise GateError('`gh api reviews` failed')
         review = PostedReview.model_validate_json(payload)
         if self.reject_all or (self.reject_inline and review.comments):
             return None
@@ -652,6 +655,14 @@ def test_labels_already_present_skip_the_event_history(tmp_path: Path) -> None:
 def test_a_rejected_label_only_review_keeps_the_verdict(tmp_path: Path) -> None:
     """A review that only lists added labels is advisory: GitHub rejecting it leaves the computed status."""
     github = FakeGitHub(reject_all=True)
+    publish(github, _publish_env(tmp_path, _labeler(('pax', 'x'))))
+    assert github.added == ['area-review:pax']
+    assert _states(github) == [(HEAD, 'success')]
+
+
+def test_a_failed_label_only_review_post_keeps_the_verdict(tmp_path: Path) -> None:
+    """An API error posting a review that only lists added labels still writes the computed status."""
+    github = FakeGitHub(post_error=True)
     publish(github, _publish_env(tmp_path, _labeler(('pax', 'x'))))
     assert github.added == ['area-review:pax']
     assert _states(github) == [(HEAD, 'success')]

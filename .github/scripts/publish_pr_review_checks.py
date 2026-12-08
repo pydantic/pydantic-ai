@@ -379,26 +379,42 @@ def publish(github: ReviewChecksGitHub, env: Mapping[str, str]) -> None:
     posted = github.posted_finding_keys() if any(result.findings for result in ordered) else set[str]()
     new_findings = any(finding_key(r.check, f, changed) not in posted for r in ordered for f in r.findings)
     if added or new_findings:
-        run_id = int(env['GITHUB_RUN_ID'])
-        review = review_payload(ordered, head, run_id, inline=True, lines=changed, posted=posted, areas=added)
-        review_url = github.post_review(review)
-        if review_url is None:
-            print('GitHub rejected the inline review; retrying with findings in the review body.')
-            review = review_payload(ordered, head, run_id, inline=False, lines=changed, posted=posted, areas=added)
-            review_url = github.post_review(review)
-        if review_url is not None:
-            url = review_url
-        elif new_findings:
-            raise GateError('GitHub rejected the review with its findings in the body.')
-        else:
+        try:
+            review_url = _post_review(github, ordered, head, int(env['GITHUB_RUN_ID']), changed, posted, added)
+        except GateError as error:
+            if new_findings:
+                raise
             # A review that only lists added labels is advisory: losing it must not replace the computed verdict.
-            print('GitHub rejected the review that lists the added area labels; the labels stay.')
+            print(f'Could not post the review that lists the added area labels; the labels stay. {error}')
+        else:
+            url = review_url
     github.status(head, state, description, url)
     summary = f'## {CONTEXT}: {state}\n\n{description}\n\n{usage_table(ordered)}'
     print(summary)
     if summary_path := env.get('GITHUB_STEP_SUMMARY'):
         with open(summary_path, 'a', encoding='utf-8') as file:
             file.write(summary + '\n')
+
+
+def _post_review(
+    github: ReviewChecksGitHub,
+    ordered: list[CheckResult],
+    head: str,
+    run_id: int,
+    changed: Mapping[str, Mapping[tuple[str, int], str]],
+    posted: Set[str],
+    added: Mapping[str, AreaEvidence],
+) -> str:
+    """Post the review inline, or with its findings in the body when GitHub rejects inline comments."""
+    review = review_payload(ordered, head, run_id, inline=True, lines=changed, posted=posted, areas=added)
+    review_url = github.post_review(review)
+    if review_url is None:
+        print('GitHub rejected the inline review; retrying with findings in the review body.')
+        review = review_payload(ordered, head, run_id, inline=False, lines=changed, posted=posted, areas=added)
+        review_url = github.post_review(review)
+    if review_url is None:
+        raise GateError('GitHub rejected the review with its findings in the body.')
+    return review_url
 
 
 def usage_table(results: list[CheckResult]) -> str:
