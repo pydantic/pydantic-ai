@@ -12,6 +12,7 @@ from contextlib import (
     asynccontextmanager,
     contextmanager,
     nullcontext,
+    suppress,
 )
 from dataclasses import dataclass, field, replace
 from functools import partial
@@ -1098,12 +1099,9 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             ]
             if len(dropped) > _DROPPED_SHOWN:
                 lines.append(f'  ... and {len(dropped) - _DROPPED_SHOWN} more')
-            out.print(
-                '\n'.join(lines),
-                style=theme.color(theme.WARNING),
-                markup=False,
-                highlight=False,
-            )
+            # Best-effort: a console that can't encode the preview must not keep the session from closing.
+            with suppress(UnicodeError, OSError):
+                out.print('\n'.join(lines), style=theme.color(theme.WARNING), markup=False, highlight=False)
         self.process.live.leaving(self)
         try:
             try:

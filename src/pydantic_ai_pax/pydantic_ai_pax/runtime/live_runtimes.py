@@ -115,7 +115,7 @@ class LiveRuntimes(JoinedSessions):
         `False` with no terminal, as with `-p` or `pax --web`, and with a line prompt, which never opens an editor.
         """
         self.shown_console: Console | None = None
-        """The console of the session the terminal shows, where a hidden session lists the input it drops at close."""
+        """Where a hidden session lists the input it drops at close: the shown session's console, or `pax --web`'s."""
         self.dialogs: Dialogs | None = None
         """A remote UI's dialogs, where a command asks while Pax has no terminal; the web UI sets its own."""
         self._group: TaskGroup | None = None

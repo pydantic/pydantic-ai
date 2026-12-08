@@ -363,6 +363,24 @@ async def test_a_hidden_session_lists_the_input_it_drops_in_the_terminal(tmp_pat
     await desk.home.close('exit')
 
 
+async def test_a_console_that_cannot_print_the_dropped_input_still_closes_the_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    desk = Desk(tmp_path)
+    async with desk.live.serving():
+        b = desk.runtimes[(await desk.live.new(workspace=desk.folder('b'))).id]
+        b.session.unread_steering = ['caf\u00e9']
+        shown = desk.live.shown_console = Console(file=io.StringIO())
+
+        def unencodable(*args: object, **kwargs: object) -> None:
+            raise UnicodeEncodeError('ascii', 'caf\u00e9', 3, 4, 'ordinal not in range')
+
+        monkeypatch.setattr(shown, 'print', unencodable)
+        await desk.live.close(b.live_session.id)
+        assert b.live_session not in desk.live.listing()
+    await desk.home.close('exit')
+
+
 async def test_line_mode_terminal_follows_the_session_shown(tmp_path: Path) -> None:
     """Without a terminal console, the line prompt completes the commands of the session shown."""
     desk = Desk(tmp_path)
