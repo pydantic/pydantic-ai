@@ -1075,7 +1075,7 @@ class TestParsePermissionRule:
         assert parse_permission_rule(rule, 'ask').args == {'path': glob}
 
     def test_an_allow_keeps_its_leading_double_star(self) -> None:
-        """Kept, it allows less, not more: a call at the top isn't allowed, so it asks."""
+        """Kept, it allows less, not more: a call at the top isn't allowed by the rule, so the mode decides."""
         assert parse_permission_rule('read_file(**/.env)', 'allow').args == {'path': '**/.env'}
         assert parse_permission_rule('read_file(./**/.env)', 'allow').args == {'path': '**/.env'}
 
