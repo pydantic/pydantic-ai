@@ -785,7 +785,11 @@ class DelegationTasks:
                             await to_thread.run_sync(_update_index, self.directory, entry)
             finally:
                 # Nothing holds or waits for it, so the next save makes its own.
-                if not lock.locked() and not lock.statistics().tasks_waiting:
+                if (
+                    self._save_locks.get(record.id) is lock
+                    and not lock.locked()
+                    and not lock.statistics().tasks_waiting
+                ):
                     self._save_locks.pop(record.id, None)
 
     @contextmanager
@@ -937,7 +941,7 @@ class DelegationTasks:
         self._workers[record.id] = worker
         # A worker cancelled before it ran settles nothing itself.
         worker.add_done_callback(lambda _: self._untrack(record.id, worker))
-        worker.add_done_callback(lambda _: self._forget(record.id, worker))
+        worker.add_done_callback(lambda _: self._forget_done())
         try:
             self._track(tracker, record)
         except UserError:
@@ -945,11 +949,10 @@ class DelegationTasks:
             raise
         return worker
 
-    def _forget(self, task_id: str, worker: asyncio.Task[str]) -> None:
-        """Drop a done worker, unless a resume has given the task another since."""
-        if self._workers.get(task_id) is worker:
-            del self._workers[task_id]
-            self._stopping.discard(task_id)
+    def _forget_done(self) -> None:
+        """Drop done workers, leaving any a resume has started since."""
+        self._workers = {task_id: worker for task_id, worker in self._workers.items() if not worker.done()}
+        self._stopping.intersection_update(self._workers)
 
     def _track(self, tracker: _Tracker | None, record: DelegationTask) -> None:
         """Track `record`'s worker with `tracker`, if given.
