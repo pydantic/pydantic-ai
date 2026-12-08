@@ -18,7 +18,6 @@ from anyio.streams.memory import MemoryObjectReceiveStream, MemoryObjectSendStre
 from pydantic import ValidationError
 
 from pydantic_ai import CallToolsNode
-from pydantic_ai._run_context import find_durability
 from pydantic_ai.capabilities import (
     AbstractCapability,
     AgentNode,
@@ -550,7 +549,10 @@ class BackgroundTools(AbstractCapability[AgentDepsT]):
         self, ctx: RunContext[AgentDepsT], *, node: AgentNode[AgentDepsT]
     ) -> AgentNode[AgentDepsT]:
         self._settle(ctx)
-        if isinstance(node, CallToolsNode) and (durability := find_durability(ctx.root_capability)) is not None:
+        if (
+            isinstance(node, CallToolsNode)
+            and (durability := BaseDurabilityCapability.from_run_context(ctx)) is not None
+        ):
             # A background call runs alongside the run, so in a durable run its units are named now, in call order
             # before any tool starts, and keep their recorded results on recovery.
             for call in node.model_response.tool_calls:

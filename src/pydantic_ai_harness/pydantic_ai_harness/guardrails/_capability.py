@@ -37,7 +37,6 @@ from typing import TYPE_CHECKING, Any, assert_never
 
 import anyio
 
-from pydantic_ai._run_context import find_durability
 from pydantic_ai.capabilities import (
     AbstractCapability,
     CapabilityOrdering,
@@ -46,6 +45,7 @@ from pydantic_ai.capabilities import (
     WrapperCapability,
     durable_operation,
 )
+from pydantic_ai.durable_exec import BaseDurabilityCapability
 from pydantic_ai.exceptions import ModelRetry, SkipModelRequest, UserError
 from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, UserContent, UserPromptPart
 from pydantic_ai.tools import AgentDepsT, RunContext
@@ -471,7 +471,7 @@ class InputGuardrail(AbstractCapability[AgentDepsT]):
         if content is None:
             return await handler(request_context)
         prompt = _prompt_text(content)
-        durability = find_durability(ctx.root_capability)
+        durability = BaseDurabilityCapability.from_run_context(ctx)
         if durability is not None and not durability.in_durable_context:
             durability = None
         # An engine that can't scope the guard's recorded steps apart from the model's runs the guard first.

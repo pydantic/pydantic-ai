@@ -198,8 +198,11 @@ from ._workspace import (
 
 _T = TypeVar('_T')
 
-UnitRunner = Callable[[Callable[[], Awaitable[Any]]], Awaitable[Any]]
-"""Runs the body of a unit `BaseDurabilityCapability.dispatch_concurrent_unit` dispatched, returning its result."""
+
+class UnitRunner(Protocol):
+    """Runs the body of a unit `BaseDurabilityCapability.dispatch_concurrent_unit` dispatched, returning its result."""
+
+    async def __call__(self, body: Callable[[], Awaitable[_T]], /) -> _T: ...
 
 
 def construction_toolsets(agent: AbstractAgent[AgentDepsT, Any]) -> Sequence[AbstractToolset[AgentDepsT]]:
@@ -1108,6 +1111,12 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
         return cls._find_in(agent.root_capability)
 
     @classmethod
+    def from_run_context(cls, ctx: RunContext[Any]) -> Self | None:
+        """Return the instance of this durability capability a run uses, if any, including one passed to the run."""
+        root = ctx.root_capability
+        return cls._find_in(root) if root is not None else None
+
+    @classmethod
     def _find_in(cls, root: AbstractCapability[Any]) -> Self | None:
         """Return the instance of this durability capability in a capability tree, as `from_agent` does for an agent's."""
         found: list[Self] = []
@@ -1639,7 +1648,8 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
             (call, tool_def)
             for call in node.model_response.tool_calls
             if (tool_def := manager.get_tool_def(call.tool_name)) is not None
-            and tool_def.kind == 'function'
+            # An approval-required tool can be approved inline and run with the others.
+            and tool_def.kind in ('function', 'unapproved')
             and not tool_def.sequential
         ]
         if len(concurrent) > 1:
