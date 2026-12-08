@@ -58,7 +58,7 @@ pip/uv-add "pydantic-ai-harness[aws-lambda]" "pydantic-ai-slim[bedrock]"
 Attach the capability when you build the agent, then adapt an async handler body with
 `durable_agent_handler`:
 
-```python {title="handler.py" test="skip" lint="skip"}
+```python {title="handler.py" lint="skip"}
 from typing import Any
 
 from aws_durable_execution_sdk_python import DurableContext, durable_execution
@@ -399,6 +399,10 @@ agent that start concurrently. A run started inside a parallel branch gets a ran
   step for agent events), don't carry it: a resumed execution serves the recorded step output and
   would drop the enqueued messages, so `ctx.enqueue()` raises there. Enqueue from handler-level
   code instead.
+- **`ctx.in_flight` raises throughout a durable execution**, in handler-level code and in steps alike.
+  Lambda runs tool calls sequentially and records steps in the order they run, so work can't run
+  alongside the run. See
+  [Work that outlives a step](../capabilities/custom.md#in-flight-work).
 - **Checkpoints hold run data.** Model responses, tool results, and the error messages of failed
   steps (which can include a provider's error response body) are stored in the execution's durable
   state for the `RetentionPeriodInDays` of the durable configuration. Anyone who can read the
@@ -419,7 +423,7 @@ agent that start concurrently. A run started inside a parallel branch gets a ran
 Tool metadata under the `aws_lambda` key configures that tool's step. It accepts the `StepConfig`
 fields `retry_strategy`, `step_semantics`, and `serdes`:
 
-```python {test="skip" lint="skip"}
+```python {lint="skip"}
 from aws_durable_execution_sdk_python.config import StepSemantics
 from pydantic_ai.toolsets import FunctionToolset
 

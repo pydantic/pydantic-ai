@@ -26,7 +26,7 @@
 #   imports:
 #     - shared/engine-zai.md
 imports:
-  - pydantic/pydantic-ai/src/pydantic_ai_harness/gh-aw/pydantic.md@3310ec2e71bd282911a85b2b7bfafbc2880487f0
+  - pydantic/pydantic-ai/src/pydantic_ai_harness/gh-aw/pydantic.md@e2a2da21618b51f292955c0e2e4d4014f0b78177
 runtimes:
   uv: {}
 # Keep existing configurable budgets. AWF also has a fixed 10,000-credit cap.
@@ -57,7 +57,7 @@ models:
             output: 0.0000005
 engine:
   id: pydantic-ai
-  version: '0.77.0'
+  version: '0.79.0'
   env:
     ANTHROPIC_BASE_URL: https://api.z.ai/api/anthropic
     ANTHROPIC_API_KEY: ${{ secrets.ZAI_API_KEY }}
