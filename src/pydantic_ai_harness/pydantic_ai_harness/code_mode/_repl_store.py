@@ -5,9 +5,10 @@ from __future__ import annotations
 import json
 import logging
 from dataclasses import dataclass
-from typing import Generic, Protocol, cast
+from typing import Generic, Protocol
 
 import anyio
+from pydantic import TypeAdapter, ValidationError
 from pydantic_monty import MontyError, ResourceLimits
 
 from pydantic_ai import RunContext
@@ -24,6 +25,9 @@ _V1_STATE_HEADER = b'pydantic-ai-harness code-mode REPL v1\n'
 
 It restores with an empty record, so a file it holds reaches the model as the data it is.
 """
+
+_FILE_RECORD = TypeAdapter(list[str])
+"""The file record line of a saved state: the digests of the files tool results handed the REPL."""
 
 SAVE_TIMEOUT_SECONDS = 10.0
 """How long the end of a run waits for the REPL dump and `CodeModeReplStore.save`.
@@ -187,13 +191,10 @@ class PersistentRepl(Generic[AgentDepsT]):
         if not state.startswith(prefix):
             return None
         record, newline, dump = state[len(prefix) :].partition(b'\n')
+        if not newline:
+            return None
         try:
-            digests: object = json.loads(record) if newline else None
-        except ValueError:
+            digests = _FILE_RECORD.validate_json(record)
+        except ValidationError:
             return None
-        if not isinstance(digests, list):
-            return None
-        entries = cast(list[object], digests)
-        if not all(isinstance(entry, str) for entry in entries):
-            return None
-        return dump, {str(entry) for entry in entries}
+        return dump, set(digests)

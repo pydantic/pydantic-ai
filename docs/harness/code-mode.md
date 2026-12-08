@@ -216,7 +216,7 @@ Use `print()` for supplementary logging; printed text is returned alongside the 
 | A tool's file as the final expression, with no print output | Returned natively for model processing |
 | Print output with a tool's file as the final expression | List with printed text followed by the native file |
 
-A file reaches the model natively when a tool returned it and the snippet returns it unchanged, as the result or as an item of a list that is the result. That includes a file a tool returned in an earlier run of the REPL that a `repl_store` keeps. Anything else, such as a file the snippet built or edited, or one nested deeper in the result, is returned as data.
+A file reaches the model natively when a tool returned it and the snippet returns it unchanged, as the result or as an item of a list or tuple that is the result. That includes a file a tool returned in an earlier run of the REPL that a `repl_store` keeps. Anything else, such as a file the snippet built or edited, or one nested deeper in the result, is returned as data.
 
 When a nested tool returns a [`ToolReturn`](../tools-advanced.md#advanced-tool-returns), the snippet gets its `return_value`. Its `content`, such as a screenshot, never enters the sandbox: it goes to the model with the `run_code` result, in call order, as for a direct tool call.
 

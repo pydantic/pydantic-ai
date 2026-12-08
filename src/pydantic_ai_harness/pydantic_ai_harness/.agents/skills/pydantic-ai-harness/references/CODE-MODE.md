@@ -102,7 +102,7 @@ approval-gated and integration tools stay regular tool calls.
 | Final assignment or `None`, no print output | `{}` |
 | Print output, no final expression | `{'output': '<printed text>'}` |
 | Print output and final expression | `{'output': '<printed text>', 'result': <last expression>}` |
-| A tool's file as the final expression (or an item of a list that is the result), unchanged | Returned natively for model processing (with prints: a list, text first); a file the snippet built or edited is returned as data |
+| A tool's file as the final expression (or an item of a list or tuple that is the result), unchanged | Returned natively for model processing (with prints: a list, text first); a file the snippet built or edited is returned as data |
 
 If the user expects a raw dict or list back, avoid unnecessary `print()` statements. Printed output is
 capped at 10 MiB. Tool results reach the sandbox as JSON: `Decimal`, `UUID` and `datetime` arrive as

@@ -339,10 +339,9 @@ def _is_call_result_dump(dumped: Any) -> bool:
 
     A `kind` that isn't a string can't be told from a tag without failing, so that counts too.
     """
-    if not isinstance(dumped, dict):
+    if not _utils.is_str_dict(dumped):
         return False
-    mapping = cast(dict[str, Any], dumped)
-    if 'kind' not in mapping and 'part_kind' not in mapping:
+    if 'kind' not in dumped and 'part_kind' not in dumped:
         return False
-    kind = mapping['kind'] if 'kind' in mapping else mapping['part_kind']
+    kind = dumped['kind'] if 'kind' in dumped else dumped['part_kind']
     return not isinstance(kind, str) or kind in _CALL_RESULT_TAGS
