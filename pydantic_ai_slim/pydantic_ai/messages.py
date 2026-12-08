@@ -1500,8 +1500,9 @@ def _check_file_provenance(value: Any) -> Any:
     purpose), and for an instance of ours, this passes the value through.
 
     History saved before records existed can't tell its files from mappings shaped like them. In it, such a
-    mapping is rebuilt only into what a client-submitted file may be after `sanitize_messages`: an HTTP(S)
-    URL with `force_download` reset. An `UploadedFile` or a non-HTTP URL stays a mapping.
+    mapping is rebuilt only into what a client-submitted file may be after `sanitize_messages`: a URL that
+    isn't a provider file URL (see `_utils.is_provider_file_url`), with `force_download` reset. An `UploadedFile`
+    or a provider file URL, such as a non-HTTP one, stays a mapping.
     """
     record = _loaded_file_digests.get()
     if record is None or isinstance(record, _RebuildAll) or not isinstance(value, Mapping):
@@ -1509,9 +1510,7 @@ def _check_file_provenance(value: Any) -> Any:
     mapping = cast(Mapping[str, Any], value)
     if isinstance(record, _Unrecorded):
         url = mapping.get('url')
-        if mapping.get('kind') == 'uploaded-file' or not (
-            isinstance(url, str) and urlparse(url).scheme.lower() in ('http', 'https')
-        ):
+        if mapping.get('kind') == 'uploaded-file' or not isinstance(url, str) or _utils.is_provider_file_url(url):
             raise PydanticCustomError('unrecorded_file', 'Not a file this tool result recorded')
         if mapping.get('force_download', False) is not False:
             return {**mapping, 'force_download': False}
@@ -7208,6 +7207,11 @@ def sanitize_messages(
       Like a non-HTTP `FileUrl`, an `UploadedFile` references an object the model provider fetches
       using the server-side IAM role. Applies to uploaded files in user content and those nested in
       tool return parts.
+    - [`FileUrl`][pydantic_ai.messages.FileUrl] parts that name a file some model passes on for its provider to
+      resolve with the application's credentials, unless `allow_uploaded_files=True`, just like an `UploadedFile`:
+      Gemini Files API URLs in any form, including a bare `files/<id>` name, Cloud Storage URLs on
+      `storage.googleapis.com`, and any URL without a scheme. Ordinary public `http(s)` URLs are kept. A non-HTTP
+      scheme you add to `allowed_file_url_schemes` stays your opt-in for those references.
     - [`ModelResponse.workspace_ref`][pydantic_ai.messages.ModelResponse.workspace_ref], resetting it
       to `None` (disable with `strip_workspace_refs=False`). The most recent reference in history is
       otherwise offered to a capability's `get_workspace`, so a client that can set it could point a
@@ -7280,9 +7284,10 @@ def sanitize_messages(
         allowed_file_url_force_download: Additional
             [`FileUrl.force_download`][pydantic_ai.messages.FileUrl.force_download] values to allow.
             `False` is always allowed. Defaults to no additional values.
-        allow_uploaded_files: Whether to honor [`UploadedFile`][pydantic_ai.messages.UploadedFile] items
-            from the untrusted input. Off by default, since an uploaded file references an object the model
-            provider fetches using the server-side IAM role.
+        allow_uploaded_files: Whether to honor [`UploadedFile`][pydantic_ai.messages.UploadedFile] items, and
+            [`FileUrl`][pydantic_ai.messages.FileUrl]s naming a file the model provider resolves with the
+            application's credentials, from the untrusted input. Off by default, since such a reference names an
+            object the model provider fetches using the server-side IAM role.
         strip_workspace_refs: Whether to reset
             [`ModelResponse.workspace_ref`][pydantic_ai.messages.ModelResponse.workspace_ref] to `None`.
             On by default; pass `False` only when the history comes from storage the application
@@ -7370,6 +7375,7 @@ class _SanitizeMessagesContext:
     disallowed_url_schemes: set[str] = field(default_factory=set[str])
     reset_force_download_values: set[ForceDownloadMode] = field(default_factory=set[ForceDownloadMode])
     dropped_uploaded_file_providers: set[str] = field(default_factory=set[str])
+    dropped_provider_file_urls: list[FileUrl] = field(default_factory=list[FileUrl])
     stripped_text_metadata: list[TextContent] = field(default_factory=list[TextContent])
     reserved_metadata_messages: list[ModelMessage] = field(default_factory=list[ModelMessage])
     dangling_tool_call_names: list[str] = field(default_factory=list[str])
@@ -7385,6 +7391,7 @@ def _sanitize_request(context: _SanitizeMessagesContext, message: ModelRequest) 
         disallowed_schemes=context.disallowed_url_schemes,
         reset_force_download_values=context.reset_force_download_values,
         dropped_uploaded_file_providers=context.dropped_uploaded_file_providers,
+        dropped_provider_file_urls=context.dropped_provider_file_urls,
         stripped_text_metadata=context.stripped_text_metadata,
     )
     context.stripped_system_prompt = context.stripped_system_prompt or request_stripped_system_prompt
@@ -7408,6 +7415,7 @@ def _sanitize_response(context: _SanitizeMessagesContext, message: ModelResponse
         disallowed_schemes=context.disallowed_url_schemes,
         reset_force_download_values=context.reset_force_download_values,
         dropped_uploaded_file_providers=context.dropped_uploaded_file_providers,
+        dropped_provider_file_urls=context.dropped_provider_file_urls,
         stripped_text_metadata=context.stripped_text_metadata,
     )
     if not new_response_parts:
@@ -7476,6 +7484,18 @@ def _warn_sanitized(context: _SanitizeMessagesContext) -> None:
             f'or service account, so it should only be accepted from trusted clients. To keep uploaded files '
             f'from the client, set `allow_uploaded_files=True`, or pass them on trusted server-side '
             f'`message_history` directly to `Agent.run`.',
+            UserWarning,
+            stacklevel=4,
+        )
+
+    if context.dropped_provider_file_urls:
+        warnings.warn(
+            f'{len(context.dropped_provider_file_urls)} client-submitted file URL(s) naming a file the model provider '
+            f"resolves with the application's credentials, such as a Gemini Files API or Cloud Storage URL, or a "
+            f'URL without a scheme, were dropped because `allow_uploaded_files` is `False` (the default). Like an '
+            f'uploaded file, such a reference should only be accepted from trusted clients. To keep them, set '
+            f'`allow_uploaded_files=True`, or pass them on trusted server-side `message_history` directly to '
+            f'`Agent.run`.',
             UserWarning,
             stacklevel=4,
         )
@@ -7631,13 +7651,15 @@ def _sanitize_request_parts(
     disallowed_schemes: set[str],
     reset_force_download_values: set[ForceDownloadMode],
     dropped_uploaded_file_providers: set[str],
+    dropped_provider_file_urls: list[FileUrl],
     stripped_text_metadata: list[TextContent],
 ) -> tuple[list[ModelRequestPart], bool, bool]:
     """Sanitize the parts of an untrusted [`ModelRequest`][pydantic_ai.messages.ModelRequest].
 
-    `disallowed_schemes`, `reset_force_download_values`, and `dropped_uploaded_file_providers` are
+    `disallowed_schemes`, `reset_force_download_values`, `dropped_uploaded_file_providers`, and
+    `dropped_provider_file_urls` are
     updated in place with any non-allowlisted file URL schemes, `force_download` values, and dropped
-    uploaded file providers encountered, and `stripped_text_metadata` with the user prompt
+    uploaded file providers and provider file URLs encountered, and `stripped_text_metadata` with the user prompt
     [`TextContent`][pydantic_ai.messages.TextContent] items whose metadata was dropped and the tool
     return ones whose reserved `__pydantic_ai__` metadata key was dropped.
     Returns the kept parts, whether any part carrying the system voice
@@ -7668,6 +7690,7 @@ def _sanitize_request_parts(
                 disallowed_schemes,
                 reset_force_download_values,
                 dropped_uploaded_file_providers,
+                dropped_provider_file_urls,
             )
             new_parts.append(replace(part, content=_without_text_metadata(filtered_content, stripped_text_metadata)))
         elif isinstance(part, ToolReturnPart):
@@ -7681,6 +7704,7 @@ def _sanitize_request_parts(
                     disallowed_schemes,
                     reset_force_download_values,
                     dropped_uploaded_file_providers,
+                    dropped_provider_file_urls,
                     stripped_text_metadata,
                 )
             )
@@ -7697,23 +7721,25 @@ def _filter_user_content(
     disallowed_schemes: set[str],
     reset_force_download_values: set[ForceDownloadMode],
     dropped_uploaded_file_providers: set[str],
+    dropped_provider_file_urls: list[FileUrl],
 ) -> list[UserContent]:
     """Sanitize untrusted file references (file URLs and uploaded files) in user content.
 
     Drops file URLs whose scheme isn't in the allowlist, and resets `force_download` values that
     aren't `False` and aren't in `allowed_file_url_force_download` on kept items to `False`. Drops
-    uploaded files unless `allow_uploaded_files` is set.
+    uploaded files and provider file URLs unless `allow_uploaded_files` is set.
 
-    `disallowed_schemes`, `reset_force_download_values`, and `dropped_uploaded_file_providers` are
+    `disallowed_schemes`, `reset_force_download_values`, `dropped_uploaded_file_providers`, and
+    `dropped_provider_file_urls` are
     updated in place with any disallowed schemes, reset `force_download` values, and dropped uploaded
-    file providers encountered.
+    file providers and provider file URLs encountered.
     """
     filtered: list[UserContent] = []
     for item in content:
         if isinstance(item, FileUrl):
-            scheme = urlparse(item.url).scheme.lower()
-            if scheme and scheme not in allowed_file_url_schemes:
-                disallowed_schemes.add(scheme)
+            if not _keeps_file_url(
+                item, allowed_file_url_schemes, allow_uploaded_files, disallowed_schemes, dropped_provider_file_urls
+            ):
                 continue
             item = _sanitize_file_url(item, allowed_file_url_force_download, reset_force_download_values)
         elif isinstance(item, UploadedFile) and not allow_uploaded_files:
@@ -7751,6 +7777,31 @@ def _text_without_internal_metadata(item: TextContent) -> TextContent:
     return replace(item, metadata=metadata or None)
 
 
+def _keeps_file_url(
+    item: FileUrl,
+    allowed_file_url_schemes: set[str],
+    allow_uploaded_files: bool,
+    disallowed_schemes: set[str],
+    dropped_provider_file_urls: list[FileUrl],
+) -> bool:
+    """Whether an untrusted [`FileUrl`][pydantic_ai.messages.FileUrl] may be kept.
+
+    One whose scheme isn't in `allowed_file_url_schemes` is dropped and its scheme added to `disallowed_schemes`. Unless
+    `allow_uploaded_files` is set, one some model passes on for its provider to resolve with the application's
+    credentials, such as a Gemini Files API URL or a bare `files/<id>` name, is dropped like an
+    [`UploadedFile`][pydantic_ai.messages.UploadedFile] and added to `dropped_provider_file_urls`. A non-HTTP scheme
+    that `allowed_file_url_schemes` lists is the application's own opt-in for those references, so it is kept.
+    """
+    scheme = urlparse(item.url).scheme.lower()
+    if scheme and scheme not in allowed_file_url_schemes:
+        disallowed_schemes.add(scheme)
+        return False
+    if not allow_uploaded_files and scheme in ('', 'http', 'https') and _utils.is_provider_file_url(item.url):
+        dropped_provider_file_urls.append(item)
+        return False
+    return True
+
+
 def _sanitize_file_url(
     file_url: _FileUrlT,
     allowed_file_url_force_download: set[ForceDownloadMode],
@@ -7775,6 +7826,7 @@ def _sanitize_tool_return_part(
     disallowed_schemes: set[str],
     reset_force_download_values: set[ForceDownloadMode],
     dropped_uploaded_file_providers: set[str],
+    dropped_provider_file_urls: list[FileUrl],
     stripped_text_metadata: list[TextContent],
 ) -> _ReturnPartT:
     """Sanitize the file references in a tool return part's content, and reset its `ui_visibility`.
@@ -7792,6 +7844,7 @@ def _sanitize_tool_return_part(
         disallowed_schemes,
         reset_force_download_values,
         dropped_uploaded_file_providers,
+        dropped_provider_file_urls,
         stripped_text_metadata,
     )
     content = sanitized_content if keep_content else None
@@ -7810,6 +7863,7 @@ def _sanitize_tool_return_content(
     disallowed_schemes: set[str],
     reset_force_download_values: set[ForceDownloadMode],
     dropped_uploaded_file_providers: set[str],
+    dropped_provider_file_urls: list[FileUrl],
     stripped_text_metadata: list[TextContent],
 ) -> tuple[bool, ToolReturnContent]:
     """Recursively sanitize file references (file URLs and uploaded files) nested in tool return content.
@@ -7817,16 +7871,17 @@ def _sanitize_tool_return_content(
     Tool return content is an arbitrarily nested structure of files, sequences, and mappings,
     so any `FileUrl` or `UploadedFile` it contains — including those introduced by multimodal tool
     returns — is walked and sanitized the same way file references in user content are: file URL
-    schemes and `force_download` are checked, and uploaded files are dropped unless `allow_uploaded_files`
+    schemes and `force_download` are checked, and uploaded files and provider file URLs are dropped unless `allow_uploaded_files`
     is set.
 
     The reserved `__pydantic_ai__` key of any [`TextContent`][pydantic_ai.messages.TextContent]'s metadata
     is dropped too, keeping the application's own keys: the framework keeps state there, such as the mark an earlier
     version put on a frame a capability wrote, which a client must not be able to claim.
 
-    `disallowed_schemes`, `reset_force_download_values`, and `dropped_uploaded_file_providers` are
+    `disallowed_schemes`, `reset_force_download_values`, `dropped_uploaded_file_providers`, and
+    `dropped_provider_file_urls` are
     updated in place with any disallowed schemes, reset `force_download` values, and dropped uploaded
-    file providers encountered, and `stripped_text_metadata` with the `TextContent` items whose
+    file providers and provider file URLs encountered, and `stripped_text_metadata` with the `TextContent` items whose
     reserved `__pydantic_ai__` metadata key was dropped.
     """
     if isinstance(content, FileUrl | UploadedFile | TextContent):
@@ -7838,6 +7893,7 @@ def _sanitize_tool_return_content(
             disallowed_schemes,
             reset_force_download_values,
             dropped_uploaded_file_providers,
+            dropped_provider_file_urls,
             stripped_text_metadata,
         )
     # `ToolReturnContent` is a recursive `TypeAliasType` at runtime (for Pydantic validation)
@@ -7854,6 +7910,7 @@ def _sanitize_tool_return_content(
                 disallowed_schemes,
                 reset_force_download_values,
                 dropped_uploaded_file_providers,
+                dropped_provider_file_urls,
                 stripped_text_metadata,
             )
             if keep:
@@ -7871,6 +7928,7 @@ def _sanitize_tool_return_content(
                 disallowed_schemes,
                 reset_force_download_values,
                 dropped_uploaded_file_providers,
+                dropped_provider_file_urls,
                 stripped_text_metadata,
             )
             if keep:
@@ -7887,6 +7945,7 @@ def _sanitize_tool_return_item(
     disallowed_schemes: set[str],
     reset_force_download_values: set[ForceDownloadMode],
     dropped_uploaded_file_providers: set[str],
+    dropped_provider_file_urls: list[FileUrl],
     stripped_text_metadata: list[TextContent],
 ) -> tuple[bool, FileUrl | UploadedFile | TextContent]:
     """Sanitize a file reference or text item in tool return content, as `_sanitize_tool_return_content` describes."""
@@ -7896,9 +7955,9 @@ def _sanitize_tool_return_item(
             stripped_text_metadata.append(item)
         return True, sanitized
     if isinstance(item, FileUrl):
-        scheme = urlparse(item.url).scheme.lower()
-        if scheme and scheme not in allowed_file_url_schemes:
-            disallowed_schemes.add(scheme)
+        if not _keeps_file_url(
+            item, allowed_file_url_schemes, allow_uploaded_files, disallowed_schemes, dropped_provider_file_urls
+        ):
             return False, item
         return True, _sanitize_file_url(item, allowed_file_url_force_download, reset_force_download_values)
     if not allow_uploaded_files:
@@ -7916,6 +7975,7 @@ def _sanitize_response_parts(
     disallowed_schemes: set[str],
     reset_force_download_values: set[ForceDownloadMode],
     dropped_uploaded_file_providers: set[str],
+    dropped_provider_file_urls: list[FileUrl],
     stripped_text_metadata: list[TextContent],
 ) -> list[ModelResponsePart]:
     """Sanitize unsafe metadata and file references in an untrusted response's parts.
@@ -7928,9 +7988,10 @@ def _sanitize_response_parts(
     `allow_uploaded_files` is set. Unresolved (dangling) tool calls are stripped separately, from
     the surviving tail, by `sanitize_messages`.
 
-    `disallowed_schemes`, `reset_force_download_values`, and `dropped_uploaded_file_providers` are
+    `disallowed_schemes`, `reset_force_download_values`, `dropped_uploaded_file_providers`, and
+    `dropped_provider_file_urls` are
     updated in place with any disallowed schemes, reset `force_download` values, and dropped uploaded
-    file providers encountered, and `stripped_text_metadata` with the tool return
+    file providers and provider file URLs encountered, and `stripped_text_metadata` with the tool return
     [`TextContent`][pydantic_ai.messages.TextContent] items whose reserved `__pydantic_ai__` metadata
     key was dropped.
     """
@@ -7958,6 +8019,7 @@ def _sanitize_response_parts(
                     disallowed_schemes,
                     reset_force_download_values,
                     dropped_uploaded_file_providers,
+                    dropped_provider_file_urls,
                     stripped_text_metadata,
                 )
             )
