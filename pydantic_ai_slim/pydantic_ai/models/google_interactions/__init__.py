@@ -309,6 +309,14 @@ class GoogleInteractionsModel(Model[Client]):
                 f'`ComputerTool` is not supported by `GoogleInteractionsModel`. Use `GoogleModel`{prefix} for computer '
                 f'use with {self.model_name!r}.'
             )
+        # Keyed on the model name as well as the profile: the `*-image` models have `supports_tools` off too, and
+        # Interactions calls tools on some of them (verified live 2026-12-08).
+        if (
+            model_request_parameters.function_tools
+            and not self.profile.get('supports_tools', True)
+            and 'gemini-nano-banana' in self.model_name
+        ):
+            raise UserError('Tools are not supported by this model.')
         return super().prepare_request(model_settings, model_request_parameters)
 
     async def count_tokens(
@@ -663,6 +671,7 @@ class GoogleInteractionsModel(Model[Client]):
         if tool.aspect_ratio:
             image_format['aspect_ratio'] = tool.aspect_ratio
         if tool.size not in (None, 'auto'):
+            _google_common.check_8k_image_size(tool.size, self.model_name)
             image_format['image_size'] = _IMAGE_SIZE.validate_python(tool.size)
         if tool.output_format not in (None, 'png'):
             image_format['mime_type'] = _IMAGE_MIME_TYPE.validate_python(f'image/{tool.output_format}')
