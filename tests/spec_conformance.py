@@ -40,7 +40,11 @@ from pydantic import ConfigDict, JsonValue, TypeAdapter
 from pydantic.errors import PydanticInvalidForJsonSchema, PydanticSchemaGenerationError, PydanticUserError
 from pydantic_core import PydanticOmit, SchemaError, ValidationError
 
-from pydantic_ai._spec import CapabilitySpec, _declaring_module, filter_serializable_type
+from pydantic_ai._spec import (
+    CapabilitySpec,
+    _declaring_module,  # pyright: ignore[reportPrivateUsage]
+    filter_serializable_type,
+)
 from pydantic_ai._utils import get_function_type_hints, is_str_dict
 from pydantic_ai.agent.spec import AgentSpec
 from pydantic_ai.capabilities import AbstractCapability
