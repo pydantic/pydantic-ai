@@ -524,7 +524,7 @@ The exception and response handlers in `fallback_on` run in workflow code, not i
 
 A model `ModelFallback` moves to is rebuilt for its activity like any model a run uses: a model name string is built on the worker, and a model instance must be registered with the durability capability's `models`, then given to `ModelFallback` by that name:
 
-```python {title="model_fallback_temporal.py" test="skip"}
+```python {title="model_fallback_temporal.py"}
 from pydantic_ai import Agent
 from pydantic_ai.capabilities import ModelFallback
 from pydantic_ai.durable_exec.temporal import TemporalDurability
@@ -559,7 +559,7 @@ A `FallbackModel` instead runs its whole chain inside one activity, along with t
 
 To move an agent to the capability, keep the first model as the agent's model and pass the rest, with the same `fallback_on`, to `ModelFallback`:
 
-```python {title="model_fallback_migration.py" test="skip" lint="skip"}
+```python {title="model_fallback_migration.py" test="skip - before/after fragment: primary, backup and is_blank are placeholders" lint="skip"}
 # Before
 agent = Agent(FallbackModel(primary, backup, fallback_on=[ModelAPIError, is_blank]))
 

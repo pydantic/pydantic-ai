@@ -109,7 +109,7 @@ clai --mcp-config mcp_servers.json
 
 You can specify a custom agent using the `--agent` flag with a module path and variable name:
 
-```python {title="custom_agent.py" test="skip"}
+```python {title="custom_agent.py"}
 from pydantic_ai import Agent
 
 agent = Agent('{{ openai:medium }}', instructions='You always respond in Italian.')
@@ -128,7 +128,7 @@ The format must be `module:variable` where:
 
 Additionally, you can directly launch CLI mode from an `Agent` instance using `Agent.to_cli_sync()`:
 
-```python {title="agent_to_cli_sync.py" test="skip" hl_lines=4}
+```python {title="agent_to_cli_sync.py" test="skip - opens an interactive prompt that waits on stdin" hl_lines=4}
 from pydantic_ai import Agent
 
 agent = Agent('{{ openai:medium }}', instructions='You always respond in Italian.')
@@ -137,7 +137,7 @@ agent.to_cli_sync()
 
 You can also use the async interface with `Agent.to_cli()`:
 
-```python {title="agent_to_cli.py" test="skip" hl_lines=6}
+```python {title="agent_to_cli.py" test="skip - opens an interactive prompt that waits on stdin" hl_lines=6}
 from pydantic_ai import Agent
 
 agent = Agent('{{ openai:medium }}', instructions='You always respond in Italian.')
@@ -155,7 +155,7 @@ marks it done when the result arrives, exactly as described under [CLI Usage](#c
 
 Both `Agent.to_cli()` and `Agent.to_cli_sync()` support a `message_history` parameter, allowing you to continue an existing conversation or provide conversation context:
 
-```python {title="agent_with_history.py" test="skip"}
+```python {title="agent_with_history.py" test="skip - opens an interactive prompt that waits on stdin"}
 from pydantic_ai import (
     Agent,
     ModelMessage,

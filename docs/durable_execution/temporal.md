@@ -96,7 +96,7 @@ brew install temporal
 temporal server start-dev
 ```
 
-```python {title="temporal_durability.py" test="skip"}
+```python {title="temporal_durability.py" test="skip - connects to a Temporal server"}
 import uuid
 
 from temporalio import workflow
@@ -180,7 +180,7 @@ For more information on how to use Temporal in Python applications, see their [P
 
 Any agent can be wrapped in a [`TemporalAgent`][pydantic_ai.durable_exec.temporal.TemporalAgent] to get a durable agent variant that can be used inside a Temporal workflow. At the time of wrapping, the agent's model and toolsets are frozen, activities are dynamically created for each, and the original model and toolsets are wrapped to call on the worker to execute the corresponding activities instead of directly performing the actions inside the workflow. The original agent can still be used as normal outside the Temporal workflow, but any changes to its model or toolsets after wrapping will not be reflected in the durable agent.
 
-```python {title="temporal_agent.py" test="skip"}
+```python {title="temporal_agent.py" test="skip - shows the deprecated TemporalAgent, whose warning fails the docs tests"}
 from pydantic_ai import Agent
 from pydantic_ai.durable_exec.temporal import TemporalAgent
 
@@ -451,7 +451,7 @@ For a tool you control, the simplest fix is to keep the bytes out of history ent
 
 Temporal solves this generally with [external storage](https://docs.temporal.io/external-storage), which transparently offloads any payload above a size threshold to your own store and puts a reference in history instead. It applies to every payload in both directions, so it covers the cases the `UserError` cannot. Configure it with an [`ExternalStorage`](https://docs.temporal.io/develop/python/data-handling/external-storage) on your `DataConverter`:
 
-```python {title="temporal_external_storage.py" test="skip" lint="skip"}
+```python {title="temporal_external_storage.py" test="skip - fragment: my_app is your own module" lint="skip"}
 import dataclasses
 
 from temporalio.client import Client
@@ -529,7 +529,7 @@ Rather than standing up a message queue, you can use Temporal's built-in [Workfl
 
 Set `event_stream_topic` on [`TemporalDurability`][pydantic_ai.durable_exec.temporal.TemporalDurability] and host an [`AgentEventStream`][pydantic_ai.durable_exec.temporal.AgentEventStream] in your workflow. Setting the topic enables streaming on its own, and it's orthogonal to `event_stream_handler`: if you also pass a handler, it still sees every event.
 
-```python {title="temporal_workflow_streams_workflow.py" test="skip"}
+```python {title="temporal_workflow_streams_workflow.py"}
 from temporalio import workflow
 
 with workflow.unsafe.imports_passed_through():
@@ -563,7 +563,7 @@ A consumer that holds only a workflow handle then observes the run as it happens
 [`stream_agent_events()`][pydantic_ai.durable_exec.temporal.TemporalDurability.stream_agent_events].
 This and the following snippets continue the workflow module above (they use its `agent`, `durability` and workflow classes) and take a `client` connected with [`PydanticAIPlugin`][pydantic_ai.durable_exec.temporal.PydanticAIPlugin], as in the [first example](#durable-agent):
 
-```python {title="temporal_workflow_streams_consumer.py" test="skip" lint="skip"}
+```python {title="temporal_workflow_streams_consumer.py" lint="skip"}
 from uuid import uuid4
 
 from temporalio.client import Client
@@ -591,7 +591,7 @@ Because the stream ends in an `AgentRunResultEvent`, it is exactly what a [`UIAd
 
 The adapter's two jobs split across the boundary: the HTTP handler turns the request into a protocol stream, and the workflow rebuilds the run arguments from the same request body.
 
-```python {title="temporal_workflow_streams_ui_workflow.py" test="skip" lint="skip"}
+```python {title="temporal_workflow_streams_ui_workflow.py" test="skip - fragment: agent and the imports come from the examples above" lint="skip"}
 @workflow.defn
 class ChatWorkflow(PydanticAIWorkflow):
     __pydantic_ai_agents__ = [agent]
@@ -614,7 +614,7 @@ class ChatWorkflow(PydanticAIWorkflow):
 
 The handler starts that workflow under an ID the frontend can come back to, and streams the topic:
 
-```python {title="temporal_workflow_streams_ui_handler.py" test="skip" lint="skip"}
+```python {title="temporal_workflow_streams_ui_handler.py" lint="skip"}
 from starlette.requests import Request
 from starlette.responses import Response
 
@@ -641,7 +641,7 @@ The workflow is the queue. Starting it hands the run to a Temporal worker, and t
 
 That also means the frontend can come back. Store the workflow ID alongside the conversation — under the same ownership you already enforce on the conversation itself — and a second endpoint reattaches a reconnecting client to a run it did not start:
 
-```python {title="temporal_workflow_streams_ui_reattach.py" test="skip" lint="skip"}
+```python {title="temporal_workflow_streams_ui_reattach.py" test="skip - fragment: Request, load_chat and client come from your web app" lint="skip"}
 async def get_chat(request: Request) -> Response:
     # Resolve the run through the conversation the caller owns. A workflow ID taken
     # straight off the path would let anyone replay anyone else's conversation, since
@@ -662,7 +662,7 @@ The window is bounded: a run whose terminal event nobody acknowledges finishes a
 
 Workflow Streams are offset-addressed, so a consumer that drops can resume where it left off — which is more than ordinary in-process streaming can offer. Checkpoint [`offset`][pydantic_ai.durable_exec.temporal.DurableAgentRunEvents.offset] as you go and reconnect with `from_offset=offset + 1`:
 
-```python {title="temporal_workflow_streams_resume.py" test="skip" lint="skip"}
+```python {title="temporal_workflow_streams_resume.py" test="skip - fragment: awaits at the top level, inside your own handler" lint="skip"}
 from temporalio.service import RPCError
 
 last_offset = -1
@@ -690,7 +690,7 @@ Offsets run over the whole stream rather than per topic, so a topic-filtered sub
 
 A model stream emits a [`PartDeltaEvent`][pydantic_ai.messages.PartDeltaEvent] per token, and every published event stays in the workflow's state for the life of the run. To keep both cost and workflow size down, pass a [`WorkflowStreamTopic`][pydantic_ai.durable_exec.temporal.WorkflowStreamTopic] instead of a bare name and filter:
 
-```python {title="temporal_workflow_streams_filter.py" test="skip"}
+```python {title="temporal_workflow_streams_filter.py"}
 from pydantic_ai.durable_exec.temporal import TemporalDurability, WorkflowStreamTopic
 from pydantic_ai.messages import PartDeltaEvent
 
@@ -735,7 +735,7 @@ Whole-run cancellation (see [Cancelling a Run](../agent.md#cancelling-a-run)) fo
 
 A signal handler runs on the workflow event loop and is recorded in history, so a token fired from one cancels the run at the same point on replay. Only fire the token from a signal handler (or other workflow code). Fired from anywhere else -- another thread, an activity, or code outside the workflow -- while a run is using it, it raises a [`UserError`][pydantic_ai.exceptions.UserError] and leaves the run and the token untouched, since that cancellation couldn't be replayed. Fired from elsewhere before any run has taken it, it can't be detected: the run then starts already cancelled at a point history doesn't record, and the workflow won't replay.
 
-```python {title="temporal_signal_cancellation.py" test="skip" requires="temporal_durability.py"}
+```python {title="temporal_signal_cancellation.py" requires="temporal_durability.py"}
 from temporalio import workflow
 
 from pydantic_ai import CancellationToken, RunCancelled
@@ -773,7 +773,7 @@ By default, cancelling a run while its model request activity streams stops it a
 
 To keep what was streamed, set `cancellation_type=ActivityCancellationType.WAIT_CANCELLATION_COMPLETED` in `model_activity_config`. A run then cancelled by its [`CancellationToken`][pydantic_ai.CancellationToken], by cancelling the workflow, or by `asyncio.wait_for()` waits for the activity, which returns what the stream produced when the cancellation reaches it. The message history keeps it as the run's last [`ModelResponse`][pydantic_ai.messages.ModelResponse], with `state='interrupted'`, as a cancelled run does outside durable execution: read it from `RunCancelled.all_messages()`, or from [`RunCancelled.from_cancellation()`][pydantic_ai.exceptions.RunCancelled.from_cancellation] after a workflow cancel or `wait_for()`.
 
-```python {title="temporal_keep_partial.py" test="skip"}
+```python {title="temporal_keep_partial.py"}
 from datetime import timedelta
 
 from temporalio.workflow import ActivityCancellationType, ActivityConfig
@@ -854,7 +854,7 @@ When the run continues, the events it emitted for that model request, like the [
 !!! warning "`continue_as_new` arguments share Temporal's per-payload size limit"
     Like activity and workflow inputs, each argument passed to `continue_as_new` counts against Temporal's per-payload size limit (see [Large Payloads](#large-payloads)). Bound the history you carry, for example by compacting it with a history-processing capability like [`ProcessHistory`][pydantic_ai.capabilities.ProcessHistory], or [offload large payloads to your own storage](#offloading-payloads-to-your-own-storage).
 
-```python {title="temporal_continue_as_new.py" test="skip"}
+```python {title="temporal_continue_as_new.py" test="skip - connects to a Temporal server"}
 from temporalio import workflow
 from temporalio.client import Client
 from temporalio.worker import Worker
@@ -923,7 +923,7 @@ Carrying `usage` and `usage_limits` across the boundary keeps [usage limits](../
 
 `continue_as_new` is scoped to a single run: it's called from inside one run, with that run's `RunContext`, so it can carry that run's conversation forward but knows nothing about the rest of the workflow. That doesn't help a workflow whose history grows because it fans out many small runs, say one per document. Check `workflow.info().is_continue_as_new_suggested()` yourself between runs instead, and continue with the work that's left:
 
-```python {title="temporal_continue_as_new_fan_out.py" test="skip"}
+```python {title="temporal_continue_as_new_fan_out.py"}
 from temporalio import workflow
 
 from pydantic_ai import Agent
@@ -959,7 +959,7 @@ Alternatively, run each agent run in a [child workflow](https://docs.temporal.io
 
 An OpenAI Responses model can reuse a [Responses WebSocket](../models/openai.md#responses-websockets) across model activities when the worker holds the registered model open. Install `pydantic-ai-slim[openai-realtime]`, set [`openai_transport='websocket'`][pydantic_ai.models.openai.OpenAIResponsesModelSettings.openai_transport], and enter the model around the worker's lifetime:
 
-```python {test="skip" gateway_toggle="skip"}
+```python {test="skip - connects to a Temporal server" gateway_toggle="skip"}
 from temporalio import workflow
 from temporalio.client import Client
 from temporalio.worker import Worker
@@ -1015,7 +1015,7 @@ Model strings work as expected. To customize how a model string is built — a c
 
 Here's an example showing how to pre-register and use multiple models:
 
-```python {title="multi_model_temporal.py" test="skip"}
+```python {title="multi_model_temporal.py"}
 import os
 
 from temporalio import workflow
@@ -1106,7 +1106,7 @@ Every activity Pydantic AI registers heartbeats in the background while it runs,
 
 Per-tool activity config lives on the tool's [`metadata`][pydantic_ai.toolsets.FunctionToolset.tool] field — [`TemporalDurability`][pydantic_ai.durable_exec.temporal.TemporalDurability] looks for a `'temporal'` key. You can set the metadata directly on the tool definition, or apply it across a selection of tools via the [`SetToolMetadata`][pydantic_ai.capabilities.SetToolMetadata] capability. See the [capabilities documentation][pydantic_ai.capabilities.SetToolMetadata] for the full selector vocabulary.
 
-```python {title="temporal_per_tool_config.py" test="skip"}
+```python {title="temporal_per_tool_config.py"}
 from datetime import timedelta
 
 from temporalio.workflow import ActivityConfig
@@ -1169,7 +1169,7 @@ separate workflow history instead of growing the parent's.
 Set the `'temporal'` metadata value to a dictionary whose only key is `'child_workflow'`. Its value
 accepts the same options as [`workflow.start_child_workflow()`](https://python.temporal.io/temporalio.workflow.html#start_child_workflow):
 
-```python {title="temporal_child_workflow.py" test="skip"}
+```python {title="temporal_child_workflow.py"}
 from datetime import timedelta
 
 from temporalio import workflow
@@ -1446,7 +1446,7 @@ Temporal generates telemetry events and metrics for each workflow and activity e
 
 To use Logfire with Temporal, you need to pass a [`LogfirePlugin`][pydantic_ai.durable_exec.temporal.LogfirePlugin] object to Temporal's `Client.connect()`:
 
-```py {title="logfire_plugin.py" test="skip" noqa="F841"}
+```py {title="logfire_plugin.py" test="skip - connects to a Temporal server" noqa="F841"}
 from temporalio.client import Client
 
 from pydantic_ai.durable_exec.temporal import LogfirePlugin, PydanticAIPlugin
@@ -1483,7 +1483,7 @@ AttributeError: partially initialized module 'pandas' has no attribute '_pandas_
 
 To fix this, you can use the [`temporalio.workflow.unsafe.imports_passed_through()`](https://python.temporal.io/temporalio.workflow._sandbox.unsafe.html#imports_passed_through) context manager to proactively import the package and not have it be reloaded in the workflow sandbox:
 
-```python {title="temporal_activity.py" test="skip" noqa="F401"}
+```python {title="temporal_activity.py" noqa="F401"}
 from temporalio import workflow
 
 with workflow.unsafe.imports_passed_through():
