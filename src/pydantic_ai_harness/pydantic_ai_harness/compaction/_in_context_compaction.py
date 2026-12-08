@@ -7,7 +7,7 @@ from collections.abc import Iterator, Sequence
 from contextlib import suppress
 from dataclasses import KW_ONLY, dataclass, replace
 from itertools import islice
-from typing import Any, Literal
+from typing import Literal
 
 from pydantic_ai.capabilities import AbstractCapability, CompactionRequest, CompactionResult
 from pydantic_ai.direct import model_request
@@ -22,8 +22,8 @@ from pydantic_ai.messages import (
     UserPromptPart,
 )
 from pydantic_ai.models import Model, ModelRequestParameters
-from pydantic_ai.settings import ModelSettings
-from pydantic_ai.tools import RunContext
+from pydantic_ai.settings import ModelSettings, ToolOrOutput
+from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai_harness.compaction._pinning import reinject_pinned
 from pydantic_ai_harness.compaction._shared import keep_standing_system_prompt, record_failed_compaction
 
@@ -155,7 +155,7 @@ def _capped(quote: _Quote, max_chars: int) -> _Quote:
 
 
 @dataclass
-class InContextCompaction(AbstractCapability[Any]):
+class InContextCompaction(AbstractCapability[AgentDepsT]):
     """Compacts the history with the conversation's own model, settings and tools, so the request reads the prompt cache.
 
     It sends the history before the turn being answered, the prefix the conversation's last request cached, with
@@ -166,8 +166,8 @@ class InContextCompaction(AbstractCapability[Any]):
 
     It's opt-in, and it's only cheaper while the prompt cache is warm. Letting the model answer in text can change
     the request beyond the instruction: under tool output it no longer forces a tool call, which Anthropic counts as
-    a `tool_choice` change that leaves the history uncached; a `tool_choice` setting that forces a call is sent
-    as `'auto'`; and native or prompted output is dropped.
+    a `tool_choice` change that leaves the history uncached; a `tool_choice` setting that forces a call is relaxed
+    to allow text, keeping its tools; and native or prompted output is dropped.
     Pinned parts are kept after the summary. When the record can't be parsed, a
     `'manual'` compaction raises [`UnexpectedModelBehavior`][pydantic_ai.exceptions.UnexpectedModelBehavior], and
     any other leaves the request to the next capability that compacts. A `'context_overflow'` is always left to
@@ -205,7 +205,7 @@ class InContextCompaction(AbstractCapability[Any]):
         if self.max_quote_chars <= len(_TRUNCATION_MARKER):
             raise ValueError(f'max_quote_chars must be more than {len(_TRUNCATION_MARKER)}.')
 
-    async def compact_history(self, ctx: RunContext[Any], request: CompactionRequest) -> CompactionResult | None:
+    async def compact_history(self, ctx: RunContext[AgentDepsT], request: CompactionRequest) -> CompactionResult | None:
         if request.reason == 'context_overflow':
             return None
         messages = request.messages
@@ -226,7 +226,7 @@ class InContextCompaction(AbstractCapability[Any]):
         response = await model_request(
             model,
             sent,
-            model_settings=_text_settings(conversation.settings),
+            model_settings=_text_settings(conversation.settings, parameters),
             model_request_parameters=parameters,
             instrument=False,
         )
@@ -293,11 +293,17 @@ def _with_instruction(prefix: list[ModelMessage], instruction: str, conversation
     return [*prefix, ModelRequest(parts=[part], conversation_id=conversation_id)]
 
 
-def _text_settings(settings: ModelSettings | None) -> ModelSettings | None:
-    """*settings*, without a `tool_choice` that forces a tool call, which would leave no room for the record."""
-    if settings is None or settings.get('tool_choice') in (None, 'auto', 'none'):
+def _text_settings(settings: ModelSettings | None, parameters: ModelRequestParameters) -> ModelSettings | None:
+    """*settings* with a `tool_choice` that forces a tool call relaxed to allow text, keeping its tools."""
+    choice = settings.get('tool_choice') if settings else None
+    if choice == 'required':
+        relaxed: ToolOrOutput | str = 'auto'
+    elif isinstance(choice, list):
+        names = {tool.name for tool in parameters.function_tools}
+        relaxed = ToolOrOutput(function_tools=[name for name in choice if name in names])
+    else:
         return settings
-    return {**settings, 'tool_choice': 'auto'}
+    return {**(settings or {}), 'tool_choice': relaxed}
 
 
 def _text_parameters(parameters: ModelRequestParameters, model: Model) -> ModelRequestParameters:

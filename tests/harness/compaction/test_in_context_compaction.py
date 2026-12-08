@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Any
 
 import pytest
 from logfire.testing import CaptureLogfire
@@ -16,7 +16,9 @@ from pydantic_ai.messages import (
     CompactionPart,
     ModelMessage,
     ModelRequest,
+    ModelRequestPart,
     ModelResponse,
+    ModelResponsePart,
     RetryFeedbackPart,
     RetryInfo,
     SystemPromptPart,
@@ -28,6 +30,8 @@ from pydantic_ai.messages import (
 from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings
+from pydantic_ai.settings import ModelSettings, ToolOrOutput
+from pydantic_ai.tools import AgentDepsT
 from pydantic_ai.usage import RequestUsage, UsageLimits
 from pydantic_ai_harness.compaction import InContextCompaction, pin
 from tests._inline_snapshot import snapshot
@@ -84,12 +88,12 @@ class Recorder:
 
 
 @dataclass
-class Summarize(AbstractCapability[Any]):
+class Summarize(AbstractCapability[AgentDepsT]):
     """The next capability that compacts."""
 
     calls: int = 0
 
-    async def compact_history(self, ctx: RunContext[Any], request: CompactionRequest) -> CompactionResult | None:
+    async def compact_history(self, ctx: RunContext[AgentDepsT], request: CompactionRequest) -> CompactionResult | None:
         self.calls += 1
         part = CompactionPart(content='summarized')
         standing = [p for p in request.messages[0].parts if isinstance(p, SystemPromptPart)]
@@ -97,7 +101,7 @@ class Summarize(AbstractCapability[Any]):
         return CompactionResult(messages=[opening, request.messages[-1]], part=part, handler='summarize')
 
 
-def sent_parts(messages: list[ModelMessage]) -> list[Any]:
+def sent_parts(messages: list[ModelMessage]) -> list[ModelRequestPart | ModelResponsePart]:
     return [part for message in messages for part in message.parts]
 
 
@@ -133,6 +137,7 @@ class TestInContextCompaction:
         system, part, kept = sent_parts(recorder.requests[0])
         assert system == messages[0].parts[0]
         assert isinstance(part, CompactionPart)
+        assert isinstance(kept, UserPromptPart)
         assert kept.content == 'Book it.'
         assert part.content == snapshot("""\
 The user asked for a flight to Lisbon; the assistant found FL123. <quote source="user">book it all</quote>
@@ -257,7 +262,22 @@ Excerpts quoted when the conversation was compacted. Their sources are as the su
         assert model.cancelled == [suspended]
         assert summarize.calls == 1
 
-    async def test_a_forced_tool_choice_is_sent_as_auto(self):
+    async def test_a_required_tool_choice_is_relaxed(self):
+        @dataclass
+        class RequireTools(AbstractCapability[AgentDepsT]):
+            def get_model_settings(self) -> Callable[[RunContext[AgentDepsT]], ModelSettings]:
+                return lambda ctx: {'tool_choice': 'required' if ctx.run_step <= 1 else 'auto'}
+
+        recorder = Recorder(record='<summary>s</summary>')
+        agent = Agent(FunctionModel(recorder), tools=[search], capabilities=[RequireTools(), InContextCompaction()])
+
+        await agent.run('next', message_history=history(), compact=True)
+
+        [(_, info)] = recorder.compactions
+        assert info.model_settings is not None
+        assert info.model_settings.get('tool_choice') == 'auto'
+
+    async def test_a_tool_choice_list_is_relaxed_to_its_function_tools(self):
         class Booking(BaseModel):
             flight: str
 
@@ -272,7 +292,8 @@ Excerpts quoted when the conversation was compacted. Their sources are as the su
         agent = Agent(
             FunctionModel(respond),
             output_type=Booking,
-            model_settings={'tool_choice': ['final_result']},
+            tools=[search],
+            model_settings={'tool_choice': ['final_result', 'search']},
             capabilities=[InContextCompaction()],
         )
 
@@ -280,7 +301,7 @@ Excerpts quoted when the conversation was compacted. Their sources are as the su
 
         [(sent, info)] = recorder.compactions
         assert info.model_settings is not None
-        assert info.model_settings.get('tool_choice') == 'auto'
+        assert info.model_settings.get('tool_choice') == ToolOrOutput(function_tools=['search'])
         assert isinstance(last := sent[-1], ModelRequest)
         assert last.conversation_id == 'conv-1'
 

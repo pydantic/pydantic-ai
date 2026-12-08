@@ -409,7 +409,7 @@ def _check_summarizing(merged: SummarizingCompaction[None]) -> None:
     assert merged.keep_messages == 7
 
 
-def _check_in_context(merged: InContextCompaction) -> None:
+def _check_in_context(merged: InContextCompaction[None]) -> None:
     assert merged.max_quotes == 5
 
 
@@ -726,7 +726,7 @@ CASES: dict[str, CapabilityCase] = {
     'InContextCompaction': CapabilityCase(
         Combines(
             'two would each make a record request, the second compacting the first record',
-            lambda: (InContextCompaction(max_quotes=3), InContextCompaction(max_quotes=5)),
+            lambda: (InContextCompaction[None](max_quotes=3), InContextCompaction[None](max_quotes=5)),
             _check_in_context,
         ),
     ),
