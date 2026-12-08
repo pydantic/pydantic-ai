@@ -644,7 +644,9 @@ async def test_a_sessions_reviews_are_recorded_as_auxiliary_usage(tmp_path: Path
     assert [usage.source for usage in shell.session.auxiliary_usage] == ['permissions_review']
 
 
-async def test_a_steer_during_the_review_sends_the_command_to_the_user() -> None:
+@pytest.mark.parametrize(('conversation', 'cleared'), [('c', False), ('fork', True)])
+async def test_a_steer_during_the_review_sends_the_command_to_the_user(conversation: str, cleared: bool) -> None:
+    """Only a review that saw the user's prompt goes stale when they steer; a fork's, judged on harm alone, holds."""
     typed: list[str | list[str]] = ['list the files']
 
     def clear_while_the_user_steers(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -660,10 +662,10 @@ async def test_a_steer_during_the_review_sends_the_command_to_the_user() -> None
         model=FunctionModel(clear_while_the_user_steers),
         usage=RunUsage(),
         messages=[ModelResponse(parts=[call])],
-        conversation_id='c',
+        conversation_id=conversation,
     )
     assert permissions.review is not None
-    assert not await permissions.review(ctx, call)
+    assert await permissions.review(ctx, call) is cleared
 
 
 async def test_a_cells_command_is_reviewed_by_its_own_cell_even_when_ids_collide(tmp_path: Path) -> None:

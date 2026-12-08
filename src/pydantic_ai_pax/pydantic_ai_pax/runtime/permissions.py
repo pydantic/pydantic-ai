@@ -117,12 +117,13 @@ def session_permissions(
             return True
         own = conversation_id()
         typed = typed_prompt()
+        prompt = typed if own is not None and ctx.conversation_id == own else None
         with capture_run_messages() as reviewed:
-            cleared = await review_call(ctx, call, typed if own is not None and ctx.conversation_id == own else None)
+            cleared = await review_call(ctx, call, prompt)
         if reviewed and record_usage is not None:
             await record_usage(ctx.conversation_id, reviewed)
-        # A steer during the review may withdraw what the user asked for, so the old verdict no longer holds.
-        return cleared and typed_prompt() is typed
+        # A steer during the review may withdraw what the reviewer was shown the user asked for.
+        return cleared and (prompt is None or typed_prompt() is typed)
 
     permissions = Permissions[AgentDepsT](lambda ctx: mode(), review=review)
     return (
