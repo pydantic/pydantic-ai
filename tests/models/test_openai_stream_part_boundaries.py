@@ -775,3 +775,33 @@ async def test_empty_start_thinking_tag_streaming(allow_model_requests: None, ch
             ThinkingPart(content='Reasoning', id='content', provider_name='openai'),
             TextPart('Answer'),
         ]
+
+
+async def test_empty_start_thinking_tag_resumed_text_after_tool_call_stays_text(allow_model_requests: None):
+    model = OpenAIChatModel(
+        'test',
+        provider=OpenAIProvider(
+            openai_client=MockOpenAI.create_mock_stream(
+                [
+                    text_chunk('Reasoning</think>Hello'),
+                    struc_chunk('lookup', '{"value":1}'),
+                    text_chunk(' world', finish_reason='tool_calls'),
+                ]
+            )
+        ),
+        profile=OpenAIModelProfile(thinking_tags=('', '</think>')),
+    )
+    async with model.request_stream(
+        [ModelRequest(parts=[UserPromptPart('Look up.')])],
+        None,
+        ModelRequestParameters(),
+    ) as response:
+        async for _ in response:
+            pass
+
+    assert response.get().parts == [
+        ThinkingPart(content='Reasoning', id='content', provider_name='openai'),
+        TextPart('Hello'),
+        ToolCallPart(tool_name='lookup', args='{"value":1}', tool_call_id=IsStr()),
+        TextPart(' world'),
+    ]

@@ -303,7 +303,12 @@ class ModelResponsePartsManager:
         """
         # Text held back for another vendor ID came first, so it's released before this delta's text is added.
         yield from self.release_held_text(keep=(vendor_part_id,))
-        if thinking_tags is None:
+        if thinking_tags is None or (
+            not thinking_tags[0]
+            and thinking_tags[1]
+            and vendor_part_id not in self._embedded_thinking
+            and any(not existing.scanner.awaiting_empty_open for existing in self._embedded_thinking.values())
+        ):
             yield from self._handle_plain_text_delta(
                 vendor_part_id, content, id, provider_name, provider_details, citations, ignore_leading_whitespace
             )

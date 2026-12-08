@@ -919,6 +919,28 @@ def test_empty_start_thinking_tag_does_not_reenter_after_tool_call(vendor_part_i
         ]
 
 
+def test_empty_start_thinking_tag_does_not_reenter_on_new_vendor_part_id():
+    manager = ModelResponsePartsManager(model_request_parameters=ModelRequestParameters())
+    list(
+        manager.handle_text_delta(
+            vendor_part_id=('content', 0), content='think</think>Hello', thinking_tags=EMPTY_START_THINK_TAGS
+        )
+    )
+    list(manager.handle_tool_call_delta_events(vendor_part_id='tool', tool_name='t', args='{}'))
+    list(
+        manager.handle_text_delta(
+            vendor_part_id=('content', 1), content='world</think>', thinking_tags=EMPTY_START_THINK_TAGS
+        )
+    )
+    list(manager.flush_text_tags())
+    assert manager.get_parts() == [
+        ThinkingPart('think'),
+        TextPart('Hello'),
+        ToolCallPart('t', '{}', IsStr()),
+        TextPart('world</think>'),
+    ]
+
+
 def test_every_chunking_of_empty_start_thinking_text_gives_the_same_parts():
     fragments = ['<', '>', '/', ' ', '\n', 'a', 'b c', 'think', '</think>', '</thi', 'nk>']
     rng = random.Random(4740)
