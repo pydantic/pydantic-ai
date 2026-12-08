@@ -35,6 +35,7 @@ from pydantic_ai_pax.builtin_plugins.web.protocol import (
     fork_entry,
     fork_notice,
     history_entries,
+    history_images,
     queued_item,
     usage_info,
     usage_report,
@@ -95,14 +96,7 @@ class SessionChannel:
         self._steered = 0
         self._prompt_images: list[BinaryContent] = []
         """The running turn's prompt and steering images, held until its run adds them to the conversation."""
-        self._images = (self.id, ImageIds())
-
-    @property
-    def _image_ids(self) -> ImageIds:
-        """The held conversation's image IDs, started afresh on a switch so the last one's images are no longer served."""
-        if self._images[0] != self.id:
-            self._images = (self.id, ImageIds())
-        return self._images[1]
+        self._image_ids = ImageIds()
 
     @property
     def id(self) -> str:
@@ -152,7 +146,9 @@ class SessionChannel:
 
     def image(self, image_id: str) -> BinaryContent | None:
         """The image the transcript lists as `image_id`: the running turn's, or one of the conversation's prompts'."""
-        return self._image_ids.find(image_id)
+        found = self._image_ids.find(image_id)
+        held = [*self._prompt_images, *history_images(self.messages)]
+        return found if any(found is image for image in held) else None
 
     def status(self) -> StatusInfo:
         status = self.session.status

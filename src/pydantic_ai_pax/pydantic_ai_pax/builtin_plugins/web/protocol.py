@@ -1195,6 +1195,18 @@ def user_item(part: UserPromptPart, *, id: str, image_ids: ImageIds | None = Non
     )
 
 
+def history_images(messages: Sequence[ModelMessage]) -> list[BinaryContent]:
+    """Every image the prompts of a history carry."""
+    return [
+        image
+        for message in messages
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, UserPromptPart)
+        for image in user_images(part)
+    ]
+
+
 def history_items(messages: Sequence[ModelMessage], *, image_ids: ImageIds | None = None) -> list[Item]:
     """The transcript items of a saved or finished history, without `history_entries`' usage lines."""
     return [entry for entry in history_entries(messages, image_ids=image_ids) if isinstance(entry, Item)]

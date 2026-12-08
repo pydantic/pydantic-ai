@@ -698,9 +698,12 @@ def test_a_session_lets_go_of_the_images_its_history_drops(make_web: 'MakeWeb') 
     web_.portal.call(conversation.commit_messages, [ModelRequest(parts=[UserPromptPart(prompt)])])
     web_.portal.call(channel.run_ended, 'completed')
     del prompt
-    assert channel.image(image_id(red)) is not None, 'from the history'
-    # As `/compact` replaces the history.
+    held = channel.image(image_id(red))
+    assert held is not None, 'from the history'
+    # As `/compact` replaces the history; an in-flight request still holding the image doesn't make it served.
     web_.portal.call(conversation.commit_messages, list[ModelMessage]())
+    assert channel.image(image_id(red)) is None
+    del held
     gc.collect()
     assert channel.image(image_id(red)) is None
 
