@@ -24,7 +24,7 @@ from pydantic_ai.messages import (
     UserPromptPart,
 )
 from pydantic_ai.models import Model, ModelRequestParameters
-from pydantic_ai.settings import ModelSettings, ToolOrOutput
+from pydantic_ai.settings import ModelSettings, ToolChoice, ToolOrOutput
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai_harness.compaction._pinning import reinject_pinned
 from pydantic_ai_harness.compaction._shared import (
@@ -322,7 +322,7 @@ def _text_settings(settings: ModelSettings | None, parameters: ModelRequestParam
     """*settings* with a `tool_choice` that forces a tool call relaxed to allow text, keeping its tools."""
     choice = settings.get('tool_choice') if settings else None
     if choice == 'required':
-        relaxed: ToolOrOutput | str = 'auto'
+        relaxed: ToolChoice = 'auto'
     elif isinstance(choice, list):
         names = {tool.name for tool in parameters.function_tools}
         relaxed = ToolOrOutput(function_tools=[name for name in choice if name in names])
