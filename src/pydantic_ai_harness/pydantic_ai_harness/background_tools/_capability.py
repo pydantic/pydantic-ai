@@ -726,6 +726,8 @@ class BackgroundTools(AbstractCapability[AgentDepsT]):
         # Only the calls this capability started: other work can share their kind.
         works = [*self._works.values()]
         settled = _SettledCount(len(works))
+        # Loose tasks drained in the `finally`, not a task group: a retry past its budget raises from this loop, and a
+        # group would wrap that error in an `ExceptionGroup`.
         waiters = [asyncio.create_task(work.wait()) for work in works]
         for waiter in waiters:
             waiter.add_done_callback(settled.add)
