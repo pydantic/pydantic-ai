@@ -74,12 +74,13 @@ class PendingMessageDrainCapability(AbstractCapability[Any]):
         messages exactly as delivered here. Not when the request resumes a suspended response, where the
         messages wait for the next request.
         """
+        run_queue(ctx).mark_request_started()
         if resumes_suspended_response(request_context):
             return request_context
         return deliver_asap_messages(ctx, request_context)
 
 
-def _record_at_pause(ctx: RunContext[Any], recorded: list[PendingMessage], *, pause: bool = True) -> None:
+def _record_undelivered(ctx: RunContext[Any], recorded: list[PendingMessage], *, pause: bool) -> None:
     """Append what was queued to the history of a run that pauses or ends with its output, undelivered.
 
     At a deferred-tool pause the content is marked as part of the pause, so resuming the history pauses again
@@ -106,10 +107,12 @@ def drain_pending_messages_at_end(
 ) -> _agent_graph.AgentNode[Any, Any] | End[FinalResult[Any]]:
     """Drain pending messages after all capability hooks if the agent would terminate.
 
-    Drain `'asap'` messages first (anything that arrived after the most recent
-    `before_model_request` and would otherwise be lost), then `'when_idle'` messages.
-    Each priority is appended independently so the history keeps the priority split
-    visible (matches pi-mono's separate steering / follow-up turns). On the wire,
+    An output tool's validated result ends the run when the only content queued is `'asap'` content that arrived
+    during its final step: that's recorded after the output, undelivered, so the next run continuing the history
+    delivers it. A text output doesn't: a model that ends its turn with text while background work runs expects
+    that work's result in the same run.
+    Otherwise the run continues with the queued messages, `'asap'` first, then `'when_idle'`. Each priority is
+    appended independently so the history keeps the priority split visible. On the wire,
     `_clean_message_history` re-merges adjacent requests with compatible instructions,
     so the model still sees one turn.
 
@@ -138,20 +141,18 @@ def drain_pending_messages_at_end(
         run_queue(ctx).close()
         return result
     if isinstance(result.data.output, DeferredToolRequests):
-        _record_at_pause(ctx, run_queue(ctx).drain_at_pause() or [])
+        _record_undelivered(ctx, run_queue(ctx).drain_at_pause() or [], pause=True)
         return result
 
-    # PROTOTYPE (#16679, decision 932): a validated final output wins over `'asap'` content that arrived
-    # during the final step: it's recorded after the final step, undelivered, the way a deferred-tool pause
-    # records it, so the next run continuing this history delivers it. `'when_idle'` content still continues
-    # the run, since being delivered when the agent would otherwise end is what that priority asks for; any
-    # `'asap'` content goes with it, as today.
-    queue = run_queue(ctx)
-    if not any(pending.priority == 'when_idle' for pending in queue):
-        _record_at_pause(ctx, queue.drain_at_pause() or [], pause=False)
-        return result
-    leftover_asap, when_idle = queue.drain_at_end()
-    return _redirect_with(ctx, [*leftover_asap, *when_idle])
+    # An output tool's validated result ends the run: `'asap'` content that arrived during its final step is
+    # recorded after it, undelivered, and the next run continuing the history delivers it. Content that asks to be
+    # delivered before the run ends (`'when_idle'`, or `'asap'` held from an earlier request) still continues the
+    # run, and so does anything queued at a text output, which is how a model waits for background work.
+    carried, continuing = run_queue(ctx).drain_at_output(carry_over=result.data.tool_name is not None)
+    if continuing:
+        return _redirect_with(ctx, continuing)
+    _record_undelivered(ctx, carried, pause=False)
+    return result
 
 
 def _redirect_with(ctx: RunContext[Any], drained: list[PendingMessage]) -> ModelRequestNode[Any, Any]:

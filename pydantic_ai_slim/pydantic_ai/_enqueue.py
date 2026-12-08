@@ -333,7 +333,8 @@ class PendingMessage:
     """When to deliver these messages:
 
     - `'asap'`: at the earliest opportunity (next model request, or redirect if the agent
-        would otherwise terminate).
+        would otherwise terminate). Content that arrives while the model produces an output tool call that
+        ends the run carries over to the next run instead, recorded after the output, undelivered.
     - `'when_idle'`: only when the agent would otherwise terminate, after `'asap'` messages.
     """
 
@@ -347,6 +348,14 @@ class PendingMessage:
 
     - `'append'`: after what the history already holds.
     - `'before_prompt'`: right before the user prompt in the request being sent, when it holds one.
+    """
+
+    _queued_before_request: bool = field(default=False, repr=False, compare=False)
+    """Whether this content was already queued when one of the run's model requests started.
+
+    Content queued later arrived during the step in progress, so if that step's output tool call ends the run,
+    `'asap'` content carries over to the next run instead of continuing this one. Set by
+    `PendingMessageQueue.mark_request_started`.
     """
 
     _tool_call: tuple[str, int] | None = field(default=None, repr=False, compare=False)
@@ -536,11 +545,23 @@ class PendingMessageQueue(list[PendingMessage]):
             loads, self._capability_loads = self._capability_loads, []
             return loads
 
-    def drain_at_end(self) -> tuple[list[PendingMessage], list[PendingMessage]]:
-        """Drain both priorities, or atomically close a queue with nothing that continues the run.
+    def mark_request_started(self) -> None:
+        """Mark what's queued now as queued before a model request, so it doesn't carry over at a final output."""
+        with self._lock:
+            for pending in self:
+                pending._queued_before_request = True  # pyright: ignore[reportPrivateUsage]
 
-        Queued capability loads stay queued for the request the drained messages continue the run with,
-        or are dropped with the run: a load alone never continues it.
+    def drain_at_output(self, *, carry_over: bool) -> tuple[list[PendingMessage], list[PendingMessage]]:
+        """Drain the queue of a run that produced a validated output, as `(carried over, continuing the run)`.
+
+        With `carry_over` (the output came from an output tool call), `'asap'` content that arrived during the step
+        that produced it carries over to the next run:
+        it's recorded after the output, undelivered. Anything else queued continues the run, as before: `'when_idle'`
+        content, which asks to be delivered when the run would otherwise end, `'asap'` content held from an earlier
+        request (such as one that resumed a suspended response), and content that can't be recorded after the
+        output (a `ModelResponse` or an interrupted request). When anything continues the run, everything does,
+        `'asap'` first. With nothing queued, or nothing that continues the run, the queue closes atomically, so an `enqueue`
+        racing the run's end is either drained here or rejected.
         """
         with self._lock:
             asap = self._pop_priority('asap')
@@ -548,7 +569,24 @@ class PendingMessageQueue(list[PendingMessage]):
             if not asap and not when_idle:
                 self._capability_loads.clear()
                 self._closed = True
-            return asap, when_idle
+                return [], []
+            if (
+                not carry_over
+                or when_idle
+                or any(
+                    pending._queued_before_request  # pyright: ignore[reportPrivateUsage]
+                    or any(
+                        isinstance(message, ModelResponse) or message.state != 'complete'
+                        for message in pending.messages
+                    )
+                    for pending in asap
+                )
+            ):
+                return [], [*asap, *when_idle]
+            # Nothing continues the run, so the queued capability loads go with it: a load alone never continues it.
+            self._capability_loads.clear()
+            self._closed = True
+            return asap, []
 
     def drain_at_pause(self) -> list[PendingMessage] | None:
         """Close the queue for a deferred-tool pause and drain it, or leave its messages queued if one can't be recorded.

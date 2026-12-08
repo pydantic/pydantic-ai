@@ -71,7 +71,7 @@ from pydantic_ai.models import (
 )
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
-from pydantic_ai.output import PendingModelResponse
+from pydantic_ai.output import PendingModelResponse, ToolOutput
 from pydantic_ai.result import AgentStream
 from pydantic_ai.run import AgentRunResult, AgentRunResultEvent
 from pydantic_ai.tools import DeferredToolRequests
@@ -141,7 +141,7 @@ def test_sync_enqueue_does_not_race_pending_message_drain(at_end: bool):
         pending_messages=queue,
     )
 
-    drain = queue.drain_at_end if at_end else lambda: queue.pop_priority('asap')
+    drain = (lambda: queue.drain_at_output(carry_over=True)) if at_end else lambda: queue.pop_priority('asap')
     with ThreadPoolExecutor(max_workers=2) as executor:
         drain_future = executor.submit(drain)
         assert drain_started.wait(timeout=5)
@@ -2115,30 +2115,18 @@ async def test_enqueue_asap_with_rich_message_history_tail():
     )
 
 
-async def test_enqueue_asap_drains_at_end_if_arrived_during_final_step():
-    """`'asap'` arriving during the final step (after its `before_model_request` drain) still gets delivered.
+async def test_enqueue_asap_arriving_during_final_step_carries_over_to_the_next_run():
+    """`'asap'` content arriving during the step whose output tool call ends the run doesn't continue it.
 
-    Simulates the background-tools pattern: a long-running task completes *during* what
-    would have been the model's final response. The enqueue happens after the step's
-    `before_model_request` drain has already fired, so the message can only be picked up
-    by the end-of-run drain (matching pi-mono's drain-on-end). Without this fallback the
-    message would be lost. `'asap'` semantically means "deliver at the earliest opportunity"
-    — including redirecting if the agent would otherwise terminate before another call.
+    A task completes *during* the model's final response, after the step's `before_model_request` drain fired.
+    The output tool's result stands, and the content is recorded after it, undelivered, so the next run continuing
+    the history sends it with its first request (#16679).
     """
-    call_count = 0
+    received: list[list[ModelMessage]] = []
 
     def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        nonlocal call_count
-        call_count += 1
-        if call_count == 1:
-            return ModelResponse(
-                parts=[TextPart(content='would-have-ended')],
-                usage=RequestUsage(input_tokens=10, output_tokens=5),
-            )
-        return ModelResponse(
-            parts=[TextPart(content='final after late asap')],
-            usage=RequestUsage(input_tokens=10, output_tokens=5),
-        )
+        received.append(messages)
+        return ModelResponse(parts=[ToolCallPart('final_result', {'response': f'answer {len(received)}'})])
 
     @dataclass
     class BackgroundTaskCap(AbstractCapability[Any]):
@@ -2158,47 +2146,23 @@ async def test_enqueue_asap_drains_at_end_if_arrived_during_final_step():
                 self.fired = True
             return response
 
-    agent = Agent(FunctionModel(model_fn), capabilities=[BackgroundTaskCap()])
+    agent = Agent(FunctionModel(model_fn), output_type=ToolOutput(str), capabilities=[BackgroundTaskCap()])
 
     result = await agent.run('Hello')
-    assert result.output == 'final after late asap'
-    assert call_count == 2
-    # The 'asap' message landed in its own ModelRequest before the final response,
-    # not lost despite the agent producing a no-tool-call response.
-    assert result.all_messages() == snapshot(
-        [
-            ModelRequest(
-                parts=[UserPromptPart(content='Hello', timestamp=IsDatetime())],
-                timestamp=IsDatetime(),
-                run_id=IsStr(),
-                conversation_id=IsStr(),
-            ),
-            ModelResponse(
-                parts=[TextPart(content='would-have-ended')],
-                usage=RequestUsage(input_tokens=10, output_tokens=5),
-                model_name='function:model_fn:',
-                model_id='function:function:model_fn:',
-                timestamp=IsDatetime(),
-                run_id=IsStr(),
-                conversation_id=IsStr(),
-            ),
-            ModelRequest(
-                parts=[UserPromptPart(content='background task result', timestamp=IsDatetime())],
-                timestamp=IsDatetime(),
-                run_id=IsStr(),
-                conversation_id=IsStr(),
-            ),
-            ModelResponse(
-                parts=[TextPart(content='final after late asap')],
-                usage=RequestUsage(input_tokens=10, output_tokens=5),
-                model_name='function:model_fn:',
-                model_id='function:function:model_fn:',
-                timestamp=IsDatetime(),
-                run_id=IsStr(),
-                conversation_id=IsStr(),
-            ),
-        ]
-    )
+    assert result.output == 'answer 1'
+    assert len(received) == 1
+    *_, carried = result.new_messages()
+    assert isinstance(carried, ModelRequest)
+    assert [part.content for part in carried.parts if isinstance(part, UserPromptPart)] == ['background task result']
+
+    following = await agent.run('Next', message_history=result.all_messages())
+    assert following.output == 'answer 2'
+    first_request = received[1][-1]
+    assert isinstance(first_request, ModelRequest)
+    assert [part.content for part in first_request.parts if isinstance(part, UserPromptPart)] == [
+        'background task result',
+        'Next',
+    ]
 
 
 async def test_enqueue_at_deferred_tool_pause_is_recorded_without_another_model_request():

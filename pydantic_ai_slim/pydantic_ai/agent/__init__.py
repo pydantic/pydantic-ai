@@ -5494,7 +5494,7 @@ class _PreparedAgentRun(Generic[_PreparedDepsT, _PreparedOutputT]):
             graph_deps.cancellation.bind()
             stack.callback(graph_deps.cancellation.finish)
             # Nothing drains the queue once the graph stops, so reject later enqueues instead of
-            # stranding them. A normal finish already closed it inside `drain_at_end`.
+            # stranding them. A normal finish already closed it inside `drain_at_output`.
             stack.callback(pending_message_queue.close)
             # However the run ends, cancel the in-flight work that doesn't outlive it. A normal run already did, below,
             # before its toolset exited; this covers a run that fails before entering its toolset.

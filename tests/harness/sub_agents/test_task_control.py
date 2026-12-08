@@ -25,7 +25,7 @@ from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from pydantic import TypeAdapter
 
-from pydantic_ai import Agent, AgentRunResult, RunContext
+from pydantic_ai import Agent, AgentRunResult, RunContext, ToolOutput
 from pydantic_ai.agent import AbstractAgent
 from pydantic_ai.capabilities import AbstractCapability, HandleDeferredToolCalls, PrefixTools, on_event
 from pydantic_ai.capabilities.abstract import ValidatedToolArgs
@@ -766,6 +766,43 @@ class TestSubAgentsTaskControl:
         with anyio.fail_after(WAIT):
             result = await parent.run('Go.')
         assert "call the delegate tool with `agent_name='researcher'`" in result.output
+
+    async def test_a_report_arriving_with_the_output_carries_over_instead_of_continuing_the_run(self) -> None:
+        """A task that settles while the parent produces its output reports to the next run (#16679)."""
+        release = anyio.Event()
+
+        async def finish_child(messages: list[ModelMessage]) -> ModelResponse:
+            await release.wait()
+            return text('child done')
+
+        @dataclass
+        class ReleaseWithOutput(AbstractCapability[Any]):
+            """Lets the task settle after the parent's final response, before its output is processed."""
+
+            async def after_model_request(
+                self, ctx: RunContext[Any], *, request_context: Any, response: ModelResponse
+            ) -> ModelResponse:
+                if any(isinstance(part, ToolCallPart) and part.tool_name == 'final_result' for part in response.parts):
+                    release.set()
+                    while not ctx.pending_messages:
+                        await anyio.lowlevel.checkpoint()
+                return response
+
+        parent = Agent(
+            scripted(
+                call('delegate_task', agent_name='researcher', task='Slow.', background=True),
+                call('final_result', response='Done.'),
+            ),
+            output_type=ToolOutput(str),
+            capabilities=[controlled(researcher(Agent(scripted(finish_child)))), ReleaseWithOutput()],
+        )
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            result = await parent.run('Go.')
+        assert result.output == 'Done.'
+        assert sum(isinstance(message, ModelResponse) for message in result.all_messages()) == 2
+        *_, carried = result.all_messages()
+        assert isinstance(carried, ModelRequest)
+        assert task_texts([carried])[-1].endswith('">child done</task_output>')
 
     async def test_list_tasks_shows_each_task_once_with_its_status(self) -> None:
         gate = Gate()
