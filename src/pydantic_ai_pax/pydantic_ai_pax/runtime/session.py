@@ -1438,12 +1438,17 @@ class Session(Generic[DepsT, OutputT]):
         finally:
             _FOLDER_AUTHORITY.reset(token)
 
+    @property
+    def configured_capabilities(self) -> list[AgentCapability[DepsT]]:
+        """The agent's own capabilities and the ones a caller passed as `plugins`: what a run's workspace comes from."""
+        return [*(agent_capabilities(self.agent) or ()), *self.plugins]
+
     def _add_local_workspace(self, capabilities: list[AgentCapability[DepsT]]) -> bool:
         """Add Pax's `LocalWorkspace` to a run's `capabilities` unless a configured one supplies it; whether it did.
 
         It reads `trust` once, for that workspace and for the run's `folder_authority`, inside `_folder_authority`.
         """
-        configured = [*(agent_capabilities(self.agent) or ()), *self.plugins]
+        configured = self.configured_capabilities
         authority: Authority = 'operator' if self.trust is None else self.trust.authority
         _FOLDER_AUTHORITY.set((self.workspace, authority))
         path_authority = global_files_authority(self.global_instruction_files(), working_dir=self.workspace)

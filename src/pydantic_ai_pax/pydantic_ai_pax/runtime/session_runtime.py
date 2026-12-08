@@ -287,16 +287,16 @@ def _attach_trust(
 ) -> None:
     """Give `session` its folder's shared trust on `process`, with its footer indicator and `/trust`.
 
-    A session whose agent chose its own workspace folder (see `needs_folder_trust`) gets none: its workspace keeps
+    A session whose agent, or a caller's plugins, chose its own workspace folder (see `needs_folder_trust`) gets none: its workspace keeps
     the authority the agent declared, nobody is asked, and nothing says the folder is untrusted.
     """
     session.resolve_trust = process.resolve_trust
     if not needs_folder_trust(
-        agent_capabilities(session.agent) or (), folder_pax_picked(Path(session.workspace), session.agent_folder)
+        session.configured_capabilities, folder_pax_picked(Path(session.workspace), session.agent_folder)
     ):
         return
     session.trust = process.trust_for(
-        trust_folder(agent_capabilities(session.agent) or (), Path(session.workspace), session.agent_folder),
+        trust_folder(session.configured_capabilities, Path(session.workspace), session.agent_folder),
         initial=trust,
     )
     status.trust = lambda: None if session.trust is None else session.trust.level
@@ -313,7 +313,7 @@ def _attach_trust(
 async def _trust_command(session: Session[DepsT, OutputT], process: ClaiProcess[DepsT], args: list[str]) -> str:
     """`/trust` for `session`, which `_attach_trust` registers it on only when it gave the session a trust decision."""
     assert session.trust is not None, '`/trust` exists only on sessions that have a trust decision'
-    folder = trust_folder(agent_capabilities(session.agent) or (), Path(session.workspace), session.agent_folder)
+    folder = trust_folder(session.configured_capabilities, Path(session.workspace), session.agent_folder)
     return await process.run_trust_command(session.trust, folder, args)
 
 

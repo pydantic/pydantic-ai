@@ -503,6 +503,84 @@ async def test_the_answer_for_the_folder_the_agent_pinned_holds_after_pax_moves(
         await shell.close('exit')
 
 
+async def test_a_live_move_keeps_the_answer_about_the_folder_the_agent_is_pinned_to(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`/workspace` moves the session out of a declined checkout, but the agent's workspace stays in it: "No" holds."""
+    imported, destination = tmp_path / 'imported', tmp_path / 'destination'
+    imported.mkdir()
+    destination.mkdir()
+    store = SettingsStore(tmp_path / 'config.db')
+    store.set_workspace_trust(imported.resolve(), trusted=False)
+    store.set_workspace_trust(destination.resolve(), trusted=True)
+    monkeypatch.chdir(imported)
+    shell, probe = agent_shell(imported, store, LocalWorkspace('.'), agent_folder=imported.resolve())
+    try:
+        assert shell.session.trust is not None and not shell.session.trust.trusted
+        workspace = SessionWorkspace(
+            session=shell.session,
+            context=shell.context,
+            loader=shell.loader,
+            status=shell.status,
+            settings=lambda _: Settings(model=None),
+        )
+        await workspace.move(str(destination))
+        await shell.session.prompt('go')
+
+        assert not shell.session.trust.trusted, 'the destination is trusted, but the agent still works in the checkout'
+        assert probe.seen == ['none']
+    finally:
+        await shell.close('exit')
+
+
+def test_two_workspaces_without_an_id_are_each_lowered(tmp_path: Path) -> None:
+    """A workspace with no `id` replaces nothing, so both are lowered and neither is mistaken for the other's duplicate.
+
+    Not a VCR test: pure path and decision logic, with no model request.
+    """
+    launch = tmp_path / 'launch'
+    sub = launch / 'sub'
+    sub.mkdir(parents=True)
+    link = tmp_path / 'link'
+    link.symlink_to(sub, target_is_directory=True)
+
+    lowered = lowered_folder_workspaces(
+        [LocalWorkspace(launch, id=None), LocalWorkspace(link, id=None)], launch, 'none', lambda capability: False
+    )
+
+    assert [w.authority for w in lowered if isinstance(w, LocalWorkspace)] == ['none', 'none']
+
+
+async def test_a_workspace_a_caller_passes_to_chat_gets_the_same_decision(tmp_path: Path) -> None:
+    """The caller's `LocalWorkspace` wins at run time, so the trust decision is made for it, not for the agent's own."""
+    launch, pinned = tmp_path / 'launch', tmp_path / 'pinned'
+    launch.mkdir()
+    pinned.mkdir()
+    agent = Agent(
+        TestModel(call_tools=[]), deps_type=type(None), output_type=str, capabilities=[LocalWorkspace(pinned)]
+    )
+    probe = AuthorityProbe()
+    shell = create_shell(
+        agent,
+        deps=None,
+        plugins=(LocalWorkspace(launch), probe),
+        usage_limits=None,
+        console=Console(file=io.StringIO()),
+        settings=Settings(model=None),
+        store=SettingsStore(tmp_path / 'config.db'),
+        builtin_plugins=(),
+        project=ProjectSettings(),
+        headless=True,
+        workspace=launch,
+    )
+    try:
+        assert shell.session.trust is not None, "the caller's workspace is Pax's pick, so Pax asks"
+        await shell.session.prompt('go')
+        assert probe.seen == ['none']
+    finally:
+        await shell.close('exit')
+
+
 async def test_an_agent_without_a_workspace_is_asked_about(tmp_path: Path, terminal: Console) -> None:
     """Pax adds the launch directory's workspace to an agent that brings none, so it asks."""
     asked: list[str] = []

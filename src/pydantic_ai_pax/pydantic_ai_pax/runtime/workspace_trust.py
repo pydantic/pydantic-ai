@@ -159,13 +159,14 @@ def lowered_folder_workspaces(
         if isinstance(capability, AbstractCapability):
             capability.apply(registered.append)  # pyright: ignore[reportUnknownMemberType]
     # Of the workspaces sharing an `id`, the last wins when the run combines them, so that is the one that is lowered:
-    # lowering another would be replaced by it, and one a caller passed keeps the access settings it declared.
+    # lowering another would be replaced by it, and one a caller passed keeps the access settings it declared. A
+    # workspace without an `id` replaces nothing, so each one is lowered on its own.
     found = _local_workspaces(capabilities)
-    winners = {workspace.id: original for original, workspace in found}
+    winners = {workspace.id: original for original, workspace in found if workspace.id is not None}
     return [
         _lowered_copy(original, workspace, registered, authority, launch_directory, supplies_workspace)
         for original, workspace in found
-        if winners[workspace.id] is original and _is_pax_pick(workspace, launch_directory)
+        if (workspace.id is None or winners[workspace.id] is original) and _is_pax_pick(workspace, launch_directory)
     ]
 
 
@@ -210,10 +211,15 @@ def _grants_outside(
 
 
 def _same_workspace(capability: AbstractCapability[Any], workspace: LocalWorkspace[Any]) -> bool:
-    """Whether `capability` is a `LocalWorkspace` with the `id` of `workspace`, which the run combines with it."""
+    """Whether `capability` is `workspace` itself or a `LocalWorkspace` with its `id`, which the run combines with it.
+
+    A workspace with no `id` replaces nothing, so it is only itself.
+    """
     while isinstance(capability, WrapperCapability):
         capability = capability.wrapped
-    return isinstance(capability, LocalWorkspace) and capability.id == workspace.id
+    return capability is workspace or (
+        isinstance(capability, LocalWorkspace) and workspace.id is not None and capability.id == workspace.id
+    )
 
 
 def _rebuilt(
