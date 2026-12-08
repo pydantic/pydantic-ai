@@ -109,15 +109,22 @@ def _foreground_reason(ctx: RunContext[Any]) -> str | None:
     return None
 
 
+def _active_durability(ctx: RunContext[Any]) -> list[BaseDurabilityCapability[Any]]:
+    """The run's durability capabilities whose durable container is executing this code."""
+    return [
+        capability
+        for capability in ctx.capabilities.values()
+        if isinstance(capability, BaseDurabilityCapability) and capability.in_durable_context
+    ]
+
+
 def _engine_suspending_by_ending_run(ctx: RunContext[Any]) -> str | None:
     """The name of the durable engine running this code, if it suspends a run by ending it, which cancels its tasks."""
     return next(
         (
             capability.engine_name
-            for capability in ctx.capabilities.values()
-            if isinstance(capability, BaseDurabilityCapability)
-            and capability.in_durable_context
-            and capability.engine_spec.control_flow_error_types
+            for capability in _active_durability(ctx)
+            if capability.engine_spec.control_flow_error_types
         ),
         None,
     )
@@ -295,12 +302,7 @@ def _runs_on_unthreaded_loop(ctx: RunContext[Any]) -> bool:
 
     Code there runs no worker threads: its tools run in the engine's durable units.
     """
-    return any(
-        isinstance(capability, BaseDurabilityCapability)
-        and capability.in_durable_context
-        and not capability.engine_spec.thread_wakeable_loop
-        for capability in ctx.capabilities.values()
-    )
+    return any(not capability.engine_spec.thread_wakeable_loop for capability in _active_durability(ctx))
 
 
 async def _run_call(ctx: RunContext[Any], call: Callable[[], Coroutine[Any, Any, None]]) -> None:
@@ -591,7 +593,8 @@ class BackgroundTools(AbstractCapability[AgentDepsT]):
 
     def _release(self, ctx: RunContext[AgentDepsT], work_id: str) -> None:
         """Release the `tool_calls` reservation of a call, once."""
-        if self._works.pop(work_id, None) is not None:  # pragma: no branch -- only an eager task factory runs it first
+        # Only an eager task factory runs the work's `finally` after `_release_settled` has released it.
+        if self._works.pop(work_id, None) is not None:  # pragma: no branch
             ctx.usage.tool_calls -= 1
 
     def _release_settled(self, ctx: RunContext[AgentDepsT]) -> None:

@@ -1335,7 +1335,8 @@ The user wants you to delete X.\
 
         @agent.tool_plain(requires_approval=True)
         def needs_approval() -> str:
-            return 'approved'  # pragma: no cover -- never approved in this test
+            # Never approved in this test.
+            return 'approved'  # pragma: no cover
 
         result = await asyncio.wait_for(agent.run('go'), timeout=5)
 
@@ -1372,11 +1373,13 @@ The user wants you to delete X.\
         @agent.tool_plain(metadata={'background': True})
         async def stuck() -> str:
             await never.wait()
-            return 'unreachable'  # pragma: no cover -- cancelled when the run ends
+            # Cancelled when the run ends.
+            return 'unreachable'  # pragma: no cover
 
         @agent.tool_plain(requires_approval=True)
         def needs_approval() -> str:
-            return 'approved'  # pragma: no cover -- never approved in this test
+            # Never approved in this test.
+            return 'approved'  # pragma: no cover
 
         with anyio.fail_after(READINESS_WAIT_TIMEOUT), pytest.raises(RuntimeError, match='background failure'):
             await agent.run('go')
@@ -1426,7 +1429,8 @@ The user wants you to delete X.\
 
         @agent.tool_plain(requires_approval=True)
         def needs_approval() -> str:
-            return 'approved'  # pragma: no cover -- never approved in this test
+            # Never approved in this test.
+            return 'approved'  # pragma: no cover
 
         with anyio.fail_after(READINESS_WAIT_TIMEOUT):
             result = await agent.run('go')
@@ -2186,7 +2190,8 @@ The user wants you to delete X.\
         @agent.tool_plain(metadata={'background': True})
         async def slow() -> str:
             nonlocal ran
-            ran = True  # pragma: no cover -- the task is cancelled before it first runs
+            # The task is cancelled before it first runs.
+            ran = True  # pragma: no cover
             return 'unreachable'  # pragma: no cover
 
         async with agent.iter('go') as run:

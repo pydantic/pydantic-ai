@@ -171,7 +171,7 @@ for the next [`ModelRequest`][pydantic_ai.messages.ModelRequest].
   other background tasks.
 
 Each background call is tracked as work of kind `background_tool` in the run's [in-flight registry](../capabilities/custom.md#in-flight-work),
-so the run emits an `InFlightWorkEvent` when it starts and settles, and a UI can show that the agent is
+so the run emits an [`InFlightWorkEvent`][pydantic_ai.in_flight.InFlightWorkEvent] when it starts and settles, and a UI can show that the agent is
 still working.
 
 A run waits for its background tools to finish, also when it pauses for deferred tools. A pending call
