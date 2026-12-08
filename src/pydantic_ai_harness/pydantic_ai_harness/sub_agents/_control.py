@@ -46,7 +46,7 @@ from pydantic_ai_harness.sub_agents._events import (
     TaskSettledEvent,
     task_mailbox,
 )
-from pydantic_ai_harness.sub_agents._parent_message import InstructionsAuthority, TaskAuthority
+from pydantic_ai_harness.sub_agents._parent_message import InstructionsAuthority, TaskAuthority, checked_task_authority
 from pydantic_ai_harness.sub_agents._tasks import (
     ASK_PARENT_TOOL_NAME,
     CANCELLED_ANSWER,
@@ -186,6 +186,7 @@ class RemoteSubAgent:
     def __post_init__(self) -> None:
         if (problem := validate_agent_name(self.name)) is not None:
             raise ValueError(problem)
+        checked_task_authority(self.task_authority)
 
 
 @dataclass(kw_only=True, frozen=True)
@@ -246,8 +247,9 @@ class DynamicAgentSpec:
     """The sub-agent's instructions, written by the model.
 
     With `DynamicAgents.instructions_authority='none'`, the default, the sub-agent receives them from `SubAgents` as
-    the delegating agent's message at the start of each conversation, ahead of its task. A factory that also puts
-    them in the agent's own instructions gives text the model wrote the operator's authority."""
+    the delegating agent's message at the start of each conversation, ahead of its task, as the factory leaves them:
+    it can rewrite this field, or empty it to have none delivered. A factory that also puts them in the agent's own
+    instructions gives text the model wrote the operator's authority."""
 
     model: str | None
     """The `SubAgents.models` key the sub-agent runs on, or `None` for the delegating run's model."""
@@ -297,6 +299,9 @@ class DynamicAgents(Generic[AgentDepsT]):
 
     task_authority: TaskAuthority = 'none'
     """How much authority the model's task and messages carry with a created sub-agent, as `SubAgent.task_authority`."""
+
+    def __post_init__(self) -> None:
+        checked_task_authority(self.task_authority)
 
 
 def default_factory(spec: DynamicAgentSpec) -> AbstractAgent[object, str]:
