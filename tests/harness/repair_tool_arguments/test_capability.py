@@ -1,3 +1,4 @@
+import copy
 import importlib
 import json
 import sys
@@ -669,6 +670,32 @@ class TestRepairToolArguments:
         calls = [part for message in result.all_messages() for part in message.parts if isinstance(part, ToolCallPart)]
         assert received == [(Group(name='x'), 'secret')]
         assert [call.args for call in calls] == [arguments]
+
+    async def test_arguments_copied_by_an_earlier_stage_are_still_written_back(self) -> None:
+        """Each tool call stage works on its own copy of the arguments, so equal content, not identity, means unchanged."""
+
+        class CopyArgs(AbstractCapability[object]):
+            async def before_tool_validate(
+                self, ctx: RunContext[object], *, call: ToolCallPart, tool_def: ToolDefinition, args: RawToolArgs
+            ) -> RawToolArgs:
+                return copy.deepcopy(args)
+
+        arguments = {'group': json.dumps({'name': 'x'}), 'n': 1}
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if len(messages) == 1:
+                return ModelResponse(parts=[ToolCallPart('take', arguments)])
+            return ModelResponse(parts=[TextPart('done')])
+
+        agent = Agent(model_for(respond), capabilities=[CopyArgs(), RepairToolArguments()])
+
+        @agent.tool_plain
+        def take(group: Group, n: int) -> str:
+            return 'ok'
+
+        result = await agent.run('Go')
+        calls = [part for message in result.all_messages() for part in message.parts if isinstance(part, ToolCallPart)]
+        assert [call.args for call in calls] == [{'group': {'name': 'x'}, 'n': 1}]
 
     async def test_unparseable_repair_result_is_returned_as_is(self, monkeypatch: pytest.MonkeyPatch) -> None:
         def fail(json_str: str, *, skip_json_loads: bool, ensure_ascii: bool) -> str:

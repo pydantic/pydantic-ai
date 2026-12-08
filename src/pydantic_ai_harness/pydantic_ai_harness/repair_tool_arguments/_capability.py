@@ -67,7 +67,7 @@ class RepairToolArguments(AbstractCapability[AgentDepsT]):
             if decoded is not parsed:
                 with ctx.tracer.start_as_current_span('repair_tool_arguments'):
                     current = json.dumps(decoded, ensure_ascii=False) if isinstance(args, str) else decoded
-                if args is call.args:
+                if args == call.args:  # each stage gets its own copy of the arguments, so not `is`
                     repaired = current
         # Arguments an earlier hook supplied (e.g. with a credential added) aren't written back, only syntax repairs.
         if repaired is not args:
