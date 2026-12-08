@@ -6,6 +6,7 @@ HTTP requests and the `markdownify` library for HTML-to-markdown conversion.
 
 from __future__ import annotations
 
+import codecs
 import io
 import json
 import re
@@ -227,6 +228,30 @@ class WebFetchLocalTool:
 
 _HTML_MEDIA_TYPES = frozenset({'', 'text/html', 'application/xhtml+xml'})
 _DECLARED_CHARSET_PREFIX_BYTES = 1024
+_WEB_ENCODINGS = frozenset(
+    {
+        'utf-8',
+        'cp866',
+        *(f'iso8859-{n}' for n in (1, 2, 3, 4, 5, 6, 7, 8, 10, 13, 14, 15, 16)),
+        'koi8-r',
+        'koi8-u',
+        'mac-roman',
+        'mac-cyrillic',
+        'cp874',
+        *(f'cp{n}' for n in range(1250, 1259)),
+        'gbk',
+        'gb18030',
+        'big5',
+        'euc_jp',
+        'iso2022_jp',
+        'shift_jis',
+        'euc_kr',
+        'ascii',
+    }
+)
+"""Python's names for the encodings of the WHATWG Encoding Standard (https://encoding.spec.whatwg.org/#names-and-labels)
+a page can declare, plus ASCII and Latin-1. A page can't pick any other codec: some, like `punycode`, take quadratic time
+on a large body."""
 
 
 def _decode_text(response: httpx2.Response, media_type: str) -> str:
@@ -236,27 +261,31 @@ def _decode_text(response: httpx2.Response, media_type: str) -> str:
     with `bytes.decode` rather than `response.text` so that a label naming a registered codec that isn't a text
     encoding (`rot_13`, `base64_codec`) raises `LookupError` instead of failing inside the codec with whatever it
     happens to raise.
-
-    The page's own declaration is a hint, unlike the server's header: if decoding with it fails for any reason (an
-    unknown name, a codec that isn't a text encoding, or one like `idna` that rejects the replacement error handler),
-    the page is decoded as UTF-8 instead of failing the fetch.
     """
     content = response.content
+    charset = response.encoding
     if response.charset_encoding is None and media_type in _HTML_MEDIA_TYPES:
-        declared = _declared_charset(content)
-        if declared is not None:
-            try:
-                return content.decode(declared, errors='replace')
-            except (LookupError, UnicodeError):
-                pass
-    return content.decode(response.encoding or 'utf-8', errors='replace')
+        charset = _declared_charset(content) or charset
+    return content.decode(charset or 'utf-8', errors='replace')
 
 
 def _declared_charset(content: bytes) -> str | None:
-    """The text encoding an HTML page declares with `<meta charset>` or `http-equiv`, if any."""
+    """The web encoding an HTML page declares with `<meta charset>` or `http-equiv`, or `None` to use UTF-8.
+
+    The page's declaration is a hint, unlike the server's header, so only the encodings in `_WEB_ENCODINGS` are used.
+    A declared UTF-16 is read as UTF-8, as the HTML spec's prescan does: the declaration could only be read because the
+    bytes are ASCII-compatible, so the page isn't UTF-16.
+    """
     # The HTML spec puts the declaration in the first 1024 bytes. The detector would otherwise scan a share of the
     # whole body with a regex that backtracks on input like repeated `<meta `, so its cost grows with the page.
-    return EncodingDetector.find_declared_encoding(content[:_DECLARED_CHARSET_PREFIX_BYTES], is_html=True)
+    declared = EncodingDetector.find_declared_encoding(content[:_DECLARED_CHARSET_PREFIX_BYTES], is_html=True)
+    if declared is None:
+        return None
+    try:
+        name = codecs.lookup(declared).name
+    except LookupError:
+        return None
+    return name if name in _WEB_ENCODINGS else None
 
 
 def _format_json(text: str, max_length: int | None) -> str:

@@ -38,8 +38,15 @@ _CPU_SECONDS_BUDGET = 60
 """What a conversion may cost. It's counted in CPU time, which a slow algorithm uses up but a stalled runner doesn't."""
 
 
-def _html_response(html: str, *, content_type: str = 'text/html; charset=utf-8') -> httpx2.Response:
-    """Helper to create a mock HTML response."""
+def _html_response(html: str | bytes, *, content_type: str = 'text/html; charset=utf-8') -> httpx2.Response:
+    """Helper to create a mock HTML response, from text or from the raw bytes of the body."""
+    if isinstance(html, bytes):
+        return httpx2.Response(
+            200,
+            content=html,
+            headers={'content-type': content_type},
+            request=httpx2.Request('GET', 'https://example.com'),
+        )
     return httpx2.Response(
         200,
         text=html,
@@ -909,6 +916,57 @@ class TestWebFetchLocalTool:
 
         assert isinstance(result, dict)
         assert result['content'] == 'caf\xe9'
+
+    @pytest.mark.parametrize(
+        'declaration',
+        [
+            '<meta charset="latin-1">',
+            '<meta http-equiv="Content-Type" content="text/html; charset=latin-1">',
+        ],
+    )
+    async def test_meta_charset_is_honored_when_content_type_has_no_charset(self, declaration: str):
+        """Without a header charset, an HTML page's own declaration decides, in either form."""
+        body = f'<html><head>{declaration}</head><body><p>café</p></body></html>'.encode('latin-1')
+        with patch(
+            'pydantic_ai.common_tools.web_fetch.safe_download',
+            new_callable=AsyncMock,
+            return_value=_html_response(body, content_type='text/html'),
+        ):
+            assert await _fetch_page() == 'café'
+
+    async def test_meta_charset_is_ignored_outside_html(self):
+        """A plain-text file showing a meta tag as content is still decoded as UTF-8."""
+        body = '<meta charset="latin-1"> café'.encode()
+        with patch(
+            'pydantic_ai.common_tools.web_fetch.safe_download',
+            new_callable=AsyncMock,
+            return_value=_html_response(body, content_type='text/plain'),
+        ):
+            assert await _fetch_page() == '<meta charset="latin-1"> café'
+
+    @pytest.mark.parametrize('charset', ['rot_13', 'idna', 'punycode', 'utf-16', 'utf-16le', 'no-such-charset'])
+    async def test_non_web_meta_charset_falls_back_to_utf8(self, charset: str):
+        """A page can only pick a web encoding; anything else, and a declared UTF-16, is decoded as UTF-8.
+
+        `punycode` takes quadratic time on a large body, and a page whose `<meta>` tag could be read isn't UTF-16.
+        """
+        body = f'<html><head><meta charset="{charset}"></head><body><p>café</p></body></html>'.encode()
+        with patch(
+            'pydantic_ai.common_tools.web_fetch.safe_download',
+            new_callable=AsyncMock,
+            return_value=_html_response(body, content_type='text/html'),
+        ):
+            assert await _fetch_page() == 'café'
+
+    async def test_meta_charset_after_the_first_kilobyte_is_ignored(self):
+        """Only the first 1024 bytes are searched, as the HTML spec places the declaration there."""
+        body = b'<html><head>' + b' ' * 1024 + '<meta charset="latin-1"></head><body><p>café</p></body></html>'.encode()
+        with patch(
+            'pydantic_ai.common_tools.web_fetch.safe_download',
+            new_callable=AsyncMock,
+            return_value=_html_response(body, content_type='text/html'),
+        ):
+            assert await _fetch_page() == 'café'
 
     async def test_fetch_json_nested_too_deeply_returns_raw_text(self, monkeypatch: pytest.MonkeyPatch):
         """A JSON document nested deeper than the recursion limit is returned as-is, like one that doesn't parse.
@@ -1946,26 +2004,10 @@ async def _fetch_page() -> str:
     return result['content']
 
 
-async def test_meta_charset_is_honored_when_content_type_has_no_charset():
-    response = httpx2.Response(
-        200,
-        headers={'content-type': 'text/html'},
-        content='<html><head><meta charset="latin-1"></head><body><p>café</p></body></html>'.encode('latin-1'),
-        request=httpx2.Request('GET', 'https://example.com'),
-    )
-    with patch('pydantic_ai.common_tools.web_fetch.safe_download', new_callable=AsyncMock) as mock_download:
-        mock_download.return_value = response
-        result = await _fetch_page()
-
-    assert result == 'café'
-
-
 async def test_web_fetch_capability_local_callable_honors_meta_charset():
-    response = httpx2.Response(
-        200,
-        headers={'content-type': 'text/html'},
-        content='<html><head><meta charset="latin-1"></head><body><p>café</p></body></html>'.encode('latin-1'),
-        request=httpx2.Request('GET', 'https://example.com'),
+    response = _html_response(
+        '<html><head><meta charset="latin-1"></head><body><p>café</p></body></html>'.encode('latin-1'),
+        content_type='text/html',
     )
 
     def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -1983,63 +2025,3 @@ async def test_web_fetch_capability_local_callable_honors_meta_charset():
         part.content for message in result.all_messages() for part in message.parts if isinstance(part, ToolReturnPart)
     ]
     assert tool_returns == [{'url': 'https://example.com', 'title': '', 'content': 'café'}]
-
-
-async def test_meta_charset_http_equiv_variant_is_honored():
-    response = httpx2.Response(
-        200,
-        headers={'content-type': 'text/html'},
-        content=(
-            '<html><head><meta http-equiv="Content-Type" '
-            'content="text/html; charset=latin-1"></head><body><p>café</p></body></html>'
-        ).encode('latin-1'),
-        request=httpx2.Request('GET', 'https://example.com'),
-    )
-    with patch('pydantic_ai.common_tools.web_fetch.safe_download', new_callable=AsyncMock) as mock_download:
-        mock_download.return_value = response
-        result = await _fetch_page()
-
-    assert result == 'café'
-
-
-def _charset_response(content: bytes, content_type: str = 'text/html') -> httpx2.Response:
-    return httpx2.Response(
-        200,
-        headers={'content-type': content_type},
-        content=content,
-        request=httpx2.Request('GET', 'https://example.com'),
-    )
-
-
-async def test_meta_charset_is_ignored_outside_html():
-    """A plain-text file showing a meta tag as content is still decoded as UTF-8."""
-    response = _charset_response('<meta charset="latin-1"> café'.encode(), content_type='text/plain')
-    with patch('pydantic_ai.common_tools.web_fetch.safe_download', new_callable=AsyncMock) as mock_download:
-        mock_download.return_value = response
-        result = await _fetch_page()
-
-    assert result == '<meta charset="latin-1"> café'
-
-
-@pytest.mark.parametrize('charset', ['rot_13', 'idna', 'no-such-charset'])
-async def test_unusable_meta_charset_falls_back_to_utf8(charset: str):
-    """A page naming a codec that can't decode it (unknown, not a text encoding, or `idna`) is decoded as UTF-8."""
-    response = _charset_response(
-        f'<html><head><meta charset="{charset}"></head><body><p>café</p></body></html>'.encode()
-    )
-    with patch('pydantic_ai.common_tools.web_fetch.safe_download', new_callable=AsyncMock) as mock_download:
-        mock_download.return_value = response
-        result = await _fetch_page()
-
-    assert result == 'café'
-
-
-async def test_meta_charset_after_the_first_kilobyte_is_ignored():
-    """Only the first 1024 bytes are searched, as the HTML spec places the declaration there."""
-    body = b'<html><head>' + b' ' * 1024 + '<meta charset="latin-1"></head><body><p>café</p></body></html>'.encode()
-    response = _charset_response(body)
-    with patch('pydantic_ai.common_tools.web_fetch.safe_download', new_callable=AsyncMock) as mock_download:
-        mock_download.return_value = response
-        result = await _fetch_page()
-
-    assert result == 'café'
