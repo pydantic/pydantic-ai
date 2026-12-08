@@ -4532,7 +4532,9 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         request_context.messages = mirrored_messages
         try:
             # A load from code in `before_model_request` is recorded on the request being prepared, below.
-            with capability_load_window(run_context.pending_messages):
+            with capability_load_window(
+                run_context.pending_messages, continues_suspended=self._resume_suspended is not None
+            ):
                 processed_context = await ctx.deps.root_capability.before_model_request(run_context, request_context)
         finally:
             # Only the before-chain keeps the old write-back; wrap and after hooks get a request-only list.

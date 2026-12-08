@@ -39,6 +39,7 @@ from pydantic_ai.toolsets import ExternalToolset, FunctionToolset
 
 from .capability_models import make_text_response
 from .conftest import IsDatetime
+from .continuation_utils import ScriptedContinuationModel, scripted_response
 
 _REFUNDS_BLOCK = InstructionId(source=CapabilityInstructionSource(id='refunds'))
 _WITHDRAWN = InstructionDeltaPart(id=_REFUNDS_BLOCK, content=None)
@@ -502,6 +503,28 @@ async def test_unload_where_no_request_follows_raises() -> None:
         UserError, match=r'`ctx.unload_capability\(\)` can only be called where a model request follows'
     ):
         await Script([]).agent(hooks).run('hi')
+
+
+async def test_unload_while_continuing_a_suspended_response_raises() -> None:
+    """A continuation completes a response the provider already has, so an unload can't take effect on it."""
+    hooks = Hooks[object]()
+
+    @hooks.on.before_model_request
+    async def unload_on_the_continuation(
+        ctx: RunContext[object], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        ctx.unload_capability('refunds', reloadable=False)
+        return request_context
+
+    history = await _loaded_history()
+    history[-1] = scripted_response(
+        texts=['working'], state='suspended', provider_response_id='paused', input_tokens=1, output_tokens=1
+    )
+    model = ScriptedContinuationModel(
+        responses=[scripted_response(texts=['done'], provider_response_id='done', input_tokens=1, output_tokens=1)]
+    )
+    with pytest.raises(UserError, match="can't unload a capability while continuing a suspended response"):
+        await Agent(model, capabilities=[_refunds(), hooks]).run(message_history=history)
 
 
 @dataclass

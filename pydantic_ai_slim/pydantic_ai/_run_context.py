@@ -1536,6 +1536,8 @@ class RunContext(Generic[RunContextAgentDepsT]):
         which also makes it reloadable again; a load records its tools as added again.
 
         Only a deferred capability can be unloaded. The unload rides along with the model request and never causes one.
+        Regenerating from an earlier turn starts from that point's history, so an unload recorded in a later turn is
+        dropped, like any state read from history.
 
         Args:
             capability: The capability to unload: its `id` in this run, or the capability instance itself.
@@ -1551,7 +1553,8 @@ class RunContext(Generic[RunContextAgentDepsT]):
                 or a member of a deferred group, which unloads with the group), or if this context can't change
                 loaded capabilities: where no model request follows (such as `after_model_request` on a final
                 response, or `after_run`), from an output tool, in a realtime session, or inside a durable
-                execution activity, step, or task.
+                execution activity, step, or task. Also if `before_model_request` is preparing the continuation of a
+                suspended response, which an unload can't take effect on: unload it from the next step.
         """
         # Imported here: the loader module imports `RunContext`.
         from .toolsets._deferred_capability_loader import unload_capability

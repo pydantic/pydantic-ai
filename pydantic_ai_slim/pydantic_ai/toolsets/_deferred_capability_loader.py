@@ -229,6 +229,8 @@ class _LoadWindow:
     """The `RunContext.pending_messages` of the run the hook runs for: a run nested in the hook has its own."""
     response: ModelResponse | None
     """The response an `after_model_request` hook is handling, whose own `load_capability` calls decide a load."""
+    continues_suspended: bool = False
+    """Whether the request being prepared only continues a suspended response, which a revocation can't reach."""
 
 
 _load_window: ContextVar[_LoadWindow | None] = ContextVar('_load_window', default=None)
@@ -236,7 +238,7 @@ _load_window: ContextVar[_LoadWindow | None] = ContextVar('_load_window', defaul
 
 @contextmanager
 def capability_load_window(
-    queue: list[PendingMessage] | None, *, response: ModelResponse | None = None
+    queue: list[PendingMessage] | None, *, response: ModelResponse | None = None, continues_suspended: bool = False
 ) -> Generator[None]:
     """Mark the hooks of the run with `queue` running inside as a place `ctx.load_capability()` works.
 
@@ -244,7 +246,7 @@ def capability_load_window(
     own rules; a realtime session's isn't a `PendingMessageQueue`, and loading there raises its own error. For
     `after_model_request`, the agent graph only opens the window when another request follows `response`.
     """
-    token = _load_window.set(_LoadWindow(queue, response))
+    token = _load_window.set(_LoadWindow(queue, response, continues_suspended))
     try:
         yield
     finally:
@@ -286,6 +288,13 @@ def unload_capability(
 ) -> bool:
     """Unload a deferred capability from code; see [`RunContext.unload_capability`][pydantic_ai.tools.RunContext.unload_capability]."""
     window, in_tool_call, pending_messages, capability_id = _place_for_change(capability, ctx, 'unload_capability')
+    if window is not None and window.continues_suspended:
+        # The continuation completes a response the provider already has, and the tool calls it comes back with are
+        # dispatched without the queue being drained, so the unload would silently not apply to them.
+        raise UserError(
+            "`ctx.unload_capability()` can't unload a capability while continuing a suspended response; "
+            'unload it from the next step.'
+        )
     if ctx.capabilities[capability_id].defer_loading is not True:
         raise UserError(_not_deferred_message(ctx, capability_id))
     if capability_id not in ctx.loaded_capability_ids and _model_loads(
