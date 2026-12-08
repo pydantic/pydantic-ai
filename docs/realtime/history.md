@@ -143,6 +143,7 @@ token usage over the model's
 | Azure OpenAI, Gemini Live | Latest response's `total_tokens` over the context window, when the window is known |
 | xAI Grok Voice | `None`: a response's usage counts only the input it added, not the whole conversation |
 | ElevenLabs Agents | The agent's `context_usage` report: `context_tokens` over `context_limit_tokens`, once per reply, and only with `context_usage` in the agent's `client_events` |
+| Fish Audio Agents | `None`: Fish Audio does not stream token usage or context-window utilization over LiveKit |
 
 The value is `None` until it can be calculated, and it can go down during a session: providers
 compact or truncate the conversation server-side as it grows, and none of them report when that
@@ -188,7 +189,7 @@ and output recorded on each response's [span](observability.md).
 
 Input retention follows provider-reported boundaries rather than locally trimming speech. OpenAI
 gpt-realtime, Azure OpenAI, xAI, and Eleven Realtime normally retain microphone input between reported
-speech-end boundaries. Gemini Live, GPT-Live, and ElevenLabs Agents don't report those boundaries,
+speech-end boundaries. Gemini Live, GPT-Live, ElevenLabs Agents, and Fish Audio Agents don't report those boundaries,
 so they retain input between response completions. Either form can include silence or other
 microphone input and should not be treated as a precisely trimmed utterance.
 
@@ -232,7 +233,7 @@ History follows the order of the provider's own conversation:
 
 - A spoken turn sits where the provider added it, and text, images, and tool results where they reached
   it. A turn the user started while the model was still answering, but which the provider only committed
-  after that answer ended, is recorded after the answer. Gemini Live, GPT-Live, and ElevenLabs Agents don't say
+  after that answer ended, is recorded after the answer. Gemini Live, GPT-Live, ElevenLabs Agents, and Fish Audio Agents don't say
   where an input joined their conversation, nor when a reply starts: a spoken turn is recorded ahead of the
   reply to it, and something sent while a reply is owed (requested, or already being spoken) is recorded
   after that reply. On Gemini Live and GPT-Live, a spoken turn's transcript is complete when the reply to it
