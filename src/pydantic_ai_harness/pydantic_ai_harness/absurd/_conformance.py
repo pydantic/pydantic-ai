@@ -19,9 +19,6 @@ _FOREGROUND = (
 )
 _SEQUENTIAL_DEFAULT = f"{_FOREGROUND}; `parallel_execution_mode='sequential'` is the default"
 
-_SIDE_EFFECTS_DROPPED = (
-    "a tool call's checkpoint keeps only its return value, so a recovery doesn't emit or enqueue what the call did"
-)
 _RETRY_RERUNS = (
     "a tool call that ends in `ModelRetry` isn't checkpointed, so recovery runs it again, with the request it makes"
 )
@@ -70,15 +67,6 @@ SUPPORT: Mapping[str, Support] = {
         "the fallback model makes the call under its own `model.request` unit, which the suite can't count yet",
         match=r'the run recorded 1 `model\.request` units',
         issue=15912,
-    ),
-    'RunContext.emit_from_tool': Support(
-        'broken', _SIDE_EFFECTS_DROPPED, match=r"recovery lost \['event:tool'\]", issue=16204
-    ),
-    'RunContext.enqueue_from_tool': Support(
-        'broken',
-        _SIDE_EFFECTS_DROPPED,
-        match=r"the run observed \[\], not \['enqueued:note from the tool'",
-        issue=16204,
     ),
     'Timers': Support(
         'refused',
