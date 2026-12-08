@@ -142,7 +142,7 @@ async def test_anthropic_deferred_capability_tool_added_mid_run_follows_the_plac
     # The first request wrote the prefix (or read it, when an earlier recording left it warm); the request that adds
     # `late_notes_lookup` reads all of it and writes nothing.
     first_cached = sum(usages[0])
-    assert first_cached > 0
+    assert first_cached == snapshot(11828)
     assert usages[-1] == (0, first_cached)
 
 
