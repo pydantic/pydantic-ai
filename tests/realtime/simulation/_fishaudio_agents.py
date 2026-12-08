@@ -332,20 +332,10 @@ class FishAudioAgentsServer:
         seg_id = f'u_{self._next_segment}'
         self._next_segment += 1
         if (response := self.speaking) is not None:
-            # User speech while speaking barges in and cuts off the spoken reply.
-            self._emit(
-                _TranscriptionEvent(
-                    participant_identity='user_sim',
-                    segment_id=seg_id,
-                    text=key,
-                    is_final=True,
-                    is_delta=False,
-                    stream_closed=True,
-                ),
-                tags={'transcript': key, 'response': response.key, 'terminal': True},
-            )
-            self._finish_response(response, interrupted=True)
-            return key
+            # Verified live (`sess_aef44f9a-...`): on voice barge-in, Fish Audio closes the
+            # truncated agent transcription stream and flips `lk.agent.state` to `'listening'`
+            # with no wire-level interruption marker before delivering the user's transcript.
+            self._finish_response(response, interrupted=False)
         self._emit(
             _TranscriptionEvent(
                 participant_identity='user_sim',

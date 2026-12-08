@@ -1398,7 +1398,8 @@ async def test_connection_direct_error_cases_and_tool_result_rendering() -> None
         await conn.send(BinaryAudio(data=b'RIFF', media_type='audio/wav'))
 
 
-async def test_barge_in_via_user_transcription_and_transcript_tail_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_explicit_interrupt_and_transcript_tail_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Explicit `CancelResponse` marks the closed turn interrupted; a hung segment finishes after tail grace."""
     monkeypatch.setattr(rt_fish, '_TRANSCRIPT_TAIL_GRACE', 0.01)
     transport = FakeLiveKitTransport()
     conn = FishAudioAgentsRealtimeConnection(transport, session_id='s_barge')
@@ -1412,17 +1413,6 @@ async def test_barge_in_via_user_transcription_and_transcript_tail_timeout(monke
             is_final=False,
             is_delta=True,
             stream_started=True,
-        )
-    )
-    # User talks over agent and the server cuts off `seg1` and leaves `'speaking'`.
-    transport.push(
-        _TranscriptionEvent(
-            participant_identity='user_local',
-            segment_id='u1',
-            text='Stop!',
-            is_final=True,
-            is_delta=False,
-            stream_closed=True,
         )
     )
     transport.push(
@@ -1454,15 +1444,20 @@ async def test_barge_in_via_user_transcription_and_transcript_tail_timeout(monke
 
     frames: list[Any] = []
     done_count = 0
+    sent_cancel = False
     async for frame in conn.frames():
         frames.append(frame)
+        if not sent_cancel and any(isinstance(ev, rt_fish.AudioDelta) for ev in frame):
+            sent_cancel = True
+            await conn.send(rt_fish.CancelResponse())
         if any(isinstance(ev, rt_fish.ResponseDone) for ev in frame):
             done_count += 1
             if done_count == 2:
                 transport.push_agent_event({'type': 'session.ended', 'reason': 'user_hangup'})
 
     flat = [ev for frame in frames for ev in frame]
-    assert any(isinstance(ev, RealtimeResponseInterruptedEvent) for ev in flat)
+    assert sent_cancel is True
+    assert ('client-event', {'type': 'user.interrupt'}) in transport.published_data
     done_events = [ev for ev in flat if isinstance(ev, rt_fish.ResponseDone)]
     assert len(done_events) == 2
     assert done_events[0].interrupted is True
@@ -2403,8 +2398,9 @@ async def test_tool_sync_aborts_when_draft_changes_during_tool_patch() -> None:
     assert not any(path.endswith('/publish') for _, path, _, _ in rest_race.requests)
 
 
-async def test_user_transcription_during_non_interruptible_speech_keeps_audio_and_completes() -> None:
-    """User speech while the agent keeps speaking (e.g. `first_message_interruptible=False`) does not mute or interrupt."""
+@pytest.mark.parametrize('has_trailing_delta', [True, False])
+async def test_user_transcription_during_speaking_keeps_audio_and_completes(has_trailing_delta: bool) -> None:
+    """User speech while `speaking` (non-interruptible greeting, backchannel, or transcript-ahead window) never mutes or interrupts."""
     transport = FakeLiveKitTransport()
     conn = FishAudioAgentsRealtimeConnection(transport, session_id='sess_non_interruptible')
     transport.push(_AgentStateEvent(state='speaking'))
@@ -2413,7 +2409,7 @@ async def test_user_transcription_during_non_interruptible_speech_keeps_audio_an
         _TranscriptionEvent(
             participant_identity='agent_1',
             segment_id='seg_greet',
-            text='Welcome to ',
+            text='Welcome to ' if has_trailing_delta else 'Welcome to Acme Support.',
             is_final=False,
             is_delta=True,
             stream_started=True,
@@ -2429,17 +2425,18 @@ async def test_user_transcription_during_non_interruptible_speech_keeps_audio_an
             stream_closed=True,
         )
     )
-    # Server ignored the user speech and continues voicing the greeting.
+    # Server keeps voicing the greeting (with or without another text delta after the user speech).
     transport.push(_AudioChunkEvent(data=PCM_CHUNK))
-    transport.push(
-        _TranscriptionEvent(
-            participant_identity='agent_1',
-            segment_id='seg_greet',
-            text='Acme Support.',
-            is_final=False,
-            is_delta=True,
+    if has_trailing_delta:
+        transport.push(
+            _TranscriptionEvent(
+                participant_identity='agent_1',
+                segment_id='seg_greet',
+                text='Acme Support.',
+                is_final=False,
+                is_delta=True,
+            )
         )
-    )
     transport.push(
         _TranscriptionEvent(
             participant_identity='agent_1',
@@ -2463,10 +2460,10 @@ async def test_user_transcription_during_non_interruptible_speech_keeps_audio_an
     assert final_transcripts == ['Welcome to Acme Support.']
 
 
-async def test_barge_in_followed_by_new_client_tool_calls(
+async def test_explicit_interrupt_followed_by_new_client_tool_calls(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Server-confirmed barge-in ends the cut-off reply as interrupted without affecting subsequent client tool calls."""
+    """Explicit `CancelResponse` interrupts the open reply without affecting subsequent client tool calls."""
     monkeypatch.setattr(rt_fish, '_TOOL_CALL_BATCH_WINDOW', 0.01)
     transport = FakeLiveKitTransport()
     conn = FishAudioAgentsRealtimeConnection(transport, session_id='sess_barge')
@@ -2480,16 +2477,6 @@ async def test_barge_in_followed_by_new_client_tool_calls(
             is_final=False,
             is_delta=True,
             stream_started=True,
-        )
-    )
-    transport.push(
-        _TranscriptionEvent(
-            participant_identity='user_local',
-            segment_id='u1',
-            text='Wait a second',
-            is_final=True,
-            is_delta=False,
-            stream_closed=True,
         )
     )
     transport.push(
@@ -2514,9 +2501,15 @@ async def test_barge_in_followed_by_new_client_tool_calls(
     )
     transport.push_agent_event({'type': 'session.ended', 'reason': 'user_hangup'})
 
-    frames = [frame async for frame in conn.frames()]
+    frames: list[Any] = []
+    sent_cancel = False
+    async for frame in conn.frames():
+        frames.append(frame)
+        if not sent_cancel and any(isinstance(ev, rt_fish.AudioDelta) for ev in frame):
+            sent_cancel = True
+            await conn.send(rt_fish.CancelResponse())
     flat = [ev for frame in frames for ev in frame]
-    assert sum(isinstance(ev, RealtimeResponseInterruptedEvent) for ev in flat) == 1
+    assert sent_cancel is True
     done_events = [ev for ev in flat if isinstance(ev, rt_fish.ResponseDone)]
     assert len(done_events) == 1 and done_events[0].interrupted is True
     usages = [ev for ev in flat if isinstance(ev, rt_fish.SessionUsage)]
@@ -2525,8 +2518,8 @@ async def test_barge_in_followed_by_new_client_tool_calls(
     assert [ev.tool_call_id for ev in flat if isinstance(ev, rt_fish.ToolCall)] == ['c1', 'c2']
 
 
-async def test_barge_in_during_mid_filler_tool_call_cancels_response_and_counts_unmeasured() -> None:
-    """Barge-in while a mid-filler tool call is open cancels the turn instead of completing it as `tool_call`."""
+async def test_explicit_interrupt_during_mid_filler_tool_call_cancels_response_and_counts_unmeasured() -> None:
+    """Explicit `CancelResponse` while a mid-filler tool call is open cancels the turn instead of completing it as `tool_call`."""
     transport = FakeLiveKitTransport()
     conn = FishAudioAgentsRealtimeConnection(transport, session_id='sess_barge_tool')
     transport.push(_AgentStateEvent(state='speaking'))
@@ -2534,20 +2527,18 @@ async def test_barge_in_during_mid_filler_tool_call_cancels_response_and_counts_
     transport.push_agent_event(
         {'type': 'client_tool.call', 'callId': 'c_mid', 'toolName': 'lookup', 'params': {}, 'expectsResponse': True}
     )
-    transport.push(
-        _TranscriptionEvent(
-            participant_identity='user_local',
-            segment_id='u_cut',
-            text='Never mind',
-            is_final=True,
-            is_delta=False,
-            stream_closed=True,
-        )
-    )
     transport.push(_AgentStateEvent(state='listening'))
     transport.push_agent_event({'type': 'session.ended', 'reason': 'user_hangup'})
 
-    flat = [ev for frame in [f async for f in conn.frames()] for ev in frame]
+    frames: list[Any] = []
+    sent_cancel = False
+    async for frame in conn.frames():
+        frames.append(frame)
+        if not sent_cancel and any(isinstance(ev, rt_fish.ToolCall) for ev in frame):
+            sent_cancel = True
+            await conn.send(rt_fish.CancelResponse())
+    flat = [ev for frame in frames for ev in frame]
+    assert sent_cancel is True
     ended = [ev for ev in flat if isinstance(ev, rt_fish.ResponseEnded)]
     assert len(ended) == 1
     assert ended[0].status == 'cancelled'

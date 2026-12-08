@@ -232,7 +232,7 @@ enabled, their calls and outcomes are recorded in history as
 | Text output | Full feature support | `output_modality='text'` skips microphone publishing and sends `"audio": false` on `user.message` |
 | Image input | Unsupported | [`send()`][pydantic_ai.realtime.RealtimeSession.send] rejects images with a `UserError` |
 | Manual turns | Unsupported | Fish Audio owns turn-taking server-side; `turn_detection=False` raises |
-| Explicit interruption | Limited parameter support | [`interrupt()`](turns.md#barge-in) sends `user.interrupt` (`supports_interruption=True`), but Fish Audio has no output-truncation verb (`supports_output_truncation=False`) |
+| Explicit interruption | Limited parameter support | [`interrupt()`](turns.md#barge-in) sends `user.interrupt` (`supports_interruption=True`), but Fish Audio has no output-truncation verb (`supports_output_truncation=False`) and emits no server-side voice-barge-in event |
 | Session seeding | Unsupported | Fish Audio sessions have no history-seeding channel |
 | Input transcription | Full feature support | Always on via `lk.transcription` streams (cumulative user interims + final); `input_transcription_model` is ignored |
 | Speech timestamps | Unsupported | Fish Audio does not emit word-level speech timestamps |
@@ -275,6 +275,12 @@ Look up the session's transcript, duration, and billing details afterwards via
 - **Synthesized turn boundaries**: Fish Audio has no explicit end-of-response frame; Pydantic AI
   synthesizes turn completion from `lk.agent.state` transitions (`speaking` → `listening`/`idle`/
   `thinking`) coordinated with closing `lk.transcription` streams (`synthesizes_turn_boundary=True`).
+- **Voice barge-in signaling**: Fish Audio's LiveKit protocol emits no server-side interruption event
+  on voice barge-in (`lk.transcription` closes and `lk.agent.state` flips to `'listening'` identically
+  to a normal completion). Calling [`interrupt()`](turns.md#barge-in) marks the open response
+  interrupted; on voice barge-in, Fish Audio stops audio and closes the truncated transcript cleanly,
+  and Pydantic AI finalizes that reply as a normal completed `ModelResponse` without emitting a
+  synthetic `RealtimeResponseInterruptedEvent`.
 - **Context and mid-session system prompts**: Fish Audio's `client-event` channel has no
   non-responding `contextual_update` verb, so `send(text, respond=False)` raises a
   [`UserError`][pydantic_ai.exceptions.UserError]. Mid-session
