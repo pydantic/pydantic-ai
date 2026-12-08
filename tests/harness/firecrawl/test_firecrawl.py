@@ -411,10 +411,29 @@ class TestFirecrawlSearchToolset:
         ('domains', 'kept'),
         [
             ({'include_domains': ['A.dev']}, ['https://a.dev/1', 'https://docs.a.dev/2']),
-            ({'exclude_domains': ['a.dev']}, ['https://b.dev/3']),
+            ({'include_domains': ['fass.de']}, ['https://fass.de/7']),
+            ({'include_domains': ['faß.de']}, ['https://xn--fa-hia.de/8']),
+            (
+                {'exclude_domains': ['a.dev']},
+                [
+                    'https://b.dev/3',
+                    'https://nota.dev/4',
+                    'https://xn--bcher-kva.example/5',
+                    'https://bücher.example/6',
+                    'https://fass.de/7',
+                    'https://xn--fa-hia.de/8',
+                ],
+            ),
             (
                 {'exclude_domains': ['xn--bcher-kva.example']},
-                ['https://a.dev/1', 'https://docs.a.dev/2', 'https://b.dev/3'],
+                [
+                    'https://a.dev/1',
+                    'https://docs.a.dev/2',
+                    'https://b.dev/3',
+                    'https://nota.dev/4',
+                    'https://fass.de/7',
+                    'https://xn--fa-hia.de/8',
+                ],
             ),
         ],
     )
@@ -430,24 +449,17 @@ class TestFirecrawlSearchToolset:
             'https://nota.dev/4',
             'https://xn--bcher-kva.example/5',
             'https://bücher.example/6',
+            'https://fass.de/7',
+            'https://xn--fa-hia.de/8',
             'http://[::1',
             'https:///path',
         ]
         client = FakeClient(results=[{'url': url} for url in urls])
-        toolset = FirecrawlSearch[None](client=client, **domains).get_toolset()  # pyright: ignore[reportArgumentType]
+        toolset = FirecrawlSearch[None](client=client, max_results=len(urls), **domains).get_toolset()  # pyright: ignore[reportArgumentType]
 
         returned = await toolset.web_search('cats')
 
-        expected = (
-            kept
-            if 'include_domains' in domains
-            else (
-                [*kept, 'https://nota.dev/4', 'https://xn--bcher-kva.example/5', 'https://bücher.example/6']
-                if domains == {'exclude_domains': ['a.dev']}
-                else [*kept, 'https://nota.dev/4']
-            )
-        )
-        assert [source['url'] for source in returned.metadata['sources']] == expected
+        assert [source['url'] for source in returned.metadata['sources']] == kept
 
     @pytest.mark.parametrize(
         'domains',

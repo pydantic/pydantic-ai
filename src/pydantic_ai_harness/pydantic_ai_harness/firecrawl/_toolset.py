@@ -18,6 +18,7 @@ from pydantic_ai.framing import register_tag, wrap
 from pydantic_ai.messages import ToolReturn
 from pydantic_ai.tools import AgentDepsT
 from pydantic_ai.toolsets import FunctionToolset
+from pydantic_ai_harness._browser_egress import to_idna
 from pydantic_ai_harness._durable import ToolOperation, raise_retry
 from pydantic_ai_harness._json_api import JsonApiClient, MalformedResponse, recoverable
 from pydantic_ai_harness._output import one_line, truncate_head_within, validated_budget
@@ -230,12 +231,8 @@ _OCT_DIGITS = frozenset('01234567')
 
 
 def _domain(domain: str) -> str:
-    """Normalize a domain or host to lowercase ASCII IDNA so Punycode and Unicode spellings match."""
-    cleaned = domain.strip().lower().strip('.')
-    try:
-        return cleaned.encode('idna').decode('ascii') if cleaned else ''
-    except UnicodeError:
-        return cleaned
+    """Normalize a domain or host to lowercase ASCII IDNA (UTS46 non-transitional) so Punycode and Unicode match."""
+    return to_idna(domain.strip().lower().strip('.'))
 
 
 def _host(url: str) -> str | None:
