@@ -1320,7 +1320,12 @@ class XaiStreamedResponse(StreamedResponse):
     )
 
     def get(self) -> ModelResponse:
-        return with_history_digest(super().get(), self._history, bind_response_id=True)
+        response = super().get()
+        # A snapshot taken mid-stream already carries the provider's response id, so signing it would let a client keep
+        # it, and have the id restore the full response after xAI finishes.
+        if response.state != 'complete' or response.finish_reason is None:
+            return response
+        return with_history_digest(response, self._history, bind_response_id=True)
 
     def get_stream_cancel_errors(self) -> tuple[type[BaseException], ...]:
         return (grpc.RpcError,)

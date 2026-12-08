@@ -87,6 +87,19 @@ async def test_xai_streamed_response_records_its_history_digest(allow_model_requ
     assert isinstance(stored, ModelResponse) and stored.history_digest is not None
 
 
+async def test_xai_streamed_snapshots_are_signed_only_once_the_stream_has_finished(allow_model_requests: None):
+    """A partial snapshot already carries the response id, so it must not be signed for a client to keep."""
+    stream = [get_grok_text_chunk('hel', finish_reason=''), get_grok_text_chunk('lo')]
+    mock_client = MockXai.create_mock_stream([stream])
+    m = XaiModel(XAI_NON_REASONING_MODEL, provider=XaiProvider(xai_client=mock_client))
+    agent = Agent(m, instructions='Be brief.', model_settings=XaiModelSettings(xai_store_messages=True))
+
+    async with agent.run_stream('hello') as result:
+        digests = [response.history_digest async for response in result.stream_response(debounce_by=None)]
+
+    assert digests[0] is None and digests[-1] is not None
+
+
 async def test_xai_previous_response_id_starts_over_without_a_stored_digest(allow_model_requests: None):
     """A response stored by an earlier release has no digest to check against: send everything, without the id."""
     mock_client = MockXai.create_mock([create_response(content='first'), create_response(content='second')])
