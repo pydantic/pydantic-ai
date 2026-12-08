@@ -193,8 +193,9 @@ where package managers install dependencies, and `vendor` and `third_party`,
 where projects copy dependencies in. Without it, reading a file in an
 installed package would surface that package's `AGENTS.md`, and as the deeper
 file it would take precedence over the project's. Each entry is an `fnmatch`
-pattern matched against every directory name below the working directory, both
-as written and after resolving symlinks, so a link such as
+pattern matched against every directory name below the working directory, ignoring
+case (a case-insensitive volume opens `Vendor` as `vendor`), both as written and after
+resolving symlinks, so a link such as
 `libs/dep -> node_modules/dep` is skipped too. Everything beneath a match is
 skipped, while the directories above it are still surfaced. A directory holding
 a `.git` file is skipped as well: that's how Git marks a submodule (and a linked
