@@ -603,6 +603,28 @@ async def test_auto_asks_the_runs_model_before_the_user(
         assert ('please list the files' in prompt) is (conversation == 'c')
 
 
+async def test_a_steer_during_the_review_sends_the_command_to_the_user() -> None:
+    typed: list[str | list[str]] = ['list the files']
+
+    def clear_while_the_user_steers(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        typed[0] = ['list the files', "stop, don't run anything"]
+        return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, {'response': 'no'})])
+
+    call = ToolCallPart('run_command', {'command': 'ls'}, tool_call_id='x')
+    [permissions, _, _] = session_permissions(
+        lambda: 'auto', conversation_id=lambda: 'c', typed_prompt=lambda: typed[0]
+    )
+    ctx = RunContext[None](
+        deps=None,
+        model=FunctionModel(clear_while_the_user_steers),
+        usage=RunUsage(),
+        messages=[ModelResponse(parts=[call])],
+        conversation_id='c',
+    )
+    assert permissions.review is not None
+    assert not await permissions.review(ctx, call)
+
+
 def test_a_cells_command_is_reviewed_by_its_own_cell_even_when_ids_collide() -> None:
     """A cell whose id is another cell's call id isn't taken for that call: the call's cell is its longest id prefix."""
     tool = ToolDefinition(name='shell', metadata={'code_arg_name': 'command'})

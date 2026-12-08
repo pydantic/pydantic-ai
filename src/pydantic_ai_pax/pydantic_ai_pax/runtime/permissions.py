@@ -114,7 +114,10 @@ def session_permissions(
         if is_monty_cell(ctx):
             return True
         own = conversation_id()
-        return await review_call(ctx, call, typed_prompt() if own is not None and ctx.conversation_id == own else None)
+        typed = typed_prompt()
+        cleared = await review_call(ctx, call, typed if own is not None and ctx.conversation_id == own else None)
+        # A steer during the review may withdraw what the user asked for, so the old verdict no longer holds.
+        return cleared and typed_prompt() is typed
 
     permissions = Permissions[AgentDepsT](lambda ctx: mode(), review=review)
     return (
