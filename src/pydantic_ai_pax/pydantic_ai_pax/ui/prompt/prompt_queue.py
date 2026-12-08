@@ -41,7 +41,7 @@ class QueuedPrompt:
     recorded: str = ''
     """The raw draft `accept` saved to history for this prompt, before command expansion."""
     id: str = field(default_factory=lambda: uuid4().hex)
-    order: int = field(default_factory=time.monotonic_ns)
+    order: int = field(default_factory=time.perf_counter_ns)
     """When it was entered, which places a rewritten command that no longer runs ahead among the prompts."""
 
 
