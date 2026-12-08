@@ -162,6 +162,7 @@ from ._toolset import (
     resolve_tool_durable_config,
     run_args_validator,
     tool_call_side_effects,
+    tool_call_usage_delta,
     toolset_for_unit,
     unwrap_recorded_tool_call_result,
     unwrap_tool_call_result,
@@ -347,11 +348,22 @@ class _RestrictedRunContext(Protocol):
 
 MODEL_RESPONSE_STREAM_EVENT_TYPES = get_union_args(ModelResponseStreamEvent)
 
+CHILD_WORKFLOW_USAGE_PATCH = 'pydantic_ai:child_workflow_usage'
+"""Patch marker ID of the executions in which a run adds its tool calls' child workflow usage to its own."""
+
 REJECTED_EVENT_DISPATCH_PATCH = 'pydantic_ai:rejected_event_dispatch'
 """Patch ID marking durable histories in which a `ModelResponseRejectedEvent` is handed to the `event_stream_handler`.
 
 The handler runs in a durable unit that a history recorded before the event existed doesn't have, so engines
 with a patch primitive (Temporal, DBOS) dispatch the event only where it is set. The event is yielded either way.
+"""
+
+RUN_STREAM_DEFERRED_HANDLERS_PATCH = 'pydantic_ai:run_stream_deferred_handlers'
+"""Patch ID marking durable histories in which `run_stream()` gives a deferred tool call it streamed to the handlers.
+
+A history recorded before ended the run on the call there, so its next recorded unit is the caller's, not the
+handler's, tool call's or next model request's. Engines with a patch primitive (Temporal, DBOS) take the new path
+only where it is set.
 """
 
 _CONVERSATION_ID_NAMESPACE = uuid.UUID('b4a5470b-7dc5-4744-b6d4-27f7c81a3775')
@@ -1628,13 +1640,29 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
     async def _recorded_tool_result(
         self, payload: CallToolResult, ctx: RunContext[AgentDepsT], *, run_here: set[str]
     ) -> Any:
-        """Apply what a tool call's unit enqueued and emitted to the run, then unwrap its recorded result.
+        """Apply what a tool call's unit enqueued, emitted and used to the run, then unwrap its recorded result.
 
         `run_here` holds the unit body executions that ran in this process during the call, whose events
         already reached the run live.
         """
         await apply_unit_side_effects(ctx, tool_call_side_effects(payload), run_here=run_here)
+        if (usage_delta := tool_call_usage_delta(payload)) is not None and self._rolls_up_child_workflow_usage():
+            # Not `record_usage`: like an in-process delegate's usage, it counts towards the run's totals without
+            # being what this run's own span reports.
+            ctx.usage.incr(usage_delta)  # usage-attribution: ok
+            if ctx.usage_limits is not None:  # pragma: no branch
+                ctx.usage_limits.check_tokens(ctx.usage)
+                ctx.usage_limits.check_cost(ctx.usage, warn_if_cost_unavailable=False)
         return self._unwrap_tool_result(payload)
+
+    def _rolls_up_child_workflow_usage(self) -> bool:
+        """Whether the run adds the usage a tool call's child workflow recorded to its own.
+
+        Engines with child workflows override this with their patch marker, so a history recorded before the
+        roll-up replays without it.
+        """
+        # Only the engines with child workflows record a usage delta, and they override this.
+        return False  # pragma: no cover
 
     @contextmanager
     def _tool_call_payload_errors(self, tool_name: str) -> Generator[None]:
@@ -2178,11 +2206,13 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
             backend, model_id=model_id, model_name=model_name
         )
 
+        # A request's unit is given the history without what its model drops before a compaction part anyway, so the
+        # recorded input doesn't keep growing with it (see `Model._durable_unit_messages`).
         async def request_segment(request: ModelRequestContext) -> ModelResponse:
             return await operations.request(
                 ModelRequestParams(
                     model_id,
-                    messages=request.messages,
+                    messages=request.model._durable_unit_messages(request.messages, request.model_settings),  # pyright: ignore[reportPrivateUsage]
                     model_settings=request.model_settings,
                     model_request_parameters=request.model_request_parameters,
                     run_context=ctx,
@@ -2194,7 +2224,7 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
             return await operations.request_stream(
                 ModelRequestParams(
                     model_id,
-                    messages=request.messages,
+                    messages=request.model._durable_unit_messages(request.messages, request.model_settings),  # pyright: ignore[reportPrivateUsage]
                     model_settings=request.model_settings,
                     model_request_parameters=request.model_request_parameters,
                     run_context=ctx,

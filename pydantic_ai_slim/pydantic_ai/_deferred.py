@@ -85,6 +85,8 @@ class DeferredToolRequests:
         default_factory=dict[str, DeferredToolKind], repr=False
     )
 
+    __setstate__ = _utils.dataclass_setstate
+
     def kind(self, tool_call_id: str) -> DeferredToolKind:
         """What the pending call with this ID waits for: an approval, an answer to a question, or an external result.
 
@@ -257,6 +259,8 @@ class DeferredToolResults:
     passed to a new run with `deferred_tool_results` don't report it. Pydantic AI doesn't check it, so
     authorize whoever answers before you record who they are.
     """
+
+    __setstate__ = _utils.dataclass_setstate
 
     def update(self, other: DeferredToolResults) -> None:
         """Update this `DeferredToolResults` with entries from another, in-place."""

@@ -94,7 +94,7 @@ async def test_session_root_groups_turns_tools_and_nested_runs(
     assert root.parent is None
     assert root.context is not None
     assert (root.attributes or {})['agent_session_id'] == 'session-123'
-    assert root.instrumentation_scope is not None and root.instrumentation_scope.name == 'clai2'
+    assert root.instrumentation_scope is not None and root.instrumentation_scope.name == 'pax'
     assert (root.attributes or {})['logfire.tags'] == ((email,) if email else ())
     assert (root.attributes or {}).get('user.email') == email
     assert (root.attributes or {})['reason'] == 'exit'

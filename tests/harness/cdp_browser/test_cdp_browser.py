@@ -151,7 +151,13 @@ class TestCDPBrowser:
 
     async def test_chrome_launches_with_the_guard_flags(self, chrome: FakeChrome):
         await Agent(calls_then_reply(), capabilities=[CDPBrowser()]).run('hi')
-        assert '--disable-features=FedCm' in chrome.launches[0]
+        assert [arg for arg in chrome.launches[0] if arg.startswith('--disable-features=')] == [
+            '--disable-features=FedCm,Reporting,NetworkErrorLogging,WebPayments'
+        ]
+
+    async def test_chrome_launches_with_the_guard_preferences(self, chrome: FakeChrome):
+        await Agent(calls_then_reply(), capabilities=[CDPBrowser()]).run('hi')
+        assert chrome.preferences == [{'net': {'network_prediction_options': 2}}]
 
     async def test_disallowed_commands_and_urls_are_refused(self, chrome: FakeChrome):
         agent = Agent(
