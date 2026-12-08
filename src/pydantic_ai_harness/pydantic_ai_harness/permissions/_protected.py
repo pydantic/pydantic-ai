@@ -517,12 +517,14 @@ _PWD = re.compile(r'\$(?:PWD\b|\{PWD\})')
 def _expanded(words: list[str], cwd: str | None, *, posix: bool, expand: bool) -> list[str] | None:
     """`words` with `~` and variables expanded as in this process, and `$PWD` as the working directory `cwd`.
 
-    Without `expand`, they are kept as they are, or `None` if one needs expanding.
+    A word that expands is also kept as written, since quotes keep the shell from expanding it. Without `expand`,
+    they are kept as they are, or `None` if one needs expanding.
     """
     if expand:
         if cwd is None and any(_PWD.search(word) for word in words):
             return None
-        return [os.path.expanduser(os.path.expandvars(_PWD.sub(lambda _: cwd or '', word))) for word in words]
+        expanded = [os.path.expanduser(os.path.expandvars(_PWD.sub(lambda _: cwd or '', word))) for word in words]
+        return expanded + [word for word, done in zip(words, expanded) if done != word]
     if any(word.startswith('~') or '$' in word or (not posix and '%' in word) for word in words):
         return None
     return words

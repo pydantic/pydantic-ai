@@ -88,9 +88,12 @@ PROTECTED_COMMANDS = (
     'git config',
     # With `--template`, it copies hooks into an existing repository's `.git/hooks` without naming it.
     'git init',
+    # They change where a later push goes, in `.git/config`, without naming it.
+    'git remote add',
+    'git remote set-url',
 )
-"""The `pax` subcommands that change its settings, `git config` and `git init`, which ask outside `full` like a write
-to them."""
+"""The `pax` subcommands that change its settings, and the `git` commands that change hooks or remotes without naming
+`.git/config`, which ask outside `full` like a write to them."""
 TOOL_UNANSWERED = (
     'No one could be asked to approve it here; it runs without asking under /permissions full with plan mode off.'
 )
