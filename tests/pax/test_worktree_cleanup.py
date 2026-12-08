@@ -4,6 +4,7 @@ import io
 import os
 import sqlite3
 import subprocess
+import sys
 from collections.abc import Callable
 from contextlib import closing
 from dataclasses import dataclass, field, replace
@@ -875,6 +876,7 @@ def test_update_keeps_the_launch_snapshot(
 
     That holds even when the saved keep choices cannot be read, which only stops removal once pushed.
     """
+    monkeypatch.delenv('PAX_RELAUNCH_WORKTREE', raising=False)
     monkeypatch.delenv('CLAI_RELAUNCH_WORKTREE', raising=False)
     if not readable:
 
@@ -887,9 +889,11 @@ def test_update_keeps_the_launch_snapshot(
     assert run_cli(monkeypatch, '-w', 'task', repo=repo, relaunch=True) == []
     assert Path.cwd() == workspace
     head = git(workspace, 'rev-parse', 'HEAD')
+    assert 'PAX_RELAUNCH_WORKTREE' not in os.environ
     assert os.environ['CLAI_RELAUNCH_WORKTREE'] == f'{head} new-branch'
 
     def work() -> None:
+        assert 'PAX_RELAUNCH_WORKTREE' not in os.environ
         assert 'CLAI_RELAUNCH_WORKTREE' not in os.environ
         if commit:
             git(workspace, 'commit', '--allow-empty', '-m', 'Work')
@@ -906,6 +910,7 @@ def test_reopened_worktree_is_removed_only_once_pushed(
     repo: Path, origin: Path, monkeypatch: pytest.MonkeyPatch, update: bool, push: bool
 ) -> None:
     """`--worktree` marks a checkout it reopens, and `/update` hands the mark and launch commit to the relaunched build."""
+    monkeypatch.delenv('PAX_RELAUNCH_WORKTREE', raising=False)
     monkeypatch.delenv('CLAI_RELAUNCH_WORKTREE', raising=False)
     workspace = repo / '.worktrees/task'
 
@@ -921,6 +926,7 @@ def test_reopened_worktree_is_removed_only_once_pushed(
     monkeypatch.chdir(repo)
     if update:
         assert run_cli(monkeypatch, '-w', 'task', repo=repo, relaunch=True) == []
+        assert 'PAX_RELAUNCH_WORKTREE' not in os.environ
         assert os.environ['CLAI_RELAUNCH_WORKTREE'] == f'reopened {git(workspace, "rev-parse", "HEAD")}'
         assert run_cli(monkeypatch, repo=repo, session=session) == []
     else:
@@ -953,6 +959,7 @@ def test_saved_keep_choice_unmarks_a_reopened_worktree(
     monkeypatch.setattr(cli, '_enter_worktree', spy)
     assert run_cli(monkeypatch, '-w', 'task', repo=repo, relaunch=True) == []
     assert entered[0].notice.endswith('Kept unless removal is confirmed on exit.')
+    assert 'PAX_RELAUNCH_WORKTREE' not in os.environ
     assert 'CLAI_RELAUNCH_WORKTREE' not in os.environ
     assert workspace.exists()
 
@@ -960,8 +967,10 @@ def test_saved_keep_choice_unmarks_a_reopened_worktree(
 def test_relaunch_from_a_kept_checkout_hands_nothing_over(
     repo: Path, checkout: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.delenv('PAX_RELAUNCH_WORKTREE', raising=False)
     monkeypatch.delenv('CLAI_RELAUNCH_WORKTREE', raising=False)
     assert run_cli(monkeypatch, repo=repo, relaunch=True) == []
+    assert 'PAX_RELAUNCH_WORKTREE' not in os.environ
     assert 'CLAI_RELAUNCH_WORKTREE' not in os.environ
 
 
@@ -1056,3 +1065,31 @@ async def test_exit_picker_accepts_long_details(monkeypatch: pytest.MonkeyPatch)
     assert 'last-argument\\x1b[2J' in transcripts[0]
     assert 'It may delete the branch and uncommitted files.' in transcripts[0]
     assert '\\x1b[2J' in output.getvalue()
+
+
+@pytest.mark.skipif(sys.platform == 'win32', reason='probe helpers and hooks are POSIX shell scripts')
+@pytest.mark.parametrize('via_config', [False, True], ids=['default_hooks_dir', 'core_hooks_path'])
+def test_offer_worktree_cleanup_ignores_fsmonitor_and_hooks(
+    repo: Path, checkout: Path, tmp_path: Path, isolated_git_config: None, via_config: bool
+) -> None:
+    """Exit cleanup probes do not run `core.fsmonitor` or `post-index-change` hooks."""
+    marker = tmp_path / 'ran.log'
+    probe = tmp_path / 'probe.sh'
+    probe.write_text(f'#!/bin/sh\necho "$*" >> "{marker}"\nexit 0\n')
+    probe.chmod(0o755)
+    head = git(checkout, 'rev-parse', 'HEAD')
+    stat = (checkout / 'tracked.txt').stat()
+    os.utime(checkout / 'tracked.txt', (stat.st_atime - 10, stat.st_mtime - 10))
+    git(repo, 'config', 'core.fsmonitor', str(probe))
+    if via_config:
+        hooks_dir = tmp_path / 'hooks'
+        hooks_dir.mkdir()
+        git(repo, 'config', 'core.hooksPath', str(hooks_dir))
+    else:
+        hooks_dir = repo / '.git' / 'hooks'
+    hook = hooks_dir / 'post-index-change'
+    hook.write_text(f'#!/bin/sh\necho "post-index-change" >> "{marker}"\nexit 0\n')
+    hook.chmod(0o755)
+
+    offer_worktree_cleanup(worktree=Worktree(path=checkout, branch='feature', head=head, created=False))
+    assert not marker.exists(), f'offer_worktree_cleanup ran a helper or hook: {marker.read_text()}'
