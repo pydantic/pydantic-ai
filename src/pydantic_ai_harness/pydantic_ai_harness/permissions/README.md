@@ -195,6 +195,38 @@ permissions = Permissions(
 
 The check is best effort, by the command's text. It keeps an agent from changing these paths without a person noticing, and is not a sandbox: use [one](https://pydantic.dev/docs/ai/core-concepts/workspace/) when the agent must not reach a path.
 
+### Rules as strings
+
+`parse_permission_rules` builds rules from strings by verdict, in the style of Claude Code's permission rules, for settings files that people write by hand:
+
+```python
+from pydantic_ai_harness.permissions import Permissions, parse_permission_rules
+
+permissions = Permissions(
+    'read-only',
+    rules=parse_permission_rules(
+        {
+            'allow': ['Bash(git status:*)', 'write_file(docs/*)'],
+            'ask': ['Bash(git push)', 'deploy(env=prod*)'],
+            'deny': ['Bash(rm -rf)'],
+        }
+    ),
+)
+```
+
+- `Bash(git push:*)` (or `Shell(...)`) is `command='git push'`, and so is Claude Code's `Bash(git push *)`. `Bash` alone, or `Bash(*)`, matches every shell command. A `*` anywhere else in a command raises `UserError`, since a command rule matches words, not wildcards.
+- `Bash(git push)`, without `:*`, is the same rule in `'ask'` and `'deny'`. In `'allow'` it raises `UserError`: Claude Code reads it as that exact command, while a command rule allows every command starting with its words, so the string must say `:*`.
+- A command pattern that joins commands or redirects, such as `Bash(git add . && git push)` or `Bash(git push > out)`, raises `UserError`: a call is judged by each of its simple commands, without their redirections, so write one rule per command. So does Claude Code's `Bash(run_in_background:*)`, which no command matches here: name the tools that start background jobs, such as `start_command`.
+- `write_file` is every call to that tool, `write_file(docs/*)` globs its `path` argument, and `deploy(env=prod*)` globs a named one. A pattern without a name always globs `path`, so it matches nothing on a tool without a `path` argument: write `web_fetch(url=https://example.com/*)`, not `web_fetch(https://example.com/*)`. A `*` matches across `/` here, so `docs/*` and `docs/**` mean the same thing. Spaces around `=` are dropped, and a named argument's glob, such as `url=http://localhost:*`, matches the argument's text as written (case and all, so restrict where `web_fetch` goes with its `allowed_domains` or `blocked_domains`); a name with no glob, such as `deploy(env=)`, raises `UserError`. Anchor an `allow` to a directory, like `docs/**`: a bare `*.md` matches any `.md` path the tool can reach. A glob matches the path as given, not a symlink's target; to keep files unreadable, use `FileSystem.denied_patterns`, which checks the resolved path.
+- A leading `./` on a `path` glob is dropped, and so is a leading `**/` in `'ask'` and `'deny'`, which match the end of a longer path anyway: `**/.env` would otherwise miss the top-level `.env`. In `'ask'` and `'deny'`, a `path` glob of only `./`, such as `list_directory(./)`, is `**`; in `'allow'` it raises `UserError`, since `**` would allow every path, not only the working directory.
+- Any other `path` glob ending in `/` raises `UserError`: in Claude Code it names a directory and everything under it, which no one glob matches here without also matching a sibling such as `secrets-old`. Write `secrets/**` for what is under the directory, and add `secrets` to cover the directory itself. A `path` glob with a `\` raises `UserError`, since a Windows path is matched with `/` separators. A `path` glob starting with `/`, `~` or a drive such as `C:` raises `UserError`: Claude Code reads those against the project or home folder, while a relative glob here already matches the end of a longer path in `'ask'` and `'deny'`, and in `'allow'` matches only a call that passes a relative path.
+- A key other than `allow`, `ask` or `deny`, or anything but a list of strings under one, such as a single string, raises `UserError`.
+- A wildcard in a tool name, such as `mcp__github__*`, raises `UserError`, and so does Claude Code's rule for a whole MCP server, such as `mcp__github`: a rule names each tool in full, as the agent sees it.
+- Claude Code's own tool names (`Read`, `Edit`, `MultiEdit`, `Write`, `Glob`, `Grep`, `WebFetch`, `WebSearch`, `PowerShell`) raise `UserError` naming the tool to use instead, such as `edit_file` or `Shell`, since a rule naming them would match nothing.
+- A `path` pattern ending in `:*` on any name but `Bash` or `Shell`, such as `docs(x:*)`, raises `UserError` too: as a `path` glob it would match nothing. So does a `path` pattern on a shell tool's lowercase name, such as `bash(rm -rf)` or `run_command(rm -rf)`, whose calls have no `path`: write `Bash(rm -rf)`.
+
+`parse_permission_rule(rule, verdict)` parses one string.
+
 ## Changing the mode during a run
 
 `mode` can be a function of the run context. It is read on every call, so an application can switch modes while a run is going, and the run's next call follows the new mode:
