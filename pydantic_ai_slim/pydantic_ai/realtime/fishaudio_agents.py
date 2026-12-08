@@ -553,10 +553,12 @@ class _LiveKitRoomTransport:
 
     def _resolve_local_identity(self) -> str:
         if not self._local_identity:
-            participant = getattr(self._room, 'local_participant', None)
-            identity = getattr(participant, 'identity', '')
-            if identity:
-                self._local_identity = str(identity)
+            # `livekit.rtc.Room.local_participant` raises bare `Exception("cannot access local
+            # participant before connecting")` until the join finishes; events wired before
+            # `connect()` can still fire right as the join completes, before `connect()` sets
+            # `self._local_identity`.
+            with contextlib.suppress(Exception):
+                self._local_identity = self._room.local_participant.identity
         return self._local_identity
 
     @property
@@ -663,8 +665,7 @@ class _LiveKitRoomTransport:
 
     @staticmethod
     def _track_key(track: rtc.Track) -> object:
-        sid = getattr(track, 'sid', None)
-        return sid if sid else id(track)
+        return track.sid or id(track)
 
     def _start_audio_stream(self, track: rtc.Track) -> None:
         if self._closed:
@@ -712,7 +713,7 @@ class _LiveKitRoomTransport:
     ) -> None:
         try:
             text = await reader.read_all()
-        except (asyncio.CancelledError, rtc.StreamError):
+        except rtc.StreamError:
             return
         attrs = reader.info.attributes or {}
         final_segment_id = attrs.get(_SEGMENT_ID_ATTR, segment_id)
@@ -749,7 +750,7 @@ class _LiveKitRoomTransport:
                     )
                 )
                 started = True
-        except (asyncio.CancelledError, rtc.StreamError):
+        except rtc.StreamError:
             if started:
                 self._enqueue(
                     _TranscriptionEvent(

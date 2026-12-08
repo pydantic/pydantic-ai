@@ -2150,10 +2150,20 @@ async def test_connection_transport_error_emits_session_error_event() -> None:
 
 
 async def test_livekit_transport_empty_local_identity_before_connect(monkeypatch: pytest.MonkeyPatch) -> None:
-    """`local_identity` returns `''` before the room assigns a local participant identity."""
-    empty_room = _FakeRoom()
-    empty_room.local_participant.identity = ''
-    monkeypatch.setattr(rtc, 'Room', lambda: empty_room)
+    """`local_identity` returns `''` before the room connects (matching LiveKit's `local_participant` property error)."""
+
+    class _PreConnectRoom:
+        @property
+        def local_participant(self) -> _FakeParticipant:
+            raise Exception('cannot access local participant before connecting')
+
+        def unregister_text_stream_handler(self, topic: str) -> None:
+            pass
+
+        async def disconnect(self) -> None:
+            pass
+
+    monkeypatch.setattr(rtc, 'Room', _PreConnectRoom)
     transport = _LiveKitRoomTransport(input_sample_rate=24000, output_sample_rate=24000, publish_audio=False)
     assert transport.local_identity == ''
     await transport.close()
