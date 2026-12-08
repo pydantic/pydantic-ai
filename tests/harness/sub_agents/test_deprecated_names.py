@@ -46,6 +46,9 @@ def test_tool_retries_is_a_deprecated_name_for_max_retries() -> None:
             assert SubAgents(agents=[], tool_retries=value).max_retries == value
     with pytest.raises(TypeError, match='Pass `max_retries` only'):
         SubAgents(agents=[], tool_retries=2, max_retries=5)
+
+
+def test_timeout_seconds_is_a_deprecated_name_for_timeout() -> None:
     with pytest.warns(HarnessDeprecationWarning, match=r'`SubAgent\(timeout_seconds=\.\.\.\)` has been renamed'):
         assert SubAgent(Agent(TestModel()), timeout_seconds=5).timeout == 5
     with pytest.raises(TypeError, match='Pass `timeout` only'):
