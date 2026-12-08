@@ -231,8 +231,9 @@ _OCT_DIGITS = frozenset('01234567')
 
 
 def _domain(domain: str) -> str:
-    """Normalize a domain or host to lowercase ASCII IDNA (UTS46 non-transitional) so Punycode and Unicode match."""
-    return to_idna(domain.strip().lower().strip('.'))
+    """Normalize a domain or host to canonical IP or lowercase ASCII IDNA (UTS46 non-transitional)."""
+    cleaned = to_idna(domain.strip().lower().strip('.'))
+    return _ip_address(cleaned) or cleaned
 
 
 def _web_host(url: str) -> str | None:
@@ -241,17 +242,12 @@ def _web_host(url: str) -> str | None:
         return None
     try:
         parsed = httpx2.URL(url)
-    except httpx2.InvalidURL:
+        host = parsed.host
+    except (httpx2.InvalidURL, UnicodeError):
         return None
-    if (
-        parsed.scheme not in ('http', 'https')
-        or not parsed.host
-        or parsed.userinfo
-        or '%' in parsed.host
-        or '\\' in parsed.host
-    ):
+    if parsed.scheme not in ('http', 'https') or not host or parsed.userinfo or '%' in host or '\\' in host:
         return None
-    return _domain(parsed.host) or None
+    return _domain(host) or None
 
 
 def _in_domains(host: str, domains: Sequence[str]) -> bool:

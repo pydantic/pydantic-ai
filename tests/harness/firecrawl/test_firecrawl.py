@@ -413,6 +413,7 @@ class TestFirecrawlSearchToolset:
             ({'include_domains': ['A.dev']}, ['https://a.dev/1', 'https://docs.a.dev/2']),
             ({'include_domains': ['fass.de']}, ['https://fass.de/7']),
             ({'include_domains': ['faß.de']}, ['https://xn--fa-hia.de/8']),
+            ({'include_domains': ['8.8.8.8']}, ['http://134744072/11']),
             (
                 {'exclude_domains': ['a.dev']},
                 [
@@ -422,10 +423,11 @@ class TestFirecrawlSearchToolset:
                     'https://bücher.example/6',
                     'https://fass.de/7',
                     'https://xn--fa-hia.de/8',
+                    'http://134744072/11',
                 ],
             ),
             (
-                {'exclude_domains': ['xn--bcher-kva.example']},
+                {'exclude_domains': ['xn--bcher-kva.example', '8.8.8.8']},
                 [
                     'https://a.dev/1',
                     'https://docs.a.dev/2',
@@ -453,6 +455,8 @@ class TestFirecrawlSearchToolset:
             'https://xn--fa-hia.de/8',
             'https://outside.example\\@a.dev/9',
             'https://outside.example\\%61.dev/10',
+            'http://134744072/11',
+            'http://foo_xn--example.example.com/12',
             'javascript://a.dev/%0aalert(1)',
             'http://[::1',
             'https:///path',
@@ -558,6 +562,7 @@ class TestFirecrawlSearchToolset:
             'http://127.0.0.1\\@example.com/',
             'http://127.0.0.1\\example.com/',
             'http://user@example.com/',
+            'http://foo_xn--example.example.com/',
         ],
     )
     async def test_get_page_refuses_urls_a_scraper_should_not_fetch(self, url: str):
