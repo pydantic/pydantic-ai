@@ -871,7 +871,7 @@ By default, sync functions are offloaded to threads using [`anyio.to_thread.run_
 
 To control thread lifecycle, provide a bounded [`ThreadPoolExecutor`][concurrent.futures.ThreadPoolExecutor] using the [`UseThreadExecutor`][pydantic_ai.capabilities.UseThreadExecutor] capability (per-agent) or the [`Agent.using_thread_executor()`][pydantic_ai.agent.AbstractAgent.using_thread_executor] context manager (global):
 
-```python {test="skip"}
+```python
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 
@@ -972,7 +972,7 @@ def mortgage_calculator(principal: float, rate: float, years: int) -> str:
 
 For MCP servers, use [`.defer_loading()`][pydantic_ai.toolsets.AbstractToolset.defer_loading] to hide all tools behind search:
 
-```python {title="tool_search_mcp.py" lint="skip" test="skip"}
+```python {title="tool_search_mcp.py" lint="skip"}
 from pydantic_ai import Agent
 from pydantic_ai.mcp import MCPToolset
 

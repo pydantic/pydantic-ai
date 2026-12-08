@@ -736,6 +736,13 @@ class ModelRequestContext:
     """The model `model_id` was resolved to for an attempt on another model than the run's: one a
     [`RetryModelRequest`][pydantic_ai.exceptions.RetryModelRequest] named by a string. While `model` is
     still that model, `model_id` is its selection token as it is for the run's model."""
+
+    _new_fallback_pass: bool = field(default=False, repr=False, compare=False)
+    """Whether this attempt is the first of a new `ModelFallback` pass through its chain.
+
+    Set by `ModelFallback.prepare_model_request`, so that a `RetryOnModelErrors` gives the model a fresh budget even
+    when the pass starts over on the model the last pass ended on.
+    """
     _serving_wrapper: tuple[Model, Model] | None = field(default=None, repr=False, compare=False)
     """The model a capability's `get_wrapper_model` returned to serve the request, which is entered around it, and
     the model it wraps, whose lifecycle its owner manages."""
@@ -1722,6 +1729,40 @@ class Model(AbstractModel, Generic[InterfaceClient]):
             if standing_prompt_retained is None
             else standing_prompt_retained,
         )
+
+    def _durable_unit_messages(
+        self, messages: list[ModelMessage], model_settings: ModelSettings | None
+    ) -> list[ModelMessage]:
+        """The messages a durable model unit is given for a request with `messages`.
+
+        A compaction the provider does on its side leaves the history before its `CompactionPart` in the run's
+        messages, and only the adapter's `_trim_before_compaction` drops it, while building the request inside the
+        unit. The engine records the unit's input, which would otherwise carry, and keep growing with, history the
+        unit then throws away.
+
+        `messages` itself by default. An adapter that trims before compaction parts overrides this to return
+        `_trim_plain_history_before_compaction`, unless `model_settings` ask for something that reads the history
+        before the boundary, so the request it builds from the result is the one it builds from `messages`.
+        """
+        return messages
+
+    def _trim_plain_history_before_compaction(self, messages: list[ModelMessage]) -> list[ModelMessage]:
+        """`messages` without the history before the latest compaction boundary, if that history is plain conversation.
+
+        The boundary is the one `_trim_before_compaction` finds, and the standing prompt's system parts are kept
+        whether or not the adapter's compaction item retains them, so the adapter's own trim, being idempotent, gives
+        the same messages from the result as from `messages`. What an adapter reads from the history besides the
+        messages it maps is in what `_is_plain_history_before` refuses, so `messages` is returned whole when the
+        history before the boundary holds any of it.
+        """
+        boundary = _latest_compaction_boundary(
+            messages,
+            self.accepts_stateless_artifacts,
+            requires_encrypted_content=self.compaction_requires_encrypted_content,
+        )
+        if boundary is None or not _is_plain_history_before(messages, *boundary):
+            return messages
+        return self._trim_before_compaction(messages, standing_prompt_retained=False)
 
     @abstractmethod
     async def request(
@@ -2845,6 +2886,7 @@ class Model(AbstractModel, Generic[InterfaceClient]):
                 system_role=self.profile.get('supports_inline_system_prompts', False),
                 genuine_change=genuine_change,
                 sealed=source != 'tool' and self._seals_system_blocks,
+                user_note_wording=self.profile.get('user_lookalike_note_wording', 'not_instructions'),
                 tool_name=naming.get('tool_name', tool_name),
                 tool_call_id=naming.get('tool_call_id', tool_call_id),
                 author_name=naming.get('author_name'),
@@ -5051,25 +5093,83 @@ def _trim_messages_before_compaction(
     `tool_result` whose `tool_use` was trimmed away — validation runs even on ignored content.
     Idempotent: re-applying to an already-trimmed list is a no-op.
     """
+    boundary = _latest_compaction_boundary(messages, accepts, requires_encrypted_content=requires_encrypted_content)
+    if boundary is None:
+        return messages
+    message_index, part_index = boundary
+    message = messages[message_index]
+    assert isinstance(message, ModelResponse)
+    part = message.parts[part_index]
+    assert isinstance(part, CompactionPart)
+    tail = [replace(message, parts=message.parts[part_index:]), *messages[message_index + 1 :]]
+    retained = standing_prompt_retained and bool(
+        part.provider_details and part.provider_details.get(STANDING_PROMPT_PLANTED_KEY)
+    )
+    return [
+        *_standing_prompt_request(messages[:message_index], include_system_parts=not retained),
+        *tail,
+    ]
+
+
+def _latest_compaction_boundary(
+    messages: Sequence[ModelMessage],
+    accepts: _StatelessArtifactPredicate,
+    *,
+    requires_encrypted_content: bool = False,
+) -> tuple[int, int] | None:
+    """The message and part index of the latest compaction part that is a wire boundary, see `_trim_messages_before_compaction`."""
     for message_index in range(len(messages) - 1, -1, -1):
         message = messages[message_index]
         if not isinstance(message, ModelResponse):
             continue
         for part_index in range(len(message.parts) - 1, -1, -1):
             part = message.parts[part_index]
-            if not isinstance(part, CompactionPart) or not _compaction_part_is_wire_boundary(
+            if isinstance(part, CompactionPart) and _compaction_part_is_wire_boundary(
                 message, part, accepts, requires_encrypted_content=requires_encrypted_content
             ):
-                continue
-            tail = [replace(message, parts=message.parts[part_index:]), *messages[message_index + 1 :]]
-            retained = standing_prompt_retained and bool(
-                part.provider_details and part.provider_details.get(STANDING_PROMPT_PLANTED_KEY)
-            )
-            return [
-                *_standing_prompt_request(messages[:message_index], include_system_parts=not retained),
-                *tail,
-            ]
-    return messages
+                return message_index, part_index
+    return None
+
+
+def _is_plain_history_before(messages: Sequence[ModelMessage], message_index: int, part_index: int) -> bool:
+    """Whether everything before part `part_index` of message `message_index` is plain conversation.
+
+    That's text, thinking, function tool calls with their results and retries, and conversation-scoped system prompts
+    that aren't dynamic or context elements, in finished responses. An adapter reads anything else from the whole
+    history while building a request, not only from the messages it maps: files (which turn on betas), tool search,
+    settings and instruction changes, native tool parts, an unfinished response or a code execution container a
+    later request reuses. The standing prompt's system parts are kept by the trim, so they're plain whatever they are.
+    """
+    prefix = messages[:message_index]
+    first_request = next((message for message in prefix if isinstance(message, ModelRequest)), None)
+    for message in prefix:
+        if isinstance(message, ModelRequest):
+            standing = _standing_system_prompt_count(message) if message is first_request else 0
+            if not all(_is_plain_request_part(part) for part in message.parts[standing:]):
+                return False
+        elif message.state != 'complete' or (message.provider_details or {}).get('container_id') is not None:
+            return False
+        elif not all(_is_plain_response_part(part) for part in message.parts):
+            return False
+    boundary = messages[message_index]
+    assert isinstance(boundary, ModelResponse)
+    return all(_is_plain_response_part(part) for part in boundary.parts[:part_index])
+
+
+def _is_plain_request_part(part: ModelRequestPart) -> bool:
+    if isinstance(part, SystemPromptPart):
+        return part.scope == 'conversation' and part.dynamic_ref is None and part.context_id is None
+    if isinstance(part, UserPromptPart):
+        return isinstance(part.content, str) or all(isinstance(item, str | TextContent) for item in part.content)
+    # Exact types: tool search returns subclass `ToolReturnPart`.
+    if type(part) is ToolReturnPart:
+        metadata = part.metadata
+        return not part.files and not (isinstance(metadata, Mapping) and 'discovered_tools' in metadata)
+    return isinstance(part, RetryFeedbackPart | RetryPromptPart)  # pyright: ignore[reportDeprecated]
+
+
+def _is_plain_response_part(part: ModelResponsePart) -> bool:
+    return isinstance(part, TextPart | ThinkingPart) or type(part) is ToolCallPart
 
 
 def _standing_prompt_request(prefix: list[ModelMessage], *, include_system_parts: bool = True) -> list[ModelRequest]:
@@ -6217,12 +6317,14 @@ the parts every adapter already knows how to map, or drops it. So an adapter mee
 step never ran on, which is one branch to check rather than one per part. The one exception is a `RetryFeedbackPart` on
 a model that sets `Model._renders_retry_feedback`: `prepare_messages` leaves it for that model to render.
 A deprecated `RetryPromptPart` or a request-side `CompactionPart` never reaches this branch either:
-adapters map their parts through `_sendable_request_parts`, which renders each into user-facing parts. An adapter
-that maps its parts without it, as `OpenAIDecisionsModel` does, needs an arm of its own for each.
+adapters map their parts through `_sendable_request_parts`, which renders each into user-facing parts. A custom
+model maps them through the public `sendable_request_parts`; an adapter that maps its parts without either, as
+`OpenAIDecisionsModel` does, needs an arm of its own for each.
 """
 
 
-# TODO(v3): remove `_legacy_retry_as_sendable` and `_sendable_request_parts` along with `RetryPromptPart`
+# TODO(v3): remove `_legacy_retry_as_sendable` and the `RetryPromptPart` arm of `_sendable_request_parts` along
+# with `RetryPromptPart`; `_sendable_request_parts` itself stays, as it backs `sendable_request_parts`
 def _legacy_retry_as_sendable(
     part: RetryPromptPart,  # pyright: ignore[reportDeprecated]
 ) -> ToolReturnPart | UserPromptPart:
@@ -6241,7 +6343,7 @@ def _legacy_retry_as_sendable(
     return UserPromptPart(content=part.model_response(), timestamp=part.timestamp)
 
 
-def _sendable_request_parts(  # pyright: ignore[reportUnusedFunction]
+def _sendable_request_parts(
     parts: Sequence[ModelRequestPart],
 ) -> Generator[ModelRequestPart]:
     """A request's parts as an adapter maps them, with any deprecated `RetryPromptPart` rendered.
@@ -6257,6 +6359,19 @@ def _sendable_request_parts(  # pyright: ignore[reportUnusedFunction]
             yield UserPromptPart(_conversation_summary_text(part.content))
         else:
             yield part
+
+
+def sendable_request_parts(parts: Sequence[ModelRequestPart]) -> list[ModelRequestPart]:
+    """A request's parts as the built-in adapters map them, for a [custom model](../../models/overview.md#custom-models).
+
+    Renders a request-side [`CompactionPart`][pydantic_ai.messages.CompactionPart]'s summary as a
+    [`UserPromptPart`][pydantic_ai.messages.UserPromptPart], inside the frame that says it's historical context, not new
+    instructions, and the deprecated `RetryPromptPart` a direct `Model.request` call can still carry. Every other part
+    comes through unchanged, so an index into the request still lines up. It only renders: run
+    [`prepare_messages`][pydantic_ai.models.Model.prepare_messages] first, as `Agent` does, for its protections, such as
+    breaking chat-template special tokens.
+    """
+    return list(_sendable_request_parts(parts))
 
 
 def _unprepared_part_error(part: _UnpreparedPart) -> UserError:  # pyright: ignore[reportUnusedFunction]

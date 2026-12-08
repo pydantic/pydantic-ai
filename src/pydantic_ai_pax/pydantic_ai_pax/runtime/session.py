@@ -64,6 +64,7 @@ from pydantic_ai_harness.step_persistence.conversations import (
     ensure_inactive,
 )
 from pydantic_ai_harness.sub_agents import DelegationReports, DelegationTasks
+from pydantic_ai_harness.wrap_up_at_limits import WrapUpAtLimits
 from pydantic_ai_pax.models.context_window import ContextWindowModel
 from pydantic_ai_pax.plugins import ConversationChanged, ConversationDeleted, ConversationDeletedReason
 from pydantic_ai_pax.runtime.auxiliary_usage import (
@@ -176,6 +177,29 @@ def local_workspace_provider() -> str:
     return 'local' if supports_local_workspace() else 'windows'
 
 
+@dataclass
+class _FallbackWrapUp(WrapUpAtLimits[DepsT]):
+    """Pax's run-level `WrapUpAtLimits`: stands aside when another capability owns its `id`."""
+
+    # No `id`, so core never lets this replace an agent-level or late-bound capability under `wrap_up_at_limits`.
+    id: str | None = field(default=None, kw_only=True)
+
+    async def before_model_request(
+        self, ctx: RunContext[DepsT], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        if 'wrap_up_at_limits' in ctx.active_capability_ids:
+            return request_context
+        return await super().before_model_request(ctx, request_context)
+
+
+def _would_flatten_group(capabilities: Sequence[AgentCapability[DepsT]]) -> bool:
+    """Whether appending another run-level capability would make core flatten a sole `CombinedCapability` subclass (#16708)."""
+    if len(capabilities) != 1 or not isinstance(capabilities[0], AbstractCapability):
+        return False
+    sole = cast('AbstractCapability[DepsT]', capabilities[0])
+    return isinstance(sole, CombinedCapability) and type(sole) is not CombinedCapability and not sole.defer_loading
+
+
 def _supplies_workspace(
     plugins: Sequence[AgentCapability[DepsT]],
     *,
@@ -254,6 +278,18 @@ class ConversationWorkspace(AbstractCapability[DepsT]):
         """
         return None
 
+    def local_wrapper(self) -> 'LocalWrapper[DepsT] | None':
+        """What wraps the session's directory wherever Pax attaches it, such as a bubblewrap wrapper; `None` for nothing.
+
+        Pax asks it each time it attaches the directory, so a conversation keeps its history and its folder
+        while the wrapper changes how commands run there. `!` lines are the user's own and run unwrapped.
+        """
+        return None
+
+
+LocalWrapper = Callable[[AbstractCapability[DepsT]], AbstractCapability[DepsT]]
+"""Wraps the capability that supplies the session's directory, such as in harness `BubblewrappedWorkspace`."""
+
 
 @dataclass(frozen=True, kw_only=True)
 class ShellLineWorkspace:
@@ -275,16 +311,39 @@ def shell_line_workspace(
     `ConversationWorkspace` gives the agent's commands. Another capability overriding `get_workspace` is
     not asked, and its `!` lines run on this machine.
     """
+    for supplier in _conversation_workspaces(plugins):
+        if supplier.supplies(messages):
+            return supplier.shell_line_workspace(messages)
+    return None
+
+
+def _conversation_workspaces(plugins: Sequence[AgentCapability[DepsT]]) -> list[ConversationWorkspace[DepsT]]:
+    """The `ConversationWorkspace`s among `plugins` loaded up front, looking through plain wrappers, in order."""
     leaves: list[AbstractCapability[DepsT]] = []
     for plugin in plugins:
         if isinstance(plugin, AbstractCapability):
             cast('AbstractCapability[DepsT]', plugin).apply(leaves.append)
-    for leaf in leaves:
-        if leaf.defer_loading:
-            continue
-        if isinstance(supplier := _workspace_leaf(leaf), ConversationWorkspace) and supplier.supplies(messages):
-            return supplier.shell_line_workspace(messages)
-    return None
+    return [
+        supplier
+        for leaf in leaves
+        if not leaf.defer_loading and isinstance(supplier := _workspace_leaf(leaf), ConversationWorkspace)
+    ]
+
+
+def _local_wrappers(configured: Sequence[AgentCapability[DepsT]]) -> list['LocalWrapper[DepsT]']:
+    """What wraps the session's directory where Pax attaches it, innermost first."""
+    return [wrapper for supplier in _conversation_workspaces(configured) if (wrapper := supplier.local_wrapper())]
+
+
+def runs_unwrapped(configured: Sequence[AgentCapability[DepsT]], messages: Sequence[ModelMessage]) -> bool:
+    """Whether a run continuing `messages` runs its commands straight in the session's directory, as the footer says.
+
+    True when Pax attaches the directory and nothing wraps it, and when only a capability function might
+    supply the workspace instead, since what it supplies is known only once the run starts.
+    """
+    return not _supplies_workspace(configured, include_dynamic=False, messages=messages) and not _local_wrappers(
+        configured
+    )
 
 
 class WorkspacelessCapability(DynamicCapability[DepsT]):
@@ -528,9 +587,10 @@ def local_workspace(
 ) -> AgentCapability[DepsT] | None:
     """The workspace at `directory` that Pax adds beside `configured`; `None` when it adds none.
 
-    That is a `LocalWorkspace`, or a `WindowsWorkspace` on Windows, whose files have `authority`. None is
-    added when a capability loaded up front supplies the workspace of a run continuing `messages`, such as a
-    sandbox. When only a capability function might, the local one defers to it.
+    That is a `LocalWorkspace`, or a `WindowsWorkspace` on Windows, whose files have `authority`, in what each
+    `ConversationWorkspace.local_wrapper` wraps it in. None is added when a capability loaded up front supplies
+    the workspace of a run continuing `messages`, such as a sandbox. When only a capability function might,
+    the local one defers to it.
     """
     if _supplies_workspace(configured, include_dynamic=False, messages=messages):
         return None
@@ -539,13 +599,20 @@ def local_workspace(
         if supports_local_workspace()
         else (WindowsWorkspace[DepsT], _WindowsFallback[DepsT])
     )
+    wrappers = _local_wrappers(configured)
+
+    def wrapped(capability: AbstractCapability[DepsT]) -> AbstractCapability[DepsT]:
+        for wrapper in wrappers:
+            capability = wrapper(capability)
+        return capability
+
     if _supplies_workspace(configured):
         # No id: a function's `LocalWorkspace` shares the default id and would replace this whole.
-        fallback = fallback_type(
-            directory, env=_command_env(), id=None, authority=authority, path_authority=path_authority
+        fallback = wrapped(
+            fallback_type(directory, env=_command_env(), id=None, authority=authority, path_authority=path_authority)
         )
         return DynamicCapability[DepsT](lambda ctx: fallback)
-    return local(directory, env=_command_env(), authority=authority, path_authority=path_authority)
+    return wrapped(local(directory, env=_command_env(), authority=authority, path_authority=path_authority))
 
 
 def interrupted_history(messages: Sequence[ModelMessage]) -> list[ModelMessage]:
@@ -629,14 +696,19 @@ async def continuing_fork(conversations: SqliteSessionStore, source: Conversatio
     return None if fork is None else Continuation(conversation_id=fork.id, busy=busy)
 
 
+def latest_workspace_ref(messages: Sequence[ModelMessage]) -> WorkspaceRef | None:
+    """The workspace the history's latest response worked in, if it names one."""
+    response = next((message for message in reversed(messages) if isinstance(message, ModelResponse)), None)
+    return response.workspace_ref if response is not None else None
+
+
 def _stale_local_workspace(messages: Sequence[ModelMessage], workspace: str) -> bool:
     """Whether the history's latest response names a local directory other than `workspace`.
 
     `LocalWorkspace` declines such a reference, so continuing from it would leave the run without a
     workspace. A sandbox plugin's reference is not stale here: it continues in that sandbox.
     """
-    response = next((message for message in reversed(messages) if isinstance(message, ModelResponse)), None)
-    ref = response.workspace_ref if response is not None else None
+    ref = latest_workspace_ref(messages)
     local = local_workspace_provider()
     return ref is not None and ref.provider == local and ref != WorkspaceRef(provider=local, id=workspace)
 
@@ -1425,7 +1497,10 @@ class Session(Generic[DepsT, OutputT]):
     ) -> tuple[str | None, list[AgentCapability[DepsT]], Literal['new'] | None]:
         """`_bind` for a prompt, plus its task reports and Pax's `LocalWorkspace`, and the run's `workspace`.
 
-        The `workspace` is `'new'` when `previous` last worked in another local directory.
+        The `workspace` is `'new'` when `previous` last worked in another local directory. With `usage_limits`
+        (`run.request_limit`), the last request the limits allow answers instead of raising — except when the
+        sole run-level capability is a non-deferred `CombinedCapability` subclass, where appending the fallback
+        would make core flatten its overrides (#16708).
         """
         run_model, capabilities = self._bind(models)
         if self.delegations is not None:
@@ -1440,6 +1515,8 @@ class Session(Generic[DepsT, OutputT]):
         if self._add_local_workspace(capabilities) and _stale_local_workspace(previous, self.workspace):
             # A conversation resumed from another directory: work in this session's.
             workspace = 'new'
+        if self.usage_limits is not None and not _would_flatten_group(capabilities):
+            capabilities.append(_FallbackWrapUp[DepsT]())
         return run_model, capabilities, workspace
 
     async def prompt(self, text: str | None, *, images: Sequence[BinaryContent] = ()) -> AgentRunResult[OutputT]:

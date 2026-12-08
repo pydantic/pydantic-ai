@@ -467,6 +467,9 @@ class InstrumentationSettings:
             self.time_to_first_chunk_histogram.record(time_to_first_chunk, attributes)
 
 
+_DEFAULT_MESSAGES_TO_OTEL_MESSAGES = InstrumentationSettings.messages_to_otel_messages
+
+
 @dataclass(init=False)
 class InstrumentedModel(WrapperModel):
     """Model which wraps another model so that requests are instrumented with OpenTelemetry.

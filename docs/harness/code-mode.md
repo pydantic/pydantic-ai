@@ -123,7 +123,7 @@ CodeMode(tools={'code_mode': True})
 
 These tools stay regular tool calls:
 
-- Framework control tools and native fallbacks.
+- Tools annotated [`model_facing=True`](../tools.md#behavior-annotations) (such as `search_tools`, `load_capability`, and `ComputerUse`'s `computer`, whose results the model has to see itself) and native fallbacks.
 - Deferred tools the model hasn't discovered yet.
 - `requires_approval=True` and external tools, under the default `tools='all'`.
 - Other code-execution tools, such as `Shell`'s `run_command` and `start_command` (so the model never quotes shell inside Python) and `CapabilityCreation`'s `author_capability` (its argument is a whole module). Their other tools, such as `read_file`, are folded in.
@@ -213,8 +213,10 @@ Use `print()` for supplementary logging; printed text is returned alongside the 
 | Final assignment or `None` result with no print output | `{}` |
 | Print output with no final expression or a `None` result | `{'output': '<printed text>'}` |
 | Print output with a plain, non-`None` final expression | `{'output': '<printed text>', 'result': <last expression>}` |
-| Multimodal final expression with no print output | Returned natively for model processing |
-| Print output with a multimodal final expression | List with printed text followed by native multimodal content |
+| A tool's file as the final expression, with no print output | Returned natively for model processing |
+| Print output with a tool's file as the final expression | List with printed text followed by the native file |
+
+A file reaches the model natively when a tool returned it and the snippet returns it unchanged, as the result or as an item of a list or tuple that is the result. That includes a file a tool returned in an earlier run of the REPL that a `repl_store` keeps. Anything else, such as a file the snippet built or edited, or one nested deeper in the result, is returned as data.
 
 When a nested tool returns a [`ToolReturn`](../tools-advanced.md#advanced-tool-returns), the snippet gets its `return_value`. Its `content`, such as a screenshot, never enters the sandbox: it's kept with the `run_code` result as an [attachment][pydantic_ai.messages.ToolReturnPart.attachments] of the nested call, in call order, and goes to the model as for a direct tool call, framed as data naming the nested tool, or the capability that contributed it.
 
@@ -281,7 +283,7 @@ print(result.output)
 
 The sandbox gets one function per output type, named and typed like the outputs in [`RunContext.output_tools`][pydantic_ai.tools.RunContext.output_tools], whatever the [output mode](../output.md#output-modes). Here that's `final_result`, so the model can write:
 
-```python {test="skip" lint="skip"}
+```python {test="skip - code the model writes in Code Mode, not a Python script" lint="skip"}
 order = await get_order(order_id='ord_8Kq2Zp')
 final_result(order_id=order['id'], customer_id=order['customer'], total_cents=sum(order['lines']))
 ```
@@ -446,7 +448,7 @@ At execution, Code Mode also launches eligible literal calls not yet in flight (
 
 Lookahead stops at a known tool call that isn't eligible, including a `sequential` tool. If `update_record` isn't eligible and `search` is:
 
-```python {test="skip"}
+```python {test="skip - code the model writes in Code Mode, not a Python script"}
 await update_record(key='status', value='ready')
 await search(query='status')  # Runs after the update, not speculatively ahead of it.
 ```
@@ -523,7 +525,7 @@ Each worker is a gRPC stream calling a fixed method at the server root, so a URL
 
 A URL connects without a key. To send metadata such as an `authorization` header, or set other pool options, pass a sync or async function returning a `pydantic_monty.AsyncMontyRemote`; Code Mode builds a pool from it each run. Put credentials there, not in the model's instructions or tool arguments:
 
-```python {test="skip"}
+```python
 from pydantic_monty import AsyncMontyRemote
 
 from pydantic_ai import Agent

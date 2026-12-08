@@ -41,6 +41,7 @@ _HARNESS_DOCS = (
     'ask_user',
     'boxd_sandbox',
     'boxlite_sandbox',
+    'bubblewrap_sandbox',
     'cdp_browser',
     'code_mode',
     'coder',
@@ -57,6 +58,7 @@ _HARNESS_DOCS = (
     'google_workspace',
     'grain',
     'guardrails',
+    'keenable',
     'kubernetes_sandbox',
     'linear',
     'logfire_mcp',
@@ -70,8 +72,10 @@ _HARNESS_DOCS = (
     'posthog',
     'pylon',
     'refine_output',
+    'repair_tool_arguments',
     'render_sandbox',
     'repo_context',
+    'report_stale_files',
     'require_verification',
     'shell',
     'skills',
@@ -83,10 +87,11 @@ _HARNESS_DOCS = (
     'sub_agents',
     'timers',
     'tool_call_judge',
+    'tool_output_limits',
     'warn_on_cache_busts',
     'wrap_up_at_limits',
 )
-"""The harness capabilities Pax uses, whose READMEs ship in the `pydantic-ai-harness` package."""
+"""The harness capabilities Pax uses, `Coder`'s included, whose READMEs ship in the `pydantic-ai-harness` package."""
 
 _DOC_IDS = (*_PAX_DOCS, *(f'harness/{name}' for name in _HARNESS_DOCS))
 
