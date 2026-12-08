@@ -124,5 +124,5 @@ def test_advisory_instructions_are_scoped_to_the_users_task() -> None:
 
 
 def test_unscoped_texts_still_exist() -> None:
-    """Each text `_UNSCOPED` lets through is still in the source, so the list can't outlive what it excuses."""
-    assert _UNSCOPED.keys() <= {where for where, _ in _module_texts()}
+    """Each text `_UNSCOPED` lets through is still in the source and still unscoped, so the list can't outlive what it excuses."""
+    assert _UNSCOPED.keys() <= {where for where, text in _module_texts() if not _SCOPED.search(text)}
