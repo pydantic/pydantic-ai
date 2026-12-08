@@ -682,6 +682,23 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
             tools = {name: tool for name, tool in tools.items() if name in READ_ONLY_TOOL_NAMES}
         return tools
 
+    async def _resolve_outer(self, facade: Workspace, cwd: str) -> tuple[tuple[str, AccessPatterns], ...]:
+        """The real roots of the combined `FileSystem`s that were wider, each of which must contain `cwd`."""
+        paths = facade.paths
+        outer: list[tuple[str, AccessPatterns]] = []
+        for spelling, patterns in self._also_within:
+            outer_root = await facade.resolve(spelling)
+            if not _is_filesystem_root(paths, outer_root):
+                outer_root = await facade.realpath(outer_root)
+            if not _contains(paths, outer_root, cwd):
+                raise UserError(
+                    f'The working directory {cwd!r} is outside root_dir {outer_root!r}. '
+                    f'To work in {outer_root!r}, attach the workspace there, such as `LocalWorkspace({outer_root!r})` '
+                    'on this machine; otherwise set `root_dir` to a directory that contains the working directory.'
+                )
+            outer.append((outer_root, patterns))
+        return tuple(outer)
+
     async def _scope(self, workspace: WorkspaceBackend) -> _Scope:
         """Resolve the boundary and working directory inside `workspace`, once per workspace.
 
@@ -711,17 +728,12 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
                     f'To work in {root!r}, attach the workspace there, such as `LocalWorkspace({root!r})` on this '
                     'machine; otherwise set `root_dir` to a directory that contains the working directory.'
                 )
-        outer: list[tuple[str, AccessPatterns]] = []
-        for spelling, patterns in self._also_within:
-            outer_root = await facade.resolve(spelling)
-            outer.append(
-                (outer_root if _is_filesystem_root(paths, outer_root) else await facade.realpath(outer_root), patterns)
-            )
+        outer = await self._resolve_outer(facade, cwd)
         bounds = _Bounds(
             root=root,
             cwd=cwd,
             checks_realpath=not _is_filesystem_root(paths, root) or bool(self._patterns) or bool(outer),
-            outer=tuple(outer),
+            outer=outer,
         )
         try:
             # The entry goes when the workspace does, before its identity can be reused.

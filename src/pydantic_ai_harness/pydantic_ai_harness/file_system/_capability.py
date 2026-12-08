@@ -202,8 +202,10 @@ class FileSystem(RecordsStated, AbstractCapability[AgentDepsT]):
     _toolset: FileSystemToolset[AgentDepsT] | None = field(default=None, init=False, repr=False, compare=False)
     """The one toolset, built on first use; it resolves the boundary per workspace on its first operation there."""
 
-    _also_within: tuple[tuple[str, AccessPatterns], ...] = field(default=(), init=False, repr=False, compare=False)
+    _also_within: tuple[tuple[str, AccessPatterns], ...] = field(default=(), kw_only=True, repr=False, compare=False)
     """Set by `combine`: the root and patterns of each combined instance whose root is not this one's.
+
+    An init field only so that `dataclasses.replace` keeps it; every root here must also contain the working directory.
 
     Patterns match paths relative to their own root, so a protection written for a wider root (the default
     `**/.git`, say) can match a path that the narrower combined root sees under another name.
@@ -298,8 +300,8 @@ class FileSystem(RecordsStated, AbstractCapability[AgentDepsT]):
             content_hashes=all(fs.content_hashes for fs in file_systems),
             tools=tools,
             max_retries=agreed([fs.max_retries for fs in file_systems], owner='FileSystem', field='max_retries'),
+            _also_within=_also_within(file_systems, root_dir),
         )
-        merged._also_within = _also_within(file_systems, root_dir)
         # `replace` resets the `init=False` authority ceiling; lowering authority is a restriction, so all apply.
         for fs in file_systems:
             if fs._authority_ceiling is not None:
@@ -420,7 +422,7 @@ def _also_within(
         for fs in file_systems
     ]
     pairs += [pair for fs in file_systems for pair in fs._also_within]  # pyright: ignore[reportPrivateUsage]
-    return tuple(dict.fromkeys(pair for pair in pairs if pair[1] and pair[0] != combined_root))
+    return tuple(dict.fromkeys(pair for pair in pairs if pair[0] != combined_root))
 
 
 def _require_patterns_on_their_root(roots: Sequence[str | Path | None], root_dir: str | Path | None) -> None:

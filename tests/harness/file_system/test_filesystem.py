@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import errno
 import gc
 import hashlib
@@ -3696,3 +3697,45 @@ def test_unc_roots_that_posix_and_windows_normalize_differently_raise(order: int
 def test_plainly_equal_posix_roots_still_merge() -> None:
     combined = _combined_file_system(FileSystem[None](root_dir='/srv/repo'), FileSystem[None](root_dir='/srv/repo/'))
     assert combined.root_dir in ('/srv/repo', '/srv/repo/')
+
+
+class _SymlinkedWorkingDirBackend(LocalWorkspaceBackend):
+    """A backend that reports its working directory through a symlink, against the protocol's contract."""
+
+    async def working_dir(self) -> str:
+        return str(self._working_dir_spelling)
+
+    _working_dir_spelling: Path
+
+
+@pytest.mark.anyio
+async def test_a_wider_root_that_does_not_contain_the_real_working_directory_still_rejects_it(tmp_path: Path) -> None:
+    """The wider `root_dir='..'` alone rejects a working directory that is a symlink out of it, so combining must too."""
+    elsewhere = tmp_path / 'elsewhere'
+    elsewhere.mkdir()
+    (elsewhere / 'a.txt').write_text('hi\n')
+    (tmp_path / 'project').mkdir()
+    link = tmp_path / 'project' / 'link'
+    link.symlink_to(elsewhere)
+    backend = _SymlinkedWorkingDirBackend(elsewhere)
+    backend._working_dir_spelling = link
+    wide = FileSystem[None](root_dir='..')
+    for capabilities in ([wide], [wide, FileSystem[None]()]):
+        with pytest.raises(UserError, match='outside root_dir'):
+            await call_tool(capabilities, 'read_file', {'path': 'a.txt'}, workspace=backend)
+
+
+@pytest.mark.anyio
+async def test_copying_a_combined_filesystem_keeps_the_wider_roots_protections(tmp_path: Path) -> None:
+    git = tmp_path / '.git'
+    git.mkdir()
+    (git / 'config').write_text('[core]\n')
+    combined = _combined_file_system(FileSystem[None](root_dir='..'), FileSystem[None]())
+    for copy in (
+        dataclasses.replace(combined, max_read_lines=100),
+        combined.with_authority('user'),
+    ):
+        result = await call_tool(
+            [copy], 'write_file', {'path': 'config', 'content': 'x'}, workspace=LocalWorkspaceBackend(git)
+        )
+        assert (git / 'config').read_text() == '[core]\n', result
