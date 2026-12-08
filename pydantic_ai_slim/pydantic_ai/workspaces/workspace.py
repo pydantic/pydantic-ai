@@ -717,7 +717,8 @@ class Workspace(WorkspaceBackend):
         Uses the backend's [`SupportsMove`][pydantic_ai.workspaces.SupportsMove]: `LocalWorkspaceBackend` renames
         with `os.replace`, which is atomic within one filesystem, and moves a symlink as itself. Without it, it
         copies through the file methods, as [`copy`][pydantic_ai.workspaces.Workspace.copy] does, and then removes
-        `src`, which is not atomic. It never runs a command.
+        `src`, which is not atomic; a new name that differs from `src` only in case goes through a temporary
+        sibling, so the file survives on a filesystem that ignores case. It never runs a command.
 
         Under durable execution, a move that finished before its result was recorded runs again on retry, finds
         `src` gone and raises `FileNotFoundError`, though the move worked.
@@ -731,6 +732,8 @@ class Workspace(WorkspaceBackend):
         native = None if isinstance(backend, Workspace) else backend
         if isinstance(native, SupportsMove):
             await native.move(source, destination)
+        elif not source_is_dir and await self._differ_only_in_case(source, destination):
+            await self._move_to_other_case(source, destination)
         else:
             await self._copy_through_file_methods(source, destination, is_dir=source_is_dir, mover=None)
             await self.remove(source)
@@ -769,6 +772,44 @@ class Workspace(WorkspaceBackend):
     def _transfers_through_file_methods(self) -> bool:
         """Whether `move` and `copy` must use this workspace's own file methods rather than its backend's."""
         return False
+
+    async def _differ_only_in_case(self, source: str, destination: str) -> bool:
+        """Whether `source` and `destination`, with their parents' symlinks resolved, differ only in case."""
+        paths = self.paths
+        real_source = paths.join(await self.realpath(paths.dirname(source)), paths.basename(source))
+        real_destination = paths.join(await self.realpath(paths.dirname(destination)), paths.basename(destination))
+        return real_source != real_destination and real_source.casefold() == real_destination.casefold()
+
+    async def _move_to_other_case(self, source: str, destination: str) -> None:
+        """Move the file `source` to `destination`, a spelling of it that differs only in case.
+
+        On a filesystem that ignores case both name one file, so writing it onto `destination` and then removing
+        `source` would remove the only copy. The file goes through a temporary sibling instead, which works whether
+        or not the filesystem folds case: on one that doesn't, `destination` is another file and is replaced.
+        """
+        paths = self.paths
+        await self._replaces_symlink(destination)
+        temporary = paths.join(paths.dirname(destination), f'.pydantic-ai-{uuid.uuid4().hex}.tmp')
+        await self.write_bytes(temporary, await self.read_bytes(source))
+        # Until `destination` is written, the temporary holds the only copy, so a failure keeps it.
+        await self.remove(source)
+        await self._copy_file_through_file_methods(temporary, destination, mover=None)
+        await self.remove(temporary)
+
+    async def _replaces_symlink(self, destination: str) -> bool:
+        """Whether `destination` is a symlink, refusing one when this workspace wraps another."""
+        paths = self.paths
+        # `write_bytes` writes through a symlink, so a link at `destination` is replaced rather than its target.
+        real_parent = await self.realpath(paths.dirname(destination))
+        if await self.realpath(destination) == paths.join(real_parent, paths.basename(destination)):
+            return False
+        if isinstance(self._backend, Workspace):
+            # A wrapper can't remove the link and write a file as one step it authorizes, so a write it refuses
+            # at `destination` after the removal would lose the link: refuse before touching anything.
+            raise FileExistsError(
+                f'cannot replace a symlink at {destination!r} through {type(self).__name__}; remove it first'
+            )
+        return True
 
     async def _check_transfer(self, source: str, destination: str, verb: Literal['move', 'copy']) -> bool:
         """Refuse a move or copy that `move` and `copy` document as an error; return whether `source` is a directory."""
@@ -869,16 +910,8 @@ class Workspace(WorkspaceBackend):
         paths = self.paths
         temporary = paths.join(paths.dirname(destination), f'.pydantic-ai-{uuid.uuid4().hex}.tmp')
         if mover is None:
-            # `write_bytes` writes through a symlink, so a link at `destination` is replaced rather than its target.
-            real_parent = await self.realpath(paths.dirname(destination))
-            if await self.realpath(destination) == paths.join(real_parent, paths.basename(destination)):
+            if not await self._replaces_symlink(destination):
                 return await self.write_bytes(destination, await self.read_bytes(source))
-            if isinstance(self._backend, Workspace):
-                # A wrapper can't remove the link and write a file as one step it authorizes, so a write it refuses
-                # at `destination` after the removal would lose the link: refuse before touching anything.
-                raise FileExistsError(
-                    f'cannot replace a symlink at {destination!r} through {type(self).__name__}; remove it first'
-                )
             data = await self.read_bytes(source)
             # Stage the data beside the link first, so a write the backend refuses fails while the link is still
             # there.
