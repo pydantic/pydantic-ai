@@ -15,7 +15,7 @@ Some providers expose a built-in compaction API that runs on their side. Pydanti
 | OpenAI Responses API | [`OpenAICompaction`][pydantic_ai.models.openai.OpenAICompaction] | [OpenAI compaction](../models/openai.md#message-compaction) |
 | Anthropic | [`AnthropicCompaction`][pydantic_ai.models.anthropic.AnthropicCompaction] | [Anthropic compaction](../models/anthropic.md#message-compaction) |
 
-Each uses the corresponding provider API, so it's only available on that provider, and compacts when the provider's server-side threshold is crossed. A compaction item is also honored by a provider with the same [canonical system](../message-history.md#sending-history-to-another-provider): an OpenAI compaction item from the Codex backend is sent to the OpenAI API, which continues from it rather than from the full earlier history, and the other way round.
+Each uses the corresponding provider API, so it's only available on that provider, and, by default, compacts when the provider's server-side threshold is crossed ([`OpenAICompaction`'s stateless mode](../models/openai.md#message-compaction) compacts at a trigger of your own). A compaction item is also honored by a provider with the same [canonical system](../message-history.md#sending-history-to-another-provider): an OpenAI compaction item from the Codex backend is sent to the OpenAI API, which continues from it rather than from the full earlier history, and the other way round.
 
 ### Compacting on demand
 
@@ -50,6 +50,35 @@ Which models compact on demand, and how, is in their [profile](../models/overvie
 
 To compact without either, call [`Model.compact_messages`][pydantic_ai.models.Model.compact_messages] directly. It returns a `ModelResponse` holding the compaction part to put in the message history.
 
+To compact a conversation without continuing it, for example while the user is idle and the prompt cache is still warm, call [`compact_history()`][pydantic_ai.agent.AbstractAgent.compact_history]. It takes the `focus` and `reason` of [`compact=`](#requesting-compaction), and returns a [`CompactionRunResult`][pydantic_ai.agent.CompactionRunResult], with no output:
+
+```python {title="compact_history.py" test="skip - native compaction runs on the provider, which a mocked model cannot do" gateway_toggle="skip"}
+from pydantic_ai import Agent
+from pydantic_ai.capabilities import NativeCompaction
+
+agent = Agent('{{ anthropic:medium }}', capabilities=[NativeCompaction()])
+
+
+async def main():
+    result = await agent.run('Our API uses PostgreSQL 17 behind pgbouncer. Note that down.')
+
+    compacted = await agent.compact_history(
+        result.all_messages(), focus='the infrastructure decisions', reason='cache_expiry'
+    )
+    print([record.handler for record in compacted.compactions])
+    #> ['native']
+
+    result = await agent.run('Which database do we use?', message_history=compacted.all_messages())
+```
+
+It's a run that ends after its compaction step: the history is compacted before the run's first model request, as with `compact=`, and the run then ends instead of sending that request. Its whole lifecycle runs, `after_run` gets its result with an `output` of `None`, the [compaction events](#compaction-events) fire, and under [durable execution](../durable_execution/overview.md) the compaction is a durable model operation like any other: a workflow that's recovered or replayed calls `compact_history()` again, so it compacts again rather than continuing the conversation. The deprecated `DBOSAgent` runs it in a `<name>.compact_history` workflow of its own, for the same reason. `after_model_request` hooks don't run, as no request is sent.
+
+- [`all_messages()`][pydantic_ai.agent.CompactionRunResult.all_messages] is the compacted history, to continue the conversation with.
+- [`new_messages()`][pydantic_ai.agent.CompactionRunResult.new_messages] are the messages of `all_messages()` that weren't in the history it was given: the ones the compaction wrote, up to its record's [`kept_from`][pydantic_ai.messages.CompactionRecord.kept_from], and a message a hook queued, if any. The rest is the end of the history it was given.
+- [`compactions`][pydantic_ai.agent.CompactionRunResult.compactions] holds the compaction's [record](#storing-the-full-conversation), and [`usage`][pydantic_ai.agent.CompactionRunResult.usage] its usage.
+
+If no capability compacts, or a [`CompactionStartEvent`](#compaction-events) listener cancels the compaction, `all_messages()` is the history as it was given, `compactions` is empty, and `new_messages()` holds only a message a hook queued, if any. On an agent with no capability that has a [`compact_history`](#the-compaction-hook) hook, no compaction starts and the run also warns, with a `UserWarning`, that the request was dropped: add `NativeCompaction` or a summarizing compaction capability to compact. A capability that answers the request itself, like a `wrap_model_request` hook that doesn't call its handler, or one that ends the step another way, such as with a retry or a submitted output, means nothing is compacted: its response is discarded and the run never continues the conversation. A message a hook queues during the run with [`RunContext.enqueue`][pydantic_ai.tools.RunContext.enqueue] isn't answered, so `all_messages()` ends with it as a request, and the next run sends it with its prompt. A history that ends with tool calls that weren't answered yet, or with a suspended response, raises a `UserError`: run the agent with it first.
+
 ### Requesting compaction
 
 A run compacts when something on it asks: the history is compacted before the run's next model request attempt, by the capabilities' [`compact_history`](#the-compaction-hook) hooks, with the [compaction events](#compaction-events), and recorded on the result's [`compactions`](#storing-the-full-conversation). You can ask from any handle you hold on the run:
@@ -58,9 +87,9 @@ A run compacts when something on it asks: the history is compacted before the ru
 - [`agent_run.request_compaction()`][pydantic_ai.run.AgentRun.request_compaction] on the [`AgentRun`][pydantic_ai.run.AgentRun] of an [`iter()`][pydantic_ai.agent.AbstractAgent.iter] loop, or [`events.request_compaction()`][pydantic_ai.agent.AgentRunEvents.request_compaction] on what [`run_stream_events()`][pydantic_ai.agent.AbstractAgent.run_stream_events] returns, once it's started. [`run_stream()`][pydantic_ai.agent.AbstractAgent.run_stream]'s result has no `request_compaction()`: once it streams output, the run makes no further model request to compact for, so pass `compact=` instead. Realtime sessions don't compact: `compact_history` hooks don't run there.
 - `compact=` on [`run()`][pydantic_ai.agent.AbstractAgent.run], [`run_sync()`][pydantic_ai.agent.AbstractAgent.run_sync], [`run_stream()`][pydantic_ai.agent.AbstractAgent.run_stream], [`run_stream_sync()`][pydantic_ai.agent.AbstractAgent.run_stream_sync], [`run_stream_events()`][pydantic_ai.agent.AbstractAgent.run_stream_events] or [`iter()`][pydantic_ai.agent.AbstractAgent.iter], to compact before the run's first request: `True`, or a [`CompactionOptions`][pydantic_ai.agent.CompactionOptions] dict with a `reason` (default `'manual'`) and a `focus`. This is what a `/compact` command does: the next message is answered from the compacted history.
 
-Requests from any of these merge while one is pending, as described [below](#the-compaction-hook), so a `/compact` command's focus survives an automatic request a capability makes before the same model request.
+Requests from any of these merge while one is pending, as described [below](#the-compaction-hook), so a `/compact` command's focus survives an automatic request a capability makes before the same model request, like [`CompactionThreshold`](#compacting-past-a-size-threshold)'s.
 
-```python {title="run_compact.py" test="skip" gateway_toggle="skip"}
+```python {title="run_compact.py" test="skip - native compaction runs on the provider, which a mocked model cannot do" gateway_toggle="skip"}
 from pydantic_ai import Agent
 from pydantic_ai.capabilities import NativeCompaction
 
@@ -84,6 +113,32 @@ Pydantic AI treats a compaction part as a visibility boundary for state that fee
 
 When dispatching a tool call, Pydantic AI determines whether the model that served that response actually honored the boundary on the request wire: with the same [`accepts_stateless_artifacts()`][pydantic_ai.models.Model.accepts_stateless_artifacts] check it trimmed the request with, or, when that model isn't available or doesn't trim, by whether the part came from the response's own provider. A compaction part from a provider with another canonical system, an OpenAI part without encrypted content, or an Anthropic part without summary content does not hide earlier callability evidence, because that provider sent the earlier history to the model. A boundary emitted inside the response containing the call is likewise too late to affect what the model saw for that response. If the response has no provider name, dispatch falls back to the provider-agnostic boundary.
 
+### Compacting past a size threshold
+
+To compact automatically as the conversation grows, add the [`CompactionThreshold`][pydantic_ai.capabilities.CompactionThreshold] capability next to one that compacts, like `NativeCompaction`. Before each attempt at a model request, it estimates how many tokens the request would fill and, past the threshold, [requests compaction](#requesting-compaction) with reason `'threshold'`, so that attempt is sent the compacted history:
+
+```python {title="compaction_threshold.py"}
+from pydantic_ai import Agent
+from pydantic_ai.capabilities import CompactionThreshold, NativeCompaction
+
+agent = Agent(
+    '{{ anthropic:medium }}',
+    capabilities=[CompactionThreshold(fraction=0.8), NativeCompaction()],
+)
+```
+
+- [`fraction`][pydantic_ai.capabilities.CompactionThreshold.fraction] is the share of the serving model's [`context_window`][pydantic_ai.profiles.ModelProfile.context_window] to compact past, `0.85` when neither it nor `tokens` is set, so `CompactionThreshold()` compacts past 85% of the window. Under [`ModelFallback`](model-fallback.md), each candidate is measured against its own window.
+- [`tokens`][pydantic_ai.capabilities.CompactionThreshold.tokens] is a number of tokens to compact past instead, whatever the window.
+- [`context_window`][pydantic_ai.capabilities.CompactionThreshold.context_window] is the window `fraction` is of, in place of the model's: for a model whose profile doesn't know it, or knows one your requests don't get.
+
+When the window isn't known and only `fraction` is set, it doesn't compact, and warns once with a `UserWarning`; a request that overflows the window is still [compacted and retried](#context-overflow).
+
+The estimate starts from the usage the latest response reported, which measured everything that request sent, and estimates the messages after it at about four characters per token, priced up for denser text such as non-Latin scripts, base64 and JSON, plus the schemas of tools revealed since. A response from before the latest compaction measured the history the compaction replaced, so it's no starting point; neither is a response the compaction kept as it was, after its part: Pydantic AI records how many responses a compaction kept on the message holding its part, in that message's `metadata`, so the next request isn't compacted again straight away, also when the compacted history was stored and loaded first.
+
+A request it makes while another is pending merges into it, so a `/compact` command's reason and focus win. If the attempt still overflows the model's window, the [context overflow](#context-overflow) compaction replaces the attempt's, and the threshold isn't measured again for that retry.
+
+Under [durable execution](../durable_execution/overview.md), the threshold decides in workflow code and has no activity or step of its own: the compaction it requests is a durable model operation like any other. A replay makes the same decision when it reads the same inputs: the usage the history's responses recorded, the estimate, and the context window. The estimate is pinned: a change to it ships behind a patch that each engine with a patch primitive checks, so a workflow recorded before the change replays with the estimate it was recorded with. The window is recorded too: a durable model request stores the context window of the model that served it in its response's `metadata`, and the threshold measures with the latest one recorded for the serving model, so a replay decides with the window the run did, even where another release, a genai-prices upgrade or [`update_in_background()`][pydantic_ai.prices.update_in_background] resolves another one. Before the history has a recorded window for the model, as on a run's first request, the threshold uses the model's current window and warns once: pass `context_window=` or `tokens=` for a decision that holds on replay from the first request on. Runs without durable execution don't record the window, as nothing replays them.
+
 ### Client-held history
 
 [`CompactionPart`][pydantic_ai.messages.CompactionPart]s round-trip through the [UI adapters](../ui/overview.md), whose protocols have the client transmit the full conversation history on each request, so compacted conversations keep working with such frontends. On AG-UI the compaction item is an activity message, which `@ag-ui/client` doesn't send back; see [Records carried as activity messages](../ui/ag-ui.md#activity-records). A client-submitted compaction item is honored — the conversation stays compacted — but it is never trusted to stand in for the agent's [system prompt](../agent.md#system-prompts): that still reaches the model on every request, as described under [Loading untrusted history](../message-history.md#loading-untrusted-history).
@@ -94,7 +149,7 @@ Even then, a client can replay any compaction item the server's provider account
 
 ## Model-agnostic compaction
 
-To compact on any model, edit the message history yourself with a [history processor](../message-history.md#processing-message-history) wrapped as a [`ProcessHistory`][pydantic_ai.capabilities.ProcessHistory] capability — this works with every provider. To decide *when* to compact, check [`ctx.context_window_used`][pydantic_ai.tools.RunContext.context_window_used]: the fraction of the model's [`context_window`][pydantic_ai.profiles.ModelProfile.context_window] occupied as of the last response, or `None` when unknown. Common patterns:
+To compact on any model, edit the message history yourself with a [history processor](../message-history.md#processing-message-history) wrapped as a [`ProcessHistory`][pydantic_ai.capabilities.ProcessHistory] capability — this works with every provider. To decide *when* to compact in a processor, check [`ctx.context_window_used`][pydantic_ai.tools.RunContext.context_window_used]: the fraction of the model's [`context_window`][pydantic_ai.profiles.ModelProfile.context_window] occupied as of the last response, or `None` when unknown. To have [`CompactionThreshold`](#compacting-past-a-size-threshold) decide instead, write a [`compact_history`](#the-compaction-hook) hook. Common patterns:
 
 - [Keep only recent messages](../message-history.md#keep-only-recent-messages) — a zero-cost sliding window over the most recent turns.
 - [Summarize old messages](../message-history.md#summarize-old-messages) — use a (cheaper) model to condense older messages into a summary.
@@ -106,7 +161,7 @@ A request-side compaction part wasn't produced by any provider's compaction API,
 ## The compaction hook
 
 !!! note "The foundation for built-in compaction"
-    The hook, [`request_compaction`][pydantic_ai.tools.RunContext.request_compaction] and the compaction events below are the foundation that Pydantic AI's built-in compaction is being built on. [`NativeCompaction`](#compacting-on-demand) compacts with the serving model's own API; a size threshold and a portable summarizer follow in later releases. Until then, you write the capability that decides when to compact, and the one that compacts on other models.
+    The hook, [`request_compaction`][pydantic_ai.tools.RunContext.request_compaction] and the compaction events below are the foundation that Pydantic AI's built-in compaction is being built on. [`NativeCompaction`](#compacting-on-demand) compacts with the serving model's own API, and [`CompactionThreshold`](#compacting-past-a-size-threshold) decides when to compact; a portable summarizer follows in a later release. Until then, you write the capability that compacts on other models.
 
 Any capability hook or tool can ask for the history to be compacted with [`ctx.request_compaction()`][pydantic_ai.tools.RunContext.request_compaction], passing a [`reason`][pydantic_ai.messages.CompactionReason] and optionally a `focus`, what the compaction should keep. A request made while another is still pending merges into it, so an automatic request doesn't drop a user's focus: the merged request keeps the more important reason (`'manual'`, then `'model_requested'`, `'context_overflow'`, `'model_switch'`, `'threshold'` and `'cache_expiry'`, then a reason of your own) and every focus, joined with a blank line, the earlier first. The next attempt at a model request then calls the capabilities' [`compact_history`][pydantic_ai.capabilities.AbstractCapability.compact_history] hooks with a [`CompactionRequest`][pydantic_ai.capabilities.CompactionRequest]: the history the request would be sent with, and the [`conversation_request`][pydantic_ai.capabilities.CompactionRequest.conversation_request] it would be sent as: the [`model`][pydantic_ai.capabilities.CompactionModelRequest.model] that will serve it, and its settings and parameters. Core builds the latter; it's for handlers that compact *with the conversation's own request*, like the serving model's native compaction or a summary that reads the provider's prompt cache. A handler with a summarizer model of its own ignores it. Hooks are asked in capability order, through [combined][pydantic_ai.capabilities.CombinedCapability] and [wrapper][pydantic_ai.capabilities.WrapperCapability] capabilities, and the first one to return a [`CompactionResult`][pydantic_ai.capabilities.CompactionResult] wins, so capability order is the fallback chain: a hook that can't compact for this model, or this request, returns `None`.
 

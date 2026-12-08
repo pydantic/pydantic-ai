@@ -48,6 +48,9 @@ environment](workspace.md#continuing-in-the-same-workspace) taken from `workspac
   operation instead.
 - A capability that supplies a workspace can't use `defer_loading=True`, because the workspace is chosen
   when the run starts.
+- A [capability function](capabilities/custom.md#dynamically-building-a-capability) can return a
+  workspace capability, say to choose a sandbox from `deps`. When no other capability supplies the
+  workspace, the run calls the function before `for_run`, so `for_run` can use the workspace it supplies.
 
 A capability that needs a workspace can fail at run start, naming what to attach, instead of on the first
 tool call. [`ctx.workspace.attached`][pydantic_ai.workspaces.Workspace.attached] is `False` when nothing
@@ -196,7 +199,7 @@ and `working_dir`, plus [`SupportsCommands`][pydantic_ai.workspaces.SupportsComm
 
 A backend for a cloud sandbox has this shape (`sandbox_sdk` stands in for the provider's SDK):
 
-```python {title="my_sandbox.py" test="skip" lint="skip"}
+```python {title="my_sandbox.py" test="skip - fragment: sandbox_sdk stands for your sandbox provider SDK" lint="skip"}
 from collections.abc import Mapping
 
 import anyio
@@ -289,7 +292,7 @@ A path check, such as "only under `/app`", needs to know where a path really lea
 Subclass [`WorkspaceBackendSuite`][pydantic_ai.workspaces.conformance.WorkspaceBackendSuite] in your pytest
 suite and provide its `backend` fixture. Each test checks one rule of the contract above:
 
-```python {test="skip" lint="skip"}
+```python {lint="skip"}
 import pytest
 from pydantic_ai.workspaces import LocalWorkspaceBackend
 from pydantic_ai.workspaces.conformance import WorkspaceBackendSuite
