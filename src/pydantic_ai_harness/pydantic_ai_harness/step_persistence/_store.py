@@ -1504,6 +1504,11 @@ class SqliteStepStore:
         return [_event_from_row(row) for row in rows]
 
     async def save_snapshot(self, snapshot: ContinuableSnapshot) -> None:
+        """Save `snapshot`.
+
+        Its messages are shared with the run, so an override that changes them must pass a copy
+        (`dataclasses.replace`) rather than edit them in place.
+        """
         hint = incremental_save_hint.get()
         if (
             hint is not None

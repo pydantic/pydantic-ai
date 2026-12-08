@@ -564,10 +564,11 @@ async def test_session_step_store_serializes_only_new_messages_per_step(tmp_path
     # A subclass overriding only `save_snapshot` on top of `SessionStepStore` still runs its override.
     class RedactingSessionStore(SessionStepStore):
         async def save_snapshot(self, snapshot: ContinuableSnapshot) -> None:
-            for message in snapshot.messages:
-                if isinstance(message, ModelRequest):
-                    message.parts = [UserPromptPart(content='redacted')]
-            await super().save_snapshot(snapshot)
+            messages = [
+                replace(m, parts=[UserPromptPart(content='redacted')]) if isinstance(m, ModelRequest) else m
+                for m in snapshot.messages
+            ]
+            await super().save_snapshot(replace(snapshot, messages=messages))
 
     redacting = RedactingSessionStore(database=tmp_path / 'redacting.db', media_store=None)
     redacting_agent = Agent(
@@ -594,6 +595,7 @@ async def test_session_step_store_serializes_only_new_messages_per_step(tmp_path
     first = redacting_latest.messages[0]
     assert isinstance(first, ModelRequest) and isinstance(first.parts[0], UserPromptPart)
     assert first.parts[0].content == 'redacted'
+    assert len(await redacting.list_snapshots(run_id=redacting_runs[0].run_id)) == 2
 
 
 async def test_step_store_still_raises_an_operational_error_sqlite_did_not_raise(
