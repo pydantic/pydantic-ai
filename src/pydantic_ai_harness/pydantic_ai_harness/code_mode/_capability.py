@@ -34,7 +34,7 @@ from pydantic_ai_harness._combine import one_per_id
 # From `_monty_exec`, whose guarded import names the `code-mode` extra when `pydantic-monty` is missing.
 from pydantic_ai_harness._monty_exec import ExternalModule, build_remote_pool, session_os_policy
 from pydantic_ai_harness._monty_turns import MontyTurn, TurnRequest, redacted_error_type, run_monty_turn
-from pydantic_ai_harness._warn import renamed_duration_limit
+from pydantic_ai_harness._warn import positional_args_deprecated, renamed_duration_limit
 from pydantic_ai_harness.code_mode._eager import EagerCodeModeToolset
 from pydantic_ai_harness.code_mode._repl_store import CodeModeReplStore
 from pydantic_ai_harness.code_mode._speculation import (
@@ -50,6 +50,7 @@ from pydantic_ai_harness.code_mode._toolset import (
     CodeModeToolset,
     as_os_handler,
     check_external_modules,
+    downgrade_read_write_mounts,
     in_durable_execution,
     monty_sandbox_from_url,
 )
@@ -84,15 +85,18 @@ class DiscoveryAnnouncementPart(InstructionCapabilityPart, namespace='code_mode'
     """The names of the tools it announces, as the search found them. Never sent to the model."""
 
 
+@positional_args_deprecated('tools', 'max_retries')
 @dataclass
 class CodeMode(AbstractCapability[AgentDepsT]):
     """Capability that exposes selected tools as callables inside a `run_code` sandbox.
 
     By default (`tools='all'`) every eligible regular tool the agent has is wrapped
     behind a single `run_code` tool -- the model writes Python that calls them as
-    functions instead of issuing tool calls directly. Framework control tools,
-    undiscovered deferred tools, `requires_approval=True` and external tools, native
-    fallbacks, and other code-execution tools remain native.
+    functions instead of issuing tool calls directly. Tools annotated
+    `model_facing=True` (such as `search_tools`, `load_capability`, and
+    `ComputerUse`'s `computer`), undiscovered deferred tools,
+    `requires_approval=True` and external tools, native fallbacks, and other
+    code-execution tools remain native.
 
     Pass a list of tool names or a callable predicate to `tools` to split the
     toolset: matching tools become callables inside the sandbox, and the rest
@@ -147,10 +151,9 @@ class CodeMode(AbstractCapability[AgentDepsT]):
     from `run_code` then needs a `HandleDeferredToolCalls` capability to resolve it inline.
     """
 
+    _: KW_ONLY
     max_retries: int = 3
     """Maximum number of retries for the `run_code` tool (syntax errors count as retries)."""
-
-    _: KW_ONLY
 
     id: str | None = 'code_mode'
     """Stable capability ID, so its instructions are addressable, `defer_loading=True` needs none, and a
@@ -378,7 +381,7 @@ class CodeMode(AbstractCapability[AgentDepsT]):
         """
         return cls(
             tools,
-            max_retries,
+            max_retries=max_retries,
             id=id,
             description=description,
             defer_loading=defer_loading,
@@ -475,7 +478,11 @@ class CodeMode(AbstractCapability[AgentDepsT]):
                     pool,
                     request,
                     os_policy=session_os_policy(self.os_policy),
-                    mount=self.mount,
+                    mount=(
+                        downgrade_read_write_mounts(self.mount)
+                        if request.read_only_mounts and self.mount is not None
+                        else self.mount
+                    ),
                     external_modules=self.external_modules,
                 )
         except Exception as error:

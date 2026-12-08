@@ -792,6 +792,15 @@ async def test_synchronous_entry_task_activates_and_resets_context() -> None:
     assert runtime.current_task_context is None
 
 
+async def test_realtime_session_is_rejected_inside_a_workflow() -> None:
+    # Refused before the realtime model is resolved, so the provider is never contacted.
+    agent, render_workflows, _ = build_agent()
+    with render_workflows.activate(RecordingTaskContext()):
+        with pytest.raises(UserError, match='Realtime sessions cannot run in Render Workflows workflow code'):
+            async with agent.realtime('openai:gpt-realtime').session():
+                pass  # pragma: no cover
+
+
 def test_binding_an_agent_inside_a_workflow_is_rejected() -> None:
     runtime = RenderWorkflows[None](Workflows())
     with runtime.activate(RecordingTaskContext()), pytest.raises(UserError, match='constructed outside'):
@@ -799,16 +808,12 @@ def test_binding_an_agent_inside_a_workflow_is_rejected() -> None:
 
 
 def test_engine_spec_declares_how_workflow_code_runs() -> None:
-    """Workflow code doesn't replay, runs on an ordinary loop, and nothing stops it when it blocks.
+    """Workflow code doesn't replay and runs on an ordinary loop.
 
     Not a VCR test: the spec is a static declaration that involves no provider request for a cassette to cover.
     """
     spec = RenderWorkflows.engine_spec
-    assert (spec.replays_orchestrator_code, spec.thread_wakeable_loop, spec.bounds_blocking_orchestrator_code) == (
-        False,
-        True,
-        False,
-    )
+    assert (spec.replays_orchestrator_code, spec.thread_wakeable_loop) == (False, True)
 
 
 def test_unbound_backend_has_an_actionable_error() -> None:
