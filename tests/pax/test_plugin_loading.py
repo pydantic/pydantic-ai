@@ -318,6 +318,9 @@ async def test_a_hooked_lowered_or_deferred_plugin_waits_for_the_next_prompt(tmp
     assert ('load_capability' if source is DEFERRED else 'greet') in script.tools[3]
     # Bound unguarded, as any plugin's own capability is, so a failing setup still fails closed.
     assert not any(isinstance(capability, PluginGuard) for capability in loader.run_capabilities())
+    # One that hooks the run keeps its identity, unwrapped, for the checks that look for it.
+    appended = any(isinstance(capability, AppendedInstructions) for capability in loader.run_capabilities())
+    assert appended is (source not in (AUDITED, PER_RUN))
     await loader.close('exit')
 
 

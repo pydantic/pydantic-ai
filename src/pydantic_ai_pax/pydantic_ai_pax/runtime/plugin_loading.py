@@ -18,49 +18,23 @@ call is held for approval (`require_tool_approval`): the TUI asks, and a headles
 
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import cast
 
 from anyio import to_thread
-from typing_extensions import TypeIs
 
 from pydantic_ai import AgentRunResult, RunContext
-from pydantic_ai.capabilities import AbstractCapability, AgentCapability, CombinedCapability, WrapperCapability
+from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.capabilities.abstract import WrapRunHandler
 from pydantic_ai.messages import InstructionPart
 from pydantic_ai.toolsets import AbstractToolset, CombinedToolset, DynamicToolset, FunctionToolset
 from pydantic_ai_harness.permissions import Permissions
 from pydantic_ai_harness.plan_mode import PlanModeGuard
 from pydantic_ai_pax.plugins import DepsT
+from pydantic_ai_pax.plugins.appended_instructions import is_plain
 from pydantic_ai_pax.plugins.compatibility import parts
 from pydantic_ai_pax.plugins.loader import PluginError, PluginSettingsError, SessionPlugins
 from pydantic_ai_pax.runtime.permissions import require_tool_approval
 
 LOAD_TOOL = 'load_plugin'
-
-HOOKS = frozenset(
-    name
-    for name in dir(AbstractCapability)
-    if name.startswith(('before_', 'after_', 'wrap_', 'on_', 'prepare_', 'handle_', 'get_wrapper_'))
-    or name in ('for_agent', 'for_run', 'get_workspace', 'process_history', 'compact_history')
-)
-"""The `AbstractCapability` methods that see or change a run, or build what it binds (`for_agent`, `for_run`, `get_workspace`)."""
-
-
-def is_plain(capability: AgentCapability[DepsT]) -> TypeIs[AbstractCapability[DepsT]]:
-    """Whether `capability` only contributes tools and instructions: no `HOOKS` override in any part.
-
-    A capability function builds its real capability per run, so it isn't plain. A core container counts only for
-    what a subclass changes.
-    """
-    if not isinstance(capability, AbstractCapability):
-        return False
-    for part in parts(cast('AbstractCapability[DepsT]', capability)):
-        base = next(
-            (kind for kind in (WrapperCapability, CombinedCapability) if isinstance(part, kind)), AbstractCapability
-        )
-        if any(getattr(type(part), hook) is not getattr(base, hook) for hook in HOOKS):
-            return False
-    return True
 
 
 @dataclass

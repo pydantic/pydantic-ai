@@ -7,10 +7,45 @@ earlier requests' instructions as the prefix and appends the new block where it 
 """
 
 from dataclasses import dataclass, field, replace
+from typing import cast
 
-from pydantic_ai.capabilities import SourcedInstruction, WrapperCapability
+from typing_extensions import TypeIs
+
+from pydantic_ai.capabilities import (
+    AbstractCapability,
+    AgentCapability,
+    CombinedCapability,
+    SourcedInstruction,
+    WrapperCapability,
+)
 from pydantic_ai.messages import CapabilityInstructionSource, InstructionId, InstructionPart
 from pydantic_ai_pax.plugins import DepsT
+from pydantic_ai_pax.plugins.compatibility import parts
+
+HOOKS = frozenset(
+    name
+    for name in dir(AbstractCapability)
+    if name.startswith(('before_', 'after_', 'wrap_', 'on_', 'prepare_', 'handle_', 'get_wrapper_'))
+    or name in ('for_agent', 'for_run', 'get_workspace', 'process_history', 'compact_history')
+)
+"""The `AbstractCapability` methods that see or change a run, or build what it binds (`for_agent`, `for_run`, `get_workspace`)."""
+
+
+def is_plain(capability: AgentCapability[DepsT]) -> TypeIs[AbstractCapability[DepsT]]:
+    """Whether `capability` only contributes tools and instructions: no `HOOKS` override in any part.
+
+    A capability function builds its real capability per run, so it isn't plain. A core container counts only for
+    what a subclass changes.
+    """
+    if not isinstance(capability, AbstractCapability):
+        return False
+    for part in parts(cast('AbstractCapability[DepsT]', capability)):
+        base = next(
+            (kind for kind in (WrapperCapability, CombinedCapability) if isinstance(part, kind)), AbstractCapability
+        )
+        if any(getattr(type(part), hook) is not getattr(base, hook) for hook in HOOKS):
+            return False
+    return True
 
 
 @dataclass

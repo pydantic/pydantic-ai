@@ -10,7 +10,7 @@ from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Generic, Literal, cast
+from typing import Generic, Literal
 from uuid import uuid4
 
 from anyio import CancelScope, fail_after, to_thread
@@ -65,7 +65,7 @@ from pydantic_ai_pax.plugins import (
     bare_screen,
     collect,
 )
-from pydantic_ai_pax.plugins.appended_instructions import AppendedInstructions
+from pydantic_ai_pax.plugins.appended_instructions import AppendedInstructions, is_plain
 from pydantic_ai_pax.plugins.compatibility import (
     AGENT_OWNER,
     INCLUDED,
@@ -449,9 +449,10 @@ class SessionPlugins(Generic[DepsT]):
 
     def _appended(self, name: str, capability: AgentCapability[DepsT]) -> AgentCapability[DepsT]:
         wrappers = self._appending.get(name)
-        if wrappers is None or not isinstance(capability, AbstractCapability):
+        # One that hooks the run keeps its identity, as owner of its tools and for the checks that look for it.
+        if wrappers is None or not is_plain(capability):
             return capability
-        own = cast('AbstractCapability[DepsT]', capability)
+        own = capability
         kept = wrappers.get(id(own))
         if kept is None or kept[0] is not own:
             # Keyed by position, so two capabilities' unnamed blocks get distinct ids.
@@ -1033,9 +1034,10 @@ class SessionPlugins(Generic[DepsT]):
 
     async def reload_here(self, name: str) -> None:
         """`reload` in this session only, for a load the model asked for; a process-scoped plugin is refused."""
-        if self._process.shared(name) is not None:
-            raise _SharedOnly(name)
         async with self._process.changing:
+            # Under the lock, so a user's reload of a shared plugin can't be mid-way.
+            if self._process.shared(name) is not None:
+                raise _SharedOnly(name)
             self._session_only = True
             try:
                 await self._reload(name)
