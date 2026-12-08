@@ -28,6 +28,7 @@ from pydantic_ai_pax.pax_docs import PaxDocs
 from pydantic_ai_pax.plugins import ConversationChanged, SessionStart
 from pydantic_ai_pax.plugins.loader import (
     _HOOKS,  # pyright: ignore[reportPrivateUsage]
+    _NOT_HOOKS,  # pyright: ignore[reportPrivateUsage]
     PluginError,
     PluginLoader,
     _groupable,  # pyright: ignore[reportPrivateUsage]
@@ -487,6 +488,18 @@ def test_a_capability_with_a_hook_is_not_grouped(method: str) -> None:
 def test_every_hook_or_a_lowered_authority_keeps_a_capability_out_of_a_group() -> None:
     """A unit test: it pins hooks a future change could drop from the derived list."""
     assert {'process_history', 'compact_history', 'before_tool_execute', 'for_run'} <= set(_HOOKS)
+    assert _NOT_HOOKS == {
+        'apply',
+        'visit_and_replace',
+        'listens_to',
+        'get_ordering',
+        'with_authority',
+        'durable_unsupported_reason',
+        'prefix_tools',
+        'get_instructions',
+        'get_description',
+        'get_toolset',
+    }
     assert not _groupable(type('Untrusted', (AbstractCapability,), {'authority': 'none'})())
 
 
