@@ -895,6 +895,15 @@ class TestPlaywrightBrowserEgressProxy:
                 == PRIVATE_ADDRESS_REASON
             )
 
+        opted_out = PlaywrightBrowserSession(proxy=False)
+        with set_current_egress_proxy(EgressProxy('http://127.0.0.1:4750')):
+            assert (
+                await opted_out.decide(EgressRequest(url='http://10.0.0.5/x', kind='navigation'))
+                == PRIVATE_ADDRESS_REASON
+            )
+            await opted_out._ensure_egress_tunnel()  # pyright: ignore[reportPrivateUsage]
+            assert not any(arg.startswith('--proxy-server=') for arg in opted_out._launch_args())  # pyright: ignore[reportPrivateUsage]
+
     async def test_a_retried_launch_reuses_the_tunnel(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """A launch that failed is retried on the next call, and a second tunnel would leak the first."""
         from pydantic_ai_harness.playwright import PlaywrightBrowserSession, _toolset as playwright_toolset
@@ -1065,6 +1074,28 @@ class TestCDPBrowserEgressProxy:
                     await toolset.browser_cdp('Page.navigate', {'url': 'http://origin.internal/'})
                 assert launch_calls == 1
 
+        direct_args: list[str] = []
+
+        @asynccontextmanager
+        async def capture_direct_launch(*, extra_args: Sequence[str] = (), **kwargs: object) -> AsyncGenerator[object]:
+            direct_args.extend(extra_args)
+            raise OSError('direct chrome launch reached')
+            yield  # pragma: no cover
+
+        monkeypatch.setattr(cdp_toolset, 'launch_chrome', capture_direct_launch)
+        opted_out_cdp = cdp_toolset.CDPBrowserToolset[None](proxy=False)
+        opted_out_cdp._lazy = True  # pyright: ignore[reportPrivateUsage]
+        async with opted_out_cdp:
+            with set_current_egress_proxy(EgressProxy('http://127.0.0.1:4750')):
+                assert '(private/internal addresses blocked)' in opted_out_cdp._describe_tool()  # pyright: ignore[reportPrivateUsage]
+                with pytest.raises(ModelRetry, match=PRIVATE_ADDRESS_REASON):
+                    await opted_out_cdp.browser_cdp('Page.navigate', {'url': 'http://10.0.0.5/'})
+                assert direct_args == []
+
+                with pytest.raises(ModelRetry, match='Could not start Chrome: direct chrome launch reached'):
+                    await opted_out_cdp.browser_cdp('Page.navigate', {'url': 'http://93.184.215.14/'})
+                assert not any('http=socks5://' in arg for arg in direct_args)
+
 
 @pytest.mark.skipif(not WEBSOCKETS_INSTALLED, reason='websockets is not installed')
 class TestBrowserCapabilityProxy:
@@ -1164,6 +1195,24 @@ def test_playwright_instructions_and_proxied_custom_policy_preserve_subclass_sta
         )
         is None
     )
+
+    # `_tunnel_policy` keeps `allowed_domains` at the socket layer only when all 4 request kinds are covered.
+    from pydantic_ai_harness._egress_tunnel import (
+        _tunnel_policy,  # pyright: ignore[reportPrivateUsage]
+    )
+
+    partial_reach = EgressPolicy(
+        allowed_domains=['allowed.corp'],
+        allowlist_reach=frozenset({'data', 'subframe', 'subresource'}),
+    )
+    partial_tunnel = _tunnel_policy(partial_reach, enforce_policy_on_all=False)
+    assert partial_tunnel is not None and partial_tunnel.allowed_domains is None
+    full_reach = EgressPolicy(
+        allowed_domains=['allowed.corp'],
+        allowlist_reach=frozenset({'navigation', 'data', 'subframe', 'subresource'}),
+    )
+    full_tunnel = _tunnel_policy(full_reach, enforce_policy_on_all=False)
+    assert full_tunnel is not None and full_tunnel.allowed_domains == ['allowed.corp']
 
     browser = PlaywrightBrowser(proxy='http://127.0.0.1:4750')
     ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage())

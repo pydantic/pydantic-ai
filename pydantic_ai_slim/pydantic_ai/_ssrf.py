@@ -655,7 +655,11 @@ def _domain_key(host: str) -> str:
     """
     for separator in _IDNA_LABEL_SEPARATORS:
         host = host.replace(separator, '.')
-    address, separator, zone = _normalized_host(host).partition('%')
+    normalized = _normalized_host(host.strip().strip('[]'))
+    ip_address, ip_separator, ip_zone = _decode_zone_id(normalized).partition('%')
+    if (ip := _parse_ip(ip_address)) is not None:
+        return f'{ip}{ip_separator}{ip_zone}'
+    address, separator, zone = normalized.partition('%')
     # Only the address is case-folded. A zone identifier names an interface and is
     # case-sensitive, so `fe80::1%25eth0` and `fe80::1%25ETH0` are different destinations
     # and must not collapse to one key -- an `allowed_domains` entry for one would

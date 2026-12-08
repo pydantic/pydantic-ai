@@ -9,7 +9,7 @@ from pydantic import TypeAdapter
 from typing_extensions import TypeVar
 
 from pydantic_ai import messages as _messages
-from pydantic_ai._egress import EGRESS_PROXY_PAYLOAD_KEY, egress_proxy_cache_key, root_egress_proxy
+from pydantic_ai._egress import EGRESS_PROXY_PAYLOAD_KEY, egress_proxy_endpoint_id, root_egress_proxy
 from pydantic_ai._enqueue import EnqueueGuard
 from pydantic_ai._run_context import AnchoredEvidence, CapabilityEventT, CustomEventT, ToolNamePath
 from pydantic_ai.capabilities.abstract import select_workspace
@@ -345,7 +345,7 @@ class DurableRunContext(RunContext[AgentDepsT]):
         if tool_name_path := ctx._tool_name_path:
             serialized['_tool_name_path'] = tool_name_path
         if (egress_proxy := root_egress_proxy(ctx.root_capability)) is not None:
-            serialized[EGRESS_PROXY_PAYLOAD_KEY] = egress_proxy_cache_key(egress_proxy)
+            serialized[EGRESS_PROXY_PAYLOAD_KEY] = egress_proxy_endpoint_id(egress_proxy)
         return serialized
 
     @classmethod
@@ -429,7 +429,7 @@ def _check_restored_egress(
     if not isinstance(expected_key, str):
         return
     restored = root_egress_proxy(agent.root_capability) if agent is not None else None
-    if restored is None or egress_proxy_cache_key(restored) != expected_key:
+    if restored is None or egress_proxy_endpoint_id(restored) != expected_key:
         raise UserError(
             f'Cannot restore the `Egress` proxy required by this {engine_spec.engine_name} '
             f'{engine_spec.durable_unit_noun}: the worker must be constructed with the same '

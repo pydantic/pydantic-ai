@@ -29,8 +29,10 @@ import pydantic_ai.capabilities.egress as egress_module
 from pydantic_ai import Agent
 from pydantic_ai._egress import (
     check_construction_egress,
+    coerce_egress_proxy,
     current_egress_proxy,
     egress_proxy_cache_key,
+    egress_proxy_endpoint_id,
     restore_run_egress_proxy,
     set_current_egress_proxy,
     to_httpx2_proxy,
@@ -270,6 +272,44 @@ class TestEgressProxyRouting:
         assert recorded.host == 'origin.internal'
         assert origin.hits == ['/hello']
         assert 'proxied hello' in str(result.all_messages())
+
+    async def test_explicit_web_fetch_proxy_routes_and_overrides_run_egress(self) -> None:
+        """An explicit `WebFetch(proxy=...)` routes through its own proxy with or without a run-level `Egress`."""
+        async with proxied_origin() as (proxy, origin):
+            standalone = Agent(
+                calls_then_replies('web_fetch', {'url': 'http://origin.internal/hello'}),
+                capabilities=[WebFetch(native=False, local=True, proxy=proxy.url)],
+            )
+            overriding = Agent(
+                calls_then_replies('web_fetch', {'url': 'http://origin.internal/hello'}),
+                capabilities=[Egress('http://127.0.0.1:1'), WebFetch(native=False, local=True, proxy=proxy.url)],
+            )
+            res_a = await standalone.run('fetch standalone')
+            res_b = await overriding.run('fetch overriding')
+
+        assert [r.host for r in proxy.requests] == ['origin.internal', 'origin.internal']
+        assert origin.hits == ['/hello', '/hello']
+        assert 'proxied hello' in str(res_a.all_messages())
+        assert 'proxied hello' in str(res_b.all_messages())
+
+    async def test_domain_lists_canonicalize_ip_literal_spellings_in_proxy_mode(self) -> None:
+        """`blocked_domains` entries for IP literals block `inet_aton` IPv4 and expanded/zoned IPv6 spellings before the proxy."""
+        async with proxied_origin() as (proxy, _):
+            for alternate_url in (
+                'http://0xa000005/x',
+                'http://167772165/x',
+                'http://012.0.0.5/x',
+                'http://10.5/x',
+                'http://[fd00:0:0:0:0:0:0:5]/x',
+                'http://[fe80::1%25eth0]/x',
+            ):
+                with pytest.raises(ValueError, match='is blocked'):
+                    await pydantic_ai._ssrf.safe_download(
+                        alternate_url,
+                        proxy=proxy.url,
+                        blocked_domains=['10.0.0.5', '[fd00::5]', 'fe80::1%eth0'],
+                    )
+        assert proxy.requests == []
 
     async def test_a_file_url_download_goes_through_the_run_proxy(self) -> None:
         """A `FileUrl` download is routed by the proxy the run bound, hostname unchanged.
@@ -780,6 +820,10 @@ class TestEgressConstruction:
         assert all(tid != loop_thread for tid in loader_threads)
 
     def test_egress_proxy_cache_key_distinguishes_credentials_without_leaking_secrets(self) -> None:
+        assert coerce_egress_proxy(None) is None
+        assert coerce_egress_proxy(False) is False
+        assert coerce_egress_proxy('http://proxy.internal:3128') == EgressProxy('http://proxy.internal:3128')
+
         base = EgressProxy('http://user:secret-pass@proxy.internal:3128', headers={'X-Token': 'alpha'})
         same = EgressProxy('HTTP://user:secret-pass@proxy.internal:3128', headers={'x-token': 'alpha'})
         diff_pass = EgressProxy('http://user:other-pass@proxy.internal:3128', headers={'X-Token': 'alpha'})
@@ -787,9 +831,8 @@ class TestEgressConstruction:
         no_pass = EgressProxy('http://user@proxy.internal:3128', headers={'X-Token': 'alpha'})
         diff_hdr = EgressProxy('http://user:secret-pass@proxy.internal:3128', headers={'X-Other': 'alpha'})
         ctx_a = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-        ctx_b = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
         tls_a = EgressProxy('https://proxy.internal:8443', verify=ctx_a)
-        tls_b = EgressProxy('https://proxy.internal:8443', verify=ctx_b)
+        tls_ca = EgressProxy('https://proxy.internal:8443', verify='ca.pem')
         tls_default = EgressProxy('https://proxy.internal:8443', verify=True)
 
         key_base = egress_proxy_cache_key(base)
@@ -800,9 +843,15 @@ class TestEgressConstruction:
         assert key_base != egress_proxy_cache_key(diff_hdr_val)
         assert key_base != egress_proxy_cache_key(no_pass)
         assert key_base != egress_proxy_cache_key(diff_hdr)
-        # Cross-process deterministic: distinct `SSLContext` instances match across workers, while differing from `verify=True`.
-        assert egress_proxy_cache_key(tls_a) == egress_proxy_cache_key(tls_b)
-        assert egress_proxy_cache_key(tls_a) != egress_proxy_cache_key(tls_default)
+        # `egress_proxy_endpoint_id` hashes zero secret values, so different passwords share the same non-secret endpoint marker.
+        assert egress_proxy_endpoint_id(base) == egress_proxy_endpoint_id(diff_pass)
+        assert egress_proxy_endpoint_id(tls_ca) == egress_proxy_cache_key(tls_ca)
+        assert egress_proxy_cache_key(tls_ca) != egress_proxy_cache_key(tls_default)
+        # Live `ssl.SSLContext` cannot be verified or fingerprinted across durable runs/workers.
+        with pytest.raises(UserError, match=r'cannot be an `ssl\.SSLContext` under durable execution'):
+            egress_proxy_cache_key(tls_a)
+        with pytest.raises(UserError, match=r'cannot be an `ssl\.SSLContext` under durable execution'):
+            egress_proxy_endpoint_id(tls_a)
 
     async def test_proxy_header_validation_and_web_fetch_sanitize_proxy_errors(self) -> None:
         """Trailing-whitespace or control-byte header values are rejected without echoing secrets, and `web_fetch_tool` hides raw proxy errors."""
@@ -856,12 +905,42 @@ class TestEgressConstruction:
             engine_name='Temporal',
             durable_unit_noun='activity',
         )
+        check_construction_egress(
+            plain_worker_agent.root_capability,
+            None,
+            engine_name='Prefect',
+            durable_unit_noun='task',
+            in_process=True,
+        )
         with pytest.raises(UserError, match='Under Temporal, `Egress` comes from the capabilities'):
             check_construction_egress(
                 workflow_agent.root_capability,
                 None,
                 engine_name='Temporal',
                 durable_unit_noun='activity',
+            )
+        # Nested durable sub-agents inheriting a parent run's ContextVar proxy without explicit `Egress` fail closed.
+        with set_current_egress_proxy(EgressProxy('http://proxy-a.internal:3128')):
+            with pytest.raises(UserError, match='selected or inherited a different egress proxy'):
+                check_construction_egress(
+                    plain_worker_agent.root_capability,
+                    None,
+                    engine_name='Temporal',
+                    durable_unit_noun='activity',
+                )
+        tls_agent = Agent(
+            TestModel(),
+            capabilities=[
+                Egress(EgressProxy('https://proxy.internal:8443', verify=ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)))
+            ],
+        )
+        with pytest.raises(UserError, match=r'cannot be an `ssl\.SSLContext` under durable execution'):
+            check_construction_egress(
+                tls_agent.root_capability,
+                EgressProxy('https://proxy.internal:8443'),
+                engine_name='Prefect',
+                durable_unit_noun='task',
+                in_process=True,
             )
 
     @pytest.mark.skipif(importlib.util.find_spec('prefect') is None, reason='prefect is not installed')

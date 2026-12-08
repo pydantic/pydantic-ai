@@ -1192,16 +1192,15 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
         )
 
     def _check_construction_egress(self, ctx: RunContext[AgentDepsT]) -> None:
-        """Reject a run-level `Egress` proxy an out-of-context worker unit would not rebuild."""
+        """Reject a run-level, inherited, or `SSLContext`-backed `Egress` proxy durable units cannot safely reconstruct."""
         assert self._agent is not None
         transport = self.get_durable_operation_backend().parameter_transports.model_request(ModelResponse)
-        if isinstance(transport, IdentityParameterTransport):
-            return
         check_construction_egress(
             ctx.root_capability,
             root_egress_proxy(self._agent.root_capability),
             engine_name=self.engine_name,
             durable_unit_noun=self.durable_unit_noun,
+            in_process=isinstance(transport, IdentityParameterTransport),
         )
 
     async def before_run(self, ctx: RunContext[AgentDepsT]) -> None:

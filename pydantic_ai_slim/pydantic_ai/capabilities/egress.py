@@ -121,10 +121,9 @@ class Egress(AbstractCapability[AgentDepsT]):
     """Fixed, so a later `Egress` replaces an earlier one whole; pass distinct ids to keep both."""
 
     def __init__(self, proxy: EgressProxy | str, *, id: str | None = 'egress') -> None:
-        from pydantic_ai._egress import validate_egress_proxy
+        from pydantic_ai._egress import coerce_egress_proxy
 
-        self.proxy = EgressProxy(proxy) if isinstance(proxy, str) else proxy
-        validate_egress_proxy(self.proxy)
+        self.proxy = coerce_egress_proxy(proxy)
         self.id = id
 
     @classmethod

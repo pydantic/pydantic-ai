@@ -126,10 +126,9 @@ def create_async_httpx2_client(
         if transport is not None:
             raise UserError('Cannot specify both `transport` and `proxy` in `create_async_httpx2_client`.')
         # Imported here: this module is imported while `pydantic_ai` itself is still initializing.
-        from ._egress import to_httpx2_proxy
-        from .capabilities.egress import EgressProxy
+        from ._egress import coerce_egress_proxy, to_httpx2_proxy
 
-        egress_proxy = EgressProxy(proxy) if isinstance(proxy, str) else proxy
+        egress_proxy = coerce_egress_proxy(proxy)
         httpx_proxy = to_httpx2_proxy(egress_proxy)
         # The transport keeps `trust_env` on for the destination's own TLS settings, such as
         # `SSL_CERT_FILE`; an explicit `proxy` is the only route it can take. `trust_env=False` on the

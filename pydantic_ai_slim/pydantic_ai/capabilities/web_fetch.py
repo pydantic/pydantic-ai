@@ -5,7 +5,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any
 
-from pydantic_ai._egress import validate_egress_proxy
+from pydantic_ai._egress import coerce_egress_proxy
 from pydantic_ai._warnings import suppress_provider_field_warnings
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.native_tools import AbstractNativeTool, WebFetchTool
@@ -100,11 +100,8 @@ class WebFetch(NativeOrLocalTool[AgentDepsT]):
         self.__post_init__()
 
     def __post_init__(self) -> None:
-        if isinstance(self.proxy, str):
-            self.proxy = EgressProxy(self.proxy)
-        if isinstance(self.proxy, EgressProxy):
-            # A malformed proxy fails where it is written, not on the first fetch.
-            validate_egress_proxy(self.proxy)
+        # A malformed proxy fails where it is written, not on the first fetch.
+        self.proxy = coerce_egress_proxy(self.proxy)
         if isinstance(self.proxy, EgressProxy) and (
             self.native is not False or self.local is None or self.local is False
         ):
@@ -148,8 +145,7 @@ class WebFetch(NativeOrLocalTool[AgentDepsT]):
         fetch_tool = local.function.__self__ if inspect.ismethod(local.function) else None
         if not isinstance(fetch_tool, WebFetchLocalTool):
             return True
-        tool_proxy = EgressProxy(fetch_tool.proxy) if isinstance(fetch_tool.proxy, str) else fetch_tool.proxy
-        return tool_proxy != self.proxy
+        return fetch_tool.proxy != self.proxy
 
     def _local_lacks_domain_filters(self) -> bool:
         """Whether domain filters are set beside a `local` tool that isn't the bundled one applying those filters."""

@@ -10,8 +10,8 @@ from collections.abc import Sequence
 from dataclasses import KW_ONLY, dataclass, field
 from typing import TYPE_CHECKING, Literal
 
-from pydantic_ai._egress import validate_egress_proxy
-from pydantic_ai.capabilities import AbstractCapability, EgressProxy, EgressProxyParam
+from pydantic_ai._egress import coerce_egress_proxy
+from pydantic_ai.capabilities import AbstractCapability, EgressProxyParam
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.models import KnownModelName, Model
 from pydantic_ai.tools import AgentDepsT
@@ -147,11 +147,8 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
             raise UserError(
                 'overlay shows a person watching the browser where it acts, which needs a window: set headless=False.'
             )
-        if isinstance(self.proxy, str):
-            self.proxy = EgressProxy(self.proxy)
-        if isinstance(self.proxy, EgressProxy):
-            # A malformed proxy fails where it is written, not inside the first tool call.
-            validate_egress_proxy(self.proxy)
+        # A malformed proxy fails where it is written, not inside the first tool call.
+        self.proxy = coerce_egress_proxy(self.proxy)
         # A tuple, so the same commands given as a list and as a tuple compare equal in `combine`.
         self.allowed_methods = tuple(self.allowed_methods)
         self._policy = self.policy or EgressPolicy(

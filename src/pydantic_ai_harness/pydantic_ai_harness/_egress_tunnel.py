@@ -156,7 +156,9 @@ def _tunnel_policy(policy: EgressPolicy | None, *, enforce_policy_on_all: bool) 
     """Return the policy enforced at the tunnel's socket layer, or `None` when none is."""
     if policy is None:
         return None
-    drop_allowlist = not (enforce_policy_on_all or {'subframe', 'subresource'} <= set(policy.allowlist_reach))
+    drop_allowlist = not (
+        enforce_policy_on_all or {'navigation', 'data', 'subframe', 'subresource'} <= set(policy.allowlist_reach)
+    )
     return proxied_egress_policy(policy, drop_allowed_domains=drop_allowlist)
 
 
