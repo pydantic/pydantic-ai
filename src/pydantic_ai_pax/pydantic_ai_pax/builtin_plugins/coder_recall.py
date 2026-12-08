@@ -152,10 +152,9 @@ class RepoHistorySource:
 
     Prefers step-store snapshots so compaction-dropped messages and mid-run steps stay searchable,
     loads step runs on read, caches rebuilt histories of finished runs up to `_STEP_CACHE_MAX_MESSAGES`
-    and of idle earlier sessions, and emits trailing
-    `session:<id>` runs from `SessionCatalog.saved()` so conversations without snapshots or with
-    dropped checkpoint writes stay searchable while Harness `ConversationSearch` deduplicates any
-    prefix already covered by earlier step runs.
+    and of idle earlier sessions, and emits trailing `session:<id>` runs from `SessionCatalog.saved()`
+    so conversations without snapshots or with dropped checkpoint writes stay searchable while Harness
+    `ConversationSearch` deduplicates any prefix already covered by earlier step runs.
     """
 
     def __init__(
@@ -187,7 +186,7 @@ class RepoHistorySource:
         self._step_cache.pop(run_id, None)
         messages = await self._snapshot_source.run_history(run_id=run_id)
         cached_count = sum(len(entry[1]) for entry in self._step_cache.values())
-        if cacheable and cached_count + len(messages) <= _STEP_CACHE_MAX_MESSAGES:
+        if cacheable and messages and cached_count + len(messages) <= _STEP_CACHE_MAX_MESSAGES:
             self._step_cache[run_id] = (key, messages)
         return messages
 

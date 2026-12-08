@@ -7,7 +7,7 @@ from collections.abc import Sequence
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any, cast
+from typing import cast
 
 import anyio
 import pytest
@@ -851,10 +851,10 @@ async def test_step_cache_stays_bounded_across_uncompacted_turns_and_new_convers
     listing, release = anyio.Event(), anyio.Event()
     original_list_runs = steps.list_runs
 
-    async def gated_list_runs(**kwargs: Any) -> list[RunRecord]:
+    async def gated_list_runs() -> list[RunRecord]:
         listing.set()
         await release.wait()
-        return await original_list_runs(**kwargs)
+        return await original_list_runs()
 
     monkeypatch.setattr(steps, 'list_runs', gated_list_runs)
     async with anyio.create_task_group() as tg:
