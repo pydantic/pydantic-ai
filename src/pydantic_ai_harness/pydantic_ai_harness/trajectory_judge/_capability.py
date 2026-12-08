@@ -386,7 +386,7 @@ class TrajectoryJudge(AbstractCapability[AgentDepsT]):
         finally:
             ctx.usage.requests -= 1
         if isinstance(verdict, Steer):
-            lowered = self._effective_authority != 'operator'  # pyright: ignore[reportPrivateUsage]
+            lowered = self._effective_authority != 'operator'
             ctx.enqueue(*_steering_parts(self._judge_name(), verdict.message, ref, lowered=lowered))
         if self.on_verdict is not None:
             self.on_verdict(verdict)

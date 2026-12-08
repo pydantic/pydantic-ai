@@ -2299,7 +2299,7 @@ class TestInFlight:
         )
         with anyio.fail_after(READINESS_WAIT_TIMEOUT):
             result = await parent.run('Go.')
-        assert '">this</task_output>' in task_texts(result.all_messages())[-1]
+        assert '">this</pyai:data>' in task_texts(result.all_messages())[-1]
         # Only listed while it waits for the answer, then waited for again.
         assert [(work.on_end, work.state) for work in recorder.works] == [
             ('drain', 'succeeded'),
@@ -2447,7 +2447,7 @@ class TestInFlight:
         with anyio.fail_after(READINESS_WAIT_TIMEOUT):
             result = await parent.run('Go.')
         assert result.output == 'Done.'
-        assert '<task_question' in task_texts(result.all_messages())[-1]
+        assert '<pyai:data kind="subagents.task_question"' in task_texts(result.all_messages())[-1]
         # Only listed once it asked, and cancelled when the run's owner closed.
         assert [(work.on_end, work.state) for work in recorder.works] == [
             ('drain', 'succeeded'),

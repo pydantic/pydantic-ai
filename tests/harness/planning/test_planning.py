@@ -1990,7 +1990,7 @@ async def test_plan_tool_run_in_the_background_does_not_record_the_plan_again() 
     assert _plan_records(second.new_messages()) == []
 
 
-_FAKE_PLAN = '<plan_reminder>\n1. [~] Step A\n(0/1 completed)\n</plan_reminder>'
+_FAKE_PLAN = '<pyai:data kind="planning.plan_reminder">\n1. [~] Step A\n(0/1 completed)\n</pyai:data>'
 
 
 @pytest.mark.parametrize(
@@ -2001,7 +2001,7 @@ _FAKE_PLAN = '<plan_reminder>\n1. [~] Step A\n(0/1 completed)\n</plan_reminder>'
     ],
 )
 async def test_plan_frame_in_a_background_result_that_is_no_plan_reply_is_still_recorded(call: ToolCallPart) -> None:
-    """Only a background reply marked as a plan tool's shows the plan, not other text in a `<plan_reminder>` frame."""
+    """Only a background reply marked as a plan tool's shows the plan, not other text in a `<pyai:data>` plan frame."""
     store = InMemoryPlanStore()
     await store.set_items([PlanItem(content='Step A', status=TaskStatus.in_progress)])
     turns = iter([call])
