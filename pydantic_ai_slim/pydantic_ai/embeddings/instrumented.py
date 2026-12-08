@@ -14,8 +14,8 @@ from pydantic_ai._instrumentation import (
     ANY_ADAPTER,
     GEN_AI_PROVIDER_NAME_ATTRIBUTE,
     GEN_AI_REQUEST_MODEL_ATTRIBUTE,
-    UNRECORDED_SETTINGS,
     record_uncaught_errors,
+    recorded_settings,
     server_attributes,
 )
 from pydantic_ai._warnings import CostCalculationFailedWarning
@@ -67,16 +67,6 @@ class InstrumentedEmbeddingModel(WrapperEmbeddingModel):
             finish(result)
             return result
 
-    def _recorded_settings(self, settings: EmbeddingSettings | None) -> dict[str, object]:
-        """The settings recorded on the span: none without `include_content`, and never the `UNRECORDED_SETTINGS`.
-
-        A provider's setting can carry content, like a prompt or a task description, and a settings dict has no
-        schema telling those apart, so they're recorded only when content is.
-        """
-        if not self.instrumentation_settings.include_content:
-            return {}
-        return {key: value for key, value in (settings or {}).items() if key not in UNRECORDED_SETTINGS}
-
     @contextmanager
     def _instrument(
         self,
@@ -96,8 +86,8 @@ class InstrumentedEmbeddingModel(WrapperEmbeddingModel):
             'inputs_count': inputs_count,
         }
 
-        if recorded_settings := self._recorded_settings(settings):
-            attributes['embedding_settings'] = json.dumps(self.serialize_any(recorded_settings))
+        if settings_to_record := recorded_settings(settings, self.instrumentation_settings):
+            attributes['embedding_settings'] = json.dumps(self.serialize_any(settings_to_record))
 
         if self.instrumentation_settings.include_content:
             attributes['inputs'] = json.dumps(inputs)

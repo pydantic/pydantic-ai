@@ -12,8 +12,8 @@ from pydantic_ai._genai_prices import best_effort_price
 from pydantic_ai._instrumentation import (
     GEN_AI_PROVIDER_NAME_ATTRIBUTE,
     GEN_AI_REQUEST_MODEL_ATTRIBUTE,
-    UNRECORDED_SETTINGS,
     record_uncaught_errors,
+    recorded_settings,
     serialize_any,
     server_attributes,
 )
@@ -87,16 +87,13 @@ class InstrumentedImageGenerationModel(WrapperImageGenerationModel):
             'input_image_count': len(images),
         }
 
-        # A provider's setting can carry prompt text, like a negative prompt, so the settings are content.
-        include_settings = (
-            self.instrumentation_settings.include_model_request_parameters
-            and self.instrumentation_settings.include_content
+        settings_to_record = (
+            recorded_settings(settings, self.instrumentation_settings)
+            if self.instrumentation_settings.include_model_request_parameters
+            else {}
         )
-        recorded_settings: dict[str, object] | None = None
-        if settings and include_settings:
-            recorded_settings = {key: value for key, value in settings.items() if key not in UNRECORDED_SETTINGS}
-            if recorded_settings:
-                attributes['image_generation_settings'] = json.dumps(serialize_any(recorded_settings))
+        if settings_to_record:
+            attributes['image_generation_settings'] = json.dumps(serialize_any(settings_to_record))
 
         if self.instrumentation_settings.include_content:
             attributes['prompt'] = prompt
@@ -108,7 +105,7 @@ class InstrumentedImageGenerationModel(WrapperImageGenerationModel):
                     'prompt_length': {'type': 'integer'},
                     'input_image_count': {'type': 'integer'},
                     'image_count': {'type': 'integer'},
-                    **({'image_generation_settings': {'type': 'object'}} if recorded_settings else {}),
+                    **({'image_generation_settings': {'type': 'object'}} if settings_to_record else {}),
                     **({'prompt': {'type': 'string'}} if self.instrumentation_settings.include_content else {}),
                 },
             }

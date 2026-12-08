@@ -75,8 +75,23 @@ MODEL_SETTING_ATTRIBUTES: tuple[
 UNRECORDED_SETTINGS = frozenset({'extra_headers', 'extra_body', 'extra_query'})
 """Settings a model's span never records, even with `include_content`: they can carry credentials or request content.
 
-Add a setting here when it can hold a secret, like a webhook URL or its auth header.
+Add a setting here when it can hold a secret, like a webhook URL or its auth header, or passes a raw dict through to the
+provider's request or client config. Only top-level keys are matched.
 """
+
+
+def recorded_settings(
+    settings: Mapping[str, object] | None, instrumentation: InstrumentationSettings
+) -> dict[str, object]:
+    """The settings a model's span records as a dict: none without `include_content`, never the `UNRECORDED_SETTINGS`.
+
+    A provider's setting can carry content, like a prompt, and a settings dict has no schema telling those apart, so
+    the dict is recorded only when content is. See "Recording a model's settings on its span" in `AGENTS.md`.
+    """
+    if not instrumentation.include_content or not settings:
+        return {}
+    return {key: value for key, value in settings.items() if key not in UNRECORDED_SETTINGS}
+
 
 # Response headers that carry the provider's request ID: OpenAI, Azure OpenAI and others use `x-request-id`, Anthropic `request-id`.
 _PROVIDER_REQUEST_ID_HEADERS = ('x-request-id', 'request-id')
