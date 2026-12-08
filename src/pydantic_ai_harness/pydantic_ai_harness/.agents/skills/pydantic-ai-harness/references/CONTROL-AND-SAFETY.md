@@ -431,6 +431,9 @@ matching its `tools` selector, `args` globs, and shell `command` words. `'deny'`
 whatever the order. A compound command runs by rule only if an allow rule matches every simple command in it, while
 an ask or deny rule matching any one decides it. An allow skips `'read-only'`'s blanket ask but not `ask_commands`.
 A denied call returns a `ToolReturnPart` with `outcome='denied'`, even when it was approved.
+`parse_permission_rules({'allow': ['Bash(git status:*)'], 'deny': ['Bash(rm -rf)']})` builds rules from
+Claude Code-style strings: `Bash(cmd:*)` is a `command` rule, `tool(glob)` globs `path`, `tool(arg=glob)` a named
+argument. `Bash(cmd)` without `:*` raises in `'allow'`, and Claude Code tool names such as `Edit` raise.
 
 ```python {test="skip"}
 from pydantic_ai import Agent
@@ -637,7 +640,7 @@ print(agent.run_sync('Set up storage').output)
   the capability's own activity on the worker's agent, with the worker-side context a tool gets, whose result the history records (keep the `id` stable), the workflow waits on a condition, and the token is
   resolved with `await pydantic_ai_harness.temporal.resolve_external_event(client, token, payload)`,
   which signals the workflow; the tool runs in an activity, whose result can't carry an event dispatched
-  immediately, so `AskUserRequestedEvent` isn't emitted there); on DBOS/Prefect the engine refuses it with `UserError`
+  immediately, so `AskUserRequestedEvent` isn't emitted there), and on DBOS (`DBOSDurability`: the answerer runs in a step that records its response, the workflow waits in `DBOS.recv_async`, and the token is resolved with `await pydantic_ai.durable_exec.dbos.resolve_external_event(token, payload)`); on Prefect the engine refuses it with `UserError`
   (an unrecorded wait could diverge from the journal on replay). Works under `run_stream()` too: the
   tool body defers, so streaming doesn't stop on the call.
 - Three required positional parameters receive `(ctx, request, token)` (`TokenAnswerer[DepsT]`): return the

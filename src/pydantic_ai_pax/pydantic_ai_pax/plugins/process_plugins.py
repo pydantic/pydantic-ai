@@ -171,6 +171,7 @@ class LiveRuntime:
         changed: Callable[[], None] = lambda: None,
         inputs: Callable[[], PromptInputs | None] = lambda: None,
         forks: Callable[[], tuple[ForkInfo, ...]] = tuple,
+        consoles: Callable[[], Iterable[Console]] = tuple,
     ) -> None:
         """`host` carries the session's context; `running` says whether a turn runs in it, and `forks` lists its forks.
 
@@ -185,15 +186,25 @@ class LiveRuntime:
         self._queued = queued
         self._inputs = inputs
         self._forks = forks
+        self._consoles = consoles
         self._changed = changed
         self._watchers = 0
         self._listeners: list[Callable[[], None]] = []
         self._user_waits = UserWaits(changed=self.changed)
 
+    def is_session_console(self, console: Console) -> bool:
+        """Whether `console` belongs to any live session in this process."""
+        return any(existing is console for existing in self._consoles())
+
     @property
     def id(self) -> str:
         """Stable while the session is live."""
         return self._id
+
+    @property
+    def host(self) -> PluginHost[None]:
+        """The session's own host, carrying its console and screen."""
+        return self._host
 
     @property
     def session_id(self) -> str | None:
@@ -449,6 +460,7 @@ class ProcessPlugins(Generic[DepsT]):
         self._sessions: list[SessionPlugins[DepsT]] = []
         self._loading: dict[str, Lock] = {}
         self._shared: dict[str, LoadedPlugin[DepsT]] = {}
+        self._agent_skips: set[str] = set()
         # A process-scoped plugin unloaded while turns run ends after the last of them: the plugin and its
         # pending turns, by `id`. Holding the plugin keeps its `id` from being reused meanwhile.
         self._ending: dict[int, tuple[LoadedPlugin[DepsT], int]] = {}
@@ -503,6 +515,13 @@ class ProcessPlugins(Generic[DepsT]):
         """Take `name` out of a launch limited to `only`, once `/plugins remove` removes it for good."""
         if self.only is not None:
             self.only.discard(name)
+
+    def note_agent_skip(self, name: str) -> bool:
+        """Record that `name` was skipped because the agent already provides it; `True` only the first time."""
+        if name in self._agent_skips:
+            return False
+        self._agent_skips.add(name)
+        return True
 
     def declared_entries(self, project: Mapping[str, PluginSettings], *, console: Console) -> list[DeclaredPlugin]:
         """Every declaration a session with `project` sees, sorted by name, with its path and origin."""

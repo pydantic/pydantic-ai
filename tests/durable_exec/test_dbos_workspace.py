@@ -199,6 +199,7 @@ async def test_dbos_child_workflow_tools_run_in_parallel_with_a_workspace(dbos: 
         {
             '': [
                 'dbos_parallel__capability__workspace.call',
+                'DBOS.patch-pydantic_ai:child_workflow_usage',
                 'dbos_parallel__model.request',
                 'dbos_parallel__function_toolset__<agent>.call_tool__child_workflow',
                 'DBOS.getResult',

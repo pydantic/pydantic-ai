@@ -487,6 +487,8 @@ A run ends when the model produces a final result. That result usually comes fro
 
     This means that if the model streams text (with an output type like `str | Foo`, see [Streamed Results](#streamed-results)) or calls deferred tools before output tools when using these methods, that text or those deferred tool calls determine the agent run's final output, while the other [run methods](agent.md#running-agents) would have prioritized the tool output. Regardless of `end_strategy`, these methods commit the first matching output the instant it streams, so they behave like `'early'`: that result is locked in, and the [retry-after-tool-failure](#retrying-after-a-tool-failure) behavior below does not apply.
 
+    A deferred tool call that is the first matching output is the exception when a capability can resolve deferred calls, such as a [`HandleDeferredToolCalls`][pydantic_ai.capabilities.HandleDeferredToolCalls] handler (see [Resolving deferred calls with a handler](deferred-tools.md#resolving-deferred-calls-with-a-handler)). The call doesn't end the run when it streams: these methods hand it to the handlers first, like the other run methods, and end the run on [`DeferredToolRequests`][pydantic_ai.tools.DeferredToolRequests] only if no handler resolves it.
+
 | Strategy | Output tools | Function tools — output succeeded | Function tools — every output failed |
 |---|---|---|---|
 | `'graceful'` (default) | Run in emission order; first success is the final result, later output tools skipped | Run, in parallel where possible, in emission order | Run; the run continues |
@@ -498,6 +500,8 @@ A run ends when the model produces a final result. That result usually comes fro
 Choose `'early'` to end the run the instant an output tool succeeds — function tools requested in the same response are then skipped entirely. This is the fastest option when you never need those function tools to run once you have a result.
 
 Choose `'exhaustive'` to run every tool, including additional output tools whose results won't be used. This gives the model full visibility that each tool ran, at the cost of executing output-tool side effects that are ultimately discarded.
+
+A call that is skipped this way gets a return with [`outcome='skipped'`][pydantic_ai.messages.BaseToolReturnPart.outcome], whose content says the tool wasn't executed. The model sees it as an ordinary result, and it isn't an error outcome, so you and [UI adapters](ui/overview.md) can tell skipped calls from executed ones by the field instead of matching the text.
 
 When *every* output tool fails, function tools run and the run continues under all three strategies: there is no result to end on, so the output failures go back to the model as retries and the function tools the model also asked for are run, letting it react to both on the next round.
 
