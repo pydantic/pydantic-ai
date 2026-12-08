@@ -326,11 +326,12 @@ def test_the_merge_verification_job_has_no_environment_no_secret_and_only_read_p
     assert upload.uses.startswith('actions/upload-artifact@')
     assert upload.settings['path'] == produce.model_dump()['env']['MERGE_VERIFICATION']
     assert upload.settings['if-no-files-found'] == 'error'
-    # This run's artifact only, by id: no `run-id` or token, and `none` rather than every artifact.
+    # This run's artifact only, by id: no `run-id` or token, `none` rather than every artifact, and a flat layout.
     assert download.uses.startswith('actions/download-artifact@')
     assert download.settings == {
         'artifact-ids': "${{ needs.merge-group-verify.outputs.artifact-id || 'none' }}",
         'path': '${{ runner.temp }}/merge-verification',
+        'merge-multiple': 'true',
     }
     filename = upload.settings['path'].rsplit('/', 1)[1]
     assert evaluate['MERGE_VERIFICATION'] == f'{download.settings["path"]}/{filename}'
