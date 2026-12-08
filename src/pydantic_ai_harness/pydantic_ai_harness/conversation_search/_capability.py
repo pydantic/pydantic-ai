@@ -21,6 +21,7 @@ from pydantic_ai_harness.conversation_search._toolset import (
     SCOPE_DEFAULT_CHANGE_IMPACT,
     ConversationSearchToolset,
     SearchScope,
+    check_scope,
 )
 
 _INSTRUCTIONS_PREFIX = (
@@ -122,6 +123,7 @@ class ConversationSearch(AbstractCapability[AgentDepsT]):
     earlier releases and a store-wide caller would otherwise get a narrower corpus with no
     error. Pass either value to silence it; neither is deprecated. The warning will be
     removed in the next breaking release; the conversation-scoped default will remain.
+    Any other value raises `ValueError`.
     """
 
     tool_id: str = 'conversation-search'
@@ -174,6 +176,7 @@ class ConversationSearch(AbstractCapability[AgentDepsT]):
                 new='conversation',
                 impact=SCOPE_DEFAULT_CHANGE_IMPACT,
             )
+        check_scope(self.effective_scope)
 
     @classmethod
     def combine(cls, capabilities: Sequence[AbstractCapability[AgentDepsT]]) -> AbstractCapability[AgentDepsT]:

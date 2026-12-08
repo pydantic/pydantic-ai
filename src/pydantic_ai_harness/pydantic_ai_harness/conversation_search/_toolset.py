@@ -15,7 +15,7 @@ import json
 import math
 import typing
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Literal, assert_never
+from typing import TYPE_CHECKING, Literal, assert_never, get_args
 
 from pydantic_core import ErrorDetails
 
@@ -134,6 +134,12 @@ DEFAULT_MAX_SCANNED_MESSAGES = 2_000
 Scoring runs synchronously on the event loop, so this bounds how long one search holds it:
 a 32-term query over 2,000 short messages takes tens of milliseconds.
 """
+
+
+def check_scope(scope: SearchScope) -> None:
+    """Reject an unknown `scope`: only `conversation` filters, so any other value would search every run."""
+    if scope not in get_args(SearchScope):
+        raise ValueError(f"`scope` must be 'all' or 'conversation', got {scope!r}.")
 
 
 def _echo_query(query: str) -> str:
@@ -404,6 +410,7 @@ class ConversationSearchToolset(FunctionToolset[AgentDepsT]):
             )
             scope = 'conversation'
         super().__init__(id=tool_id)
+        check_scope(scope)
         if max_matches < 0:
             raise ValueError(f'max_matches must be non-negative, got {max_matches!r}.')
         if context_lines < 0:

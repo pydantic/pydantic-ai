@@ -157,7 +157,7 @@ warnings.filterwarnings('ignore', category=HarnessDeprecationWarning)
 | Option | Default | Purpose |
 | --- | --- | --- |
 | `source` | (required) | Where results come from. Use `SnapshotHistorySource(store)` over the store `StepPersistence` writes to, or a [searchable source](#indexed-search). |
-| `scope` | `'conversation'` (unset warns) | Restricts search to the calling run's `conversation_id`. Use `'all'` only for a store isolated to one principal. |
+| `scope` | `'conversation'` (unset warns) | Restricts search to the calling run's `conversation_id`. Use `'all'` only for a store isolated to one principal. Any other value raises `ValueError`. |
 | `max_matches` | `10` | Maximum matching excerpts the search tool returns. |
 | `context_lines` | `5` | Messages shown around each match (over a `HistorySource`, within the match's run). |
 | `bm25_k1` | `1.5` | `HistorySource` only. BM25 term-frequency saturation. Lucene's `BM25Similarity` uses `1.2`. |

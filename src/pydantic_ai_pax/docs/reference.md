@@ -2592,7 +2592,9 @@ instead: F2 focuses it before an option can authorize the call, and a call held 
 does not show waits until the terminal shows it, or the web UI answers it. Generic send, steering, queued
 text and the remembered question preference never approve a tool. A custom text answer always denies it. **Approve** runs it once, **Approve for this session** also runs the
 same tool on the same command (or the same file) without asking for the rest of the conversation, and **Deny** tells
-the model the call did not run, with the reason you type, if any. The web UI shows the mode as a chip by the
+the model the call did not run, with the reason you type, if any. The web UI's orchestrator reports a workspace
+session's approvals, of tool calls and plans, to you as waiting for your answer, and its `session_answer` returns
+a message saying only you can give them. The web UI shows the mode as a chip by the
 prompt box and changes it there too. A change applies from the next tool call, also during a turn, except
 that code mode's sandbox keeps the folder as the turn mounted it until the next prompt.
 
