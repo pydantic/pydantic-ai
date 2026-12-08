@@ -28,6 +28,7 @@ SUPPORTED_FEATURES: frozenset[str] = frozenset(
         'compaction-threshold-tokens',
         'mcp-defer-loading',
         'aoe-titles',
+        'sandbox-bubblewrap',
         'repo-context-global-files',
     }
 )
