@@ -6,12 +6,14 @@ from ._warn import HarnessDeprecationWarning, MCPReadOnlyNoToolsWarning
 
 if TYPE_CHECKING:
     from .absurd import AbsurdDurability
+    from .adaptive_reasoning import AdaptiveReasoning
     from .advisor import Advisor
     from .announce_current_time import AnnounceCurrentTime
     from .announce_working_directory import AnnounceWorkingDirectory
     from .approval_reviewer import ApprovalReviewer
     from .artifact_scanning import ArtifactScanner
     from .ask_user import AskUser
+    from .aws_lambda import AWSLambdaDurability
     from .azure_durable_task import AzureDurableTaskDurability
     from .background_tools import BackgroundTools
     from .bedrock_agentcore_sandbox import BedrockAgentCoreSandbox, BedrockAgentCoreSandboxBackend
@@ -29,6 +31,7 @@ if TYPE_CHECKING:
         CompactOnRequest,
         DeduplicateFileReads,
         FallbackCompaction,
+        InContextCompaction,
         PruneToolResults,
         RelevanceCompaction,
         ReportContextUsage,
@@ -56,7 +59,9 @@ if TYPE_CHECKING:
     from .e2b_sandbox import E2BSandbox, E2BSandboxBackend
     from .exa import ExaAgent, ExaSearch
     from .file_system import READ_ONLY_TOOL_NAMES, FileSystem
+    from .github import GitHub
     from .goal import Goal, GoalVerifier
+    from .google_workspace import GoogleWorkspace
     from .grain import Grain
     from .guardrails import (
         GuardrailError,
@@ -75,20 +80,24 @@ if TYPE_CHECKING:
     from .keenable import KeenableSearch
     from .kubernetes_sandbox import KubernetesSandbox, KubernetesSandboxBackend
     from .label_cross_model_history import DEFAULT_CROSS_MODEL_NOTICE, LabelCrossModelHistory
+    from .linear import Linear
     from .localstack import LocalStack
     from .logfire import ManagedPrompt
+    from .logfire_mcp import LogfireMCP
     from .macroscope import Macroscope
     from .memory import Memory
     from .modal_sandbox import ModalSandbox, ModalSandboxBackend
     from .model_router import ModelChoice, ModelRouter
+    from .notion import Notion
     from .opensandbox_sandbox import OpenSandbox, OpenSandboxBackend
     from .ordinal import Ordinal
     from .peers import Peers
     from .permissions import Permissions
     from .pgtask import PGTaskDurability
     from .pixeltable import Pixeltable
-    from .plan_mode import DEFAULT_PLAN_MODE_INSTRUCTIONS, PlanMode
+    from .plan_mode import DEFAULT_PLAN_MODE_INSTRUCTIONS, PlanMode, PlanModeGuard
     from .planning import Planning
+    from .playwright import PlaywrightBrowser
     from .posthog import PostHog
     from .prefect import PrefectDurability
     from .prompt_injection_defender import PromptInjectionDefender
@@ -97,6 +106,7 @@ if TYPE_CHECKING:
     from .refine_output import DEFAULT_REFINE_OUTPUT_INSTRUCTIONS, RefineOutput
     from .render import RenderWorkflows
     from .render_sandbox import RenderSandbox, RenderSandboxBackend
+    from .repair_tool_arguments import RepairToolArguments
     from .repo_context import RepoContext
     from .report_remaining_budget import ReportRemainingBudget
     from .report_stale_files import ReportStaleFiles
@@ -105,6 +115,7 @@ if TYPE_CHECKING:
     from .researcher import DEFAULT_RESEARCHER_INSTRUCTIONS, Researcher
     from .shell import LLM_API_KEY_ENV_PATTERNS, Shell
     from .skills import Skills
+    from .slack import Slack
     from .smart_search import SmartSearch
     from .smol_sandbox import SmolSandbox, SmolSandboxBackend
     from .spend_limits import SpendLimits
@@ -112,7 +123,7 @@ if TYPE_CHECKING:
     from .ssh_workspace import SSHWorkspace, SSHWorkspaceBackend
     from .stackone import StackOne
     from .step_persistence import StepPersistence
-    from .sub_agents import SubAgent, SubAgents
+    from .sub_agents import DelegationReports, SubAgent, SubAgents
     from .system_reminders import SystemReminders
     from .temporal import TemporalDurability
     from .timers import Timers
@@ -128,12 +139,14 @@ if TYPE_CHECKING:
 
 __all__ = [
     'AbsurdDurability',
+    'AdaptiveReasoning',
     'Advisor',
     'AnnounceCurrentTime',
     'AnnounceWorkingDirectory',
     'ApprovalReviewer',
     'ArtifactScanner',
     'AskUser',
+    'AWSLambdaDurability',
     'AzureDurableTaskDurability',
     'BackgroundTools',
     'BedrockAgentCoreSandbox',
@@ -168,6 +181,7 @@ __all__ = [
     'DaytonaSandboxBackend',
     'DBOSDurability',
     'DeduplicateFileReads',
+    'DelegationReports',
     'DenyUnanswered',
     'DetectLoops',
     'DockerContainer',
@@ -180,13 +194,16 @@ __all__ = [
     'ExaSearch',
     'FallbackCompaction',
     'FileSystem',
+    'GitHub',
     'Goal',
     'GoalVerifier',
+    'GoogleWorkspace',
     'Grain',
     'GuardrailError',
     'GuardrailResult',
     'HarnessDeprecationWarning',
     'IPythonCodeMode',
+    'InContextCompaction',
     'InputBlocked',
     'InputGuardrail',
     'InputGuardrailFunc',
@@ -194,8 +211,10 @@ __all__ = [
     'KubernetesSandbox',
     'KubernetesSandboxBackend',
     'LabelCrossModelHistory',
+    'Linear',
     'LLM_API_KEY_ENV_PATTERNS',
     'LocalStack',
+    'LogfireMCP',
     'MCPReadOnlyNoToolsWarning',
     'Macroscope',
     'ManagedPrompt',
@@ -204,6 +223,7 @@ __all__ = [
     'ModalSandboxBackend',
     'ModelChoice',
     'ModelRouter',
+    'Notion',
     'OpenSandbox',
     'OpenSandboxBackend',
     'Ordinal',
@@ -215,7 +235,9 @@ __all__ = [
     'Permissions',
     'Pixeltable',
     'PlanMode',
+    'PlanModeGuard',
     'Planning',
+    'PlaywrightBrowser',
     'PostHog',
     'PrefectDurability',
     'PromptInjectionDefender',
@@ -228,6 +250,7 @@ __all__ = [
     'RenderSandbox',
     'RenderSandboxBackend',
     'RenderWorkflows',
+    'RepairToolArguments',
     'ReportContextUsage',
     'ReportRemainingBudget',
     'ReportStaleFiles',
@@ -236,6 +259,7 @@ __all__ = [
     'RequireVerification',
     'Researcher',
     'ResetCompaction',
+    'Slack',
     'Timers',
     'SSHWorkspace',
     'SSHWorkspaceBackend',
@@ -275,12 +299,14 @@ __all__ = [
 
 _LAZY_EXPORTS = {
     'AbsurdDurability': 'absurd',
+    'AdaptiveReasoning': 'adaptive_reasoning',
     'Advisor': 'advisor',
     'AnnounceCurrentTime': 'announce_current_time',
     'AnnounceWorkingDirectory': 'announce_working_directory',
     'ApprovalReviewer': 'approval_reviewer',
     'ArtifactScanner': 'artifact_scanning',
     'AskUser': 'ask_user',
+    'AWSLambdaDurability': 'aws_lambda',
     'AzureDurableTaskDurability': 'azure_durable_task',
     'BackgroundTools': 'background_tools',
     'BedrockAgentCoreSandbox': 'bedrock_agentcore_sandbox',
@@ -315,6 +341,7 @@ _LAZY_EXPORTS = {
     'DEFAULT_REQUIRE_VERIFICATION_INSTRUCTIONS': 'require_verification',
     'DEFAULT_RESEARCHER_INSTRUCTIONS': 'researcher',
     'DEFAULT_WRAP_UP_PROMPT': 'wrap_up_at_limits',
+    'DelegationReports': 'sub_agents',
     'DenyUnanswered': 'deny_unanswered',
     'DetectLoops': 'detect_loops',
     'DockerContainer': 'docker_container',
@@ -327,11 +354,14 @@ _LAZY_EXPORTS = {
     'ExaSearch': 'exa',
     'FallbackCompaction': 'compaction',
     'FileSystem': 'file_system',
+    'GitHub': 'github',
     'Goal': 'goal',
     'GoalVerifier': 'goal',
+    'GoogleWorkspace': 'google_workspace',
     'Grain': 'grain',
     'GuardrailError': 'guardrails',
     'GuardrailResult': 'guardrails',
+    'InContextCompaction': 'compaction',
     'InputBlocked': 'guardrails',
     'InputGuardrail': 'guardrails',
     'InputGuardrailFunc': 'guardrails',
@@ -340,8 +370,10 @@ _LAZY_EXPORTS = {
     'KubernetesSandbox': 'kubernetes_sandbox',
     'KubernetesSandboxBackend': 'kubernetes_sandbox',
     'LabelCrossModelHistory': 'label_cross_model_history',
+    'Linear': 'linear',
     'LLM_API_KEY_ENV_PATTERNS': 'shell',
     'LocalStack': 'localstack',
+    'LogfireMCP': 'logfire_mcp',
     'Macroscope': 'macroscope',
     'ManagedPrompt': 'logfire',
     'Memory': 'memory',
@@ -349,6 +381,7 @@ _LAZY_EXPORTS = {
     'ModalSandboxBackend': 'modal_sandbox',
     'ModelChoice': 'model_router',
     'ModelRouter': 'model_router',
+    'Notion': 'notion',
     'OpenSandbox': 'opensandbox_sandbox',
     'OpenSandboxBackend': 'opensandbox_sandbox',
     'Ordinal': 'ordinal',
@@ -360,7 +393,9 @@ _LAZY_EXPORTS = {
     'Permissions': 'permissions',
     'Pixeltable': 'pixeltable',
     'PlanMode': 'plan_mode',
+    'PlanModeGuard': 'plan_mode',
     'Planning': 'planning',
+    'PlaywrightBrowser': 'playwright',
     'PostHog': 'posthog',
     'PrefectDurability': 'prefect',
     'PromptInjectionDefender': 'prompt_injection_defender',
@@ -373,6 +408,7 @@ _LAZY_EXPORTS = {
     'RenderSandbox': 'render_sandbox',
     'RenderSandboxBackend': 'render_sandbox',
     'RenderWorkflows': 'render',
+    'RepairToolArguments': 'repair_tool_arguments',
     'RepoContext': 'repo_context',
     'ReportContextUsage': 'compaction',
     'ReportRemainingBudget': 'report_remaining_budget',
@@ -381,6 +417,7 @@ _LAZY_EXPORTS = {
     'RequireVerification': 'require_verification',
     'Researcher': 'researcher',
     'ResetCompaction': 'compaction',
+    'Slack': 'slack',
     'Timers': 'timers',
     'Shell': 'shell',
     'Skills': 'skills',

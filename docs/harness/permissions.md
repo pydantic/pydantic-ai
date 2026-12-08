@@ -51,7 +51,7 @@ A coding agent's [`FileSystem`](filesystem.md) and [`Shell`](shell.md) tools run
 
 A call that asks raises [`ApprovalRequired`][pydantic_ai.exceptions.ApprovalRequired], so it uses the same [deferred approval flow](../deferred-tools.md#human-in-the-loop-tool-approval) as `requires_approval=True`. Without a handler the run ends with the call in its [`DeferredToolRequests`][pydantic_ai.tools.DeferredToolRequests] output. To ask a person inside the run instead, add a [`HandleDeferredToolCalls`](../capabilities/handle-deferred-tool-calls.md) whose handler is `approval_ask` with an approver:
 
-```python {test="skip"}
+```python
 from pydantic_ai import Agent
 from pydantic_ai.capabilities import HandleDeferredToolCalls, LocalWorkspace
 from pydantic_ai_harness.file_system import FileSystem
