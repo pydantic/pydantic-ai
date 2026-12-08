@@ -1,0 +1,5 @@
+{
+  "against": "v2.77.0",
+  "reason": "`SIMPLE_JSON_TYPE_MAPPING` is unused and deprecated for removal in v3; it is still importable through a module `__getattr__` that warns and returns the same value.",
+  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/15691"
+}

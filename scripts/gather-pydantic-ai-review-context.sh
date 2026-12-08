@@ -9,9 +9,9 @@
 # Why outputs live at the workspace ROOT, and not under /tmp or `.github/`:
 # the agent's `Read` tool refuses any path outside the workspace, so a `/tmp`
 # destination makes every instructed read fail (#6766 measured ~15 failed
-# `Read` calls per run, in 80 of 80 sampled runs). But gh-aw's pre-agent flow
-# also runs a "Save/Restore agent config folders from base branch" step that
-# rewrites `.github/` (and `.agents`, `.claude`, `.codex`, …) from the BASE
+# `Read` calls per run, in 80 of 80 sampled runs). But CI Review's pre-agent
+# steps also run a "Restore agent config folders from base branch" step that
+# rewrites `.github/` (and `.agents`, `.pydantic-ai`) from the BASE
 # branch, so anything written inside those is liable to be wiped or shadowed.
 # The workspace root satisfies both: readable by the agent, untouched by the
 # restore.

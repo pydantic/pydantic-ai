@@ -129,7 +129,7 @@ class SystemOneModel(DecisionModel[httpx2.AsyncClient]):
         """Send one request to the `/v1/systemone` endpoint."""
         if request.images:
             raise UserError('System One does not support image input.')
-        body, questions = self._request_body(request, model_settings)
+        body, questions = _request_body(self._model_name, request, model_settings)
         http_request = self._build_request(body, model_settings)
         try:
             response = await self.client.send(http_request)
@@ -151,45 +151,12 @@ class SystemOneModel(DecisionModel[httpx2.AsyncClient]):
             parsed = _response_adapter.validate_json(response.content)
         except ValidationError as e:
             raise UnexpectedModelBehavior(f'Invalid response from the System One API: {e}', response.text) from e
-        if parsed.answers.keys() != questions.keys():
-            raise UnexpectedModelBehavior(
-                'Invalid response from the System One API: answer names do not match the questions', response.text
-            )
-        for name, question in questions.items():
-            answer = parsed.answers[name]
-            if not _answer_fits(question, answer):
-                raise UnexpectedModelBehavior(
-                    f'Invalid response from the System One API: answer {name!r} does not match its question: {answer!r}',
-                    response.text,
-                )
+        _check_answers(parsed.answers, questions, response.text)
         return DecisionResponse(
             answers=parsed.answers,
             model_name=parsed.model,
             usage=RequestUsage(input_tokens=parsed.usage.input_tokens, output_tokens=parsed.usage.output_tokens),
         )
-
-    def _request_body(
-        self, request: DecisionRequest, model_settings: DecisionModelSettings
-    ) -> tuple[dict[str, object], dict[str, DecisionQuestion]]:
-        """The JSON body to send, and the questions it asks, which an `extra_body` can override."""
-        body: dict[str, object] = {
-            'state': request.state,
-            'model': self._model_name,
-            'questions': {name: _wire(question) for name, question in request.questions.items()},
-        }
-        if (temperature := model_settings.get('temperature')) is not None:
-            body['temperature'] = temperature
-        if (extra_body := model_settings.get('extra_body')) is not None:
-            if not isinstance(extra_body, Mapping):
-                raise UserError(f'`extra_body` must be a mapping to send it to the System One API; got {extra_body!r}.')
-            body.update(cast('Mapping[str, object]', extra_body))
-        questions = request.questions
-        if extra_body is not None and 'questions' in extra_body:
-            try:
-                questions = _questions_adapter.validate_python(body['questions'])
-            except ValidationError as e:
-                raise UserError(f'Cannot validate the `extra_body.questions` override: {e}') from e
-        return body, questions
 
     def _build_request(self, body: dict[str, object], model_settings: DecisionModelSettings) -> httpx2.Request:
         timeout = model_settings.get('timeout')
@@ -227,6 +194,56 @@ class _SystemOneResponse:
 
 _response_adapter = TypeAdapter(_SystemOneResponse)
 _questions_adapter = TypeAdapter(dict[str, Annotated[DecisionQuestion, Field(discriminator='type')]])
+
+
+def _request_body(
+    model_name: str,
+    request: DecisionRequest,
+    model_settings: DecisionModelSettings,
+    *,
+    api_name: str = 'the System One API',
+    include_temperature: bool = True,
+) -> tuple[dict[str, object], dict[str, DecisionQuestion]]:
+    """The JSON body to send, and the questions it asks, which an `extra_body` can override."""
+    body: dict[str, object] = {
+        'state': request.state,
+        'model': model_name,
+        'questions': {name: _wire(question) for name, question in request.questions.items()},
+    }
+    if include_temperature and (temperature := model_settings.get('temperature')) is not None:
+        body['temperature'] = temperature
+    if (extra_body := model_settings.get('extra_body')) is not None:
+        if not isinstance(extra_body, Mapping):
+            raise UserError(f'`extra_body` must be a mapping to send it to {api_name}; got {extra_body!r}.')
+        body.update(cast('Mapping[str, object]', extra_body))
+    questions = request.questions
+    if extra_body is not None and 'questions' in extra_body:
+        try:
+            questions = _questions_adapter.validate_python(body['questions'])
+        except ValidationError as e:
+            raise UserError(f'Cannot validate the `extra_body.questions` override: {e}') from e
+    return body, questions
+
+
+def _check_answers(
+    answers: Mapping[str, DecisionAnswer],
+    questions: Mapping[str, DecisionQuestion],
+    response_text: str,
+    *,
+    api_name: str = 'the System One API',
+) -> None:
+    """Raise `UnexpectedModelBehavior` unless every question has one answer, and of its kind."""
+    if answers.keys() != questions.keys():
+        raise UnexpectedModelBehavior(
+            f'Invalid response from {api_name}: answer names do not match the questions', response_text
+        )
+    for name, question in questions.items():
+        answer = answers[name]
+        if not _answer_fits(question, answer):
+            raise UnexpectedModelBehavior(
+                f'Invalid response from {api_name}: answer {name!r} does not match its question: {answer!r}',
+                response_text,
+            )
 
 
 def _error_body(response: httpx2.Response) -> object:

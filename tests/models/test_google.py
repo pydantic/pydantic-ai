@@ -347,6 +347,7 @@ async def test_google_model_structured_output(allow_model_requests: None, google
                         tool_name='final_result',
                         args={'temperature': '30°C', 'date': '2022-01-01', 'city': 'London'},
                         tool_call_id=IsStr(),
+                        tool_kind='output',
                     )
                 ],
                 usage=RequestUsage(
@@ -375,6 +376,7 @@ async def test_google_model_structured_output(allow_model_requests: None, google
                         tool_name='final_result',
                         content='Final result processed.',
                         tool_call_id=IsStr(),
+                        tool_kind='output',
                         timestamp=IsDatetime(),
                     )
                 ],
@@ -1148,10 +1150,13 @@ async def test_google_model_safety_settings(allow_model_requests: None, google_p
                 'model_name': 'gemini-1.5-flash',
                 'model_id': 'google:gemini-1.5-flash',
                 'timestamp': IsStr(),
+                'request_timestamp': IsStr(),
+                'duration': IsStr(),
                 'kind': 'response',
                 'provider_name': 'google',
                 'provider_url': 'https://generativelanguage.googleapis.com/',
                 'canonical_system': 'google',
+                'pricing_provider': None,
                 'provider_details': {
                     'finish_reason': 'SAFETY',
                     'safety_ratings': [
@@ -2859,7 +2864,11 @@ async def test_google_tool_config_any_with_tool_without_args(
                 conversation_id=IsStr(),
             ),
             ModelResponse(
-                parts=[ToolCallPart(tool_name='final_result', args={'bar': 'hello'}, tool_call_id=IsStr())],
+                parts=[
+                    ToolCallPart(
+                        tool_name='final_result', args={'bar': 'hello'}, tool_call_id=IsStr(), tool_kind='output'
+                    )
+                ],
                 usage=RequestUsage(
                     input_tokens=27,
                     output_tokens=5,
@@ -2886,6 +2895,7 @@ async def test_google_tool_config_any_with_tool_without_args(
                         tool_name='final_result',
                         content='Final result processed.',
                         tool_call_id=IsStr(),
+                        tool_kind='output',
                         timestamp=IsDatetime(),
                     )
                 ],
@@ -3128,6 +3138,7 @@ async def test_google_tool_output(allow_model_requests: None, google_provider: G
                         tool_name='final_result',
                         args={'city': 'Mexico City', 'country': 'Mexico'},
                         tool_call_id=IsStr(),
+                        tool_kind='output',
                     )
                 ],
                 usage=RequestUsage(
@@ -3156,6 +3167,7 @@ async def test_google_tool_output(allow_model_requests: None, google_provider: G
                         tool_name='final_result',
                         content='Final result processed.',
                         tool_call_id=IsStr(),
+                        tool_kind='output',
                         timestamp=IsDatetime(),
                     )
                 ],
@@ -5822,6 +5834,7 @@ async def test_thinking_with_tool_calls_from_other_model(
                         tool_name='final_result',
                         args={'city': 'Mexico City', 'country': 'Mexico'},
                         tool_call_id=IsStr(),
+                        tool_kind='output',
                         provider_name='google',
                         provider_details={'thought_signature': IsStr()},
                     )
@@ -5852,6 +5865,7 @@ async def test_thinking_with_tool_calls_from_other_model(
                         tool_name='final_result',
                         content='Final result processed.',
                         tool_call_id=IsStr(),
+                        tool_kind='output',
                         timestamp=IsDatetime(),
                     )
                 ],
