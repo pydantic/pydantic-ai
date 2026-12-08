@@ -304,7 +304,8 @@ class TestToolDiscoveriesAcrossCompaction:
             model=FunctionModel(_summarize),
         )
 
-        # The opt-out unloads the capability, so its tool isn't revealed again as if it had been discovered.
+        # `compact_now` compacts on an agent without the capability, so its load isn't kept, and the summary doesn't
+        # reveal its tool again as if it had been discovered.
         assert _reveals(compacted) == []
 
     @pytest.mark.parametrize(
