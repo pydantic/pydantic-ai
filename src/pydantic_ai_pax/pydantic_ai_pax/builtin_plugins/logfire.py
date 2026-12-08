@@ -119,10 +119,11 @@ SPAN_QUEUE_SIZE = 512
 
 
 def _bound_span_queue() -> bool:
-    """Size the batch span queue `logfire.configure` builds, unless the OTel batch options are set; whether it did."""
-    if {OTEL_BSP_MAX_QUEUE_SIZE, OTEL_BSP_MAX_EXPORT_BATCH_SIZE} & os.environ.keys():
+    """Size the batch span queues `logfire.configure` builds, unless `OTEL_BSP_MAX_QUEUE_SIZE` is set; whether it did."""
+    if OTEL_BSP_MAX_QUEUE_SIZE in os.environ:
         return False
-    os.environ[OTEL_BSP_MAX_QUEUE_SIZE] = str(SPAN_QUEUE_SIZE)
+    batch = os.environ.get(OTEL_BSP_MAX_EXPORT_BATCH_SIZE, '')
+    os.environ[OTEL_BSP_MAX_QUEUE_SIZE] = str(max(SPAN_QUEUE_SIZE, int(batch) if batch.isdigit() else 0))
     return True
 
 

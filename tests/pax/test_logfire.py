@@ -14,6 +14,7 @@ import anyio
 import httpx
 import logfire
 import pytest
+from logfire._internal.exporters.dynamic_batch import DynamicBatchSpanProcessor
 from opentelemetry import metrics, propagate, trace
 from opentelemetry.instrumentation.httpx import HTTPX2ClientInstrumentor, HTTPXClientInstrumentor
 from opentelemetry.sdk.trace import ReadableSpan, SpanProcessor, TracerProvider
@@ -323,26 +324,33 @@ async def test_model_spans_leave_out_earlier_history(recorder: Recorder) -> None
     [
         ({}, SPAN_QUEUE_SIZE),
         ({'OTEL_BSP_MAX_QUEUE_SIZE': '4096'}, 4096),
-        ({'OTEL_BSP_MAX_EXPORT_BATCH_SIZE': '1024'}, 2048),
+        ({'OTEL_BSP_MAX_EXPORT_BATCH_SIZE': '64'}, SPAN_QUEUE_SIZE),
+        ({'OTEL_BSP_MAX_EXPORT_BATCH_SIZE': '1024'}, 1024),
     ],
 )
 async def test_span_queue_is_bounded_unless_configured(
     recorder: Recorder, monkeypatch: pytest.MonkeyPatch, environ: dict[str, str], queue_size: int
 ) -> None:
-    """A stalled exporter holds at most `SPAN_QUEUE_SIZE` spans, unless the OTel batch options are set."""
+    """A stalled exporter holds at most `SPAN_QUEUE_SIZE` spans, unless `OTEL_BSP_MAX_QUEUE_SIZE` is set.
+
+    Logfire's own export queue is a `DynamicBatchSpanProcessor`, which keeps its first queue past its warm-up spans.
+    """
     for name in ('OTEL_BSP_MAX_QUEUE_SIZE', 'OTEL_BSP_MAX_EXPORT_BATCH_SIZE'):
         monkeypatch.delenv(name, raising=False)
     for name, value in environ.items():
         monkeypatch.setenv(name, value)
-    processors: list[BatchSpanProcessor] = []
+    processors: list[DynamicBatchSpanProcessor] = []
 
-    def batch(exporter: Exporter) -> BatchSpanProcessor:
-        processors.append(BatchSpanProcessor(exporter))
+    def batch(exporter: Exporter) -> DynamicBatchSpanProcessor:
+        processors.append(DynamicBatchSpanProcessor(exporter))
         return processors[-1]
 
     recorder.span_processor = batch
-    await close(load_logfire(make_host()))
-    assert processors[0]._batch_processor._max_queue_size == queue_size  # pyright: ignore[reportPrivateUsage]
+    plugin = load_logfire(make_host())
+    for _ in range(20):
+        recorder.instances[0].info('span')
+    await close(plugin)
+    assert processors[0].batch_processor._max_queue_size == queue_size  # pyright: ignore[reportPrivateUsage]
     assert {name: value for name, value in os.environ.items() if name.startswith('OTEL_BSP_')} == environ
 
 

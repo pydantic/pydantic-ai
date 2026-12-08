@@ -785,8 +785,8 @@ reads `LOGFIRE_API_KEY` as if no key were chosen. The **Variables API key** row
 sets it. The stock agent is named `pax`, the name its run spans carry.
 Each model request span records only the messages of its own request; the run span
 keeps the whole history. At most 512 finished spans wait for export, so a stalled
-exporter drops new spans instead of growing memory; `OTEL_BSP_MAX_QUEUE_SIZE` or
-`OTEL_BSP_MAX_EXPORT_BATCH_SIZE` sets the OpenTelemetry batch options instead.
+exporter drops new spans instead of growing memory; `OTEL_BSP_MAX_QUEUE_SIZE` sets
+another size, and a larger `OTEL_BSP_MAX_EXPORT_BATCH_SIZE` raises it to that.
 Content flags do not suppress all metadata: tool names and definitions may still
 be recorded. Logfire's usual scrubbing is enabled. Set `httpx` to `true` to
 instrument `httpx` and `httpx2` requests process-wide while this plugin is loaded.
