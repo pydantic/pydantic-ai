@@ -40,6 +40,6 @@ def test_only_the_listed_cases_are_unbuildable() -> None:
 
 def test_only_an_optional_package_may_be_missing() -> None:
     """The walk leaves out an optional package that isn't installed, but a required one has to be there."""
-    assert list(import_package_modules((), optional=('pydantic_ai_not_installed',))) == []
+    assert import_package_modules((), optional=('pydantic_ai_not_installed',)) == []
     with pytest.raises(ModuleNotFoundError, match='pydantic_ai_not_installed'):
-        list(import_package_modules(('pydantic_ai_not_installed',)))
+        import_package_modules(('pydantic_ai_not_installed',))

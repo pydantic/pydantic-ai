@@ -22,7 +22,7 @@ from __future__ import annotations
 import importlib
 import pkgutil
 import warnings
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from types import ModuleType
@@ -277,12 +277,13 @@ def caused_by_missing_dependency(exc: BaseException) -> bool:
 
 def import_package_modules(
     packages: Sequence[str], *, optional: Sequence[str] = ()
-) -> Iterator[tuple[str, ModuleType | None]]:
-    """Import every module under `packages` and `optional`, yielding each name with its module.
+) -> list[tuple[str, ModuleType | None]]:
+    """Import every module under `packages` and `optional`, returning each name with its module.
 
-    A module whose optional dependency group is not installed yields `None` in place of the module, and
+    A module whose optional dependency group is not installed has `None` in place of the module, and
     a package in `optional` that is not installed at all is left out. Any other import error is raised.
     """
+    imported: list[tuple[str, ModuleType | None]] = []
     with warnings.catch_warnings():
         warnings.simplefilter('ignore')
         for package_name in (*packages, *optional):
@@ -303,9 +304,10 @@ def import_package_modules(
                         # That is not hypothetical: it is how `AWSLambdaDurability` reached this branch
                         # with no policy entry while the exhaustiveness check was green locally.
                         raise
-                    yield module_info.name, None
+                    imported.append((module_info.name, None))
                 else:
-                    yield module_info.name, module
+                    imported.append((module_info.name, module))
+    return imported
 
 
 def shipped_capability_types(packages: Sequence[str]) -> tuple[dict[str, type[AbstractCapability[None]]], list[str]]:
