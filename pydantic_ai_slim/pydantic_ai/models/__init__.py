@@ -2301,7 +2301,6 @@ class Model(AbstractModel, Generic[InterfaceClient]):
                 which differs only for a corpus mixing capability-gated and standalone deferred tools.
                 Framework callers pass it.
         """
-        messages = _summaries_as_data(messages, render=not self._renders_compaction_summary)
         authored_history = messages
         inline_system = self.profile.get('supports_inline_system_prompts', False)
         if _has_instruction_state(messages):
@@ -2316,6 +2315,8 @@ class Model(AbstractModel, Generic[InterfaceClient]):
                 prefix=model_request_parameters.instruction_parts if model_request_parameters is not None else None,
             )
         messages = _drop_capability_load_deltas(messages)
+        # After the instruction state is projected, which reads a compaction part as the end of the window before it.
+        messages = _summaries_as_data(messages, render=not self._renders_compaction_summary)
 
         messages = _render_system_prompt_contexts(
             messages,

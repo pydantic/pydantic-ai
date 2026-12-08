@@ -1034,3 +1034,29 @@ def test_other_parts_come_through_unchanged():
     tool_return = ToolReturnPart('search', 'found it', tool_call_id='call_1')
 
     assert sendable_request_parts([prompt, tool_return]) == [prompt, tool_return]
+
+
+async def test_an_instruction_before_a_stored_summary_is_not_replayed_after_it():
+    """The summary ends the instruction window before it, so a delta recorded then isn't sent as a current policy."""
+    from pydantic_ai.messages import CapabilityInstructionSource, InstructionDeltaPart, InstructionId
+
+    model = _EchoModel()
+    history: list[ModelMessage] = [
+        ModelRequest(
+            parts=[
+                UserPromptPart('Earlier.'),
+                InstructionDeltaPart(
+                    id=InstructionId(CapabilityInstructionSource('policy')),
+                    content='Expired policy.',
+                    authority='operator',
+                ),
+            ]
+        ),
+        ModelResponse(parts=[TextPart('Noted.')]),
+        ModelRequest(parts=[CompactionPart(content=SUMMARY)]),
+        ModelResponse(parts=[TextPart('Ok.')]),
+    ]
+
+    await Agent(model).run('When do I leave?', message_history=history)
+
+    assert 'Expired policy.' not in ''.join(model.seen)
