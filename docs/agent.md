@@ -2271,7 +2271,7 @@ This visibility is invaluable for:
 
 For systematic evaluation of agent behavior beyond runtime debugging, [Pydantic Evals](evals.md) provides a code-first framework for testing AI systems:
 
-```python {test="skip" lint="skip" format="skip"}
+```python {test="skip - fragment: my_agent_function is your own task function" lint="skip" format="skip"}
 from pydantic_evals import Case, Dataset
 
 dataset = Dataset(
@@ -2522,7 +2522,7 @@ capabilities:
       effort: high
 ```
 
-```python {test="skip" lint="skip"}
+```python {test="skip - loads agent.yaml from disk" lint="skip"}
 from pydantic_ai import Agent
 
 agent = Agent.from_file('agent.yaml')
