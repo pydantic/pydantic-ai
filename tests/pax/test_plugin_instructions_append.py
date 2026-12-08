@@ -173,20 +173,19 @@ async def test_a_capability_built_from_settings_appends_its_instructions(tmp_pat
     await session.loader.close('exit')
 
 
-async def test_a_plugin_id_with_a_colon_forms_a_valid_group_id(tmp_path: Path) -> None:
+@pytest.mark.parametrize(('name', 'group'), [('acme:greeter', 'acme%3Agreeter'), ('acme%greeter', 'acme%25greeter')])
+async def test_a_plugin_id_is_escaped_into_a_valid_group_id(tmp_path: Path, name: str, group: str) -> None:
     model, [session] = live(tmp_path)
     await session.loader.load_all()
     await session.prompt('Hi')
     session.store.save_plugin(
-        PluginSettings(
-            id='acme:greeter', factory='pydantic_ai.capabilities:Capability', settings={'instructions': 'Greet.'}
-        )
+        PluginSettings(id=name, factory='pydantic_ai.capabilities:Capability', settings={'instructions': 'Greet.'})
     )
-    await session.loader.enable('acme:greeter')
+    await session.loader.enable(name)
     await session.prompt('Again')
     assert len(set(model.instructions)) == 1
     assert model.appended(1)[1:] == [
-        '<system><pyai:context id="capability:plugin_acme%3Agreeter">\nGreet.\n</pyai:context></system>'
+        f'<system><pyai:context id="capability:plugin_{group}">\nGreet.\n</pyai:context></system>'
     ]
     await session.loader.close('exit')
 
@@ -290,10 +289,16 @@ async def test_moving_to_another_directory_keeps_a_plugin_deferred(tmp_path: Pat
     await session.prompt('Hi')
     write(session, greeter())
     await session.loader.enable('greeter')
+    session.store.save_plugin(
+        PluginSettings(id='other', factory='pydantic_ai.capabilities:Capability', settings={'instructions': 'Other.'})
+    )
     await session.loader.restart(project=[])
     await session.prompt('Moved')
     assert len(set(model.instructions)) == 1
-    assert model.appended(1) == [catalog(), loaded()]
+    assert model.appended(1)[1:] == [
+        loaded(),
+        '<system><pyai:context id="capability:plugin_other">\nOther.\n</pyai:context></system>',
+    ]
     await session.loader.close('exit')
 
 
@@ -459,17 +464,20 @@ async def test_a_capability_deferred_itself_stays_out_of_the_group(tmp_path: Pat
 
 @pytest.mark.parametrize('method', _HOOKS)
 def test_a_capability_with_a_hook_is_not_grouped(method: str) -> None:
+    """A unit test: no conversation can exercise every hook a capability might override."""
     sets_up = type('SetsUp', (AbstractCapability,), {method: None})
     assert not _groupable(sets_up())
     assert not _groupable(WrapperCapability(sets_up()))
 
 
 def test_every_hook_or_a_lowered_authority_keeps_a_capability_out_of_a_group() -> None:
+    """A unit test: it pins hooks a future change could drop from the derived list."""
     assert {'process_history', 'compact_history', 'before_tool_execute', 'for_run'} <= set(_HOOKS)
     assert not _groupable(type('Untrusted', (AbstractCapability,), {'authority': 'none'})())
 
 
 def test_a_capability_deferring_one_or_giving_tools_is_not_grouped() -> None:
+    """A unit test: each shape the grouping rejects would otherwise need a plugin and a conversation of its own."""
     assert _groupable(WrapperCapability(Capability[None](instructions='Grouped.')))
     assert not _groupable(Capability[None](instructions='Prefixed.').prefix_tools('x'))
     assert not _groupable(Capability[None](instructions='Tooled.', tools=[Tool(lambda: '', name='t')]))

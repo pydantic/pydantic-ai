@@ -995,7 +995,8 @@ class SessionPlugins(Generic[DepsT]):
         self._project = canonical_plugin_declarations(project)
         self._carried.update(carried)
         try:
-            await self.load_all()
+            # Not `load_all()`: a plugin only the new directory declares joins a conversation that may have begun.
+            await self._load_all(fresh=False)
         finally:
             for name in carried:
                 self._carried.pop(name, None)
