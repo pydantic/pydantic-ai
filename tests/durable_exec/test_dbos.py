@@ -4022,12 +4022,24 @@ async def test_dbos_child_workflow_tool_enqueue_with_non_user_content_reaches_th
     plain = build('dbos_raw_content_enqueue_plain')
     agent = build('dbos_raw_content_enqueue', DBOSDurability())
 
-    @DBOS.workflow()
-    async def run_workflow() -> list[str]:
-        return _user_prompts((await agent.run('run')).all_messages())
+    def seen(messages: list[ModelMessage]) -> tuple[list[str], list[Any]]:
+        attachments = [
+            attachment
+            for message in messages
+            if isinstance(message, ModelRequest)
+            for part in message.parts
+            if isinstance(part, ToolReturnPart)
+            for attachment in part.attachments
+        ]
+        return _user_prompts(messages), attachments
 
-    expected = ['run', 'later', 'repaired']
-    assert _user_prompts((await plain.run('run')).all_messages()) == expected
+    @DBOS.workflow()
+    async def run_workflow() -> tuple[list[str], list[Any]]:
+        return seen((await agent.run('run')).all_messages())
+
+    # The repaired content goes with the tool result it belongs to; the enqueued prompt follows it.
+    expected = (['run', 'later'], ['repaired'])
+    assert seen((await plain.run('run')).all_messages()) == expected
     assert await run_workflow() == expected
 
 
