@@ -2836,6 +2836,7 @@ You can also redeclare the plugin with your own settings;
 | `summarization_model` | unset | a cheaper model to write the summary; unset uses the one in use |
 | `background_compaction` | `false` | experimental: write the summary in the background before it is due ([below](#background-compaction-experimental)) |
 | `background_start` | `0.85` | experimental: with `background_compaction`, the fraction of the trigger (`threshold`, or `threshold_tokens` when set) at which the background summary starts |
+| `search_history` | `false` | give the model a tool that searches what compaction dropped from this conversation ([below](#searching-what-compaction-dropped)) |
 
 The status row shows compact used/max context tokens, such as `128k/1m`.
 The maximum comes from the request's model or the `context_window` override.
@@ -2853,6 +2854,36 @@ than 50,000 tokens, redeclare the plugin with a smaller `protected_tokens` value
 `/compact` does not override that protection. Run `/compact` to retry the chain,
 or `/new` to clear the history. The figure and colour
 refresh with the next request; `/compact` alone does not change them.
+
+#### Searching what compaction dropped
+
+Compaction replaces older messages with a summary, or drops them, so an exact detail such as a file
+path, a value, or a decision can leave the conversation. Saved sessions still hold the originals:
+each turn's steps are recorded before the next compaction.
+
+In Pax's default setup, the built-in `coder` plugin's `session_recall` (on by default) already
+searches both the current conversation's saved steps and earlier sessions in the same repository.
+When `coder` or its `session_recall` is off — for example, when you want current-conversation-only
+search without cross-session recall — setting `search_history` to `true` (in
+`/plugins configure compaction`) gives the model harness
+[`ConversationSearch`](../../../docs/harness/conversation-search.md)'s `search_conversation_history`
+tool and its instruction line over this conversation's records only. While `coder`'s `session_recall`,
+another plugin, or a supplied agent already binds `ConversationSearch`, `compaction` yields to it and
+`search_history` has no effect.
+
+When `compaction`'s search is active, it covers the current conversation only: turns saved under its
+session ID, including ones from before a `/resume` and ones a `/rewind` undid, and never reaches
+another session. A fork is a session of its own, so it searches what it inherited and what it adds,
+not what its parent compacted before the fork. Without saved sessions there is nothing to search, and
+the tool is not added. The records come from the built-in
+[`persistence`](#storage-and-recovery-limits) plugin, so with it disabled the search finds only turns recorded
+before.
+
+When active, the tool and its instruction line are part of every request, whether or not the
+conversation has compacted yet, so turning `search_history` on or off changes the requests that
+follow (while `coder`'s `session_recall` is on, toggling `search_history` leaves requests unchanged).
+It is off by default. A turn that runs more than eight steps keeps only its latest eight checkpoints,
+so what that turn said in earlier steps and then compacted within the same turn may not be found.
 
 #### Background compaction (experimental)
 

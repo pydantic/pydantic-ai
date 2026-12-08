@@ -1612,16 +1612,21 @@ the summariser's prompt. Only `ModelAPIError`, `FallbackExceptionGroup`, and
 propagate. With the experimental `background_compaction` on, the chain also gets harness's
 `background_start`: it writes the summary in the background ahead of the threshold and swaps it in
 when compaction is due; `/compact` without a focus uses a held summary, with a focus drops it, and
-unloading the plugin cancels one still running. `/plugins disable compaction` turns automatic compaction,
-`/compact`, and its context warning off. Its settings menu edits both triggers as one **Compact at** row (`70%` or `150k`), whose
+unloading the plugin cancels one still running. With `search_history` on and saved sessions, it also binds harness
+`ConversationSearch(SnapshotHistorySource(<session step store>), scope='conversation')`, so the model
+can search what compaction dropped from the current conversation only; while `coder`'s `session_recall`
+(on by default), another plugin, or a supplied agent already binds `ConversationSearch`, `compaction`
+yields to it via `plugins/compatibility.py` (`YIELDS`), so this setting only takes effect when none of
+those provides it. `/plugins disable compaction` turns automatic compaction, `/compact`, and its context
+warning off. Its settings menu edits both triggers as one **Compact at** row (`70%` or `150k`), whose
 choices are shares of the window labelled with their tokens; bare `/auto-compact` opens that menu in the
 terminal through `host.plugins.edit_settings`, and `/auto-compact 150k` saves `threshold_tokens` and
-`/auto-compact 70%` saves `threshold` and clears `threshold_tokens`, through `host.plugins.save_settings`, so the
-plugin reloads for the next turn. `/plugins configure compaction` edits its
-settings (`threshold` and `threshold_tokens` as **Compact at**, `strategy`, `protected_tokens`, `context_window`,
-`summarization_model`, and the experimental `background_compaction` and `background_start`; see the
-[reference](docs/reference.md#compacting-the-conversation)) and reloads it for the next turn. A
-declaration under the same name changes them too:
+`/auto-compact 70%` saves `threshold` and clears `threshold_tokens`, through `host.plugins.save_settings`,
+so the plugin reloads for the next turn. `/plugins configure compaction` edits its settings (`threshold`
+and `threshold_tokens` as **Compact at**, `strategy`, `protected_tokens`, `context_window`,
+`summarization_model`, `search_history`, and the experimental `background_compaction` and
+`background_start`; see the [reference](docs/reference.md#compacting-the-conversation)) and reloads it
+for the next turn. A declaration under the same name changes them too:
 
 ```text
 /plugins add compaction pydantic_ai_pax.builtin_plugins.compaction '{"threshold": 0.7, "context_window": 200000}'

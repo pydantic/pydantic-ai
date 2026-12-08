@@ -94,7 +94,7 @@ from pydantic_ai_pax.plugins import (
     TurnStart,
     bare_screen,
 )
-from pydantic_ai_pax.plugins.compatibility import agent_included
+from pydantic_ai_pax.plugins.compatibility import agent_included, agent_yielded
 from pydantic_ai_pax.plugins.loader import PluginError, SessionPlugins
 from pydantic_ai_pax.plugins.menus import SettingsMenu
 from pydantic_ai_pax.plugins.process_plugins import LiveRuntime, handling
@@ -652,6 +652,7 @@ def create_shell(
         status=status,
         enabled=load_plugins,
         agent_includes=agent_included(agent_capabilities(agent) or ()),
+        agent_yields=agent_yielded(agent_capabilities(agent) or ()),
         submit_prompt=lambda text: shell.submit_prompt(text),
         send_input=lambda text, images: shell.send_input(text, images=images),
         wake=None if headless else (lambda: shell.wake()),
