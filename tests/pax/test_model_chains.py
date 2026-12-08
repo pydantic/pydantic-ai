@@ -14,6 +14,7 @@ from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.ui.menus import chain_menu
 from pydantic_ai_pax.ui.menus.chain_menu import chain_details
 from pydantic_ai_pax.ui.menus.field_menu import TERMINAL, Runners
+from pydantic_ai_pax.ui.menus.model_menu import configurable_models
 from pydantic_ai_pax.ui.menus.model_picker import (
     DeleteModel,
     EditChain,
@@ -155,9 +156,14 @@ async def test_model_chains_opens_the_picker_on_its_chains(tmp_path: Path) -> No
 
     runners = Runners(run_list=run_list, run_choice=TERMINAL.run_choice, run_text=TERMINAL.run_text)
     assert await model_command(context, ['chains'], console=QUIET, runners=runners) == 'No changes.'
+    # A chain the settings set alone is listed, and configured, like a saved one.
+    context.settings = Settings.model_validate({'chains': {'team': ['openai:gpt-5', 'openai@work:gpt-5']}})
+    assert await model_command(context, ['chains'], console=QUIET, runners=runners) == 'No changes.'
+    assert 'chain:team' in configurable_models(context)
+    context.settings = Settings()
     context.store.save_chain(name='best', models=['openai:gpt-5', 'openai@work:gpt-5'])
     assert await model_command(context, ['chains'], console=QUIET, runners=runners) == 'No changes.'
-    assert highlighted == [ModelPickerAction.NEW_CHAIN, 'chain:best']
+    assert highlighted == [ModelPickerAction.NEW_CHAIN, 'chain:team', 'chain:best']
     with pytest.raises(ValueError, match=r'^Usage: /model chains\. Create, edit, rename, and delete'):
         await model_command(context, ['chains', 'best'], console=QUIET)
 

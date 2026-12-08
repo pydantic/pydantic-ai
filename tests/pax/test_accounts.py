@@ -787,8 +787,11 @@ def test_account_settings_sit_beneath_each_models_own(tmp_path: Path) -> None:
     assert codex is not None and codex.get('openai_service_tier') != 'ultrafast'
 
 
-async def test_a_listed_keyed_default_account_uses_the_environment(tmp_path: Path) -> None:
+async def test_a_listed_keyed_default_account_uses_the_environment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     store = store_at(tmp_path)
+    monkeypatch.setenv('OPENAI_API_KEY', 'sk-test')
     save_codex_credentials(account='openai@team', value='{}')
     settings = Settings.model_validate(
         {'accounts': [{'account': 'openai', 'settings': {'max_tokens': 32000}}, {'account': 'openai@team'}]}
@@ -807,6 +810,12 @@ async def test_a_listed_keyed_default_account_uses_the_environment(tmp_path: Pat
         settings=lambda: settings.model_copy(update={'pool_accounts': True}),
     )
     assert await resolver.expand('openai:gpt-5') == ['openai@default:gpt-5', 'openai@team:gpt-5']
+    # Without the key in the environment, the default account is signed out and the pool skips it.
+    monkeypatch.delenv('OPENAI_API_KEY')
+    assert [item.signed_in for item in accounts(store, settings.accounts)] == [False, True]
+    assert await resolver.expand('openai:gpt-5') == ['openai@team:gpt-5']
+    unknown = Settings.model_validate({'accounts': [{'account': 'not-a-provider'}]}).accounts
+    assert not accounts(store, unknown)[0].signed_in
     # A login alias names the account it signs in to, so it is never a second one.
     alias = Settings.model_validate({'accounts': [{'account': 'codex@work'}]}).accounts
     assert alias[0].account == 'openai-codex@work'

@@ -288,7 +288,7 @@ def _chains_focus(context: CommandContext, rest: list[str]) -> object:
     """`/model chains` opens the picker on its fallback chains: the first one, or the row that creates one."""
     if rest:
         raise ValueError('Usage: /model chains. Create, edit, rename, and delete fallback chains in its picker.')
-    chains = [name for name in context.store.models() if chain_name(name) is not None]
+    chains = [name for name in context.models() if chain_name(name) is not None]
     return chains[0] if chains else ModelPickerAction.NEW_CHAIN
 
 

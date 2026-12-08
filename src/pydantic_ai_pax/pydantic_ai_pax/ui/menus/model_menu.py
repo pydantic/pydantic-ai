@@ -535,7 +535,7 @@ def model_settings_menu(store: SettingsStore, model: str, *, settings_as: str | 
 
 def configurable_models(context: CommandContext) -> list[str]:
     """The saved models, and the decision model, which is never a chat model and so is configured without being added."""
-    names = context.store.models()
+    names = context.models()
     decision = context.settings.decision_model
     return names if decision is None or decision in names else [*names, decision]
 

@@ -96,14 +96,20 @@ def _signed_in(row: StoredAccount) -> bool:
 
 
 def _environment(row: StoredAccount) -> bool:
-    """Whether `row` is a core provider's default account, which reads its key from the environment."""
+    """Whether `row` is a core provider's default account and the environment holds what core builds it with."""
+    from pydantic_ai.exceptions import UserError
+    from pydantic_ai.providers import infer_provider
     from pydantic_ai_pax.models.model_catalog import runnable_providers
 
-    return (
-        row.profile is None
-        and row.provider not in (*SUBSCRIPTIONS, *CONNECTIONS)
-        and row.provider in runnable_providers()
-    )
+    if row.profile is not None or row.provider in (*SUBSCRIPTIONS, *CONNECTIONS):
+        return False
+    if row.provider not in runnable_providers():
+        return False
+    try:
+        infer_provider(row.provider)
+    except (UserError, ImportError, ValueError):
+        return False
+    return True
 
 
 def _found() -> list[tuple[str, str | None]]:
