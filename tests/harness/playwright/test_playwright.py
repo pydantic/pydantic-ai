@@ -6002,6 +6002,16 @@ class TestBrowserWideRequestCheck:
 
         assert [e.message for e in session.events if e.kind == 'request_blocked'] == [message]
 
+    async def test_a_rule_for_fetch_applies_to_a_paused_xhr(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        async def refusing(session: PlaywrightBrowserSession, request: EgressRequest) -> str | None:
+            return 'no fetch' if request.resource_type == 'fetch' else None
+
+        async with _cdp_browser(monkeypatch) as (_, browser):
+            monkeypatch.setattr(PlaywrightBrowserSession, 'decide', refusing)
+            await browser.cdp.emit('Fetch.requestPaused', _paused('https://example.com/', resource_type='XHR'))
+
+            assert browser.cdp.sent[-1][0] == 'Fetch.failRequest'
+
     async def test_another_contexts_response_is_passed_on(self, monkeypatch: pytest.MonkeyPatch) -> None:
         async with _cdp_browser(monkeypatch, cdp_url='http://cdp.example') as (_, browser):
             response = {'responseStatusCode': 200, 'responseHeaders': [{'name': 'Speculation-Rules', 'value': '"/r"'}]}

@@ -1614,7 +1614,7 @@ class PlaywrightBrowserSession:
             if self._owns_request(frame_id, target):
                 top_level = is_document and target is not None and target.get('type') == 'page'
                 kind = request_kind(resource_type, is_navigation=is_document, top_level=top_level)
-                reason = await self.decide(
+                reason = await self._decide_paused(
                     EgressRequest(url=url, kind=kind, resource_type=resource_type, method=method, top_level=top_level)
                 )
         if reason is None:
@@ -1623,6 +1623,14 @@ class PlaywrightBrowserSession:
         self._record_refusal(str(event['frameId']), url, reason)
         # `Failed` reads as `_ABORTED_FAILURE`, so the refusal is not recorded a second time.
         await cdp.send('Fetch.failRequest', {'requestId': request_id, 'errorReason': 'Failed'})
+
+    async def _decide_paused(self, request: EgressRequest) -> str | None:
+        """Why the policy refuses a paused request, or `None` to allow it."""
+        reason = await self.decide(request)
+        if reason is None and request.resource_type == 'xhr':
+            # Chromium reports both as XHR, so the policy is asked about each.
+            return await self.decide(replace(request, resource_type='fetch'))
+        return reason
 
     def _record_refusal(self, frame_id: str, url: str, reason: str) -> None:
         """Record a refused paused request, with less detail in the default context."""

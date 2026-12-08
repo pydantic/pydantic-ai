@@ -380,6 +380,21 @@ async def test_the_first_page_applies_policy_to_each_url(
     assert server.requests == ['GET /forward']
 
 
+class _NoFetch(EgressPolicy):
+    def refuse(self, request: EgressRequest) -> str | None:
+        return 'no fetch' if request.url.endswith('/refused') and request.resource_type == 'fetch' else None
+
+
+async def test_a_rule_for_fetch_applies_to_each_url(server: _Server, monkeypatch: pytest.MonkeyPatch) -> None:
+    origin, forward = _urls(server, 307)
+    async with _browser(_NoFetch(block_private_addresses=False), monkeypatch) as toolset:
+        await toolset.navigate(origin)
+        await toolset.execute_js(f'fetch({json.dumps(forward)}).then(() => "sent").catch(() => "failed")')
+
+    assert 'GET /forward' in server.requests
+    assert 'GET /refused' not in server.requests
+
+
 @pytest.mark.parametrize('cdp_context', ['new', 'default'])
 async def test_a_frame_inside_an_embedded_frame_is_checked(cdp_context: CdpContextMode, server: _Server) -> None:
     inner = "<body><script>fetch('/forward?status=307')</script>"
