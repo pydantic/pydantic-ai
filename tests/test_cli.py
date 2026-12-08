@@ -2011,24 +2011,33 @@ def test_auto_suggest_falls_back_to_history_for_a_non_command():
     assert CustomAutoSuggest(['/exit']).get_suggestion(Buffer(), Document('hello')) is None
 
 
-@pytest.mark.parametrize('model', [None, TestModel(custom_output_text='override')])
-async def test_agent_to_cli_opens_pax(monkeypatch: pytest.MonkeyPatch, model: TestModel | None):
-    outputs: list[str] = []
-
-    async def chat(agent: Agent[None, str], **kwargs: Any) -> None:
-        assert kwargs == {'deps': None, 'usage_limits': UsageLimits(request_limit=3), 'load_plugins': False}
-        outputs.append((await agent.run('hi')).output)
-
-    monkeypatch.setitem(sys.modules, 'pydantic_ai_pax', types.SimpleNamespace(chat=chat))
-    agent = Agent(TestModel(custom_output_text='own'))
-    await agent.to_cli(model=model, model_settings={'temperature': 0}, usage_limits=UsageLimits(request_limit=3))
-    assert outputs == ['own' if model is None else 'override']
-
-
-async def test_agent_to_cli_with_message_history_keeps_clai(mocker: MockerFixture, monkeypatch: pytest.MonkeyPatch):
+async def test_agent_to_cli_opens_pax(mocker: MockerFixture, monkeypatch: pytest.MonkeyPatch):
+    agent = Agent(TestModel())
     pax_chat = mocker.AsyncMock()
     monkeypatch.setitem(sys.modules, 'pydantic_ai_pax', types.SimpleNamespace(chat=pax_chat))
+    await agent.to_cli(usage_limits=UsageLimits(request_limit=3))
+    pax_chat.assert_awaited_once_with(agent, deps=None, usage_limits=UsageLimits(request_limit=3), load_plugins=False)
+
+
+def _pax_unused(name: str) -> Any:
+    raise AssertionError(f'Pax was imported: {name}')
+
+
+@pytest.mark.parametrize(
+    'kwargs',
+    [
+        {'message_history': []},
+        {'model': 'test'},
+        {'model_settings': {'temperature': 0}},
+        {'prog_name': 'assistant'},
+    ],
+)
+async def test_agent_to_cli_keeps_clai(mocker: MockerFixture, monkeypatch: pytest.MonkeyPatch, kwargs: dict[str, Any]):
+    """Arguments Pax has no equivalent for keep the `clai` chat, without importing Pax."""
+    pax = types.ModuleType('pydantic_ai_pax')
+    pax.__getattr__ = _pax_unused
+    monkeypatch.setitem(sys.modules, 'pydantic_ai_pax', pax)
     mock_run_chat = mocker.patch('pydantic_ai._cli.run_chat')
-    await Agent(TestModel()).to_cli(message_history=[])
+    await Agent(TestModel()).to_cli(**kwargs)
     mock_run_chat.assert_awaited_once()
-    pax_chat.assert_not_awaited()
+    assert kwargs.items() <= mock_run_chat.call_args.kwargs.items()

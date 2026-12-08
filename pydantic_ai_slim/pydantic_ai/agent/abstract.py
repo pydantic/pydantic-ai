@@ -2506,8 +2506,10 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
     ) -> None:
         """Run the agent in a CLI chat interface.
 
-        With [Pax](../harness/pax.md) installed (`pydantic-ai-pax`), this opens Pax's terminal on the agent, unless
-        `message_history` is given; otherwise it opens the deprecated `clai` chat.
+        With [Pax](../harness/pax.md) installed (`pydantic-ai-pax`), this opens Pax's terminal on the agent, with no Pax
+        plugins, and the session follows Pax's own behaviour: its workspace trust prompt, saved sessions, `!` shell
+        lines and session naming. `prog_name`, `message_history`, `model_settings` and `model` have no Pax
+        equivalent: passing any of them, or not having Pax, opens the deprecated `clai` chat instead.
 
         Args:
             deps: The dependencies to pass to the agent.
@@ -2527,17 +2529,13 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
             await agent.to_cli()
         ```
         """
-        try:
-            from pydantic_ai_pax import chat
-        except ImportError:
-            chat = None
-        if chat is not None and message_history is None:
-            with self.override(
-                model=_utils.UNSET if model is None else model,
-                model_settings=_utils.UNSET if model_settings is None else model_settings,
-            ):
-                await chat(self, deps=deps, usage_limits=usage_limits, load_plugins=False)
-            return
+        if prog_name == 'pydantic-ai' and message_history is None and model_settings is None and model is None:
+            try:
+                from pydantic_ai_pax import chat
+            except ImportError:
+                pass
+            else:
+                return await chat(self, deps=deps, usage_limits=usage_limits, load_plugins=False)
 
         from rich.console import Console
 
@@ -2566,6 +2564,8 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
         model: models.Model | models.KnownModelName | str | None = None,
     ) -> None:
         """Run the agent in a CLI chat interface with the non-async interface.
+
+        Opens Pax or `clai` as [`to_cli`][pydantic_ai.agent.AbstractAgent.to_cli] does.
 
         Args:
             deps: The dependencies to pass to the agent.
