@@ -682,6 +682,6 @@ async def test_each_nested_request_on_the_suite_model_is_counted_under_its_own_k
 
     run = EngineRun('', ANSWER)
     engine = _Engine([run, run], executes=True)
-    script = _Works(act=ask)
+    script = _works(ask)
     pinned = {'expected_requests': expected_requests}
     assert await _breaks(engine, {}, {}, {}, directory=tmp_path, script=script, overrides=pinned) == []
