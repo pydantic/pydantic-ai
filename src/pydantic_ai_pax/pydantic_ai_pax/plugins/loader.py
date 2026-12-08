@@ -183,8 +183,21 @@ class PluginLoads(AbstractCapability[DepsT]):
             ctx.load_capability(group)
 
 
-# What a deferred group's members can't do: core sets these up before the group loads, or never for a member.
-_RUN_SETUP = ('get_workspace', 'get_model', 'get_wrapper_model', 'resolve_model_id', 'wrap_run', 'before_run')
+# Hooks core runs before a group loaded in `before_run` is active, or never for a group member.
+_RUN_SETUP = (
+    'get_workspace',
+    'get_model',
+    'get_wrapper_model',
+    'resolve_model_id',
+    'wrap_run',
+    'before_run',
+    'before_node_run',
+    'after_node_run',
+    'wrap_node_run',
+    'on_node_run_error',
+    'before_model_request',
+    'wrap_model_request',
+)
 _PASS_THROUGH = {
     getattr(base, method)
     for base in (AbstractCapability, WrapperCapability, CombinedCapability)

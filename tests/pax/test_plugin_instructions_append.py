@@ -2,9 +2,12 @@
 
 The agent has a deferred capability from the start, as the stock agent's docs are, so the repo's prefix guard (it
 renders each test conversation as an Anthropic request and fails one whose cached prefix moves) checks every test.
+`FunctionModel`'s profile takes no inline system prompts, so each appended change is the `<system>` user part such a
+model gets.
 """
 
 import io
+import sys
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -210,6 +213,37 @@ async def test_a_plugin_id_with_a_colon_forms_a_valid_group_id(tmp_path: Path) -
     assert model.appended(1)[1:] == [
         '<system><pyai:context id="capability:plugin_acme.greeter">\nGreet.\n</pyai:context></system>'
     ]
+    await session.loader.close('exit')
+
+
+IDENTIFIED = """
+from pydantic_ai.capabilities import Capability
+from pydantic_ai_pax.plugins import NoSettings, Plugin
+
+SEEN = []
+
+
+def greet(ctx):
+    SEEN.append(ctx.capabilities.get('greeting'))
+    return 'Use greet to greet.'
+
+
+class Greeter(Plugin[NoSettings, None]):
+    def get_capabilities(self):
+        return (Capability(id='greeting', instructions=greet),)
+"""
+
+
+async def test_a_grouped_capability_is_registered_under_its_own_id(tmp_path: Path) -> None:
+    _, [session] = live(tmp_path)
+    await session.loader.load_all()
+    await session.prompt('Hi')
+    write(session, IDENTIFIED)
+    await session.loader.enable('greeter')
+    await session.prompt('Again')
+    [capability] = session.loader.capabilities()
+    seen = sys.modules[type(session.loader.loaded_plugins()[0]).__module__].SEEN
+    assert seen and all(registered is capability for registered in seen)
     await session.loader.close('exit')
 
 
