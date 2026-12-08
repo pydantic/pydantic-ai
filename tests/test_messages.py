@@ -720,8 +720,8 @@ def test_video_url_invalid():
         VideoUrl('https://example.com/a', media_type='video/x-msvideo').format
 
 
-def test_url_with_query_parameters() -> None:
-    """Test that Url types correctly infer media type from URLs with query parameters"""
+def test_url_with_query_and_path_parameters() -> None:
+    """Url types infer the media type with `?query` strings and `;` path parameters stripped."""
     video_url = VideoUrl('https://example.com/video.mp4?query=param')
     assert video_url.media_type == 'video/mp4'
     assert video_url.format == 'mp4'
