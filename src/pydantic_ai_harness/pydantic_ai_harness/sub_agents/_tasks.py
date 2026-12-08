@@ -1473,7 +1473,11 @@ class DelegationTasks:
         self._cancellers[task_id] = by
 
     def _withhold_cancelled_report(self, record: DelegationTask) -> None:
-        if record.outcome == 'cancelled' and self._cancellers.get(record.id, '') == record.parent_id:
+        if (
+            record.outcome == 'cancelled'
+            and record.id in self._cancellers
+            and self._cancellers[record.id] == record.parent_id
+        ):
             record.delivered = True
 
     def stop_requested(self, task_id: str) -> bool:
