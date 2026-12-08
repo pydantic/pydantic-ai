@@ -25,6 +25,7 @@ from pydantic_ai.tools import (
     matches_tool_selector,
 )
 from pydantic_ai_harness._durable import in_durable_context
+from pydantic_ai_harness._ipython_code_mode_kinds import IPYTHON_RUN_CODE_KIND
 from pydantic_ai_harness._shell_command import shell_command, shell_command_arg
 from pydantic_ai_harness.file_system._tool_kinds import WRITE_TOOL_KINDS
 from pydantic_ai_harness.permissions._rules import PermissionRule, PermissionRuleSpec, PermissionVerdict, decide
@@ -34,7 +35,7 @@ PermissionMode = Literal['full', 'auto', 'read-only']
 
 - `'full'`: every call runs without asking.
 - `'auto'`: file writes and commands run, except commands matching `Permissions.ask_commands`.
-- `'read-only'`: every file write and every command asks first.
+- `'read-only'`: every file write and every command, including an `IPythonCodeMode` cell, asks first.
 """
 
 PermissionAction = Literal['command', 'write']
@@ -326,6 +327,8 @@ class Permissions(AbstractCapability[AgentDepsT]):
             if mode == 'read-only' and not allowed and isinstance(path, str):
                 return _Asked(action='write', subject=path, reason='Read-only mode asks before every file write.')
             return None
+        if tool_def.tool_kind == IPYTHON_RUN_CODE_KIND.id:
+            return _code_asks(mode, args, allowed=allowed)
         if command is None:
             return None
         if mode == 'read-only' and not allowed:
@@ -338,6 +341,18 @@ class Permissions(AbstractCapability[AgentDepsT]):
                 reason=f'{label} mode asks before commands that delete, push, install, or reach the network.',
             )
         return None
+
+
+def _code_asks(mode: PermissionMode, args: dict[str, Any], *, allowed: bool) -> _Asked | None:
+    """What the mode asks about an `IPythonCodeMode` cell: read-only asks, as a cell runs on the host like a command."""
+    if mode != 'read-only' or allowed:
+        return None
+    code = args.get('code')
+    return _Asked(
+        action='command',
+        subject=code if isinstance(code, str) else '',
+        reason='Read-only mode asks before running code.',
+    )
 
 
 def _subject(

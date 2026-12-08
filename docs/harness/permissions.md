@@ -49,6 +49,8 @@ A coding agent's [`FileSystem`](filesystem.md) and [`Shell`](shell.md) tools run
 | `'auto'` | run | run, unless they match `ask_commands` |
 | `'read-only'` | ask | ask |
 
+An [`IPythonCodeMode`](ipython-code-mode.md) cell runs code on the host like a command, so `'read-only'` asks before it too.
+
 A call that asks raises [`ApprovalRequired`][pydantic_ai.exceptions.ApprovalRequired], so it uses the same [deferred approval flow](../deferred-tools.md#human-in-the-loop-tool-approval) as `requires_approval=True`. Without a handler the run ends with the call in its [`DeferredToolRequests`][pydantic_ai.tools.DeferredToolRequests] output. To ask a person inside the run instead, add a [`HandleDeferredToolCalls`](../capabilities/handle-deferred-tool-calls.md) whose handler is `approval_ask` with an approver:
 
 ```python

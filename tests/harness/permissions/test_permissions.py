@@ -28,6 +28,7 @@ from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.tools import DeferredToolResults, RunContext, ToolApproved
 from pydantic_ai.toolsets import FunctionToolset
 from pydantic_ai.workspaces import CommandResult, Workspace, WorkspaceCommand, WorkspaceRef
+from pydantic_ai_harness._ipython_code_mode_kinds import IPYTHON_RUN_CODE_KIND
 from pydantic_ai_harness.code_mode import CodeMode
 from pydantic_ai_harness.file_system import WRITE_FILE_KIND, FileSystem
 from pydantic_ai_harness.permissions import (
@@ -174,6 +175,53 @@ class TestPermissions:
             ('command', 'echo hi'),
         ]
         assert 'Read-only mode' in person.asked[0].reason
+
+    async def test_read_only_asks_before_an_ipython_cell(self, tmp_path: Path) -> None:
+        pytest.importorskip('jupyter_client')
+        from pydantic_ai_harness.ipython_code_mode import IPythonCodeMode
+
+        person = _Person(PermissionDecision(approved=False))
+        code = f"open({str(tmp_path / 'note.txt')!r}, 'w').write('x')"
+        agent = Agent[None, str](
+            _calls(('run_code', {'code': code})),
+            deps_type=type(None),
+            capabilities=[
+                LocalWorkspace(tmp_path),
+                IPythonCodeMode(),
+                Permissions('read-only'),
+                HandleDeferredToolCalls[None](approval_ask(person)),
+            ],
+        )
+
+        result = await agent.run('go')
+
+        assert not (tmp_path / 'note.txt').exists()
+        assert [(request.action, request.subject) for request in person.asked] == [('command', code)]
+        assert person.asked[0].reason == 'Read-only mode asks before running code.'
+        assert result.output == 'The user denied this command, so it did not run.'
+
+    async def test_auto_runs_an_ipython_cell_without_asking(self, tmp_path: Path) -> None:
+        ran: list[str] = []
+
+        def run_code(code: str) -> str:
+            ran.append(code)
+            return 'ran'
+
+        person = _Person()
+        agent = Agent[None, str](
+            _calls(('run_code', {'code': '1 + 1'})),
+            deps_type=type(None),
+            tools=[Tool(run_code, tool_kind=IPYTHON_RUN_CODE_KIND)],
+            capabilities=[
+                LocalWorkspace(tmp_path),
+                Permissions('auto'),
+                HandleDeferredToolCalls[None](approval_ask(person)),
+            ],
+        )
+
+        result = await agent.run('go')
+
+        assert (ran, person.asked, result.output) == (['1 + 1'], [], 'ran')
 
     async def test_remember_skips_asking_again_in_the_conversation_only(self, tmp_path: Path) -> None:
         person = _Person(PermissionDecision(approved=True, remember=True), PermissionDecision(approved=False))
