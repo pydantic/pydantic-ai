@@ -395,7 +395,7 @@ class _UnknownTool(ModelRetry):
     """
 
 
-TOOL_WITHDRAWN_REFUSAL = "Tool {name!r} is no longer available, so it wasn't run."
+_TOOL_WITHDRAWN_REFUSAL = "Tool {name!r} is no longer available, so it wasn't run."
 """What a call to a tool that history records as withdrawn gets back, in place of the tool's result."""
 
 
@@ -966,7 +966,7 @@ class ToolManager(Generic[AgentDepsT]):
         # Checked whether or not the tool is still defined: the model was told it was withdrawn, so a call to it
         # is refused even where a `before_model_request` hook only left it out of the request.
         if name in removed_tool_names(self.ctx.messages):
-            raise _ToolUnavailable(TOOL_WITHDRAWN_REFUSAL.format(name=name), tool)
+            raise _ToolUnavailable(_TOOL_WITHDRAWN_REFUSAL.format(name=name), tool)
         if tool is None:
             # Name only what the model can call this turn, the same `is_tool_available` gate the unavailable-tool
             # check applies, so a name that tool search or `load_capability` has yet to reveal stays out of

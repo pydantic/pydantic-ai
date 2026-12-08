@@ -38,7 +38,7 @@ from pydantic_ai.models import (
 )
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.profiles import ModelProfile, ToolAdditionMode, ToolDeferralMode
-from pydantic_ai.tool_manager import TOOL_WITHDRAWN_REFUSAL
+from pydantic_ai.tool_manager import _TOOL_WITHDRAWN_REFUSAL
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.toolsets import AbstractToolset, FunctionToolset
 from tests.function_model_prefix import TOOLS_CHANGE_MID_RUN
@@ -63,7 +63,7 @@ pytestmark = [
 ]
 
 _NOTE = TOOL_REMOVAL_ANNOUNCEMENT.format(names='`spent`')
-_REFUSAL = TOOL_WITHDRAWN_REFUSAL.format(name='spent')
+_REFUSAL = _TOOL_WITHDRAWN_REFUSAL.format(name='spent')
 _REMOVED = ToolAvailabilityDeltaPart(tools_removed=['spent'])
 
 
@@ -470,7 +470,7 @@ def _unlocking_agent(model: Any, *, defines_extra: bool = True) -> Agent[None, s
 
 _EXTRA_REMOVED = ToolAvailabilityDeltaPart(tools_removed=['extra'])
 _EXTRA_NOTE = TOOL_REMOVAL_ANNOUNCEMENT.format(names='`extra`')
-_EXTRA_REFUSAL = TOOL_WITHDRAWN_REFUSAL.format(name='extra')
+_EXTRA_REFUSAL = _TOOL_WITHDRAWN_REFUSAL.format(name='extra')
 
 
 async def _run_that_reveals_extra() -> list[ModelMessage]:
@@ -558,7 +558,7 @@ async def test_a_later_run_records_the_removal_of_a_base_tool_the_model_used():
 
     removed = ToolAvailabilityDeltaPart(tools_removed=['base'])
     assert _deltas(second.new_messages()) == [removed]
-    assert _returns(second.new_messages(), 'base') == [TOOL_WITHDRAWN_REFUSAL.format(name='base')]
+    assert _returns(second.new_messages(), 'base') == [_TOOL_WITHDRAWN_REFUSAL.format(name='base')]
 
 
 async def test_a_later_run_with_the_same_tools_leaves_history_unchanged():
