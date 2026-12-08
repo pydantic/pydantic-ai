@@ -1405,10 +1405,7 @@ AAAAAAAAAAAAAAAAAAAA
         _write(tmp_path / 'sub' / 'AGENTS.md', 'NESTED BODY' * 10)
         _write(tmp_path / 'sub' / 'one.py', 'one')
 
-        def checked(text: str) -> bool:
-            raise AssertionError('the file was checked')
-
-        monkeypatch.setattr(capability, 'resembles_frame', checked)
+        monkeypatch.setattr(capability, 'resembles_frame', pytest.fail)
         result = await self._read_files(
             tmp_path,
             ['sub/one.py'],
