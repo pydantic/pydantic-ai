@@ -166,7 +166,9 @@ def _sibling_model(messages: list[ModelRequest | ModelResponse], info: AgentInfo
 async def lookup() -> str:
     # Returns only once the workflow's history records `research` as completed, after the first model request: the
     # workflow then sees the background result arrive while this foreground sibling is still running.
-    handle = activity.client().get_workflow_handle(activity.info().workflow_id)
+    workflow_id = activity.info().workflow_id
+    assert workflow_id is not None  # Set for an activity a workflow scheduled.
+    handle = activity.client().get_workflow_handle(workflow_id)
     completed = 0
     with anyio.fail_after(READINESS_WAIT_TIMEOUT):
         async for event in handle.fetch_history_events(wait_new_event=True):

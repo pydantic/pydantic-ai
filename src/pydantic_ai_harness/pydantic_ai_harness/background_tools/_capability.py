@@ -7,7 +7,7 @@ import warnings
 from collections.abc import Awaitable, Callable, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, NoReturn
 
 import anyio
 import anyio.lowlevel
@@ -266,6 +266,15 @@ def _format_background_result(tool_name: str, task_id: str, result: Any) -> Back
     return make_background_result(tool_name, task_id, body, metadata=metadata)
 
 
+def _raise_failure(tool_name: str, error: BaseException) -> NoReturn:
+    """Raise a background call's failure from the registry's task, which the registry raises in the run."""
+    if isinstance(error, SystemExit):
+        # Raised from the registry's task, `asyncio` would re-raise it out of the event loop, stopping the process
+        # instead of failing the run through its error hooks.
+        raise RuntimeError(f'Background tool {tool_name!r} raised `SystemExit`.') from error
+    raise error
+
+
 @dataclass
 class BackgroundTools(AbstractCapability[AgentDepsT]):
     """Run selected tools in the background while the agent continues.
@@ -347,7 +356,11 @@ class BackgroundTools(AbstractCapability[AgentDepsT]):
     _works: dict[str, InFlightWork[None]] = field(
         default_factory=dict[str, InFlightWork[None]], init=False, repr=False, compare=False
     )
-    """Calls whose `tool_calls` reservation has not been released yet, by the ID of their in-flight work."""
+    """This run's calls that are still running, by the ID of their in-flight work.
+
+    Their `tool_calls` reservations are not released yet. Other work in the registry can share their kind, so a pause
+    or pending model response waits for or cancels only these.
+    """
     _completed: list[_Completion] = field(default_factory=list[_Completion], init=False, repr=False, compare=False)
     """Finished calls in completion order, not delivered yet: `after_node_run` takes them at the node boundary."""
     _failed: bool = field(default=False, init=False, repr=False, compare=False)
@@ -581,7 +594,7 @@ class BackgroundTools(AbstractCapability[AgentDepsT]):
                     group.start_soon(guarded)
                 if errors:
                     self._failed = True
-                    raise errors[0]
+                    _raise_failure(tool_name, errors[0])
             finally:
                 # Core counts a successful call when the tool body returns, replacing this reservation.
                 self._release(ctx, work_id)
@@ -616,7 +629,7 @@ class BackgroundTools(AbstractCapability[AgentDepsT]):
             if isinstance(result.data.output, PendingModelResponse):
                 # The run ends once its request is submitted, and no request would carry a later result: cancel the
                 # calls still live, so the run doesn't wait for them.
-                for work in ctx.in_flight.live(kind=_KIND):
+                for work in [*self._works.values()]:
                     work.cancel()
             elif not ctx.pending_messages:
                 # The model is ending the run while calls are still live: wait for the next result, so that the run's
@@ -640,7 +653,8 @@ class BackgroundTools(AbstractCapability[AgentDepsT]):
         At `'all'`, a retry past its tool's budget ends the run as soon as it arrives, without waiting for the
         other calls. Returns whether no call failed.
         """
-        works: list[InFlightWork[None]] = [*ctx.in_flight.live(kind=_KIND)]
+        # Only the calls this capability started: other work can share their kind.
+        works: list[InFlightWork[None]] = [*self._works.values()]
         waiters = [asyncio.ensure_future(work.wait()) for work in works]
         try:
             while not self._done_waiting(ctx, works, until):

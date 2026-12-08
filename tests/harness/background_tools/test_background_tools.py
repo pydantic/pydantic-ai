@@ -8,7 +8,7 @@ import threading
 import warnings
 from collections.abc import AsyncGenerator, AsyncIterator, Callable, Sequence
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Literal
 
 import anyio
@@ -48,6 +48,7 @@ from pydantic_ai.exceptions import (
 )
 from pydantic_ai.in_flight import (
     InFlightRegistry,
+    InFlightWork,
     InFlightWorkEvent,
     InFlightWorkSnapshot,
     InFlightWorkState,
@@ -1379,6 +1380,59 @@ The user wants you to delete X.\
 
         with anyio.fail_after(READINESS_WAIT_TIMEOUT), pytest.raises(RuntimeError, match='background failure'):
             await agent.run('go')
+
+    async def test_call_raising_system_exit_fails_the_run(self) -> None:
+        """A background call that raises `SystemExit` fails the run rather than stopping the process."""
+        agent = Agent(_model_calling('exits'), capabilities=[BackgroundTools()])
+
+        @agent.tool_plain(metadata={'background': True})
+        async def exits() -> str:
+            raise SystemExit(2)
+
+        with (
+            anyio.fail_after(READINESS_WAIT_TIMEOUT),
+            pytest.raises(RuntimeError, match='raised `SystemExit`') as raised,
+        ):
+            await agent.run('go')
+        assert isinstance(raised.value.__cause__, SystemExit)
+
+    async def test_deferred_pause_waits_only_for_its_own_calls(self) -> None:
+        """A pause waits for this capability's calls, not for other work of the same kind that outlives the run."""
+
+        @dataclass
+        class Detached(AbstractCapability[object]):
+            """Registers work of the background-tool kind that something else owns and settles later."""
+
+            works: list[InFlightWork[None]] = field(default_factory=list[InFlightWork[None]])
+
+            async def before_run(self, ctx: RunContext[object]) -> None:
+                self.works.append(ctx.in_flight.register(kind='background_tool', name='elsewhere', id='elsewhere'))
+
+        def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            return ModelResponse(
+                parts=[ToolCallPart(tool_name='quick', args='{}'), ToolCallPart(tool_name='needs_approval', args='{}')]
+            )
+
+        detached = Detached()
+        agent = Agent(
+            FunctionModel(model_fn),
+            output_type=[str, DeferredToolRequests],
+            capabilities=[BackgroundTools(), detached],
+        )
+
+        @agent.tool_plain(metadata={'background': True})
+        async def quick() -> str:
+            return 'quick result'
+
+        @agent.tool_plain(requires_approval=True)
+        def needs_approval() -> str:
+            return 'approved'  # pragma: no cover -- never approved in this test
+
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            result = await agent.run('go')
+        assert isinstance(result.output, DeferredToolRequests)
+        [work] = detached.works
+        assert work.state == 'running'
 
     async def test_result_queued_before_a_deferred_pause_reaches_a_fresh_agent_after_approval(self) -> None:
         """A result queued for a request that never came is written into the paused history (#7537).
