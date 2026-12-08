@@ -200,7 +200,7 @@ def _namespaced_encrypted_value(payload: Mapping[str, object]) -> str:
 
 def tool_kind_encrypted_value(
     tool_kind: ToolPartKind | None,
-    outcome: Literal['success', 'failed', 'denied', 'interrupted', 'retried'] | None = None,
+    outcome: Literal['success', 'failed', 'denied', 'interrupted', 'retried', 'skipped'] | None = None,
     retry: RetryInfo[ToolRetryCause] | None = None,
     attachments: Sequence[ToolResultAttachment] = (),
 ) -> str | None:
@@ -247,13 +247,13 @@ def tool_kind_encrypted_value_kwargs(
     tool_kind: ToolPartKind | None,
     *,
     supported: bool,
-    outcome: Literal['success', 'failed', 'denied', 'interrupted', 'retried'] | None = None,
+    outcome: Literal['success', 'failed', 'denied', 'interrupted', 'retried', 'skipped'] | None = None,
     retry: RetryInfo[ToolRetryCause] | None = None,
     attachments: Sequence[ToolResultAttachment] = (),
 ) -> _EncryptedValueKwargs:
     """`ToolCall`/`ToolMessage` kwargs carrying claims as an `encrypted_value`, or empty to omit it.
 
-    Carries `tool_kind` and an `'interrupted'` result outcome (see `tool_kind_encrypted_value`).
+    Carries `tool_kind` and a non-`'success'` result outcome (see `tool_kind_encrypted_value`).
     Empty when the target version predates the `encrypted_value` field (`supported=False`) or the part
     has nothing to carry, so — like the streaming carrier — the field is only ever set when there's a
     claim to carry, never written as a bare `null` a pre-0.1.11 client wouldn't expect.
@@ -357,7 +357,7 @@ def parse_encrypted_tool_kind(encrypted_value: str | None) -> ToolPartKind | Non
 
 def parse_encrypted_outcome(
     encrypted_value: str | None,
-) -> Literal['failed', 'denied', 'interrupted', 'retried'] | None:
+) -> Literal['failed', 'denied', 'interrupted', 'retried', 'skipped'] | None:
     """Read an outcome claim from the `pydantic_ai` namespace of an AG-UI `encrypted_value` blob.
 
     Only non-`'success'` outcomes are ever carried (`'success'` is the default), so an absent or
@@ -368,7 +368,7 @@ def parse_encrypted_outcome(
     if namespaced is None:
         return None
     outcome = namespaced.get('outcome')
-    if outcome == 'failed' or outcome == 'denied' or outcome == 'interrupted' or outcome == 'retried':
+    if outcome in ('failed', 'denied', 'interrupted', 'retried', 'skipped'):
         return outcome
     return None
 

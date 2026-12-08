@@ -1,6 +1,7 @@
 """Input queued for a session's next turn: one entry per prompt or `/command`, each editable until it is read."""
 
 import asyncio
+import time
 from collections import deque
 from dataclasses import dataclass, field
 from typing import Literal
@@ -39,6 +40,7 @@ class QueuedPrompt:
     recorded: str = ''
     """The raw draft `accept` saved to history for this prompt, before command expansion."""
     id: str = field(default_factory=lambda: uuid4().hex)
+    queued_at: float = field(default_factory=time.time)
 
 
 def find_queued(entries: list[QueuedPrompt], input_id: str) -> QueuedPrompt:
