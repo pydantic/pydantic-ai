@@ -4117,14 +4117,14 @@ outside the shell gets an in-memory `Transcript` and a detached `Status`, so
 tests need no special case. The status row itself is Pax's; a plugin adds to it
 with `get_status_segments`. `cost` is the combined retained-history and auxiliary cost; when retained
 or auxiliary responses omitted usage information, the shell sets `cost_is_lower_bound` and the
-row prefixes the value with `>=`. While the main run waits on a subagent, the row
-shows that subagent's figures instead. These fields keep the main conversation's
+row prefixes the value with `>=`. While the main run waits on a sub-agent, the row
+shows that sub-agent's figures instead. These fields keep the main conversation's
 values meanwhile and show again when it settles. Plugin fragments stay with the
 main footer's `plugins` field, subject to its visibility and position.
 
 The shell owns `assistant_age`, the optional time since nonempty main-assistant
 text. Thinking, tools, user messages, and descendants do not reset it, even while
-a subagent's figures are focused. `FooterActivity` in `runtime/footer_activity.py`
+a sub-agent's figures are focused. `FooterActivity` in `runtime/footer_activity.py`
 persists the locally observed live text time in `ModelResponse.metadata` under
 `clai2_last_text_at` only while `assistant_age` is enabled, without changing the
 response timestamp or provider payload. Disabling the field stops those writes
