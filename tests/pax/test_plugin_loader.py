@@ -1011,7 +1011,7 @@ async def test_repo_context_says_instruction_files_are_loaded_only_when_it_loads
     await harness.loader.load_all()
     model = TestModel(call_tools=[])
     await Agent(model, deps_type=type(None), capabilities=harness.loader.capabilities()).run(
-        'hi', workspace=AuthorityWorkspace(Workspace(LocalWorkspaceBackend(working_dir=tmp_path)), authority=authority)
+        'hi', workspace=AuthorityWorkspace(Workspace(LocalWorkspaceBackend(working_dir=tmp_path)), lower_all=authority)
     )
     assert model.last_model_request_parameters is not None
     text = '\n'.join(part.content for part in model.last_model_request_parameters.instruction_parts or [])
