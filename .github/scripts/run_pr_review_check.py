@@ -1,4 +1,4 @@
-"""Run one PR review check with read-only OpenCode tools inside its step and time budget."""
+"""Run one PR review check with read-only OpenCode, or Vibe, tools inside its step and time budget."""
 
 from __future__ import annotations
 
@@ -14,17 +14,27 @@ import time
 import urllib.request
 from collections import Counter
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from types import FrameType
 from typing import Literal, TextIO
 from urllib.parse import quote
 
+import mistral_vibe
 from douwebot_opencode_result import final_text, rejection_reason, unfenced
-from douwebot_opencode_run import Attempt, check_symlinks, export_spans, otlp_span, run_with_fallback, step_tokens
+from douwebot_opencode_run import (
+    AnswerInvalid,
+    AnswerRejected,
+    Attempt,
+    check_symlinks,
+    export_spans,
+    otlp_span,
+    run_with_fallback,
+    step_tokens,
+)
+from pr_review_checks import HUNK, INSTRUCTION_DIRECTORIES, ReviewCheck, changed_files, check_named, select
 from publish_pr_review_checks import CheckResult, ReviewFinding, Severity
 from pydantic import BaseModel, Field, ValidationError
-from pr_review_checks import HUNK, INSTRUCTION_DIRECTORIES, ReviewCheck, changed_files, check_named, select
 
 PROMPTS = Path('.github/pr-review-checks/prompts')
 REVIEW_CONTEXT = Path('.github/.review-context')
@@ -35,6 +45,18 @@ _TSV_ESCAPES: dict[str, str] = {'\\': '\\', 't': '\t', 'n': '\n', 'r': '\r'}
 # Slack reads `<url|label>`, `<!channel>` and entities in webhook text as formatting, so model text arrives escaped.
 _SLACK_ESCAPES = str.maketrans({'&': '&amp;', '<': '&lt;', '>': '&gt;'})
 PRIVATE_REPORT_LIMIT = 3000
+# The tools each CLI gives the reviewer, as the prompt states them: Vibe 3.2.0 has no search tool, and runs with only
+# `read_file`.
+TOOLS = {
+    'opencode': 'You have read, grep and glob tools only.',
+    'vibe': 'You have `read_file` only, which reads a file, or lists a directory when given one. You have no search tool.',
+}
+# The correction turn's message. The rejection names only validation error types and a parse position, never answer
+# text.
+CORRECTION = (
+    '{rejection}. Return the same review as only one JSON object that matches the schema in the first message. '
+    'Write no other text.'
+)
 
 
 class ModelResult(BaseModel):
@@ -52,8 +74,22 @@ class Usage:
 
     steps: int = 0
     tokens: int = 0
+    tokens_by_kind: Counter[str] = field(default_factory=Counter[str])
+    """The tokens by kind, as `step_tokens` names them."""
     stopped: bool = False
     seconds: int = 0
+    cli: Literal['opencode', 'vibe'] = 'opencode'
+    """The CLI that ran the review, which decides the format of its stream."""
+
+    def __add__(self, other: Usage) -> Usage:
+        return Usage(
+            self.steps + other.steps,
+            self.tokens + other.tokens,
+            self.tokens_by_kind + other.tokens_by_kind,
+            self.stopped or other.stopped,
+            self.seconds + other.seconds,
+            self.cli,
+        )
 
 
 def strip_instructions(head: Path) -> None:
@@ -133,9 +169,12 @@ def _annotated_diff(repository: Path, base: str, head: str, path: str) -> str:
     return '\n'.join(lines) + '\n'
 
 
-def build_prompt(check: ReviewCheck, context: Path, workspace: Path, *, pr_number: int, repository: str) -> str:
-    """Fill the shared prompt with this check's fragment and limits."""
+def build_prompt(
+    check: ReviewCheck, context: Path, workspace: Path, *, pr_number: int, repository: str, cli: str
+) -> str:
+    """Fill the shared prompt with this check's fragment and limits, and the tools `cli` gives the reviewer."""
     values = {
+        '{tools}': TOOLS[cli],
         '{check_title}': check.title,
         '{check_scope}': check.scope,
         '{pr_number}': str(pr_number),
@@ -181,13 +220,62 @@ def run_opencode(
                 if tokens is None:
                     continue
                 usage.steps += 1
-                usage.tokens += tokens
+                usage.tokens += tokens.total()
+                usage.tokens_by_kind += tokens
             process.wait()
         finally:
             timer.cancel()
     usage.seconds = round(time.monotonic() - started)
     if not usage.stopped and process.returncode:
         raise subprocess.CalledProcessError(process.returncode, command)
+    return usage
+
+
+def run_vibe(command: list[str], prompt: str, *, cwd: Path, env: dict[str, str], log: TextIO, seconds: float) -> Usage:
+    """Stream Vibe's entries to `log`, stop the run at its time budget, and read its usage from its export."""
+    usage = Usage(cli='vibe')
+    home = Path(env['VIBE_HOME'])
+    # A correction turn shares its first turn's output directory, so a turn that exports nothing, such as one killed at
+    # the time budget, would count the first turn's export again.
+    (home / mistral_vibe.EXPORT).unlink(missing_ok=True)
+    started = time.monotonic()
+    # Vibe's stderr repeats the provider's error body, and job logs are public; the error is printed from its records.
+    with subprocess.Popen(
+        command,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+        cwd=cwd,
+        env=env,
+        encoding='utf-8',
+    ) as process:
+
+        def stop() -> None:
+            usage.stopped = True
+            # SIGTERM stops Vibe 3.2.0 as its own time limit does, so it still exports its usage.
+            process.terminate()
+            try:
+                process.wait(30)
+            except subprocess.TimeoutExpired:
+                process.kill()
+
+        timer = threading.Timer(seconds, stop)
+        timer.start()
+        try:
+            assert process.stdin is not None and process.stdout is not None
+            process.stdin.write(prompt)
+            process.stdin.close()
+            for line in process.stdout:
+                log.write(line)
+            process.wait()
+        finally:
+            timer.cancel()
+    usage.seconds = round(time.monotonic() - started)
+    usage.steps, usage.tokens_by_kind = mistral_vibe.usage(home)
+    usage.tokens = usage.tokens_by_kind.total()
+    if not usage.stopped:
+        mistral_vibe.check_exit(home, process.returncode, command)
     return usage
 
 
@@ -208,12 +296,16 @@ def check_result(
     if usage.stopped:
         coverage = f'Review stopped at its time budget of {check.max_minutes} minutes.'
     else:
+        text: str | None = None
         try:
-            result = ModelResult.model_validate_json(unfenced(final_text(stream)))
+            text = (mistral_vibe.final_text if usage.cli == 'vibe' else final_text)(stream)
+            result = ModelResult.model_validate_json(unfenced(text))
         except (ValueError, ValidationError) as error:
             if not at_step_budget:
+                # Only an answer read from a well-formed stream failed the schema; anything else rejects the stream.
+                rejected = AnswerRejected if text is None else AnswerInvalid
                 # The error would repeat the answer, private report included, into the public job log.
-                raise ValueError(f'The review answer was rejected: {rejection_reason(error)}') from None
+                raise rejected(f'The review answer was rejected: {rejection_reason(error)}') from None
             coverage = f'Review stopped at its step budget of {check.max_steps}.'
         else:
             # The result artifact is public, and a finding on a line the pull request did not change can describe a
@@ -300,13 +392,17 @@ def main() -> None:
         check_symlinks(workspace, skip_pr_head=True)
         check_symlinks(head)
         context = write_context(check.name, files, workspace, base=env['BASE_SHA'], head=env['HEAD_SHA'])
-        prompt = build_prompt(check, context, workspace, pr_number=pr_number, repository=repository)
+        prompts = {
+            cli: build_prompt(check, context, workspace, pr_number=pr_number, repository=repository, cli=cli)
+            for cli in TOOLS
+        }
         stream = runner_temp / f'pr-review-checks-{check.name}.ndjson'
+        changed = {change.path: change.positions for change in changes}
         # A run on the fallback provider gets only what is left of the time budget.
         deadline = time.monotonic() + check.max_minutes * 60
         usage, _ = run_with_fallback(
-            lambda command, opencode_env, log: run_opencode(
-                command, prompt, cwd=workspace, env=opencode_env, log=log, seconds=deadline - time.monotonic()
+            lambda command, cli_env, log, provider: (run_vibe if provider.cli == 'vibe' else run_opencode)(
+                command, prompts[provider.cli], cwd=workspace, env=cli_env, log=log, seconds=deadline - time.monotonic()
             ),
             agent='reviewer',
             output=stream,
@@ -318,15 +414,46 @@ def main() -> None:
             trace_id=trace_id,
             parent_id=span_id,
             configured_chain=env.get('PR_REVIEW_MODEL_CHAIN', ''),
+            # OpenCode 2.2.5 retries a failed step up to 10 times when `isRetryable` accepts its error, so such an error
+            # in the stream either outlasted those retries or was one OpenCode does not retry, and the next link's
+            # provider can still serve. See `isRetryable` in
+            # https://github.com/anomalyco/opencode/blob/v2.2.5/packages/ai/src/provider-error.ts, and its callers in
+            # packages/core/src/session/runner/step.ts and packages/core/src/model-retry.ts. Vibe, which runs a Mistral
+            # link, retries such a failure for up to 5 minutes, and `mistral_vibe.failure` gives it OpenCode's type. A
+            # quota spent mid-review, such as Mistral's Vibe budget, is not the next link's quota, so the next link can
+            # still serve.
+            restart_errors=frozenset(
+                {'provider.transport', 'provider.internal', 'provider.invalid-output', 'provider.quota'}
+            ),
+            # A rejected answer hands the review to the next link; the last link's answer fails it below.
+            validate=lambda served: check_result(check, files, stream, served, changed=changed),
+            # An answer that fails the schema first gets one correction turn on its own link, in the rest of the budget.
+            correct=lambda command, cli_env, log, served, rejection: (
+                served
+                + (run_vibe if served.cli == 'vibe' else run_opencode)(
+                    command,
+                    CORRECTION.format(rejection=rejection),
+                    cwd=workspace,
+                    env=cli_env,
+                    log=log,
+                    seconds=deadline - time.monotonic(),
+                )
+            ),
         )
         values = {
             'pr_review_checks.steps': usage.steps,
             'pr_review_checks.tokens': usage.tokens,
+            'pr_review_checks.input_tokens': usage.tokens_by_kind['input'],
+            'pr_review_checks.output_tokens': usage.tokens_by_kind['output'],
+            'pr_review_checks.cache_read_tokens': usage.tokens_by_kind['cache.read'],
             'pr_review_checks.seconds': usage.seconds,
         }
-        changed = {change.path: change.positions for change in changes}
         result, private_report = check_result(check, files, stream, usage, changed=changed)
-        values |= {'pr_review_checks.outcome': result.outcome, 'pr_review_checks.findings': len(result.findings)}
+        values |= {
+            'pr_review_checks.outcome': result.outcome,
+            'pr_review_checks.findings': len(result.findings),
+            'pr_review_checks.dropped_findings': sum(result.dropped.values()),
+        }
     # A failed, rejected or interrupted review is exported too, under the exception's class name: its message can
     # repeat model or provider text.
     except BaseException as error:
@@ -334,17 +461,22 @@ def main() -> None:
         raise
     finally:
         if attempts:
-            # The plan of the last OpenCode run, which served the review or failed it.
+            # The provider, model and plan of the last OpenCode run, which served the review or failed it.
             last = attempts[-1]
             failure = {'error_type': last.error_type, 'error_status': last.status, 'error_code': last.code}
             values |= {
                 'pr_review_checks.provider': last.provider.name,
+                'pr_review_checks.model': last.provider.model,
                 'pr_review_checks.plan': last.provider.plan,
                 'pr_review_checks.attempts': len(attempts),
                 **{f'pr_review_checks.{key}': value for key, value in failure.items() if value is not None},
                 **({} if last.finished is None else {'pr_review_checks.step_finish': last.finished}),
-                # Only a restart moves the chain past a run that finished a step.
-                **({'pr_review_checks.restarted': True} if any(run.finished for run in attempts[:-1]) else {}),
+                # Only a restart moves the chain past a run that finished a step or served a rejected answer.
+                **(
+                    {'pr_review_checks.restarted': True}
+                    if any(run.finished or run.rejected for run in attempts[:-1])
+                    else {}
+                ),
             }
         if token := env.get('LOGFIRE_TOKEN', ''):
             # OpenCode's own spans carry no model, token or step counts.
@@ -369,7 +501,7 @@ def main() -> None:
     (output / f'{check.name}.json').write_text(result.model_dump_json(), encoding='utf-8')
     print(
         f'{check.name}: {result.outcome}, {len(result.findings)} findings, '
-        f'{sum(result.dropped.values())} dropped outside the changed lines, {usage.steps} steps, '
+        f'{sum(result.dropped.values())} dropped outside its files or the changed lines, {usage.steps} steps, '
         f'{usage.tokens:,} tokens, {usage.seconds} s'
     )
 

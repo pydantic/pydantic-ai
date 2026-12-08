@@ -88,7 +88,10 @@ from ..messages import (
     UserPromptPart,
     _translate_legacy_retry_part,  # pyright: ignore[reportPrivateUsage]
 )
-from ..models import _conversation_summary_text  # pyright: ignore[reportPrivateUsage]
+from ..models import (
+    _conversation_summary_text,  # pyright: ignore[reportPrivateUsage]
+    _within_request_download_budget,  # pyright: ignore[reportPrivateUsage]
+)
 from ..models._speech import assistant_speech_text
 from ..models._tool_choice import ResolvedToolChoice
 from ..profiles import DEFAULT_THINKING_TAGS
@@ -526,6 +529,7 @@ async def replay_items(
     )
 
 
+@_within_request_download_budget
 async def seed_items(
     messages: Sequence[ModelMessage], *, profile: RealtimeModelProfile, provider_name: str
 ) -> list[dict[str, Any]]:
@@ -785,6 +789,7 @@ def _message_item(role: Literal['user', 'assistant'], content: list[dict[str, An
     return {'type': 'message', 'role': role, 'content': content}
 
 
+@_within_request_download_budget
 async def user_message_item(
     content: str | Sequence[UserContent], *, provider_name: str, supports_images: bool
 ) -> dict[str, Any] | None:
@@ -1355,7 +1360,7 @@ async def expect_event(
     deadline = time.monotonic() + timeout
     while True:
         try:
-            raw = await asyncio.wait_for(ws.recv(), timeout=max(0.0, deadline - time.monotonic()))
+            raw = await asyncio.wait_for(ws.recv(), timeout=max(0.0, deadline - time.monotonic()))  # noqa: TID251  (not converted to anyio yet)
         except TimeoutError:
             expected = ' or '.join(map(repr, expected_types))
             raise RealtimeHandshakeError(f'timed out waiting for a {expected} event') from None

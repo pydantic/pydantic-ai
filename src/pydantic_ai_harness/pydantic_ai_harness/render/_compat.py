@@ -14,11 +14,10 @@ import json
 from abc import ABC
 from typing import TYPE_CHECKING, Any, Generic, Protocol, TypeAlias, TypeVar, overload, runtime_checkable
 
-from opentelemetry.trace import NoOpTracer, Tracer
+from opentelemetry.trace import NoOpTracer
 from pydantic import TypeAdapter
 from typing_extensions import TypeVar as TypeVarExtensions
 
-from pydantic_ai import Agent
 from pydantic_ai.agent.abstract import AbstractAgent
 from pydantic_ai.durable_exec import (
     JSON_CODEC,
@@ -46,10 +45,11 @@ from pydantic_ai.durable_exec import (
     revalidate_function_call,
 )
 from pydantic_ai.durable_exec._toolset import opts_out_of_durable_unit
+from pydantic_ai.durable_exec._utils import agent_instrumentation_settings
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import CapabilityEvent, CustomEvent, ModelMessage, ModelResponse
 from pydantic_ai.models import Model, ModelRequestContext, ModelRequestParameters
-from pydantic_ai.models.instrumented import InstrumentedModel
+from pydantic_ai.models.instrumented import InstrumentationSettings, InstrumentedModel
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import RunContext, ToolDefinition
 from pydantic_ai.toolsets import AbstractToolset, FunctionToolset, ToolsetTool
@@ -373,7 +373,7 @@ class RenderRunContext(DurableRunContext[AgentDepsT]):
     async def emit(self, event: CapabilityEventT, /) -> CapabilityEventT: ...
 
     async def emit(self, event: CustomEvent | CapabilityEvent, /) -> CustomEvent | CapabilityEvent:
-        from ._protocol import RenderProtocolError, current_effect_recorder
+        from ._protocol import UnsupportedInChildTaskError, current_effect_recorder
 
         recorder = current_effect_recorder()
         if recorder is None:  # pragma: no cover - reconstructed context belongs to operation_task
@@ -383,9 +383,11 @@ class RenderRunContext(DurableRunContext[AgentDepsT]):
         capability_id = recorder.event_capability_id
         if isinstance(event, CapabilityEvent):
             if event.event_dispatch == 'immediate':
-                raise RenderProtocolError(
-                    'Immediate capability events are unsupported inside a Render child task because '
-                    'their listener decision must be available before the operation continues.'
+                raise UnsupportedInChildTaskError(
+                    f'Emitting the immediate capability event {type(event).__name__!r} is not supported inside a '
+                    'Render child task, as its listeners run in the parent task run and must decide before the tool '
+                    "continues. Keep the tool in the parent task run with `metadata={'render_workflows': False}` "
+                    'or by returning `False` for it from `resolve_tool_options`.'
                 )
             if event.capability_id is None:
                 if capability_id is None:
@@ -420,8 +422,8 @@ class RenderRunContextCodec(Generic[AgentDepsT]):
         self,
         *,
         deps_type: type[AgentDepsT],
-        agent: AbstractAgent[AgentDepsT, Any] | None,
-        resolve_model: Callable[[str | None], Model | None] | None = None,
+        agent: AbstractAgent[AgentDepsT, Any],
+        resolve_model: Callable[[str | None], Model | None],
         engine_spec: DurabilityEngineSpec,
         run_context_type: type[RenderRunContext[Any]] = RenderRunContext,
     ) -> None:
@@ -453,7 +455,15 @@ class RenderRunContextCodec(Generic[AgentDepsT]):
         if not isinstance(tracer_enabled, bool):
             raise TypeError('Serialized tracer enablement must be a boolean.')
         model = self._resolve_model(context)
-        context['tracer'] = self._resolve_tracer(model) if tracer_enabled else NoOpTracer()
+        settings = self._resolve_instrumentation(model) if tracer_enabled else None
+        context['tracer'] = settings.tracer if settings is not None else NoOpTracer()
+        # The run's flag crossed the wire, but spans go to this worker's tracer, so they record content
+        # only if this worker's instrumentation allows it too.
+        # The default serialize_run_context always carries the flag.
+        if 'trace_include_content' in context:  # pragma: no branch
+            context['trace_include_content'] = (
+                context['trace_include_content'] is True and settings is not None and settings.include_content
+            )
         if model is not None:
             context['model'] = model
         # The codec validates against the complete type form. A second `isinstance`
@@ -466,20 +476,14 @@ class RenderRunContextCodec(Generic[AgentDepsT]):
             engine_spec=self._engine_spec,
         )
 
-    def _resolve_tracer(self, model: Model | None) -> Tracer:
+    def _resolve_instrumentation(self, model: Model | None) -> InstrumentationSettings | None:
         """Recover instrumentation from worker configuration, never from the wire."""
-        if isinstance(model, InstrumentedModel):
-            return model.instrumentation_settings.tracer
-        if isinstance(self._agent, Agent):  # pragma: no branch - binding supplies a concrete Agent
-            if isinstance(self._agent.model, InstrumentedModel):
-                return self._agent.model.instrumentation_settings.tracer
-            # Core has no public getter for the effective agent/global settings.
-            # Keep that lookup in this compatibility seam instead of duplicating
-            # its precedence or losing Agent.instrument_all's custom provider.
-            settings = self._agent._resolve_instrumentation_settings()  # pyright: ignore[reportPrivateUsage]
-            if settings is not None:
-                return settings.tracer
-        return NoOpTracer()
+        instrumented = next((m for m in (model, self._agent.model) if isinstance(m, InstrumentedModel)), None)
+        # The agent's `Instrumentation` capability wins over an `InstrumentedModel`, as it does in the run.
+        return agent_instrumentation_settings(
+            self._agent,
+            model_instrumentation=instrumented.instrumentation_settings if instrumented is not None else None,
+        )
 
     def _resolve_model(self, context: Mapping[str, Any]) -> Model | None:
         """Resolve the serialized model ID against this worker's registry.
@@ -488,8 +492,6 @@ class RenderRunContextCodec(Generic[AgentDepsT]):
         This keeps work performed by a child inside that child task. If the ID
         is unknown, `ctx.model` remains guarded.
         """
-        if self._model_resolver is None:  # pragma: no cover - the bound capability supplies its resolver
-            return None
         model_id = context.get('_model_id')
         if model_id is not None and not isinstance(model_id, str):
             raise TypeError('Serialized model ID must be a string or null.')
