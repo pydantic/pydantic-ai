@@ -193,14 +193,11 @@ def _find_copies(prompt: UserPromptPart, parts: Sequence[object]) -> list[UserPr
 
 def _latest_request_prompt_parts(messages: Sequence[ModelMessage]) -> list[UserPromptPart]:
     """The `UserPromptPart`s of the latest request in `messages` holding one."""
-    return next(
-        (
-            [part for part in message.parts if isinstance(part, UserPromptPart)]
-            for message in reversed(messages)
-            if any(isinstance(part, UserPromptPart) for part in message.parts)
-        ),
-        [],
-    )
+    for message in reversed(messages):
+        prompts = [part for part in message.parts if isinstance(part, UserPromptPart)]
+        if prompts:
+            return prompts
+    return []
 
 
 def _history_prompt_parts(ctx: RunContext[AgentDepsT]) -> int:
