@@ -9,11 +9,20 @@ import pytest
 from pydantic_ai import Agent
 from pydantic_ai.capabilities import AbstractCapability, CombinedCapability, LocalWorkspace, WrapperCapability
 from pydantic_ai.exceptions import ModelRetry, UsageLimitExceeded
-from pydantic_ai.messages import ModelMessage, ModelRequest, ToolCallPart, ToolReturnPart, UserPromptPart
+from pydantic_ai.messages import (
+    ModelMessage,
+    ModelRequest,
+    ModelResponse,
+    TextPart,
+    ToolCallPart,
+    ToolReturnPart,
+    UserPromptPart,
+)
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.tools import RunContext, ToolDefinition
 from pydantic_ai.usage import UsageLimits
 from pydantic_ai.workspaces import LocalWorkspaceBackend, WorkspaceBackend, WorkspaceRef
+from pydantic_ai_harness.compaction import SummarizingCompaction
 from pydantic_ai_harness.wrap_up_at_limits import DEFAULT_WRAP_UP_PROMPT, WrapUpAtLimits, wrapped_up_by
 from pydantic_ai_pax.app import create_stock_agent
 from pydantic_ai_pax.cli import headless
@@ -278,3 +287,77 @@ async def test_session_wrap_up_keeps_factory_wrapped_wrap_up_guard() -> None:
         ([], None),
         (['Factory wrap up.'], 'none'),
     ]
+
+
+async def test_fallback_wrap_up_runs_after_compaction_without_coder() -> None:
+    """Without `coder`, `_FallbackWrapUp` still runs after compaction spends the penultimate request."""
+    summarized = False
+
+    def summarize(_: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        nonlocal summarized
+        assert not info.function_tools
+        summarized = True
+        return ModelResponse(parts=[TextPart('summary of earlier work')])
+
+    async def respond_streamed(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+        if (info.model_settings or {}).get('tool_choice') == 'none':
+            yield 'wrapped up after compaction'
+            return
+        yield {0: DeltaToolCall('look', '{"path": "notes.txt"}')}
+
+    agent = Agent(
+        FunctionModel(summarize, stream_function=respond_streamed),
+        deps_type=type(None),
+        capabilities=[SummarizingCompaction(max_tokens=1, keep_tokens=0)],
+    )
+
+    @agent.tool_plain
+    def look(path: str) -> str:
+        return 'x' * 200
+
+    result = await Session(agent, deps=None, usage_limits=UsageLimits(request_limit=3)).prompt('go')
+    assert summarized
+    assert result.output == 'wrapped up after compaction'
+    assert wrapped_up_by(result.new_messages()) == 'request_limit'
+
+
+async def test_unflattened_group_does_not_replace_agent_guard_with_same_id() -> None:
+    """Wrapping a non-deferred `CombinedCapability` plugin must not register its `id` and replace an agent guard."""
+    guarded: list[str] = []
+
+    class MyGroup(CombinedCapability[None]):
+        pass
+
+    class AgentGuard(WrapperCapability[None]):
+        async def before_tool_execute(
+            self,
+            ctx: RunContext[None],
+            *,
+            call: ToolCallPart,
+            tool_def: ToolDefinition,
+            args: dict[str, object],
+        ) -> dict[str, object]:
+            guarded.append(call.tool_name)
+            raise ModelRetry('denied by agent guard')
+
+    sent: list[Sent] = []
+    agent = Agent(
+        _busy_model(sent, 'look'),
+        deps_type=type(None),
+        capabilities=[AgentGuard(MyGroup([AbstractCapability[None]()], id='shared_group'))],
+    )
+
+    @agent.tool_plain
+    def look(path: str) -> str:
+        return f'more to look at in {path}'
+
+    session = Session(
+        agent,
+        deps=None,
+        plugins=[MyGroup([AbstractCapability[None]()], id='shared_group')],
+        usage_limits=UsageLimits(request_limit=2),
+    )
+    result = await session.prompt('look around')
+    assert result.output == 'what I found so far'
+    assert wrapped_up_by(result.new_messages()) == 'request_limit'
+    assert guarded == ['look']

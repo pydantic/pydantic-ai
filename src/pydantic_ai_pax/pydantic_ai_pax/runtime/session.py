@@ -12,7 +12,7 @@ from dataclasses import dataclass, field, replace
 from fnmatch import fnmatchcase
 from functools import partial
 from pathlib import Path
-from typing import Generic, Literal, TypeVar, cast
+from typing import Any, Generic, Literal, TypeVar, cast
 from uuid import uuid4
 
 from anyio import Lock, get_cancelled_exc_class, move_on_after, to_thread
@@ -48,6 +48,12 @@ from pydantic_ai.output import OutputSpec
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.usage import UsageLimits
 from pydantic_ai.workspaces import WorkspaceBackend, WorkspaceRef
+from pydantic_ai_harness.compaction import (
+    FallbackCompaction,
+    RelevanceCompaction,
+    SummarizingCompaction,
+    TieredCompaction,
+)
 from pydantic_ai_harness.shell import LLM_API_KEY_ENV_PATTERNS
 from pydantic_ai_harness.step_persistence import (
     ContinuableSnapshot,
@@ -177,15 +183,20 @@ def local_workspace_provider() -> str:
     return 'local' if supports_local_workspace() else 'windows'
 
 
-_WRAP_UP_ID: str = WrapUpAtLimits[object]().id or 'wrap_up_at_limits'
+_WRAP_UP_ID = 'wrap_up_at_limits'
 
 
 @dataclass
 class _FallbackWrapUp(WrapUpAtLimits[DepsT]):
-    """Pax's run-level `WrapUpAtLimits`: stands aside when another capability already registered its `id`."""
+    """Pax's run-level `WrapUpAtLimits`: runs after compaction and stands aside when another owns its `id`."""
 
-    # No `id`, so core never lets this replace an agent-level capability returned late by a factory.
+    # No `id`, so core never lets this replace an agent-level or late-bound capability under `wrap_up_at_limits`.
     id: str | None = field(default=None, kw_only=True)
+
+    def get_ordering(self) -> CapabilityOrdering:
+        return CapabilityOrdering(
+            wrapped_by=(FallbackCompaction, RelevanceCompaction, SummarizingCompaction, TieredCompaction)
+        )
 
     async def before_model_request(
         self, ctx: RunContext[DepsT], request_context: ModelRequestContext
@@ -195,31 +206,34 @@ class _FallbackWrapUp(WrapUpAtLimits[DepsT]):
         return await super().before_model_request(ctx, request_context)
 
 
+@dataclass
+class _UnflattenedGroup(WrapperCapability[DepsT]):
+    """Keep a non-deferred `CombinedCapability` subclass intact without adopting its `id`."""
+
+    def __post_init__(self) -> None:
+        pass
+
+    def for_agent(self, agent: AbstractAgent[DepsT, Any]) -> AbstractCapability[DepsT]:
+        rebound = super().for_agent(agent)
+        if isinstance(rebound, _UnflattenedGroup):
+            rebound.id = None
+        return rebound
+
+    async def for_run(self, ctx: RunContext[DepsT]) -> AbstractCapability[DepsT]:
+        rebound = await super().for_run(ctx)
+        if isinstance(rebound, _UnflattenedGroup):
+            rebound.id = None
+        return rebound
+
+
 def _preserve_combined_subclass(capability: AgentCapability[DepsT]) -> AgentCapability[DepsT]:
-    """Wrap a `CombinedCapability` subclass so combining with `WrapUpAtLimits` does not flatten its overrides."""
+    """Wrap a non-deferred `CombinedCapability` subclass so core composition does not flatten its overrides (#16708)."""
     if not isinstance(capability, AbstractCapability):
         return capability
     typed = cast('AbstractCapability[DepsT]', capability)
-    if isinstance(typed, CombinedCapability) and type(typed) is not CombinedCapability:
-        return WrapperCapability[DepsT](typed)
+    if isinstance(typed, CombinedCapability) and type(typed) is not CombinedCapability and not typed.defer_loading:
+        return _UnflattenedGroup[DepsT](typed)
     return typed
-
-
-def _has_capability_id(configured: Sequence[AgentCapability[DepsT]], capability_id: str) -> bool:
-    """Whether any capability in `configured` already registers `capability_id`."""
-    found = False
-
-    def visit(capability: AbstractCapability[DepsT]) -> None:
-        nonlocal found
-        if capability.id == capability_id:
-            found = True
-
-    for item in configured:
-        if isinstance(item, AbstractCapability):
-            cast('AbstractCapability[DepsT]', item).apply(visit)
-            if found:
-                return True
-    return False
 
 
 def _supplies_workspace(
@@ -1535,11 +1549,8 @@ class Session(Generic[DepsT, OutputT]):
         if self._add_local_workspace(capabilities) and _stale_local_workspace(previous, self.workspace):
             # A conversation resumed from another directory: work in this session's.
             workspace = 'new'
-        if self.usage_limits is not None and not _has_capability_id(
-            [*(agent_capabilities(self.agent) or ()), *capabilities], _WRAP_UP_ID
-        ):
-            capabilities = [_preserve_combined_subclass(cap) for cap in capabilities]
-            # Last, after compaction, so the wrap-up sees what a summary spent before the request.
+        capabilities = [_preserve_combined_subclass(cap) for cap in capabilities]
+        if self.usage_limits is not None:
             capabilities.append(_FallbackWrapUp[DepsT]())
         return run_model, capabilities, workspace
 
