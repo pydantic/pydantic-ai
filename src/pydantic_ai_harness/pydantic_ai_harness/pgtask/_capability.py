@@ -123,8 +123,11 @@ class PGTaskDurability(BaseDurabilityCapability[AgentDepsT]):
         # pgtask rejects a negative delay.
         await steps.sleep_for(f'{self.name}__sleep', max(seconds, 0))
 
-    async def can_scope_concurrent_units(self) -> bool:
+    async def can_scope_concurrent_units(self, ctx: RunContext[AgentDepsT]) -> bool:
         return True
+
+    def _isolates_tool_calls(self, ctx: RunContext[AgentDepsT]) -> bool:
+        return self.in_durable_context
 
     async def dispatch_concurrent_unit(self, ctx: RunContext[AgentDepsT], key: str) -> UnitRunner | None:
         """Scope the steps the unit uses under `key`, so they're numbered apart from other concurrent work's."""

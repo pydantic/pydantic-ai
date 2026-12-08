@@ -474,7 +474,7 @@ class InputGuardrail(AbstractCapability[AgentDepsT]):
         durability = BaseDurabilityCapability.from_run_context(ctx)
         durability = durability if durability is not None and durability.in_durable_context else None
         # An engine that can't scope the guard's recorded steps apart from the model's runs the guard first.
-        if not self.parallel or (durability is not None and not await durability.can_scope_concurrent_units()):
+        if not self.parallel or (durability is not None and not await durability.can_scope_concurrent_units(ctx)):
             await self._run_guard(ctx, parts, original, prompt, prompt_parts=prompt_parts)
             return await handler(request_context)
 
@@ -484,7 +484,7 @@ class InputGuardrail(AbstractCapability[AgentDepsT]):
         # Named before the model request starts, so recovery keeps the guard's recorded steps apart from it. The unit
         # records the verdict, as data, and the run acts on it.
         run_unit = (
-            await durability.dispatch_concurrent_unit(ctx, durability.concurrent_unit_key(ctx, 'input-guard'))
+            await durability.dispatch_concurrent_unit(ctx, durability.next_concurrent_unit_key(ctx, 'input-guard'))
             if durability is not None
             else None
         )

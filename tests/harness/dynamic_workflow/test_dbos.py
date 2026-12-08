@@ -22,7 +22,10 @@ from tests.harness.dynamic_workflow._concurrent_sub_agents import (
 with try_import() as imports_successful:
     from dbos import DBOS, DBOSConfig, DBOSContextSetAuth, SetWorkflowID
 
-    from pydantic_ai.durable_exec.dbos import DBOSDurability
+    from pydantic_ai.durable_exec.dbos import (
+        DBOSDurability,
+        _durability as dbos_durability,  # pyright: ignore[reportPrivateUsage]
+    )
 
 pytestmark = [
     pytest.mark.xdist_group(name='harness-dbos'),
@@ -231,6 +234,36 @@ async def test_two_dbos_delegates_get_units_of_their_own(
         assert await two_delegates_workflow() == EXPECTED
     units = [w for w in await DBOS.list_workflows_async() if w.workflow_id.startswith(f'{workflow_id}-unit-')]
     assert len(units) == 2
+
+
+@pytest.fixture
+def sequential_workflow(dbos: DBOS, model_calls: list[str]) -> Callable[[], Awaitable[str]]:
+    # Alpha's model doesn't wait for beta, so the calls can run one at a time.
+    orchestrator = build_orchestrator(
+        DBOSDurability, summarize_model(model_calls, alpha_waits_for_beta=False), tool=noop
+    )
+
+    @DBOS.workflow(name='dynamic_workflow_dbos_sequential')
+    async def run() -> str:
+        return (await orchestrator.run('Summarize alpha and beta')).output
+
+    return run
+
+
+async def test_a_workflow_recorded_before_units_runs_sub_agents_one_at_a_time(
+    dbos: DBOS,
+    sequential_workflow: Callable[[], Awaitable[str]],
+    model_calls: list[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """In a workflow whose probe finds no units patch, sub-agent calls run one at a time, as they did then."""
+
+    async def unpatched() -> bool:
+        return False
+
+    monkeypatch.setattr(dbos_durability, 'units_patched', unpatched)
+    assert await sequential_workflow() == EXPECTED
+    assert model_calls == ['alpha 1', 'alpha 3', 'beta 1', 'beta 3']
 
 
 async def test_sub_agents_outside_a_workflow_run_concurrently(dbos: DBOS) -> None:

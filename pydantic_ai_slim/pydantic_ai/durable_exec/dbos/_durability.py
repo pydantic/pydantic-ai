@@ -492,7 +492,7 @@ class DBOSDurability(BaseDurabilityCapability[AgentDepsT]):
     def _isolates_tool_calls(self, ctx: RunContext[AgentDepsT]) -> bool:
         # Only where a tool's steps are known to interleave with another's: workspace calls are steps. Other parallel
         # tools keep running in the run's workflow, as documented.
-        return ctx.workspace.attached
+        return self.in_durable_context and ctx.workspace.attached
 
     async def prepare_tools(self, ctx: RunContext[AgentDepsT], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
         """In a workflow recorded before units, with a workspace and child-workflow tools, run other tools alone.
@@ -541,7 +541,7 @@ class DBOSDurability(BaseDurabilityCapability[AgentDepsT]):
         # A tool that runs in a child workflow of its own already has its own steps.
         return selects_child_workflow(tool_def.metadata, 'dbos')
 
-    async def can_scope_concurrent_units(self) -> bool:
+    async def can_scope_concurrent_units(self, ctx: RunContext[AgentDepsT]) -> bool:
         return not self.in_durable_context or await self._units_patched()
 
     async def _units_patched(self) -> bool:

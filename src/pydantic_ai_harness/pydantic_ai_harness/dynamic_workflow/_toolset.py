@@ -339,6 +339,16 @@ class _LambdaBranches:
                     branch.future.set_result(result)
 
 
+async def _cannot_run_concurrently(ctx: RunContext[Any], agent: AbstractAgent[Any, object]) -> bool:
+    """Whether the agent runs durably on an engine where concurrent runs could read each other's recorded results."""
+    durability = BaseDurabilityCapability.from_agent(agent)
+    return (
+        durability is not None
+        and durability.in_durable_context
+        and not await durability.can_scope_concurrent_units(ctx)
+    )
+
+
 def _agent_return_schema(agent: AbstractAgent[AgentDepsT, object]) -> dict[str, Any] | None:
     """The sub-agent's output JSON schema, or `None` when it cannot be derived.
 
@@ -947,7 +957,7 @@ class DynamicWorkflowToolset(AbstractToolset[AgentDepsT]):
             # Named by the parent run, in dispatch order, before the call first waits, so concurrent calls' units keep
             # their results; the delegate's name keeps different delegates' units apart.
             namer = BaseDurabilityCapability.from_run_context(ctx) or durability
-            key = namer.concurrent_unit_key(ctx, f'sub-agent-{agent_name}')
+            key = namer.next_concurrent_unit_key(ctx, f'sub-agent-{agent_name}')
             runner = await durability.dispatch_concurrent_unit(ctx, key)
         if runner is None:
             return await self._run_sub_agent(agent_name, task, ctx)
@@ -1072,8 +1082,14 @@ class DynamicWorkflowToolset(AbstractToolset[AgentDepsT]):
         ctx: RunContext[AgentDepsT],
         dispatch: DispatchFn,
         branches: _LambdaBranches | None,
+        *,
+        sequential: bool,
     ) -> tuple[DispatchFn, Callable[[], Awaitable[None]] | None]:
         """The executor's `dispatch` and `flush`, routed through `call_scheduler` when one is set."""
+        # Exclusive: under `global_sequential`, calls start only after `flush`, one at a time in
+        # dispatch order, so neither the Lambda batch nor a scheduler applies.
+        if sequential:
+            return dispatch, None
         flush = branches.flush if branches is not None else None
         if self.call_scheduler is None:
             return dispatch, flush
@@ -1100,7 +1116,12 @@ class DynamicWorkflowToolset(AbstractToolset[AgentDepsT]):
         in_temporal = in_temporal_workflow()
         bridge = _lambda_bridge()
         branches = _LambdaBranches(bridge, self.tool_name) if bridge is not None else None
-        scheduled_dispatch, flush = self._schedule(ctx, dispatch, branches)
+        # Without Lambda's branches, concurrent sub-agents on an engine that can't scope their units, such as a DBOS
+        # workflow recorded before units, run one at a time, as they did when it was recorded.
+        sequential = branches is None and any(
+            [await _cannot_run_concurrently(ctx, w.agent) for w in self._by_name.values()]
+        )
+        scheduled_dispatch, flush = self._schedule(ctx, dispatch, branches, sequential=sequential)
         limits = _resolve_resource_limits(self.resource_limits)
         capture = PrintCapture()
         type_check_stubs = self._build_type_check_stubs()
@@ -1117,6 +1138,7 @@ class DynamicWorkflowToolset(AbstractToolset[AgentDepsT]):
                 dispatch=scheduled_dispatch,
                 valid_names=self._by_name,
                 flush=flush,
+                global_sequential=sequential,
                 portal=monty.portal,
                 max_sleep_seconds=limits.get('max_feed_duration_secs'),
             )
