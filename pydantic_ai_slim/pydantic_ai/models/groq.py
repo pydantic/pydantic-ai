@@ -11,13 +11,12 @@ from typing import Any, Literal, assert_never, cast, overload
 from pydantic import BaseModel, ValidationError
 from pydantic_core import from_json
 
-from .. import ModelHTTPError, UnexpectedModelBehavior, _model_errors, _utils, usage
+from .. import ModelHTTPError, _model_errors, _utils, usage
 from .._gateway_cost import gateway_reported_cost
-from .._output import DEFAULT_OUTPUT_TOOL_NAME
 from .._run_context import RunContext
 from .._thinking_part import split_content_into_text_and_thinking
 from .._utils import generate_tool_call_id, guard_tool_call_id as _guard_tool_call_id, number_to_datetime
-from ..exceptions import ModelAPIError, UserError
+from ..exceptions import ModelAPIError, ModelEmptyResponseError, ModelUnavailableError, UserError
 from ..messages import (
     AudioUrl,
     BinaryContent,
@@ -49,7 +48,7 @@ from ..messages import (
     VideoUrl,
 )
 from ..native_tools import AbstractNativeTool, WebSearchTool
-from ..output import OutputObjectDefinition
+from ..output import DEFAULT_OUTPUT_TOOL_NAME, OutputObjectDefinition
 from ..profiles import DEFAULT_THINKING_TAGS, ModelProfile, ModelProfileSpec, merge_profile
 from ..profiles.groq import GROQ_GPT_OSS_REASONING_EFFORT_MAP
 from ..providers import Provider, infer_provider
@@ -59,6 +58,7 @@ from . import (
     Model,
     ModelRequestParameters,
     StreamedResponse,
+    _download_item,  # pyright: ignore[reportPrivateUsage]
     _sendable_request_parts,  # pyright: ignore[reportPrivateUsage]
     _suggest_known_model_id_from_provider_error,  # pyright: ignore[reportPrivateUsage]
     _unconverted_speech_part_error,  # pyright: ignore[reportPrivateUsage]
@@ -66,7 +66,6 @@ from . import (
     _UnpreparedPart,  # pyright: ignore[reportPrivateUsage]
     _unprojected_instruction_delta_error,  # pyright: ignore[reportPrivateUsage]
     check_allow_model_requests,
-    download_item,
     get_user_agent,
 )
 from ._decode_errors import MapStreamDecodeErrors, check_json_response, map_decode_errors
@@ -137,7 +136,10 @@ def _map_status_error(e: APIStatusError, model_name: str, model_id_namespace: st
     suggested_model_id = None
     if code == 'model_not_found':
         suggested_model_id = _suggest_known_model_id_from_provider_error(model_id_namespace, model_name)
-    category = _model_errors.openai_compatible_category(status_code, code, error_type, message)
+    # Groq's 498 means its flex service tier is out of capacity; its docs say to retry later.
+    category = _model_errors.openai_compatible_category(status_code, code, error_type, message) or (
+        ModelUnavailableError if status_code == 498 else None
+    )
     return ModelHTTPError.for_category(
         category,
         status_code=status_code,
@@ -226,6 +228,7 @@ class GroqModel(Model[AsyncGroq]):
     _unsupported_file_inputs = frozenset({'document', 'audio', 'video'})
     # Tool results are text-only here, so a tool's files go on the user channel, framed.
     _relocates_tool_files = True
+    _names_every_tool_file = True
 
     unsupported_settings = frozenset({'top_k'})
 
@@ -393,6 +396,10 @@ class GroqModel(Model[AsyncGroq]):
             overriding.append('groq_reasoning_effort')
         return tuple(overriding)
 
+    def _settings_overriding_thinking_summary(self, model_settings: Mapping[str, object]) -> tuple[str, ...]:
+        # `_translate_thinking` sends an explicit format instead of the one `thinking_summary` maps to.
+        return ('groq_reasoning_format',) if model_settings.get('groq_reasoning_format') else ()
+
     def _translate_thinking(
         self,
         model_settings: GroqModelSettings,
@@ -402,12 +409,16 @@ class GroqModel(Model[AsyncGroq]):
         """Get reasoning format, falling back to unified thinking when provider-specific setting is not set."""
         if fmt := model_settings.get('groq_reasoning_format'):
             return fmt
+        if disable_via_effort:
+            # qwen3 truly disables reasoning via `reasoning_effort='none'` (set in `extra_body`),
+            # so no reasoning format is needed.
+            return NOT_GIVEN
         thinking = model_request_parameters.thinking
+        thinking_summary = model_settings.get('thinking_summary')
+        if thinking_summary is not None and self.profile.get('supports_thinking', False):
+            # Groq's reasoning models all reason by default, so this applies without a `thinking` setting too.
+            return 'parsed' if thinking_summary else 'hidden'
         if thinking is False:
-            if disable_via_effort:
-                # qwen3 truly disables reasoning via `reasoning_effort='none'` (set in `extra_body`),
-                # so no reasoning format is needed.
-                return NOT_GIVEN
             if self.profile.get('thinking_always_enabled', False) and not self.profile.get(
                 'groq_supports_graded_reasoning_effort', False
             ):
@@ -548,6 +559,10 @@ class GroqModel(Model[AsyncGroq]):
 
     def _process_response(self, response: chat.ChatCompletion) -> ModelResponse:
         """Process a non-streamed response, and prepare a message to return."""
+        if not response.choices:
+            raise ModelEmptyResponseError(
+                self.model_name, f'Empty response from {self.system}: no choices', body=response.model_dump()
+            )
         choice = response.choices[0]
         items: list[ModelResponsePart] = []
         if choice.message.reasoning is not None:
@@ -599,9 +614,7 @@ class GroqModel(Model[AsyncGroq]):
         with _map_api_errors(self.model_name, self._provider.model_id_namespace), map_decode_errors(self.model_name):
             first_chunk = await peekable_response.peek()
         if isinstance(first_chunk, _utils.Unset):
-            raise UnexpectedModelBehavior(  # pragma: no cover
-                'Streamed response ended without content or tool calls'
-            )
+            raise ModelEmptyResponseError(self.model_name, 'Streamed response ended without content or tool calls')
 
         return GroqStreamedResponse(
             model_request_parameters=model_request_parameters,
@@ -853,7 +866,7 @@ class GroqModel(Model[AsyncGroq]):
     async def _map_image_url(item: ImageUrl) -> chat.ChatCompletionContentPartImageParam:
         image_url_str = item.url
         if item.force_download:
-            downloaded = await download_item(item, data_format='base64_uri')
+            downloaded = await _download_item(item, data_format='base64_uri')
             image_url_str = downloaded['data']
         image_url: ImageURL = {'url': image_url_str}
         if metadata := item.vendor_metadata:
@@ -969,11 +982,13 @@ class GroqStreamedResponse(StreamedResponse):
                 tool, self.provider_name, streaming=True, tool_call_id=self._executed_tool_call_id
             )
             if call_part:
+                yield from self._parts_manager.release_held_text()
                 self._executed_tool_call_id = call_part.tool_call_id
                 yield self._parts_manager.handle_part(
                     vendor_part_id=f'executed_tools-{tool.index}-call', part=call_part
                 )
             if return_part:
+                yield from self._parts_manager.release_held_text()
                 self._executed_tool_call_id = None
                 yield self._parts_manager.handle_part(
                     vendor_part_id=f'executed_tools-{tool.index}-return', part=return_part
@@ -983,6 +998,7 @@ class GroqStreamedResponse(StreamedResponse):
         self, failed_generation: _GroqToolUseFailedGeneration | str
     ) -> Iterator[ModelResponseStreamEvent]:
         if isinstance(failed_generation, _GroqToolUseFailedGeneration):
+            yield from self._parts_manager.release_held_text()
             yield self._parts_manager.handle_tool_call_part(
                 vendor_part_id='tool_use_failed',
                 tool_name=failed_generation.name,

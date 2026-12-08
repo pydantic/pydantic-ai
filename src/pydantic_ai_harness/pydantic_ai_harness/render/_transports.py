@@ -6,6 +6,8 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any, Generic, TypeVar
 
+from pydantic import TypeAdapter
+
 from pydantic_ai.durable_exec import DurabilityEngineSpec, ParameterTransports
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import AgentStreamEvent, InstructionPart, ModelMessage, ModelResponse
@@ -42,6 +44,7 @@ from ._compat import (
     model_settings_to_json,
     prepare_function_call_params,
     resolve_mcp_tool_for_definition,
+    to_json_object,
 )
 
 Instructions = str | InstructionPart | Sequence[str | InstructionPart] | None
@@ -61,6 +64,10 @@ __all__ = (
 )
 
 AgentDepsT = TypeVar('AgentDepsT')
+
+# By alias, so nested models and pydantic dataclasses revalidate through the tool's alias-reading schema.
+# This adapter sees no field types, so a `TypedDict` or stdlib dataclass outside a model still ships by Python name.
+_FUNCTION_TOOL_ARGS = TypeAdapter(dict[str, object])
 
 
 @dataclass(kw_only=True)
@@ -84,6 +91,7 @@ class _ModelRequestPayload:
     model_request_parameters: ModelRequestParameters
     run_context: JSONObject
     model_id: str | None = None
+    attempt: int = 1
 
 
 @dataclass(kw_only=True)
@@ -130,7 +138,7 @@ class RenderFunctionCallTransport(Generic[AgentDepsT], RenderJSONTransport[Tools
             raise ValueError(f'Function tool {params.name!r} has no resolved definition.')
         payload = _CallToolPayload(
             name=params.name,
-            tool_args=dump_json_object(dict[str, object], params.tool_args),
+            tool_args=to_json_object(_FUNCTION_TOOL_ARGS.dump_python(params.tool_args, mode='json', by_alias=True)),
             run_context=self._context_codec.dump(params.ctx),
             tool_def=tool.tool_def,
             original_name=function_tool_original_name(tool),
@@ -277,6 +285,7 @@ class RenderModelRequestTransport(Generic[AgentDepsT], RenderJSONTransport[Model
             model_request_parameters=params.model_request_parameters,
             run_context=self._context_codec.dump(params.run_context),
             model_id=params.model_id,
+            attempt=params.attempt,
         )
         return dump_json_object(_ModelRequestPayload, payload)
 
@@ -289,6 +298,7 @@ class RenderModelRequestTransport(Generic[AgentDepsT], RenderJSONTransport[Model
             model_settings=model_settings_from_json(decoded.model_settings),
             model_request_parameters=decoded.model_request_parameters,
             run_context=self._context_codec.load(decoded.run_context),
+            attempt=decoded.attempt,
         )
 
 
@@ -395,6 +405,9 @@ class RenderWorkspaceCallTransport(Generic[AgentDepsT], RenderJSONTransport[Work
 
 class RenderParameterTransports(ParameterTransports):
     """Carry every operation's parameters into a Render child task as a JSON object."""
+
+    # `RenderFunctionCallTransport` dumps the arguments by alias.
+    _function_args_by_alias = True
 
     def __init__(self, codec: Callable[[], RenderRunContextCodec[Any]], *, engine_spec: DurabilityEngineSpec) -> None:
         self._codec = codec

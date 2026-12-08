@@ -1,6 +1,7 @@
 from typing import Any, TypeAlias
 
 from pydantic_ai._history_processor import HistoryProcessor
+from pydantic_ai._instructions import AgentInstructions, SourcedInstruction
 from pydantic_ai._run_context import AgentDepsT
 from pydantic_ai.native_tools._tool_search import (
     ToolSearchFunc as ToolSearchFunc,
@@ -10,6 +11,7 @@ from pydantic_ai.native_tools._tool_search import (
 )
 from pydantic_ai.output import OutputContext
 
+from ..toolsets._tool_search import keywords_search
 from ._dynamic import CapabilityFunc, DynamicCapability
 from ._on_event import on_event
 from ._tool_search import ToolSearch
@@ -40,6 +42,8 @@ from .caching import Caching
 from .capability import Capability
 from .citations import Citations
 from .combined import CombinedCapability
+from .compaction import CompactionModelRequest, CompactionRequest, CompactionResult
+from .compaction_threshold import CompactionThreshold
 from .content_filter import RaiseContentFilterError
 from .deferred_tool_handler import HandleDeferredToolCalls
 from .durable_operation import durable_operation
@@ -51,6 +55,8 @@ from .instrumentation import Instrumentation
 from .local_workspace import LocalWorkspace
 from .mcp import MCP, MCPAuthorizationTokenFunc
 from .model_fallback import ModelFallback
+from .model_instructions import ModelInstructions, ModelInstructionsFunc
+from .native_compaction import NativeCompaction
 from .native_or_local import NativeOrLocalTool
 from .native_tool import NativeTool
 from .prefix_tools import PrefixTools
@@ -87,6 +93,7 @@ CAPABILITY_TYPES: dict[str, type[AbstractCapability[Any]]] = {
         BatchModelRequests,
         Caching,
         Citations,
+        CompactionThreshold,
         RaiseContentFilterError,
         FileUnderstanding,
         ImageGeneration,
@@ -95,6 +102,8 @@ CAPABILITY_TYPES: dict[str, type[AbstractCapability[Any]]] = {
         LocalWorkspace,
         MCP,
         ModelFallback,
+        ModelInstructions,
+        NativeCompaction,
         PrefixTools,
         PrepareTools,
         ProcessHistory,
@@ -119,6 +128,7 @@ CAPABILITY_TYPES: dict[str, type[AbstractCapability[Any]]] = {
 __all__ = [
     'AbstractCapability',
     'AgentCapability',
+    'AgentInstructions',
     'AgentModel',
     'AgentNode',
     'CapabilityDescription',
@@ -166,14 +176,18 @@ __all__ = [
     'ResolveModelId',
     'RetryOnModelErrors',
     'ModelFallback',
+    'ModelInstructions',
+    'ModelInstructionsFunc',
     'SelectModel',
     'SetToolMetadata',
+    'SourcedInstruction',
     'Thinking',
     'ToolSearch',
     'ToolSearchFunc',
     'ToolSearchLocalStrategy',
     'ToolSearchNativeStrategy',
     'ToolSearchStrategy',
+    'keywords_search',
     'Toolset',
     'UseThreadExecutor',
     'WebFetch',
@@ -182,6 +196,11 @@ __all__ = [
     'WrapperCapability',
     'XSearch',
     'CombinedCapability',
+    'CompactionModelRequest',
+    'CompactionRequest',
+    'CompactionResult',
+    'CompactionThreshold',
+    'NativeCompaction',
     'DynamicCapability',
     'durable_operation',
     'RequestInput',

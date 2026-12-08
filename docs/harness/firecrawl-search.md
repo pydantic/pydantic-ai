@@ -43,13 +43,14 @@ and scrape endpoints accept keyless requests, and this capability talks to them
 over `httpx2`, which `pydantic-ai-harness` already depends on. The examples use
 an Anthropic model, so set `ANTHROPIC_API_KEY` for them.
 
-```python {title="firecrawl_search.py" test="skip" lint="skip"}
+```python {title="firecrawl_search.py" lint="skip"}
 from pydantic_ai import Agent
 from pydantic_ai_harness import FirecrawlSearch
 
 agent = Agent('{{ anthropic:medium }}', capabilities=[FirecrawlSearch()])
 result = agent.run_sync('What changed in the EU AI Act this year? Cite your sources.')
 print(result.output)
+#> General-purpose AI obligations took effect in August (artificialintelligenceact.eu).
 ```
 
 The capability adds two tools:
@@ -67,7 +68,7 @@ the text.
 
 ## Configuration
 
-```python {title="firecrawl_search_configured.py" test="skip" lint="skip"}
+```python {title="firecrawl_search_configured.py" lint="skip"}
 from pydantic_ai import Agent
 from pydantic_ai_harness import FirecrawlSearch
 
@@ -127,7 +128,7 @@ characters inside is rejected with a `UserError`.
 To configure either explicitly rather than through the environment, pass a
 client:
 
-```python {title="firecrawl_client.py" test="skip" lint="skip"}
+```python {title="firecrawl_client.py" lint="skip"}
 from pydantic_ai_harness.firecrawl import FirecrawlSearch, HttpFirecrawlClient
 
 FirecrawlSearch(client=HttpFirecrawlClient(api_key='fc-...'))
@@ -185,7 +186,7 @@ elsewhere, set `native=True`. `get_page` stays Firecrawl's on every model. To
 use Firecrawl as the fallback of core [`WebSearch`](../capabilities/web-search.md) instead, with
 its native options and no `get_page`, pass its tool:
 
-```python {title="firecrawl_fallback.py" test="skip" lint="skip"}
+```python {title="firecrawl_fallback.py" lint="skip"}
 from pydantic_ai.capabilities import WebSearch
 from pydantic_ai_harness import FirecrawlSearch
 
@@ -217,7 +218,7 @@ capabilities:
       extraction_mode: full_page
 ```
 
-```python
+```python {test="skip - loads agent.yaml from disk"}
 from pydantic_ai import Agent
 from pydantic_ai_harness import FirecrawlSearch
 

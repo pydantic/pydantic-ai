@@ -10,15 +10,16 @@ import ssl
 import subprocess
 import sys
 import time
+import tomllib
 from collections.abc import AsyncGenerator, AsyncIterator, Callable, Iterable, Sequence
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import timedelta
 from importlib.util import find_spec
-from inspect import FrameInfo, unwrap
+from inspect import FrameInfo, currentframe, unwrap
 from pathlib import Path
 from textwrap import indent
-from typing import Any
+from typing import Any, ClassVar
 
 import httpx
 import pytest
@@ -29,6 +30,7 @@ from genai_prices import UpdatePrices
 from genai_prices.data_snapshot import get_snapshot
 from pytest_examples import CodeExample, EvalExample, find_examples
 from pytest_examples.config import ExamplesConfig as BaseExamplesConfig
+from pytest_examples.run_code import Arg, MockPrintFunction, PrintStatement, parent_frame_id
 from pytest_mock import MockerFixture
 
 from pydantic_ai import (
@@ -71,6 +73,7 @@ from pydantic_ai.models.decision import DecisionModel, UnfillableRoute, UnsureRo
 from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
+from pydantic_ai.providers import Provider, infer_provider
 from pydantic_ai.realtime import RealtimeModel
 from pydantic_ai.realtime.codec import (
     AudioDelta,
@@ -86,7 +89,7 @@ from pydantic_ai.realtime.codec import (
 
 from .conftest import TestEnv, legacy_retry_prompt_part, try_import
 from .docs_model_aliases import resolve_model_aliases, restore_model_aliases
-from .function_model_prefix import TOOLS_CHANGE_MID_RUN
+from .function_model_prefix import HOOK_REWRITES_REQUEST, TOOLS_CHANGE_MID_RUN
 from .realtime_connections import InferredConnection
 
 with try_import() as imports_successful:
@@ -118,10 +121,33 @@ class ExamplesConfig(BaseExamplesConfig):
     known_first_party: list[str] = field(default_factory=list[str])
     known_local_folder: list[str] = field(default_factory=list[str])
 
+    # Docs examples are application code, which runs on asyncio as `examples/` does, so they may use the `asyncio`
+    # primitives that `banned-api` bans in backend-neutral code. The other entries still hold.
+    asyncio_bans: ClassVar[frozenset[str]] = frozenset(
+        {
+            'asyncio.sleep',
+            'asyncio.Event',
+            'asyncio.to_thread',
+            'asyncio.wait_for',
+            'asyncio.timeout',
+            'asyncio.Queue',
+            'asyncio.Semaphore',
+            'asyncio.Condition',
+        }
+    )
+
     def ruff_config(self) -> tuple[str, ...]:
         config = super().ruff_config()
         config = tuple(arg for arg in config if not arg.startswith('--config='))
-        config = (*config, '--config', str(Path(__file__).parent.parent / 'pyproject.toml'))
+        pyproject = Path(__file__).parent.parent / 'pyproject.toml'
+        config = (*config, '--config', str(pyproject))
+        lint = tomllib.loads(pyproject.read_text(encoding='utf-8'))['tool']['ruff']['lint']
+        held = ', '.join(
+            f'{json.dumps(name)} = {{ msg = {json.dumps(ban["msg"])} }}'
+            for name, ban in lint['flake8-tidy-imports']['banned-api'].items()
+            if name not in self.asyncio_bans
+        )
+        config = (*config, '--config', f'lint.flake8-tidy-imports.banned-api = {{ {held} }}')
         if self.known_first_party:  # pragma: no branch
             config = (*config, '--config', f'lint.isort.known-first-party = {self.known_first_party}')
         if self.known_local_folder:
@@ -134,10 +160,25 @@ RUNNABLE_HARNESS_PAGES = frozenset(
         'artifact-scanning.md',
         'aws-lambda.md',
         'azure-durable-task.md',
+        'bubblewrap-sandbox.md',
+        'cdp-browser.md',
+        'compaction.md',
+        'computer-use.md',
+        'deny-unanswered.md',
         'detect-loops.md',
+        'firecrawl-search.md',
+        'keenable-search.md',
         'memory.md',
+        'pax.md',
+        'peers.md',
         'permissions.md',
+        'plan-mode.md',
+        'report-remaining-budget.md',
+        'report-tool-errors.md',
+        'smart-search.md',
+        'timers.md',
         'tool-budgets.md',
+        'wrap-up-at-limits.md',
     }
 )
 """`docs/harness` pages whose examples run here; the rest are skipped until they are made runnable."""
@@ -153,6 +194,7 @@ _MOVES_CACHE_PREFIX = {
     'output_functions.py': (
         'the router hands its conversation, without its last response, to an agent with other instructions and tools'
     ),
+    'request_only_history.py': HOOK_REWRITES_REQUEST,
     'wrap_up_near_request_limit.py': (
         'a request-scoped prompt counts down the requests left, and the last request withdraws the function tools'
     ),
@@ -259,7 +301,7 @@ def _patch_optional_mcp_modules(mocker: MockerFixture) -> None:
     else:
         mocker.patch('pydantic_ai.mcp.MCPToolset', return_value=MockMCPServer())
     try:
-        mocker.patch('mcp.server.fastmcp.FastMCP')
+        mocker.patch('fastmcp.FastMCP')
     except (ImportError, AttributeError):
         pass
 
@@ -584,6 +626,7 @@ def test_docs_examples(
     mocker.patch('pydantic_ai.images.infer_image_generation_model', side_effect=mock_infer_image_generation_model)
     mocker.patch('pydantic_ai._utils.group_by_temporal', side_effect=mock_group_by_temporal)
     mocker.patch.object(BatchModelRequests, '__post_init__', fast_batching)
+    mocker.patch.object(MockPrintFunction, '__call__', mock_print)
     mocker.patch('pydantic_evals.reporting.render_numbers._render_duration', side_effect=mock_render_duration)
 
     mocker.patch('httpx.Client.get', side_effect=http_request)
@@ -617,6 +660,7 @@ def test_docs_examples(
     _prepare_heavy_imports(request, mocker, example)
 
     env.set('OPENAI_API_KEY', 'testing')
+    env.set('OPENAI_PROXY_API_KEY', 'testing')
     env.set('GEMINI_API_KEY', 'testing')
     env.set('GOOGLE_API_KEY', 'testing')
     env.set('GROQ_API_KEY', 'testing')
@@ -632,6 +676,7 @@ def test_docs_examples(
     env.set('VERCEL_AI_GATEWAY_API_KEY', 'testing')
     env.set('CEREBRAS_API_KEY', 'testing')
     env.set('NEBIUS_API_KEY', 'testing')
+    env.set('STAV_API_KEY', 'testing')
     env.set('CRUSOE_API_KEY', 'testing')
     env.set('HEROKU_INFERENCE_KEY', 'testing')
     env.set('FIREWORKS_API_KEY', 'testing')
@@ -649,6 +694,7 @@ def test_docs_examples(
     env.set('MOONSHOTAI_API_KEY', 'testing')
     env.set('META_API_KEY', 'testing')
     env.set('DEEPSEEK_API_KEY', 'testing')
+    env.set('OTARI_API_KEY', 'testing')
     env.set('OVHCLOUD_API_KEY', 'testing')
     env.set('ALIBABA_API_KEY', 'testing')
     env.set('SAMBANOVA_API_KEY', 'testing')
@@ -660,6 +706,7 @@ def test_docs_examples(
     env.set('XAI_API_KEY', 'testing')
     env.set('ELEVENLABS_API_KEY', 'testing')
     env.set('TAVILY_API_KEY', 'testing')
+    env.set('EXA_API_KEY', 'testing')
     env.set('ZAI_API_KEY', 'testing')
     env.set('SNOWFLAKE_ACCOUNT', 'myorg-myaccount')
     env.set('SNOWFLAKE_TOKEN', 'testing')
@@ -788,6 +835,22 @@ def custom_include_print(path: Path, frame: FrameInfo, args: Sequence[Any]) -> b
     return path.samefile(frame.filename) or frame.filename.endswith('test_examples.py')
 
 
+# `MockPrintFunction.__call__` finds its caller with `inspect.stack()`, which scans `sys.modules` on every print for
+# each frame whose file belongs to no module: https://github.com/pydantic/pytest-examples/issues/102. This replacement
+# finds the caller by walking `f_back` and keeps upstream's private filter and line lookup, hence the
+# `reportPrivateUsage` ignores.
+def mock_print(self: MockPrintFunction, *args: Any, sep: str = ' ', **kwargs: Any) -> None:
+    caller = currentframe()
+    for _ in range(parent_frame_id):
+        assert caller is not None
+        caller = caller.f_back
+    assert caller is not None
+    frame = FrameInfo(caller, caller.f_code.co_filename, caller.f_lineno, caller.f_code.co_name, None, None)
+    if self._include_file(frame, args):  # pyright: ignore[reportPrivateUsage]
+        line = self._find_line_number(frame)  # pyright: ignore[reportPrivateUsage]
+        self.statements.append(PrintStatement(line, sep, [Arg(arg) for arg in args]))
+
+
 def http_request(url: str, **kwargs: Any) -> httpx.Response:
     # sys.stdout.write(f'GET {args=} {kwargs=}\n')
     request = httpx.Request('GET', url, **kwargs)
@@ -848,6 +911,7 @@ class MockMCPServer(AbstractToolset[Any]):
 
 
 text_responses: dict[str, str | ToolCallPart | Sequence[ToolCallPart]] = {
+    'Write to me at [email].': 'I will.',
     # docs/models/openai.md
     'Triage the open tickets.': 'The open tickets are triaged.',
     'Draft the replies.': 'The replies are drafted.',
@@ -969,6 +1033,7 @@ text_responses: dict[str, str | ToolCallPart | Sequence[ToolCallPart]] = {
         'The first known use of "hello, world" was in a 1974 textbook about the C programming language.'
     ),
     'What is my balance?': ToolCallPart(tool_name='customer_balance', args={'include_pending': True}),
+    'Draft the invoice for order ord_8Kq2Zp.': ToolCallPart(tool_name='build_invoice', args={'order_id': 'ord_8Kq2Zp'}),
     'Was I refunded for the duplicate charge on my last statement?': ToolCallPart(
         tool_name='load_capability', args={'id': 'refunds'}
     ),
@@ -1003,6 +1068,21 @@ text_responses: dict[str, str | ToolCallPart | Sequence[ToolCallPart]] = {
     'square size 10, circle size 20, triangle size 30': ToolCallPart(
         tool_name='final_result_list_2',
         args={'response': [10, 20, 30]},
+    ),
+    '<contract>\nInvoices are payable within 30 days of receipt. Late payments accrue\ninterest at 1.5% per month.\n</contract>': ToolCallPart(
+        tool_name='final_result',
+        args={
+            'facts': [
+                {
+                    'statement': 'Invoices are due 30 days after receipt.',
+                    'quote': 'Invoices are payable within 30 days of receipt.',
+                },
+                {
+                    'statement': 'Late payments accrue 1.5% interest per month.',
+                    'quote': 'Late payments accrue 1.5% monthly interest.',
+                },
+            ]
+        },
     ),
     'get me users who were last active yesterday.': ToolCallPart(
         tool_name='final_result_Success',
@@ -1137,6 +1217,7 @@ text_responses: dict[str, str | ToolCallPart | Sequence[ToolCallPart]] = {
         tool_name='final_result',
         args={'name': 'John Doe', 'age': 30},
     ),
+    'Did the build pass?': ToolCallPart(tool_name='final_result', args={'verdict': 'pass'}),
     'The kettle leaks everywhere. I just want my money back.': ToolCallPart(
         tool_name='final_result', args={'intent': 'refund', 'summary': 'Leaking kettle, customer wants a refund.'}
     ),
@@ -1163,6 +1244,7 @@ text_responses: dict[str, str | ToolCallPart | Sequence[ToolCallPart]] = {
     'Remember that I live in Mexico City': "Got it! I've recorded that you live in Mexico City. I'll remember this for future reference.",
     'Where do I live?': 'You live in Mexico City.',
     'Tell me about the pydantic/pydantic-ai repo.': 'The pydantic/pydantic-ai repo is a Python agent framework for building Generative AI applications.',
+    'Use Google Maps to find the address of the Eiffel Tower.': 'The Eiffel Tower is at Av. Gustave Eiffel, 75007 Paris, France.',
     'What do I have on my calendar today?': "You're going to spend all day playing with Pydantic AI.",
     'Write a long story about a cat': 'Once upon a time, there was a curious cat named Whiskers who loved to explore the world around him...',
     'What is the first sentence on https://ai.pydantic.dev?': 'Pydantic AI is a Python agent framework designed to make it less painful to build production grade applications with Generative AI.',
@@ -1195,7 +1277,58 @@ text_responses: dict[str, str | ToolCallPart | Sequence[ToolCallPart]] = {
     'Refund order 1234, it arrived broken.': ToolCallPart(
         tool_name='issue_refund', args={'order_id': '1234', 'amount': 50}, tool_call_id='issue_refund_1234'
     ),
+    # docs/common-tools.md
+    'Can you list the top five highest-grossing animated films of 2025?': 'I looked into several sources on animated box‐office performance in 2025, and while detailed\nrankings can shift as more money is tallied, multiple independent reports have already\nhighlighted a couple of record‐breaking shows. For example:\n\n• Ne Zha 2 – News outlets (Variety, Wikipedia\'s "List of animated feature films of 2025", and others)\n    have reported that this Chinese title not only became the highest‑grossing animated film of 2025\n    but also broke records as the highest‑grossing non‑English animated film ever. One article noted\n    its run exceeded US$1.7 billion.\n• Inside Out 2 – According to data shared on Statista and in industry news, this Pixar sequel has been\n    on pace to set new records (with some sources even noting it as the highest‑grossing animated film\n    ever, as of January 2025).\n\nBeyond those two, some entertainment trade sites (for example, a Just Jared article titled\n"Top 10 Highest-Earning Animated Films at the Box Office Revealed") have begun listing a broader\ntop‑10. Although full consolidated figures can sometimes differ by source and are updated daily during\na box‑office run, many of the industry trackers have begun to single out five films as the biggest\nearners so far in 2025.\n\nUnfortunately, although multiple articles discuss the "top animated films" of 2025, there isn\'t yet a\nsingle, universally accepted list with final numbers that names the complete top five. (Box‑office\nrankings, especially mid‑year, can be fluid as films continue to add to their totals.)\n\nBased on what several sources note so far, the two undisputed leaders are:\n1. Ne Zha 2\n2. Inside Out 2\n\nThe remaining top spots (3–5) are reported by some outlets in their "Top‑10 Animated Films"\nlists for 2025 but the titles and order can vary depending on the source and the exact cut‑off\ndate of the data. For the most up‑to‑date and detailed ranking (including the 3rd, 4th, and 5th\nhighest‑grossing films), I recommend checking resources like:\n• Wikipedia\'s "List of animated feature films of 2025" page\n• Box‑office tracking sites (such as Box Office Mojo or The Numbers)\n• Trade articles like the one on Just Jared\n\nTo summarize with what is clear from the current reporting:\n1. Ne Zha 2\n2. Inside Out 2\n3–5. Other animated films (yet to be definitively finalized across all reporting outlets)\n\nIf you\'re looking for a final, consensus list of the top five, it may be best to wait until\nthe 2025 year‑end box‑office tallies are in or to consult a regularly updated entertainment industry source.\n\nWould you like help finding a current source or additional details on where to look for the complete updated list?',
+    'What is on https://ai.pydantic.dev?': 'Pydantic AI is a Python agent framework for building AI applications.',
+    'Tell me the top news in the GenAI world, give me links.': "Here are some of the top recent news articles related to GenAI:\n\n1. How CLEAR users can improve risk analysis with GenAI – Thomson Reuters\n   Read more: https://legal.thomsonreuters.com/blog/how-clear-users-can-improve-risk-analysis-with-genai/\n   (This article discusses how CLEAR's new GenAI-powered tool streamlines risk analysis by quickly summarizing key information from various public data sources.)\n\n2. TELUS Digital Survey Reveals Enterprise Employees Are Entering Sensitive Data Into AI Assistants More Than You Think – FT.com\n   Read more: https://markets.ft.com/data/announce/detail?dockey=600-202502260645BIZWIRE_USPRX____20250226_BW490609-1\n   (This news piece highlights findings from a TELUS Digital survey showing that many enterprise employees use public GenAI tools and sometimes even enter sensitive data.)\n\n3. The Essential Guide to Generative AI – Virtualization Review\n   Read more: https://virtualizationreview.com/Whitepapers/2025/02/SNOWFLAKE-The-Essential-Guide-to-Generative-AI.aspx\n   (This guide provides insights into how GenAI is revolutionizing enterprise strategies and productivity, with input from industry leaders.)\n\nFeel free to click on the links to dive deeper into each story!",
+    'What are the latest developments in quantum computing?': 'Recent work focuses on error-corrected logical qubits.',
+    # docs/input.md
+    'What company is this logo from?': (
+        'This is the logo for Pydantic, a data validation and settings management library in Python.'
+    ),
+    'What is the main content of this document?': (
+        "This document is the technical report introducing Gemini 1.5, Google's latest large language model..."
+    ),
+    'Summarize the key points from this text.': 'Pydantic AI is a Python agent framework that accepts multimodal input.',
+    'Why did the total jump?': 'The cart total is now $949.00 because product 42 was added.',
+    # docs/models/bedrock.md
+    'Search for Python best practices': 'Follow PEP 8, write tests and use type hints.',
+    'First question': 'The documentation answers it in its first section.',
+    'Question': 'The answer draws on the three most recent contexts.',
+    # docs/models/google.md
+    'Hello!': 'Hello! How can I help you today?',
+    'What is this video about?': 'It is the music video for "Never Gonna Give You Up" by Rick Astley.',
+    'Summarize the important moments with timestamps.': '0:00 intro, 0:43 first chorus, 1:50 second verse.',
+    'Write the complete specification.': 'The complete specification follows, section by section.',
+    # docs/models/huggingface.md
+    'Your prompt here': 'Here is my answer.',
+    # docs/models/deepseek.md
+    'Read https://example.com and summarize the page.': 'The page is the example domain, reserved for documentation.',
+    # docs/models/openrouter.md
+    'Answer using the reference material.': 'The reference material covers this in its overview.',
+    'rm -rf /var/lib/postgresql/data': ToolCallPart(tool_name='final_result', args={'irreversible': True}),
+    # docs/harness/keenable-search.md
+    'What changed in the EU AI Act this year? Cite your sources.': 'General-purpose AI obligations took effect in August (artificialintelligenceact.eu).',
+    # docs/harness/peers.md
+    'Use list_peers to find bob, then send_message with your findings about the migration.': 'Sent bob my findings.',
+    'Review the migration findings sent by alice.': 'The migration findings look sound.',
+    # docs/harness/smart-search.md
+    'Where do we retry failed webhook deliveries?': 'In the webhook delivery worker.',
+    # docs/harness/timers.md
+    'Check the deployment status in 5 minutes and report back.': 'The deployment finished and all health checks pass.',
+    # docs/native-tools.md
+    'Design a caching strategy for our API. Consult your advisor first.': 'Cache reads at the edge and invalidate on write.',
+    'What does the collection say about pydantic?': 'Based on the collection, Pydantic is ...',
 }
+
+
+def _text_response(response: str | ToolCallPart | Sequence[ToolCallPart]) -> ModelResponse:  # pragma: lax no cover
+    if isinstance(response, str):
+        return ModelResponse(parts=[TextPart(response)])
+    elif isinstance(response, Sequence):
+        return ModelResponse(parts=list(response))
+    return ModelResponse(parts=[response])
+
 
 model_routes: dict[str, str] = {
     'What does this repo do?': 'fast',
@@ -1394,7 +1527,10 @@ async def model_logic(  # noqa: C901
                     )
                 ]
             )
-        assert isinstance(m.content, str)
+        if not isinstance(m.content, str):
+            # A multimodal prompt is looked up by its last text part, the question.
+            prompt = next(p for p in reversed(m.content) if isinstance(p, str))
+            return _text_response(text_responses[prompt])
         if m.content == 'Mark task 1 as done, then stop without saying anything.' and any(
             t.name == 'mark_task_done' for t in info.function_tools
         ):
@@ -1451,6 +1587,21 @@ async def model_logic(  # noqa: C901
             return ModelResponse(
                 parts=[ToolCallPart(tool_name='final_result', args={'reason': '-', 'pass': True, 'score': 1.0})]
             )
+        elif m.content.startswith('<Output>') and info.output_tools:
+            # docs/evals/evaluators/llm-judge.md: a `StructuredJudge` prompt carries only the material to
+            # judge, and every question is a field of the output type it is asked to fill.
+            output_tool = info.output_tools[0]
+            answers: dict[str, Any] = {}
+            for name, prop in output_tool.parameters_json_schema['properties'].items():
+                if options := prop.get('enum'):
+                    answers[name] = options[0]
+                elif prop.get('type') == 'boolean':
+                    answers[name] = True
+                elif prop.get('type') == 'number':
+                    answers[name] = 0.5
+                else:  # pragma: no cover
+                    raise ValueError(f'No stock answer for a {prop!r} question')
+            return ModelResponse(parts=[ToolCallPart(tool_name=output_tool.name, args=answers)])
         elif m.content.startswith('Question '):
             # Handle concurrency example prompts like "Question 0", "Question 1", etc.
             return ModelResponse(parts=[TextPart(f'Answer to {m.content}')])
@@ -1589,12 +1740,7 @@ async def model_logic(  # noqa: C901
             # docs/models/decision.md: the language model behind Jev takes the step Jev's route pick was unsure of
             return ModelResponse(parts=[_structured_output(info, 'Ticket', {'urgent': False})])
         elif response := text_responses.get(m.content):
-            if isinstance(response, str):
-                return ModelResponse(parts=[TextPart(response)])
-            elif isinstance(response, Sequence):
-                return ModelResponse(parts=list(response))
-            else:
-                return ModelResponse(parts=[response])
+            return _text_response(response)
         elif m.content == 'You have charged me twice and my account is now overdrawn. I need this reversed today.':
             # docs/models/decision.md: the prompt is the ticket, the questions are on the output type
             return ModelResponse(
@@ -1847,6 +1993,27 @@ async def model_logic(  # noqa: C901
         return ModelResponse(parts=[ToolCallPart(tool_name='do_work', args={}, tool_call_id='pyd_ai_tool_call_id')])
     elif isinstance(m, ToolReturnPart) and m.tool_name == 'get_order_status':
         return ModelResponse(parts=[TextPart('Order 1234 shipped on 2032-01-02.')])
+    elif (
+        isinstance(m, RetryPromptPart)  # pyright: ignore[reportDeprecated]
+        and isinstance(m.content, str)
+        and m.content.startswith('These quotes do not appear in the contract:')
+    ):
+        # docs/output.md grounding validator: the retry quotes the contract verbatim, across its line break
+        args = {
+            'facts': [
+                {
+                    'statement': 'Invoices are due 30 days after receipt.',
+                    'quote': 'Invoices are payable within 30 days of receipt.',
+                },
+                {
+                    'statement': 'Late payments accrue 1.5% interest per month.',
+                    'quote': 'Late payments accrue interest at 1.5% per month.',
+                },
+            ]
+        }
+        return ModelResponse(
+            parts=[ToolCallPart(tool_name='final_result', args=args, tool_call_id='pyd_ai_tool_call_id')]
+        )
     elif isinstance(m, RetryPromptPart) and m.tool_name == 'calc_volume':  # pyright: ignore[reportDeprecated]
         return ModelResponse(
             parts=[ToolCallPart(tool_name='calc_volume', args={'size': 6}, tool_call_id='pyd_ai_tool_call_id')]
@@ -2134,13 +2301,16 @@ def mock_infer_image_generation_model(model: ImageGenerationModel | str) -> Imag
     return TestImageGenerationModel(actual_model.model_name, provider_name=actual_model.system)
 
 
-def mock_infer_model(model: Model | KnownModelName | str) -> Model:
+def mock_infer_model(
+    model: Model | KnownModelName | str, provider_factory: Callable[[str], Provider[Any]] = infer_provider
+) -> Model:
     if model == 'test':
         return TestModel()
 
     if isinstance(model, str):
-        # Use the non-mocked model inference to ensure we get the same model name the user would
-        model = infer_model(model)
+        # Use the non-mocked model inference to ensure we get the same model name the user would. An agent spec's
+        # model with a configured provider passes its provider in `provider_factory`.
+        model = infer_model(model, provider_factory)
 
     if isinstance(model, FallbackModel):
         # When a fallback model is encountered, replace any OpenAIChatModel with a model that will raise a ModelHTTPError.

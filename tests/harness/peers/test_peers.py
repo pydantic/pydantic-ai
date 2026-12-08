@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import gc
 import re
+import weakref
 from collections.abc import AsyncIterator, Sequence
 from copy import deepcopy
 from dataclasses import replace
@@ -47,6 +49,13 @@ from pydantic_ai_harness.peers import (
     PeerSender,
     read_peer_message,
 )
+from tests.harness._legacy_durable_wrappers import (
+    LEGACY_DURABLE_WRAPPERS,
+    LEGACY_WRAPPER_NOUNS,
+    LegacyDurableWrapper,
+    wrap_in_legacy_durable_agent,
+)
+from tests.harness._recording_durability import RecordingDurability
 
 
 def message(text: str = 'hello', *, id: str = 'first') -> PeerMessage:
@@ -72,6 +81,7 @@ def request_text(messages: Sequence[ModelMessage]) -> str:
     text = ModelMessagesTypeAdapter.dump_json(list(messages), indent=2).decode()
     text = re.sub(r'\b[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}\b', '<id>', text)
     text = re.sub(r'\b[0-9a-f]{32}\b', '<id>', text)
+    text = re.sub(r'"duration": "PT[^"]*"', '"duration": "<duration>"', text)
     return re.sub(r'\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})', '<datetime>', text)
 
 
@@ -373,9 +383,12 @@ class TestPeers:
     "model_name": "function:respond:stream",
     "model_id": "function:function:respond:stream",
     "timestamp": "<datetime>",
+    "request_timestamp": "<datetime>",
+    "duration": "<duration>",
     "kind": "response",
     "provider_name": null,
     "provider_url": null,
+    "pricing_provider": null,
     "canonical_system": null,
     "provider_details": null,
     "provider_response_id": null,
@@ -689,6 +702,7 @@ class TestPeers:
         "content": "finished",
         "tool_call_id": "pyd_ai_tool_call_id__wait_tool",
         "tool_kind": null,
+        "ui_visibility": null,
         "metadata": null,
         "timestamp": "<datetime>",
         "outcome": "success",
@@ -1021,32 +1035,27 @@ class TestPeers:
         assert await inbox.pending() == []
         assert await LocalPeerInbox(path=path).pending() == []
 
-    @pytest.mark.parametrize('engine', ['temporal', 'dbos', 'prefect'])
-    def test_live_peers_reject_durable_execution_before_a_tool_call(
-        self, engine: Literal['temporal', 'dbos', 'prefect']
-    ) -> None:
-        durability: AbstractCapability[object]
-        if engine == 'temporal':
-            pytest.importorskip('temporalio')
-            from pydantic_ai.durable_exec.temporal import TemporalDurability
+    @pytest.mark.parametrize('wrapper', LEGACY_DURABLE_WRAPPERS)
+    def test_rejects_legacy_durable_wrapper_at_construction(self, wrapper: LegacyDurableWrapper) -> None:
+        agent = Agent(TestModel(), name='peers_legacy', capabilities=[Peers(InMemoryPeerNetwork())])
+        engine, _, _ = LEGACY_WRAPPER_NOUNS[wrapper]
+        with pytest.raises(
+            UserError,
+            match=(
+                f'`Peers` does not support durable execution with {engine}, so the deprecated `{wrapper}` cannot '
+                'wrap an agent '
+                'that uses it: inbox reads and peer sends are not recorded, so a replay could deliver different '
+                'messages'
+            ),
+        ):
+            wrap_in_legacy_durable_agent(wrapper, agent)
 
-            durability = TemporalDurability()
-        elif engine == 'dbos':
-            pytest.importorskip('dbos')
-            from pydantic_ai.durable_exec.dbos import DBOSDurability
-
-            durability = DBOSDurability()
-        else:
-            pytest.importorskip('prefect')
-            from pydantic_ai.durable_exec.prefect import PrefectDurability
-
-            durability = PrefectDurability()
-        network = ScriptedNetwork([])
-        with pytest.raises(UserError, match='Peers does not support durable execution'):
-            Agent(
-                text_model(), name='peers', deps_type=object, capabilities=[Peers[object](network=network), durability]
-            )
-        assert network.sent == []
+    def test_a_refused_durable_agent_leaves_its_network_handle_free(self) -> None:
+        """The agent refuses `Peers` before it binds, so it never joins the network."""
+        network = InMemoryPeerNetwork()
+        with pytest.raises(UserError, match='`Peers` does not support durable execution'):
+            Agent(TestModel(), name='peers', capabilities=[Peers(network), RecordingDurability()])
+        Agent(TestModel(), name='peers', capabilities=[Peers(network)])
 
     async def test_accepting_flag_controls_new_messages_without_discarding_pending(self) -> None:
         inbox = LocalPeerInbox(accepting=False)
@@ -1058,6 +1067,90 @@ class TestPeers:
         inbox.accepting = False
         assert await inbox.pending() == [first]
         assert (await inbox.receive(message(id='another'))).status == 'refused'
+
+    async def test_network_joins_each_agent_under_its_name(self) -> None:
+        network = InMemoryPeerNetwork()
+        peers = Peers(network)
+        alice = Agent(
+            sequence_model([('send_message', {'to': 'bob', 'text': 'migration done'})]),
+            name='alice',
+            capabilities=[peers],
+        )
+        bob = Agent(text_model(), name='bob', capabilities=[peers])
+        sent = await alice.run('tell bob')
+        assert tool_results(sent.all_messages()) == snapshot(
+            ['bob has no active run: message queued (1 pending). It reads it at its next model request. id <id>']
+        )
+        received = await bob.run('read')
+        assert [(part.sender, part.content) for part in peer_parts(received.all_messages())] == [
+            ('alice', 'migration done')
+        ]
+
+    async def test_network_join_takes_a_handle_and_inbox(self) -> None:
+        network = InMemoryPeerNetwork()
+        Agent(text_model(), capabilities=[Peers(network, handle='api', inbox=LocalPeerInbox(accepting=False))])
+        sender = network.join(handle='client')
+        (api,) = await sender.peers()
+        assert (api.handle, api.accepts_messages) == ('api', False)
+
+    async def test_binding_the_same_agent_again_joins_once(self) -> None:
+        network = InMemoryPeerNetwork()
+        peers = Peers(network)
+
+        def per_run(ctx: RunContext[object]) -> Peers[object]:
+            return Peers(network)
+
+        bob = Agent(text_model(), name='bob')
+        carol = Agent(text_model(), name='carol', capabilities=[per_run])
+        for prompt in ('first', 'second'):
+            await bob.run(prompt, capabilities=[peers])
+            await bob.run(prompt, capabilities=[Peers(network)])
+            await carol.run(prompt)
+        probe = network.join(handle='probe')
+        peers_by_handle = {peer.handle: peer for peer in await probe.peers()}
+        assert sorted(peers_by_handle) == ['bob', 'carol']
+        await probe.send(peers_by_handle['carol'].id, 'hello', key='hello')
+        received = await carol.run('read')
+        assert [(part.sender, part.content) for part in peer_parts(received.all_messages())] == [('probe', 'hello')]
+
+    async def test_joining_does_not_keep_the_agent_alive(self) -> None:
+        network = InMemoryPeerNetwork()
+        agent = weakref.ref(Agent(text_model(), name='transient', capabilities=[Peers(network)]))
+        gc.collect()
+        assert agent() is None
+        assert [peer.handle for peer in await network.join(handle='probe').peers()] == ['transient']
+
+    def test_network_join_needs_a_unique_handle(self) -> None:
+        network = InMemoryPeerNetwork()
+        with pytest.raises(UserError, match=re.escape('give the agent a `name`, or pass `Peers(network, handle=...)`')):
+            Agent(text_model(), capabilities=[Peers(network)])
+        Agent(text_model(), name='bob', capabilities=[Peers(network)])
+        with pytest.raises(UserError, match="Peer handle 'bob' is already in use"):
+            Agent(text_model(), name='bob', capabilities=[Peers(network)])
+
+    def test_handle_and_inbox_must_fit_the_network(self) -> None:
+        class ProtocolOnlyInbox:
+            async def take(self, run_id: str) -> Sequence[PeerMessage]:
+                raise NotImplementedError
+
+            async def acknowledge(self, message_id: str) -> None:
+                raise NotImplementedError
+
+            async def release(self, run_id: str) -> None:
+                raise NotImplementedError
+
+        connection = InMemoryPeerNetwork().join(handle='a')
+        with pytest.raises(UserError, match=re.escape('a host connection has its own')):
+            Agent(text_model(), capabilities=[Peers(connection, handle='b')])  # pyright: ignore[reportArgumentType]
+        with pytest.raises(UserError, match=re.escape('delivers to a `LocalPeerInbox`')):
+            Agent(text_model(), name='b', capabilities=[Peers(InMemoryPeerNetwork(), inbox=ProtocolOnlyInbox())])  # pyright: ignore[reportCallIssue,reportArgumentType]
+
+    async def test_rejoining_with_another_inbox_is_rejected(self) -> None:
+        network = InMemoryPeerNetwork()
+        agent = Agent(text_model(), name='bob')
+        await agent.run('first', capabilities=[Peers(network, inbox=LocalPeerInbox())])
+        with pytest.raises(UserError, match="The agent already joined as 'bob' with another inbox"):
+            await agent.run('second', capabilities=[Peers(network, inbox=LocalPeerInbox())])
 
     async def test_join_without_an_inbox_is_send_only(self) -> None:
         network = InMemoryPeerNetwork()

@@ -1,28 +1,29 @@
 from __future__ import annotations
 
 import warnings
-from collections.abc import AsyncIterable, Awaitable, Callable, Generator, Mapping, Sequence
+from collections import Counter
+from collections.abc import AsyncIterable, Awaitable, Callable, Generator, Iterable, Mapping, Sequence
 from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any, Literal, TypeAlias, cast
+from weakref import WeakValueDictionary
 
 from pydantic_core import PydanticSerializationError
-from temporalio import workflow
+from temporalio import activity, workflow
 from temporalio.client import Client, WorkflowHandle
-from temporalio.workflow import ActivityConfig
+from temporalio.workflow import ActivityCancellationType, ActivityConfig, LocalActivityConfig
 
-from pydantic_ai._agent_graph import set_agent_graph_sleep
 from pydantic_ai._cancel import provide_run_deadline
 from pydantic_ai._durable_replay import replay_scope
+from pydantic_ai._run_context import dispatch_event_ahead
 from pydantic_ai._utils import aclose_if_supported, await_maybe
 from pydantic_ai.agent import EventStreamHandler
 from pydantic_ai.agent.abstract import AbstractAgent
 from pydantic_ai.capabilities.abstract import AbstractCapability, CapabilityOrdering, WrapRunHandler
-from pydantic_ai.capabilities.retry_on_model_errors import RetryOnModelErrors
-from pydantic_ai.capabilities.wrapper import WrapperCapability
 from pydantic_ai.durable_exec._base import (
     MODEL_RESPONSE_STREAM_EVENT_TYPES,
+    REJECTED_EVENT_DISPATCH_PATCH,
     BaseDurabilityCapability,
     capability_selects_child_workflow,
     conversation_id_from_run_id,
@@ -35,7 +36,7 @@ from pydantic_ai.durable_exec._operation import (
     ToolsetValidateToolArgumentsId,
 )
 from pydantic_ai.durable_exec._toolset import DurableToolsetBase
-from pydantic_ai.durable_exec._utils import disable_threads, managed_model_scope
+from pydantic_ai.durable_exec._utils import disable_threads, has_retry_on_model_errors, managed_model_scope
 from pydantic_ai.exceptions import (
     ModelAPIError,
     ModelQuotaExceededError,
@@ -43,7 +44,8 @@ from pydantic_ai.exceptions import (
     ModelRequestTimeout,
     UserError,
 )
-from pydantic_ai.messages import AgentStreamEvent, ModelResponse
+from pydantic_ai.external_events import external_event_scope
+from pydantic_ai.messages import AgentStreamEvent, ModelResponse, ModelResponseRejectedEvent
 from pydantic_ai.models import Model, ModelRequestContext, ModelRequestParameters, infer_model
 from pydantic_ai.output import OutputDataT
 from pydantic_ai.run import AgentRunResult
@@ -56,11 +58,14 @@ from ._event_stream import (
     WorkflowStreamTopic,
     _coerce_workflow_stream_topic,  # pyright: ignore[reportPrivateUsage]
     publish_agent_event,
+    publish_agent_event_ahead,
     publish_agent_result,
     stream_agent_events,
     workflow_stream_event_handler,
 )
+from ._external_events import TemporalExternalEventWaiter, ask_activity
 from ._function_toolset import gate_tool_instance_defaults
+from ._keep_partial import keeps_partial_on_cancel
 from ._operation_backend import (
     TemporalBoundOperation,
     TemporalOperationBackend,
@@ -92,6 +97,19 @@ _STABLE_DEFAULT_RUN_ID_PATCH = 'pydantic_ai:stable_default_run_id'
 
 _DURABLE_COUNT_TOKENS_PATCH = 'pydantic_ai:durable_count_tokens'
 """`workflow.patched()` ID marking histories in which a count ahead of a request runs in an activity."""
+
+_PUBLISH_BEFORE_CONTINUE_AS_NEW_PATCH = 'pydantic_ai:publish_buffered_events_before_continue_as_new'
+"""`workflow.patched()` ID marking histories in which the run's buffered events were published before `continue_as_new`."""
+
+_DELIVER_BEFORE_CONTINUE_AS_NEW_PATCH = 'pydantic_ai:deliver_buffered_events_before_continue_as_new'
+"""`workflow.patched()` ID marking histories in which the run's buffered events reached its listeners and
+`event_stream_handler` before `continue_as_new`."""
+
+_MAX_DELIVERY_ROUNDS = 100
+"""How many rounds of events emitted by listeners `_deliver_buffered_events` delivers before giving up."""
+
+_RECORD_WRAPPER_TOOLSET_LEAVES_PATCH = 'pydantic_ai:record_wrapper_toolset_leaves'
+"""`workflow.patched()` ID marking histories in which a capability's `get_wrapper_toolset` leaves ran in activities."""
 
 _DEFAULT_NON_RETRYABLE_MODEL_ERRORS: tuple[type[ModelAPIError], ...] = (
     ModelRequestRejectedError,
@@ -180,6 +198,8 @@ class TemporalDurability(BaseDurabilityCapability[AgentDepsT]):
 
     engine_spec = TEMPORAL_ENGINE_SPEC
 
+    _records_wrapper_toolset_leaves = True
+
     run_context_type: type[TemporalRunContext[AgentDepsT]]
     """The `TemporalRunContext` subclass used to serialize/deserialize the run context."""
 
@@ -265,8 +285,9 @@ class TemporalDurability(BaseDurabilityCapability[AgentDepsT]):
                 own class. Defaults to the errors another attempt can't fix:
                 [`ModelRequestRejectedError`][pydantic_ai.exceptions.ModelRequestRejectedError] (which covers
                 [`ModelContextWindowExceededError`][pydantic_ai.exceptions.ModelContextWindowExceededError],
-                [`ModelAuthenticationError`][pydantic_ai.exceptions.ModelAuthenticationError] and
-                [`ModelNotFoundError`][pydantic_ai.exceptions.ModelNotFoundError]),
+                [`ModelAuthenticationError`][pydantic_ai.exceptions.ModelAuthenticationError],
+                [`ModelNotFoundError`][pydantic_ai.exceptions.ModelNotFoundError] and
+                [`ModelSchemaTooComplexError`][pydantic_ai.exceptions.ModelSchemaTooComplexError]),
                 [`ModelQuotaExceededError`][pydantic_ai.exceptions.ModelQuotaExceededError] and
                 [`ModelRequestTimeout`][pydantic_ai.exceptions.ModelRequestTimeout]. A list you pass replaces
                 the default, and `()` lets the retry policy retry every model error. When the agent is built
@@ -298,6 +319,9 @@ class TemporalDurability(BaseDurabilityCapability[AgentDepsT]):
         self.run_context_type = run_context_type
         self.continue_as_new = continue_as_new
         self._deps_type = deps_type
+        # Events the handler got ahead of the stream, keyed by identity. Held weakly, so an event the stream never
+        # reaches, because its run continued as new or ended, leaves with its run, and its `id()` with it.
+        self._handled_ahead: WeakValueDictionary[int, AgentStreamEvent] = WeakValueDictionary()
         self._non_retryable_model_errors = tuple(non_retryable_model_errors)
 
         # An unknown key, or a value Temporal's own types don't accept, would only fail when the
@@ -349,6 +373,7 @@ class TemporalDurability(BaseDurabilityCapability[AgentDepsT]):
 
         # Populated by for_agent().
         self._operation_backend: TemporalOperationBackend | None = None
+        self._external_event_waiter: TemporalExternalEventWaiter | None = None
         self._child_workflow_metadata_capability = False
         self._retry_on_model_errors = False
         """Whether the agent was built with `RetryOnModelErrors`, so the model activity doesn't retry model errors."""
@@ -373,7 +398,7 @@ class TemporalDurability(BaseDurabilityCapability[AgentDepsT]):
         self._child_workflow_metadata_capability = False
         agent.root_capability.apply(self._detect_child_workflow_metadata)
         non_retryable_model_errors = self._non_retryable_model_errors
-        self._retry_on_model_errors = _has_retry_on_model_errors(agent.root_capability)
+        self._retry_on_model_errors = has_retry_on_model_errors(agent.root_capability)
         if self._retry_on_model_errors:
             # `RetryOnModelErrors` retries model errors in the workflow, waiting on a durable timer, so the activity
             # doesn't retry them too: its retry policy is left to crashes and timeouts, which never reach a hook.
@@ -449,6 +474,20 @@ class TemporalDurability(BaseDurabilityCapability[AgentDepsT]):
         # --- Toolset wrapping ---
         self._register_toolsets(agent)
 
+        # A local activity calls an external-event wait's `ask`, so it takes the activity config's
+        # timeouts, retry policy and cancellation type, the settings a local activity has.
+        config = self.activity_config
+        self._external_event_waiter = TemporalExternalEventWaiter(
+            ask_activity=ask_activity(self.name),
+            ask_config=LocalActivityConfig(
+                start_to_close_timeout=config.get('start_to_close_timeout'),
+                schedule_to_close_timeout=config.get('schedule_to_close_timeout'),
+                schedule_to_start_timeout=config.get('schedule_to_start_timeout'),
+                retry_policy=config.get('retry_policy'),
+                cancellation_type=config.get('cancellation_type', ActivityCancellationType.TRY_CANCEL),
+            ),
+        )
+
     def _wrap_other_leaf_toolset(self, ts: AbstractToolset[AgentDepsT]) -> WrapperToolset[AgentDepsT] | None:
         ts_id = ts.id
         toolset_activity_config = self.activity_config.copy()
@@ -504,25 +543,7 @@ class TemporalDurability(BaseDurabilityCapability[AgentDepsT]):
         metadata = typed_tool.tool_def.metadata if typed_tool is not None else None
         metadata_config = metadata.get('temporal') if metadata is not None else None
         if is_child_workflow_metadata(metadata_config):
-            if set(metadata_config) != {'child_workflow'}:
-                raise UserError(f'Tool {name!r} has invalid Temporal metadata: `child_workflow` must be the only key.')
-            # Argument validation never executes the tool body, so it remains an activity even when the call is a child.
-            if isinstance(operation_id, ToolsetValidateToolArgumentsId) and operation_id.toolset_kind == 'function':
-                return base_config
-            if not isinstance(operation_id, ToolsetCallToolId) or operation_id.toolset_kind != 'function':
-                raise UserError('Temporal child workflows are only supported for function tool calls.')
-            assert isinstance(tool, FunctionToolsetTool)
-            if not tool.is_async:
-                raise UserError(
-                    f'Temporal metadata for tool {name!r} selects a child workflow, but non-async tools '
-                    'cannot run in workflow code. Make the tool function async instead.'
-                )
-            child_config = validate_child_workflow_config(metadata_config['child_workflow'], f'tool {name!r} metadata')
-            # Like an activity, a child never retries the framework's deterministic errors. Without a policy, Temporal
-            # doesn't retry a child workflow at all, so that default is left alone.
-            if (retry_policy := child_config.get('retry_policy')) is not None:
-                child_config['retry_policy'] = with_non_retryable_errors(retry_policy)
-            return ChildWorkflowOperationConfig(child_workflow=child_config)
+            return self._child_workflow_tool_config(operation_id, tool, name, metadata_config, base_config)
         config = resolve_tool_activity_config(typed_tool, name, {})
         if config is False:
             # The tool-kind checks read `operation_id.toolset_kind` rather than the type of `tool.toolset`: the
@@ -550,6 +571,35 @@ class TemporalDurability(BaseDurabilityCapability[AgentDepsT]):
                 )
             return False
         return cast(ActivityConfig, {**base_config, **config})
+
+    def _child_workflow_tool_config(
+        self,
+        operation_id: DurableOperationId,
+        tool: object | None,
+        name: str,
+        metadata_config: ChildWorkflowOperationConfig,
+        base_config: ActivityConfig,
+    ) -> ActivityConfig | ChildWorkflowOperationConfig:
+        """The config of a tool whose Temporal metadata selects a child workflow."""
+        if set(metadata_config) != {'child_workflow'}:
+            raise UserError(f'Tool {name!r} has invalid Temporal metadata: `child_workflow` must be the only key.')
+        # Argument validation never executes the tool body, so it remains an activity even when the call is a child.
+        if isinstance(operation_id, ToolsetValidateToolArgumentsId) and operation_id.toolset_kind == 'function':
+            return base_config
+        if not isinstance(operation_id, ToolsetCallToolId) or operation_id.toolset_kind != 'function':
+            raise UserError('Temporal child workflows are only supported for function tool calls.')
+        assert isinstance(tool, FunctionToolsetTool)
+        if not tool.is_async:
+            raise UserError(
+                f'Temporal metadata for tool {name!r} selects a child workflow, but non-async tools '
+                'cannot run in workflow code. Make the tool function async instead.'
+            )
+        child_config = validate_child_workflow_config(metadata_config['child_workflow'], f'tool {name!r} metadata')
+        # Like an activity, a child never retries the framework's deterministic errors. Without a policy, Temporal
+        # doesn't retry a child workflow at all, so that default is left alone.
+        if (retry_policy := child_config.get('retry_policy')) is not None:
+            child_config['retry_policy'] = with_non_retryable_errors(retry_policy)
+        return ChildWorkflowOperationConfig(child_workflow=child_config)
 
     def _bound_operation_registrations(self, *operations: object) -> list[Callable[..., Any]]:
         return [cast(Any, operation).registration for operation in operations]
@@ -602,6 +652,21 @@ class TemporalDurability(BaseDurabilityCapability[AgentDepsT]):
     def _counts_tokens_in_durable_unit(self) -> bool:
         return workflow.patched(_DURABLE_COUNT_TOKENS_PATCH)
 
+    def _record_wrapper_toolset_leaves_in_run(self) -> bool:
+        return workflow.patched(_RECORD_WRAPPER_TOOLSET_LEAVES_PATCH)
+
+    def _returns_cancelled_stream_output(self) -> bool:
+        # Only for a workflow that waits for the result (see `_keep_partial`), and for a cancellation it requested: a
+        # worker shutting down, a pause, a reset or a heartbeat timeout ends the attempt for Temporal to retry, so the
+        # activity still fails.
+        details = activity.cancellation_details() if activity.in_activity() else None
+        return (
+            keeps_partial_on_cancel()
+            and details is not None
+            and details.cancel_requested
+            and not (details.worker_shutdown or details.paused or details.reset or details.timed_out)
+        )
+
     def get_default_conversation_id(self, run_id: str) -> str | None:
         return conversation_id_from_run_id(run_id) if self.in_durable_context else None
 
@@ -609,19 +674,23 @@ class TemporalDurability(BaseDurabilityCapability[AgentDepsT]):
         # `workflow.now()` is replay-safe: a replayed run computes the same deadline and timer.
         return workflow.now if self.in_durable_context else None
 
+    async def durable_sleep(self, seconds: float) -> None:
+        """Wait with a durable Temporal timer, which holds no worker slot and survives replays."""
+        await workflow.sleep(seconds)
+
     async def wrap_run(
         self,
         ctx: RunContext[AgentDepsT],
         *,
         handler: WrapRunHandler,
     ) -> AgentRunResult[Any]:
-        """Disable threads inside Temporal workflows, and keep replayed work out of telemetry."""
+        """Disable threads inside Temporal workflows, keep replayed work out of telemetry, and wait for external events durably."""
         if not self.in_durable_context:
             return await handler()
         if (
             not self._retry_on_model_errors
             and ctx.root_capability is not None
-            and _has_retry_on_model_errors(ctx.root_capability)
+            and has_retry_on_model_errors(ctx.root_capability)
         ):
             # The model activity's retry policy is set when the agent is bound, so it would retry model errors too.
             raise UserError(
@@ -629,7 +698,13 @@ class TemporalDurability(BaseDurabilityCapability[AgentDepsT]):
                 'model request activity leaves retrying model errors to it. Add it to the agent instead of the run.'
             )
 
-        with disable_threads(), set_agent_graph_sleep(workflow.sleep), replay_scope(is_replaying=_replaying_history):
+        waiter = self._external_event_waiter
+        assert waiter is not None
+        with (
+            disable_threads(),
+            replay_scope(is_replaying=_replaying_history),
+            external_event_scope(waiter),
+        ):
             return await super().wrap_run(ctx, handler=handler)
 
     def _companion_capabilities(self) -> list[AbstractCapability[AgentDepsT]]:
@@ -649,6 +724,16 @@ class TemporalDurability(BaseDurabilityCapability[AgentDepsT]):
         # A topic on its own is a reason to stream, even without an `event_stream_handler`. Outside a
         # workflow there is nothing to publish to, so it isn't a reason to stream there.
         return super().has_wrap_run_event_stream or (self._event_stream_topic is not None and self.in_durable_context)
+
+    async def _dispatch_event_stream_event(self, ctx: RunContext[AgentDepsT], event: AgentStreamEvent) -> None:
+        """Skip an event `_deliver_buffered_events` already sent to the handler, for a run that didn't continue as new."""
+        if self._handled_ahead.pop(id(event), None) is None:
+            await self._dispatch_to_event_stream_handler(ctx, event)
+
+    async def _dispatch_to_event_stream_handler(self, ctx: RunContext[AgentDepsT], event: AgentStreamEvent) -> None:
+        if isinstance(event, ModelResponseRejectedEvent) and not workflow.patched(REJECTED_EVENT_DISPATCH_PATCH):
+            return
+        await super()._dispatch_event_stream_event(ctx, event)
 
     def _model_stream_event_handler(self) -> EventStreamHandler[AgentDepsT] | None:
         """Publish the live model stream to the topic from inside the model-request activity.
@@ -680,9 +765,7 @@ class TemporalDurability(BaseDurabilityCapability[AgentDepsT]):
         # free (no activity, no signal) and replay-safe, as replay rebuilds the log identically.
         try:
             async for event in events:
-                if not isinstance(event, MODEL_RESPONSE_STREAM_EVENT_TYPES) and (
-                    topic.events is None or topic.events(event)
-                ):
+                if _publishes_from_workflow(topic, event):
                     publish_agent_event(topic.name, event)
                 yield event
         finally:
@@ -756,8 +839,84 @@ class TemporalDurability(BaseDurabilityCapability[AgentDepsT]):
             and self.continue_as_new is not None
             and workflow.info().is_continue_as_new_suggested()
         ):
+            await self._publish_buffered_events(ctx)
+            await self._deliver_buffered_events(ctx)
             await await_maybe(self.continue_as_new(ctx))
         return await super().before_model_request(ctx, request_context)
+
+    async def _publish_buffered_events(self, ctx: RunContext[AgentDepsT]) -> None:
+        """Dispatch and publish the events buffered for the run's stream, before `continue_as_new` can end this execution.
+
+        Hooks that ran before this one, like the delivery of enqueued messages, buffer events that only reach the
+        stream once the model request starts, so continuing as new here would lose them. Their listeners run first,
+        so the topic gets each event as they left it, as it would from the stream. If the run doesn't continue as
+        new after all, the stream neither dispatches nor publishes them again when it gets there.
+        """
+        if (topic := self._event_stream_topic) is None:
+            return
+        buffered = list(ctx._event_stream_buffer or ())  # pyright: ignore[reportPrivateUsage]
+        if not buffered or not workflow.patched(_PUBLISH_BEFORE_CONTINUE_AS_NEW_PATCH):
+            return
+        for event in buffered:
+            # An immediately dispatched event's listeners already ran when it was emitted.
+            if id(event) not in ctx._pending_immediate_dispatches:  # pyright: ignore[reportPrivateUsage]
+                await dispatch_event_ahead(ctx, event)
+            dispatched = ctx._event_stream_replacements.get(id(event), event)  # pyright: ignore[reportPrivateUsage]
+            if _publishes_from_workflow(topic, dispatched):
+                publish_agent_event_ahead(topic.name, dispatched)
+
+    async def _deliver_buffered_events(self, ctx: RunContext[AgentDepsT]) -> None:
+        """Dispatch the buffered events to the run's listeners and `event_stream_handler`, before `continue_as_new`.
+
+        The counterpart of `_publish_buffered_events`, which already runs the listeners when there's a topic. Delivery
+        finishes before `continue_as_new` fixes the successor's arguments, so no signal or update the run accepts in
+        between is lost. If the run doesn't continue as new after all, the stream doesn't dispatch the events again
+        when it reaches them.
+
+        A listener can emit events during delivery, which land in the buffer behind the ones being delivered. Those are
+        delivered in another round, until a round leaves no new events behind.
+        """
+        handler = self._effective_event_stream_handler()
+        # Held rather than counted by `id()`, so a delivered event a stream consumer drains can't free its `id()` for
+        # an event emitted later.
+        delivered: list[AgentStreamEvent] = []
+        pending = _undelivered(ctx._event_stream_buffer or (), delivered)  # pyright: ignore[reportPrivateUsage]
+        unheard = _unheard(ctx, pending)
+        if not pending or not (unheard or handler is not None):
+            return
+        if not workflow.patched(_DELIVER_BEFORE_CONTINUE_AS_NEW_PATCH):
+            return
+        for _ in range(_MAX_DELIVERY_ROUNDS):
+            for event in pending:
+                delivered.append(event)
+                await self._deliver_buffered_event(ctx, event, handler, listeners=id(event) in unheard)
+            pending = _undelivered(ctx._event_stream_buffer or (), delivered)  # pyright: ignore[reportPrivateUsage]
+            if not pending:
+                return
+            unheard = _unheard(ctx, pending)
+        raise UserError(
+            f'`on_event` listeners were still emitting events after {_MAX_DELIVERY_ROUNDS} rounds of delivering '
+            'the buffered events before `continue_as_new`. A listener that emits an event in response to one '
+            'must eventually stop, rather than respond to its own events forever.'
+        )
+
+    async def _deliver_buffered_event(
+        self,
+        ctx: RunContext[AgentDepsT],
+        event: AgentStreamEvent,
+        handler: EventStreamHandler[AgentDepsT] | None,
+        *,
+        listeners: bool,
+    ) -> None:
+        """Deliver one buffered event ahead of the stream: to its listeners if `listeners`, then to the handler."""
+        if listeners:
+            await dispatch_event_ahead(ctx, event)
+        dispatched = ctx._event_stream_replacements.get(id(event), event)  # pyright: ignore[reportPrivateUsage]
+        # As at the stream position: model events reached the handler from the activity that produced them.
+        if handler is not None and not isinstance(dispatched, MODEL_RESPONSE_STREAM_EVENT_TYPES):
+            # Recorded before awaiting, so a stream consumer that reaches the event meanwhile skips it too.
+            self._handled_ahead[id(dispatched)] = dispatched
+            await self._dispatch_to_event_stream_handler(ctx, dispatched)
 
     async def _cancel_suspended_response_without_run_context(
         self, model_id: str | None, response: ModelResponse
@@ -819,6 +978,10 @@ def worker_registrations(
         return [], []
     registrations = backend.registrations()
     activities = [registration for registration in registrations if not isinstance(registration, type)]
+    # Bound with the backend. Not a durable operation, so not one of the backend's: it calls an external-event wait's `ask`.
+    waiter = durability._external_event_waiter  # pyright: ignore[reportPrivateUsage]
+    assert waiter is not None
+    activities.append(waiter.ask_activity)
     # A worker only registers the child workflows of toolsets that select one, so workers for agents that don't use
     # the feature keep exactly their activity registrations.
     workflows: list[type] = []
@@ -834,19 +997,31 @@ def worker_registrations(
     return activities, workflows
 
 
-def _has_retry_on_model_errors(capability: AbstractCapability[Any]) -> bool:
-    """Whether the agent's capabilities include `RetryOnModelErrors`, including one a wrapper capability wraps.
+def _publishes_from_workflow(topic: WorkflowStreamTopic, event: AgentStreamEvent) -> bool:
+    """Whether workflow code publishes `event` to `topic`: model events go out from the activity that produced them."""
+    return not isinstance(event, MODEL_RESPONSE_STREAM_EVENT_TYPES) and (topic.events is None or topic.events(event))
 
-    `apply` doesn't visit what a wrapper wraps, like the capability a `DynamicCapability` returned for the run, whose
-    hooks still run, so wrappers are unwrapped here.
+
+def _undelivered(buffer: Iterable[AgentStreamEvent], delivered: Sequence[AgentStreamEvent]) -> list[AgentStreamEvent]:
+    """The events in `buffer` that `delivered` doesn't account for, counting an event buffered twice as two."""
+    remaining = Counter(id(event) for event in delivered)
+    undelivered: list[AgentStreamEvent] = []
+    for event in buffer:
+        if remaining[id(event)]:
+            remaining[id(event)] -= 1
+        else:
+            undelivered.append(event)
+    return undelivered
+
+
+def _unheard(ctx: RunContext[Any], events: Iterable[AgentStreamEvent]) -> set[int]:
+    """The `id()`s of the `events` with listeners that haven't heard them yet.
+
+    Events dispatched immediately, or ahead by `_publish_buffered_events`, already reached their listeners.
     """
-    found = False
-
-    def visit(cap: AbstractCapability[Any]) -> None:
-        nonlocal found
-        if isinstance(cap, WrapperCapability):
-            found = found or _has_retry_on_model_errors(cap.wrapped)
-        found = found or isinstance(cap, RetryOnModelErrors)
-
-    capability.apply(visit)
-    return found
+    root = ctx.root_capability
+    return {
+        id(event)
+        for event in events
+        if root is not None and root.listens_to(event) and id(event) not in ctx._pending_immediate_dispatches  # pyright: ignore[reportPrivateUsage]
+    }

@@ -178,7 +178,7 @@ class ZaiModel(OpenAIChatModel):
         return ()
 
     @override
-    def _validate_completion(self, response: chat.ChatCompletion) -> _ZaiChatCompletion:
+    def validate_completion(self, response: chat.ChatCompletion) -> _ZaiChatCompletion:
         return _ZaiChatCompletion.model_validate(response.model_dump(warnings=False))
 
     @override
@@ -187,7 +187,7 @@ class ZaiModel(OpenAIChatModel):
 
     @property
     @override
-    def _streamed_response_cls(self) -> type[OpenAIStreamedResponse]:
+    def streamed_response_cls(self) -> type[OpenAIStreamedResponse]:
         return ZaiStreamedResponse
 
 
@@ -232,7 +232,8 @@ def _zai_settings_to_openai_settings(
     Returns:
         An 'OpenAIChatModelSettings' object with equivalent settings.
     """
-    extra_body = dict(cast(dict[str, Any], model_settings.get('extra_body', {})))
+    configured = model_settings.get('extra_body')
+    extra_body: dict[str, object] = {} if configured is None else dict(cast(dict[str, object], configured))
 
     thinking_payload: dict[str, Any] = {}
     thinking_level = model_request_parameters.thinking

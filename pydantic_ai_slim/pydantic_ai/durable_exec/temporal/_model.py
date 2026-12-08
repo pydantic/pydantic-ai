@@ -12,6 +12,7 @@ from temporalio import activity, workflow
 from temporalio.workflow import ActivityConfig
 
 from pydantic_ai import ModelMessage, ModelResponse, models
+from pydantic_ai._context_size import mark_context_window
 from pydantic_ai._instrumentation import model_request_telemetry_url_ids
 from pydantic_ai._run_context import get_current_run_context
 from pydantic_ai.agent import EventStreamHandler
@@ -66,6 +67,24 @@ class _CancelParams:
 TemporalProviderFactory = Callable[[RunContext[AgentDepsT], str], Provider[Any]]
 
 
+def _model_registry(model: Model | None, models: Mapping[str, Model] | None) -> dict[str, Model]:
+    """The model registry: the wrapped model as `'default'`, then `models` by their IDs."""
+    models_by_id: dict[str, Model] = {}
+    if model is not None:
+        models_by_id['default'] = model
+    if models:
+        for model_id, model_instance in models.items():
+            if model_id == 'default':
+                raise UserError("Model ID 'default' is reserved for the agent's primary model.")
+            models_by_id[model_id] = model_instance
+
+    if not models_by_id:
+        raise UserError(
+            "The wrapped agent's `model` or the TemporalAgent's `models` parameter must provide at least one Model instance to be used with Temporal. Models cannot be set at agent run time."
+        )
+    return models_by_id
+
+
 class TemporalModel(WrapperModel):
     def __init__(
         self,
@@ -80,20 +99,7 @@ class TemporalModel(WrapperModel):
         provider_factory: TemporalProviderFactory[AgentDepsT] | None = None,
         agent: AbstractAgent[Any, Any] | None = None,
     ):
-        # Build models_by_id registry from wrapped model and models parameter
-        self._models_by_id: dict[str, Model] = {}
-        if model is not None:
-            self._models_by_id['default'] = model
-        if models:
-            for model_id, model_instance in models.items():
-                if model_id == 'default':
-                    raise UserError("Model ID 'default' is reserved for the agent's primary model.")
-                self._models_by_id[model_id] = model_instance
-
-        if not self._models_by_id:
-            raise UserError(
-                "The wrapped agent's `model` or the TemporalAgent's `models` parameter must provide at least one Model instance to be used with Temporal. Models cannot be set at agent run time."
-            )
+        self._models_by_id = _model_registry(model, models)
 
         # Use provided model if available, otherwise first registered model
         primary_model = model or next(iter(self._models_by_id.values()))
@@ -122,11 +128,13 @@ class TemporalModel(WrapperModel):
                     model_for_request, owned=not self._is_registered_model(model_for_request)
                 ) as active_model:
                     messages = self._reprepare_messages(params, active_model)
-                    return await active_model.request(
+                    response = await active_model.request(
                         messages,
                         cast(ModelSettings | None, params.model_settings),
                         params.model_request_parameters,
                     )
+                    mark_context_window(response, active_model.model_name, active_model.context_window)
+                    return response
 
         # Set type hint explicitly so that Temporal can take care of serialization and deserialization
         # Union with None for backward compatibility with activity payloads created before deps was added
@@ -164,7 +172,9 @@ class TemporalModel(WrapperModel):
 
                         async for _ in streamed_response:
                             pass
-            return streamed_response.get()
+                    response = streamed_response.get()
+                    mark_context_window(response, active_model.model_name, active_model.context_window)
+            return response
 
         # Set type hint explicitly so that Temporal can take care of serialization and deserialization
         # Union with None for backward compatibility with activity payloads created before deps was added
@@ -490,6 +500,15 @@ class TemporalModel(WrapperModel):
         return current.profile
 
     @property
+    def _rewrite_instructions_outside_prefix(self) -> bool:
+        """The currently active model's, like `profile`.
+
+        A raw model ID's model is only built in the activity, so it keeps the shared window rule, as `Model` does.
+        """
+        current = self._current_model()
+        return not isinstance(current, str) and current._rewrite_instructions_outside_prefix
+
+    @property
     def context_window(self) -> int | None:
         """Get the context window of the currently active model, rather than the default one's."""
         current = self._current_model()
@@ -568,7 +587,7 @@ class TemporalModel(WrapperModel):
         `prepare_messages` decides from `self.profile`, and a registered model is the same instance on
         both sides of the boundary, so its workflow-side pass already saw the right profile. A runtime
         model *string* isn't: the workflow infers it without constructing a provider, and a client can
-        narrow the inferred profile — `AsyncAnthropicFoundry` turns off `supports_inline_system_prompts`,
+        narrow the inferred profile — `AsyncAnthropicFoundry` turns off `supports_mid_conversation_effort`,
         which the string-inferred profile advertises. Whatever the workflow prepared was decided against
         a profile the request is not being sent under.
 

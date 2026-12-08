@@ -4,8 +4,11 @@ import os
 from datetime import timedelta
 from typing import Literal, overload
 
+from pydantic import SecretStr
+
 from pydantic_ai import ModelProfile
 from pydantic_ai._json_schema import JsonSchema, JsonSchemaTransformer
+from pydantic_ai._utils import secret_value
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.native_tools import SUPPORTED_NATIVE_TOOLS
 from pydantic_ai.profiles import merge_profile
@@ -25,6 +28,8 @@ from pydantic_ai.profiles.moonshotai import moonshotai_model_profile
 from pydantic_ai.profiles.openai import OpenAIJsonSchemaTransformer, OpenAIModelProfile, openai_model_profile
 from pydantic_ai.profiles.qwen import qwen_model_profile
 from pydantic_ai.profiles.zai import _glm_5_3_schema_profile  # pyright: ignore[reportPrivateUsage]
+
+from ._openrouter_input_modalities import OPENROUTER_INPUT_MODALITIES
 
 try:
     from openai import AsyncOpenAI
@@ -227,15 +232,16 @@ on Meta but accepted on Google Vertex.
 
 _MID_CONVERSATION_EFFORT_MODEL_PREFIXES: dict[str, tuple[str, ...]] = {
     'anthropic': ('claude-fable-5-1', 'claude-fable-5-2', 'claude-opus-5', 'claude-sonnet-5-5', 'claude-haiku-5-5'),
-    'openai': ('gpt-6-astra', 'gpt-6-sol', 'gpt-6-luna', 'gpt-6.1-sol'),
+    'openai': ('gpt-6-astra', 'gpt-6-sol', 'gpt-6-luna', 'gpt-6.1-sol', 'gpt-6.2-sol', 'gpt-6.2-astra'),
 }
 """Model-name prefixes, per upstream provider, of the OpenRouter routes that accept a mid-conversation effort change.
 
 OpenRouter routes a request carrying a `configuration_update` only to endpoints that accept it, and rejects it with a
 400 ("Mid-conversation reasoning effort (configuration_update) is not supported") on every other model, so this lists
-the models live probes found accepting it (2026-10-26, and 2026-11-10 for Claude Fable 5.2): Claude Fable 5.1 and 5.2,
-Opus 5.5, Opus 5, Sonnet 5.5 and Haiku 5.5, and GPT-6 Astra, Sol and Luna and GPT-6.1 Sol. Claude Fable 5 and Sonnet 5,
-GPT-6.1 Terra and GPT-5.6 are rejected, as is every `-pro` variant, which `OpenRouterProvider.model_profile` excludes.
+the models live probes found accepting it (2026-10-26, 2026-11-10 for Claude Fable 5.2, and 2026-11-17 for GPT-6.2):
+Claude Fable 5.1 and 5.2, Opus 5.5, Opus 5, Sonnet 5.5 and Haiku 5.5, and GPT-6 Astra, Sol and Luna, GPT-6.1 Sol, and
+GPT-6.2 Sol and Astra. Claude Fable 5 and Sonnet 5, GPT-6.1 Terra and GPT-5.6 are rejected, as is every `-pro` variant,
+which `OpenRouterProvider.model_profile` excludes.
 https://openrouter.ai/docs/guides/best-practices/reasoning-tokens#changing-effort-mid-conversation
 """
 
@@ -261,6 +267,27 @@ the message and whether a withdrawal it carries is followed where the same text 
 
 Mythos isn't routable on OpenRouter and is included on the strength of Anthropic's list.
 """
+
+
+def _input_modalities_profile(model_name: str) -> ModelProfile | None:
+    """The file-input flags OpenRouter's model list gives the model, or `None` if the snapshot doesn't have it.
+
+    OpenRouter routes only to endpoints that take the request's kinds of file: an image sent to
+    `meta-llama/llama-3.1-8b-instruct` failed with a 404 "No endpoints found that support image input" (2026-11-12).
+    `file` isn't used: OpenRouter accepts a PDF on any model, and parses it to text for one that doesn't take files.
+    https://openrouter.ai/docs/guides/overview/multimodal/pdfs
+    """
+    input_modalities = OPENROUTER_INPUT_MODALITIES.get(model_name)
+    if input_modalities is None:
+        # A variant such as `:free` or `:batch` is in the snapshot only when it takes other kinds than its base model.
+        input_modalities = OPENROUTER_INPUT_MODALITIES.get(model_name.split(':', 1)[0])
+    if input_modalities is None:
+        return None
+    return ModelProfile(
+        supports_image_input='image' in input_modalities,
+        supports_audio_file_input='audio' in input_modalities,
+        supports_video_input='video' in input_modalities,
+    )
 
 
 class OpenRouterProvider(_OpenAISDKProvider):
@@ -310,6 +337,10 @@ class OpenRouterProvider(_OpenAISDKProvider):
                 'See https://openrouter.ai/models for the available model names.'
             )
 
+        # Looked up by the full model ID, as OpenRouter lists it: aliases such as `~openai/gpt-sol-latest` and
+        # variants such as `:free` are listed under their own IDs.
+        input_modalities_profile = _input_modalities_profile(model_name)
+
         # OpenRouter exposes latest-model aliases as `~provider/model`; strip the
         # alias marker before using the provider prefix for profile selection.
         provider, model_name = model_name.removeprefix('~').split('/', 1)
@@ -321,6 +352,12 @@ class OpenRouterProvider(_OpenAISDKProvider):
         elif provider == 'z-ai':
             # Only GLM-5.3's schema fix, without Z.AI's native thinking settings.
             profile = _glm_5_3_schema_profile(model_name)
+
+        if provider == 'moonshotai' and model_name.lower().startswith('kimi-k3'):
+            # OpenRouter serves JSON Schema output for Kimi K3 and K3.1 Pro, and sends a `json_schema` response format
+            # only to the endpoints that support it. `moonshotai_model_profile` leaves it off, as the other hosts that
+            # share it haven't been probed: https://github.com/pydantic/pydantic-ai/issues/12078
+            profile = merge_profile(profile, ModelProfile(supports_json_schema_output=True))
 
         if model_name.lower().startswith(_MANDATORY_REASONING_MODEL_PREFIXES.get(provider, ())):
             low_floor = model_name.lower().startswith(_LOW_REASONING_FLOOR_MODEL_PREFIXES.get(provider, ()))
@@ -345,7 +382,10 @@ class OpenRouterProvider(_OpenAISDKProvider):
         ) and not model_name.lower().endswith('-pro')
 
         supports_inline_system_prompts = (
-            provider == 'openai' and not model_name.lower().startswith('gpt-oss-')
+            provider == 'openai'
+            and not model_name.lower().startswith('gpt-oss-')
+            # A model the OpenAI profile gives sealed `<system>` blocks, as GPT-6.1 Sol, doesn't get the role.
+            and not (profile is not None and profile.get('needs_sealed_system_blocks', False))
         ) or model_name.lower().startswith(_INLINE_SYSTEM_PROMPT_MODEL_PREFIXES.get(provider, ()))
 
         # Cache capability flags are set on the gateway layer based on the downstream provider.
@@ -356,11 +396,15 @@ class OpenRouterProvider(_OpenAISDKProvider):
         supports_cache_control = provider in ('anthropic', 'google')
         supports_anthropic_cache = provider == 'anthropic'
 
-        # Three-layer merge:
+        # Four-layer merge:
         # 1. Fallback layer — `OpenAIJsonSchemaTransformer` is the default unless an upstream profile sets one explicitly
-        #    (e.g. `_openrouter_google_model_profile` installs `_OpenRouterGoogleJsonSchemaTransformer`).
+        #    (e.g. `_openrouter_google_model_profile` installs `_OpenRouterGoogleJsonSchemaTransformer`), and video input
+        #    is off unless a later layer turns it on.
         # 2. Upstream profile — model-specific traits from the lab's profile function.
-        # 3. Gateway-specific overrides — wins on every key it sets, because the upstream profile can't know what
+        # 3. OpenRouter's model list: the image, audio and video input flags from the snapshot in
+        #    `_openrouter_input_modalities`, for a model it lists. OpenRouter routes only to endpoints that take the
+        #    request's kinds of file, so what it lists beats the upstream profile, which describes the lab's own API.
+        # 4. Gateway-specific overrides — wins on every key it sets, because the upstream profile can't know what
         #    the OpenRouter gateway adds (web plugin, file URLs, custom thinking field, cache capabilities). OpenRouter
         #    accepts `reasoning` universally, so the gate also forces `supports_thinking=True` so the unified `thinking`
         #    setting is always forwarded regardless of the upstream model's own thinking support. OpenRouter only
@@ -368,8 +412,15 @@ class OpenRouterProvider(_OpenAISDKProvider):
         #    It keeps mid-conversation system messages only on some routes (see `_INLINE_SYSTEM_PROMPT_MODEL_PREFIXES`)
         #    and moves or rewrites them on the others, so those get the deliberate `<system>`-wrapped fallback.
         return merge_profile(
-            OpenAIModelProfile(json_schema_transformer=OpenAIJsonSchemaTransformer),
+            OpenAIModelProfile(
+                json_schema_transformer=OpenAIJsonSchemaTransformer,
+                # OpenRouter answers 404 "No endpoints found that support input video" for a model without video
+                # input (checked live with Claude, GPT and DeepSeek routes, 2026-11-12), so video is off unless the
+                # upstream profile or the model list turns it on.
+                supports_video_input=False,
+            ),
             profile,
+            input_modalities_profile,
             OpenRouterModelProfile(
                 openai_chat_send_back_thinking_parts='field',
                 openai_chat_thinking_field='reasoning',
@@ -421,7 +472,7 @@ class OpenRouterProvider(_OpenAISDKProvider):
     def __init__(
         self,
         *,
-        api_key: str | None = None,
+        api_key: str | SecretStr | None = None,
         base_url: str | None = None,
         app_url: str | None = None,
         app_title: str | None = None,
@@ -432,7 +483,7 @@ class OpenRouterProvider(_OpenAISDKProvider):
     def __init__(
         self,
         *,
-        api_key: str | None = None,
+        api_key: str | SecretStr | None = None,
         base_url: str | None = None,
         app_url: str | None = None,
         app_title: str | None = None,
@@ -458,6 +509,7 @@ class OpenRouterProvider(_OpenAISDKProvider):
             UserError: If no API key is available and no `openai_client` is
                 provided.
         """
+        api_key = secret_value(api_key)
         api_key = api_key or os.getenv('OPENROUTER_API_KEY')
         if not api_key and openai_client is None:
             raise UserError(
