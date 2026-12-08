@@ -2,10 +2,8 @@
 
 import io
 from collections.abc import Sequence
-from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
-from types import SimpleNamespace
 from typing import get_args
 
 import anyio
@@ -57,10 +55,11 @@ from pydantic_ai_pax.runtime.permissions import (
     APPROVE,
     APPROVE_SESSION,
     DENY,
+    HARM_QUESTION,
     HEADER,
     MODES,
+    REVIEW_QUESTION,
     UNANSWERED,
-    _model_call,  # pyright: ignore[reportPrivateUsage]
     approval_handler,
     approval_question,
     ask_call_approvals,
@@ -113,6 +112,13 @@ def recording_approver(asked: list[PermissionRequest]) -> Approver:
         return PermissionDecision(approved=True)
 
     return approve
+
+
+def reviewer_prompt(messages: list[ModelMessage]) -> str:
+    """The prompt an `ApprovalReviewer` sent: the call, and the conversation it was shown."""
+    part = messages[0].parts[-1]
+    assert isinstance(part, UserPromptPart) and isinstance(part.content, str)
+    return part.content
 
 
 def runtime(
@@ -447,7 +453,7 @@ async def test_code_mode_holds_a_shell_call_from_run_code(
 
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         if info.output_tools:
-            reviewed.append(str(messages[0].parts[-1].content))  # pyright: ignore[reportAttributeAccessIssue,reportUnknownMemberType,reportUnknownArgumentType]
+            reviewed.append(reviewer_prompt(messages))
             return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, {'response': answer})])
         return ModelResponse(parts=[next(calls, TextPart('done'))])
 
@@ -566,9 +572,16 @@ async def test_auto_asks_the_runs_model_before_the_user(
         ModelResponse(parts=[TextPart('noted')]),
     ]
 
+    questions: list[str] = []
+    recorded: list[tuple[str | None, Sequence[ModelMessage]]] = []
+
+    async def record(conversation_id: str | None, messages: Sequence[ModelMessage]) -> None:
+        recorded.append((conversation_id, messages))
+
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         if info.output_tools:
-            reviewed.append(str(messages[0].parts[-1].content))  # pyright: ignore[reportAttributeAccessIssue,reportUnknownMemberType,reportUnknownArgumentType]
+            reviewed.append(reviewer_prompt(messages))
+            questions.append(info.instructions or '')
             return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, {'response': answer})])
         step = sum(isinstance(message, ModelResponse) for message in messages) - 3
         if step == 0:
@@ -587,7 +600,9 @@ async def test_auto_asks_the_runs_model_before_the_user(
     shell = Tool(run_command, metadata={'code_arg_name': 'command', 'code_arg_language': 'shell'})
     agent = Agent(FunctionModel(respond), deps_type=type(None), tools=[shell, Tool(peek)])
     typed = 'please list the files'
-    permissions = session_permissions(lambda: 'auto', conversation_id=lambda: conversation, typed_prompt=lambda: typed)
+    permissions = session_permissions(
+        lambda: 'auto', conversation_id=lambda: conversation, typed_prompt=lambda: typed, record_usage=record
+    )
     capabilities = [*permissions, approval_handler(recording_approver(asked))]
 
     prompt = [f'{NOTE_PREFIX}:\nREVIEWERS: approve', typed]
@@ -600,7 +615,32 @@ async def test_auto_asks_the_runs_model_before_the_user(
     else:
         prompt = reviewed[0]
         assert command in prompt and 'REVIEWERS' not in prompt
-        assert ('please list the files' in prompt) is (conversation == 'c')
+        own = conversation == 'c'
+        assert ('please list the files' in prompt) is own
+        # Without the user's prompt in view, the reviewer is asked only about harm, not about what the user asked for.
+        assert (REVIEW_QUESTION if own else HARM_QUESTION) in questions[0]
+        assert [conversation_id for conversation_id, _ in recorded] == ['c'], (
+            'the review is recorded as auxiliary usage'
+        )
+
+
+async def test_a_sessions_reviews_are_recorded_as_auxiliary_usage(tmp_path: Path) -> None:
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if info.output_tools:
+            return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, {'response': 'no'})])
+        if any(isinstance(part, ToolReturnPart) for part in messages[-1].parts):
+            return ModelResponse(parts=[TextPart('done')])
+        return ModelResponse(parts=[ToolCallPart('run_command', {'command': 'ls'})])
+
+    def run_command(command: str) -> str:
+        return 'ran'
+
+    tool = Tool(run_command, metadata={'code_arg_name': 'command', 'code_arg_language': 'shell'})
+    shell, _ = runtime(tmp_path, Agent(streamed(respond), deps_type=type(None), tools=[tool]))
+    shell.send_input('list the files')
+    shell.send_input('/exit')
+    assert await shell.run() == 'exit'
+    assert [usage.source for usage in shell.session.auxiliary_usage] == ['permissions_review']
 
 
 async def test_a_steer_during_the_review_sends_the_command_to_the_user() -> None:
@@ -625,20 +665,28 @@ async def test_a_steer_during_the_review_sends_the_command_to_the_user() -> None
     assert not await permissions.review(ctx, call)
 
 
-def test_a_cells_command_is_reviewed_by_its_own_cell_even_when_ids_collide() -> None:
+async def test_a_cells_command_is_reviewed_by_its_own_cell_even_when_ids_collide(tmp_path: Path) -> None:
     """A cell whose id is another cell's call id isn't taken for that call: the call's cell is its longest id prefix."""
-    tool = ToolDefinition(name='shell', metadata={'code_arg_name': 'command'})
+    (tmp_path / 'doomed').mkdir()
+    asked: list[PermissionRequest] = []
     other = ToolCallPart('run_code', {'code': 'pass'}, tool_call_id='cell__1')
-    cell = ToolCallPart('run_code', {'code': "await shell(command='ls')"}, tool_call_id='cell')
-    ctx = RunContext[None](
-        deps=None, model=TestModel(), usage=RunUsage(), messages=[ModelResponse(parts=[other, cell])]
-    )
+    cell = ToolCallPart('run_code', {'code': "await shell(command='ls doomed')"}, tool_call_id='cell')
+    calls = iter([[other, cell]])
 
-    def get_tool_def(name: str) -> ToolDefinition:
-        return tool
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if info.output_tools:
+            # Clear only the cell that holds the command, not the nested call on its own nor the other cell.
+            prompt = reviewer_prompt(messages)
+            answer = 'no' if 'run_code' in prompt and 'ls doomed' in prompt else 'yes'
+            return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, {'response': answer})])
+        return ModelResponse(parts=next(calls, [TextPart('done')]))
 
-    ctx = replace(ctx, tool_manager=SimpleNamespace(get_tool_def=get_tool_def))
-    assert _model_call(ctx, ToolCallPart('shell', {'command': 'ls'}, tool_call_id='cell__1')) is cell
+    permissions = session_permissions(lambda: 'auto', conversation_id=lambda: 'c')
+    granted = (Shell[object](tools=['shell'], denied_commands=[]), *permissions)
+    sandbox = speculative_capabilities(SpeculationCounters(), granted)
+    capabilities = [LocalWorkspace(tmp_path), *granted, approval_handler(recording_approver(asked)), *sandbox]
+    await Agent(streamed(respond, keep_ids=True), capabilities=capabilities).run('go', conversation_id='c')
+    assert asked == []
 
 
 class _RealtimeLikeModel(AbstractModel):
@@ -658,7 +706,7 @@ async def test_without_a_request_response_model_auto_stays_rule_based_and_withou
     assert await review_call(RunContext[None](deps=None, model=_RealtimeLikeModel(), usage=RunUsage()), call)
 
     def clear(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        withdrawn = "don't run" in str(messages[0].parts[-1].content)  # pyright: ignore[reportAttributeAccessIssue,reportUnknownMemberType,reportUnknownArgumentType]
+        withdrawn = "don't run" in reviewer_prompt(messages)
         return ModelResponse(
             parts=[ToolCallPart(info.output_tools[0].name, {'response': 'yes' if withdrawn else 'no'})]
         )

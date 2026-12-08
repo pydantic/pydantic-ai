@@ -1173,6 +1173,9 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             lambda: 'read-only' if self.plan_mode.pending_on else self.context.settings.permissions,
             conversation_id=lambda: self.session.summary.id,
             typed_prompt=lambda: self.session.typed_prompt,
+            record_usage=lambda conversation_id, messages: self.session.record_usage(
+                'permissions_review', messages, conversation_id=conversation_id
+            ),
         )
 
     def _existing_capabilities(self) -> tuple[AgentCapability[DepsT], ...]:

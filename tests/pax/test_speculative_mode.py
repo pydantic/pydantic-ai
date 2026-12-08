@@ -81,8 +81,10 @@ from pydantic_ai_pax.runtime.speculative_mode import (
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 
 
-def streamed(respond: Callable[[list[ModelMessage], AgentInfo], ModelResponse]) -> FunctionModel:
-    """Speculative runs stream, so replay each response as one delta per part."""
+def streamed(
+    respond: Callable[[list[ModelMessage], AgentInfo], ModelResponse], *, keep_ids: bool = False
+) -> FunctionModel:
+    """Speculative runs stream, so replay each response as one delta per part, with its call ids if `keep_ids`."""
 
     async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls | str]:
         for index, part in enumerate(respond(messages, info).parts):
@@ -90,7 +92,10 @@ def streamed(respond: Callable[[list[ModelMessage], AgentInfo], ModelResponse]) 
                 yield part.content
             else:
                 assert isinstance(part, ToolCallPart)
-                yield {index: DeltaToolCall(name=part.tool_name, json_args=part.args_as_json_str())}
+                call_id = part.tool_call_id if keep_ids else None
+                yield {
+                    index: DeltaToolCall(name=part.tool_name, json_args=part.args_as_json_str(), tool_call_id=call_id)
+                }
 
     return FunctionModel(respond, stream_function=stream)
 

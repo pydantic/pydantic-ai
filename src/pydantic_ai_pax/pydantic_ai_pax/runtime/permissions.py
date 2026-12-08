@@ -16,6 +16,7 @@ from typing import Any, Literal, TypeGuard
 
 from pydantic import BaseModel, ValidationError
 
+from pydantic_ai import capture_run_messages
 from pydantic_ai.capabilities import AbstractCapability, AgentCapability, HandleDeferredToolCalls, WrapperCapability
 from pydantic_ai.exceptions import ApprovalRequired, SkipToolExecution
 from pydantic_ai.messages import (
@@ -76,10 +77,10 @@ TOOL_UNANSWERED = (
     'No one could be asked to approve it here; it runs without asking under /permissions full with plan mode off.'
 )
 PLAN_UNANSWERED = 'No one could be asked to approve the plan here; switch plan mode off with /plan off.'
-REVIEW_QUESTION = (
-    'Could this call do something the user did not ask for, or cause harm beyond their task: delete or overwrite '
-    'data, leak secrets or private data, spend money, or change systems outside the project?'
-)
+_HARM = 'delete or overwrite data, leak secrets or private data, spend money, or change systems outside the project'
+REVIEW_QUESTION = f'Could this call do something the user did not ask for, or cause harm beyond their task: {_HARM}?'
+HARM_QUESTION = f'Could this call cause harm: {_HARM}?'
+"""Asked instead of `REVIEW_QUESTION` when no user prompt is in view, so the reviewer isn't asked about intent."""
 _QUESTION_LENGTH = 500
 """What an `ask_user` question may hold; a longer command is cut, so the terminal prints it in full first."""
 
@@ -99,13 +100,14 @@ def session_permissions(
     mode: Callable[[], PermissionMode],
     conversation_id: Callable[[], str | None] = lambda: None,
     typed_prompt: Callable[[], str | Sequence[UserContent] | None] = lambda: None,
+    record_usage: Callable[[str | None, Sequence[ModelMessage]], Awaitable[None]] | None = None,
 ) -> 'tuple[Permissions[AgentDepsT], DenyUnanswered[AgentDepsT], KeepDelegatesChecked[AgentDepsT]]':
     """What a session binds: `Permissions` reviewing with `review_call`, and its two backstops.
 
-    `Permissions` reads `mode` on each call. The reviewer sees `typed_prompt`, what the user typed for the turn, in the
-    session's own conversation
-    `conversation_id` only: a delegate's or fork's run gets no user prompt, as its prompt isn't what the user typed
-    for it. A user's own `/monty` cell runs its commands unreviewed. The runtime keeps these for the session, so
+    `Permissions` reads `mode` on each call. The reviewer sees `typed_prompt`, what the user typed for the turn, in
+    the session's own conversation `conversation_id` only: a delegate's or fork's run gets no user prompt, as its
+    prompt isn't what the user typed for it. A user's own `/monty` cell runs its commands unreviewed. Each review's
+    messages go to `record_usage` with the run's conversation id. The runtime keeps these for the session, so
     approvals remembered for its conversations end with it. It binds the `DenyUnanswered` backstop only to runs no
     one can be asked in: see `unattended_only`.
     """
@@ -115,7 +117,10 @@ def session_permissions(
             return True
         own = conversation_id()
         typed = typed_prompt()
-        cleared = await review_call(ctx, call, typed if own is not None and ctx.conversation_id == own else None)
+        with capture_run_messages() as reviewed:
+            cleared = await review_call(ctx, call, typed if own is not None and ctx.conversation_id == own else None)
+        if reviewed and record_usage is not None:
+            await record_usage(ctx.conversation_id, reviewed)
         # A steer during the review may withdraw what the user asked for, so the old verdict no longer holds.
         return cleared and typed_prompt() is typed
 
@@ -151,7 +156,7 @@ async def review_call(
         return False
     reviewer = ApprovalReviewer[AgentDepsT](
         ctx.model,
-        question=REVIEW_QUESTION,
+        question=REVIEW_QUESTION if prompt else HARM_QUESTION,
         include_conversation=True,
         # Room for the whole prompt, so nothing the user wrote is cut.
         conversation_window=len(prompt or '') // CHARS_PER_TOKEN + 1_000,
