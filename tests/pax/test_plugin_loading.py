@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any, cast
 
 import pytest
+from anyio import to_thread
 from inline_snapshot import snapshot
 from rich.console import Console
 
@@ -594,7 +595,7 @@ async def test_a_plain_settings_built_capability_is_guarded_and_appended(tmp_pat
 
 
 class _Rejecting(PluginLoader[None]):
-    async def reload_here(self, name: str, *, by: object = None, refuse: object = None) -> None:
+    async def reload_here(self, name: str, *, by: object = None, refuse: object = None, path: object = None) -> None:
         raise PluginSettingsError(name, ValueError('token=sk-secret is invalid'))
 
 
@@ -630,10 +631,11 @@ class _UserReloadsFirst(PluginLoader[None]):
         *,
         by: AgentCapability[None] | None = None,
         refuse: Callable[[], str | None] | None = None,
+        path: Path | None = None,
     ) -> None:
         # The user's `/plugins reload` takes the lock between the tool's check and its reload.
         await self.reload(name)
-        await super().reload_here(name, by=by, refuse=refuse)
+        await super().reload_here(name, by=by, refuse=refuse, path=path)
 
 
 @pytest.mark.parametrize('race', [False, True], ids=['before-call', 'during-call'])
@@ -644,6 +646,30 @@ async def test_a_hooking_plugin_the_user_enabled_mid_run_is_left_to_the_user(tmp
         'greeter hooks every run, so only the user reloads it, with /plugins reload greeter. Nothing was loaded.'
     ]
     assert loader.loaded('greeter') is not None
+    await loader.close('exit')
+
+
+class _BecomesPackage(PluginLoader[None]):
+    async def reload_here(
+        self,
+        name: str,
+        *,
+        by: AgentCapability[None] | None = None,
+        refuse: Callable[[], str | None] | None = None,
+        path: Path | None = None,
+    ) -> None:
+        # After the tool checked the file, it is replaced by a package of the same name, which isn't a drop-in.
+        assert path is not None
+        package = path.with_suffix('')
+        await to_thread.run_sync(package.mkdir)
+        await to_thread.run_sync(path.rename, package / '__init__.py')
+        await super().reload_here(name, by=by, refuse=refuse, path=path)
+
+
+async def test_a_file_replaced_after_its_check_is_not_loaded(tmp_path: Path) -> None:
+    script, _, loader = await converse(tmp_path, loader_type=_BecomesPackage)
+    assert returns(script.requests[2]) == ['The file of greeter changed after it was approved. Nothing was loaded.']
+    assert loader.loaded('greeter') is None
     await loader.close('exit')
 
 

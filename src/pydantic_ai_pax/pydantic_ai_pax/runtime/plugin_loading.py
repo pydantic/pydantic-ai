@@ -118,7 +118,9 @@ class LoadAuthoredPlugin(AbstractCapability[DepsT]):
             return
         held[call_id] = path
         raise require_tool_approval(
-            f'Loads the plugin file {path.name}: its Python runs inside Pax, as you, with your environment.'
+            # Escaped, so a name with invisible marks can't pass for a familiar plugin's.
+            f'Loads the plugin file {path.name.encode("unicode_escape").decode()}: '
+            'its Python runs inside Pax, as you, with your environment.'
         )
 
     async def wrap_run(self, ctx: RunContext[DepsT], *, handler: WrapRunHandler) -> AgentRunResult[object]:
@@ -154,7 +156,7 @@ class LoadAuthoredPlugin(AbstractCapability[DepsT]):
         loaded.pop(name, None)
         self._serve(run)
         try:
-            await self.plugins.reload_here(name, by=self, refuse=refuse)
+            await self.plugins.reload_here(name, by=self, refuse=refuse, path=path)
         except PluginSettingsError:
             # Its message can quote a pasted secret.
             return f'{name} rejected its settings; nothing was loaded. /plugins shows why.'

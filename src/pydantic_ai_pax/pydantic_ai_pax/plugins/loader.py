@@ -273,8 +273,9 @@ class SessionPlugins(Generic[DepsT]):
         # Plugins the model loaded mid-conversation, whose instructions append rather than rewrite, with the wrapper
         # built for each of their capabilities, so the snapshot a run binds keeps its identity.
         self._appending: dict[str, dict[int, tuple[AgentCapability[DepsT], AgentCapability[DepsT]]]] = {}
-        # Set while `reload_here` loads, which refuses a process-scoped plugin before it joins other sessions.
-        self._session_only = False
+        # The plugin `reload_here` loads and the file it was approved as: a process-scoped plugin is refused before it
+        # joins other sessions, and so is a different file found under the name.
+        self._session_only: tuple[str, Path | None] | None = None
         # Plugins unloaded while a turn runs, with their `session_end` reasons; `None` between turns.
         self._retired: list[tuple[str, LoadedPlugin[DepsT], SessionEndReason]] | None = None
         self.enabled = enabled
@@ -596,6 +597,8 @@ class SessionPlugins(Generic[DepsT]):
 
     async def _load_one(self, name: str, *, fresh: bool) -> None:
         entry = self._entry(name)
+        if (here := self._session_only) is not None and here[0] == name and here[1] not in (None, entry.path):
+            raise ValueError(f'The file of {name} changed after it was approved.')
         if entry.loaded is not None:
             return
         _check_not_included(entry)
@@ -611,7 +614,7 @@ class SessionPlugins(Generic[DepsT]):
             module = self._process.import_module(name, entry.declaration, fresh=fresh)
             activating = True
             process = scope(module, declaration) == 'process'
-            if process and self._session_only:
+            if process and self._session_only is not None:
                 raise _SharedOnly(name)
             plugin = build(module, declaration, self._host(entry, declaration, process=process))
             built = settings_capability(plugin)
@@ -1058,12 +1061,17 @@ class SessionPlugins(Generic[DepsT]):
         await self._process.change(name, lambda: self._reload(name), origin=self, again=True)
 
     async def reload_here(
-        self, name: str, *, by: AgentCapability[DepsT] | None = None, refuse: Callable[[], str | None] | None = None
+        self,
+        name: str,
+        *,
+        by: AgentCapability[DepsT] | None = None,
+        refuse: Callable[[], str | None] | None = None,
+        path: Path | None = None,
     ) -> None:
         """`reload` in this session only, for a load the model asked for through capability `by`.
 
-        A process-scoped plugin is refused, and so is the load once `by`'s plugin is unloaded, or when `refuse`,
-        checked under the same lock, returns a reason.
+        A process-scoped plugin is refused, and so is the load once `by`'s plugin is unloaded, when `refuse`,
+        checked under the same lock, returns a reason, or when the file found as `name` is no longer `path`.
         """
         async with self._process.changing:
             if refuse is not None and (reason := refuse()) is not None:
@@ -1073,7 +1081,7 @@ class SessionPlugins(Generic[DepsT]):
                 raise ValueError('The plugin that asked for this load was unloaded.')
             if self._process.shared(name) is not None:
                 raise _SharedOnly(name)
-            self._session_only = True
+            self._session_only = (name, path)
             try:
                 await self._reload(name)
             except PluginError as exc:
@@ -1081,7 +1089,7 @@ class SessionPlugins(Generic[DepsT]):
                     raise exc.__cause__ from None
                 raise
             finally:
-                self._session_only = False
+                self._session_only = None
 
     async def _reload(self, name: str) -> None:
         if not self.wanted(self._entry(name)):
