@@ -37,12 +37,6 @@ from pydantic_ai.models import Model, ModelResolutionContext
 from pydantic_ai.tools import RunContext
 from pydantic_ai.workspaces import LocalWorkspaceBackend, Workspace
 from pydantic_ai_harness.coder import Coder
-from pydantic_ai_harness.compaction import (
-    FallbackCompaction,
-    RelevanceCompaction,
-    SummarizingCompaction,
-    TieredCompaction,
-)
 from pydantic_ai_harness.file_system import FileSystem
 from pydantic_ai_harness.repo_context import RepoContext
 from pydantic_ai_harness.require_verification import RequireVerification
@@ -68,7 +62,13 @@ from pydantic_ai_pax.plugins import (
     TurnStart,
 )
 from pydantic_ai_pax.plugins.menus import FieldRow, ModelFieldSource, SettingsMenu
-from pydantic_ai_pax.runtime.session import ModelDefaults, SessionModels, resolve_model_name, supports_local_workspace
+from pydantic_ai_pax.runtime.session import (
+    WRAP_UP_AFTER_COMPACTION,
+    ModelDefaults,
+    SessionModels,
+    resolve_model_name,
+    supports_local_workspace,
+)
 from pydantic_ai_pax.runtime.strict_schemas import NON_STRICT_SCHEMAS
 from pydantic_ai_pax.runtime.tasks import REVIEW_AGENT_NAME, review_workspace
 from pydantic_ai_pax.ui.rendering.status import StatusSegment
@@ -439,9 +439,7 @@ class _WrapUpAfterCompaction(WrapperCapability[DepsT]):
     """
 
     def get_ordering(self) -> CapabilityOrdering:
-        return CapabilityOrdering(
-            wrapped_by=(FallbackCompaction, RelevanceCompaction, SummarizingCompaction, TieredCompaction)
-        )
+        return WRAP_UP_AFTER_COMPACTION
 
 
 class CoderPlugin(Plugin[CoderSettings, DepsT]):

@@ -7,7 +7,13 @@ from pathlib import Path
 import pytest
 
 from pydantic_ai import Agent
-from pydantic_ai.capabilities import AbstractCapability, CombinedCapability, LocalWorkspace, WrapperCapability
+from pydantic_ai.capabilities import (
+    AbstractCapability,
+    CapabilityOrdering,
+    CombinedCapability,
+    LocalWorkspace,
+    WrapperCapability,
+)
 from pydantic_ai.exceptions import ModelRetry, UsageLimitExceeded
 from pydantic_ai.messages import (
     ModelMessage,
@@ -218,39 +224,34 @@ async def test_session_wrap_up_keeps_group_plugin_workspace_override(tmp_path: P
         plugins=[SandboxGroup([Probe()])],
         usage_limits=UsageLimits(request_limit=2),
     )
-    result = await session.prompt('look around')
-    assert result.output == 'what I found so far'
-    assert wrapped_up_by(result.new_messages()) == 'request_limit'
+    with pytest.raises(UsageLimitExceeded):
+        await session.prompt('look around')
     assert working_dirs == [str(sandbox.resolve())]
 
 
-async def test_session_wrap_up_keeps_group_plugin_hook_override() -> None:
-    """Appending `WrapUpAtLimits` must not flatten a `CombinedCapability` plugin that overrides a hook."""
-    blocked: list[str] = []
+async def test_session_allows_group_plugin_with_outermost_and_innermost_children() -> None:
+    """A `CombinedCapability` subclass with `outermost` and `innermost` children does not raise on composition."""
 
-    class GuardGroup(CombinedCapability[None]):
-        async def before_tool_execute(
-            self,
-            ctx: RunContext[None],
-            *,
-            call: ToolCallPart,
-            tool_def: ToolDefinition,
-            args: dict[str, object],
-        ) -> dict[str, object]:
-            blocked.append(call.tool_name)
-            raise ModelRetry('denied by group')
+    class Outermost(AbstractCapability[None]):
+        def get_ordering(self) -> CapabilityOrdering:
+            return CapabilityOrdering(position='outermost')
+
+    class Innermost(AbstractCapability[None]):
+        def get_ordering(self) -> CapabilityOrdering:
+            return CapabilityOrdering(position='innermost')
+
+    class MixedGroup(CombinedCapability[None]):
+        pass
 
     sent: list[Sent] = []
     session = Session(
-        _busy_agent(sent),
+        _busy_agent(sent, calls=0),
         deps=None,
-        plugins=[GuardGroup([AbstractCapability[None]()])],
+        plugins=[MixedGroup([Outermost(), Innermost()])],
         usage_limits=UsageLimits(request_limit=2),
     )
     result = await session.prompt('look around')
     assert result.output == 'what I found so far'
-    assert wrapped_up_by(result.new_messages()) == 'request_limit'
-    assert blocked == ['look']
 
 
 async def test_session_wrap_up_keeps_factory_wrapped_wrap_up_guard() -> None:

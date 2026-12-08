@@ -12,7 +12,7 @@ from dataclasses import dataclass, field, replace
 from fnmatch import fnmatchcase
 from functools import partial
 from pathlib import Path
-from typing import Any, Generic, Literal, TypeVar, cast
+from typing import Generic, Literal, TypeVar, cast
 from uuid import uuid4
 
 from anyio import Lock, get_cancelled_exc_class, move_on_after, to_thread
@@ -185,6 +185,11 @@ def local_workspace_provider() -> str:
 
 _WRAP_UP_ID = 'wrap_up_at_limits'
 
+WRAP_UP_AFTER_COMPACTION = CapabilityOrdering(
+    wrapped_by=(FallbackCompaction, RelevanceCompaction, SummarizingCompaction, TieredCompaction)
+)
+"""Order `WrapUpAtLimits` after history compaction so summary requests count before it decides."""
+
 
 @dataclass
 class _FallbackWrapUp(WrapUpAtLimits[DepsT]):
@@ -194,9 +199,7 @@ class _FallbackWrapUp(WrapUpAtLimits[DepsT]):
     id: str | None = field(default=None, kw_only=True)
 
     def get_ordering(self) -> CapabilityOrdering:
-        return CapabilityOrdering(
-            wrapped_by=(FallbackCompaction, RelevanceCompaction, SummarizingCompaction, TieredCompaction)
-        )
+        return WRAP_UP_AFTER_COMPACTION
 
     async def before_model_request(
         self, ctx: RunContext[DepsT], request_context: ModelRequestContext
@@ -206,34 +209,12 @@ class _FallbackWrapUp(WrapUpAtLimits[DepsT]):
         return await super().before_model_request(ctx, request_context)
 
 
-@dataclass
-class _UnflattenedGroup(WrapperCapability[DepsT]):
-    """Keep a non-deferred `CombinedCapability` subclass intact without adopting its `id`."""
-
-    def __post_init__(self) -> None:
-        pass
-
-    def for_agent(self, agent: AbstractAgent[DepsT, Any]) -> AbstractCapability[DepsT]:
-        rebound = super().for_agent(agent)
-        if isinstance(rebound, _UnflattenedGroup):
-            rebound.id = None
-        return rebound
-
-    async def for_run(self, ctx: RunContext[DepsT]) -> AbstractCapability[DepsT]:
-        rebound = await super().for_run(ctx)
-        if isinstance(rebound, _UnflattenedGroup):
-            rebound.id = None
-        return rebound
-
-
-def _preserve_combined_subclass(capability: AgentCapability[DepsT]) -> AgentCapability[DepsT]:
-    """Wrap a non-deferred `CombinedCapability` subclass so core composition does not flatten its overrides (#16708)."""
-    if not isinstance(capability, AbstractCapability):
-        return capability
-    typed = cast('AbstractCapability[DepsT]', capability)
-    if isinstance(typed, CombinedCapability) and type(typed) is not CombinedCapability and not typed.defer_loading:
-        return _UnflattenedGroup[DepsT](typed)
-    return typed
+def _would_flatten_group(capabilities: Sequence[AgentCapability[DepsT]]) -> bool:
+    """Whether appending another run-level capability would make core flatten a sole `CombinedCapability` subclass (#16708)."""
+    if len(capabilities) != 1 or not isinstance(capabilities[0], AbstractCapability):
+        return False
+    sole = cast('AbstractCapability[DepsT]', capabilities[0])
+    return isinstance(sole, CombinedCapability) and type(sole) is not CombinedCapability and not sole.defer_loading
 
 
 def _supplies_workspace(
@@ -1549,8 +1530,7 @@ class Session(Generic[DepsT, OutputT]):
         if self._add_local_workspace(capabilities) and _stale_local_workspace(previous, self.workspace):
             # A conversation resumed from another directory: work in this session's.
             workspace = 'new'
-        capabilities = [_preserve_combined_subclass(cap) for cap in capabilities]
-        if self.usage_limits is not None:
+        if self.usage_limits is not None and not _would_flatten_group(capabilities):
             capabilities.append(_FallbackWrapUp[DepsT]())
         return run_model, capabilities, workspace
 
