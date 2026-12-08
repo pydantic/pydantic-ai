@@ -7,6 +7,7 @@ import warnings
 from collections.abc import Awaitable, Callable, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
+from functools import partial
 from typing import TYPE_CHECKING, Any, Literal, NoReturn
 
 import anyio
@@ -265,6 +266,51 @@ def _format_background_result(tool_name: str, task_id: str, result: Any) -> Back
             merged.append(item)
     body = merged[0] if len(merged) == 1 and isinstance(merged[0], str) else merged
     return make_background_result(tool_name, task_id, body, metadata=metadata)
+
+
+def _in_temporal_workflow() -> bool:
+    """Whether this runs in Temporal workflow code."""
+    try:
+        from temporalio import workflow
+    except ImportError:  # pragma: lax no cover -- `temporalio` is an optional dependency
+        return False
+    return workflow.in_workflow()
+
+
+async def _propagate_requested_cancellation() -> None:
+    """Raise the `CancelledError` being handled if the task was cancelled from outside.
+
+    That's by an enclosing scope, or by the registry cancelling the task, which `Task.cancelling()` counts.
+    """
+    task = asyncio.current_task()
+    assert task is not None  # A background call runs in a task.
+    if task.cancelling():
+        raise
+    await anyio.lowlevel.checkpoint_if_cancelled()
+
+
+async def _collect_failure(call: Callable[[], Awaitable[None]], errors: list[BaseException]) -> None:
+    """Run `call`, adding an error it fails with to `errors` instead of raising it. Cancellation propagates."""
+    try:
+        await call()
+    except anyio.get_cancelled_exc_class():
+        raise
+    except BaseException as exc:
+        errors.append(exc)
+
+
+async def _run_call(call: Callable[[], Awaitable[None]]) -> None:
+    """Run a background call in the registry's task."""
+    if _in_temporal_workflow():
+        # Workflow code runs no worker threads, as its tools run in activities, so a group has nothing to wait for.
+        # Its extra event-loop step would schedule the call's activity later than earlier versions did, and an
+        # activity of the same type as a sibling's would then replay with the sibling's recorded result.
+        await call()
+        return
+    # The registry cancels the task natively, which the group turns into an `anyio` cancellation. That is what makes
+    # a synchronous tool's worker thread, which `anyio` shields, finish before the run ends.
+    async with anyio.create_task_group() as group:
+        group.start_soon(call)
 
 
 def _raise_failure(tool_name: str, error: BaseException) -> NoReturn:
@@ -562,9 +608,9 @@ class BackgroundTools(AbstractCapability[AgentDepsT]):
             except (ApprovalRequired, CallDeferred, ToolFailedError, ToolFailed) as exc:
                 completion = failure(exc)
             except anyio.get_cancelled_exc_class():
-                # Propagate cancellation delivered by any enclosing scope. If none is pending, the tool raised this
-                # itself, which a task can't report as a failure: it cancels the run, like `ctx.cancel()`.
-                await anyio.lowlevel.checkpoint_if_cancelled()
+                # If no cancellation was requested from outside, the tool raised this itself, which a task can't
+                # report as a failure: it cancels the run, like `ctx.cancel()`.
+                await _propagate_requested_cancellation()
                 ctx.cancel()
                 return
             else:
@@ -582,17 +628,8 @@ class BackgroundTools(AbstractCapability[AgentDepsT]):
             # registry raises it. It's raised from outside the group, which would wrap it in an `ExceptionGroup`.
             errors: list[BaseException] = []
 
-            async def guarded() -> None:
-                try:
-                    await _call()
-                except BaseException as exc:
-                    errors.append(exc)
-
             try:
-                # The registry cancels the task natively, which the group turns into an `anyio` cancellation. That
-                # is what makes a synchronous tool's worker thread, which `anyio` shields, finish before the run ends.
-                async with anyio.create_task_group() as group:
-                    group.start_soon(guarded)
+                await _run_call(partial(_collect_failure, _call, errors))
                 if errors:
                     self._failed = True
                     _raise_failure(tool_name, errors[0])
