@@ -211,8 +211,9 @@ not used.
 
 ### What it turns off in Chrome
 
-Every launch changes Chrome so that a page cannot reach past the egress policy. These are the features Chrome would
-otherwise turn on by itself (paths below are relative to `src/pydantic_ai_harness/pydantic_ai_harness/`):
+These launch settings reduce the ways a page can send traffic outside the egress guard, but they are not network
+isolation: the gaps under [Limitations](#limitations) still apply. What follows is what Chrome would otherwise turn on
+by itself (paths below are relative to `src/pydantic_ai_harness/pydantic_ai_harness/`):
 
 | Chrome feature | Flag | Source |
 |---|---|---|
