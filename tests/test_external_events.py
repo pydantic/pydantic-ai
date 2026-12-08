@@ -521,7 +521,7 @@ class TestInProcess:
             'media_type': 'text/plain',
             'force_download': 'allow-local',
         }
-        plain = _recorded_tool_return()
+        plain: dict[str, JsonValue] = _recorded_tool_return()
         if form == 'tool_failed':
             plain = {'message': 'nope', 'kind': 'tool-failed'}
         elif form == 'model_retry':
