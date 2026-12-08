@@ -350,7 +350,7 @@ async def test_a_hooked_lowered_or_deferred_plugin_waits_for_the_next_prompt(tmp
     assert not any(isinstance(capability, PluginGuard) for capability in loader.run_capabilities())
     # One that hooks the run keeps its identity, unwrapped, for the checks that look for it.
     appended = any(isinstance(capability, AppendedInstructions) for capability in loader.run_capabilities())
-    assert appended is (source not in (AUDITED, PER_RUN, LISTENING))
+    assert appended is (source not in (AUDITED, PER_RUN, LISTENING, OWNED, DEFERRED))
     await loader.close('exit')
 
 
@@ -372,6 +372,12 @@ def test_a_workspace_or_per_agent_capability_is_not_plain() -> None:
             pass  # pragma: no cover
 
     assert not is_plain(Listening())
+
+    class Tuning(Capability[None]):
+        def get_model_settings(self) -> None:
+            return None  # pragma: no cover
+
+    assert not is_plain(Tuning())
     assert is_plain(Capability[None]())
 
 

@@ -72,6 +72,7 @@ from pydantic_ai_pax.plugins.compatibility import (
     agent_skip_notice,
     binds,
     included_by,
+    parts,
 )
 from pydantic_ai_pax.plugins.describe import describe
 from pydantic_ai_pax.plugins.factories import build, scope, settings_capability
@@ -448,8 +449,8 @@ class SessionPlugins(Generic[DepsT]):
 
     def _appended(self, name: str, capability: AgentCapability[DepsT]) -> AgentCapability[DepsT]:
         wrappers = self._appending.get(name)
-        # One that hooks the run keeps its identity, as owner of its tools and for the checks that look for it.
-        if wrappers is None or not is_plain(capability):
+        # One that hooks the run, or has an id its tools are owned by, keeps its identity for the checks that look for it.
+        if wrappers is None or not is_plain(capability) or any(part.id is not None for part in parts(capability)):
             return capability
         own = capability
         kept = wrappers.get(id(own))

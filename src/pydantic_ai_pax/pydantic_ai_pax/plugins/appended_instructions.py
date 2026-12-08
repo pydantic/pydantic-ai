@@ -26,7 +26,17 @@ HOOKS = frozenset(
     name
     for name in dir(AbstractCapability)
     if name.startswith(('before_', 'after_', 'wrap_', 'on_', 'prepare_', 'handle_', 'get_wrapper_'))
-    or name in ('for_agent', 'for_run', 'get_workspace', 'process_history', 'compact_history')
+    or name
+    in (
+        'for_agent',
+        'for_run',
+        'get_model',
+        'get_model_settings',
+        'get_workspace',
+        'resolve_model_id',
+        'process_history',
+        'compact_history',
+    )
 )
 """The `AbstractCapability` methods that see or change a run, or build what it binds; `@on_event` listeners count too."""
 
