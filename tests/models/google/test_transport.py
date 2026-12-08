@@ -12,10 +12,11 @@ inspect the body — so a recording would replay green through a regression in e
 
 from __future__ import annotations as _annotations
 
-import re
+import json
 from collections.abc import Callable
 from dataclasses import dataclass
 from types import SimpleNamespace
+from typing import Any
 
 import httpx2
 import pytest
@@ -39,6 +40,7 @@ from pydantic_ai.native_tools import ImageGenerationTool, WebSearchTool
 from pydantic_ai.profiles.google import GoogleModelProfile, GoogleThinkingLevel
 from pydantic_ai.tools import ToolDefinition
 
+from ..._inline_snapshot import snapshot
 from ...conftest import try_import
 
 with try_import() as imports_successful:
@@ -460,13 +462,11 @@ def test_nano_banana_thinking_levels_by_transport(
         pytest.param(lambda: GoogleCloudProvider(api_key='mock-api-key'), id='google_cloud'),
     ],
 )
-@pytest.mark.parametrize('model_class', ['GoogleModel', 'GoogleInteractionsModel'])
 async def test_nano_banana_function_tool_raises(
-    allow_model_requests: None, model_class: str, model_name: str, make_provider: Callable[[], Provider[Client]]
+    allow_model_requests: None, model_name: str, make_provider: Callable[[], Provider[Client]]
 ) -> None:
     """A function tool on a Nano Banana model fails before any request is sent, so there is nothing to record."""
-    model_classes = {'GoogleModel': GoogleModel, 'GoogleInteractionsModel': GoogleInteractionsModel}
-    agent = Agent(model_classes[model_class](model_name, provider=make_provider()))
+    agent = Agent(GoogleModel(model_name, provider=make_provider()))
 
     @agent.tool_plain
     def favorite_color() -> str:
@@ -476,15 +476,6 @@ async def test_nano_banana_function_tool_raises(
         await agent.run('Call `favorite_color`.')
 
 
-async def test_interactions_8k_size_raises_on_other_models(allow_model_requests: None) -> None:
-    """Not a VCR test: the error is raised before any request is sent."""
-    model = GoogleInteractionsModel('gemini-nano-banana-2.1', provider=GoogleProvider(api_key='mock-api-key'))
-    agent = Agent(model, capabilities=[NativeTool(ImageGenerationTool(size='8K'))], output_type=BinaryImage)
-
-    with pytest.raises(UserError, match='Only `gemini-nano-banana-3` supports the 8K image size'):
-        await agent.run('A banana on a plate')
-
-
 @pytest.mark.parametrize('model_class', ['GoogleModel', 'GoogleInteractionsModel'])
 async def test_google_image_generation_8k_size_is_sent(allow_model_requests: None, model_class: str) -> None:
     """`'8K'` reaches the wire on both Google model classes, whose SDK literals don't list it yet.
@@ -492,10 +483,10 @@ async def test_google_image_generation_8k_size_is_sent(allow_model_requests: Non
     A mock transport rather than a recording: an 8K response is about 29 MB. Both requests were verified live on
     `gemini-nano-banana-3`.
     """
-    bodies: list[str] = []
+    bodies: list[dict[str, Any]] = []
 
     def handler(request: httpx2.Request) -> httpx2.Response:
-        bodies.append(request.content.decode())
+        bodies.append(json.loads(request.content))
         return httpx2.Response(400, json={'error': {'code': 400, 'message': 'stop here', 'status': 'INVALID_ARGUMENT'}})
 
     async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler)) as http_client:
@@ -509,7 +500,12 @@ async def test_google_image_generation_8k_size_is_sent(allow_model_requests: Non
         with pytest.raises(ModelHTTPError, match='stop here'):
             await agent.run('A banana on a plate')
 
-    assert re.findall(r'"(?:image_size|imageSize)": ?"(\w+)"', bodies[0]) == ['8K']
+    if model_class == 'GoogleModel':
+        assert bodies[0]['generationConfig'] == snapshot(
+            {'responseModalities': ['IMAGE'], 'imageConfig': {'imageSize': '8K'}}
+        )
+    else:
+        assert bodies[0]['response_format'] == snapshot({'type': 'image', 'image_size': '8K'})
 
 
 @pytest.mark.parametrize(

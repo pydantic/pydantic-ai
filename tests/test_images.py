@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Literal, cast, get_args
+from typing import Any, Literal, cast, get_args
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx2
@@ -2425,10 +2425,10 @@ def test_google_nano_banana_dimensions(aspect_ratio: str, nano_banana_21: str, n
 @pytest.mark.skipif(not google_imports_successful(), reason='Google Gen AI SDK not installed')
 async def test_google_8k_image_size_is_sent_for_nano_banana_3(allow_model_requests: None):
     """A mock transport rather than a recording: an 8K response is about 29 MB."""
-    bodies: list[str] = []
+    bodies: list[dict[str, Any]] = []
 
     def handler(request: httpx2.Request) -> httpx2.Response:
-        bodies.append(request.content.decode())
+        bodies.append(json.loads(request.content))
         return httpx2.Response(400, json={'error': {'code': 400, 'message': 'stop here', 'status': 'INVALID_ARGUMENT'}})
 
     async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler)) as http_client:
@@ -2437,7 +2437,9 @@ async def test_google_8k_image_size_is_sent_for_nano_banana_3(allow_model_reques
         with pytest.raises(ModelHTTPError, match='stop here'):
             await ImageGenerator(model).generate('A banana', settings={'dimensions': (8192, 8192)})
 
-    assert '8K' in bodies[0]
+    assert bodies[0]['generationConfig'] == snapshot(
+        {'responseModalities': ['IMAGE'], 'imageConfig': {'aspectRatio': '1:1', 'imageSize': '8K'}}
+    )
 
 
 @pytest.mark.skipif(not google_imports_successful(), reason='Google Gen AI SDK not installed')
@@ -2446,7 +2448,7 @@ async def test_google_8k_image_size_raises_on_other_models(model_name: str, allo
     """Not a VCR test: the error is raised before any request is sent."""
     model = GoogleImageGenerationModel(model_name, provider=GoogleProvider(api_key='mock-api-key'))
 
-    with pytest.raises(UserError, match='Only `gemini-nano-banana-3` supports the 8K image size'):
+    with pytest.raises(UserError, match='does not support the 8K image size'):
         await ImageGenerator(model).generate(
             'A banana', settings=GoogleImageGenerationSettings(google_image_config={'image_size': '8K'})
         )

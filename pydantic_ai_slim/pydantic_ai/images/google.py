@@ -107,7 +107,7 @@ class GoogleImageGenerationSettings(ImageGenerationSettings, total=False):
     google_image_config: ImageConfigDict
     """Google image generation configuration, including aspect ratio and image size.
 
-    `image_size='8K'` raises [`UserError`][pydantic_ai.exceptions.UserError] on any model but `gemini-nano-banana-3`.
+    `image_size='8K'` raises [`UserError`][pydantic_ai.exceptions.UserError] on a model known not to serve that size.
     """
 
 

@@ -107,12 +107,6 @@ GEMINI_API_THINKING_LEVELS: tuple[tuple[str, frozenset[GoogleThinkingLevel]], ..
 )
 
 
-def check_8k_image_size(size: str | None, model_name: str) -> None:
-    """Raise `UserError` for the 8K image size on a model other than `gemini-nano-banana-3`, the only one with it."""
-    if size == '8K' and 'gemini-nano-banana-3' not in model_name:
-        raise UserError(f'Only `gemini-nano-banana-3` supports the 8K image size, not {model_name!r}.')
-
-
 def with_gemini_api_thinking_levels(model_name: str, profile: GoogleModelProfile) -> GoogleModelProfile:
     """`profile` with the thinking levels the Gemini API enforces for `model_name`, unless `profile` sets its own.
 

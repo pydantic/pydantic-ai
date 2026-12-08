@@ -2,7 +2,6 @@ from dataclasses import dataclass
 
 from pydantic_ai.exceptions import UserError
 
-from ..models._google_common import check_8k_image_size
 from ._geometry import prefer_provider_value
 from .settings import (
     ImageDimensions,
@@ -144,7 +143,10 @@ def resolve_google_geometry(
         if profile is not None and profile.default_size is not None and not provider_size_is_set:
             image_size = profile.default_size
 
-    check_8k_image_size(image_size, model_name)
+    # A model with no geometry profile is left to the API.
+    profile = _google_image_geometry_profile(model_name)
+    if image_size == '8K' and profile and not any('8K' in sizes for sizes in profile.dimensions.values()):
+        raise UserError(f'Google model {model_name!r} does not support the 8K image size')
 
     return _GoogleGeometry(aspect_ratio=aspect_ratio, image_size=image_size, conflicts=conflicts)
 

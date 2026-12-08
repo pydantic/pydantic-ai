@@ -1048,7 +1048,6 @@ class GoogleModel(Model[Client]):
                     f'Google image generation only supports `size` values: {_GOOGLE_IMAGE_SIZES}. '
                     f'Got: {tool.size!r}. Omit `size` to use the default (1K).'
                 )
-            _google_common.check_8k_image_size(tool.size, self._model_name)
             image_config['image_size'] = tool.size
 
         if not self._is_google_cloud:

@@ -824,16 +824,6 @@ async def test_google_image_generation_resolution_with_aspect_ratio(gemini_api_k
     assert image_config == {'aspect_ratio': '16:9', 'image_size': '4K'}
 
 
-@pytest.mark.parametrize('model_name', ['gemini-nano-banana-2.1', 'gemini-3.1-flash-image'])
-async def test_google_image_generation_8k_size_raises_on_other_models(model_name: str) -> None:
-    """Not a VCR test: the error is raised before any request is sent."""
-    model = GoogleModel(model_name, provider=GoogleProvider(api_key='mock-api-key'))
-    params = ModelRequestParameters(native_tools=[ImageGenerationTool(size='8K')])
-
-    with pytest.raises(UserError, match='Only `gemini-nano-banana-3` supports the 8K image size'):
-        model._get_native_tools(params)  # pyright: ignore[reportPrivateUsage]
-
-
 async def test_google_image_generation_unsupported_size_raises_error(gemini_api_key: str) -> None:
     """Test that unsupported size values raise an error."""
     model = GoogleModel('gemini-3-pro-image-preview', provider=GoogleProvider(api_key=gemini_api_key))

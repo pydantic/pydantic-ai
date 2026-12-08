@@ -554,7 +554,7 @@ agent = Agent(model, model_settings=settings)
 
 `presence_penalty` and `frequency_penalty` aren't sent through the Gemini API, which rejects them for every model, or on Google Cloud for Gemini 3.5 Flash-Lite, Gemini 3.6 Flash and newer, and the Gemini 3 image models, which reject them too.
 
-`gemini-nano-banana-2.1` and `gemini-nano-banana-3` don't support function tools, so Pydantic AI raises a
+`gemini-nano-banana-2.1` and `gemini-nano-banana-3` don't support function tools, so `GoogleModel` raises a
 `UserError` when the agent has one. A structured `output_type` works only through
 [`PromptedOutput`](../output.md#prompted-output).
 
