@@ -688,7 +688,7 @@ async def test_parallel_commands_are_reviewed_one_at_a_time() -> None:
     async def clear(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         running[0] += 1
         running[1] = max(running)
-        await anyio.sleep(0.01)
+        await anyio.lowlevel.checkpoint()
         running[0] -= 1
         return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, {'response': 'no'})])
 

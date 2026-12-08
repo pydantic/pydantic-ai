@@ -115,7 +115,7 @@ def session_permissions(
     approvals remembered for its conversations end with it. It binds the `DenyUnanswered` backstop only to runs no
     one can be asked in: see `unattended_only`.
     """
-    cells: dict[tuple[str, str, str, str | None], bool] = {}
+    cells: dict[tuple[str, int, str, str, str | None], bool] = {}
     # One review at a time: each claims its request before the call, but not its tokens, so parallel reviews could
     # each pass the same remaining budget.
     one_at_a_time = anyio.Lock()
@@ -147,7 +147,7 @@ async def review_call(
     call: ToolCallPart,
     prompt: str | Sequence[UserContent] | None = None,
     *,
-    cells: dict[tuple[str, str, str, str | None], bool] | None = None,
+    cells: dict[tuple[str, int, str, str, str | None], bool] | None = None,
 ) -> bool:
     """Whether a command `auto` leaves undecided runs: the run's model clears it, through harness `ApprovalReviewer`.
 
@@ -157,7 +157,7 @@ async def review_call(
     a cell, one with no model call to review, or one whose prompt has attachments the reviewer can't read goes to
     the user. Without a request-response model, `auto` stays rule-based and the command runs.
 
-    The latest cell's verdict is kept in `cells`, by run, cell and prompt, so its other commands reuse it.
+    The latest cell's verdict is kept in `cells`, by run step, cell and prompt, so its other commands reuse it.
     """
     if not is_request_response_model(ctx.model):
         return True
@@ -170,7 +170,7 @@ async def review_call(
         prompt = '\n\n'.join(texts)
     if made is None or _denied_before(ctx, call):
         return False
-    key = (ctx.run_id or '', made.tool_call_id, made.args_as_json_str(), prompt)
+    key = (ctx.run_id or '', ctx.run_step, made.tool_call_id, made.args_as_json_str(), prompt)
     if made is not call and cells is not None and key in cells:
         return cells[key]
     reviewer = ApprovalReviewer[AgentDepsT](
