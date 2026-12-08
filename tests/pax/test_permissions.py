@@ -3,7 +3,7 @@
 import io
 from collections.abc import Sequence
 from pathlib import Path
-from typing import Any, get_args
+from typing import get_args
 
 import anyio
 import pytest
@@ -104,7 +104,7 @@ def recording_approver(asked: list[PermissionRequest]) -> Approver:
 
 def mounts_read_only_for(shell: SessionRuntime[None, str], ctx: RunContext[None]) -> bool:
     """Whether the capabilities `shell` runs with ask `CodeMode` to mount read-only."""
-    capabilities: list[AbstractCapability[Any]] = [c for c in shell.run_plugins() if isinstance(c, AbstractCapability)]
+    capabilities: list[AbstractCapability[None]] = [c for c in shell.run_plugins() if isinstance(c, AbstractCapability)]
     return requires_read_only_mounts(capabilities, ctx)
 
 
