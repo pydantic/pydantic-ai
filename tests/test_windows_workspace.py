@@ -72,7 +72,10 @@ class TestWindowsCommands:
         assert 'CLIXML' not in result.stderr
 
     def test_a_refused_process_gets_no_job_object(self) -> None:
-        """Windows refuses `OpenProcess` for PID 0, as it can for a command that already exited."""
+        """Windows refuses `OpenProcess` for PID 0, as it can for a command that already exited.
+
+        A command exiting before `assign` is a timing race, so this calls `assign` directly.
+        """
         assert _job_objects().assign(0) is None
 
     async def test_timeout_ends_the_whole_process_tree(self, tmp_path: Path) -> None:
