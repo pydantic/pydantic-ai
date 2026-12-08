@@ -552,6 +552,8 @@ async def test_ephemeral_side_turn_refuses_to_pause_on_deferred_tools():
     with pytest.raises(UserError, match='cannot include `PendingModelResponse`'):
         await background.run_ephemeral('Side question')
     assert requests == []
+    with pytest.raises(UserError, match='requires a new user prompt'):
+        await background.run_ephemeral(None)  # pyright: ignore[reportArgumentType]
 
 
 @pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)

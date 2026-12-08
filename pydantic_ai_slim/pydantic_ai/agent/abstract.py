@@ -1234,6 +1234,9 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
             An [`EphemeralRunResult`][pydantic_ai.agent.EphemeralRunResult] holding the side answer, isolated usage,
             and unpolluted durable history.
         """
+        if user_prompt is None:  # pyright: ignore[reportUnnecessaryComparison]
+            # A `None` prompt would ask `run()` to resume the grounding history's pending response.
+            raise exceptions.UserError('`run_ephemeral()` requires a new user prompt.')
         prepared = prepare_ephemeral_inputs(
             conversation=conversation,
             message_history=message_history,
