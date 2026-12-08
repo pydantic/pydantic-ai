@@ -119,6 +119,7 @@ class WebService:
             terminal=terminal,
             session=self._asking,
             terminal_approval=None if terminal is None else terminal.ask_approval,
+            terminal_plan_approval=None if terminal is None else terminal.ask_plan_approval,
         )
         """Asks the model's questions in the browsers watching the session asking."""
         self.dialogs = BrowserDialogs(publish=self.hub.publish)

@@ -92,7 +92,8 @@ from pydantic_ai.workspaces import Workspace
 from pydantic_ai.workspaces.workspace import workspace_layers
 
 from .. import _usage_attribution
-from .._model_request_attempts import AttemptStart, mark_attempt_timing
+from .._context_size import mark_context_window
+from .._model_request_attempts import AttemptStart, AttemptTiming, mark_attempt_timing
 from .._run_context import durable_unit_scope, in_durable_unit
 from ..models.wrapper import serving_wrapper_scope
 from ._capability_operation import (
@@ -111,6 +112,7 @@ from ._capability_operation import (
     collect_capability_operations,
     recover_capability,
 )
+from ._engine_support import dump_function_call_args
 from ._operation import (
     CacheIdentity,
     CapabilityOperationId,
@@ -173,6 +175,7 @@ from ._utils import (
     DurableModel,
     ResolvedOutputModeResult,
     StreamedModelRequestResult,
+    TimedStreamResult,
     agent_instrumentation_settings,
     consume_event_stream,
     managed_model_scope,
@@ -352,6 +355,14 @@ REJECTED_EVENT_DISPATCH_PATCH = 'pydantic_ai:rejected_event_dispatch'
 
 The handler runs in a durable unit that a history recorded before the event existed doesn't have, so engines
 with a patch primitive (Temporal, DBOS) dispatch the event only where it is set. The event is yielded either way.
+"""
+
+RUN_STREAM_DEFERRED_HANDLERS_PATCH = 'pydantic_ai:run_stream_deferred_handlers'
+"""Patch ID marking durable histories in which `run_stream()` gives a deferred tool call it streamed to the handlers.
+
+A history recorded before ended the run on the call there, so its next recorded unit is the caller's, not the
+handler's, tool call's or next model request's. Engines with a patch primitive (Temporal, DBOS) take the new path
+only where it is set.
 """
 
 _CONVERSATION_ID_NAMESPACE = uuid.UUID('b4a5470b-7dc5-4744-b6d4-27f7c81a3775')
@@ -626,6 +637,15 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
     An engine opts in once a durable unit inserted where an earlier release ran the tool in the container is safe for
     the containers that release left in flight, as `_record_wrapper_toolset_leaves_in_run` decides per run. On an
     engine that doesn't, those tools keep running in the container, as they did on every engine before.
+    """
+
+    _times_streamed_responses: ClassVar[bool] = False
+    """Whether a model stream's unit returns its timing with the response, as a `TimedStreamResult`.
+
+    An engine opts in when a replay would otherwise hand a durable unit different input: the run times an attempt a
+    hook cut short by the stream its units ran (see `_ContinuationStreamedResponse.durable_timing`), and hands the
+    `ModelResponseRejectedEvent` carrying it to the event stream handler's unit. A result recorded without the timing
+    leaves the attempt timed in workflow code, as it was on every engine before.
     """
 
     def _realtime_uncalled_hooks(self) -> tuple[str, ...]:
@@ -1823,6 +1843,7 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
             tool: ToolsetTool[AgentDepsT],
             config: Any,
         ) -> Any:
+            tool_args = dump_function_call_args(backend.parameter_transports, toolset, tool, tool_args)
             with self._tool_call_payload_errors(name), unit_bodies_run_here() as run_here:
                 payload = await call_tool(
                     ToolsetCallToolParams(name, tool_args=tool_args, ctx=ctx, tool=tool), config=config
@@ -1837,6 +1858,7 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
             tool: ToolsetTool[AgentDepsT],
             config: Any,
         ) -> None:
+            tool_args = dump_function_call_args(backend.parameter_transports, toolset, tool, tool_args)
             with self._tool_call_payload_errors(name), unit_bodies_run_here() as run_here:
                 payload = await validate_args(
                     ToolsetCallToolParams(name, tool_args=tool_args, ctx=ctx, tool=tool), config=config
@@ -2212,11 +2234,13 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
             backend, model_id=model_id, model_name=model_name
         )
 
+        # A request's unit is given the history without what its model drops before a compaction part anyway, so the
+        # recorded input doesn't keep growing with it (see `Model._durable_unit_messages`).
         async def request_segment(request: ModelRequestContext) -> ModelResponse:
             return await operations.request(
                 ModelRequestParams(
                     model_id,
-                    messages=request.messages,
+                    messages=request.model._durable_unit_messages(request.messages, request.model_settings),  # pyright: ignore[reportPrivateUsage]
                     model_settings=request.model_settings,
                     model_request_parameters=request.model_request_parameters,
                     run_context=ctx,
@@ -2228,7 +2252,7 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
             return await operations.request_stream(
                 ModelRequestParams(
                     model_id,
-                    messages=request.messages,
+                    messages=request.model._durable_unit_messages(request.messages, request.model_settings),  # pyright: ignore[reportPrivateUsage]
                     model_settings=request.model_settings,
                     model_request_parameters=request.model_request_parameters,
                     run_context=ctx,
@@ -2366,6 +2390,7 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
         try:
             async with self._durable_model_scope(params.model_id, params.run_context, serving=True) as (model, _):
                 response = await model.request(params.messages, params.model_settings, params.model_request_parameters)
+                mark_context_window(response, model.model_name, model.context_window)
         except BaseException as error:
             if isinstance(error, Exception):
                 # Timed here, as a replay raises the recorded error without running the unit. An engine that runs a
@@ -2378,7 +2403,7 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
 
     async def _model_request_stream_operation(
         self, params: ModelRequestParams
-    ) -> ModelResponse | ResolvedOutputModeResult:
+    ) -> ModelResponse | ResolvedOutputModeResult | TimedStreamResult:
         model: Model | None = None
         response: ModelResponse | None = None
         streamed: StreamedResponse | None = None
@@ -2411,6 +2436,7 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
                     response = streamed.get()
                 # Read again, for what closing the stream filled in.
                 response = streamed.get()
+                mark_context_window(response, model.model_name, model.context_window)
         except BaseException as error:
             if isinstance(error, Exception):
                 # Timed here, as a replay raises the recorded error without running the unit.
@@ -2427,6 +2453,26 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
                     return interrupted
             raise
         self._stamp_response(response, params.messages)
+        return self._completed_stream_result(params, model, streamed, response, start)
+
+    def _completed_stream_result(
+        self,
+        params: ModelRequestParams,
+        model: Model,
+        streamed: StreamedResponse,
+        response: ModelResponse,
+        start: AttemptStart,
+    ) -> ModelResponse | ResolvedOutputModeResult | TimedStreamResult:
+        """What a completed streamed model request's unit that started at `start` hands the run.
+
+        Its timing too on an engine that opts in with `_times_streamed_responses`.
+        """
+        if self._times_streamed_responses:
+            return TimedStreamResult(
+                response=response,
+                timing=AttemptTiming.since(start),
+                output_mode=_resolved_output_mode(params, model, streamed),
+            )
         return _with_resolved_output_mode(params, model, streamed, response)
 
     def _stream_unit_origin(self, params: ModelRequestParams) -> ModelResponseOrigin | None:

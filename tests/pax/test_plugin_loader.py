@@ -15,10 +15,10 @@ from pydantic import BaseModel, JsonValue
 from rich.console import Console
 
 from pydantic_ai import Agent
-from pydantic_ai.messages import ModelRequest, ToolReturnPart
+from pydantic_ai.messages import Authority, ModelRequest, ToolReturnPart
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.settings import ModelSettings
-from pydantic_ai.workspaces import LocalWorkspaceBackend
+from pydantic_ai.workspaces import AuthorityWorkspace, LocalWorkspaceBackend, Workspace
 from pydantic_ai_harness.repo_context import AgentContextInventory
 from pydantic_ai_pax import DEFAULT_PLUGINS
 from pydantic_ai_pax.builtin_plugins.repo_context import RepoContextPlugin
@@ -88,7 +88,7 @@ class Harness:
             process=process,
             console=Console(file=self.output, width=200),
             commands=self.commands,
-            session_start=lambda: SessionStart(agent=Agent(TestModel()), settings=self.store.load()),
+            session_start=lambda: SessionStart(agent=Agent(TestModel())),
             builtin=builtin,
             project=project,
             session_id=lambda: f'conversation-{name}',
@@ -431,7 +431,7 @@ async def test_enable_disable_reload_persist_and_refresh_module(tmp_path: Path) 
         store=harness.store,
         console=Console(file=io.StringIO()),
         commands=Commands(),
-        session_start=lambda: SessionStart(agent=Agent(TestModel()), settings=harness.store.load()),
+        session_start=lambda: SessionStart(agent=Agent(TestModel())),
     )
     await fresh.load_all()
     assert fresh.entries()[0].state == 'disabled'
@@ -869,11 +869,43 @@ def test_saved_pydantic_clai2_factories_follow_the_rename(tmp_path: Path) -> Non
         PluginSettings(id='client', factory='pydantic_clai2.builtin_plugins.web.client:WebClient')
     )
     harness.store.save_plugin(PluginSettings(id='drop_in', factory='pydantic_clai2_plugins.mine'))
+    harness.store.save_plugin(
+        PluginSettings(id='legacy_folder', factory='pydantic_clai2_plugins_0123456789abcdef.my_plugin:MyPlugin')
+    )
     assert {entry.name: entry.declaration.factory for entry in harness.loader.entries()} == {
         'web': 'pydantic_ai_pax.builtin_plugins.web',
         'client': 'pydantic_ai_pax.builtin_plugins.web.client:WebClient',
         'drop_in': 'pydantic_clai2_plugins.mine',
+        'legacy_folder': 'pax_plugins_0123456789abcdef.my_plugin:MyPlugin',
     }
+
+
+async def test_drop_in_plugin_uses_pax_plugins_namespace_and_loads_legacy_factory(tmp_path: Path) -> None:
+    """Drop-in files import under `pax_plugins_<hash>`, and saved `pydantic_clai2_plugins_*` factories still load."""
+    harness = Harness(tmp_path)
+    harness.store.plugins_dir.mkdir(parents=True, exist_ok=True)
+    plugin_file = harness.store.plugins_dir / 'hello.py'
+    plugin_file.write_text(
+        'from pydantic_ai_pax.plugins import NoSettings, Plugin\nclass HelloPlugin(Plugin[NoSettings]):\n    pass\n',
+        encoding='utf-8',
+    )
+    await harness.loader.load_all()
+    loaded = next(entry.loaded for entry in harness.loader.entries() if entry.name == 'hello')
+    assert loaded is not None
+    assert loaded.plugin.__class__.__module__.startswith('pax_plugins_')
+    assert loaded.plugin.__class__.__module__.endswith('.hello')
+
+    # A declaration saved by an older build under `pydantic_clai2_plugins_*` still loads.
+    legacy_namespace = loaded.plugin.__class__.__module__.replace('pax_plugins_', 'pydantic_clai2_plugins_', 1)
+    harness.store.save_plugin(
+        PluginSettings(id='hello_legacy', factory=f'{legacy_namespace}:HelloPlugin', path=str(plugin_file))
+    )
+    reloaded = Harness(tmp_path)
+    await reloaded.loader.load_all()
+    legacy_loaded = next(entry.loaded for entry in reloaded.loader.entries() if entry.name == 'hello_legacy')
+    assert legacy_loaded is not None
+    assert legacy_loaded.plugin.__class__.__name__ == 'HelloPlugin'
+    assert legacy_loaded.plugin.__class__.__module__.startswith('pax_plugins_')
 
 
 def test_saved_activate_factory_upgrades_to_the_plugin_module(tmp_path: Path) -> None:
@@ -957,7 +989,7 @@ async def test_repo_context_builtin_walks_up_by_default(
         return '\n'.join(part.content for part in model.last_model_request_parameters.instruction_parts or [])
 
     text = await instructions()
-    assert text.index('repo root') < text.index('project')
+    assert text.index('repo root') < text.index('project\n')
     assert ('above the repo' in text) is under_home
 
     off = '{"walk_up": false}'
@@ -965,7 +997,26 @@ async def test_repo_context_builtin_walks_up_by_default(
         'Replaced built-in repo_context.'
     )
     text = await instructions()
-    assert 'project' in text and 'repo root' not in text
+    assert 'project\n' in text and 'repo root' not in text
+
+
+@pytest.mark.parametrize('authority', ['operator', 'none'])
+async def test_repo_context_says_instruction_files_are_loaded_only_when_it_loads_them(
+    tmp_path: Path, authority: Authority
+) -> None:
+    """Below `'operator'` authority `RepoContext` withholds the working directory's file, so the sentences go too."""
+    (tmp_path / 'AGENTS.md').write_text('Project rules.')
+    repo_context = next(plugin for plugin in DEFAULT_PLUGINS if plugin.id == 'repo_context')
+    harness = Harness(tmp_path, builtin=(repo_context,))
+    await harness.loader.load_all()
+    model = TestModel(call_tools=[])
+    await Agent(model, deps_type=type(None), capabilities=harness.loader.capabilities()).run(
+        'hi', workspace=AuthorityWorkspace(Workspace(LocalWorkspaceBackend(working_dir=tmp_path)), authority=authority)
+    )
+    assert model.last_model_request_parameters is not None
+    text = '\n'.join(part.content for part in model.last_model_request_parameters.instruction_parts or [])
+    assert ('already in your context' in text) is (authority == 'operator')
+    assert ('the first time you read' in text) is (authority == 'operator')
 
 
 @pytest.mark.parametrize('error', ['RuntimeError', 'CancelledError'])
@@ -1408,7 +1459,7 @@ async def test_a_process_plugin_follows_the_session_being_handled(
             process=process,
             console=Console(file=io.StringIO()),
             commands=commands,
-            session_start=lambda: SessionStart(agent=Agent(TestModel()), settings=store.load()),
+            session_start=lambda: SessionStart(agent=Agent(TestModel())),
             submit_prompt=lambda text: calls.append(f'{name} submit {text}'),
             send_input=lambda text, images: calls.append(f'{name} send {text}'),
             interrupt=lambda: calls.append(f'{name} interrupt') is None,
