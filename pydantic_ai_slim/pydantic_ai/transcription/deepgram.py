@@ -89,7 +89,10 @@ class DeepgramTranscriptionSettings(TranscriptionSettings, total=False):
     """Redaction policies to apply (e.g. `['pci', 'pii', 'ssn']`)."""
 
     deepgram_redact_usage: bool
-    """Redact user-supplied text query parameters (such as `keyterm` and `keywords`) from Deepgram usage logs."""
+    """Redact selected query parameters (such as `keyterm` and `keywords`) from Deepgram usage logs.
+
+    Deepgram still records `tag` values. Use non-sensitive labels for tags.
+    """
 
     deepgram_mip_opt_out: bool
     """Opt out of Deepgram's Model Improvement Program."""
