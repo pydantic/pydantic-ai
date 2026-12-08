@@ -1458,7 +1458,10 @@ def _lowered_container(source: AbstractCapability[AgentDepsT], authority: Author
     """
     if not isinstance(source, CombinedCapability):
         return source
-    lowered = AbstractCapability.with_authority(source, authority)
+    lowered = cast(
+        'CombinedCapability[AgentDepsT]',
+        AbstractCapability.with_authority(cast('AbstractCapability[Any]', source), authority),
+    )
     owned = {id(child) for child in lowered.capabilities}
     lowered._instruction_sources = [
         inner if id(inner) in owned else _lowered_container(inner, authority) for inner in lowered._instruction_sources
