@@ -4,7 +4,6 @@ import sys
 from collections.abc import AsyncGenerator, Awaitable, Callable, Collection, Mapping, Sequence
 from contextlib import asynccontextmanager, nullcontext
 from dataclasses import replace
-from functools import partial
 from pathlib import Path
 from threading import Thread
 from typing import TypeVar
@@ -32,9 +31,9 @@ from pydantic_ai_pax.runtime.imported_sessions import ImportSource
 from pydantic_ai_pax.runtime.launch import launch_session_id
 from pydantic_ai_pax.runtime.reloading import reload_clai
 from pydantic_ai_pax.runtime.session import StockAgent
-from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
+from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell, saved_id
 from pydantic_ai_pax.runtime.stock_agent import open_configured_stock_agent
-from pydantic_ai_pax.runtime.workspace_trust import describe
+from pydantic_ai_pax.runtime.workspace_trust import display_path, prompt_detail
 from pydantic_ai_pax.runtime.worktrees import Worktree
 from pydantic_ai_pax.ui.prompt.prompt_transcript import TranscriptBuffer
 from pydantic_ai_pax.ui.prompt.terminal import Terminal
@@ -93,7 +92,7 @@ async def open_stock_agent(
     `global_files` are off: pass `{'coder': {'task_control': True}}` to give the model the task tools and
     background delegation, or `{'repo_context': {'global_files': True}}` to also load user-global
     instruction files. Nothing saved for the `pax` CLI applies: no saved or drop-in
-    plugins, no project `.clai/settings.json`, no saved model settings or `chain:` fallback chains.
+    plugins, no project `.pax/settings.json` (or `.clai/settings.json`), no saved model settings or `chain:` fallback chains.
     Raises `UserError` when `plugin_settings` names another plugin, and `PluginSettingsError` when a
     built-in rejects its merged settings.
 
@@ -129,13 +128,14 @@ async def chat(
     settings_for: Callable[[ProjectSettings], Settings] | None = None,
     only_plugins: Collection[str] | None = None,
     launch_plugins: Sequence[str] = (),
+    on_resumable_exit: Callable[[str, Path], None] | None = None,
 ) -> None:
     """Start an asyncio terminal conversation with a caller-supplied agent.
 
     Esc cancels the current turn; Ctrl+C also clears idle input. Ctrl+D and `/exit` quit.
     Failed and cancelled turns retain their captured history. Resume never replays tools.
     `resume_from` imports `resume` from Claude Code or Codex instead; an empty `resume` browses its sessions.
-    `project` is the parsed `.clai/settings.json`; layer its overrides into `settings` yourself.
+    `project` is the parsed `.pax/settings.json` (or `.clai/settings.json` fallback); layer its overrides into `settings` yourself.
     `load_plugins=False` loads no built-in, project, saved, or drop-in plugin and turns `/plugins` off for this
     session only; saved plugin preferences are untouched.
     `launch_plugins` names plugins to load for this launch even when disabled, as `pax -x NAME` does; nothing
@@ -153,6 +153,8 @@ async def chat(
     time: `/resume` of one the web UI has open shows that one, and the other stays live.
     `only_plugins` loads only those plugins until Pax exits, as `pax --minimal` does; `/plugins enable` and
     `/plugins add` load more. Nothing is saved for the plugins it leaves off.
+    `on_resumable_exit` is called once as `chat` ends, also by an exception, with the ID and directory of the
+    session the terminal showed last. It is not called for a session never saved, or when `/update` restarts Pax.
     """
     # Before anything is drawn, as the CLI checks these before it starts.
     session_id = launch_session_id(resume=resume, session_id=session_id, fork=fork_session)
@@ -202,6 +204,7 @@ async def chat(
         async with agent:
             while True:
                 reason: SessionEndReason = 'error'
+                completed = False
                 # The terminal shows this session, live again after a failed reload.
                 shell.join()
                 shell.process.live.focused = shell.live_session.id
@@ -247,6 +250,7 @@ async def chat(
                                 reason = await shell.run()
                             finally:
                                 workers.cancel_scope.cancel()
+                        completed = True
                     except BaseExceptionGroup as exc:
                         if len(exc.exceptions) == 1:
                             raise exc.exceptions[0] from None
@@ -254,7 +258,13 @@ async def chat(
                     finally:
                         served = terminal.served
                         last = await _close_home_shell(
-                            shell, terminal, reason=reason, transcript=transcript, console=console
+                            shell,
+                            terminal,
+                            reason=reason,
+                            completed=completed,
+                            transcript=transcript,
+                            console=console,
+                            on_resumable_exit=on_resumable_exit,
                         )
                 if not last.reload_requested:
                     break
@@ -287,6 +297,13 @@ async def chat(
                     fresh = True
             if (relaunch := last.relaunch(web=served)) is not None:
                 raise relaunch
+            _report_resumable(last, on_resumable_exit)
+
+
+def _report_resumable(shell: SessionRuntime[DepsT, OutputT], report: Callable[[str, Path], None] | None) -> None:
+    """Hand `report` the ID and directory of the conversation of `shell`, once saved: only then can it be resumed."""
+    if report is not None and (session_id := saved_id(shell.session)) is not None:
+        report(session_id, Path(shell.session.workspace))
 
 
 def _terminal_background(console: Console) -> TerminalBackground:
@@ -346,36 +363,39 @@ async def _decide_trust(
     shell: SessionRuntime[DepsT, OutputT],
     *,
     console: Console,
-    ask: Callable[[str], Awaitable[bool | None]] | None = None,
+    ask: Callable[[str, str], Awaitable[bool | None]] | None = None,
 ) -> None:
     """Ask whether you trust the folder of `shell`, the session Pax starts with, unless you decided before.
 
     Asked only with a terminal to answer in, before any plugin loads or turn runs, through `ask` (by default
-    the inline question), and kept in your settings unless dismissed (`None`), which keeps the folder untrusted
-    for this session and asks again next launch. Nothing the folder holds is read to decide whether to ask,
-    only its file names to say what trusting it covers.
+    the two-line inline prompt), and kept in your settings unless dismissed (`None`), which keeps the folder
+    untrusted for this session and asks again next launch. Nothing the folder holds is read to decide whether
+    to ask, only its file names to say what answering No leaves untrusted.
     """
     trust = shell.session.trust
     assert trust is not None, 'create_shell sets the trust of every session it builds'
     if trust.decided or not (console.is_terminal and sys.stdin.isatty()):
         return
+    target, detail = await to_thread.run_sync(
+        lambda: (display_path(trust.scope.key), prompt_detail(trust, Path(shell.session.workspace)))
+    )
     if ask is None:
         from pydantic_ai_pax.ui.menus.trust_prompt import ask_trust
 
-        ask = partial(ask_trust, console=console)
-    trusted = await ask(await to_thread.run_sync(describe, trust, Path(shell.session.workspace)))
+        trusted = await ask_trust(detail, console=console, target=target)
+    else:
+        trusted = await ask(target, detail)
     if trusted is None:
         console.print(
-            "Untrusted for this session: instruction files and skills reach the model as the repository's. "
-            '/trust changes it.',
+            'Untrusted for this session. /trust changes it.',
             style=theme.color(theme.INFO),
             markup=False,
         )
         return
     await shell.process.decide_trust(trust, trusted=trusted)
-    level = 'Trusted' if trusted else "Untrusted: instruction files and skills reach the model as the repository's"
-    held = '' if trust.scope.remembered else ' for this session'
-    console.print(f'{level}{held}. /trust changes it.', style=theme.color(theme.INFO), markup=False)
+    if not trusted:
+        held = '' if trust.scope.remembered else ' for this session'
+        console.print(f'Untrusted{held}. /trust changes it.', style=theme.color(theme.INFO), markup=False)
 
 
 async def _start_session(
@@ -419,16 +439,25 @@ async def _close_home_shell(
     terminal: Terminal[DepsT, OutputT],
     *,
     reason: SessionEndReason,
+    completed: bool,
     transcript: TranscriptBuffer,
     console: Console,
+    on_resumable_exit: Callable[[str, Path], None] | None,
 ) -> SessionRuntime[DepsT, OutputT]:
     """Close `shell`, the session Pax started with, unless it closed already; return the session shown last."""
     # The session shown last restarts Pax: `/reload` and `/update` work in it.
     last = terminal.ended_in or shell
-    if not terminal.home_closed:
-        with transcript.capture(console):
-            # It ends for good when another session's reload or exit restarts or ends Pax.
-            await shell.close(reason if last is shell else 'exit')
+    closed = terminal.home_closed
+    try:
+        if not closed:
+            with transcript.capture(console):
+                # It ends for good when another session's reload or exit restarts or ends Pax.
+                await shell.close(reason if last is shell else 'exit')
+            closed = True
+    finally:
+        # An exception is ending Pax, so `chat` gets no further. A session can end with reason `'error'` without one.
+        if not (completed and closed):
+            _report_resumable(last, on_resumable_exit)
     return last
 
 
