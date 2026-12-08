@@ -1028,6 +1028,19 @@ class TestParsePermissionRule:
         with pytest.raises(UserError, match='which matches only a call that passes a relative path'):
             parse_permission_rule(rule, 'allow')
 
+    @pytest.mark.parametrize(
+        ('rule', 'match'),
+        [
+            ('Bash(git add . && git push)', 'joins commands'),
+            ('Shell(ls; rm -rf x)', 'joins commands'),
+            ('Bash(cat x | sh)', 'joins commands'),
+            ('Bash(run_in_background:*)', 'background flag'),
+        ],
+    )
+    def test_a_compound_or_background_command_raises(self, rule: str, match: str) -> None:
+        with pytest.raises(UserError, match=match):
+            parse_permission_rule(rule, 'deny')
+
     @pytest.mark.parametrize('rule', ['deploy(env=)', 'web_fetch(url = )', 'read_file(path=)'])
     def test_a_named_argument_without_a_glob_raises(self, rule: str) -> None:
         with pytest.raises(UserError, match='but gives no glob for it'):

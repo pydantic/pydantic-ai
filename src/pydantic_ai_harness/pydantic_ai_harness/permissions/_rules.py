@@ -10,9 +10,9 @@ import shlex
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import KW_ONLY, dataclass, field, replace
 from fnmatch import fnmatchcase
-from typing import Any, Generic, Literal, NamedTuple, Required, cast
+from typing import Any, Generic, Literal, NamedTuple, Required
 
-from typing_extensions import TypedDict
+from typing_extensions import TypedDict, TypeIs
 
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.tools import AgentDepsT, ToolSelector
@@ -31,6 +31,8 @@ _GLOB = re.compile(r'[*?]|\[[^\[\]]*\]')
 """A pattern the shell expands: `*`, `?`, or a closed bracket expression, so the `[` builtin isn't one."""
 _LITERAL = re.compile(r'[^*?\[\]]')
 _OPTIONS = re.compile(r'-[A-Za-z]+')
+_ABSOLUTE = re.compile(r'[/~]|[A-Za-z]:')
+_COMPOUND = re.compile(r'[;&|]')
 _REDIRECTION = re.compile(r'(?<!\d)\d*[<>]+&?\s*[^\s;&|<>()]*')
 _GLOB_LIMIT = 4096
 """Longer argument values aren't globbed, which could take quadratic time: ask and deny rules match them."""
@@ -433,9 +435,9 @@ def parse_permission_rule(rule: str, verdict: PermissionVerdict, *, reason: str 
     - `'write_file'`: every call to the tool of that name.
     - `'write_file(docs/**)'`: calls whose `path` argument matches the glob. A `*` matches across `/` here, so
       `docs/*` and `docs/**` mean the same thing. A leading `./` is dropped, and so is a leading `**/` for `'ask'`
-      and `'deny'`, which match the end of a longer path anyway. A path starting with `/` or `~` raises
-      `UserError`: Claude Code reads those against the project or home folder, while a glob here is matched as
-      written.
+      and `'deny'`, which match the end of a longer path anyway. A path starting with `/`, `~` or a drive such as
+      `C:` raises `UserError`: Claude Code reads those against the project or home folder, while a glob here is
+      matched as written. So does a path with a backslash, since a Windows path is matched with `/` separators.
     - `'web_fetch(url=https://example.com/*)'`: calls whose `url` argument matches the glob.
 
     A pattern ending in `:*` on any other name raises `UserError`, and so does a `path` pattern on a shell tool's
@@ -490,6 +492,16 @@ def _shell_rule(
     if '*' in command:
         # A command rule matches words in order, so the wildcard would be a literal word and the rule match nothing.
         raise UserError(f'Permission rule {rule!r} has a `*` that is not at its end: a command rule matches words.')
+    if _COMPOUND.search(command):
+        # A call is split at its operators and each command matched alone, so a compound rule would match nothing.
+        raise UserError(
+            f'Permission rule {rule!r} joins commands: write one rule per command, such as `{name}(git push)`.'
+        )
+    if command.split()[:1] == ['run_in_background']:
+        raise UserError(
+            f"Permission rule {rule!r} matches Claude Code's background flag, which no command has here: "
+            'name the tools that start background jobs, such as `start_command`, instead.'
+        )
     if verdict == 'allow' and not prefix:
         raise UserError(
             f'Permission rule {rule!r} would allow every command starting with {inner!r}, not just that one: '
@@ -520,10 +532,11 @@ def _path_glob(rule: str, glob: str, verdict: PermissionVerdict) -> str:
     A glob ending in `/` names a directory and everything under it in Claude Code, which no one glob matches here
     without also matching a sibling such as `secrets-old`, so it raises.
     """
-    if absolute := re.match(r'[/~]|[A-Za-z]:', glob):
+    if absolute := _ABSOLUTE.match(glob):
         reach = 'only a call that passes a relative path' if verdict == 'allow' else 'the end of a longer path too'
         raise UserError(
-            f'Permission rule {rule!r} starts its path with {absolute.group()!r}: write it relative, such as `secrets/**`, '
+            f'Permission rule {rule!r} starts its path with {absolute.group()!r}: '
+            'write it relative, such as `secrets/**`, '
             f'which matches {reach}.'
         )
     if '\\' in glob:
@@ -567,16 +580,15 @@ def parse_permission_rules(rules: Mapping[PermissionVerdict, Sequence[str]]) -> 
     """
     for verdict, strings in rules.items():
         _check_verdict(verdict, 'A permission rules mapping')
-        _check_strings(verdict, strings)
+        if not _is_strings(strings):
+            raise UserError(f'Permission rules for {verdict!r} must be a list of strings: {strings!r}.')
     return [parse_permission_rule(rule, verdict) for verdict, strings in rules.items() for rule in strings]
 
 
-def _check_strings(verdict: str, strings: object) -> None:
-    """Raise `UserError` unless `strings` is a sequence of strings, not a single string."""
-    if (
-        isinstance(strings, Sequence)
-        and not isinstance(strings, str)
-        and all(isinstance(rule, str) for rule in cast(Sequence[object], strings))
-    ):
-        return
-    raise UserError(f'Permission rules for {verdict!r} must be a list of strings: {strings!r}.')
+def _is_strings(value: object) -> TypeIs[Sequence[str]]:
+    """Whether `value` is a sequence of strings, not a single string."""
+    return _is_sequence(value) and all(isinstance(item, str) for item in value)
+
+
+def _is_sequence(value: object) -> TypeIs[Sequence[object]]:
+    return isinstance(value, Sequence) and not isinstance(value, str)
