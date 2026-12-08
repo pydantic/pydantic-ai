@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import os
 from mimetypes import MimeTypes
-from urllib.parse import urlsplit
+from urllib.parse import urlparse
 
 EXTENSION_MEDIA_TYPES: dict[str, str] = {
     '.3dm': 'text/vnd.in3d.3dml',
@@ -623,9 +623,9 @@ _guesser = _build_guesser()
 def guess_media_type(url_or_path: str | os.PathLike[str]) -> str | None:
     """The media type for the extension of a URL or file path, or `None` when the table has no entry for it."""
     url_or_path = os.fspath(url_or_path)
-    scheme, _, path, _, _ = urlsplit(url_or_path)
+    scheme, _, path, _, _, _ = urlparse(url_or_path)
     # Python 3.12+ looks only at a URL's path, but 3.11 reads the query string and fragment as part of the extension,
-    # so the path is split off here to give the same answer on every version. A one-letter scheme is a Windows drive,
+    # so the path, without `;` parameters, is split off here to give the same answer on every version. A one-letter scheme is a Windows drive,
     # and a `data:` URL carries its own media type.
     if len(scheme) > 1 and scheme != 'data':
         url_or_path = path

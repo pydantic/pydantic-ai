@@ -725,6 +725,7 @@ def test_url_with_query_parameters() -> None:
     video_url = VideoUrl('https://example.com/video.mp4?query=param')
     assert video_url.media_type == 'video/mp4'
     assert video_url.format == 'mp4'
+    assert DocumentUrl('https://example.com/report.pdf;session=abc').media_type == 'application/pdf'
 
 
 @pytest.mark.parametrize(
