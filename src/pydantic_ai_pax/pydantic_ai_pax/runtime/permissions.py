@@ -40,7 +40,7 @@ from pydantic_ai_harness.permissions import (
     ask_permissions,
     permission_requests,
 )
-from pydantic_ai_harness.plan_mode import PlanApprover, ask_plan_approval, plan_approval_requests
+from pydantic_ai_harness.plan_mode import PlanApprover, PlanModeGuard, ask_plan_approval, plan_approval_requests
 from pydantic_ai_harness.sub_agents import SELF_AGENT_NAME, SubAgents
 from pydantic_ai_pax.cli.command_context import CommandContext
 from pydantic_ai_pax.config import PERMISSION_MODES, PERMISSIONS_SETTING as SETTING
@@ -165,6 +165,27 @@ class _ToolCallRequest(PermissionRequest):
 def require_tool_approval(reason: str) -> ApprovalRequired:
     """Hold a non-shell/non-write tool call for Pax's approval handler. Internal to built-ins, not plugin API."""
     return ApprovalRequired(metadata={_TOOL_APPROVAL_KEY: _ToolApprovalMetadata(reason=reason).model_dump()})
+
+
+def host_permission_mode(read_setting: Callable[[str], object]) -> str:
+    """Read `run.permissions` from a plugin host's `setting` callback, failing closed to `'read-only'` when absent."""
+    try:
+        return str(read_setting(SETTING))
+    except KeyError:
+        return 'read-only'
+
+
+def holds_outside_full(ctx: RunContext[Any], fallback_mode: Callable[[], str]) -> bool:
+    """Whether a browser tool asks first: while plan mode is on, or when any run `Permissions` mode isn't `full`.
+
+    Internal to built-ins. The run's `Permissions` modes win over `fallback_mode`, so a mode the session narrows for a
+    turn (such as read-only after plan mode is switched on mid-turn) applies here too.
+    """
+    bound = list(ctx.capabilities.values())
+    if any(isinstance(capability, PlanModeGuard) and capability.is_active(ctx) for capability in bound):
+        return True
+    modes = [capability.mode_for(ctx) for capability in bound if isinstance(capability, Permissions)]
+    return any(mode != 'full' for mode in modes or [fallback_mode()])
 
 
 def approval_action(request: PermissionRequest) -> Literal['command', 'write', 'tool']:

@@ -1291,7 +1291,8 @@ settings using the former import paths are redirected to the new modules.
 |---|---|---|---|
 | `coder` | `pydantic_ai_pax.builtin_plugins.coder` | `{"unrestricted_filesystem": true, "repo_context": false, "sub_agents": true, "agent_folders": ["agents"]}` | the file and shell tools, task delegation and disk agents, Agent Skills with a `/command` each, and repo-scoped `search_conversation_history` recall over saved sessions |
 | `ask_user` | `pydantic_ai_pax.builtin_plugins.ask_user_menu` | `{}` | the `ask_user_question` tool: multiple-choice questions answered from the terminal |
-| `cdp_browser` | `pydantic_ai_pax.builtin_plugins.cdp_browser` | `{}` | deferred harness `CDPBrowser` (`browser_cdp` tool): drives a local Chrome or Chromium tab with raw DevTools Protocol commands; starts no browser until loaded and used, and reports a clear error on load if Chrome is missing; disable with `/plugins disable cdp_browser` or configure with `/plugins configure cdp_browser` |
+| `cdp_browser` | `pydantic_ai_pax.builtin_plugins.cdp_browser` | `{}` | deferred harness `CDPBrowser` (`browser_cdp` tool): drives your installed Chrome or Chromium with raw DevTools Protocol commands, no extra package needed; starts no browser until loaded and used, reports a clear error on load if Chrome is missing, and holds calls outside `full` or in plan mode; disable with `/plugins disable cdp_browser` or configure with `/plugins configure cdp_browser` |
+| `browser` (off until enabled) | `pydantic_ai_pax.builtin_plugins.browser` | `{}` | deferred harness `PlaywrightBrowser`: high-level Playwright tools (`navigate`, `snapshot`, `click`, `type_text`, `screenshot`) driving a managed headless Chromium, refusing private and loopback addresses and holding calls outside `full` or in plan mode; needs the `playwright` extra; see [below](#browser-a-headless-chromium-the-model-drives) |
 | `repo_context` | `pydantic_ai_pax.builtin_plugins.repo_context` | `{}` | reads the instruction files (`AGENTS.md`, else `CLAUDE.md`) of the launch directory and its ancestors into the instructions, and a subdirectory's as the agent works there |
 | `persistence` | `pydantic_ai_pax.runtime.sessions` | `{}` | Harness step checkpoints for interrupted session recovery |
 | `compaction` | `pydantic_ai_pax.builtin_plugins.compaction` | `{}` | automatic summarisation with a truncation fallback, `/compact`, `/auto-compact`, and the context warning |
@@ -1303,7 +1304,6 @@ settings using the former import paths are redirected to the new modules.
 | `hooks` | `pydantic_ai_pax.builtin_plugins.hooks` | `{}` | runs your commands before and after tool calls and turns; see [lifecycle hooks](#lifecycle-hooks-commands-from-settings) |
 | `sandbox` | `pydantic_ai_pax.builtin_plugins.sandbox` | `{}` | `/sandbox`: runs a new conversation in a sandbox, a VM on this machine (`local smol` or `local boxlite`) or a cloud one, signed in to GitHub as your `gh` login; `/computer-use` lets the model use its desktop; `/sandbox bubblewrap on\|off` saves `bubblewrap`, wrapping this folder's commands on Linux; see [Sandboxes](docs/reference.md#sandboxes-sandbox), [Bubblewrap](docs/reference.md#bubblewrap-sandbox-bubblewrap) and [Computer use](docs/reference.md#computer-use-computer-use) |
 | `slack` (off until enabled) | `pydantic_ai_pax.builtin_plugins.slack` | `{}` | Slack's hosted tools as you, read-only by default; see [below](#slack-your-slack-workspace-as-you) |
-| `browser` (off until enabled) | `pydantic_ai_pax.builtin_plugins.browser` | `{}` | a headless Chromium the model drives, refusing private and loopback addresses; needs the `playwright` extra; see [below](#browser-a-headless-chromium-the-model-drives) |
 
 [`day_ai`](#day_ai-day-ai-crm-tools) and [`grain`](#grain-meetings-with-a-saved-sign-in)
 are built in too, but start disabled because they need your Day AI or Grain
@@ -2720,11 +2720,14 @@ The settings can also be given up front:
 
 `browser` (`pydantic_ai_pax.builtin_plugins.browser`) gives the agent harness's
 [`PlaywrightBrowser`](../pydantic_ai_harness/pydantic_ai_harness/playwright/README.md):
-a real Chromium, without a window, that the model drives one tool call at a time
-(`navigate`, `snapshot`, `click`, `type_text`, `screenshot`, and the rest). It is for
-pages that need JavaScript or several steps, such as a form or a single-page app.
-Like the hosted integrations it is deferred: the model sees one catalog line,
-`playwright_browser`, and loads the tools when a task needs them.
+a real Chromium, without a window, that the model drives with high-level tools
+(`navigate`, `snapshot`, `click`, `type_text`, `screenshot`, and the rest). Pick
+`browser` when you want high-level Playwright actions and a Playwright-managed
+Chromium; `cdp_browser`, which is on by default, sends raw DevTools Protocol
+commands to your installed Chrome or Chromium without the `playwright` extra.
+Like `cdp_browser` and the hosted integrations, `browser` is deferred: the model
+sees one catalog line, `playwright_browser`, and loads the tools when a task
+needs them.
 
 It starts disabled, and needs two installs that Pax does not make for you: the
 `playwright` extra, and Playwright's own Chromium build.
@@ -2745,12 +2748,10 @@ while it is loaded, so a `/browser` command could not turn on a browser that is
 off. Without the `playwright` extra, enabling it fails with the command that
 installs it, and Pax carries on without the plugin; it stays enabled, so each
 launch says the same until you install the extra or disable it. With the extra
-but no Chromium, the plugin loads and says how to install Chromium: when it loads,
-it asks Playwright where Chromium should be, which starts Playwright's driver
-(not a browser) for a moment. That check runs at every launch and new session,
-before later plugins load, and is skipped after 3 seconds. A browser tool called without Chromium returns the
-same hint to the model, which can run it with its shell, and the next call
-starts the browser.
+installed, enabling starts nothing at launch: Playwright is checked only when the
+model loads `playwright_browser` (skipped after 3 seconds if the driver does not
+answer). If Chromium is missing, loading returns the install command to the model
+as a retryable error, so it can install Chromium or tell you, and retry.
 
 The browser lasts one turn. Chromium starts at the turn's first browser call and
 closes when the turn ends, so each turn starts on a blank page with no cookies,
@@ -2774,16 +2775,16 @@ page's scripts use to send data (`fetch`, XHR, WebSocket, `sendBeacon`), not the
 images, scripts, styles and frames a page loads, so a page can still send data
 out in those URLs. A name is checked on the address this process gets, and
 Chromium looks it up again before it connects, so DNS rebinding gets past the
-private-address block. See
+private-address block; HTTP redirects from a public page can also reach a private
+address before the post-action check bounces the tab. See
 [Egress and SSRF](../pydantic_ai_harness/pydantic_ai_harness/playwright/README.md#egress-and-ssrf)
 for everything the guard covers and what it leaves open.
 
 **Untrusted pages.** Page text, snapshots and screenshots reach the model as tool
-output, and a page can carry instructions meant for it. [`/permissions`](docs/reference.md#permissions)
-does not ask before a browser call in any mode: `auto` and `read-only` check file
-writes and shell commands, and these are neither, so the model can fill in and
-submit forms on any site it may reach without asking. Set `allowed_domains` when the
-model reads pages you do not control and you want it kept to known sites.
+output, and a page can carry instructions meant for it. Matching `cdp_browser`,
+[`/permissions`](docs/reference.md#permissions) holds every browser tool call for
+approval outside `full` mode and while plan mode is on. Set `allowed_domains` when
+the model reads pages you do not control and you want it kept to known sites.
 
 **In a sandbox.** Chromium runs where Pax runs, also for a [`/sandbox`](docs/reference.md#sandboxes-sandbox)
 conversation: pages load over this machine's network, not the sandbox's, and a

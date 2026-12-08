@@ -2600,8 +2600,8 @@ that code mode's sandbox keeps the folder as the turn mounted it until the next 
 
 The mode is the `run.permissions` setting: `/permissions MODE` saves it as the default for new sessions too,
 and Settings, General edits it. It is harness [`Permissions`](../../../docs/harness/permissions.md), which checks
-the coding tools' file writes and commands, plus the built-in `cdp_browser` plugin holding each `browser_cdp` call
-for approval outside `full` mode and while plan mode is on; other tools, such as MCP servers' and the `browser` plugin's, run as before. File tools
+the coding tools' file writes and commands, plus the built-in `cdp_browser` and `browser` plugins holding their browser calls
+for approval outside `full` mode and while plan mode is on; other tools, such as MCP servers', run as before. File tools
 only reach files inside the session's folder, so `auto` lets them write. In `full` and `auto`, where code mode's
 sandbox mounts the folder read-write, `pathlib` there can also delete and rename files in it without asking; in
 `read-only`, the sandbox gets the folder read-only for the run. The command patterns are a convenience, not a sandbox. A session no one
@@ -4095,11 +4095,14 @@ default, and opens its settings menu (`/plugins configure linear` reopens it). T
 key is picked from `/keys` by name (a new one is saved there as `LINEAR_API_KEY`),
 or choose browser sign-in. See [PLUGINS.md](../PLUGINS.md#linear-issues-and-projects).
 
-`/plugins enable browser` gives the agent a headless Chromium it drives: navigate, click,
-type, and read pages that need JavaScript or several steps. It needs the `playwright` extra
-(`uv tool install 'pydantic-ai-pax[playwright]'`) and Playwright's Chromium; enabling it
-without either prints the command to run. It refuses private and loopback addresses, and
-its `allowed_domains` setting limits it to the sites you list. See
+`/plugins enable browser` gives the agent high-level Playwright tools (`navigate`,
+`snapshot`, `click`, `type_text`, `screenshot`) driving a managed headless Chromium,
+as an alternative to `cdp_browser`'s raw DevTools Protocol tool on your installed
+Chrome. It needs the `playwright` extra (`uv tool install 'pydantic-ai-pax[playwright]'`)
+and Playwright's Chromium; enabling without the extra prints the install command, and a
+missing Chromium is reported when the model loads the capability. It holds calls for
+approval outside `full` mode and in plan mode, refuses private and loopback addresses,
+and its `allowed_domains` setting limits it to the sites you list. See
 [PLUGINS.md](../PLUGINS.md#browser-a-headless-chromium-the-model-drives).
 
 ### Plugins for one launch

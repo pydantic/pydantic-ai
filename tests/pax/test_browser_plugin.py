@@ -14,20 +14,27 @@ from importlib.util import find_spec
 from pathlib import Path
 
 import pytest
+from pydantic import JsonValue
 from rich.console import Console
 
 import pydantic_ai_pax.builtin_plugins.browser as browser_module
 from pydantic_ai import Agent
+from pydantic_ai.capabilities import AbstractCapability, Capability
 from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart, ToolReturnPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
+from pydantic_ai_harness.deny_unanswered import DenyUnanswered
+from pydantic_ai_harness.permissions import PermissionDecision, PermissionMode, PermissionRequest, Permissions
+from pydantic_ai_harness.plan_mode import PlanMode
 from pydantic_ai_pax import DEFAULT_PLUGINS
-from pydantic_ai_pax.builtin_plugins.browser import DESCRIPTION, install_chromium_command
+from pydantic_ai_pax.builtin_plugins.browser import DESCRIPTION, BrowserPlugin, install_chromium_command
 from pydantic_ai_pax.commands import Commands
-from pydantic_ai_pax.config import PluginSettings
+from pydantic_ai_pax.config import PERMISSIONS_SETTING, PluginSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
-from pydantic_ai_pax.plugins import SessionStart
+from pydantic_ai_pax.plugins import PluginHost, SessionStart, load_plugin
 from pydantic_ai_pax.plugins.loader import PluginError, PluginLoader
+from pydantic_ai_pax.runtime.permissions import TOOL_UNANSWERED, approval_handler, session_permissions, unattended_only
+from tests.function_model_prefix import TOOLS_CHANGE_MID_RUN
 
 BUILTIN = next(plugin for plugin in DEFAULT_PLUGINS if plugin.id == 'browser')
 needs_playwright = pytest.mark.skipif(find_spec('playwright') is None, reason='needs the `playwright` extra')
@@ -68,7 +75,7 @@ def chromium(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.setattr(playwright.async_api, 'async_playwright', driver_reporting(executable))
 
     def no_browser() -> None:
-        raise AssertionError('the browser tools started Playwright')
+        raise AssertionError('the browser tools started Playwright')  # pragma: no cover
 
     monkeypatch.setattr(toolset, 'async_playwright', no_browser)
     return executable
@@ -105,6 +112,7 @@ def browse(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
 
 
 @needs_playwright
+@pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
 async def test_enabling_gives_the_model_a_browser_that_refuses_private_and_off_list_addresses(
     tmp_path: Path, chromium: Path
 ) -> None:
@@ -115,15 +123,21 @@ async def test_enabling_gives_the_model_a_browser_that_refuses_private_and_off_l
     plugins = loader(tmp_path, output, builtin=declared)
     await plugins.load_all()
     await plugins.enable('browser')
-    [capability] = plugins.capabilities()
-    assert isinstance(capability, PlaywrightBrowser)
+    browsers: list[PlaywrightBrowser[None]] = [
+        cap for cap in plugins.capabilities() if isinstance(cap, PlaywrightBrowser)
+    ]
+    [capability] = browsers
     assert (capability.headless, capability.block_private_addresses, capability.allowed_domains) == (
         True,
         True,
         ['example.com'],
     )
-    assert output.getvalue() == '', 'Chromium is installed, so loading says nothing'
-    agent = Agent(FunctionModel(browse), deps_type=type(None), capabilities=plugins.capabilities())
+    assert output.getvalue() == '', 'enabling starts no driver and says nothing'
+    agent = Agent(
+        FunctionModel(browse),
+        deps_type=type(None),
+        capabilities=[*plugins.capabilities(), Permissions[None]('full')],
+    )
 
     result = await agent.run('Read the cloud metadata, then elsewhere.test.')
 
@@ -172,20 +186,67 @@ async def test_without_the_extra_enabling_names_the_install_command_and_the_laun
 
 
 @needs_playwright
-async def test_a_missing_chromium_is_reported_when_the_plugin_loads(tmp_path: Path, chromium: Path) -> None:
+async def test_a_missing_chromium_is_reported_when_the_capability_loads(
+    tmp_path: Path, chromium: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import playwright.async_api
+
     chromium.unlink()
+    driver_calls = 0
+    fake_driver = driver_reporting(chromium)
+
+    @asynccontextmanager
+    async def counting_driver() -> AsyncGenerator[_Driver]:
+        nonlocal driver_calls
+        driver_calls += 1
+        async with fake_driver() as drv:
+            yield drv
+
+    monkeypatch.setattr(playwright.async_api, 'async_playwright', counting_driver)
     output = io.StringIO()
     plugins = loader(tmp_path, output)
     await plugins.load_all()
     await plugins.enable('browser')
-    assert output.getvalue() == f'The browser plugin needs Chromium. Run {install_chromium_command()}\n'
-    assert len(plugins.capabilities()) == 1, 'the plugin still loads, and its tools give the same hint'
+    assert driver_calls == 0, 'enabling and startup do not spawn Playwright'
+    assert output.getvalue() == ''
+
+    # Loading an unrelated deferred capability does not touch Playwright either.
+    other = Capability[None](id='other_cap', description='Another deferred capability.', defer_loading=True)
+    seen_tools: list[list[str]] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        seen_tools.append(sorted(tool.name for tool in info.function_tools))
+        if len(seen_tools) == 1:
+            return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'other_cap'})])
+        if len(seen_tools) == 2:
+            assert driver_calls == 0
+            return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'playwright_browser'})])
+        return ModelResponse(parts=[TextPart('missing')])
+
+    result = await Agent(
+        FunctionModel(respond),
+        deps_type=type(None),
+        capabilities=[*plugins.capabilities(), other],
+    ).run('open page')
+    assert result.output == 'missing'
+    assert driver_calls == 1
+    assert 'navigate' not in seen_tools[-1]
+    returns = [
+        part
+        for message in result.all_messages()
+        for part in message.parts
+        if isinstance(part, ToolReturnPart) and part.tool_name == 'load_capability'
+    ]
+    assert returns[0].outcome == 'success'
+    assert returns[1].outcome == 'retried'
+    assert str(returns[1].content) == f'The browser plugin needs Chromium. Run {install_chromium_command()}'
     await plugins.close('exit')
 
 
 @needs_playwright
+@pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
 @pytest.mark.parametrize('failure', ['driver error', 'no driver process', 'hangs'])
-async def test_a_chromium_check_that_fails_stays_quiet_and_the_plugin_loads(
+async def test_a_chromium_check_that_fails_stays_quiet_and_the_capability_loads(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
 ) -> None:
     import anyio
@@ -207,6 +268,118 @@ async def test_a_chromium_check_that_fails_stays_quiet_and_the_plugin_loads(
     plugins = loader(tmp_path, output)
     await plugins.load_all()
     await plugins.enable('browser')
+    seen_tools: list[set[str]] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        seen_tools.append({tool.name for tool in info.function_tools})
+        if len(seen_tools) == 1:
+            return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'playwright_browser'})])
+        return ModelResponse(parts=[TextPart('loaded')])
+
+    result = await Agent(FunctionModel(respond), deps_type=type(None), capabilities=plugins.capabilities()).run('open')
+    assert result.output == 'loaded'
     assert output.getvalue() == ''
-    assert len(plugins.capabilities()) == 1
+    assert {'navigate', 'click', 'snapshot'} <= seen_tools[-1]
     await plugins.close('exit')
+
+
+def _host(
+    settings: dict[str, JsonValue] | None = None,
+    *,
+    permission_mode: PermissionMode | None = 'full',
+) -> PluginHost[None]:
+    def read_setting(key: str) -> JsonValue:
+        if key == PERMISSIONS_SETTING and permission_mode is not None:
+            return permission_mode
+        raise KeyError(key)
+
+    return PluginHost[None](
+        name='browser',
+        console=Console(file=io.StringIO()),
+        settings=settings or {},
+        setting=read_setting,
+    )
+
+
+def _navigate_once(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    if 'navigate' not in {tool.name for tool in info.function_tools}:
+        return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'playwright_browser'})])
+    if not any(isinstance(part, ToolReturnPart) and part.tool_name == 'navigate' for part in messages[-1].parts):
+        return ModelResponse(parts=[ToolCallPart('navigate', {'url': 'http://169.254.169.254/latest/meta-data/'})])
+    return ModelResponse(parts=[TextPart('done')])
+
+
+@needs_playwright
+@pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
+@pytest.mark.parametrize(('mode', 'allowed'), [('full', True), ('auto', False), ('read-only', False), (None, False)])
+async def test_permissions_hold_browser_tools_outside_full(
+    chromium: Path, mode: PermissionMode | None, allowed: bool
+) -> None:
+    loaded = load_plugin(BrowserPlugin, _host(permission_mode=mode))
+    result = await Agent(
+        FunctionModel(_navigate_once),
+        deps_type=type(None),
+        capabilities=[*loaded.capabilities, DenyUnanswered[None]()],
+    ).run('open page')
+    assert result.output == 'done'
+    [returned] = [
+        part
+        for message in result.all_messages()
+        for part in message.parts
+        if isinstance(part, ToolReturnPart) and part.tool_name == 'navigate'
+    ]
+    if allowed:
+        assert returned.outcome == 'success'
+        assert 'blocked private or link-local address' in str(returned.content)
+    else:
+        assert returned.outcome == 'denied'
+
+
+@needs_playwright
+@pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
+@pytest.mark.parametrize('narrowed_by', ['plan_mode', 'run_permissions', 'agent_full_permissions_first'])
+async def test_browser_tools_held_when_the_run_narrows_full_permissions(chromium: Path, narrowed_by: str) -> None:
+    loaded = load_plugin(BrowserPlugin, _host(permission_mode='full'))
+    run_mode: PermissionMode = 'full' if narrowed_by == 'plan_mode' else 'read-only'
+    extra: list[AbstractCapability[None]] = []
+    if narrowed_by == 'plan_mode':
+        extra.append(PlanMode[None](planning=False))
+    elif narrowed_by == 'agent_full_permissions_first':
+        extra.append(Permissions[None]('full'))
+
+    result = await Agent(
+        FunctionModel(_navigate_once),
+        deps_type=type(None),
+        capabilities=[*loaded.capabilities, *extra, *session_permissions(lambda: run_mode)],
+    ).run('open page')
+    assert result.output == 'done'
+    [returned] = [
+        part
+        for message in result.all_messages()
+        for part in message.parts
+        if isinstance(part, ToolReturnPart) and part.tool_name == 'navigate'
+    ]
+    assert returned.outcome == 'denied'
+    assert returned.content == TOOL_UNANSWERED
+
+
+@needs_playwright
+@pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
+async def test_approval_handler_prompts_with_browser_tool_arguments_in_auto(chromium: Path) -> None:
+    loaded = load_plugin(BrowserPlugin, _host(permission_mode='auto'))
+    seen: list[PermissionRequest] = []
+
+    async def approver(request: PermissionRequest) -> PermissionDecision:
+        seen.append(request)
+        return PermissionDecision(approved=True)
+
+    handler = approval_handler(approver)
+    perms = unattended_only(session_permissions(lambda: 'auto'), (handler,))
+    result = await Agent(
+        FunctionModel(_navigate_once),
+        deps_type=type(None),
+        capabilities=[*loaded.capabilities, *perms, handler],
+    ).run('open page')
+    assert result.output == 'done'
+    assert len(seen) == 1
+    assert 'navigate' in seen[0].subject and '169.254.169.254' in seen[0].subject
