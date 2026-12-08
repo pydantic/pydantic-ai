@@ -183,7 +183,7 @@ from .models._continuation import (
 from .models._request_timeout import enforce_request_deadline, start_request_deadline, without_carried_deadline
 from .models._unwrap import unwrap_model
 from .models.wrapper import serving_wrapper_scope
-from .output import OutputDataT, OutputSpec, PendingModelResponse, StructuredOutputMode
+from .output import OutputDataT, OutputSpec, PendingModelResponse, StructuredOutputMode, is_output_tool_part
 from .settings import ModelSettings, ThinkingEffort
 from .tools import (
     AgentNativeTool,
@@ -1556,8 +1556,9 @@ class GraphAgentDeps(Generic[DepsT, OutputDataT]):
     offered_tool_names: set[str] = dataclasses.field(default_factory=set[str], repr=False)
     """Every function tool a model request of this run has carried, deferred ones included.
 
-    A tool that leaves the population is recorded as removed only if this run offered it: a tool an earlier run
-    revealed that this run doesn't define was never declared by this run. Re-derived like `established_tool_names`.
+    A tool this run reveals counts as given to the model only once a request has carried it: a reveal can name a
+    tool there's no definition for, which no request then shows the model. A reveal from an earlier run is taken
+    on the history's word, since that run's requests aren't recorded. Re-derived like `established_tool_names`.
     """
 
     # Resolved once before the graph starts; never changes during the run.
@@ -6963,10 +6964,16 @@ def _record_tool_population_changes(
     Each delta recorded is also emitted as a `ToolAvailabilityDeltaEvent`, once however many requests
     carry it, so a UI that rebuilds history from the event stream keeps it.
 
-    A tool the model has been given that this run offered and that has left the population, deferred tools
-    included, is recorded as withdrawn in `tools_removed` on the same delta, however it left: a `prepare_tools`
-    hook hiding it, a dynamic toolset or MCP server no longer listing it, a `before_model_request` hook leaving it
-    out, a per-step `DynamicCapability` no longer returning its capability. The model is told in a note, and a
+    A tool the model has been given that has left the population is recorded as withdrawn in `tools_removed` on the
+    same delta, however it left: a `prepare_tools` hook hiding it, a dynamic toolset or MCP server no longer listing
+    it, a `before_model_request` hook leaving it out, a per-step `DynamicCapability` no longer returning its
+    capability, or a later run over the history not defining it. What the model has been given is read from
+    history wherever history records it, so restarting from any point of a history reproduces the same records:
+    the tools a delta or search in the window revealed (in an earlier run, or in this one if a request carried
+    them), the function tools the window shows it calling (see `_used_tool_names`), and this run's own
+    `established_tool_names`. A tool that was only ever in an earlier run's
+    `tools`, never revealed or called, leaves no trace in history, so its departure isn't recorded: the model has
+    no reason to believe it still has it. The model is told in a note, and a
     call to it is refused (see `ToolManager`); its definition leaves `tools` as before. A tool that comes back
     after that is a newcomer again, recorded and delivered like one. Deferred tools are left to the reveal
     machinery that already owns them, and a capability unloaded from code keeps its tools in the population, so
@@ -6991,7 +6998,7 @@ def _record_tool_population_changes(
     established = _established_tool_names(ctx, parameters, immediate, discovered)
     # A tool withdrawn in the window no longer holds its place in `tools`: when it comes back, it's a newcomer.
     in_tools = established - withdrawn_tool_names(messages)
-    departed = sorted(((in_tools | discovered) & ctx.deps.offered_tool_names) - removed - population)
+    departed = sorted(_given_tool_names(ctx, parameters, messages, in_tools, discovered) - removed - population)
     ctx.deps.offered_tool_names.update(population)
     introduced = [name for name in immediate if name not in in_tools]
     if not introduced and not departed:
@@ -7001,6 +7008,52 @@ def _record_tool_population_changes(
     if (announced or departed) and requests:
         _record_tool_availability_delta(ctx, announced, departed, messages, requests)
     return replace(parameters, introduced_tool_names=set(introduced)) if introduced else parameters
+
+
+def _given_tool_names(
+    ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, Any]],
+    parameters: models.ModelRequestParameters,
+    messages: Sequence[_messages.ModelMessage],
+    in_tools: set[str],
+    discovered: set[str],
+) -> set[str]:
+    """The function tools the model has been given, read from history wherever history records them.
+
+    `in_tools`, this run's own `tools`; the tools `discovered` names that an earlier run revealed, or that this run
+    revealed and a request has carried (a reveal can name a tool with no definition, which no request shows); and
+    the function tools history shows it calling (see `_used_tool_names`).
+    """
+    earlier_runs = [message for message in messages if message.run_id != ctx.state.run_id]
+    revealed = discovered & (ctx.deps.offered_tool_names | parse_discovered_tools(earlier_runs))
+    used = _used_tool_names(messages) - {tool.name for tool in parameters.output_tools}
+    return in_tools | revealed | used
+
+
+def _used_tool_names(messages: Sequence[_messages.ModelMessage]) -> set[str]:
+    """The function tools the post-compaction window of `messages` shows the model calling and getting a result from.
+
+    A tool the model called and got a result from was one it had, whichever run gave it, so a run that no longer
+    offers it records its removal. That is what history keeps of a tool that was in `tools` from a run's first
+    request and never went through a `ToolAvailabilityDeltaPart`: nothing records the `tools` a request was sent
+    with, and recording them on every run would change every stored history. Only a call that ran, failed or was
+    denied counts: one answered with a retry may have named a tool that didn't exist, and one that was skipped or
+    interrupted never reached a tool. An output tool's call isn't a function tool's.
+    """
+    window = _messages.post_compaction_window(messages)
+    answered = {
+        part.tool_call_id
+        for message in window
+        if isinstance(message, _messages.ModelRequest)
+        for part in message.parts
+        if isinstance(part, _messages.ToolReturnPart) and part.outcome in ('success', 'failed', 'denied')
+    }
+    return {
+        part.tool_name
+        for message in window
+        if isinstance(message, _messages.ModelResponse)
+        for part in message.parts
+        if isinstance(part, _messages.ToolCallPart) and part.tool_call_id in answered and not is_output_tool_part(part)
+    }
 
 
 def _established_tool_names(

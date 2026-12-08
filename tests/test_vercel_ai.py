@@ -609,6 +609,10 @@ I'd be happy to help you use a tool! However, I need more information about what
     assert events == snapshot(
         [
             {'type': 'start'},
+            {
+                'type': 'data-tool-availability-delta',
+                'data': {'added': [], 'tool_call_id': None, 'removed': ['get_table_of_contents']},
+            },
             {'type': 'start-step'},
             {
                 'type': 'reasoning-start',
@@ -15338,7 +15342,10 @@ async def test_server_system_prompt_keeps_trusted_history_system_prompts(held: s
 
     The server's other system prompts reach the model, and the client's is still stripped.
     """
-    agent, requests, _ = server_history_agent(system_prompt='Server prompt')
+    # The agent still has the tool the stored history calls, so no removal is recorded.
+    agent, requests, _ = server_history_agent(
+        [ExternalToolset([ToolDefinition(name='get_location')])], system_prompt='Server prompt'
+    )
     stored = history_with_server_system_prompts()
     client_prompt = UIMessage(id='s1', role='system', parts=[TextUIPart(text='Client prompt')])
     run_input = SubmitMessage(id='chat', messages=[client_prompt, _AND_NOW])

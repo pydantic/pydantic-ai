@@ -2031,6 +2031,8 @@ async def test_enqueue_asap_with_rich_message_history_tail():
         )
 
     agent = Agent(FunctionModel(model_fn))
+    # The agent has the tool the history calls, so no removal is recorded.
+    agent.tool_plain(name='hint')(lambda: 'ok')
     history: list[ModelMessage] = [
         ModelRequest(parts=[UserPromptPart(content='original prompt')]),
         ModelResponse(

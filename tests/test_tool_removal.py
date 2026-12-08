@@ -443,3 +443,244 @@ def test_a_revealed_name_that_is_not_a_plain_tool_name_is_not_announced():
     ]
 
     assert announced == snapshot(['The following tool(s) are now available: `fresh`'])
+
+
+# Restarting from history: the history's `ToolAvailabilityDeltaPart`s and tool calls are the record of what the model
+# was given, so a run whose tools no longer include one of them records its removal, whatever run gave it.
+
+
+def _unlocking_agent(model: Any, *, defines_extra: bool = True) -> Agent[None, str]:
+    """`extra` is revealed mid-run once `unlock` has been called; without `defines_extra`, the agent has no `extra`."""
+    unlocked = {'extra': False}
+
+    async def prepare(ctx: RunContext[None], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
+        return [tool_def for tool_def in tool_defs if tool_def.name != 'extra' or unlocked['extra']]
+
+    agent = Agent(model, capabilities=[PrepareTools(prepare)])
+
+    @agent.tool_plain
+    def unlock() -> str:
+        unlocked['extra'] = True
+        return 'unlocked'
+
+    if defines_extra:
+        agent.tool_plain(name='extra')(lambda: 'extra ran')
+    return agent
+
+
+_EXTRA_REMOVED = ToolAvailabilityDeltaPart(tools_removed=['extra'])
+_EXTRA_NOTE = TOOL_REMOVAL_ANNOUNCEMENT.format(names='`extra`')
+_EXTRA_REFUSAL = TOOL_WITHDRAWN_REFUSAL.format(name='extra')
+
+
+async def _run_that_reveals_extra() -> list[ModelMessage]:
+    result = await _unlocking_agent(FunctionModel(Script(['unlock']))).run('go')
+    messages = result.all_messages()
+    assert _deltas(messages) == [ToolAvailabilityDeltaPart(tools_added=['extra'])]
+    return messages
+
+
+async def test_a_later_run_records_the_removal_of_a_tool_an_earlier_run_revealed():
+    """Run 1 reveals `extra` mid-run; run 2 doesn't define it, so it records the removal, tells the model and refuses the call."""
+    history = await _run_that_reveals_extra()
+
+    script = Script(['extra'], skip=2)
+    second = await _unlocking_agent(FunctionModel(script), defines_extra=False).run('again', message_history=history)
+
+    new = second.new_messages()
+    assert _deltas(new) == [_EXTRA_REMOVED]
+    # Recorded on the run's first request, so the model is told before its first response.
+    first_request = new[0]
+    assert isinstance(first_request, ModelRequest)
+    assert _EXTRA_REMOVED in first_request.parts
+    assert [sum(_EXTRA_NOTE in note for note in _notes(seen)) for seen in script.seen] == [1, 1]
+    assert _returns(new, 'extra') == [_EXTRA_REFUSAL]
+
+
+async def test_continuing_after_the_recorded_removal_does_not_record_it_again():
+    """Run 3 over run 2's history finds the removal there: no second record, and the call is still refused."""
+    history = await _run_that_reveals_extra()
+    second = await _unlocking_agent(FunctionModel(Script([], skip=2)), defines_extra=False).run(
+        'again', message_history=history
+    )
+    assert _deltas(second.new_messages()) == [_EXTRA_REMOVED]
+
+    script = Script(['extra'], skip=3)
+    third = await _unlocking_agent(FunctionModel(script), defines_extra=False).run(
+        'and again', message_history=second.all_messages()
+    )
+
+    assert _deltas(third.new_messages()) == []
+    assert _returns(third.new_messages(), 'extra') == [_EXTRA_REFUSAL]
+    assert [sum(_EXTRA_NOTE in note for note in _notes(seen)) for seen in script.seen] == [1, 1]
+
+
+async def test_restarting_from_a_prefix_of_a_later_history_reproduces_the_removal():
+    """Cutting run 2's history back to where run 1 ended and continuing records the removal at that point again."""
+    history = await _run_that_reveals_extra()
+    second = await _unlocking_agent(FunctionModel(Script([], skip=2)), defines_extra=False).run(
+        'again', message_history=history
+    )
+    prefix = second.all_messages()[: len(history)]
+    assert prefix == history
+
+    restarted = await _unlocking_agent(FunctionModel(Script([], skip=2)), defines_extra=False).run(
+        'from the cut', message_history=prefix
+    )
+
+    assert _deltas(restarted.new_messages()) == [_EXTRA_REMOVED]
+
+
+async def test_a_later_run_that_still_defines_a_revealed_tool_records_nothing():
+    """A run that offers `extra` from its first request has nothing to withdraw."""
+    history = await _run_that_reveals_extra()
+    agent = Agent(FunctionModel(Script([], skip=2)))
+    agent.tool_plain(name='unlock')(lambda: 'unlocked')
+    agent.tool_plain(name='extra')(lambda: 'extra ran')
+
+    second = await agent.run('again', message_history=history)
+
+    assert _deltas(second.new_messages()) == []
+
+
+async def test_a_later_run_records_the_removal_of_a_base_tool_the_model_used():
+    """A tool that was in `tools` from the first request, which the model called, is recorded as removed by a run without it."""
+    first_agent = Agent(FunctionModel(Script(['base'])))
+    first_agent.tool_plain(name='keep')(lambda: 'kept')
+    first_agent.tool_plain(name='base')(lambda: 'based')
+    first = await first_agent.run('go')
+    assert _deltas(first.all_messages()) == []
+
+    script = Script(['base'], skip=2)
+    second_agent = Agent(FunctionModel(script))
+    second_agent.tool_plain(name='keep')(lambda: 'kept')
+    second = await second_agent.run('again', message_history=first.all_messages())
+
+    removed = ToolAvailabilityDeltaPart(tools_removed=['base'])
+    assert _deltas(second.new_messages()) == [removed]
+    assert _returns(second.new_messages(), 'base') == [TOOL_WITHDRAWN_REFUSAL.format(name='base')]
+
+
+async def test_a_later_run_with_the_same_tools_leaves_history_unchanged():
+    """A conversation whose tools never change gets no delta at all: the stored history is what it was without this record."""
+    agent = Agent(FunctionModel(Script(['keep'])))
+    agent.tool_plain(name='keep')(lambda: 'kept')
+    first = await agent.run('go')
+
+    second_agent = Agent(FunctionModel(Script(['keep'], skip=2)))
+    second_agent.tool_plain(name='keep')(lambda: 'kept')
+    second = await second_agent.run('again', message_history=first.all_messages())
+
+    assert _deltas(second.all_messages()) == []
+    assert ModelMessagesTypeAdapter.dump_json(second.all_messages()).count(b'tool-availability-delta') == 0
+
+
+async def test_a_hallucinated_or_output_tool_call_is_not_taken_for_a_tool_the_model_had():
+    """Only a function tool call that got a result is evidence the model had the tool: an unknown-tool retry or an output tool isn't."""
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        responses = sum(isinstance(message, ModelResponse) for message in messages)
+        if responses == 0:
+            return ModelResponse(parts=[ToolCallPart('imaginary', {}, tool_call_id='c0')])
+        return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, {'value': 1}, tool_call_id='c1')])
+
+    from pydantic import BaseModel
+
+    class Out(BaseModel):
+        value: int
+
+    first = await Agent(FunctionModel(model_fn), output_type=Out).run('go')
+
+    second = await Agent(FunctionModel(Script([], skip=2))).run('again', message_history=first.all_messages())
+
+    assert _deltas(second.all_messages()) == []
+
+
+def _tool_world(messages: list[ModelMessage]) -> set[str]:
+    """The function tools the history itself shows the model was given and hasn't had withdrawn since.
+
+    A tool is given by a `ToolAvailabilityDeltaPart` revealing it, or by a call to it that got a result; a
+    `tools_removed` entry withdraws it. Read independently of the framework's own derivation, as the spec it's held to.
+    """
+    answered = {
+        part.tool_call_id
+        for message in messages
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, ToolReturnPart) and part.outcome in ('success', 'failed', 'denied')
+    }
+    world: set[str] = set()
+    withdrawn: set[str] = set()
+    for message in messages:
+        if isinstance(message, ModelResponse):
+            # A call to a withdrawn tool is refused, so it doesn't give the tool back.
+            world.update(
+                part.tool_name
+                for part in message.parts
+                if isinstance(part, ToolCallPart)
+                and part.tool_call_id in answered
+                and part.tool_kind != 'output'
+                and part.tool_name not in withdrawn
+            )
+        else:
+            for part in message.parts:
+                if isinstance(part, ToolAvailabilityDeltaPart):
+                    world.difference_update(part.tools_removed)
+                    withdrawn.update(part.tools_removed)
+                    world.update(part.tools_added)
+                    withdrawn.difference_update(part.tools_added)
+    return world
+
+
+async def assert_restart_reproduces_tool_world_at_every_cut(
+    history: list[ModelMessage], make_agent: Callable[[Any], Agent[None, str]]
+) -> None:
+    """Restart from `history` cut at every message boundary, and check the restarted run's tool world is faithful.
+
+    At each cut a fresh agent from `make_agent` continues the prefix: with a new prompt after a response that
+    needs nothing more, without one otherwise. Once it has made its request, every tool the history says the
+    model has must be one that request offers: none it lost along the way is left standing.
+    """
+    for cut in range(1, len(history) + 1):
+        prefix = history[:cut]
+        tail = prefix[-1]
+        needs_prompt = isinstance(tail, ModelResponse) and not any(
+            isinstance(part, ToolCallPart) for part in tail.parts
+        )
+        script = Script([])
+        agent = make_agent(FunctionModel(script))
+        result = await agent.run('restart' if needs_prompt else None, message_history=prefix)
+        offered = {tool.name for tool in script.params[-1].function_tools}
+        world = _tool_world(result.all_messages())
+        assert world <= offered, f'cut after message {cut}: history still gives {sorted(world - offered)}'
+        removals = [name for part in _deltas(result.all_messages()) for name in part.tools_removed]
+        assert len(removals) == len(set(removals)), f'cut after message {cut}: a removal was recorded twice'
+
+
+async def test_restart_from_every_cut_reproduces_the_tool_world():
+    """A two-run history where run 1 reveals and calls `extra` and run 2 drops it, restarted at every point."""
+    first = await _unlocking_agent(FunctionModel(Script(['unlock', 'extra']))).run('go')
+    second = await _unlocking_agent(FunctionModel(Script(['extra'], skip=3)), defines_extra=False).run(
+        'again', message_history=first.all_messages()
+    )
+    history = second.all_messages()
+    assert _deltas(history) == [ToolAvailabilityDeltaPart(tools_added=['extra']), _EXTRA_REMOVED]
+
+    await assert_restart_reproduces_tool_world_at_every_cut(
+        history, lambda model: _unlocking_agent(model, defines_extra=False)
+    )
+
+
+async def test_restart_from_every_cut_reproduces_the_tool_world_of_a_base_tool():
+    """A history where the model used a base tool, restarted at every point by an agent without it."""
+    agent = Agent(FunctionModel(Script(['base'])))
+    agent.tool_plain(name='keep')(lambda: 'kept')
+    agent.tool_plain(name='base')(lambda: 'based')
+    history = (await agent.run('go')).all_messages()
+
+    def without_base(model: Any) -> Agent[None, str]:
+        restarted = Agent(model)
+        restarted.tool_plain(name='keep')(lambda: 'kept')
+        return restarted
+
+    await assert_restart_reproduces_tool_world_at_every_cut(history, without_base)

@@ -2603,15 +2603,23 @@ def _with_ui_id(message: ModelMessage, ui_message_id: str) -> ModelMessage:
     return message
 
 
-def _recording_agent(system_prompt: str | Sequence[str] = ()) -> tuple[Agent[None, str], list[list[ModelMessage]]]:
-    """An agent that answers `ok` and records the history of every model request."""
+def _recording_agent(
+    system_prompt: str | Sequence[str] = (), *, tools: Sequence[str] = ()
+) -> tuple[Agent[None, str], list[list[ModelMessage]]]:
+    """An agent that answers `ok` and records the history of every model request.
+
+    `tools` are client-run tools it has, so a history calling them doesn't record their removal.
+    """
     requests: list[list[ModelMessage]] = []
 
     async def stream_function(messages: list[ModelMessage], _info: AgentInfo) -> AsyncIterator[str]:
         requests.append(messages)
         yield 'ok'
 
-    return Agent(FunctionModel(stream_function=stream_function), system_prompt=system_prompt), requests
+    toolsets = [ExternalToolset([ToolDefinition(name=name) for name in tools])] if tools else []
+    return Agent(
+        FunctionModel(stream_function=stream_function), system_prompt=system_prompt, toolsets=toolsets
+    ), requests
 
 
 async def _run(adapter: DummyUIAdapter[None, str], message_history: list[ModelMessage] | None) -> AgentRunResult[Any]:
@@ -2802,7 +2810,7 @@ async def test_server_message_history_resubmission_keeps_the_stored_tool_results
     client's UI message id. Cutting that request for an edit keeps those results, so the client can't
     answer the calls again, and the copies an honest client sends back along with its edit are dropped quietly.
     """
-    agent, requests = _recording_agent()
+    agent, requests = _recording_agent(tools=['get_time', 'get_location'])
     stored = [
         ModelRequest.user_text_prompt('what time is it, and where am I?'),
         ModelResponse(
@@ -2951,7 +2959,7 @@ async def test_server_message_history_first_turn_ignores_client_history():
 
 
 async def test_server_message_history_keeps_only_tool_results_the_history_waits_on():
-    agent, requests = _recording_agent()
+    agent, requests = _recording_agent(tools=['get_location'])
     stored = [
         ModelRequest.user_text_prompt('where am I?'),
         ModelResponse(parts=[ToolCallPart('get_location', {}, tool_call_id='old')]),

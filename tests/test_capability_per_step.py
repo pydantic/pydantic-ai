@@ -1068,6 +1068,7 @@ The following capabilities are deferred and can be loaded using the `load_capabi
                         outcome='retried',
                         retry=RetryInfo(cause='unknown_tool', attempt=1, max_retries=1),
                     ),
+                    ToolAvailabilityDeltaPart(tools_removed=['refund_status']),
                     InstructionDeltaPart(
                         id=InstructionId(source=CapabilityInstructionSource(id='deferred_capabilities')), content=None
                     ),
@@ -1086,7 +1087,7 @@ The following capabilities are deferred and can be loaded using the `load_capabi
             ),
             ModelResponse(
                 parts=[TextPart(content='done after 3 responses')],
-                usage=RequestUsage(input_tokens=131, output_tokens=18),
+                usage=RequestUsage(input_tokens=139, output_tokens=18),
                 model_name='function:model_fn:',
                 model_id='function:function:model_fn:',
                 timestamp=IsDatetime(),
