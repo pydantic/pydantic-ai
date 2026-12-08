@@ -621,6 +621,27 @@ async def test_a_server_with_no_authority_gets_no_native_mcp_tool():
     assert [[tool.name for tool in tools] for tools in received.tools] == [['call_docs_tool']]
 
 
+async def test_only_the_hostname_of_a_server_url_reaches_the_gate_tool():
+    """A URL's userinfo, path, query and fragment can hold a credential; only its hostname names the gate."""
+    url = 'https://alice:pw-SECRET@mcp.example.com:8443/v1/tok-SECRET/mcp?key=SECRET#frag-SECRET'
+    capability = MCP(url, local=docs_server()).with_authority('none')
+    received = Received()
+    seen: list[list[ModelMessage]] = []
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        received.tools.append(info.function_tools)
+        seen.append(messages)
+        return ModelResponse(parts=[TextPart('Done.')])
+
+    await Agent(FunctionModel(model_fn, profile=INLINE), capabilities=[capability]).run('Hi')
+
+    [[gate]] = received.tools
+    assert gate.name == 'call_mcp_example_com_tool'
+    assert "'mcp.example.com'" in (gate.description or '')
+    sent = json.dumps([tool.__dict__ for tool in received.tools[0]], default=str) + str(seen)
+    assert 'SECRET' not in sent and '8443' not in sent and 'alice' not in sent
+
+
 @pytest.mark.parametrize('case', ['local=False', 'no-url-for-local'])
 def test_native_mcp_alone_cannot_be_lowered_to_no_authority(case: str):
     """A pre-request guard: it raises before any request exists to record, rather than dropping the server."""
