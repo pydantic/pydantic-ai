@@ -436,6 +436,14 @@ Gotchas:
 - Agent `name` must be a valid Python identifier; `WorkflowAgent(agent, name=..., description=...)`
   (from `pydantic_ai_harness.dynamic_workflow`) renames without editing the agent.
 - `task` is keyword-only in the script. A structured `output_type` arrives as a `dict`: `r['field']`.
+- `WorkflowAgent(agent, allow_output_schema=True)` lets the script pass `output_schema=` (an object JSON
+  schema with inline nested objects; `$ref`, `$defs`, `pattern` and `uniqueItems` are rejected, as is
+  more than 1,000 values, 64,000 bytes, 32 nesting levels, 16 `anyOf`/`allOf`/`oneOf` options, 64 `enum`
+  entries, or 64 `properties`/`required` entries under `items` in total; after 8 rejected schemas in one
+  `run_workflow` call, further `output_schema` calls fail with `RuntimeError` and return an error result
+  without spending `max_agent_calls`) to replace the child's `output_type` for that call with
+  `StructuredDict(schema, validate=True)`. The `dict` result is validated against it, and a mismatch is
+  retried. A child with output validators fails such a call.
 - Without `sub_agent_usage_limits`, children sharing usage run under the parent `run(usage_limits=...)`;
   with `forward_usage=False` they get pydantic-ai's default `request_limit=50`. For an exact ceiling use
   `max_agent_calls`. With shared usage and concurrent fan-out, limits are best-effort.
