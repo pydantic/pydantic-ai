@@ -302,9 +302,10 @@ distinct explicit `id`, or the agent build raises `UserError`. Ordinary runs do 
 When the defense blocks (with `semantic_detection=True`, or a supplied `defense` whose classifier
 dependencies are installed), a load failure while classifying raises `UserError`. Any other classifier
 failure fails the run unless the defense already blocks that result: an unusable `multihead` config
-raises `UserError`, anything else `RuntimeError` (the run-start load of `semantic_detection=True`
-raises the loader's own error). A result the classifier finds nothing to score in, such as one with no text, is not a failure.
-Pass `enable_tier2=False` to a `tier3_only` defense with a registered Tier 3 provider.
+raises `UserError`, anything else `RuntimeError` (the run-start load of `semantic_detection=True` raises
+the loader's own error). A result the classifier finds nothing to score in, such as one with no text, is
+not a failure. A `tier3_only` defense falls back to the local classifier in a process with no Tier 3
+provider registered. Pass `enable_tier2=False` only if every worker that classifies has one.
 
 ## ArtifactScanner
 
