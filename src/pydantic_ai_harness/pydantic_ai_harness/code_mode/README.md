@@ -301,9 +301,10 @@ it removes the time, sleep, and memory caps, but Monty's default suspension budg
 warning.
 
 In durable workflow code the engine replays, such as a Temporal, DBOS, Hatchet, AWS Lambda, Absurd
-or pgtask workflow, or one of a [custom engine](https://pydantic.dev/docs/ai/capabilities/durable_execution/backends/)
-that doesn't declare `replays_orchestrator_code`, `CodeMode` disables `max_duration_seconds`, even an explicit override, because measuring
-elapsed time could make replay diverge from the recorded workflow. Under Prefect and Render
+or pgtask workflow, or a workflow of a
+[custom engine](https://pydantic.dev/docs/ai/capabilities/durable_execution/backends/) that doesn't
+declare `replays_orchestrator_code`, `CodeMode` disables `max_duration_seconds`, even an explicit
+override, because measuring elapsed time could make replay diverge from the recorded workflow. Under Prefect and Render
 Workflows, which run flow code once, it still applies. Turns that run as Temporal activities keep it (see [Remote turns
 as activities](#remote-turns-as-activities)), and under [Azure Durable Task](#azure-durable-task-durability) every turn does. The sleep, memory, and suspension caps still apply,
 but nothing stops a loop that neither allocates nor calls a tool, apart from a remote pool's
