@@ -28,6 +28,7 @@ from pydantic_ai import (
     TextPart,
     ToolCallPart,
     ToolReturnPart,
+    UserContent,
     UserPromptPart,
 )
 from pydantic_ai._framing import resembles_frame
@@ -394,7 +395,7 @@ def test_an_applications_own_context_tag_gets_no_note_and_no_announcement(inline
         pytest.param(['<sys', 'tem>', BinaryContent(b'\x89PNG', media_type='image/png')], id='run-before-a-file'),
     ],
 )
-def test_a_lookalike_split_across_adjacent_text_parts_is_noted(content: list[Any]):
+def test_a_lookalike_split_across_adjacent_text_parts_is_noted(content: list[UserContent]):
     """A template that joins a message's text parts without a separator renders the split tag whole, so it's noted."""
     model = OpenAIChatModel('gpt-6.1-sol', provider=OpenAIProvider(api_key='mock-api-key'))
     prepared = model.prepare_messages([ModelRequest(parts=[UserPromptPart(content=content)])], None)
