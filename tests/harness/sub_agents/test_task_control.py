@@ -2897,6 +2897,45 @@ class TestTaskControlEdges:
                     'Resume it with the answer. Inspect effects before resuming.',
                 )
 
+    @pytest.mark.parametrize('cancelled_by_parent', [True, False])
+    async def test_a_task_its_parent_cancelled_doesnt_report_back_after_a_process_exit(
+        self, tmp_path: Path, cancelled_by_parent: bool
+    ) -> None:
+        """Who cancelled a task is saved with it, so a restart that settles it doesn't report it to that parent."""
+        owner = SavingTasks(directory=tmp_path)
+        started = anyio.Event()
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            async with owner.opened():
+
+                async def run(record: DelegationTask) -> str:
+                    started.set()
+                    await anyio.sleep_forever()
+                    raise AssertionError('unreachable')  # pragma: no cover
+
+                receipt = await owner.delegate(
+                    agent_name='worker',
+                    prompt='p',
+                    conversation_id='root',
+                    model=None,
+                    background=True,
+                    resume=None,
+                    run=run,
+                )
+                task_id = task_id_in(receipt)
+                await started.wait()
+                if cancelled_by_parent:
+                    # The run that delegated it (`None`) cancels it; the process exits before it stops.
+                    await owner.cancelling(task_id, by=None)
+                saved = tmp_path / f'{task_id}.json'
+                adapter = TypeAdapter(DelegationTask)
+                saved.write_bytes(
+                    adapter.dump_json(replace(adapter.validate_json(saved.read_bytes()), owner_pid=2**22 + 12345))
+                )
+                restarted = DelegationTasks(directory=tmp_path)
+                async with restarted.opened():
+                    interrupted = restarted.records[task_id]
+                assert (interrupted.outcome, interrupted.delivered) == ('cancelled', cancelled_by_parent)
+
     async def test_a_question_queued_on_a_run_that_ended_is_asked_again(self) -> None:
         owner = SavingTasks()
         async with owner.opened():

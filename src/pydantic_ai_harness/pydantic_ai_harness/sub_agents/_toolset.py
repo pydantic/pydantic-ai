@@ -1449,7 +1449,7 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
         if event.vetoed:
             return _vetoed_reply('The cancellation was not sent', event)
         canceller = DelegationTasks.child_id()
-        owner.cancelling(task_id, by=canceller)
+        await owner.cancelling(task_id, by=canceller)
         if force:
             await owner.cancel(task_id, user=False)
         elif record.agent_name in self._remote:
