@@ -15,6 +15,18 @@ Paths are relative to `pydantic_ai_slim/pydantic_ai/`.
 
 ## Rules
 
+### Provider facts live in the adapter, with their source and a test
+
+What a provider's API requires, accepts or rejects is a fact about that provider, not a style choice. It lives next to the code that depends on it, not in anyone's memory. Douwe (12/08): "I would love for me not to have to remember those things and for that to be all done by our reviewer agents".
+
+- **Before you change or review an adapter's wire mapping, check the provider itself:**
+  - its SDK's type definitions in the installed package (for example `anthropic.types`, `openai.types`, `google.genai.types`), which are the most reliable source for what a field accepts;
+  - its official API reference, for behavior the types don't show (ordering, limits, what a field means, what the API rejects);
+  - the adapter's recorded cassettes under `tests/models/cassettes/`, which show what the API actually sent back.
+- **Every provider-specific branch carries a comment** naming the provider requirement it implements, with a link to the API reference (or the SDK type) that states it. Examples: a marker only one provider accepts, a placeholder a provider needs under certain conditions, a setting that breaks prompt caching on one provider.
+- **And a test that pins it,** a recorded cassette where possible. A provider changing its behavior should then fail a test, not surface in a user's bug report.
+- **A branch without both is a review finding.** That applies to new code, and to existing code a PR touches.
+
 ### One method per part type, one dispatch per message kind
 
 - Map each part type in its own method. Call those methods from one exhaustive dispatch per message kind: an `isinstance` chain or a `match` over the part union, ending in `assert_never`. Precedents: `models/anthropic/__init__.py::AnthropicModel._map_model_response` and `models/openai/_chat_model.py::OpenAIChatModel._MapModelResponseContext.map_assistant_message`. — A new part type then adds one flat arm and one method, not a branch nested inside the loop.

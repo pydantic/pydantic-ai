@@ -720,6 +720,7 @@ jobs:
             - Any line of code that violates the concrete guidelines/rules laid out in the relevant `AGENTS.md` file(s): the top-level guidelines apply to all changes, while directory-specific guidelines affect only the changes in that directory.
             - Anything else that the responsibilities you are assigned in `AGENTS.md` suggest that you should be calling out: use your best judgment.
             - A new test file or test that belongs in an existing file. Before accepting any new test file or test, search `pr-head/tests/` for an existing file that covers the same concern.
+            - A change to a model adapter or other provider-specific behavior: verify each assumption about the provider's API against its SDK's type definitions (in the installed package), its official API reference (fetch it when you have a web tool) and the adapter's recorded cassettes. Flag a provider-specific branch that has no comment naming the requirement and its source, or no test that pins it. See "Provider facts live in the adapter" in `agent_docs/provider-adapters.md`.
             - When a finding shows a boundary mishandling one piece of state, check every other piece of state that crosses that boundary. A boundary is a point such as a resume, a retry or a second request in one stream.
             - When a finding shows two sibling functions disagreeing on one field, compare every other field they both handle.
 
