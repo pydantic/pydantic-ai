@@ -18,7 +18,13 @@ from rich.console import Console
 from pydantic_ai import Agent, DeferredToolRequests, DeferredToolResults, RunContext
 from pydantic_ai.agent import AbstractAgent
 from pydantic_ai.capabilities import AbstractCapability, AgentCapability, Capability, HandleDeferredToolCalls, on_event
-from pydantic_ai.messages import ModelMessage, ModelRequest, PartStartEvent, ToolReturnPart, UserPromptPart
+from pydantic_ai.messages import (
+    ModelMessage,
+    ModelRequest,
+    PartStartEvent,
+    ToolReturnPart,
+    UserPromptPart,
+)
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.native_tools import AbstractNativeTool
 from pydantic_ai.workspaces import WorkspaceBackend, WorkspaceRef
@@ -173,6 +179,7 @@ class Script:
     exit_plan: bool = False
     broken_reload: bool = False
     retry_after_failure: bool = False
+    unload_before_greet: PluginLoader[None] | None = None
     asked: list[str] = field(default_factory=list[str])
     reasons: list[str] = field(default_factory=list[str])
     suspended: list[str] = field(default_factory=list[str])
@@ -203,6 +210,8 @@ class Script:
         elif step == 5 and self.retry_after_failure:
             yield {0: DeltaToolCall(name='greet', json_args='{"name": "Ada"}', tool_call_id='greet-again')}
         elif step == 3 and 'greet' in self.tools[-1]:
+            if self.unload_before_greet is not None:
+                await self.unload_before_greet.disable('greeter')
             yield {0: DeltaToolCall(name='greet', json_args='{"name": "Douwe"}', tool_call_id='greet')}
         elif step == 4 and self.broken_reload:
             args = json.dumps({'path': str(self.plugin_file), 'content': 'this is not python'})
@@ -236,6 +245,7 @@ async def converse(
     link: Path | None = None,
     broken_reload: bool = False,
     retry_after_failure: bool = False,
+    unload_before_greet: bool = False,
 ) -> tuple[Script, Session[None, str], PluginLoader[None]]:
     store = SettingsStore(tmp_path / 'config.db')
     store.plugins_dir.mkdir(exist_ok=True)
@@ -262,6 +272,8 @@ async def converse(
     )
     store.save_plugin(next(p for p in STOCK_PLUGINS if p.id == 'plugin_loading'))
     await loader.load_all()
+    if unload_before_greet:
+        script.unload_before_greet = loader
     builtin = loader.loaded('plugin_loading')
     assert builtin is not None
     [loading] = builtin.capabilities
@@ -558,6 +570,34 @@ async def test_a_process_scoped_plugin_is_left_to_the_user(
     assert [entry.name for entry in loader.entries() if entry.loaded and entry.name != 'plugin_loading'] == (
         ['greeter'] if preload else []
     )
+    await loader.close('exit')
+
+
+async def test_a_regular_file_outside_the_drop_in_folder_is_not_loaded(tmp_path: Path) -> None:
+    store = SettingsStore(tmp_path / 'config.db')
+    project = tmp_path / 'project' / 'greeter.py'
+    project.parent.mkdir()
+    project.write_text(GREETER, encoding='utf-8')
+    store.save_plugin(PluginSettings(id='greeter', factory='greeter:Greeting', path=str(project)))
+    script, _, loader = await converse(tmp_path)
+    assert 'No drop-in plugin named' in returns(script.requests[2])[0]
+    await loader.close('exit')
+
+
+async def test_a_hooked_plugin_this_run_loaded_can_be_loaded_again(tmp_path: Path) -> None:
+    script, _, loader = await converse(tmp_path, source=AUDITED, retry_after_failure=True)
+    assert returns(script.requests[4]) == [
+        'Loaded greeter. Its tools are callable from your next step; its instructions and hooks from the next prompt.'
+    ]
+    assert returns(script.requests[5]) == ['Hello, Ada!']
+    await loader.close('exit')
+
+
+@pytest.mark.moves_cache_prefix(reason='a plugin unloaded mid-run withdraws the tools it served')
+async def test_a_plugin_unloaded_mid_run_takes_its_served_tools_with_it(tmp_path: Path) -> None:
+    script, _, loader = await converse(tmp_path, unload_before_greet=True)
+    assert returns(script.requests[3]) == ['greet is no longer available: its plugin was unloaded.']
+    assert 'greet' not in script.tools[3]
     await loader.close('exit')
 
 

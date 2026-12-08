@@ -16,19 +16,23 @@ Agent-written code runs as the user, so unless every bound `Permissions` is in `
 call is held for approval (`require_tool_approval`): the TUI asks, and a headless run, which nobody can ask, denies it.
 """
 
+from collections.abc import Callable
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
+from typing import Any
 
 from anyio import to_thread
 
-from pydantic_ai import AgentRunResult, RunContext
+from pydantic_ai import AgentRunResult, ModelRetry, RunContext
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.capabilities.abstract import WrapRunHandler
 from pydantic_ai.messages import InstructionPart
 from pydantic_ai.toolsets import AbstractToolset, CombinedToolset, DynamicToolset, FunctionToolset, WrapperToolset
+from pydantic_ai.toolsets.abstract import ToolsetTool
 from pydantic_ai_harness.permissions import Permissions
 from pydantic_ai_harness.plan_mode import PlanModeGuard
-from pydantic_ai_pax.plugins import DepsT, TurnStart
+from pydantic_ai_pax.plugins import DepsT, LoadedPlugin, TurnStart
 from pydantic_ai_pax.plugins.appended_instructions import is_plain
 from pydantic_ai_pax.plugins.compatibility import parts
 from pydantic_ai_pax.plugins.loader import PluginError, PluginSettingsError, SessionPlugins
@@ -43,8 +47,11 @@ class LoadAuthoredPlugin(AbstractCapability[DepsT]):
 
     plugins: SessionPlugins[DepsT]
 
-    _loaded_in_run: dict[str, dict[str, list[AbstractToolset[DepsT]]]] = field(
-        default_factory=dict[str, dict[str, list[AbstractToolset[DepsT]]]], init=False, repr=False
+    # Per run, each plugin it loaded: the `LoadedPlugin` its toolsets came from, and those toolsets.
+    _loaded_in_run: dict[str, dict[str, tuple[LoadedPlugin[DepsT] | None, list[AbstractToolset[DepsT]]]]] = field(
+        default_factory=dict[str, dict[str, tuple[LoadedPlugin[DepsT] | None, list[AbstractToolset[DepsT]]]]],
+        init=False,
+        repr=False,
     )
     _bound_at_start: dict[str, frozenset[str]] = field(
         default_factory=dict[str, frozenset[str]], init=False, repr=False
@@ -97,14 +104,15 @@ class LoadAuthoredPlugin(AbstractCapability[DepsT]):
         path = None if entry is None else entry.path
         if path is None or not await to_thread.run_sync(_drop_in, path, self.plugins.plugins_dir):
             return f'No drop-in plugin named {name!r} in {self.plugins.plugins_dir}.'
-        if self._enforces_policy(name):
+        run = ctx.run_id or ''
+        # Only a policy a run has bound is at stake: one this run loaded itself enforces nothing yet.
+        if name in self._bound_at_start.get(run, ()) and self._enforces_policy(name):
             return f'{name} hooks every run, so only the user reloads it, with /plugins reload {name}.'
         if not (_full_access(ctx) or ctx.tool_call_approved):
             raise require_tool_approval(
                 f'Loads the plugin file {path.name}: its Python runs inside Pax, as you, with your environment.'
             )
         # Reloading unloads it first, so the tools this run served for it go now, whether or not the new file loads.
-        run = ctx.run_id or ''
         loaded = self._loaded_in_run.setdefault(run, {})
         loaded.pop(name, None)
         self._serve(run)
@@ -121,7 +129,8 @@ class LoadAuthoredPlugin(AbstractCapability[DepsT]):
         self.plugins.append_instructions(name)
         if name in self._bound_at_start.get(run, ()):
             return f'Reloaded {name}. Its new version applies from the next prompt; this one keeps the old.'
-        loaded[name] = toolsets = self._toolsets(name)
+        toolsets = self._toolsets(name)
+        loaded[name] = (self.plugins.loaded(name), toolsets)
         self._serve(run)
         if not toolsets:
             return f'Loaded {name}. Its tools, instructions and hooks apply from the next prompt.'
@@ -138,8 +147,15 @@ class LoadAuthoredPlugin(AbstractCapability[DepsT]):
         )
 
     def _serve(self, run: str) -> None:
-        toolsets = [toolset for toolsets in self._loaded_in_run[run].values() for toolset in toolsets]
-        self._served[run] = _ToolsOnly[DepsT](CombinedToolset[DepsT](toolsets))
+        self._served[run] = CombinedToolset[DepsT](
+            [
+                _ToolsOnly[DepsT](CombinedToolset[DepsT](toolsets), partial(self._still_loaded, name, loaded))
+                for name, (loaded, toolsets) in self._loaded_in_run[run].items()
+            ]
+        )
+
+    def _still_loaded(self, name: str, loaded: LoadedPlugin[DepsT] | None) -> bool:
+        return self.plugins.loaded(name) is loaded
 
     def _toolsets(self, name: str) -> list[AbstractToolset[DepsT]]:
         loaded = self.plugins.loaded(name)
@@ -164,11 +180,24 @@ class LoadAuthoredPlugin(AbstractCapability[DepsT]):
         return self._served.get(ctx.run_id or '')
 
 
+@dataclass
 class _ToolsOnly(WrapperToolset[DepsT]):
-    """The tools alone: their instructions arrive with the plugin's binding on the next prompt."""
+    """The tools alone, while their plugin stays loaded: instructions arrive with its binding on the next prompt."""
+
+    loaded: Callable[[], bool]
 
     async def get_instructions(self, ctx: RunContext[DepsT]) -> None:
         return None
+
+    async def get_tools(self, ctx: RunContext[DepsT]) -> dict[str, ToolsetTool[DepsT]]:
+        return await super().get_tools(ctx) if self.loaded() else {}
+
+    async def call_tool(
+        self, name: str, tool_args: dict[str, Any], ctx: RunContext[DepsT], tool: ToolsetTool[DepsT]
+    ) -> Any:
+        if not self.loaded():
+            raise ModelRetry(f'{name} is no longer available: its plugin was unloaded.')
+        return await super().call_tool(name, tool_args, ctx, tool)
 
 
 def _full_access(ctx: RunContext[DepsT]) -> bool:
