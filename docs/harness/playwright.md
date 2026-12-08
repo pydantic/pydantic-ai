@@ -548,30 +548,43 @@ How far the allowlist reaches depends on what the request is for:
 | Sub-frame documents | no |
 
 Data requests are included because a script on a permitted page can otherwise
-read from, or post to, anywhere; passive subresources and sub-frame documents are
-not, because a page whose assets are aborted renders as a broken page and a
+read from, or post to, anywhere; passive subresources and sub-frame documents
+are not, because a page whose assets are aborted renders as a broken page and a
 permitted site's identity-provider and payment steps live in frames. The
 private-address block ignores that split entirely: it applies to every frame and
-every resource type. WebSocket connections, which a network route never sees, get
-their own guard, applying the same policy the table above describes.
+every resource type. WebSocket connections, which a network route never sees,
+get their own guard, applying the same policy the table above describes.
 
 Some page APIs open connections or send requests that neither guard sees: WebRTC
 (`RTCPeerConnection`), WebTransport, `WebSocketStream`, and FedCM. Under an
 enforced policy (which `block_private_addresses=True` makes the default), the
-session disables these APIs in every page it uses. A session with nothing to
-enforce keeps them all.
+session disables these APIs in every page it uses. Under an enforced policy, pages
+lose `SharedWorker` and speculation rules, both `<script type="speculationrules">`
+elements and the `Speculation-Rules` response header. Dedicated workers also lose
+`WebSocket`, `WebSocketStream` and `WebTransport`, except in the cases listed under
+**Workers** below, so a WebSocket that a worker opens can fail even to a permitted
+host. Open it from the page instead, where the policy's guard checks it. A session
+with nothing to enforce keeps them all.
 
 These paths stay outside the policy:
 
-- **Workers.** This removal does not reach dedicated, nested or shared workers.
-  A worker can open a WebTransport connection, and in a browser reached over
-  `cdp_url`, a `WebSocketStream`.
+- **Workers.** The removal can miss a dedicated or nested worker in these cases:
+  the worker's own script runs before the removal; the worker is nested more than
+  ten levels deep, counting any cross-site frames above it; a setup message to the
+  worker fails; or, with `cdp_context='default'`, the worker started before the
+  session attached. Such a worker can open a WebSocket or a WebTransport
+  connection to a refused host, and in a browser reached over `cdp_url`, a
+  `WebSocketStream` too. To block that, enforce egress at the network level.
+- **Tabs a page opens.** Setup in such a tab can finish after its first scripts
+  run.
 - **Sandboxed iframes Chromium isolates.** The full Chromium binary runs a
   sandboxed iframe in a process of its own and gives it `WebTransport` back. This
   affects `headless=False` and `cdp_url` browsers, not the default headless
   launch.
 - **Documents loaded before attachment** under `cdp_context='default'` keep these
-  APIs until they navigate.
+  APIs until they navigate. A tab already open when the session attaches is checked
+  only for each request's first URL until it loads a new document, so the browser
+  follows a redirect from it to a refused host.
 
 Where these paths matter, enforce egress outside the browser with a firewall or a
 filtering proxy that also covers UDP.
@@ -589,13 +602,22 @@ looked up.
 The policies are independent and deny wins: an allowlisted private address is
 still refused until you opt out of `block_private_addresses`.
 
-Enforcement is at two layers: a network route guard aborts a refused request
+Enforcement is at three layers: a network route guard aborts a refused request
 before it leaves (covering clicks, `execute_js`, and history moves, not just
-`navigate`), and each tool re-checks the resulting URL and bounces to
-`about:blank` so disallowed content never reaches the model. Service workers are
-blocked in a new browser context so their traffic cannot slip past the route
-guard; [Reusing the default context](#reusing-the-default-context) covers what an
-inherited context leaves outside it.
+`navigate`), and `get_text`, `snapshot`, `screenshot` and the navigation and
+interaction tools re-check the resulting URL and bounce to `about:blank` so
+disallowed content never reaches the model. Service workers are blocked in a new
+browser context so their traffic cannot slip past the route guard; [Reusing the
+default context](#reusing-the-default-context) covers what an inherited context
+leaves outside it.
+The third layer is the browser itself, which asks the policy about the HTTP
+requests Chromium is about to load for documents loaded after attachment, in every
+launch mode, including redirects and requests from workers that the route guard
+does not see, and it removes the `Speculation-Rules` header from document
+responses.
+With `cdp_url`, an enforced policy also pauses requests from other windows of the
+attached browser while the session checks whose they are. Requests that aren't the
+session's are continued, and a request whose check fails is failed.
 
 ### Rules the two fields cannot express
 
@@ -620,8 +642,8 @@ browser = PlaywrightBrowser(policy=locked_down)
 ```
 
 For a decision the fields do not describe, subclass and override `refuse`. It is
-given the URL, the kind, Playwright's own `resource_type`, the method, and whether
-the request is the main frame's own document:
+given the URL, the kind, the `resource_type`, the method, and whether the request
+is the main frame's own document:
 
 ```python
 from pydantic_ai_harness.playwright import EgressPolicy, EgressRequest
@@ -639,6 +661,13 @@ that string as the reason, which the model can read through `network_requests`.
 An override that narrows what `refuse` allows should override `describe` too:
 `describe` is what the model is told about its reach, and it reads only the
 fields.
+
+Under an enforced policy, `refuse` can be asked about one request more than once:
+by the route guard with Playwright's `resource_type`, and by the browser-level
+layer with the browser's own type. A `refuse` with side effects therefore runs
+more than once. The browser-level layer does not distinguish `xhr` from `fetch`:
+it asks about either as `xhr` and then, if allowed, as `fetch`, so a rule that
+refuses one of the two there refuses both.
 
 The built-in policy does not look up a host its domain lists refuse, but an
 override of `refuse` may permit such a host, so a policy that overrides `refuse`

@@ -164,6 +164,12 @@ with extra steps; let it finish on the previous version before upgrading. Withou
 hook that raises `RetryModelRequest`, or an overflow, a step makes one attempt and compacts once, as
 before.
 
+Upgrading Pydantic AI to a version in which `run_stream()` hands a streamed call to a tool that
+requires approval or is external to a capability that resolves deferred tool calls, such as
+`HandleDeferredToolCalls`, adds that handler's tool call and model request steps to a run that ended
+on the call before, so tasks already in flight that call `run_stream()` with such a capability resume
+with a different step sequence: let them finish on the previous version before upgrading.
+
 ## Constraints
 
 - The agent needs a `name` (or pass `name=` to `AbsurdDurability`), and every function, MCP, or
