@@ -1295,23 +1295,29 @@ async def test_a_process_plugin_lets_go_of_the_session_that_loaded_it_once_that_
 
 
 async def test_a_process_plugin_host_goes_to_the_oldest_session_holding_it(tmp_path: Path) -> None:
-    """A session with plugins off takes the host only once no live session holds the plugin."""
+    """The oldest live session holding the plugin takes its host, else the oldest live one."""
     process = ProcessPlugins[None](store=SettingsStore(tmp_path / 'config.db'))
-    a, off, c = (Harness(tmp_path, process=process, name=name) for name in ('a', 'off', 'c'))
-    off.loader.enabled = False
+    a, off, c, d, off2 = (Harness(tmp_path, process=process, name=name) for name in ('a', 'off', 'c', 'd', 'off2'))
+    off.loader.enabled = off2.loader.enabled = False
     (a.store.plugins_dir / 'shared.py').write_text(SHARED)
-    for session in (a, off, c):
+    for session in (a, off, c, d, off2):
         await session.loader.load_all()
+    [in_a] = a.loader.entries()
+    assert in_a.loaded is not None
+    host = in_a.loaded.plugin.host
     await a.loader.close('exit')
-    await c.loader.fire(TurnEnd(text='hi', outcome='completed'))
-    assert (c.text, off.text) == ('turn in c for conversation-c\n', '')
-    closed = weakref.ref(off.loader), weakref.ref(c.loader)
+    await d.loader.fire(TurnEnd(text='hi', outcome='completed'))
+    assert (c.text, d.text, off.text) == ('turn in d for conversation-d\n', '', ''), 'older holder c, not d or off'
     await c.loader.close('exit')
+    await d.loader.close('exit')
+    host.console.print('fallback')
+    assert (off.text, off2.text) == ('fallback\n', ''), 'no holder left: the oldest live session'
+    closed = weakref.ref(c.loader), weakref.ref(d.loader), weakref.ref(off2.loader), weakref.ref(off.loader)
+    await off2.loader.close('eof')
     await off.loader.close('eof')
-    assert off.text == 'shared stopped eof\n'
-    del off, c, session
+    del a, off, c, d, off2, session, in_a, host
     gc.collect()
-    assert [ref() for ref in closed] == [None, None], 'process keeps no closed session'
+    assert [ref() for ref in closed] == [None] * 4, 'process keeps no closed session'
 
 
 async def test_live_sessions_tell_listeners_when_one_joins_or_leaves(tmp_path: Path) -> None:

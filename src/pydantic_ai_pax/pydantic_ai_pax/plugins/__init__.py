@@ -1140,7 +1140,7 @@ class PluginHost(Generic[DepsT]):
         wake: Callable[[], bool] | None = None,
         can_wake: Callable[[], bool] | None = None,
         interrupt: Callable[[], bool] = lambda: False,
-        commands: Commands | None = None,
+        commands: Commands | Callable[[], Commands | None] | None = None,
         sessions: SessionCatalog | None = None,
         setting: Callable[[str], JsonValue] | None = None,
         plugins: PluginCatalog | None = None,
@@ -1161,7 +1161,7 @@ class PluginHost(Generic[DepsT]):
         last until the plugin unloads. `submit_prompt` runs a prompt as the next turn, `send_input`
         and `interrupt` drive the prompt as the keyboard does, and `wake` / `can_wake` trigger and
         check automated idle wake-up turns with no user prompt; see the methods and properties of the
-        same names. `commands` is the shell's registry, which `complete` reads; `sessions` its saved
+        same names. `commands` is the shell's registry, or a function returning it each time, which `complete` reads; `sessions` its saved
         conversations; `setting` reads its settings, as the method of the same name does; `plugins`
         is what `/plugins` manages; `tasks` returns what `/tasks` shows, and `workspace` the session's
         directory, each read each time, as the properties of the same names are. `live` is given to a
@@ -1193,7 +1193,7 @@ class PluginHost(Generic[DepsT]):
         self._wake = wake
         self._can_wake = can_wake
         self._interrupt = interrupt
-        self._commands = commands
+        self._commands = commands if callable(commands) else lambda: commands
         self.sessions = sessions
         """The saved conversations `/resume` lists; `None` on a host without session persistence."""
         self._setting = setting
@@ -1377,7 +1377,7 @@ class PluginHost(Generic[DepsT]):
         editor, they are computed in a worker thread, since `@` paths read the disk, at most
         `COMPLETION_LIMIT` of them, and none when a completer fails. A host without a shell offers nothing.
         """
-        commands = self._commands
+        commands = self._commands()
         if commands is None:
             return []
 
@@ -1397,7 +1397,8 @@ class PluginHost(Generic[DepsT]):
         instead of opening it in the terminal. `None` for a command that declares none, an unknown or
         unavailable one, and on a host without a shell.
         """
-        command = None if self._commands is None else self._commands.get(name)
+        commands = self._commands()
+        command = None if commands is None else commands.get(name)
         return None if command is None or command.menu is None else command.menu()
 
     @property

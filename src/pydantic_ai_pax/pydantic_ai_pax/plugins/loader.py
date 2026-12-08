@@ -643,7 +643,7 @@ class SessionPlugins(Generic[DepsT]):
             wake=(lambda: here().wake()) if process and wake else wake,
             can_wake=(lambda: here().can_wake) if process and self._can_wake else self._can_wake,
             interrupt=(lambda: here().interrupt()) if process else self._interrupt,
-            commands=self._commands,
+            commands=(lambda: here_plugins()._commands) if process else self._commands,
             sessions=self._sessions,
             setting=(lambda key: here().setting(key)) if process and setting else setting,
             plugins=_HerePlugins(here_plugins) if process else self,
@@ -694,12 +694,11 @@ class SessionPlugins(Generic[DepsT]):
     def adopt(self, loaded: LoadedPlugin[DepsT]) -> None:
         """Take over a process-scoped plugin's host from the session it was bound to, which has closed.
 
-        Its routed callbacks, such as `full_screen`, already follow the session being handled.
+        Its routed callbacks, such as `full_screen` and the command registry, already follow the session being handled.
         """
         host, base = loaded.host, self._base
         host.console, host.conversation = base.console, base.conversation
         host.status, host.sessions = base.status, base.sessions
-        host._commands = base._commands  # pyright: ignore[reportPrivateUsage]
 
     def holds(self, name: str, loaded: LoadedPlugin[DepsT]) -> bool:
         """Whether this session has `loaded` as its plugin `name`."""
