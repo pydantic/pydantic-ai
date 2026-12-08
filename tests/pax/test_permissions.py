@@ -680,6 +680,25 @@ async def test_a_steer_during_the_review_sends_the_command_to_the_user(
     assert await permissions.review(ctx, call) is cleared
 
 
+async def test_plan_mode_turned_on_during_the_review_sends_the_command_to_the_user() -> None:
+    planning = [False]
+
+    def clear_while_plan_mode_turns_on(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        planning[0] = True
+        return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, {'response': 'no'})])
+
+    call = ToolCallPart('run_command', {'command': 'ls'}, tool_call_id='x')
+    [permissions, _, _] = session_permissions(lambda: 'auto', plan_mode=lambda: planning[0])
+    ctx = RunContext[None](
+        deps=None,
+        model=FunctionModel(clear_while_plan_mode_turns_on),
+        usage=RunUsage(),
+        messages=[ModelResponse(parts=[call])],
+    )
+    assert permissions.review is not None
+    assert not await permissions.review(ctx, call)
+
+
 async def test_a_cells_command_is_reviewed_by_its_own_cell_even_when_ids_collide(tmp_path: Path) -> None:
     """A cell whose id is another cell's call id isn't taken for that call: the call's cell is its longest id prefix."""
     (tmp_path / 'doomed').mkdir()

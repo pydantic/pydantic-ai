@@ -101,30 +101,32 @@ def session_permissions(
     conversation_id: Callable[[], str | None] = lambda: None,
     typed_prompt: Callable[[], str | Sequence[UserContent] | None] = lambda: None,
     record_usage: Callable[[str | None, Sequence[ModelMessage]], Awaitable[None]] | None = None,
+    plan_mode: Callable[[], bool] = lambda: False,
 ) -> 'tuple[Permissions[AgentDepsT], DenyUnanswered[AgentDepsT], KeepDelegatesChecked[AgentDepsT]]':
     """What a session binds: `Permissions` reviewing with `review_call`, and its two backstops.
 
     `Permissions` reads `mode` on each call. The reviewer sees `typed_prompt`, what the user typed for the turn, in
     the session's own conversation `conversation_id` only: a delegate's or fork's run gets no user prompt, as its
     prompt isn't what the user typed for it. A user's own `/monty` cell runs its commands unreviewed. Each review's
-    messages go to `record_usage` with the run's conversation id. The runtime keeps these for the session, so
+    messages go to `record_usage` with the run's conversation id. A verdict doesn't count once `plan_mode` turned on
+    or the user steered during its review. The runtime keeps these for the session, so
     approvals remembered for its conversations end with it. It binds the `DenyUnanswered` backstop only to runs no
     one can be asked in: see `unattended_only`.
     """
-    cells: dict[tuple[str, str, str | None], bool] = {}
+    cells: dict[tuple[str, str, str, str | None], bool] = {}
 
     async def review(ctx: RunContext[AgentDepsT], call: ToolCallPart) -> bool:
         if is_monty_cell(ctx):
             return True
         own = conversation_id()
         mine = own is not None and ctx.conversation_id == own
-        typed = typed_prompt()
+        typed, planning = typed_prompt(), plan_mode()
         with capture_run_messages() as reviewed:
             cleared = await review_call(ctx, call, typed if mine else None, cells=cells)
         if reviewed and record_usage is not None:
             await record_usage(ctx.conversation_id, reviewed)
         # A steer during the review may withdraw what the user asked for in this conversation.
-        return cleared and (not mine or typed_prompt() is typed)
+        return cleared and (not mine or typed_prompt() is typed) and plan_mode() == planning
 
     permissions = Permissions[AgentDepsT](lambda ctx: mode(), review=review)
     return (
@@ -139,7 +141,7 @@ async def review_call(
     call: ToolCallPart,
     prompt: str | Sequence[UserContent] | None = None,
     *,
-    cells: dict[tuple[str, str, str | None], bool] | None = None,
+    cells: dict[tuple[str, str, str, str | None], bool] | None = None,
 ) -> bool:
     """Whether a command `auto` leaves undecided runs: the run's model clears it, through harness `ApprovalReviewer`.
 
@@ -149,7 +151,7 @@ async def review_call(
     a cell, one with no model call to review, or one whose prompt has attachments the reviewer can't read goes to
     the user. Without a request-response model, `auto` stays rule-based and the command runs.
 
-    The latest cell's verdict is kept in `cells`, by the cell and the prompt, so its other commands reuse it.
+    The latest cell's verdict is kept in `cells`, by run, cell and prompt, so its other commands reuse it.
     """
     if not is_request_response_model(ctx.model):
         return True
@@ -162,7 +164,7 @@ async def review_call(
         prompt = '\n\n'.join(texts)
     if made is None or _denied_before(ctx, call):
         return False
-    key = (made.tool_call_id, made.args_as_json_str(), prompt)
+    key = (ctx.run_id or '', made.tool_call_id, made.args_as_json_str(), prompt)
     if made is not call and cells is not None and key in cells:
         return cells[key]
     reviewer = ApprovalReviewer[AgentDepsT](

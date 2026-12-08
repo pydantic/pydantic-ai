@@ -1176,6 +1176,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             record_usage=lambda conversation_id, messages: self.session.record_usage(
                 'permissions_review', messages, conversation_id=conversation_id
             ),
+            plan_mode=lambda: self.plan_mode.active,
         )
 
     def _existing_capabilities(self) -> tuple[AgentCapability[DepsT], ...]:
