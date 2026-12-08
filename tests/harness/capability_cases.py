@@ -63,6 +63,7 @@ from pydantic_ai_harness import (
     DynamicOutput,
     FallbackCompaction,
     FileSystem,
+    FirecrawlSearch,
     Goal,
     Grain,
     InContextCompaction,
@@ -156,6 +157,7 @@ from ..function_model_prefix import COMPACTION_REWRITES_HISTORY
 from ._counting_clients import (
     ExaAgentRuns,
     ExaClient,
+    FirecrawlClient,
     KeenableClient,
     YouClient,
     counting_aws_cli,
@@ -997,6 +999,9 @@ CASES: dict[str, CapabilityCase] = {
     '_ForwardingWorkerLink': CapabilityCase(
         Anonymous('`SubAgentWorker` attaches one to each task run that forwards its events')
     ),
+    '_CompleteSummary': CapabilityCase(
+        Anonymous('`SummarizingCompaction` adds one to each summary run; a second rejects the same truncated summary')
+    ),
     'ClearToolResults': CapabilityCase(
         Anonymous('several form an escalation ladder, like `TieredCompaction` tiers'),
         build=lambda _: ClearToolResults(max_messages=6, keep_pairs=1),
@@ -1673,6 +1678,21 @@ CASES: dict[str, CapabilityCase] = {
                 dbos=('capability__you_search.web_search', 'capability__you_search.get_page'),
                 temporal=('toolset__you_search__call_tool',) * 2,
                 requests=('you.search', 'you.contents'),
+            ),
+        ),
+    ),
+    'FirecrawlSearch': CapabilityCase(
+        Narrows(
+            'one Firecrawl search configuration per id, and its domain lists are an access boundary',
+            lambda cls: (cls(include_domains=['a.dev']), cls(include_domains=['b.dev'])),
+        ),
+        calls=Calls(
+            (('web_search', {'query': 'q'}), ('get_page', {'url': 'https://a.dev'})),
+            lambda _: FirecrawlSearch(client=FirecrawlClient()),
+            durable_steps=DurableSteps(
+                dbos=('capability__firecrawl_search.web_search', 'capability__firecrawl_search.get_page'),
+                temporal=('toolset__firecrawl_search__call_tool',) * 2,
+                requests=('firecrawl.search', 'firecrawl.scrape'),
             ),
         ),
     ),

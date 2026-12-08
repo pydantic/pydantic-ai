@@ -64,6 +64,7 @@ from pydantic_ai_harness.step_persistence.conversations import (
     ensure_inactive,
 )
 from pydantic_ai_harness.sub_agents import DelegationReports, DelegationTasks
+from pydantic_ai_harness.wrap_up_at_limits import WrapUpAtLimits
 from pydantic_ai_pax.models.context_window import ContextWindowModel
 from pydantic_ai_pax.plugins import ConversationChanged, ConversationDeleted, ConversationDeletedReason
 from pydantic_ai_pax.runtime.auxiliary_usage import (
@@ -174,6 +175,29 @@ def supports_local_workspace() -> bool:
 def local_workspace_provider() -> str:
     """The `WorkspaceRef.provider` of the folder workspace Pax gives runs on this platform."""
     return 'local' if supports_local_workspace() else 'windows'
+
+
+@dataclass
+class _FallbackWrapUp(WrapUpAtLimits[DepsT]):
+    """Pax's run-level `WrapUpAtLimits`: stands aside when another capability owns its `id`."""
+
+    # No `id`, so core never lets this replace an agent-level or late-bound capability under `wrap_up_at_limits`.
+    id: str | None = field(default=None, kw_only=True)
+
+    async def before_model_request(
+        self, ctx: RunContext[DepsT], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        if 'wrap_up_at_limits' in ctx.active_capability_ids:
+            return request_context
+        return await super().before_model_request(ctx, request_context)
+
+
+def _would_flatten_group(capabilities: Sequence[AgentCapability[DepsT]]) -> bool:
+    """Whether appending another run-level capability would make core flatten a sole `CombinedCapability` subclass (#16708)."""
+    if len(capabilities) != 1 or not isinstance(capabilities[0], AbstractCapability):
+        return False
+    sole = cast('AbstractCapability[DepsT]', capabilities[0])
+    return isinstance(sole, CombinedCapability) and type(sole) is not CombinedCapability and not sole.defer_loading
 
 
 def _supplies_workspace(
@@ -1473,7 +1497,10 @@ class Session(Generic[DepsT, OutputT]):
     ) -> tuple[str | None, list[AgentCapability[DepsT]], Literal['new'] | None]:
         """`_bind` for a prompt, plus its task reports and Pax's `LocalWorkspace`, and the run's `workspace`.
 
-        The `workspace` is `'new'` when `previous` last worked in another local directory.
+        The `workspace` is `'new'` when `previous` last worked in another local directory. With `usage_limits`
+        (`run.request_limit`), the last request the limits allow answers instead of raising — except when the
+        sole run-level capability is a non-deferred `CombinedCapability` subclass, where appending the fallback
+        would make core flatten its overrides (#16708).
         """
         run_model, capabilities = self._bind(models)
         if self.delegations is not None:
@@ -1488,6 +1515,8 @@ class Session(Generic[DepsT, OutputT]):
         if self._add_local_workspace(capabilities) and _stale_local_workspace(previous, self.workspace):
             # A conversation resumed from another directory: work in this session's.
             workspace = 'new'
+        if self.usage_limits is not None and not _would_flatten_group(capabilities):
+            capabilities.append(_FallbackWrapUp[DepsT]())
         return run_model, capabilities, workspace
 
     async def prompt(self, text: str | None, *, images: Sequence[BinaryContent] = ()) -> AgentRunResult[OutputT]:
