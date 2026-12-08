@@ -7,14 +7,8 @@ from pathlib import Path
 import pytest
 
 from pydantic_ai import Agent
-from pydantic_ai.capabilities import (
-    AbstractCapability,
-    CapabilityOrdering,
-    CombinedCapability,
-    LocalWorkspace,
-    WrapperCapability,
-)
-from pydantic_ai.exceptions import ModelRetry, UsageLimitExceeded
+from pydantic_ai.capabilities import AbstractCapability, CombinedCapability, LocalWorkspace, WrapperCapability
+from pydantic_ai.exceptions import UsageLimitExceeded
 from pydantic_ai.messages import (
     ModelMessage,
     ModelRequest,
@@ -194,8 +188,8 @@ async def test_session_keeps_configured_wrap_up_at_limits() -> None:
     ]
 
 
-async def test_session_wrap_up_keeps_group_plugin_workspace_override(tmp_path: Path) -> None:
-    """Appending `WrapUpAtLimits` must not flatten a `CombinedCapability` plugin that overrides `get_workspace`."""
+async def test_session_skips_wrap_up_to_keep_sole_group_plugin_workspace_override(tmp_path: Path) -> None:
+    """A sole `CombinedCapability` plugin keeps its `get_workspace` override, and the turn gets no wrap-up (#16708)."""
     sandbox = tmp_path / 'sandbox'
     sandbox.mkdir()
     host_dir = tmp_path / 'host'
@@ -229,29 +223,28 @@ async def test_session_wrap_up_keeps_group_plugin_workspace_override(tmp_path: P
     assert working_dirs == [str(sandbox.resolve())]
 
 
-async def test_session_allows_group_plugin_with_outermost_and_innermost_children() -> None:
-    """A `CombinedCapability` subclass with `outermost` and `innermost` children does not raise on composition."""
-
-    class Outermost(AbstractCapability[None]):
-        def get_ordering(self) -> CapabilityOrdering:
-            return CapabilityOrdering(position='outermost')
-
-    class Innermost(AbstractCapability[None]):
-        def get_ordering(self) -> CapabilityOrdering:
-            return CapabilityOrdering(position='innermost')
-
-    class MixedGroup(CombinedCapability[None]):
-        pass
-
+async def test_session_wrap_up_runs_when_deferred_wrap_up_is_not_loaded() -> None:
+    """An unloaded deferred `WrapUpAtLimits` plugin does not suppress Pax's fallback wrap-up."""
     sent: list[Sent] = []
     session = Session(
-        _busy_agent(sent, calls=0),
+        _busy_agent(sent),
         deps=None,
-        plugins=[MixedGroup([Outermost(), Innermost()])],
+        plugins=[
+            WrapUpAtLimits[None](
+                prompt='Deferred wrap up.',
+                defer_loading=True,
+                description='Optional custom wrap-up.',
+            )
+        ],
         usage_limits=UsageLimits(request_limit=2),
     )
     result = await session.prompt('look around')
     assert result.output == 'what I found so far'
+    assert wrapped_up_by(result.new_messages()) == 'request_limit'
+    assert [(request.notes, request.tool_choice) for request in sent] == [
+        ([], None),
+        ([DEFAULT_WRAP_UP_PROMPT], 'none'),
+    ]
 
 
 async def test_session_wrap_up_keeps_factory_wrapped_wrap_up_guard() -> None:
@@ -320,45 +313,3 @@ async def test_fallback_wrap_up_runs_after_compaction_without_coder() -> None:
     assert summarized
     assert result.output == 'wrapped up after compaction'
     assert wrapped_up_by(result.new_messages()) == 'request_limit'
-
-
-async def test_unflattened_group_does_not_replace_agent_guard_with_same_id() -> None:
-    """Wrapping a non-deferred `CombinedCapability` plugin must not register its `id` and replace an agent guard."""
-    guarded: list[str] = []
-
-    class MyGroup(CombinedCapability[None]):
-        pass
-
-    class AgentGuard(WrapperCapability[None]):
-        async def before_tool_execute(
-            self,
-            ctx: RunContext[None],
-            *,
-            call: ToolCallPart,
-            tool_def: ToolDefinition,
-            args: dict[str, object],
-        ) -> dict[str, object]:
-            guarded.append(call.tool_name)
-            raise ModelRetry('denied by agent guard')
-
-    sent: list[Sent] = []
-    agent = Agent(
-        _busy_model(sent, 'look'),
-        deps_type=type(None),
-        capabilities=[AgentGuard(MyGroup([AbstractCapability[None]()], id='shared_group'))],
-    )
-
-    @agent.tool_plain
-    def look(path: str) -> str:
-        return f'more to look at in {path}'
-
-    session = Session(
-        agent,
-        deps=None,
-        plugins=[MyGroup([AbstractCapability[None]()], id='shared_group')],
-        usage_limits=UsageLimits(request_limit=2),
-    )
-    result = await session.prompt('look around')
-    assert result.output == 'what I found so far'
-    assert wrapped_up_by(result.new_messages()) == 'request_limit'
-    assert guarded == ['look']

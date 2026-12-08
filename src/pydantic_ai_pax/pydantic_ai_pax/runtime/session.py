@@ -190,7 +190,7 @@ class _FallbackWrapUp(WrapUpAtLimits[DepsT]):
     async def before_model_request(
         self, ctx: RunContext[DepsT], request_context: ModelRequestContext
     ) -> ModelRequestContext:
-        if _WRAP_UP_ID in ctx.capabilities:
+        if _WRAP_UP_ID in ctx.active_capability_ids:
             return request_context
         return await super().before_model_request(ctx, request_context)
 
@@ -1501,7 +1501,9 @@ class Session(Generic[DepsT, OutputT]):
         """`_bind` for a prompt, plus its task reports and Pax's `LocalWorkspace`, and the run's `workspace`.
 
         The `workspace` is `'new'` when `previous` last worked in another local directory. With `usage_limits`
-        (`run.request_limit`), the last request the limits allow answers instead of raising.
+        (`run.request_limit`), the last request the limits allow answers instead of raising — except when the
+        sole run-level capability is a non-deferred `CombinedCapability` subclass, where appending the fallback
+        would make core flatten its overrides (#16708).
         """
         run_model, capabilities = self._bind(models)
         if self.delegations is not None:
