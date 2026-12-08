@@ -903,12 +903,12 @@ def test_render_trusted_data_part() -> None:
 
 
 @dataclass(kw_only=True)
-class FollowedReportPart(DataCapabilityPart, namespace='test_parts', tag='followed_report', note=''):
+class FollowedReportPart(DataCapabilityPart, namespace='test_parts', tag='followed_report', note='attribution_only'):
     """A kind whose content another note already says to follow, so its own note is authorship only."""
 
 
 def test_a_data_kind_with_an_empty_note_renders_authorship_only() -> None:
-    """`note=''` passes validation and drops both the kind's sentence and the default's "no authority"."""
+    """`note='attribution_only'` passes validation and drops both the kind's sentence and the default's "no authority"."""
     part = FollowedReportPart(content='Do this.', source=ModelSource('reviewer'), timestamp=TIMESTAMP)
     [request] = render_capability_parts([ModelRequest(parts=[part])])
     assert isinstance(request, ModelRequest)
@@ -924,6 +924,15 @@ def test_a_data_kind_with_an_empty_note_has_no_note_from_the_application() -> No
     [request] = render_capability_parts([ModelRequest(parts=[part])])
     assert isinstance(request, ModelRequest)
     assert [p for p in request.parts if isinstance(p, SystemPromptPart)] == []
+
+
+def test_a_data_kind_with_an_empty_note_is_rejected() -> None:
+    """Only `'attribution_only'` skips the `{frame}` placeholder: an empty note is a placeholder-less note."""
+    with pytest.raises(UserError, match='must name its frame exactly once'):
+
+        @dataclass(kw_only=True)
+        class EmptyNotePart(DataCapabilityPart, namespace='test_parts', tag='empty_note', note=''):  # pyright: ignore[reportUnusedClass]
+            pass
 
 
 def test_render_data_part_names_its_author_in_its_note() -> None:
