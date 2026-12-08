@@ -658,5 +658,30 @@ async def test_a_nested_run_on_the_suite_model_is_answered_and_counted(tmp_path:
     assert await _breaks(engine, {}, {}, {}, directory=tmp_path, script=script, overrides=pinned) == []
     engine = _Engine([run, run], executes=True, reruns=True)
     assert await _breaks(engine, {}, {}, {}, directory=tmp_path, script=script, overrides=pinned) == [
-        "recovery made a request again: {'model.unprompted_request': 1} became {'model.unprompted_request': 2}"
+        "recovery made a request again: {'model.unprompted_request': 1} became "
+        "{'model.unprompted_request': 1, 'model.unprompted_request.2': 1}"
     ]
+
+
+async def test_each_nested_request_on_the_suite_model_is_counted_under_its_own_key(tmp_path: Path) -> None:
+    """A second nested request is numbered, so a case pins how many its calls make, and a repeated one adds a key.
+
+    The two nested requests are identical, as `BrowserUse`'s browser agent's are, so only their order tells them
+    apart. It runs a stand-in engine, with no provider exchange to record, so it isn't a VCR test.
+    """
+
+    async def ask(ctx: RunContext[None]) -> None:
+        assert isinstance(ctx.model, FunctionModel)
+        for _ in range(2):
+            assert (await Agent(ctx.model).run('nested')).output == ANSWER
+
+    nested = {'model.unprompted_request': 1, 'model.unprompted_request.2': 1}
+
+    def expected_requests(self: DurableEngineSuite, name: str) -> dict[str, int]:
+        return nested
+
+    run = EngineRun('', ANSWER)
+    engine = _Engine([run, run], executes=True)
+    script = _Works(act=ask)
+    pinned = {'expected_requests': expected_requests}
+    assert await _breaks(engine, {}, {}, {}, directory=tmp_path, script=script, overrides=pinned) == []

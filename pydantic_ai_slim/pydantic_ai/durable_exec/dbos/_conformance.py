@@ -16,6 +16,12 @@ RECOVERY = Recovery()
 """DBOS recovers a workflow by replaying its recorded steps."""
 
 SUPPORT: Mapping[str, Support] = {
+    'BrowserUse': Support(
+        'broken',
+        "its browser agent's model requests don't run in DBOS steps, so recovery sends them again",
+        match='recovery made a request again',
+        issue=14885,
+    ),
     'IPythonCodeMode': Support(
         'refused',
         "it refuses durable execution, as an engine can't replay a kernel's state",

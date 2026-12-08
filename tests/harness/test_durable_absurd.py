@@ -127,7 +127,7 @@ class AbsurdEngine:
         _BEGUN[ctx.task_id] = {}
         try:
             output: str | BaseException = (await run.agent.run(run.prompt)).output
-        except Exception as error:
+        except Exception as error:  # pragma: lax no cover - no case raises mid-run under this engine since `PydanticAIDocs` is supported (#15623)
             output = error
         _FAILED[ctx.task_id] = list(_BEGUN.pop(ctx.task_id).values())
         run.outputs.append(output)
