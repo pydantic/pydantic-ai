@@ -211,7 +211,7 @@ async def test_a_plugin_id_with_a_colon_forms_a_valid_group_id(tmp_path: Path) -
     await session.prompt('Again')
     assert len(set(model.instructions)) == 1
     assert model.appended(1)[1:] == [
-        '<system><pyai:context id="capability:plugin_acme.greeter">\nGreet.\n</pyai:context></system>'
+        '<system><pyai:context id="capability:plugin_acme%3Agreeter">\nGreet.\n</pyai:context></system>'
     ]
     await session.loader.close('exit')
 

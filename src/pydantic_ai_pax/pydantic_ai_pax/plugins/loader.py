@@ -169,7 +169,7 @@ class PluginEntry(DeclaredPlugin, Generic[DepsT]):
 
 def group_id(name: str) -> str:
     """The id of the deferred capability group a plugin loaded mid-conversation is bound as; ids can't hold `:`."""
-    return f'plugin_{name.replace(":", ".")}'
+    return f'plugin_{name.replace("%", "%25").replace(":", "%3A")}'
 
 
 @dataclass
@@ -607,7 +607,6 @@ class SessionPlugins(Generic[DepsT]):
         A declaration whose own module is not installed, such as a built-in saved by another Pax
         version, is skipped quietly: `/plugins list` still shows the failure. Loading it explicitly
         with `/plugins enable`, `add`, or `reload` still raises.
-
         """
         with self.starting():
             await self._load_all(fresh=fresh)
