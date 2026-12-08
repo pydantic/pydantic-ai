@@ -358,6 +358,14 @@ The handler runs in a durable unit that a history recorded before the event exis
 with a patch primitive (Temporal, DBOS) dispatch the event only where it is set. The event is yielded either way.
 """
 
+RUN_STREAM_DEFERRED_HANDLERS_PATCH = 'pydantic_ai:run_stream_deferred_handlers'
+"""Patch ID marking durable histories in which `run_stream()` gives a deferred tool call it streamed to the handlers.
+
+A history recorded before ended the run on the call there, so its next recorded unit is the caller's, not the
+handler's, tool call's or next model request's. Engines with a patch primitive (Temporal, DBOS) take the new path
+only where it is set.
+"""
+
 _CONVERSATION_ID_NAMESPACE = uuid.UUID('b4a5470b-7dc5-4744-b6d4-27f7c81a3775')
 """Namespace for the UUID5 a durable run derives its default `conversation_id` from."""
 
@@ -2198,11 +2206,13 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
             backend, model_id=model_id, model_name=model_name
         )
 
+        # A request's unit is given the history without what its model drops before a compaction part anyway, so the
+        # recorded input doesn't keep growing with it (see `Model._durable_unit_messages`).
         async def request_segment(request: ModelRequestContext) -> ModelResponse:
             return await operations.request(
                 ModelRequestParams(
                     model_id,
-                    messages=request.messages,
+                    messages=request.model._durable_unit_messages(request.messages, request.model_settings),  # pyright: ignore[reportPrivateUsage]
                     model_settings=request.model_settings,
                     model_request_parameters=request.model_request_parameters,
                     run_context=ctx,
@@ -2214,7 +2224,7 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
             return await operations.request_stream(
                 ModelRequestParams(
                     model_id,
-                    messages=request.messages,
+                    messages=request.model._durable_unit_messages(request.messages, request.model_settings),  # pyright: ignore[reportPrivateUsage]
                     model_settings=request.model_settings,
                     model_request_parameters=request.model_request_parameters,
                     run_context=ctx,
