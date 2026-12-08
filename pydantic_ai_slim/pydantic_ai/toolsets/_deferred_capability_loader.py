@@ -204,7 +204,13 @@ class DeferredCapabilityLoaderToolset(WrapperToolset[AgentDepsT]):
                 rollback_errors = await roll_back_activation(ctx, since=activated_before)
                 for toolset in owned:
                     await toolset.deactivate()
-            if not isinstance(error, Exception):
+            # A cancellation, or the error a durable engine suspends the container with (an `on_activate` that
+            # waits durably on Absurd or pgtask), passes through unchanged: turning it into a failed load would
+            # let the task run on past a wait it never recorded.
+            spec = durable_container_spec(list(ctx.capabilities.values()))
+            if not isinstance(error, Exception) or (
+                spec is not None and isinstance(error, spec.control_flow_error_types)
+            ):
                 raise
             if rollback_errors:
                 error = ExceptionGroup(
