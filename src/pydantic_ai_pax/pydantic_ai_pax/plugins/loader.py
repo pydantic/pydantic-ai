@@ -303,6 +303,7 @@ class SessionPlugins(Generic[DepsT]):
             inputs=inputs,
             forks=forks,
             idle=idle,
+            consoles=lambda: (session.live_session.host.console for session in self._process.sessions),
         )
         """This session as `host.live` lists it to process-scoped plugins; it joins the process as it loads."""
 
@@ -609,7 +610,7 @@ class SessionPlugins(Generic[DepsT]):
             name=entry.name,
             console=self._console,
             settings=declaration.settings,
-            full_screen=self._full_screen,
+            full_screen=(lambda: here().full_screen()) if process else self._full_screen,
             conversation=self._conversation,
             settings_database=self._process.store.path,
             session_id=(lambda: here().session_id) if process else self._session_id,

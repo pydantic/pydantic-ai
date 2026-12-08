@@ -172,6 +172,7 @@ class LiveRuntime:
         inputs: Callable[[], PromptInputs | None] = lambda: None,
         forks: Callable[[], tuple[ForkInfo, ...]] = tuple,
         idle: Callable[[], bool] | None = None,
+        consoles: Callable[[], Iterable[Console]] = tuple,
     ) -> None:
         """`host` carries the session's context; `running` says whether a turn runs in it, and `forks` lists its forks.
 
@@ -187,15 +188,25 @@ class LiveRuntime:
         self._inputs = inputs
         self._forks = forks
         self._idle = idle
+        self._consoles = consoles
         self._changed = changed
         self._watchers = 0
         self._listeners: list[Callable[[], None]] = []
         self._user_waits = UserWaits(changed=self.changed)
 
+    def is_session_console(self, console: Console) -> bool:
+        """Whether `console` belongs to any live session in this process."""
+        return any(existing is console for existing in self._consoles())
+
     @property
     def id(self) -> str:
         """Stable while the session is live."""
         return self._id
+
+    @property
+    def host(self) -> PluginHost[None]:
+        """The session's own host, carrying its console and screen."""
+        return self._host
 
     @property
     def session_id(self) -> str | None:

@@ -294,6 +294,8 @@ class MontyRunState:
     """False once a turn found that the server stores no sessions; the run's turns then stay in the workflow."""
     suspensions: int = 0
     """The pauses the session's turns made, which count toward its `max_suspensions` (see `TurnFeed`)."""
+    file_digests: set[str] = field(default_factory=set[str])
+    """The digests of the typed file items tool results handed the session, which Code Mode rebuilds from a result."""
     _pool_stack: AsyncExitStack = field(default_factory=AsyncExitStack, repr=False)
     _session_stack: AsyncExitStack = field(default_factory=AsyncExitStack, repr=False)
 
@@ -349,6 +351,7 @@ class MontyRunState:
         self.stored_state = None
         self.suspensions = 0
         self.has_executed_feed = False
+        self.file_digests = set()
         await _release_monty(stack)
 
     async def aclose(self) -> None:
