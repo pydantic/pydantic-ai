@@ -37,6 +37,7 @@ _SESSION_RUN_PREFIX = 'session:'
 _ConvCacheKey = tuple[int, datetime, str, str | None]
 _StepCacheEntry = tuple[_ConvCacheKey | None, list[ModelMessage]]
 _SavedCacheEntry = tuple[_ConvCacheKey, list[ModelMessage]]
+_StepRunSpec = tuple[bool, _ConvCacheKey | None]
 
 REPO_RECALL_INSTRUCTIONS = (
     'A `search_conversation_history` tool searches earlier turns of this conversation '
@@ -130,7 +131,7 @@ def _step_cache_spec(
     entry: ConversationSummary | None,
     current_id: str,
     latest_current_run_id: str | None,
-) -> tuple[bool, _ConvCacheKey | None]:
+) -> _StepRunSpec:
     """Return `(cacheable, key)` for one step run.
 
     Finished earlier runs of the current conversation are immutable once a newer run starts (`key=None`).
@@ -174,16 +175,16 @@ class RepoHistorySource:
         self._active_model = active_model
         self._cross_model = cross_model
         self._session_runs: dict[str, list[ModelMessage]] = {}
-        self._step_runs: dict[str, tuple[bool, _ConvCacheKey | None]] = {}
+        self._step_runs: dict[str, _StepRunSpec] = {}
         self._step_cache: dict[str, _StepCacheEntry] = {}
         self._saved_cache: dict[str, _SavedCacheEntry] = {}
 
-    async def _step_messages(self, run_id: str, cacheable: bool, key: _ConvCacheKey | None) -> list[ModelMessage]:
+    async def _step_messages(self, run_id: str, *, cacheable: bool, key: _ConvCacheKey | None) -> list[ModelMessage]:
         assert self._snapshot_source is not None
-        cached = self._step_cache.pop(run_id, None)
+        cached = self._step_cache.get(run_id)
         if cacheable and cached is not None and cached[0] == key:
-            self._step_cache[run_id] = cached
             return cached[1]
+        self._step_cache.pop(run_id, None)
         messages = await self._snapshot_source.run_history(run_id=run_id)
         cached_count = sum(len(entry[1]) for entry in self._step_cache.values())
         if cacheable and cached_count + len(messages) <= _STEP_CACHE_MAX_MESSAGES:
@@ -196,10 +197,9 @@ class RepoHistorySource:
         allowed_conversations: set[str],
         entries_by_id: dict[str, ConversationSummary],
         current_id: str,
-    ) -> tuple[list[RunRecord], dict[str, datetime]]:
-        self._step_runs = {}
+    ) -> tuple[list[RunRecord], dict[str, _StepRunSpec], dict[str, datetime]]:
         if self._snapshot_source is None:
-            return [], {}
+            return [], {}, {}
         scoped = [
             run
             for run in await self._snapshot_source.list_runs()
@@ -210,19 +210,20 @@ class RepoHistorySource:
             (run.run_id for run in reversed(scoped) if run.conversation_id == current_id),
             None,
         )
+        specs: dict[str, _StepRunSpec] = {}
         latest_step_time: dict[str, datetime] = {}
         for run in scoped:
             assert run.conversation_id is not None
-            self._step_runs[run.run_id] = _step_cache_spec(
+            specs[run.run_id] = _step_cache_spec(
                 run,
                 entry=entries_by_id.get(run.conversation_id),
                 current_id=current_id,
                 latest_current_run_id=latest_current_run_id,
             )
             latest_step_time[run.conversation_id] = _utc(run.started_at)
-        for stale in self._step_cache.keys() - {run_id for run_id, spec in self._step_runs.items() if spec[0]}:
+        for stale in self._step_cache.keys() - {run_id for run_id, spec in specs.items() if spec[0]}:
             del self._step_cache[stale]
-        return scoped, latest_step_time
+        return scoped, specs, latest_step_time
 
     async def _saved_messages(
         self,
@@ -294,7 +295,7 @@ class RepoHistorySource:
         entries_by_id = {entry.id: entry for entry in selected}
         allowed_conversations = set(entries_by_id) | {current_id}
 
-        step_records, latest_step_time = await self._load_step_runs(
+        step_records, step_runs, latest_step_time = await self._load_step_runs(
             allowed_conversations=allowed_conversations,
             entries_by_id=entries_by_id,
             current_id=current_id,
@@ -305,7 +306,7 @@ class RepoHistorySource:
             latest_step_time=latest_step_time,
         )
 
-        self._session_runs = session_runs
+        self._step_runs, self._session_runs = step_runs, session_runs
         runs = [*step_records, *saved_records]
         runs.sort(key=lambda run: _utc(run.started_at))
         return runs
@@ -315,7 +316,8 @@ class RepoHistorySource:
         if (messages := self._session_runs.get(run_id)) is None:
             if (spec := self._step_runs.get(run_id)) is None:
                 return []
-            messages = await self._step_messages(run_id, *spec)
+            cacheable, key = spec
+            messages = await self._step_messages(run_id, cacheable=cacheable, key=key)
         return list(messages)
 
 

@@ -7,8 +7,9 @@ from collections.abc import Sequence
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
 
+import anyio
 import pytest
 from rich.console import Console
 
@@ -818,7 +819,7 @@ async def test_step_cache_stays_bounded_across_uncompacted_turns_and_new_convers
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Cumulative per-run histories don't pile up in the source across searches and `/new`."""
-    monkeypatch.setattr(coder_recall, '_STEP_CACHE_MAX_MESSAGES', 50, raising=False)
+    monkeypatch.setattr(coder_recall, '_STEP_CACHE_MAX_MESSAGES', 50)
     store = SqliteSessionStore(database=tmp_path / 'sessions.db')
     steps = step_store(store)
     repo = _init_repo(tmp_path / 'repo')
@@ -844,6 +845,23 @@ async def test_step_cache_stays_bounded_across_uncompacted_turns_and_new_convers
         assert sum(map(len, loaded)) > 900
         assert 'turn-0' in str(loaded[0]) and 'turn-29' in str(loaded[-2])
         assert _retained_messages(source) <= 50 + len(history)
+
+    # A search listing runs concurrently doesn't hide step runs from one already reading them.
+    listed = await source.list_runs()
+    listing, release = anyio.Event(), anyio.Event()
+    original_list_runs = steps.list_runs
+
+    async def gated_list_runs(**kwargs: Any) -> list[RunRecord]:
+        listing.set()
+        await release.wait()
+        return await original_list_runs(**kwargs)
+
+    monkeypatch.setattr(steps, 'list_runs', gated_list_runs)
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(source.list_runs)
+        await listing.wait()
+        assert 'turn-0' in str(await source.run_history(run_id=listed[0].run_id))
+        release.set()
 
     current = 'conv-new'
     await store.save(summary=ConversationSummary(id=current, workspace=str(repo)), messages=_exchange('fresh', 'ok'))
