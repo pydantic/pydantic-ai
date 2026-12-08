@@ -1135,7 +1135,7 @@ class TestBuildSchemaTypes:
         def decorated_init(self: Any, *args: Any, **kwargs: Any) -> None:
             generated_init(self, *args, **kwargs)
 
-        keyed.__init__ = decorated_init  # pyright: ignore[reportAttributeAccessIssue]
+        keyed.__init__ = decorated_init
 
         with warnings.catch_warnings():
             warnings.simplefilter('error')

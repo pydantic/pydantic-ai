@@ -2014,6 +2014,12 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         return PrefixTools(wrapped=self, prefix=prefix)
 
 
+# The annotations here are strings (`from __future__ import annotations`), so a subclass's generated `__init__`
+# resolves `defer_loading`'s hint in the subclass's module, which needn't import `Literal`. A type object resolves
+# anywhere, so the agent spec schema still describes the subclass's parameters, as it did when this was `bool`.
+AbstractCapability.__dataclass_fields__['defer_loading'].type = bool | Literal['requires_approval']
+
+
 def leaf_capabilities(capability: AbstractCapability[AgentDepsT]) -> list[AbstractCapability[AgentDepsT]]:
     """Collect the leaf capabilities in a capability tree, in application order."""
     leaves: list[AbstractCapability[AgentDepsT]] = []
