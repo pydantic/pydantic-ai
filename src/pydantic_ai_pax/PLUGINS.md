@@ -4849,7 +4849,7 @@ While the active model starts with `openai-codex:`, `/fast` toggles between
 standard and the model's default speed: ultrafast where it is offered, fast
 elsewhere. `/fast on` selects fast, `/fast off` standard, and
 `/fast ultrafast` ultrafast. It saves the active model's speed for subsequent
-prompts and sessions, without changing reasoning effort or other preferences. It
+requests and sessions, without changing reasoning effort or other preferences. It
 is absent from help and Tab completion on other models, and typing it there
 reports an unknown command. If a custom `service_tier` parameter is set, `/fast`
 asks you to remove it first with `/model settings` rather than saving an
