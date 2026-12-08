@@ -15,6 +15,7 @@ from typing import Any
 
 import pytest
 from cassetter import Cassette
+from dirty_equals import Contains, IsPartialDict
 from pydantic import BaseModel
 from pytest_mock import MockerFixture
 
@@ -437,6 +438,23 @@ async def test_google_nano_banana_calls_tools_and_returns_an_image(
     result = await agent.run('Call `favorite_color`, then draw a kite in that color.')
 
     assert result.output.media_type == 'image/jpeg'
+    first, second = request_capture.bodies()
+    assert first['tools'] == snapshot(
+        [
+            {
+                'functionDeclarations': [
+                    {
+                        'description': '',
+                        'name': 'favorite_color',
+                        'parameters_json_schema': {'additionalProperties': False, 'properties': {}, 'type': 'object'},
+                    }
+                ]
+            }
+        ]
+    )
+    assert first['toolConfig'] == snapshot({'functionCallingConfig': {'mode': 'VALIDATED'}})
+    tool_return = IsPartialDict(functionResponse=IsPartialDict(response={'return_value': 'teal'}))
+    assert second == IsPartialDict(contents=Contains({'role': 'user', 'parts': [tool_return]}))
     assert [body['generationConfig'] for body in request_capture.bodies()] == snapshot(
         [
             {

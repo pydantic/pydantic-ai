@@ -2410,7 +2410,11 @@ async def test_google_flash_21_9_512_dimensions_vcr(request_capture: RequestCapt
     ],
 )
 def test_google_nano_banana_dimensions(aspect_ratio: str, nano_banana_21: str, nano_banana_3: str):
-    """Every Nano Banana shape resolves back to the ratio and size tier the live API returned it for."""
+    """Every Nano Banana shape resolves back to the ratio and size tier the live API returned it for.
+
+    Not a VCR test: a recording per model, ratio and tier would be over a hundred live image requests.
+    `test_google_nano_banana_image_generation_vcr` records one shape per model.
+    """
     for model_name, shapes in (('gemini-nano-banana-2.1', nano_banana_21), ('gemini-nano-banana-3', nano_banana_3)):
         for image_size, shape in zip(('1K', '2K', '4K', '8K'), shapes.split()):
             width, height = shape.split('x')

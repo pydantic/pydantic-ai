@@ -403,20 +403,49 @@ def test_neon_thinking_levels_on_every_transport(
 
 
 @pytest.mark.parametrize(
-    'make_provider',
+    ('model_name', 'make_provider', 'expected'),
     [
-        pytest.param(lambda: GoogleProvider(api_key='mock-api-key'), id='gemini_api'),
-        pytest.param(lambda: GoogleCloudProvider(api_key='mock-api-key'), id='google_cloud'),
+        pytest.param(
+            'gemini-nano-banana-2.1',
+            lambda: GoogleProvider(api_key='mock-api-key'),
+            ('MINIMAL', 'MEDIUM'),
+            id='2.1-gemini_api',
+        ),
+        pytest.param(
+            'gemini-nano-banana-2.1',
+            lambda: GoogleCloudProvider(api_key='mock-api-key'),
+            ('LOW', 'MEDIUM'),
+            id='2.1-google_cloud',
+        ),
+        pytest.param(
+            'gemini-nano-banana-3',
+            lambda: GoogleProvider(api_key='mock-api-key'),
+            ('MINIMAL', 'MEDIUM'),
+            id='3-gemini_api',
+        ),
+        pytest.param(
+            'gemini-nano-banana-3',
+            lambda: GoogleCloudProvider(api_key='mock-api-key'),
+            ('MINIMAL', 'MEDIUM'),
+            id='3-google_cloud',
+        ),
     ],
 )
-def test_nano_banana_3_thinking_levels_on_every_transport(make_provider: Callable[[], Provider[Client]]) -> None:
-    """`gemini-nano-banana-3` rejects `LOW` on both the Gemini API and Vertex, so `'low'` sends `MINIMAL`.
+def test_nano_banana_thinking_levels_by_transport(
+    model_name: str,
+    make_provider: Callable[[], Provider[Client]],
+    expected: tuple[GoogleThinkingLevel, GoogleThinkingLevel],
+) -> None:
+    """The Gemini API rejects `LOW` for both models; Vertex rejects it for `gemini-nano-banana-3` only.
 
-    Not a VCR test: the level is decided before the request is built.
+    Not a VCR test: the level is decided before the request is built, and Vertex's answers were verified live.
     """
-    m = GoogleModel('gemini-nano-banana-3', provider=make_provider())
-    sent = m._translate_thinking(GoogleModelSettings(), ModelRequestParameters(thinking='low'))  # pyright: ignore[reportPrivateUsage]
-    assert sent == {'include_thoughts': True, 'thinking_level': 'MINIMAL'}
+    m = GoogleModel(model_name, provider=make_provider())
+    sent = [
+        m._translate_thinking(GoogleModelSettings(), ModelRequestParameters(thinking=thinking))  # pyright: ignore[reportPrivateUsage]
+        for thinking in ('low', 'medium')
+    ]
+    assert sent == [{'include_thoughts': True, 'thinking_level': level} for level in expected]
 
 
 @pytest.mark.parametrize(
