@@ -190,7 +190,7 @@ Then delete it: `await DaytonaSandbox().destroy(WorkspaceRef(provider='daytona',
 
 Pass `secrets` to give a new sandbox Daytona [Secrets](https://www.daytona.io/docs/en/secrets), as a map from environment variable name to Secret name. The variable holds a placeholder, and Daytona swaps in the real value as requests leave for the Secret's `hosts`. Create the Secret once, then use it:
 
-```python {test="skip"}
+```python
 from daytona import AsyncDaytona, CreateSecretParams
 
 from pydantic_ai_harness.daytona_sandbox import DaytonaSandbox

@@ -21,6 +21,7 @@ from pydantic_ai_harness.coder._instructions import (
     Autonomy,
     coder_instructions,
     model_specific_instructions,
+    repo_context_sentences,
 )
 from pydantic_ai_harness.compaction import ClearToolResults
 from pydantic_ai_harness.detect_loops import DetectLoops
@@ -258,10 +259,8 @@ def _guidance(
     autonomy: Autonomy, extra: str | None, repo_context: RepoContext[AgentDepsT] | None
 ) -> tuple[tuple[str, str], tuple[str, str] | None]:
     """The guidance texts for `repo_context`, and the same without its instruction-file sentences (`None` if it has none)."""
-    repo_files = repo_context.filenames if repo_context is not None and repo_context.autoload_instructions else None
-    nested = repo_context is not None and repo_context.nested_traversal and repo_context.nested_inject == 'contents'
-    guidance = coder_instructions(autonomy=autonomy, extra=extra, repo_files=repo_files, nested_instructions=nested)
-    bare = coder_instructions(autonomy=autonomy, extra=extra) if repo_files is not None or nested else None
+    guidance = coder_instructions(autonomy=autonomy, extra=extra, repo_context=repo_context)
+    bare = coder_instructions(autonomy=autonomy, extra=extra) if repo_context_sentences(repo_context) else None
     return guidance, bare
 
 
