@@ -871,7 +871,7 @@ By default, sync functions are offloaded to threads using [`anyio.to_thread.run_
 
 To control thread lifecycle, provide a bounded [`ThreadPoolExecutor`][concurrent.futures.ThreadPoolExecutor] using the [`UseThreadExecutor`][pydantic_ai.capabilities.UseThreadExecutor] capability (per-agent) or the [`Agent.using_thread_executor()`][pydantic_ai.agent.AbstractAgent.using_thread_executor] context manager (global):
 
-```python {}
+```python
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 

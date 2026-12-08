@@ -292,7 +292,7 @@ A path check, such as "only under `/app`", needs to know where a path really lea
 Subclass [`WorkspaceBackendSuite`][pydantic_ai.workspaces.conformance.WorkspaceBackendSuite] in your pytest
 suite and provide its `backend` fixture. Each test checks one rule of the contract above:
 
-```python { lint="skip"}
+```python {lint="skip"}
 import pytest
 from pydantic_ai.workspaces import LocalWorkspaceBackend
 from pydantic_ai.workspaces.conformance import WorkspaceBackendSuite

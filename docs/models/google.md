@@ -779,7 +779,7 @@ A job that fails or is cancelled before it writes any results doesn't report whi
 continuation token, and the `google-genai` SDK continues the response from it in another request, until the response
 is done or `max_tokens` is spent:
 
-```python {}
+```python
 from pydantic_ai import Agent
 
 agent = Agent('google:gemini-4-argon', model_settings={'max_tokens': 100_000})

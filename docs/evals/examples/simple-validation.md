@@ -174,7 +174,7 @@ Note: The `empty_string` case has one failed assertion (`has_capitals`) because 
 
 Save the dataset for future use:
 
-```python {}
+```python
 from typing import Any
 
 from pydantic_evals import Case, Dataset

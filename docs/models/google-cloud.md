@@ -103,7 +103,7 @@ agent = Agent('google-cloud:{{ google:medium.name }}')
 
 Or you can explicitly create the provider and model:
 
-```python {}
+```python
 from pydantic_ai import Agent
 from pydantic_ai.models.google import GoogleModel
 from pydantic_ai.providers.google_cloud import GoogleCloudProvider
@@ -166,7 +166,7 @@ You can access models from the [Model Garden](https://cloud.google.com/model-gar
 - `publishers/{publisher}/models/{model_id}`
 - `projects/{project}/locations/{location}/publishers/{publisher}/models/{model_id}`
 
-```python {}
+```python
 from pydantic_ai import Agent
 from pydantic_ai.models.google import GoogleModel
 from pydantic_ai.providers.google_cloud import GoogleCloudProvider

@@ -584,7 +584,7 @@ OpenAI-compatible APIs often return more than the Chat Completions API defines: 
 
 To keep that data, set [`openai_include_unmapped_response_data`][pydantic_ai.models.openai.OpenAIChatModelSettings.openai_include_unmapped_response_data]. It's stored, exactly as received, in [`provider_details['unmapped']`][pydantic_ai.messages.ModelResponse.provider_details], keyed by where it came from:
 
-```python {}
+```python
 {
     'response': {...},  # vendor fields on the completion
     'choice': {...},  # vendor fields on the choice

@@ -168,7 +168,7 @@ then the provider's knowledge of the model name, then your `profile=` argument o
 `profile=` when the model name doesn't identify the model and the inferred facts are wrong, most
 often with an Azure deployment named something other than its model:
 
-```python {}
+```python
 from pydantic_ai.realtime.azure import AzureRealtimeModel
 
 # The deployment serves a reasoning model, but nothing in its name says so.
