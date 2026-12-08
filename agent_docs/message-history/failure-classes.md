@@ -65,7 +65,7 @@ The history holds an old copy of something that changed, and nothing says it cha
 |---|---|
 | Cache prefix on recorded cassettes | `check_cache_prefix_stability` in `tests/cassette_utils.py`; a test that moves it on purpose uses `@pytest.mark.moves_cache_prefix(reason=...)` |
 | Cache prefix without cassettes | `tests/function_model_prefix.py` via `tests/conftest.py`; shared reasons live in `tests/function_model_prefix.py` |
-| Append-only per capability | `tests/append_only.py`, `tests/test_history_append_only.py` (`tests/capability_cases.py`), `tests/harness/test_history_append_only.py` (`tests/harness/capability_cases.py`, with `KNOWN` and `ALLOWED`) |
+| Append-only per capability | `tests/append_only.py`, `tests/test_history_append_only.py` (`tests/capability_cases.py`), `tests/harness/test_history_append_only.py` (cases from `tests/harness/capability_cases.py`; its `KNOWN` and `ALLOWED` tables list the known and allowed prefix moves) |
 | History shape | `tests/history_invariants.py`, `tests/test_history_invariants.py`, `tests/history_strategies.py`, `tests/test_history_properties.py`, `tests/test_transcript_repair.py`, `tests/test_sanitize_messages.py`, `tests/test_parts_manager.py` |
 | Voice and authority | `tests/test_capability_parts.py`, `tests/typed_capability_parts.py`, `tests/test_system_voice_sink.py`, `tests/test_lowered_instructions.py`, `tests/test_system_prompt_part_metadata.py` |
 | Frames and notes | `tests/test_framing.py` (also fails on hand-built tag literals), `tests/test_framework_frames.py`, `tests/test_special_tokens.py`, `tests/models/test_system_voice_fallback.py`, `tests/models/test_context_lookalike_note.py` |
