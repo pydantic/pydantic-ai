@@ -121,7 +121,8 @@ Plugins load and unload while Pax runs. The rules that make that safe:
   operator authority, no `id`, isn't deferred and has no `requires`; everything else
   waits for the next prompt, where a model-loaded plugin's plain capabilities bind
   their instructions through `AppendedInstructions`; one that hooks the run binds as
-  itself, and its instructions rewrite the prompt.
+  itself, and its instructions rewrite the prompt. `load_plugin` won't reload a loaded
+  plugin that hooks the run or handles `turn_start`; that's left to `/plugins reload`.
 - **Plugins are per live session; declarations are per process.** Each live
   session's `SessionPlugins` (`plugins/loader.py`) holds its loaded instances,
   guards, and deferred ends, and is its `host.plugins`. They all join the
