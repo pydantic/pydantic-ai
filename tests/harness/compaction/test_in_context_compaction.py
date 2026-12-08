@@ -502,7 +502,7 @@ Excerpts quoted when the conversation was compacted. Their sources are as the su
         )
 
     def test_validates_caps(self):
-        with pytest.raises(ValueError, match='max_quotes must be non-negative'):
+        with pytest.raises(ValueError, match='`max_quotes` must be non-negative'):
             InContextCompaction(max_quotes=-1)
-        with pytest.raises(ValueError, match='max_quote_chars must be more than 6'):
+        with pytest.raises(ValueError, match='`max_quote_chars` must be more than 6'):
             InContextCompaction(max_quote_chars=6)

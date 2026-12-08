@@ -93,9 +93,7 @@ class _Record:
         )
 
 
-def _parse_record(
-    text: str, *, tool_names: Sequence[str] = (), max_quotes: int = 8, max_quote_chars: int = 400
-) -> _Record | None:
+def _parse_record(text: str, *, tool_names: Sequence[str], max_quotes: int, max_quote_chars: int) -> _Record | None:
     """Parse a compaction record leniently, or return `None` when it has no non-empty `<summary>`.
 
     Quotes and logs can hold raw `<` and `&`, so this matches tags rather than parsing XML. Quotes are only taken
@@ -242,9 +240,9 @@ class InContextCompaction(AbstractCapability[AgentDepsT]):
 
     def __post_init__(self) -> None:
         if self.max_quotes < 0:
-            raise ValueError('max_quotes must be non-negative.')
+            raise ValueError('`max_quotes` must be non-negative.')
         if self.max_quote_chars <= len(_TRUNCATION_MARKER):
-            raise ValueError(f'max_quote_chars must be more than {len(_TRUNCATION_MARKER)}.')
+            raise ValueError(f'`max_quote_chars` must be more than {len(_TRUNCATION_MARKER)}.')
 
     async def compact_history(self, ctx: RunContext[AgentDepsT], request: CompactionRequest) -> CompactionResult | None:
         if request.reason == 'context_overflow':
