@@ -52,7 +52,7 @@ To compact without either, call [`Model.compact_messages`][pydantic_ai.models.Mo
 
 To compact a conversation without continuing it, for example while the user is idle and the prompt cache is still warm, call [`compact_history()`][pydantic_ai.agent.AbstractAgent.compact_history]. It takes the `focus` and `reason` of [`compact=`](#requesting-compaction), and returns a [`CompactionRunResult`][pydantic_ai.agent.CompactionRunResult], with no output:
 
-```python {title="compact_history.py" test="skip" gateway_toggle="skip"}
+```python {title="compact_history.py" test="skip - native compaction runs on the provider, which a mocked model cannot do" gateway_toggle="skip"}
 from pydantic_ai import Agent
 from pydantic_ai.capabilities import NativeCompaction
 
@@ -89,7 +89,7 @@ A run compacts when something on it asks: the history is compacted before the ru
 
 Requests from any of these merge while one is pending, as described [below](#the-compaction-hook), so a `/compact` command's focus survives an automatic request a capability makes before the same model request, like [`CompactionThreshold`](#compacting-past-a-size-threshold)'s.
 
-```python {title="run_compact.py" test="skip" gateway_toggle="skip"}
+```python {title="run_compact.py" test="skip - native compaction runs on the provider, which a mocked model cannot do" gateway_toggle="skip"}
 from pydantic_ai import Agent
 from pydantic_ai.capabilities import NativeCompaction
 

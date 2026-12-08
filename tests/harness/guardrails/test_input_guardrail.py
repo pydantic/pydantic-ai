@@ -745,6 +745,30 @@ class TestInputGuardrailRedaction:
         assert seen_prompts == ['the secret task']
         assert task.content == '[redacted]'
 
+    async def test_a_sub_agent_resumed_from_history_screens_its_task_and_each_message_sent_to_it_once(self):
+        """A steering message after the task is the delegating agent's too, so the guard screens both, once each."""
+        seen_prompts: list[str] = []
+
+        def guard(prompt: str) -> GuardrailResult:
+            seen_prompts.append(prompt)
+            return GuardrailResult.replace('[redacted]') if 'secret' in prompt else GuardrailResult.allow()
+
+        _, model = _recording_model()
+        agent = Agent(model, capabilities=[InputGuardrail(guard=guard)])
+        source = ModelSource('agent that delegated your task to you')
+        task = ParentMessagePart(content='the task', source=source)
+        steering = ParentMessagePart(content='also the secret', source=source)
+        history: list[ModelMessage] = [
+            ModelRequest(parts=[task]),
+            ModelResponse(parts=[TextPart('working')]),
+            ModelRequest(parts=[steering]),
+        ]
+
+        await agent.run(None, message_history=history)
+
+        assert seen_prompts == ['the task', 'also the secret']
+        assert (task.content, steering.content) == ('the task', '[redacted]')
+
     async def test_replace_on_a_prompt_of_several_parts_is_a_usage_error(self):
         """One replacement cannot be split back over the parts the guard saw as one text."""
         seen, model = _recording_model()
@@ -1802,6 +1826,17 @@ class TestFindPromptPart:
         (part,), original = _find_prompt_part(run_ctx, request)
         assert part is copied
         assert original is prompt
+
+    def test_a_copied_delegated_task_is_found_with_its_history_original(self):
+        """A sub-agent's task is held as a `ParentMessagePart`, so its copy is found like a user prompt's."""
+        task = ParentMessagePart(content='the task', source=ModelSource('agent that delegated your task to you'))
+        copied = dataclasses.replace(task)
+        history: list[ModelMessage] = [ModelRequest(parts=[task])]
+        request: list[ModelMessage] = [ModelRequest(parts=[copied])]
+        run_ctx, _ = _build_ctx_and_req(prompt=None, messages=history)
+        (part,), original = _find_prompt_part(run_ctx, request)
+        assert part is copied
+        assert original is task
 
     def test_a_copied_prompt_is_found_before_a_part_appended_after_it(self):
         prompt = UserPromptPart(content='the prompt')

@@ -58,7 +58,7 @@ pip/uv-add "pydantic-ai-harness[aws-lambda]" "pydantic-ai-slim[bedrock]"
 Attach the capability when you build the agent, then adapt an async handler body with
 `durable_agent_handler`:
 
-```python {title="handler.py" test="skip" lint="skip"}
+```python {title="handler.py" lint="skip"}
 from typing import Any
 
 from aws_durable_execution_sdk_python import DurableContext, durable_execution
@@ -423,7 +423,7 @@ agent that start concurrently. A run started inside a parallel branch gets a ran
 Tool metadata under the `aws_lambda` key configures that tool's step. It accepts the `StepConfig`
 fields `retry_strategy`, `step_semantics`, and `serdes`:
 
-```python {test="skip" lint="skip"}
+```python {lint="skip"}
 from aws_durable_execution_sdk_python.config import StepSemantics
 from pydantic_ai.toolsets import FunctionToolset
 
