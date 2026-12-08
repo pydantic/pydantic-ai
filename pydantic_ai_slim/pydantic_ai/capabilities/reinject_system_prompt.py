@@ -84,7 +84,11 @@ class ReinjectSystemPrompt(AbstractCapability[AgentDepsT]):
     """With `replace_existing=True`, whether the history's system prompts that aren't the agent's own are kept,
     lowered to the user's authority as framed data, rather than removed. They're another agent's or another
     application's instructions, so they're removed by default; forward them only when this agent's model should read
-    them, and its provider may receive them."""
+    them, and its provider may receive them.
+
+    A forwarded prompt is lowered in what the model is sent, not in the run's record of the history it was given:
+    the run's `conversation`, which a [`ConversationStore`][pydantic_ai.conversation_store.ConversationStore] saves,
+    keeps the system prompt as it was given, and a guard's redaction of the lowered copy doesn't reach it."""
 
     _history_parts: list[SystemPromptPart] = field(default_factory=list[SystemPromptPart], init=False, repr=False)
     """With `replace_existing=True`, the system prompt parts in the history this run started with that it replaces."""
