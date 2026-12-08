@@ -918,6 +918,7 @@ class TestParsePermissionRule:
             ('Grep', 'grep'),
             ('WebFetch', 'web_fetch'),
             ('WebSearch', 'web_search'),
+            ('PowerShell', 'Shell'),
         ],
     )
     def test_claude_code_tool_names_name_the_tool_to_use(self, name: str, instead: str) -> None:
@@ -1017,7 +1018,10 @@ class TestParsePermissionRule:
         with pytest.raises(UserError, match='separate it with `/`'):
             parse_permission_rule(rule, 'deny')
 
-    @pytest.mark.parametrize('rule', ['read_file(/secrets/**)', 'read_file(~/.ssh/*)', 'read_file(path=/etc/*)'])
+    @pytest.mark.parametrize(
+        'rule',
+        ['read_file(/secrets/**)', 'read_file(~/.ssh/*)', 'read_file(path=/etc/*)', 'read_file(C:/work/secrets/**)'],
+    )
     def test_an_absolute_or_home_path_raises(self, rule: str) -> None:
         with pytest.raises(UserError, match='which matches the end of a longer path too'):
             parse_permission_rule(rule, 'deny')

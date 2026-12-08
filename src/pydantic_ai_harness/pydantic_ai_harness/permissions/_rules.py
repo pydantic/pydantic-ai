@@ -395,6 +395,7 @@ _CLAUDE_CODE_TOOLS: dict[str, str] = {
     'Grep': '`grep`',
     'WebFetch': '`web_fetch`',
     'WebSearch': '`web_search`',
+    'PowerShell': '`Shell`',
 }
 """Claude Code tool names a rule string can't use, with the tools to name instead."""
 _SHELL_TOOL_NAMES = frozenset({'bash', 'shell', 'run_command', 'start_command'})
@@ -519,10 +520,10 @@ def _path_glob(rule: str, glob: str, verdict: PermissionVerdict) -> str:
     A glob ending in `/` names a directory and everything under it in Claude Code, which no one glob matches here
     without also matching a sibling such as `secrets-old`, so it raises.
     """
-    if glob.startswith(('/', '~')):
+    if absolute := re.match(r'[/~]|[A-Za-z]:', glob):
         reach = 'only a call that passes a relative path' if verdict == 'allow' else 'the end of a longer path too'
         raise UserError(
-            f'Permission rule {rule!r} starts its path with {glob[0]!r}: write it relative, such as `secrets/**`, '
+            f'Permission rule {rule!r} starts its path with {absolute.group()!r}: write it relative, such as `secrets/**`, '
             f'which matches {reach}.'
         )
     if '\\' in glob:
