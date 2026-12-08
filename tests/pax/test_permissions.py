@@ -426,6 +426,7 @@ async def test_approval_handler_answers_held_calls_and_backstop_denies_the_rest(
             "await shell(command='ls doomed')\nawait shell(command='ls')", 'no', False, 1, id='one-review-a-cell'
         ),
         pytest.param("await shell(command='ls ' + 'doomed')", 'no', True, 0, id='computed'),
+        pytest.param("await shell(command='ls doomed\\nls')", 'no', False, 1, id='escaped-literal'),
         pytest.param("await shell(command='ls doomed')  # again", 'no', True, 0, id='denied-in-an-earlier-cell'),
     ],
 )

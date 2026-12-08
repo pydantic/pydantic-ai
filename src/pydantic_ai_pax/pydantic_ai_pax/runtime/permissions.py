@@ -40,6 +40,7 @@ from pydantic_ai.tools import (
 )
 from pydantic_ai_harness._message_text import CHARS_PER_TOKEN
 from pydantic_ai_harness._models import is_request_response_model
+from pydantic_ai_harness._shell_command import shell_command
 from pydantic_ai_harness.approval_reviewer import ApprovalReviewer
 from pydantic_ai_harness.ask_user import AskUserRequest, AskUserResponse, Question, QuestionOption
 from pydantic_ai_harness.deny_unanswered import DenyUnanswered
@@ -201,7 +202,8 @@ def _model_call(ctx: RunContext[AgentDepsT], call: ToolCallPart) -> ToolCallPart
 def _written_in(ctx: RunContext[AgentDepsT], call: ToolCallPart, code: str) -> bool:
     """Whether `call`'s command appears as written in `code`, rather than computed from what the cell read."""
     command = _command(ctx, call.tool_name, call.args_as_dict())
-    return isinstance(command, str) and command in code
+    # Or as a string literal writes it, with escapes such as a newline's.
+    return command is not None and (command in code or repr(command)[1:-1] in code)
 
 
 def _denied_before(ctx: RunContext[AgentDepsT], call: ToolCallPart) -> bool:
@@ -216,11 +218,10 @@ def _denied_before(ctx: RunContext[AgentDepsT], call: ToolCallPart) -> bool:
     )
 
 
-def _command(ctx: RunContext[AgentDepsT], tool_name: str, args: dict[str, Any]) -> object:
-    """The command in a call to `tool_name` with `args`, from the argument the tool's `code_arg_name` names."""
+def _command(ctx: RunContext[AgentDepsT], tool_name: str, args: dict[str, Any]) -> str | None:
+    """The command in a call to `tool_name` with `args`, as `Permissions` reads it."""
     tool_def = ctx.tool_manager.get_tool_def(tool_name) if ctx.tool_manager is not None else None
-    name = (tool_def.metadata or {}).get('code_arg_name') if tool_def is not None else None
-    return args.get(name) if isinstance(name, str) else None
+    return shell_command(tool_def, args) if tool_def is not None else None
 
 
 def _denied_calls(messages: Sequence[ModelMessage]) -> list[tuple[str, dict[str, Any]]]:
