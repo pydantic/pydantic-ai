@@ -1245,16 +1245,17 @@ modules are compiled from current source. Installed modules use `importlib.reloa
 which can retain globals removed from source; initialize plugin state explicitly.
 
 A plugin loaded before a conversation's first request, at startup or by `/plugins enable` before you
-have sent anything, is part of the instructions every request carries. One that loads once the conversation
-has begun (`/plugins enable`, `/plugins reload`, or another live session's change) is bound as an
-[on-demand capability](https://ai.pydantic.dev/capabilities/on-demand/) group, `plugin_<name>`, that Pax
-loads from code on the next prompt: its instructions are appended to the conversation and the prompt
-prefix stays byte-identical, also on `--resume`. Reloading it appends what changed; disabling it appends a
-withdrawal note. A capability that can't join the group stays bound as before: one returned as a
-function, one that is deferred itself, one with tools, or one that sets up the run (`get_workspace`,
-`get_model`, `get_wrapper_model`, `resolve_model_id`, `wrap_run`, `before_run`). Unloading or reloading a plugin loaded before the
-conversation began still changes the instructions. With `--agent`, an agent that has no on-demand
-capability gains the `load_capability` tool when the first such group is bound, which moves the prefix once.
+have sent anything, is part of the instructions every request carries. One that loads once the
+conversation has begun (`/plugins enable`, `/plugins reload`, or another live session's change) is
+bound as an [on-demand capability](https://pydantic.dev/docs/ai/capabilities/on-demand/) group,
+`plugin_<name>`, that Pax loads from code on the next prompt: its instructions are appended to the
+conversation and the prompt prefix stays byte-identical, also on `--resume`. Reloading it appends
+what changed; disabling it appends a withdrawal note. A capability that can't join the group stays
+bound as before: one returned as a function, one that is deferred itself, one with tools, or one
+that sets up the run (`get_workspace`, `get_model`, `get_wrapper_model`, `resolve_model_id`,
+`wrap_run`, `before_run`). Unloading or reloading a plugin loaded before the conversation began
+still changes the instructions. With `--agent`, an agent that has no on-demand capability gains the
+`load_capability` tool when the first such group is bound, which moves the prefix once.
 
 `/reload` refreshes Pax code, not Harness or core. After changing those packages,
 restart with the same launch options and `--resume` to continue the saved session.

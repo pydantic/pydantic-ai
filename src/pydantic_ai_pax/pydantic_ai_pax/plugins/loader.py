@@ -168,8 +168,8 @@ class PluginEntry(DeclaredPlugin, Generic[DepsT]):
 
 
 def group_id(name: str) -> str:
-    """The id of the deferred capability group a plugin loaded mid-conversation is bound as."""
-    return f'plugin_{name}'
+    """The id of the deferred capability group a plugin loaded mid-conversation is bound as; ids can't hold `:`."""
+    return f'plugin_{name.replace(":", ".")}'
 
 
 @dataclass

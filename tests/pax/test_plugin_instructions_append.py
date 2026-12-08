@@ -195,6 +195,24 @@ async def test_a_grouped_capability_that_fails_setup_is_suspended(tmp_path: Path
     await session.loader.close('exit')
 
 
+async def test_a_plugin_id_with_a_colon_forms_a_valid_group_id(tmp_path: Path) -> None:
+    model, [session] = live(tmp_path)
+    await session.loader.load_all()
+    await session.prompt('Hi')
+    session.store.save_plugin(
+        PluginSettings(
+            id='acme:greeter', factory='pydantic_ai.capabilities:Capability', settings={'instructions': 'Greet.'}
+        )
+    )
+    await session.loader.enable('acme:greeter')
+    await session.prompt('Again')
+    assert len(set(model.instructions)) == 1
+    assert model.appended(1)[1:] == [
+        '<system><pyai:context id="capability:plugin_acme.greeter">\nGreet.\n</pyai:context></system>'
+    ]
+    await session.loader.close('exit')
+
+
 async def test_a_resumed_conversation_keeps_a_plugin_loaded_mid_conversation_appended(tmp_path: Path) -> None:
     model, [first] = live(tmp_path)
     await first.loader.load_all()
