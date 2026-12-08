@@ -583,13 +583,15 @@ class SwapsModel(AbstractCapability[Any]):
         return await handler(request_context)
 
 
+_Seen = tuple[AbstractModel, ModelSettings | RealtimeModelSettings | None, ModelRequestParameters | None]
+"""What `Records` notes of the request in progress: its model, settings and parameters."""
+
+
 @dataclass
 class Records(AbstractCapability[Any]):
     """Records what `process_history` sees of the request in progress on `ctx`."""
 
-    seen: list[tuple[AbstractModel, ModelSettings | RealtimeModelSettings | None, ModelRequestParameters | None]] = (
-        field(default_factory=list)
-    )
+    seen: list[_Seen] = field(default_factory=list[_Seen])
 
     async def process_history(self, ctx: RunContext[Any], messages: list[ModelMessage]) -> list[ModelMessage]:
         self.seen.append((ctx.model, ctx.model_settings, ctx.model_request_parameters))
