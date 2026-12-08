@@ -38,6 +38,7 @@ from pydantic_ai_pax.builtin_plugins.logfire_setup import Setup, run_setup
 from pydantic_ai_pax.cli.self_update import installed
 from pydantic_ai_pax.config.api_keys import KeyReference, load_keys
 from pydantic_ai_pax.plugins import (
+    ConversationChanged,
     PanelView,
     Plugin,
     PluginHost,
@@ -269,6 +270,9 @@ class LogfirePlugin(Plugin[LogfireSettings]):
                 telemetry.log_error(self._pax, 'Turn failed', event.error, content=self.settings.include_content)
             if self.settings.ui_events:
                 self._pax.log('info', 'turn {outcome}', attributes={'outcome': event.outcome})
+
+    async def on_conversation_changed(self, event: ConversationChanged) -> None:
+        self._session_tracing.switch()
 
     async def on_session_end(self, event: SessionEnd) -> None:
         # HTTPX instrumentors are global: if another plugin instance remains, point them at its live provider.

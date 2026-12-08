@@ -31,7 +31,7 @@ from pydantic_ai_pax.commands import Command
 from pydantic_ai_pax.config import Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
-from pydantic_ai_pax.plugins import PluginHost, SessionStart, TurnEnd, TurnStart
+from pydantic_ai_pax.plugins import ConversationChanged, PluginHost, SessionStart, TurnEnd, TurnStart
 from pydantic_ai_pax.runtime.session import Session, current_session_id
 from pydantic_ai_pax.runtime.session_runtime import create_shell
 from pydantic_ai_pax.ui import telemetry
@@ -215,7 +215,7 @@ async def test_clear_resume_and_reload_follow_saved_conversation_ids(recorder: R
     assert trace.get_current_span() is original
     roots = [span for span in recorder.spans() if span.name == 'Pax session']
     runs = [span for span in recorder.spans() if operation(span) == 'invoke_agent']
-    assert len(roots) == 4
+    assert len(roots) == 5
     assert len(runs) == 5
     assert first_id != second_id
     assert [(span.attributes or {})['agent_session_id'] for span in roots] == [
@@ -223,12 +223,15 @@ async def test_clear_resume_and_reload_follow_saved_conversation_ids(recorder: R
         child.summary.id,
         second_id,
         first_id,
+        first_id,
     ]
-    assert [span.parent for span in runs] == [roots[index].context for index in (0, 1, 2, 0, 3)]
+    assert [span.parent for span in runs] == [span.context for span in roots]
     resumed = next(span for span in recorder.spans() if span.name == 'after resume')
-    assert resumed.parent == roots[0].context
-    assert roots[0].context != roots[3].context
-    assert all(span.parent is None and span.end_time is not None for span in roots)
+    assert resumed.parent == roots[3].context
+    # Resuming continues the conversation's trace; a reload starts a new one.
+    assert roots[3].parent == roots[0].context
+    assert all(span.parent is None for span in roots if span is not roots[3])
+    assert all(span.end_time is not None for span in roots)
     assert all(exporter.closed for exporter in recorder.exporters)
 
 
@@ -474,6 +477,86 @@ async def test_roots_end_within_their_lifetime_even_when_idle_until_exit(
     assert child_run.parent == tool.context
     assert next(span for span in spans if span.name == 'during run').parent == tool.context
     assert next(span for span in spans if span.name == 'after run').parent == later.context
+
+
+async def test_leaving_a_conversation_ends_its_root_and_resuming_continues_its_trace(recorder: Recorder) -> None:
+    """A root stayed open for every conversation the shell had left, until exit or `ROOT_LIFETIME`."""
+    session_id = 'first'
+    plugin = load_logfire(
+        PluginHost(
+            name='observability',
+            console=Console(file=io.StringIO()),
+            settings={'ui_events': True},
+            session_id=lambda: session_id,
+        )
+    )
+    agent = Agent(TestModel(), deps_type=type(None))
+
+    def roots() -> list[ReadableSpan]:
+        return [span for span in recorder.spans() if span.name == 'Pax session']
+
+    await plugin.dispatch(SessionStart(agent=agent))
+    try:
+        for session_id in ('first', 'second', 'third'):
+            await plugin.dispatch(ConversationChanged(conversation_id=session_id, title=None))
+            await agent.run(session_id, capabilities=plugin.capabilities)
+        assert [(span.attributes or {})['agent_session_id'] for span in roots()] == ['first', 'second']
+        session_id = 'first'
+        await plugin.dispatch(ConversationChanged(conversation_id=session_id, title=None))
+        await agent.run('resumed', capabilities=plugin.capabilities)
+    finally:
+        await close(plugin)
+
+    first, _, _, resumed = roots()
+    assert [(span.attributes or {})['agent_session_id'] for span in roots()] == ['first', 'second', 'third', 'first']
+    assert resumed.parent == first.context
+    runs = [span for span in recorder.spans() if operation(span) == 'invoke_agent']
+    assert runs[-1].parent == resumed.context
+
+
+async def test_a_background_run_keeps_its_nesting_when_the_shell_leaves_its_conversation(recorder: Recorder) -> None:
+    foreground = 'first'
+    plugin = load_logfire(
+        PluginHost(
+            name='observability',
+            console=Console(file=io.StringIO()),
+            settings={'ui_events': True},
+            session_id=lambda: current_session_id() or foreground,
+        )
+    )
+    background = Agent(TestModel(), deps_type=type(None), name='background')
+    nested = Agent(TestModel(), deps_type=type(None), name='nested')
+    background_session = Session(background, deps=None, plugins=plugin.capabilities)
+    started, switched = anyio.Event(), anyio.Event()
+
+    @background.tool_plain
+    async def delegate() -> str:
+        started.set()
+        await switched.wait()
+        return (await nested.run('nested', capabilities=plugin.capabilities)).output
+
+    await plugin.dispatch(SessionStart(agent=background))
+    try:
+        async with anyio.create_task_group() as tasks:
+            tasks.start_soon(background_session.prompt, 'fork')
+            await started.wait()
+            foreground = 'second'
+            await plugin.dispatch(ConversationChanged(conversation_id=foreground, title=None))
+            switched.set()
+    finally:
+        await close(plugin)
+    spans = recorder.spans()
+    tool = next(span for span in spans if operation(span) == 'execute_tool')
+    nested_run, background_run = [span for span in spans if operation(span) == 'invoke_agent']
+    assert nested_run.parent == tool.context
+    roots = [span for span in spans if span.name == 'Pax session']
+    assert [(span.attributes or {})['agent_session_id'] for span in roots] == [
+        'first',
+        background_session.summary.id,
+        background_session.summary.id,
+    ]
+    assert background_run.parent == roots[1].context
+    assert roots[2].parent == roots[1].context
 
 
 @pytest.mark.parametrize('email', [None, '', 'developer@example.com'])
