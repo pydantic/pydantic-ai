@@ -337,9 +337,19 @@ delete self.IdentityProvider;
   const getAddedNodes = Object.getOwnPropertyDescriptor(MutationRecord.prototype, 'addedNodes')?.get;
   const getTarget = Object.getOwnPropertyDescriptor(MutationRecord.prototype, 'target')?.get;
   const getNodeListLength = Object.getOwnPropertyDescriptor(NodeList.prototype, 'length')?.get;
-  const arrayIter = Array.prototype[Symbol.iterator];
-  const attributeFilter = ['type'];
-  Object.defineProperty(attributeFilter, Symbol.iterator, { value: arrayIter });
+  const stepDone = Object.assign(Object.create(null), { done: true });
+  const stepType = Object.assign(Object.create(null), { value: 'type', done: false });
+  const attributeFilter = Object.create(null);
+  attributeFilter[Symbol.iterator] = () => {
+    let sent = false;
+    return Object.assign(Object.create(null), {
+      next() {
+        if (sent) return stepDone;
+        sent = true;
+        return stepType;
+      },
+    });
+  };
   const observeOptions = Object.assign(Object.create(null), {
     childList: true,
     subtree: true,
@@ -1621,13 +1631,14 @@ class PlaywrightBrowserSession:
         assert is_str_keyed_dict(tree)
         self._add_frame_tree(tree['frameTree'])
 
-    def _remember_target(self, target: dict[str, object]) -> None:
+    def _remember_target(self, target: dict[str, object]) -> str | None:
         if (target_id := target.get('targetId')) is None:
-            return
+            return None
         key = str(target_id)
         if key not in self._targets and len(self._targets) >= _MAX_CACHED_TARGETS:
             del self._targets[next(iter(self._targets))]
         self._targets[key] = (target.get('browserContextId'), str(target.get('type', '')))
+        return key
 
     def _on_child_target(self, cdp: _CDPSession, parents: tuple[str, ...], event: dict[str, object]) -> None:
         info = event['targetInfo']
@@ -1788,9 +1799,13 @@ class PlaywrightBrowserSession:
         assert is_str_keyed_dict(result)
         targets = result['targetInfos']
         assert is_object_list(targets)
+        matched: dict[str, object] | None = None
         for target in targets:
             assert is_str_keyed_dict(target)
-            self._remember_target(target)
+            if self._remember_target(target) == frame_id:
+                matched = target
+        if matched is not None:
+            self._remember_target(matched)
         return self._targets.get(frame_id)
 
     async def _bounded(self, awaitable: Awaitable[_T]) -> _T:

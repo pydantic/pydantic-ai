@@ -6315,15 +6315,21 @@ class TestBrowserWideRequestCheck:
     async def test_target_cache_evicts_oldest_entries_past_limit(self, monkeypatch: pytest.MonkeyPatch) -> None:
         async with _cdp_browser(monkeypatch, cdp_url='http://cdp.example') as (_, browser):
             browser.cdp.targets = [
-                {'targetId': f'foreign-{i}', 'type': 'page', 'browserContextId': 'other'} for i in range(520)
+                {'targetId': 'owned-first', 'type': 'page', 'browserContextId': 'context'},
+                *[{'targetId': f'foreign-{i}', 'type': 'page', 'browserContextId': 'other'} for i in range(520)],
             ]
-            # First lookup populates the cache up to its bound, evicting `'foreign-0'`.
+            # First lookup populates the cache up to its bound, evicting `'owned-first'` and `'foreign-0'`.
             await browser.cdp.emit('Fetch.requestPaused', _paused('http://127.0.0.1/', frame_id='foreign-519'))
             assert [m for m, _ in browser.cdp.sent if m == 'Target.getTargets'] == ['Target.getTargets']
-            # `'foreign-519'` stays cached (no second lookup), while evicted `'foreign-0'` triggers a refresh.
+            # `'foreign-519'` stays cached (no second lookup).
             await browser.cdp.emit('Fetch.requestPaused', _paused('http://127.0.0.1/', frame_id='foreign-519'))
             assert [m for m, _ in browser.cdp.sent if m == 'Target.getTargets'] == ['Target.getTargets']
-            await browser.cdp.emit('Fetch.requestPaused', _paused('http://127.0.0.1/', frame_id='foreign-0'))
+            # An owned target at index 0 of a >512 target list is retained, enforced, and stays cached.
+            await browser.cdp.emit('Fetch.requestPaused', _paused('http://127.0.0.1/', frame_id='owned-first'))
+            assert browser.cdp.sent[-1][0] == 'Fetch.failRequest'
+            assert len([m for m, _ in browser.cdp.sent if m == 'Target.getTargets']) == 2
+            await browser.cdp.emit('Fetch.requestPaused', _paused('http://127.0.0.1/', frame_id='owned-first'))
+            assert browser.cdp.sent[-1][0] == 'Fetch.failRequest'
             assert len([m for m, _ in browser.cdp.sent if m == 'Target.getTargets']) == 2
 
     async def test_a_request_is_failed_when_the_decision_raises(self, monkeypatch: pytest.MonkeyPatch) -> None:
