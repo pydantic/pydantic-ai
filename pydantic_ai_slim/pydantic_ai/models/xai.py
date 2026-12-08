@@ -382,9 +382,11 @@ class XaiModelSettings(ModelSettings, total=False):
     `False` stops the derived key, but can't remove an `x-grok-conv-id` your application set in
     `XaiProvider(metadata=...)` or on its own `xai_client`: that header is configuration you own, and is still sent.
 
-    Every conversation of an agent shares the derived key, so cache hits across them are predictable. If your app serves
-    users who don't trust each other, set a string key per tenant to keep their cached prefixes apart, or `False` to
-    send none.
+    Every conversation of an agent shares the derived key, so cache hits across them are predictable. The key is a
+    routing hint, not a tenant isolation control: xAI doesn't promise that different keys get different servers or
+    separate caches, and omitting the key doesn't turn off its automatic prompt caching. If your app serves users who
+    don't trust each other, set a string key per tenant, or `False` to send none, to make cross-conversation cache hits
+    less likely.
 
     The xAI SDK only sets gRPC metadata per client, so the provider keeps a client, with its own gRPC channel, for each
     of the 32 most recently used keys. A provider built from a pre-configured `xai_client`, or a subclass overriding `client`, can't make one, so the key
