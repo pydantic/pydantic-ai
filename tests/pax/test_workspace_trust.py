@@ -35,7 +35,6 @@ from pydantic_ai_pax.runtime.workspace_trust import (
     lowered_folder_workspaces,
     needs_folder_trust,
     prompt_detail,
-    record_agent_import_directory,
     repository_files,
     repository_git_dirs,
     trust_command,
@@ -121,7 +120,10 @@ async def test_a_folder_is_untrusted_until_you_trust_it(tmp_path: Path) -> None:
 
 
 def agent_shell(
-    directory: Path, store: SettingsStore, *capabilities: AbstractCapability[None]
+    directory: Path,
+    store: SettingsStore,
+    *capabilities: AbstractCapability[None],
+    agent_folder: Path | None = None,
 ) -> tuple[SessionRuntime[None, str], AuthorityProbe]:
     """A shell launched in `directory` running a supplied agent that holds `capabilities`, with a probe beside it."""
     probe = AuthorityProbe()
@@ -138,6 +140,7 @@ def agent_shell(
         project=ProjectSettings(),
         headless=True,
         workspace=directory,
+        agent_folder=agent_folder,
     )
     return shell, probe
 
@@ -429,19 +432,14 @@ async def test_a_workspace_pinned_at_import_is_compared_with_where_the_agent_was
     workspace = LocalWorkspace('.')
     monkeypatch.chdir(moved)
     assert not needs_folder_trust([workspace], moved), 'compared with the session folder, it looks pinned elsewhere'
-    monkeypatch.chdir(imported)
-    await anyio.to_thread.run_sync(lambda: record_agent_import_directory(imported=True))
     monkeypatch.chdir(moved)
+    shell, probe = agent_shell(moved, SettingsStore(tmp_path / 'config.db'), workspace, agent_folder=imported.resolve())
     try:
-        shell, probe = agent_shell(moved, SettingsStore(tmp_path / 'config.db'), workspace)
-        try:
-            assert shell.session.trust is not None
-            await shell.session.prompt('go')
-            assert probe.seen == ['none']
-        finally:
-            await shell.close('exit')
+        assert shell.session.trust is not None
+        await shell.session.prompt('go')
+        assert probe.seen == ['none']
     finally:
-        record_agent_import_directory(imported=False)
+        await shell.close('exit')
 
 
 async def test_the_answer_for_the_folder_the_agent_pinned_holds_after_pax_moves(
@@ -456,17 +454,13 @@ async def test_the_answer_for_the_folder_the_agent_pinned_holds_after_pax_moves(
     store.set_workspace_trust(moved.resolve(), trusted=True)
     monkeypatch.chdir(imported)
     workspace = LocalWorkspace('.')
-    await anyio.to_thread.run_sync(lambda: record_agent_import_directory(imported=True))
     monkeypatch.chdir(moved)
+    shell, probe = agent_shell(moved, store, workspace, agent_folder=imported.resolve())
     try:
-        shell, probe = agent_shell(moved, store, workspace)
-        try:
-            await shell.session.prompt('go')
-            assert probe.seen == ['none']
-        finally:
-            await shell.close('exit')
+        await shell.session.prompt('go')
+        assert probe.seen == ['none']
     finally:
-        record_agent_import_directory(imported=False)
+        await shell.close('exit')
 
 
 async def test_an_agent_without_a_workspace_is_asked_about(tmp_path: Path, terminal: Console) -> None:

@@ -764,6 +764,8 @@ class Session(Generic[DepsT, OutputT]):
         summary: ConversationSummary | None = None,
     ) -> None:
         self.delegations: DelegationTasks | None = None
+        self.agent_folder: Path | None = None
+        """Where the launch imported the agent (`--agent`), which a `LocalWorkspace('.')` it builds pins its root to."""
         self.conversations = conversations
         self.workspace = str((workspace or Path.cwd()).resolve())
         self.summary = summary or ConversationSummary(workspace=self.workspace)
@@ -1455,7 +1457,7 @@ class Session(Generic[DepsT, OutputT]):
             capabilities.extend(
                 lowered_folder_workspaces(
                     configured,
-                    folder_pax_picked(Path(self.workspace)),
+                    folder_pax_picked(Path(self.workspace), self.agent_folder),
                     authority,
                     lambda capability: _supplies_workspace(
                         [capability], include_dynamic=False, messages=self._messages

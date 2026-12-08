@@ -50,25 +50,14 @@ When `prompt label` is `None`, the matched candidate's POSIX path is shown.
 _PROJECT_FILE_LABELS = frozenset(path.as_posix() for path in PROJECT_FILES)
 
 
-_agent_import_directory: Path | None = None
-
-
-def record_agent_import_directory(*, imported: bool) -> None:
-    """Record the current directory as where `--agent` was imported, which a `LocalWorkspace('.')` it builds pins to.
-
-    `imported=False` when no agent is imported, as for the stock agent or a launcher that passes its own to `chat`.
-    """
-    global _agent_import_directory
-    _agent_import_directory = Path.cwd().resolve() if imported else None
-
-
-def folder_pax_picked(session_folder: Path) -> Path:
+def folder_pax_picked(session_folder: Path, agent_folder: Path | None = None) -> Path:
     """The folder a `LocalWorkspace` must have for Pax to have picked it: where `--agent` was imported, else the session's.
 
     `LocalWorkspace('.')` pins its root when the agent is imported, before `--worktree` or `--resume` moves Pax to
-    another folder, so the session's folder is the wrong one to compare it with.
+    another folder, so the session's folder is the wrong one to compare it with. `agent_folder` is where the launch
+    imported the agent, `None` for the stock agent or a launcher that passes its own to `chat`.
     """
-    return session_folder if _agent_import_directory is None else _agent_import_directory
+    return session_folder if agent_folder is None else agent_folder
 
 
 def _local_workspaces(
@@ -136,13 +125,15 @@ class _YieldsToEarlier(WrapperCapability[Any]):
         return super().get_workspace(ctx, ref=ref)
 
 
-def trust_folder(capabilities: Sequence[AgentCapability[Any]], session_folder: Path) -> Path:
+def trust_folder(
+    capabilities: Sequence[AgentCapability[Any]], session_folder: Path, agent_folder: Path | None = None
+) -> Path:
     """The folder the trust decision is about: the one Pax picked for the agent's workspace, else the session's.
 
     `LocalWorkspace('.')` stays where `--agent` was imported when `--worktree` or `--resume` moves the session, and the
     answer is about the workspace it lowers, so it is kept for that folder.
     """
-    picked = folder_pax_picked(session_folder)
+    picked = folder_pax_picked(session_folder, agent_folder)
     if any(_is_pax_pick(workspace, picked) for _, workspace in _local_workspaces(capabilities)):
         return picked
     return session_folder

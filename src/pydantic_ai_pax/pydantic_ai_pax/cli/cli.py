@@ -261,6 +261,11 @@ def _only_plugins(args: argparse.Namespace, *, handed_over: str | None) -> froze
     return only | {name for name in (handed_over or '').splitlines() if name}
 
 
+def _agent_folder(args: argparse.Namespace) -> Path | None:
+    """Where `--agent` is imported, which a `LocalWorkspace('.')` it builds pins its root to before `--worktree` or `--resume` moves Pax."""
+    return None if args.agent is None else Path.cwd().resolve()
+
+
 def _launch(args: argparse.Namespace, parser: argparse.ArgumentParser, splash: Splash | None) -> None:
     """Run the parsed command, or start the session it asks for."""
     try:
@@ -271,7 +276,6 @@ def _launch(args: argparse.Namespace, parser: argparse.ArgumentParser, splash: S
             from pydantic_ai_pax.cli.self_update import Relaunch, hold_environment
             from pydantic_ai_pax.config.project_settings import load_project_settings
             from pydantic_ai_pax.config.settings_store import SettingsStore
-            from pydantic_ai_pax.runtime.workspace_trust import record_agent_import_directory
             from pydantic_ai_pax.runtime.worktrees import offer_worktree_cleanup
     finally:
         if splash is not None:
@@ -298,7 +302,7 @@ def _launch(args: argparse.Namespace, parser: argparse.ArgumentParser, splash: S
                 load_project_settings(Path.cwd(), store=store)
             )
             raise SystemExit(asyncio.run(_update(settings.update_channel)))
-        record_agent_import_directory(imported=args.agent is not None)
+        agent_folder = _agent_folder(args)
         agent, spec_model = import_agent(args.agent) if args.agent is not None else (None, None)
         # Where the shell that runs the resume command is, also after `/update` restarted Pax elsewhere.
         launch_folder = os.environ.pop(_RELAUNCH_LAUNCH_FOLDER, str(Path.cwd().resolve()))
@@ -334,6 +338,7 @@ def _launch(args: argparse.Namespace, parser: argparse.ArgumentParser, splash: S
                         fork_session=args.fork_session,
                         only_plugins=only_plugins,
                         launch_plugins=args.plugin,
+                        agent_folder=agent_folder,
                     )
                 )
             )
@@ -358,6 +363,7 @@ def _launch(args: argparse.Namespace, parser: argparse.ArgumentParser, splash: S
                     restart=served,
                     only_plugins=only_plugins,
                     launch_plugins=args.plugin,
+                    agent_folder=agent_folder,
                 )
             )
             return
@@ -385,6 +391,7 @@ def _launch(args: argparse.Namespace, parser: argparse.ArgumentParser, splash: S
                         settings_for=settings_for,
                         only_plugins=only_plugins,
                         launch_plugins=args.plugin,
+                        agent_folder=agent_folder,
                         on_resumable_exit=lambda session_id, folder: resumable.append((session_id, folder)),
                     )
                 )

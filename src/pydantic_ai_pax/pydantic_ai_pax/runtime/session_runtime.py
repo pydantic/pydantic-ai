@@ -291,10 +291,13 @@ def _attach_trust(
     the authority the agent declared, nobody is asked, and nothing says the folder is untrusted.
     """
     session.resolve_trust = process.resolve_trust
-    if not needs_folder_trust(agent_capabilities(session.agent) or (), folder_pax_picked(Path(session.workspace))):
+    if not needs_folder_trust(
+        agent_capabilities(session.agent) or (), folder_pax_picked(Path(session.workspace), session.agent_folder)
+    ):
         return
     session.trust = process.trust_for(
-        trust_folder(agent_capabilities(session.agent) or (), Path(session.workspace)), initial=trust
+        trust_folder(agent_capabilities(session.agent) or (), Path(session.workspace), session.agent_folder),
+        initial=trust,
     )
     status.trust = lambda: None if session.trust is None else session.trust.level
     commands.register(
@@ -310,7 +313,7 @@ def _attach_trust(
 async def _trust_command(session: Session[DepsT, OutputT], process: ClaiProcess[DepsT], args: list[str]) -> str:
     """`/trust` for `session`, which `_attach_trust` registers it on only when it gave the session a trust decision."""
     assert session.trust is not None, '`/trust` exists only on sessions that have a trust decision'
-    folder = trust_folder(agent_capabilities(session.agent) or (), Path(session.workspace))
+    folder = trust_folder(agent_capabilities(session.agent) or (), Path(session.workspace), session.agent_folder)
     return await process.run_trust_command(session.trust, folder, args)
 
 
@@ -338,6 +341,7 @@ def create_shell(
     only_plugins: Collection[str] | None = None,
     launch_plugins: Sequence[str] = (),
     trust: WorkspaceTrust | None = None,
+    agent_folder: Path | None = None,
 ) -> 'SessionRuntime[DepsT, OutputT]':
     """Build one session's runtime, without attaching terminal input in headless mode.
 
@@ -375,6 +379,7 @@ def create_shell(
         summary=summary,
         workspace=workspace,
     )
+    session.agent_folder = agent_folder
     session.model = settings.model
     session.model_chosen = 'model' in settings.model_fields_set
     session.tool_retries = settings.tool_retries
@@ -1277,6 +1282,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         child.tool_retries = self.session.tool_retries
         child.instructions = self.session.instructions
         child.trust = self.session.trust
+        child.agent_folder = self.session.agent_folder
         child.resolve_model = self.session.resolve_model
         child.expand_model = self.session.expand_model
         child.saved_context_window = self.session.saved_context_window

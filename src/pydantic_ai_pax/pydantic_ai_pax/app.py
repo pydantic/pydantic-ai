@@ -129,6 +129,7 @@ async def chat(
     only_plugins: Collection[str] | None = None,
     launch_plugins: Sequence[str] = (),
     on_resumable_exit: Callable[[str, Path], None] | None = None,
+    agent_folder: Path | None = None,
 ) -> None:
     """Start an asyncio terminal conversation with a caller-supplied agent.
 
@@ -155,6 +156,9 @@ async def chat(
     `/plugins add` load more. Nothing is saved for the plugins it leaves off.
     `on_resumable_exit` is called once as `chat` ends, also by an exception, with the ID and directory of the
     session the terminal showed last. It is not called for a session never saved, or when `/update` restarts Pax.
+    `agent_folder` is where the launch imported the agent, which a `LocalWorkspace('.')` it builds pins its root to; the
+    trust question is about that folder rather than the one `--worktree` or `--resume` moved to. `None` for the
+    stock agent and an agent you pass yourself.
     """
     # Before anything is drawn, as the CLI checks these before it starts.
     session_id = launch_session_id(resume=resume, session_id=session_id, fork=fork_session)
@@ -182,6 +186,7 @@ async def chat(
         background=background,
         only_plugins=only_plugins,
         launch_plugins=launch_plugins,
+        agent_folder=agent_folder,
     )
     with (
         theme.use(lambda: shell.context.settings.theme, background=background.colour, reported=background.reported),
@@ -329,6 +334,7 @@ def _create_home_shell(
     background: TerminalBackground,
     only_plugins: Collection[str] | None,
     launch_plugins: Sequence[str],
+    agent_folder: Path | None,
 ) -> SessionRuntime[DepsT, OutputT]:
     """Build the session Pax starts with, under the launch banner, in colours for the terminal's `background`."""
     with (
@@ -356,6 +362,7 @@ def _create_home_shell(
             settings_for=settings_for,
             only_plugins=only_plugins,
             launch_plugins=launch_plugins,
+            agent_folder=agent_folder,
         )
 
 
@@ -379,7 +386,12 @@ async def _decide_trust(
         lambda: (
             display_path(trust.scope.key),
             prompt_detail(
-                trust, trust_folder(agent_capabilities(shell.session.agent) or (), Path(shell.session.workspace))
+                trust,
+                trust_folder(
+                    agent_capabilities(shell.session.agent) or (),
+                    Path(shell.session.workspace),
+                    shell.session.agent_folder,
+                ),
             ),
         )
     )
@@ -521,6 +533,7 @@ def _reload_shell(
             transcript=transcript,
             load_plugins=load_plugins,
             workspace=Path(shell.session.workspace),
+            agent_folder=shell.session.agent_folder,
             settings_for=shell.context.settings_for,
             # The launch's limit, with what `/plugins enable` and `/plugins add` allowed since.
             only_plugins=shell.process.plugins.only,
@@ -592,6 +605,7 @@ def _opener(
             headless=True,
             load_plugins=load_plugins,
             workspace=directory or launched_in,
+            agent_folder=shell.session.agent_folder,
             process=shell.process,
             signals=False,
             settings_for=settings,
