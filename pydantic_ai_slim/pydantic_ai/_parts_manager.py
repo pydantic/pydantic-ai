@@ -734,6 +734,7 @@ class ModelResponsePartsManager:
         if (
             isinstance(part, ToolCallPartDelta | ToolCallPart | NativeToolCallPart)
             and part.tool_call_id == alias_id
+            and alias_id not in self._ambiguous_tool_call_ids
             and tool_call_id in (None, alias_id)
         ):
             return part_index

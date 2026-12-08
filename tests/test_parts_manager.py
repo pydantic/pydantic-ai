@@ -1319,3 +1319,21 @@ def test_tool_call_fallback_skips_an_id_two_calls_share():
         ToolCallPart(tool_name='get_weather', tool_call_id='call_1'),
         ToolCallPart(tool_name='get_secret', tool_call_id='call_1'),
     ]
+
+
+def test_tool_call_fallback_alias_is_dropped_once_its_id_is_shared():
+    """An alias made while an ID was unique stops resolving once a second call carries that ID.
+
+    Not VCR-backed, as above.
+    """
+    manager = ModelResponsePartsManager(model_request_parameters=ModelRequestParameters())
+    manager.handle_tool_call_delta(vendor_part_id=0, tool_name='get_weather', args=None, tool_call_id='call_1')
+    assert manager.handle_tool_call_delta(vendor_part_id=7, args='{}', tool_call_id='call_1') is not None
+    manager.handle_tool_call_delta(vendor_part_id=1, tool_name='get_secret', args=None, tool_call_id='call_1')
+
+    # A nameless chunk on the alias no longer lands on the first call.
+    assert manager.handle_tool_call_delta(vendor_part_id=7, args='{"key":"x"}') is None
+    assert manager.get_parts() == [
+        ToolCallPart(tool_name='get_weather', args='{}', tool_call_id='call_1'),
+        ToolCallPart(tool_name='get_secret', tool_call_id='call_1'),
+    ]
