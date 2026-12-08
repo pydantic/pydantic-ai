@@ -70,7 +70,12 @@ ANSWER = 'done'
 """What the suite's model answers once it has made its calls: every run's output."""
 
 _UNPROMPTED_REQUEST = 'model.unprompted_request'
-"""What the suite counts a model request without `PROMPT` under: a capability's own run on the run's model."""
+"""What the suite counts a model request without `PROMPT` under: a capability's own run on the run's model.
+
+The `n`th such request of a cell, from the second on, is counted under `f'{_UNPROMPTED_REQUEST}.{n}'`: a nested run's
+requests can't be told apart by content (`BrowserUse`'s browser agent sends one identical request per step), so each
+one gets a key of its own, and a recovery that makes them again counts keys the first run didn't.
+"""
 
 _NESTED: Counter[str] = Counter()
 """The requests the suite counted itself since the current cell started: its model's, and those of the stand-ins
@@ -124,7 +129,8 @@ def _scripted_model(made: Sequence[ToolCall], profile: ModelProfile | None) -> F
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         del info
         if not any(isinstance(part, UserPromptPart) and part.content == PROMPT for part in messages[0].parts):
-            _NESTED[_UNPROMPTED_REQUEST] += 1
+            made_before = sum(key.startswith(_UNPROMPTED_REQUEST) for key in _NESTED)
+            _NESTED[f'{_UNPROMPTED_REQUEST}.{made_before + 1}' if made_before else _UNPROMPTED_REQUEST] += 1
             return ModelResponse(parts=[TextPart(ANSWER)])
         step = sum(isinstance(message, ModelResponse) for message in messages)
         if step >= len(made):
