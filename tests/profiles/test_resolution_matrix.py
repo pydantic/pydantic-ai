@@ -757,6 +757,20 @@ def test_gpt_6_1_sol_sealed_system_blocks_on_every_route():
     assert openrouter_sol_profile is not None and openrouter_sol_profile.get('supports_inline_system_prompts') is True
 
 
+@pytest.mark.skipif(not openai_imports() or not bedrock_imports(), reason='openai or bedrock not installed')
+def test_routes_that_opt_into_the_native_role_keep_gpt_oss_off_it():
+    """OpenAI, Azure and Bedrock Mantle opt OpenAI models into the native role only where the model's profile allows it."""
+    routes = {
+        'openai': OpenAIProvider.model_profile('gpt-oss-120b'),
+        'azure': AzureProvider.model_profile('gpt-oss-120b'),
+        'bedrock-mantle': BedrockMantleProvider.model_profile('openai.gpt-oss-120b'),
+    }
+    assert {
+        route: profile.get('supports_inline_system_prompts', False) if profile else None
+        for route, profile in routes.items()
+    } == snapshot({'openai': False, 'azure': False, 'bedrock-mantle': False})
+
+
 @pytest.mark.skipif(not openai_imports(), reason='openai not installed')
 def test_openai_gpt_6_1_terra():
     """Terra retains GPT-6 Luna's capabilities, including disabling reasoning and Responses-only max effort."""

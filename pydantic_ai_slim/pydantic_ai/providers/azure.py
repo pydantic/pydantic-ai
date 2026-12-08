@@ -188,8 +188,8 @@ class AzureProvider(_OpenAISDKProvider):
             # A `system` message after a tool result is accepted, kept in place (the prompt-cache hit reaches
             # past it) and followed on Azure OpenAI's Chat Completions and Responses APIs (checked live with
             # `gpt-6-luna` and `gpt-6.1-sol` through the v1 API, 2026-11-24).
-            # Except GPT-6.1 Sol, which keeps the sealed `<system>` blocks its own profile asks for.
-            if not model_name.startswith('gpt-6.1-sol'):
+            # Except a model whose own profile turns the role off for `<system>` blocks, such as GPT-6.1 Sol.
+            if base.get('supports_inline_system_prompts') is not False:
                 base = merge_profile(base, ModelProfile(supports_inline_system_prompts=True))
             # Azure OpenAI serves the Responses API's `/responses/compact` endpoint for OpenAI models, like OpenAI.
             # https://learn.microsoft.com/en-us/azure/ai-foundry/openai/how-to/responses
