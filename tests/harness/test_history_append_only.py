@@ -407,6 +407,11 @@ ALLOWED: dict[str, Allowed] = {
         'Compaction rewrites history by design, once per accepted `compact_context` request from the model',
         _HISTORY,
     ),
+    # A compaction: it clears the superseded read and puts its note of what it cleared ahead of the history.
+    'DeduplicateFileReads': Allowed(
+        f'{_COMPACTION}: it clears superseded file reads, as documented, once the model reads a file again',
+        _HISTORY,
+    ),
     'PruneToolResults': Allowed(
         'Replaces the tool result the model pruned, once per accepted `prune_tool_result` call',
         (('messages', 'tool-return'),),
