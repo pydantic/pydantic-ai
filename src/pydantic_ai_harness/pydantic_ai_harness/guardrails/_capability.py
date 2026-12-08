@@ -587,16 +587,17 @@ class InputGuardrail(AbstractCapability[AgentDepsT]):
         # A copy an outer capability made of the prompt for this request keeps its timestamp, and is not a new input.
         self._prompt_texts.update((part.timestamp, _screened_text(part)) for part in prompt_parts)
 
-    def _is_prompt_copy(self, ctx: RunContext[AgentDepsT], part: _Screened) -> bool:
+    def _is_prompt_copy(self, part: _Screened, held: set[int]) -> bool:
         """Whether `part` is a copy of the prompt an outer capability made for this request only.
 
-        Such a copy keeps the prompt's timestamp but isn't in the run's history, which is where a message queued for
-        the run is: one that merely shares the timestamp, with other text, is a new input.
+        Such a copy keeps the prompt's timestamp but isn't in the run's history (`held` holds the identities of
+        its parts), which is where a message queued for the run is: one that merely shares the timestamp, with other
+        text, is a new input.
         """
         return (
             isinstance(part, UserPromptPart)
+            and id(part) not in held
             and any(part.timestamp == stamp for stamp, _ in self._prompt_texts)
-            and not any(part is held for message in ctx.messages for held in message.parts)
         )
 
     async def _screen_entering_parts(self, ctx: RunContext[AgentDepsT], request_context: ModelRequestContext) -> None:
@@ -606,10 +607,11 @@ class InputGuardrail(AbstractCapability[AgentDepsT]):
         holds it. A `block` ends the request as for the prompt, and a `replace` is written over the part and the copies
         of it that the request or the history holds, found once for the request.
         """
+        held = {id(part) for message in ctx.messages for part in message.parts}
         entering = [
             (part, _screening_key(part))
             for part in _entering_parts(request_context.messages)
-            if not self._is_prompt_copy(ctx, part)
+            if not self._is_prompt_copy(part, held)
         ]
         for part, key in entering:
             if key in self._replacements:

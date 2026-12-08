@@ -12647,7 +12647,7 @@ async def test_enqueued_messages_round_trip_through_stream(manage_system_prompt:
     They ride in a `pydantic_ai_enqueued_messages` activity, which the client keeps in its message list and
     only renders if it registered a renderer for that type, and load back as their own requests at the
     position they were delivered in. An enqueued system prompt is only sent when the frontend owns the
-    system prompt, since it would otherwise be stripped on the way back in.
+    system prompt, since it would otherwise come back as non-authoritative framed user-level data.
     """
     agent = _enqueuing_agent()
     user = UserMessage(id='user-1', content='Go')

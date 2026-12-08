@@ -14029,7 +14029,7 @@ async def test_enqueued_messages_stream(manage_system_prompt: Literal['server', 
 
     They ride in a `data-enqueued-messages` part, which the AI SDK keeps on the assistant message without
     rendering it. An enqueued system prompt is only sent when the frontend owns the system prompt, since it
-    would otherwise be stripped on the way back in. That they load back as their own requests, at the
+    would otherwise come back as non-authoritative framed user-level data. That they load back as their own requests, at the
     position they were delivered in, is checked with the real AI SDK client in `tests/ui_roundtrip`.
     """
 

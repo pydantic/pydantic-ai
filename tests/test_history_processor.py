@@ -2572,13 +2572,16 @@ async def test_reinject_system_prompt_replace_keeps_an_unchanged_prompt_in_place
         )
     else:
         assert second is first
-        head, client_prompt, prompt = second.parts
-        assert head == SystemPromptPart(
-            content='Server prompt', timestamp=IsDatetime(), dynamic_ref=server_prompt.__qualname__
-        )
         # The client's own system prompt isn't the agent's, so it is kept as framed data at the user's authority.
-        assert client_prompt == lowered_system_prompt('Client prompt')
-        assert prompt == UserPromptPart(content='Hi', timestamp=IsDatetime())
+        assert second.parts == snapshot(
+            [
+                SystemPromptPart(
+                    content='Server prompt', timestamp=IsDatetime(), dynamic_ref=server_prompt.__qualname__
+                ),
+                lowered_system_prompt('Client prompt'),
+                UserPromptPart(content='Hi', timestamp=IsDatetime()),
+            ]
+        )
 
 
 async def test_resumed_run_tagging_the_resumed_request_ignores_an_earlier_look_alike(monkeypatch: pytest.MonkeyPatch):

@@ -2013,9 +2013,9 @@ async def test_reinject_system_prompt_capability_does_not_mutate_input_history()
     assert history_request.parts == original_parts, 'capability mutated caller-owned ModelRequest'
 
 
-async def test_reinject_system_prompt_capability_replace_drops_system_only_requests():
-    """When `replace_existing=True` strips the only parts in a `ModelRequest`, the request is
-    dropped from the history rather than left as an empty placeholder.
+async def test_reinject_system_prompt_capability_replace_lowers_a_system_only_request():
+    """When `replace_existing=True` meets a `ModelRequest` of only a foreign system prompt, the prompt is lowered to
+    framed data at the user's authority, so the request stays and is not left as an empty placeholder.
     """
     captured: list[list[ModelMessage]] = []
 
