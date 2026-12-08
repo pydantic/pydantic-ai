@@ -177,12 +177,30 @@ def local_workspace_provider() -> str:
     return 'local' if supports_local_workspace() else 'windows'
 
 
-def _preserve_group_workspace(capability: AgentCapability[DepsT]) -> AgentCapability[DepsT]:
-    """Wrap a `CombinedCapability` subclass overriding `get_workspace` so combining does not flatten it."""
+_WRAP_UP_ID: str = WrapUpAtLimits[object]().id or 'wrap_up_at_limits'
+
+
+@dataclass
+class _FallbackWrapUp(WrapUpAtLimits[DepsT]):
+    """Pax's run-level `WrapUpAtLimits`: stands aside when another capability already registered its `id`."""
+
+    # No `id`, so core never lets this replace an agent-level capability returned late by a factory.
+    id: str | None = field(default=None, kw_only=True)
+
+    async def before_model_request(
+        self, ctx: RunContext[DepsT], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        if _WRAP_UP_ID in ctx.capabilities:
+            return request_context
+        return await super().before_model_request(ctx, request_context)
+
+
+def _preserve_combined_subclass(capability: AgentCapability[DepsT]) -> AgentCapability[DepsT]:
+    """Wrap a `CombinedCapability` subclass so combining with `WrapUpAtLimits` does not flatten its overrides."""
     if not isinstance(capability, AbstractCapability):
         return capability
     typed = cast('AbstractCapability[DepsT]', capability)
-    if isinstance(typed, CombinedCapability) and type(typed).get_workspace is not CombinedCapability.get_workspace:
+    if isinstance(typed, CombinedCapability) and type(typed) is not CombinedCapability:
         return WrapperCapability[DepsT](typed)
     return typed
 
@@ -1517,14 +1535,12 @@ class Session(Generic[DepsT, OutputT]):
         if self._add_local_workspace(capabilities) and _stale_local_workspace(previous, self.workspace):
             # A conversation resumed from another directory: work in this session's.
             workspace = 'new'
-        if self.usage_limits is not None:
-            wrap_up = WrapUpAtLimits[DepsT]()
-            if wrap_up.id is None or not _has_capability_id(
-                [*(agent_capabilities(self.agent) or ()), *capabilities], wrap_up.id
-            ):
-                capabilities = [_preserve_group_workspace(cap) for cap in capabilities]
-                # Last, after compaction, so the wrap-up sees what a summary spent before the request.
-                capabilities.append(wrap_up)
+        if self.usage_limits is not None and not _has_capability_id(
+            [*(agent_capabilities(self.agent) or ()), *capabilities], _WRAP_UP_ID
+        ):
+            capabilities = [_preserve_combined_subclass(cap) for cap in capabilities]
+            # Last, after compaction, so the wrap-up sees what a summary spent before the request.
+            capabilities.append(_FallbackWrapUp[DepsT]())
         return run_model, capabilities, workspace
 
     async def prompt(self, text: str | None, *, images: Sequence[BinaryContent] = ()) -> AgentRunResult[OutputT]:

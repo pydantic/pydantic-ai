@@ -7,11 +7,11 @@ from pathlib import Path
 import pytest
 
 from pydantic_ai import Agent
-from pydantic_ai.capabilities import AbstractCapability, CombinedCapability, LocalWorkspace
-from pydantic_ai.exceptions import UsageLimitExceeded
-from pydantic_ai.messages import ModelMessage, ModelRequest, ToolReturnPart, UserPromptPart
+from pydantic_ai.capabilities import AbstractCapability, CombinedCapability, LocalWorkspace, WrapperCapability
+from pydantic_ai.exceptions import ModelRetry, UsageLimitExceeded
+from pydantic_ai.messages import ModelMessage, ModelRequest, ToolCallPart, ToolReturnPart, UserPromptPart
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
-from pydantic_ai.tools import RunContext
+from pydantic_ai.tools import RunContext, ToolDefinition
 from pydantic_ai.usage import UsageLimits
 from pydantic_ai.workspaces import LocalWorkspaceBackend, WorkspaceBackend, WorkspaceRef
 from pydantic_ai_harness.wrap_up_at_limits import DEFAULT_WRAP_UP_PROMPT, WrapUpAtLimits, wrapped_up_by
@@ -213,3 +213,68 @@ async def test_session_wrap_up_keeps_group_plugin_workspace_override(tmp_path: P
     assert result.output == 'what I found so far'
     assert wrapped_up_by(result.new_messages()) == 'request_limit'
     assert working_dirs == [str(sandbox.resolve())]
+
+
+async def test_session_wrap_up_keeps_group_plugin_hook_override() -> None:
+    """Appending `WrapUpAtLimits` must not flatten a `CombinedCapability` plugin that overrides a hook."""
+    blocked: list[str] = []
+
+    class GuardGroup(CombinedCapability[None]):
+        async def before_tool_execute(
+            self,
+            ctx: RunContext[None],
+            *,
+            call: ToolCallPart,
+            tool_def: ToolDefinition,
+            args: dict[str, object],
+        ) -> dict[str, object]:
+            blocked.append(call.tool_name)
+            raise ModelRetry('denied by group')
+
+    sent: list[Sent] = []
+    session = Session(
+        _busy_agent(sent),
+        deps=None,
+        plugins=[GuardGroup([AbstractCapability[None]()])],
+        usage_limits=UsageLimits(request_limit=2),
+    )
+    result = await session.prompt('look around')
+    assert result.output == 'what I found so far'
+    assert wrapped_up_by(result.new_messages()) == 'request_limit'
+    assert blocked == ['look']
+
+
+async def test_session_wrap_up_keeps_factory_wrapped_wrap_up_guard() -> None:
+    """A late-bound factory returning a `WrapperCapability` around `WrapUpAtLimits` is not replaced."""
+    checked: list[str] = []
+
+    class GuardedWrapUp(WrapperCapability[None]):
+        async def before_tool_execute(
+            self,
+            ctx: RunContext[None],
+            *,
+            call: ToolCallPart,
+            tool_def: ToolDefinition,
+            args: dict[str, object],
+        ) -> dict[str, object]:
+            checked.append(call.tool_name)
+            return args
+
+    def factory(ctx: RunContext[None]) -> AbstractCapability[None]:
+        return GuardedWrapUp(WrapUpAtLimits[None](prompt='Factory wrap up.'))
+
+    sent: list[Sent] = []
+    agent = Agent(_busy_model(sent, 'look'), deps_type=type(None), capabilities=[factory])
+
+    @agent.tool_plain
+    def look(path: str) -> str:
+        return f'more to look at in {path}'
+
+    result = await Session(agent, deps=None, usage_limits=UsageLimits(request_limit=2)).prompt('look around')
+    assert result.output == 'what I found so far'
+    assert wrapped_up_by(result.new_messages()) == 'request_limit'
+    assert checked == ['look']
+    assert [(request.notes, request.tool_choice) for request in sent] == [
+        ([], None),
+        (['Factory wrap up.'], 'none'),
+    ]
