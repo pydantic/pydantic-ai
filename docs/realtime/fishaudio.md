@@ -39,7 +39,9 @@ version.
 ## Before you connect
 
 1. Create and **publish** the agent in the Fish Audio console or through the Fish Audio API, and copy its
-   `agent_id`. Sessions can only connect to a published (`live`) version.
+   `agent_id`. Sessions can only connect to a published (`live`) version. Leave public access
+   (`public_enabled`) disabled for backend-controlled agents so callers cannot start billed sessions
+   directly with Fish Audio.
 2. Add `'system_prompt'` to the agent's `overrides_allowed` if the Pydantic AI agent defines instructions
    or a system prompt, plus the entry for each override setting you use (see
    [Configuration ownership](#configuration-ownership)).
@@ -142,7 +144,8 @@ model = FishAudioAgentsRealtimeModel('agent_example', settings=settings)
 
 !!! warning "Recording and tool event defaults"
     Fish Audio's server defaults are `record_audio=true` and `tool_events=true`. Set
-    `fishaudio_agents_record_audio=False` if callers have not consented to audio recording. When
+    `fishaudio_agents_record_audio=False` if callers have not consented to audio recording (Fish Audio
+    still retains the session record and conversation transcript). When
     `tool_events` is enabled, server-side tool inputs and outputs are broadcast over the LiveKit
     `agent-event` data channel; set `fishaudio_agents_tool_events=False` if server-side webhook or MCP
     tools carry sensitive payloads that should not reach the client channel.

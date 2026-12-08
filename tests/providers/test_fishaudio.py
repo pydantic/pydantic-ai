@@ -38,11 +38,19 @@ async def test_fishaudio_provider_passes_http_client_through() -> None:
         assert provider._own_http_client is None  # pyright: ignore[reportPrivateUsage]
 
 
-async def test_fishaudio_provider_replaces_recreated_http_client() -> None:
+async def test_fishaudio_provider_reentry_recreates_http_client() -> None:
     provider = FishAudioProvider(api_key='api-key')
-    async with httpx2.AsyncClient() as replacement:
-        provider._set_http_client(replacement)  # pyright: ignore[reportPrivateUsage]
-        assert provider.client is replacement
+
+    async with provider:
+        first_client = provider.client
+        assert not first_client.is_closed
+    assert first_client.is_closed
+
+    async with provider:
+        second_client = provider.client
+        assert not second_client.is_closed
+        assert second_client is not first_client
+    assert second_client.is_closed
 
 
 def test_fishaudio_provider_leaves_the_realtime_profile_to_the_model() -> None:
