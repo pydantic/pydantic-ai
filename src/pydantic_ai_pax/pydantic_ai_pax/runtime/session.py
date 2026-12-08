@@ -177,9 +177,6 @@ def local_workspace_provider() -> str:
     return 'local' if supports_local_workspace() else 'windows'
 
 
-_WRAP_UP_ID = 'wrap_up_at_limits'
-
-
 @dataclass
 class _FallbackWrapUp(WrapUpAtLimits[DepsT]):
     """Pax's run-level `WrapUpAtLimits`: stands aside when another capability owns its `id`."""
@@ -190,7 +187,7 @@ class _FallbackWrapUp(WrapUpAtLimits[DepsT]):
     async def before_model_request(
         self, ctx: RunContext[DepsT], request_context: ModelRequestContext
     ) -> ModelRequestContext:
-        if _WRAP_UP_ID in ctx.active_capability_ids:
+        if 'wrap_up_at_limits' in ctx.active_capability_ids:
             return request_context
         return await super().before_model_request(ctx, request_context)
 
