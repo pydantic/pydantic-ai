@@ -78,7 +78,7 @@ def _asked(view: SessionView) -> str:
             for question in request.questions
         ]
     if any(request.needs_user_approval for request in view.questions.values()):
-        lines.append('Something waits for the user to approve it.')
+        lines.append('A tool call or a plan waits for the user to approve it.')
     return '\n'.join(lines)
 
 

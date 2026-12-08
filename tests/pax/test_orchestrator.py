@@ -506,14 +506,14 @@ async def test_the_user_alone_answers_a_workspace_sessions_approvals(
         refused = refused_approval(request)
         assert (waited, answered, again, made.ran) == (held, refused, held, [])
         read = await tools.session_read(workspace)
-        assert 'Something waits for the user to approve it.' in read and 'Question request' not in read
+        assert 'A tool call or a plan waits for the user to approve it.' in read and 'Question request' not in read
 
         # A delegated task can ask meanwhile: its question is listed for `session_answer`, the card is not.
         colour = QuestionInfo(header='Colour', question='Which colour?', options=[Option(label='Red')])
         view.apply(QuestionAsked(questions=Questions(id='task', questions=[colour], asker='Task [12345678]')))
         assert await tools.session_wait(workspace, timeout=10) == (
             f'Workspace {workspace} asks:\nQuestion request task:\n  - Colour: Which colour? Options: Red\n'
-            'Something waits for the user to approve it.\nAnswer with `session_answer`.'
+            'A tool call or a plan waits for the user to approve it.\nAnswer with `session_answer`.'
         )
         view.apply(QuestionClosed(id='task'))
 
@@ -565,7 +565,7 @@ async def test_the_user_alone_answers_a_held_call_and_a_plan(tmp_path: Path, rep
             read = await tools.session_read(workspace)
             answered = await tools.session_answer(workspace, 'held', [SessionAnswer(header=header, selected=[label])])
             assert (waited, answered, decided) == (waiting_for_approval(workspace), refused_approval('held'), [])
-            assert 'Something waits for the user to approve it.' in read and 'Question request' not in read
+            assert 'A tool call or a plan waits for the user to approve it.' in read and 'Question request' not in read
             service.channel(session).answer('held', [AskUserAnswer(header=header, selected=(label,))])
         [decision] = decided
         assert decision.approved
