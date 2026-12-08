@@ -783,16 +783,7 @@ class TestInputGuardrailRedaction:
             sent.append(str(messages))
             return ModelResponse(parts=[TextPart(content='ok')])
 
-        class RoundTrip(AbstractCapability[None]):
-            async def before_model_request(
-                self, ctx: RunContext[None], request_context: ModelRequestContext
-            ) -> ModelRequestContext:
-                request_context.messages = ModelMessagesTypeAdapter.validate_json(
-                    ModelMessagesTypeAdapter.dump_json(request_context.messages)
-                )
-                return request_context
-
-        agent = Agent(FunctionModel(respond), capabilities=[RoundTrip(), InputGuardrail(guard=guard)])
+        agent = Agent(FunctionModel(respond), capabilities=[_RoundTripHistory(), InputGuardrail(guard=guard)])
         source = ModelSource('agent that delegated your task to you')
         task = ParentMessagePart(content='the task', source=source)
         steering = ParentMessagePart(content='also the secret', source=source)
@@ -816,21 +807,12 @@ class TestInputGuardrailRedaction:
             sent.append(str(messages))
             return ModelResponse(parts=[TextPart(content='ok')])
 
-        class RoundTrip(AbstractCapability[None]):
-            async def before_model_request(
-                self, ctx: RunContext[None], request_context: ModelRequestContext
-            ) -> ModelRequestContext:
-                request_context.messages = ModelMessagesTypeAdapter.validate_json(
-                    ModelMessagesTypeAdapter.dump_json(request_context.messages)
-                )
-                return request_context
-
         guard = InputGuardrail(
             guard=lambda prompt: (
                 GuardrailResult.replace('[redacted]') if 'secret' in prompt else GuardrailResult.allow()
             )
         )
-        agent = Agent(FunctionModel(respond), capabilities=[RoundTrip(), guard])
+        agent = Agent(FunctionModel(respond), capabilities=[_RoundTripHistory(), guard])
         task = ParentMessagePart(content='the secret task', source=ModelSource('agent that delegated your task to you'))
 
         await agent.run(None, message_history=[ModelRequest(parts=[task])])
@@ -2265,6 +2247,18 @@ class _AppendSecretToPrompt(AbstractCapability[Any]):
         assert isinstance(prompt.content, str)
         prompt.content = f'{prompt.content}\ncontext: {_SECRET}'
         return await handler(request_context)
+
+
+class _RoundTripHistory(AbstractCapability[Any]):
+    """Replaces this request's messages with a copy made by saving and loading them, as a durable resume would."""
+
+    async def before_model_request(
+        self, ctx: RunContext[Any], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        request_context.messages = ModelMessagesTypeAdapter.validate_json(
+            ModelMessagesTypeAdapter.dump_json(request_context.messages)
+        )
+        return request_context
 
 
 @dataclasses.dataclass
