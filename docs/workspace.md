@@ -72,7 +72,7 @@ tools that work in whatever workspace the run has.
 `LocalWorkspace` runs the model's commands on your machine, as you. To run them somewhere isolated, swap
 it for a sandbox. Your tools, such as the `execute` tool above or `Coder` here, now run there:
 
-```python {test="skip" lint="skip"}
+```python {test="skip - needs an E2B API key" lint="skip"}
 from pydantic_ai import Agent
 from pydantic_ai_harness.coder import Coder
 from pydantic_ai_harness.e2b_sandbox import E2BSandbox
@@ -487,11 +487,12 @@ Anything you wrap around a workspace for one run would be dropped, so:
 [`WindowsWorkspace`][pydantic_ai.capabilities.WindowsWorkspace]. It takes the same options and isolates
 nothing either.
 
-- Commands run in `pwsh` when it is on `PATH`, and in Windows PowerShell otherwise.
+- Commands run in `pwsh` when it is on `PATH`, and in Windows PowerShell otherwise. Either way, errors reach
+  `stderr` as text.
 - Commands get only the variables Windows tools need to start, plus `env`.
 - A timeout or cancellation ends the processes a command started.
 
-```python {test="skip"}
+```python {test="skip - runs only on Windows"}
 from pydantic_ai import Agent
 from pydantic_ai.capabilities import WindowsWorkspace
 

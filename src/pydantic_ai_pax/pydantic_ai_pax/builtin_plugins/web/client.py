@@ -284,8 +284,10 @@ class SessionView:
         self._changed = anyio.Event()
 
     def _dequeue(self, *, command: bool) -> None:
-        if self._queued and self._queued[0].command is command:
-            self._queued.pop(0)
+        # A command such as `/compact` may start ahead of prompts sent before it.
+        sent = next((sent for sent in self._queued if sent.command is command), None)
+        if sent is not None:
+            self._queued.remove(sent)
 
     async def send(self, text: str) -> None:
         """Enter a prompt or `/command`, counted as queued until it starts."""
