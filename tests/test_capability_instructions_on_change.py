@@ -36,7 +36,7 @@ async def test_literal_part_changed_between_runs_appends_instead_of_rewriting_th
         agent = Agent(
             TestModel(custom_output_text='ok'),
             capabilities=[
-                Capability[None](id='plugin', instructions=InstructionPart(text, name='style', on_change='append'))
+                Capability[object](id='plugin', instructions=InstructionPart(text, name='style', on_change='append'))
             ],
         )
         result = await agent.run('Go.', message_history=history)
