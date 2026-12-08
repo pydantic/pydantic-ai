@@ -2014,8 +2014,8 @@ async def test_reinject_system_prompt_capability_does_not_mutate_input_history()
 
 
 async def test_reinject_system_prompt_capability_replace_lowers_a_system_only_request():
-    """When `replace_existing=True` meets a `ModelRequest` of only a foreign system prompt, the prompt is lowered to
-    framed data at the user's authority, so the request stays and is not left as an empty placeholder.
+    """When `replace_existing=True` forwarding foreign prompts meets a `ModelRequest` of only a foreign system prompt,
+    the prompt is lowered to framed data at the user's authority, so the request stays and is not left as an empty placeholder.
     """
     captured: list[list[ModelMessage]] = []
 
@@ -2033,7 +2033,7 @@ async def test_reinject_system_prompt_capability_replace_lowers_a_system_only_re
     await agent.run(
         'Follow up',
         message_history=history,
-        capabilities=[ReinjectSystemPrompt(replace_existing=True)],
+        capabilities=[ReinjectSystemPrompt(replace_existing=True, forward_foreign_prompts=True)],
     )
 
     assert len(captured) == 1
@@ -2236,12 +2236,14 @@ _STORED_SYSTEM_NOTE = (
 
 
 async def test_reinject_system_prompt_replace_lowers_foreign_prompts_and_keeps_mid_run_system_prompts():
-    """`replace_existing=True` lowers the other system prompts the run started with, and keeps ones added during it.
+    """Forwarding foreign prompts lowers the other system prompts the run started with, and keeps ones added during it.
 
     The agent's own prompt is the only system prompt left: the history's is framed data on the user's side, which is
     what it'd be had `sanitize_messages` loaded it.
     """
-    agent, requests = _steering_agent(capabilities=[ReinjectSystemPrompt(replace_existing=True)])
+    agent, requests = _steering_agent(
+        capabilities=[ReinjectSystemPrompt(replace_existing=True, forward_foreign_prompts=True)]
+    )
     history: list[ModelMessage] = [
         ModelRequest(parts=[SystemPromptPart('Client prompt'), UserPromptPart('Hi')]),
         ModelResponse(parts=[TextPart('Hello')]),
@@ -2262,7 +2264,7 @@ async def test_reinject_system_prompt_replace_strips_history_prompts_for_an_agen
 
     The client's prompt sits after a user prompt, out of the head, where there's nothing to compare it with.
     """
-    agent = Agent(TestModel(), capabilities=[ReinjectSystemPrompt(replace_existing=True)])
+    agent = Agent(TestModel(), capabilities=[ReinjectSystemPrompt(replace_existing=True, forward_foreign_prompts=True)])
     history: list[ModelMessage] = [
         ModelRequest(parts=[UserPromptPart('Hi'), SystemPromptPart('Client prompt')]),
         ModelResponse(parts=[TextPart('Hello')]),

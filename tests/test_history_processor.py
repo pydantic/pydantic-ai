@@ -33,7 +33,7 @@ from pydantic_ai.usage import RequestUsage
 
 from ._inline_snapshot import snapshot
 from .append_only import inject_clock
-from .conftest import IsDatetime, IsInstance, IsStr, lowered_system_prompt
+from .conftest import IsDatetime, IsInstance, IsStr
 from .function_model_prefix import HOOK_REWRITES_REQUEST
 
 
@@ -2936,13 +2936,12 @@ async def test_reinject_system_prompt_replace_keeps_an_unchanged_prompt_in_place
         )
     else:
         assert second is first
-        # The client's own system prompt isn't the agent's, so it is kept as framed data at the user's authority.
+        # The client's own system prompt isn't the agent's, so it is removed.
         assert second.parts == snapshot(
             [
                 SystemPromptPart(
                     content='Server prompt', timestamp=IsDatetime(), dynamic_ref=server_prompt.__qualname__
                 ),
-                lowered_system_prompt('Client prompt'),
                 UserPromptPart(content='Hi', timestamp=IsDatetime()),
             ]
         )
