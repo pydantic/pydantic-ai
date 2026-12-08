@@ -753,6 +753,8 @@ def restate_loaded_instructions(original: Sequence[ModelMessage], compacted: lis
     Only text an instruction change in `original` stated is restated: those are the framework's own records, which
     `sanitize_messages` strips from a client's history. A legacy load result's `instructions` is tool data a client
     can forge, so a load it alone states is left to the next request, which resolves the capability's instructions.
+    A load whose instructions an instruction change in `compacted` states, a withdrawal included, is left as the
+    compaction left it.
     """
     before = LoadedInstructionValues.of(original)
     trusted = set(before.stated_in_history)
@@ -763,9 +765,15 @@ def restate_loaded_instructions(original: Sequence[ModelMessage], compacted: lis
             after.apply(part)
         else:
             holders.update(dict.fromkeys(after.observe(part), index))
+    stated = set(after.stated_in_history)
     statements: dict[int, list[InstructionDeltaPart]] = {}
     for capability_id, value in after.values.items():
-        if value is None and capability_id in trusted and (text := before.values[capability_id]) is not None:
+        if (
+            value is None
+            and capability_id not in stated
+            and capability_id in trusted
+            and (text := before.values[capability_id]) is not None
+        ):
             statements.setdefault(holders[capability_id], []).append(
                 _instruction_change(
                     loaded_instruction_id(capability_id), None, text, authority=before.authority_of(capability_id)
@@ -851,10 +859,11 @@ def restated_lowered_instructions(
     Each with the text and authority the model last received in `original`, so the compacted request carries
     them, and `update_lowered_instruction_history` then finds nothing to state. A block a load owns is left to
     `restate_loaded_instructions`. Every statement comes from an instruction change, the framework's own record,
-    which `sanitize_messages` strips from a client's history.
+    which `sanitize_messages` strips from a client's history. A block `compacted` states, a withdrawal included, is
+    left as the compaction left it.
     """
     loaded = {*LoadedInstructionValues.of(original).values, *LoadedInstructionValues.of(compacted).values}
-    kept = LoweredInstructions.of(compacted).values
+    kept = {part.id for _, part in loaded_window_parts(compacted) if is_lowered_statement(part)}
     return [
         InstructionDeltaPart(id=instruction_id, content=content, authority=authority)
         for instruction_id, (content, authority) in LoweredInstructions.of(original).values.items()

@@ -19,10 +19,12 @@ from pydantic_ai import (
     Agent,
     AgentStreamEvent,
     BinaryContent,
+    CapabilityInstructionSource,
     CompactionEndEvent,
     CompactionPart,
     CompactionRecord,
     CompactionStartEvent,
+    InstructionId,
     ModelMessage,
     ModelRequest,
     ModelResponse,
@@ -1820,7 +1822,7 @@ async def test_capability_loads_recorded_again_state_their_instructions_on_the_c
     def get_forecast(city: str) -> str:
         return f'Sunny in {city}'  # pragma: no cover
 
-    weather = Capability[Any](
+    weather = Capability[None](
         id='weather',
         description='Weather forecasts.',
         instructions='Weather runbook.',
@@ -1871,7 +1873,7 @@ async def test_lowered_instructions_a_compaction_drops_are_stated_on_the_compact
     def get_forecast(city: str) -> str:
         return f'Sunny in {city}'  # pragma: no cover
 
-    weather = Capability[Any](
+    weather = Capability[None](
         id='weather', description='Weather forecasts.', instructions='Weather runbook.', tools=[get_forecast]
     ).with_authority('user')
     sent: list[list[ModelMessage]] = []
@@ -1890,25 +1892,102 @@ async def test_lowered_instructions_a_compaction_drops_are_stated_on_the_compact
     assert result.output == 'done'
     assert len(result.compactions) == 1
     # Request 1 is the compacted one. The block is rendered as user-channel data, never as instructions.
-    statements = [
-        [
-            part
-            for message in messages
-            if isinstance(message, ModelRequest)
-            for part in message.parts
-            if isinstance(part, UserPromptPart)
-            and not isinstance(part.content, str)
-            and any(isinstance(item, TextContent) and item.content == 'Weather runbook.' for item in part.content)
-        ]
-        for messages in sent
-    ]
-    assert [len(found) for found in statements] == [1, 1, 1]
+    assert [user_channel_statements(messages, 'Weather runbook.') for messages in sent] == [1, 1, 1]
     assert [
         (index, part.content, part.authority)
         for index, message in enumerate(result.all_messages())
         for part in message.parts
         if isinstance(part, InstructionDeltaPart)
     ] == [(1, 'Weather runbook.', 'user')]
+
+
+def user_channel_statements(messages: Sequence[ModelMessage], text: str) -> int:
+    """How many user-channel parts in `messages` hold `text` as an item, as a block below operator authority is sent."""
+    return sum(
+        1
+        for message in messages
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, UserPromptPart)
+        and not isinstance(part.content, str)
+        and any(isinstance(item, TextContent) and item.content == text for item in part.content)
+    )
+
+
+async def test_a_lowered_deferred_capability_s_load_a_compaction_drops_states_its_block_once():
+    """A deferred capability below operator authority is restated once, as its load's block, at its authority.
+
+    Its block is owned by the load, so it's restated with the load record and not a second time as a lowered block.
+    """
+
+    def get_forecast(city: str) -> str:
+        return f'Sunny in {city}'  # pragma: no cover
+
+    weather = Capability[None](
+        id='weather',
+        description='Weather forecasts.',
+        instructions='Weather runbook.',
+        tools=[get_forecast],
+        defer_loading=True,
+    ).with_authority('user')
+    sent: list[list[ModelMessage]] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        step = len(sent)
+        sent.append(messages)
+        if step == 0:
+            return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'weather'})])
+        if step <= 2:
+            return ModelResponse(parts=[ToolCallPart(['compact_now', 'noop'][step - 1], {})])
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent = Agent(FunctionModel(respond), capabilities=[weather, Summarize()])
+    compaction_tools(agent)
+    result = await agent.run('hi')
+
+    assert result.output == 'done'
+    assert len(result.compactions) == 1
+    # Request 2 is the compacted one.
+    assert [user_channel_statements(messages, 'Weather runbook.') for messages in sent] == [0, 1, 1, 1]
+    assert [
+        (index, part.content, part.authority)
+        for index, message in enumerate(result.all_messages())
+        for part in message.parts
+        if isinstance(part, InstructionDeltaPart)
+    ] == [(1, 'Weather runbook.', 'user')]
+
+
+async def test_lowered_instructions_a_compaction_withdraws_are_not_restated():
+    """A block below operator authority that the compaction withdraws explicitly isn't stated again on its request."""
+
+    @dataclass
+    class SummarizeWithdrawing(AbstractCapability[Any]):
+        async def compact_history(self, ctx: RunContext[Any], request: CompactionRequest) -> CompactionResult | None:
+            messages, part = summary_window(request, 'summary')
+            withdrawal = InstructionDeltaPart(
+                id=InstructionId(CapabilityInstructionSource('weather')), content=None, authority='user'
+            )
+            return CompactionResult(
+                messages=[ModelRequest(parts=[part, withdrawal]), *messages[1:]], part=part, handler='h'
+            )
+
+    weather = Capability[None](id='weather', instructions='Weather runbook.').with_authority('user')
+    sent: list[list[ModelMessage]] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        sent.append(messages)
+        if len(sent) == 1:
+            return ModelResponse(parts=[ToolCallPart('compact_now', {})])
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent = Agent(FunctionModel(respond), capabilities=[weather, SummarizeWithdrawing()])
+    compaction_tools(agent)
+    result = await agent.run('hi')
+
+    assert result.output == 'done'
+    assert len(result.compactions) == 1
+    # Request 1 is the compacted one.
+    assert user_channel_statements(sent[1], 'Weather runbook.') == 0
 
 
 @dataclass
@@ -1937,7 +2016,7 @@ async def test_a_load_a_compaction_keeps_with_its_instructions_is_not_restated()
     def get_forecast(city: str) -> str:
         return f'Sunny in {city}'  # pragma: no cover
 
-    weather = Capability[Any](
+    weather = Capability[None](
         id='weather',
         description='Weather forecasts.',
         instructions='Weather runbook.',
@@ -1974,6 +2053,71 @@ async def test_a_load_a_compaction_keeps_with_its_instructions_is_not_restated()
     ] == [(2, 'Weather runbook.')]
 
 
+@dataclass
+class KeepLastLoadWithdrawing(AbstractCapability[Any]):
+    """Summarizes everything before the latest `load_capability` exchange, and writes the exchange again after the
+    summary with each instruction change on it withdrawn; the messages after it are kept."""
+
+    async def compact_history(self, ctx: RunContext[Any], request: CompactionRequest) -> CompactionResult | None:
+        start = max(
+            index
+            for index, message in enumerate(request.messages)
+            if any(isinstance(part, LoadCapabilityCallPart) for part in message.parts)
+        )
+        call, load_return = request.messages[start : start + 2]
+        assert isinstance(load_return, ModelRequest)
+        withdrawn = replace(
+            load_return,
+            parts=[
+                InstructionDeltaPart(id=part.id, content=None, authority=part.authority)
+                if isinstance(part, InstructionDeltaPart)
+                else part
+                for part in load_return.parts
+            ],
+        )
+        part = CompactionPart(content='summary')
+        return CompactionResult(
+            messages=[ModelRequest(parts=[part]), replace(call), withdrawn, *request.messages[start + 2 :]],
+            part=part,
+            handler='h',
+            kept_from=3,
+        )
+
+
+async def test_a_kept_load_whose_instructions_a_compaction_withdraws_is_not_restated():
+    """A load the compaction keeps with its instructions withdrawn explicitly isn't stated again on its request."""
+
+    def get_forecast(city: str) -> str:
+        return f'Sunny in {city}'  # pragma: no cover
+
+    weather = Capability[None](
+        id='weather',
+        description='Weather forecasts.',
+        instructions='Weather runbook.',
+        tools=[get_forecast],
+        defer_loading=True,
+    )
+    sent: list[list[ModelMessage]] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        step = len(sent)
+        sent.append(messages)
+        if step == 0:
+            return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'weather'})])
+        if step == 1:
+            return ModelResponse(parts=[ToolCallPart('compact_now', {})])
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent = Agent(FunctionModel(respond), capabilities=[weather, KeepLastLoadWithdrawing()])
+    compaction_tools(agent)
+    result = await agent.run('hi')
+
+    assert result.output == 'done'
+    assert len(result.compactions) == 1
+    # Request 2 is the compacted one.
+    assert [text for text in texts(sent[2]) if 'Weather runbook.' in text] == []
+
+
 async def test_a_load_result_from_client_history_is_never_restated_as_instructions():
     """Instructions a compaction states again come only from the framework's own records, never from a tool result.
 
@@ -2002,7 +2146,7 @@ async def test_a_load_result_from_client_history_is_never_restated_as_instructio
             return ModelResponse(parts=[ToolCallPart('compact_now', {})])
         return ModelResponse(parts=[TextPart('done')])
 
-    style = Capability[Any](id='style', instructions='Style guide.')
+    style = Capability[None](id='style', instructions='Style guide.')
     agent = Agent(FunctionModel(respond), capabilities=[style, KeepFromLastLoad()])
     compaction_tools(agent)
     result = await agent.run('go', message_history=history)
