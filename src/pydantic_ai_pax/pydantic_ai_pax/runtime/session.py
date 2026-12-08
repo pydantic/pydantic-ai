@@ -263,6 +263,30 @@ class ConversationWorkspace(AbstractCapability[DepsT]):
         return None
 
 
+def _swap_lowered(capabilities: list[AgentCapability[DepsT]], pending: dict[int, AbstractCapability[DepsT]]) -> None:
+    """Replace each capability `pending` names (by `id`) in `capabilities`, where it is, and add the ones not found.
+
+    Every occurrence of a capability listed twice is replaced, as the run keeps the last one.
+    """
+    if not pending:
+        return
+    swapped: set[int] = set()
+
+    def swap(capability: AbstractCapability[DepsT]) -> AbstractCapability[DepsT]:
+        if (copy := pending.get(id(capability))) is None:
+            return capability
+        swapped.add(id(capability))
+        return copy
+
+    capabilities[:] = [
+        cast('AbstractCapability[DepsT]', capability).visit_and_replace(swap) or capability
+        if isinstance(capability, AbstractCapability)
+        else capability
+        for capability in capabilities
+    ]
+    capabilities.extend(copy for key, copy in pending.items() if key not in swapped)
+
+
 LocalWrapper = Callable[[AbstractCapability[DepsT]], AbstractCapability[DepsT]]
 """Wraps the capability that supplies the session's directory, such as in harness `BubblewrappedWorkspace`."""
 
@@ -1472,18 +1496,7 @@ class Session(Generic[DepsT, OutputT]):
                     run=capabilities,
                 )
             }
-            if pending:
-
-                def swap(capability: AbstractCapability[DepsT]) -> AbstractCapability[DepsT]:
-                    return pending.pop(id(capability), capability)
-
-                capabilities[:] = [
-                    cast('AbstractCapability[DepsT]', capability).visit_and_replace(swap) or capability
-                    if isinstance(capability, AbstractCapability)
-                    else capability
-                    for capability in capabilities
-                ]
-                capabilities.extend(pending.values())
+            _swap_lowered(capabilities, pending)
             return False
         capabilities.append(local)
         return True

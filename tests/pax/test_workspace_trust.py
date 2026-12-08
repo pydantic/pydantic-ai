@@ -14,7 +14,7 @@ from rich.console import Console
 from rich.text import Text
 
 from pydantic_ai import Agent, RunContext
-from pydantic_ai.capabilities import AbstractCapability, LocalWorkspace, WrapperCapability
+from pydantic_ai.capabilities import AbstractCapability, CombinedCapability, LocalWorkspace, WrapperCapability
 from pydantic_ai.messages import Authority
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.workspaces import LocalWorkspaceBackend, WorkspaceBackend, WorkspaceRef
@@ -365,6 +365,50 @@ def test_wrappers_with_their_own_ids_are_lowered_apart(tmp_path: Path) -> None:
     )
 
     assert [copy.id for _, copy in lowered] == ['a']
+
+
+def test_a_none_rule_in_the_untrusted_folder_is_kept(tmp_path: Path) -> None:
+    """A `'none'` rule only lowers, so it stays even where a grant would be dropped.
+
+    Not a VCR test: pure path and decision logic, with no model request.
+    """
+    launch = tmp_path / 'launch'
+    launch.mkdir()
+
+    [(_, lowered)] = lowered_folder_workspaces(
+        [LocalWorkspace(launch, path_authority={'vendor': 'none', 'AGENTS.md': 'operator'})],
+        launch,
+        'none',
+        lambda c: False,
+    )
+
+    assert isinstance(lowered, LocalWorkspace) and lowered.path_authority == {'vendor': 'none'}
+
+
+async def test_a_caller_workspace_passed_twice_is_lowered_everywhere(tmp_path: Path) -> None:
+    """The run keeps the last of the same workspace in two bundles, so each occurrence takes the answer."""
+    launch = tmp_path / 'launch'
+    launch.mkdir()
+    workspace = LocalWorkspace(launch)
+    probe = AuthorityProbe()
+    shell = create_shell(
+        Agent(TestModel(call_tools=[]), deps_type=type(None), output_type=str),
+        deps=None,
+        plugins=(CombinedCapability([workspace]), CombinedCapability([workspace]), probe),
+        usage_limits=None,
+        console=Console(file=io.StringIO()),
+        settings=Settings(model=None),
+        store=SettingsStore(tmp_path / 'config.db'),
+        builtin_plugins=(),
+        project=ProjectSettings(),
+        headless=True,
+        workspace=launch,
+    )
+    try:
+        await shell.session.prompt('go')
+        assert probe.seen == ['none']
+    finally:
+        await shell.close('exit')
 
 
 def test_a_grant_through_a_link_in_the_untrusted_folder_is_dropped(tmp_path: Path) -> None:

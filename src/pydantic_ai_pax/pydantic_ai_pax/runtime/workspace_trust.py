@@ -201,7 +201,7 @@ def _grants_outside(
     """The per-path grants that leave the untrusted folder alone: the answer is a ceiling no grant can exceed inside it.
 
     A grant on the folder, a folder above it (`'~'`) or a path in it is dropped, as it would give its files back the
-    authority "No" took away; one for a file elsewhere stays. A relative grant resolves against the workspace's own
+    authority "No" took away; one for a file elsewhere stays, and so does a `'none'` rule, which only lowers. A relative grant resolves against the workspace's own
     `working_dir`, as the workspace resolves it, not against the process's directory, which `--worktree` moves.
     """
     if not path_authority:
@@ -211,7 +211,7 @@ def _grants_outside(
     kept: dict[str, Authority] = {}
     for path, level in path_authority.items():
         named = Path(os.path.normpath(base / Path(path).expanduser()))
-        if not any(
+        if level == 'none' or not any(
             launch.is_relative_to(granted) or granted.is_relative_to(launch)
             for granted in (named, named.resolve())
             for launch in launches
