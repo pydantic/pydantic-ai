@@ -422,6 +422,9 @@ async def test_approval_handler_answers_held_calls_and_backstop_denies_the_rest(
         pytest.param("await shell(command='rm -rf doomed')", 'no', True, 0, id='ask-pattern'),
         pytest.param("await shell(command='ls doomed')", 'yes', True, 1, id='flagged'),
         pytest.param("await shell(command='ls doomed')", 'no', False, 1, id='cleared'),
+        pytest.param(
+            "await shell(command='ls doomed')\nawait shell(command='ls')", 'no', False, 1, id='one-review-a-cell'
+        ),
         pytest.param("await shell(command='ls ' + 'doomed')", 'no', True, 0, id='computed'),
         pytest.param("await shell(command='ls doomed')  # again", 'no', True, 0, id='denied-in-an-earlier-cell'),
     ],
@@ -644,10 +647,19 @@ async def test_a_sessions_reviews_are_recorded_as_auxiliary_usage(tmp_path: Path
     assert [usage.source for usage in shell.session.auxiliary_usage] == ['permissions_review']
 
 
-@pytest.mark.parametrize(('conversation', 'cleared'), [('c', False), ('fork', True)])
-async def test_a_steer_during_the_review_sends_the_command_to_the_user(conversation: str, cleared: bool) -> None:
-    """Only a review that saw the user's prompt goes stale when they steer; a fork's, judged on harm alone, holds."""
-    typed: list[str | list[str]] = ['list the files']
+@pytest.mark.parametrize(
+    ('conversation', 'start', 'cleared'),
+    [
+        pytest.param('c', 'list the files', False, id='typed-turn'),
+        pytest.param('c', None, False, id='turn-no-one-typed'),
+        pytest.param('fork', 'list the files', True, id='fork'),
+    ],
+)
+async def test_a_steer_during_the_review_sends_the_command_to_the_user(
+    conversation: str, start: str | None, cleared: bool
+) -> None:
+    """A steer in the session's conversation makes a pending verdict stale; a fork's, judged on harm alone, holds."""
+    typed: list[str | list[str] | None] = [start]
 
     def clear_while_the_user_steers(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         typed[0] = ['list the files', "stop, don't run anything"]

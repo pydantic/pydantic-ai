@@ -111,19 +111,20 @@ def session_permissions(
     approvals remembered for its conversations end with it. It binds the `DenyUnanswered` backstop only to runs no
     one can be asked in: see `unattended_only`.
     """
+    cells: dict[tuple[str, str, str | None], bool] = {}
 
     async def review(ctx: RunContext[AgentDepsT], call: ToolCallPart) -> bool:
         if is_monty_cell(ctx):
             return True
         own = conversation_id()
+        mine = own is not None and ctx.conversation_id == own
         typed = typed_prompt()
-        prompt = typed if own is not None and ctx.conversation_id == own else None
         with capture_run_messages() as reviewed:
-            cleared = await review_call(ctx, call, prompt)
+            cleared = await review_call(ctx, call, typed if mine else None, cells=cells)
         if reviewed and record_usage is not None:
             await record_usage(ctx.conversation_id, reviewed)
-        # A steer during the review may withdraw what the reviewer was shown the user asked for.
-        return cleared and (prompt is None or typed_prompt() is typed)
+        # A steer during the review may withdraw what the user asked for in this conversation.
+        return cleared and (not mine or typed_prompt() is typed)
 
     permissions = Permissions[AgentDepsT](lambda ctx: mode(), review=review)
     return (
@@ -134,7 +135,11 @@ def session_permissions(
 
 
 async def review_call(
-    ctx: RunContext[AgentDepsT], call: ToolCallPart, prompt: str | Sequence[UserContent] | None = None
+    ctx: RunContext[AgentDepsT],
+    call: ToolCallPart,
+    prompt: str | Sequence[UserContent] | None = None,
+    *,
+    cells: dict[tuple[str, str, str | None], bool] | None = None,
 ) -> bool:
     """Whether a command `auto` leaves undecided runs: the run's model clears it, through harness `ApprovalReviewer`.
 
@@ -143,6 +148,8 @@ async def review_call(
     results, so text the agent read can't talk it into approving. A command the user denied before, one computed in
     a cell, one with no model call to review, or one whose prompt has attachments the reviewer can't read goes to
     the user. Without a request-response model, `auto` stays rule-based and the command runs.
+
+    A cell's verdict is kept in `cells`, by the cell and the prompt, so its other commands reuse it.
     """
     if not is_request_response_model(ctx.model):
         return True
@@ -155,6 +162,9 @@ async def review_call(
         prompt = '\n\n'.join(texts)
     if made is None or _denied_before(ctx, call):
         return False
+    key = (made.tool_call_id, made.args_as_json_str(), prompt)
+    if made is not call and cells is not None and key in cells:
+        return cells[key]
     reviewer = ApprovalReviewer[AgentDepsT](
         ctx.model,
         question=REVIEW_QUESTION if prompt else HARM_QUESTION,
@@ -163,7 +173,10 @@ async def review_call(
         conversation_window=len(prompt or '') // CHARS_PER_TOKEN + 1_000,
     )
     messages: list[ModelMessage] = [] if not prompt else [ModelRequest(parts=[UserPromptPart(prompt)])]
-    return (await reviewer.review(replace(ctx, messages=messages), made)).decision == 'approve'
+    cleared = (await reviewer.review(replace(ctx, messages=messages), made)).decision == 'approve'
+    if made is not call and cells is not None:
+        cells[key] = cleared
+    return cleared
 
 
 def _model_call(ctx: RunContext[AgentDepsT], call: ToolCallPart) -> ToolCallPart | None:

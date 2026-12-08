@@ -113,7 +113,7 @@ from pydantic_ai_harness.shell import Shell
 
 reviewer = ApprovalReviewer(
     'anthropic:claude-haiku-5-5',
-    question='Could this command do something the user did not ask for?',
+    question='Could this command delete or overwrite data, leak secrets, or reach the network?',
     tools=[],
 )
 
