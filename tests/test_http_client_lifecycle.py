@@ -496,7 +496,11 @@ async def test_names_resolved_through_capability_are_not_reused(provider_clients
 
 
 async def test_run_closes_client_of_model_its_capability_resolves(provider_clients: list[httpx2.AsyncClient]):
-    """A `Model` a `resolve_model_id` capability returns for the run's model name is closed when the run ends."""
+    """A `Model` a `resolve_model_id` capability returns for the run's model name is closed when the run ends.
+
+    With a durability capability the run leaves it open: see `test_durable_model_scope_*` in
+    tests/durable_exec/test_capability_durable_operation.py.
+    """
 
     def resolve(ctx: ModelResolutionContext[Any], model_id: str) -> Model:
         return OpenAIChatModel('gpt-5.2', provider=OpenAIProvider())
@@ -508,6 +512,22 @@ async def test_run_closes_client_of_model_its_capability_resolves(provider_clien
     async with agent:
         await agent.run('What is the capital of France?', model='my-model')
         assert [client.is_closed for client in provider_clients] == [True, True]
+
+
+async def test_cached_model_capability_resolves_gets_new_client_each_run(provider_clients: list[httpx2.AsyncClient]):
+    """A cached `Model` a `resolve_model_id` capability returns again gets a new client on each run's entry."""
+    model = OpenAIChatModel('gpt-5.2', provider=OpenAIProvider())
+
+    def resolve(ctx: ModelResolutionContext[Any], model_id: str) -> Model:
+        return model
+
+    agent = Agent(capabilities=[ResolveModelId(resolve)])
+
+    async with agent:
+        for _ in range(2):
+            result = await agent.run('What is the capital of France?', model='my-model')
+            assert result.output == 'Paris'
+    assert [client.is_closed for client in provider_clients] == [True, True]
 
 
 @pytest.mark.skipif(not huggingface_imports_successful(), reason='huggingface_hub not installed')

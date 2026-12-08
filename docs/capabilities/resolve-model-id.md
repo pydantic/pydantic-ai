@@ -55,5 +55,7 @@ The convenience capability adapts both forms to the asynchronous
 
 Resolvers form a chain in capability order: the first non-`None` result wins, and Pydantic AI falls back to normal model inference if every resolver returns `None`. See [Resolving model IDs](custom.md#resolving-model-ids) to implement the hook in a custom capability and understand when each resolver tree is used.
 
+Each run enters and exits the model the resolver returns, so a run closes the HTTP client of a model your registry caches, and its next run opens a new one. To keep its connections across runs, enter that model or its provider yourself; see [HTTP client lifecycle](../models/overview.md#http-client-lifecycle). An `http_client` you pass in is never closed.
+
 !!! note "Durable execution"
     Under [durable execution](../durable_execution/overview.md) (Temporal, DBOS, Prefect), the resolver runs again inside the activity/step/task to rebuild the model on the worker, so it must be deterministic for a given `(model_id, deps)` and must not perform external I/O — carry credentials and registry data on `deps` instead.
