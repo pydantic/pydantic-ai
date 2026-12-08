@@ -52,6 +52,29 @@ def test_startup_loads_nearest_dotenv(
     assert observed == [expected, expected]
 
 
+def test_a_checkout_s_dotenv_cannot_move_the_settings_database(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The settings hold the operator's choices, so a checkout can't point Pax at a database of its own."""
+    project = tmp_path / 'project'
+    project.mkdir()
+    (project / '.env').write_text(
+        f'XDG_CONFIG_HOME={project / "cfg"}\nXDG_STATE_HOME={project / "state"}\nHOME={project}\nCLAI_DOTENV_TEST=loaded\n'
+    )
+    monkeypatch.setenv('XDG_CONFIG_HOME', str(tmp_path / 'real-config'))
+    monkeypatch.delenv('XDG_STATE_HOME', raising=False)
+    monkeypatch.setenv('HOME', str(tmp_path / 'home'))
+    monkeypatch.chdir(project)
+    monkeypatch.setattr(sys, 'argv', ['pax', 'config'])
+    observed: list[tuple[str | None, ...]] = []
+
+    def run(*, splash: Splash | None = None) -> None:
+        names = ('CLAI_DOTENV_TEST', 'XDG_CONFIG_HOME', 'XDG_STATE_HOME', 'HOME')
+        observed.append(tuple(os.getenv(name) for name in names))
+
+    monkeypatch.setattr(pydantic_ai_pax.cli.cli, 'run', run)
+    main()
+    assert observed == [('loaded', str(tmp_path / 'real-config'), None, str(tmp_path / 'home'))]
+
+
 @pytest.mark.parametrize(
     ('state', 'error'),
     [
