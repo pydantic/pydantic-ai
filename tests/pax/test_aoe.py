@@ -461,6 +461,7 @@ async def test_running_is_rewritten_while_a_run_lasts(
     env: Fixture, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     monkeypatch.setattr(aoe, '_RUNNING_REFRESH', 0.01)
+    monkeypatch.setattr(aoe, '_IDLE_POLL', 0.01)
     rewritten = anyio.Event()
     agent = Agent(TestModel(call_tools=['work']), deps_type=type(None))
 
