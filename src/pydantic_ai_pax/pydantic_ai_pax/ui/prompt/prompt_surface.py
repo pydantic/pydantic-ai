@@ -93,6 +93,7 @@ class PromptSurface(io.StringIO):
         self.clock = clock
         self.open_url = open_url
         self.transcript = transcript if transcript is not None else TranscriptBuffer()
+        self.transcript.changed = self.changed
         self.view = TranscriptView(self.transcript)
         self._lock = RLock()
         self._rows: tuple[str, ...] = ()
@@ -227,9 +228,7 @@ class PromptSurface(io.StringIO):
     ) -> MarkdownBlock:
         """Start a Markdown part that renders again for a new width or theme; see `MarkdownBlock` for `streaming` and `expanded`."""
         with self._lock:
-            return self.transcript.markdown(
-                render=render, width=width, changed=self.changed, streaming=streaming, expanded=expanded
-            )
+            return self.transcript.markdown(render=render, width=width, streaming=streaming, expanded=expanded)
 
     def toggle_details(self) -> bool:
         """Expand or collapse the output of every finished command in the transcript, for Ctrl+O; returns whether they are expanded.

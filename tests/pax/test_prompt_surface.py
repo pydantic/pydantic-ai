@@ -1,7 +1,9 @@
 """The live panel paints frames from the transcript, on the alternate screen, and prints the session on close."""
 
 import asyncio
+import gc
 import io
+import weakref
 from collections.abc import Callable
 
 import pytest
@@ -528,6 +530,22 @@ def test_scroll_before_open_and_during_a_hold_does_not_paint() -> None:
         assert screen.terminal.getvalue()[start:] == ''
 
 
+def test_a_surface_replaced_by_a_reload_is_not_kept_by_its_markdown_parts() -> None:
+    transcript = TranscriptBuffer()
+    old = PromptSurface(output=io.StringIO(), size=lambda: (40, 10), transcript=transcript)
+
+    def render(*, source: str, width: int) -> str:
+        return source
+
+    old.markdown(render=render, width=40).write('kept\n')
+    PromptSurface(output=io.StringIO(), size=lambda: (40, 10), transcript=transcript)
+    TranscriptBuffer.rebind(transcript)
+    released = weakref.ref(old)
+    del old
+    gc.collect()
+    assert released() is None
+
+
 def test_transcript_scrolls_rows_within_one_wrapped_item_and_skips_empty_parts() -> None:
     from pydantic_ai_pax.ui.prompt.transcript_view import TranscriptView
 
@@ -541,9 +559,9 @@ def test_transcript_scrolls_rows_within_one_wrapped_item_and_skips_empty_parts()
         assert (source, width) == ('', 4)
         return ''
 
-    buffer.markdown(render=render, width=1, changed=lambda: None)
+    buffer.markdown(render=render, width=1)
     buffer.write('abcdefghijklmnopqrstuvwxyz\n')
-    buffer.markdown(render=render, width=1, changed=lambda: None)
+    buffer.markdown(render=render, width=1)
     assert view.window(width=4, height=3) == ['uvwx', 'yz', '']
     view.scroll(3)
     assert view.window(width=4, height=3) == ['ijkl', 'mnop', 'qrst']
