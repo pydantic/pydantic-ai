@@ -554,15 +554,19 @@ get their own guard, applying the same policy the table above describes.
 Some page APIs open connections or send requests that neither guard sees: WebRTC
 (`RTCPeerConnection`), WebTransport, `WebSocketStream`, and FedCM. Under an
 enforced policy (which `block_private_addresses=True` makes the default), the
-session disables these APIs in every page it uses. It also removes further page
-APIs and features the guards cannot check. A session with nothing to enforce
-keeps them all.
+session disables these APIs in every page it uses. Under an enforced policy, pages
+lose `SharedWorker` and speculation rules, both `<script type="speculationrules">`
+elements and the `Speculation-Rules` response header. Dedicated workers also lose
+`WebSocket`, `WebSocketStream` and `WebTransport`, though not always (see
+**Workers** below), so a WebSocket that a worker opens can fail even to a permitted
+host. Open it from the page instead, where the policy's guard checks it. A session
+with nothing to enforce keeps them all.
 
 These paths stay outside the policy:
 
-- **Workers.** This removal does not always reach dedicated and nested workers. A
-  worker can open a WebTransport connection, and in a browser reached over
-  `cdp_url`, a `WebSocketStream`.
+- **Workers.** This removal does not always reach dedicated and nested workers, so
+  a worker can still open a WebSocket or a WebTransport connection, and in a
+  browser reached over `cdp_url`, a `WebSocketStream`.
 - **Tabs a page opens.** Setup in such a tab can finish after its first scripts
   run.
 - **Sandboxed iframes Chromium isolates.** The full Chromium binary runs a
@@ -588,7 +592,7 @@ looked up.
 The policies are independent and deny wins: an allowlisted private address is
 still refused until you opt out of `block_private_addresses`.
 
-Enforcement is at two layers: a network route guard aborts a refused request
+Enforcement is at three layers: a network route guard aborts a refused request
 before it leaves (covering clicks, `execute_js`, and history moves, not just
 `navigate`), and `get_text`, `snapshot`, `screenshot` and the navigation and
 interaction tools re-check the resulting URL and bounce to `about:blank` so
@@ -596,6 +600,10 @@ disallowed content never reaches the model. Service workers are blocked in a new
 browser context so their traffic cannot slip past the route guard; [Reusing the
 default context](#reusing-the-default-context) covers what an inherited context
 leaves outside it.
+The third layer is the browser itself, which asks the policy about the HTTP
+requests Chromium is about to load, in every launch mode, including redirects and
+requests from workers that the route guard does not see, and it removes the
+`Speculation-Rules` header from document responses.
 With `cdp_url`, an enforced policy also pauses requests from other windows of the
 attached browser while the session checks whose they are. Requests that aren't the
 session's are continued, and a request whose check fails is failed.
