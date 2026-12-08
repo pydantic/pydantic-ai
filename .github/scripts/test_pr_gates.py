@@ -259,38 +259,48 @@ def test_review_workflow_uses_only_trusted_code_and_pinned_status_targets():
         "(github.event.workflow_run.path != '.github/workflows/pr-review-checks.yml' || "
         "github.event.workflow_run.conclusion != 'skipped'))"
     )
-    publisher = workflow.jobs['review-statuses']
-    # `GITHUB_TOKEN` only reads; every status goes out with the app's token.
-    assert publisher.permissions == {
-        'contents': 'read',
-        'actions': 'read',
-        'issues': 'read',
-        'pull-requests': 'read',
-    }
-    assert publisher.environment == _Environment(name='review-gates', deployment='false')
-    token, pending, *rest = publisher.steps
-    assert re.fullmatch(r'actions/create-github-app-token@[0-9a-f]{40}', token.uses)
-    assert token.settings == {
-        'client-id': '${{ vars.REVIEW_GATES_APP_CLIENT_ID }}',
-        'private-key': '${{ secrets.REVIEW_GATES_APP_PRIVATE_KEY }}',
-        'permission-statuses': 'write',
-    }
-    # Only the token step reads the app's key.
-    assert REVIEW_WORKFLOW.read_text().count('secrets.') == 1
-    status_token = f'${{{{ steps.{token.id}.outputs.token }}}}'
-    assert pending.id == 'pending'
-    assert pending.settings['github-token'] == status_token
-    assert all(step.condition == "steps.pending.outputs.active == 'true'" for step in rest)
-    evaluate = rest[-1]
-    assert evaluate.env['GATE_STATUS_TOKEN'] == status_token
-    for step in (pending, evaluate):
-        assert step.env['GH_TOKEN'] == '${{ github.token }}'
-        assert step.env['EXPECTED_HEAD_SHA'] == '${{ needs.review-target.outputs.head }}'
-        assert step.env['EXPECTED_HEAD_REPOSITORY_ID'] == '${{ needs.review-target.outputs.repository }}'
-    assert all(context in pending.settings['script'] for context in review_gates.REVIEW_CONTEXTS.values())
+    # Only the token steps read the app's key: one per publishing job.
+    assert REVIEW_WORKFLOW.read_text().count('secrets.') == 2
+    for job_id, permissions, contexts in [
+        (
+            'review-statuses',
+            {'contents': 'read', 'actions': 'read', 'issues': 'read', 'pull-requests': 'read'},
+            review_gates.REVIEW_GATE_CONTEXTS,
+        ),
+        (
+            'area-statuses',
+            {'contents': 'read', 'pull-requests': 'read'},
+            {lane.id: review_gates.area_context(lane) for lane in review_gates.AREA_LANES},
+        ),
+    ]:
+        publisher = workflow.jobs[job_id]
+        # `GITHUB_TOKEN` only reads; every status goes out with the app's token.
+        assert publisher.permissions == permissions
+        assert publisher.environment == _Environment(name='review-gates', deployment='false')
+        token, pending, *rest = publisher.steps
+        assert re.fullmatch(r'actions/create-github-app-token@[0-9a-f]{40}', token.uses)
+        assert token.settings == {
+            'client-id': '${{ vars.REVIEW_GATES_APP_CLIENT_ID }}',
+            'private-key': '${{ secrets.REVIEW_GATES_APP_PRIVATE_KEY }}',
+            'permission-statuses': 'write',
+        }
+        status_token = f'${{{{ steps.{token.id}.outputs.token }}}}'
+        assert pending.id == 'pending'
+        assert pending.settings['github-token'] == status_token
+        assert all(step.condition == "steps.pending.outputs.active == 'true'" for step in rest)
+        evaluate = rest[-1]
+        assert evaluate.env['GATE_STATUS_TOKEN'] == status_token
+        for step in (pending, evaluate):
+            assert step.env['GH_TOKEN'] == '${{ github.token }}'
+            assert step.env['EXPECTED_HEAD_SHA'] == '${{ needs.review-target.outputs.head }}'
+            assert step.env['EXPECTED_HEAD_REPOSITORY_ID'] == '${{ needs.review-target.outputs.repository }}'
+        # Each job marks pending exactly the statuses it publishes.
+        assert all(context in pending.settings['script'] for context in contexts.values())
+        others = set(review_gates.REVIEW_CONTEXTS.values()) - set(contexts.values())
+        assert not any(f"'{context}'" in pending.settings['script'] for context in others)
+        checkout = next(step for step in publisher.steps if step.uses.startswith('actions/checkout@'))
+        assert checkout.settings['ref'] == '${{ github.event.repository.default_branch }}'
     assert 'Log the merge queue' not in REVIEW_WORKFLOW.read_text()
-    checkout = next(step for step in publisher.steps if step.uses.startswith('actions/checkout@'))
-    assert checkout.settings['ref'] == '${{ github.event.repository.default_branch }}'
     for job in workflow.jobs.values():
         for step in job.steps:
             assert '${{' not in step.run
@@ -318,13 +328,22 @@ def test_the_merge_verification_job_has_no_environment_no_secret_and_only_read_p
     assert checkout.settings['ref'] == '${{ github.event.repository.default_branch }}'
     assert checkout.settings['persist-credentials'] == 'false'
     publisher = workflow.jobs['review-statuses']
-    assert publisher.needs == ['review-target', 'merge-group-verify', 'durable-exec-classify']
+    # Classifying never holds back the review gates.
+    assert publisher.needs == ['review-target', 'merge-group-verify']
     assert publisher.condition == "${{ !cancelled() && needs.review-target.result == 'success' }}"
     evaluate = publisher.steps[-1].model_dump()['env']
     assert evaluate['MERGE_VERIFICATION'] == '${{ needs.merge-group-verify.outputs.merges }}'
     assert evaluate['VERIFY_RESULT'] == '${{ needs.merge-group-verify.result }}'
-    assert evaluate['DURABLE_EXEC_CLASSIFICATION'] == '${{ needs.durable-exec-classify.outputs.durable-exec }}'
-    # The token-holding job runs no classifier, so it does not even check it out.
+    assert 'DURABLE_EXEC_CLASSIFICATION' not in evaluate
+    areas = workflow.jobs['area-statuses']
+    assert areas.needs == ['review-target', 'durable-exec-classify']
+    assert areas.condition == (
+        "${{ !cancelled() && needs.review-target.result == 'success' && needs.review-target.outputs.group == '' }}"
+    )
+    publish = areas.steps[-1]
+    assert publish.run == 'python3 .github/scripts/review_gates.py areas'
+    assert publish.env['DURABLE_EXEC_CLASSIFICATION'] == '${{ needs.durable-exec-classify.outputs.durable-exec }}'
+    # The token-holding jobs run no classifier, so they do not even check it out.
     assert 'durable_exec_contract' not in REVIEW_WORKFLOW.read_text().split('  review-statuses:')[1]
 
 
@@ -350,7 +369,7 @@ def test_the_review_gates_environment_has_one_user():
             # GitHub ignores case in environment names, and an expression can resolve to any name.
             if environment.lower() == 'review-gates' or '${{' in environment:
                 users.append((path.name, job_id))
-    assert users == [(REVIEW_WORKFLOW.name, 'review-statuses')]
+    assert users == [(REVIEW_WORKFLOW.name, 'review-statuses'), (REVIEW_WORKFLOW.name, 'area-statuses')]
     actions = list(github_dir.glob('actions/*/action.y*ml'))
     assert actions
     named = re.compile(r'environment:.*review-gates', re.IGNORECASE)
@@ -626,7 +645,7 @@ console.log(JSON.stringify(results));
             ]
         if outcome == 'active':
             assert [(write['sha'], write['context'], write['state']) for write in output['writes']] == [
-                (OLD_HEAD, context, 'pending') for context in review_gates.REVIEW_CONTEXTS.values()
+                (OLD_HEAD, context, 'pending') for context in review_gates.REVIEW_GATE_CONTEXTS.values()
             ]
         else:
             assert output['writes'] == []
@@ -1069,7 +1088,6 @@ def test_reevaluation_replaces_a_failure_with_success_on_the_live_head():
         (HEAD, 'douwebot', 'failure'),
         (HEAD, 'github-dir', 'success'),
         (HEAD, 'dispositions', 'success'),
-        (HEAD, 'durable-exec', 'success'),
     ]
     github.current_reviews = [review()]
     assert review_gates.reconcile_reviews(github, ENV) == 0
@@ -1077,11 +1095,9 @@ def test_reevaluation_replaces_a_failure_with_success_on_the_live_head():
         (HEAD, 'douwebot', 'failure'),
         (HEAD, 'github-dir', 'success'),
         (HEAD, 'dispositions', 'success'),
-        (HEAD, 'durable-exec', 'success'),
         (HEAD, 'douwebot', 'success'),
         (HEAD, 'github-dir', 'success'),
         (HEAD, 'dispositions', 'success'),
-        (HEAD, 'durable-exec', 'success'),
     ]
 
 
@@ -1096,7 +1112,6 @@ def test_a_failed_disposition_lookup_leaves_the_douwebot_status_its_own():
         (HEAD, 'douwebot', 'success'),
         (HEAD, 'github-dir', 'success'),
         (HEAD, 'dispositions', 'failure'),
-        (HEAD, 'durable-exec', 'success'),
     ]
 
 
@@ -1115,7 +1130,6 @@ def test_errors_and_changing_snapshots_fail_closed(error: Exception):
         (HEAD, 'douwebot', 'failure'),
         (HEAD, 'github-dir', 'failure'),
         (HEAD, 'dispositions', 'failure'),
-        (HEAD, 'durable-exec', 'failure'),
     ]
 
     class Moving(ReviewGitHub):
@@ -1129,7 +1143,6 @@ def test_errors_and_changing_snapshots_fail_closed(error: Exception):
         (HEAD, 'douwebot', 'failure'),
         (HEAD, 'github-dir', 'failure'),
         (HEAD, 'dispositions', 'failure'),
-        (HEAD, 'durable-exec', 'failure'),
     ]
 
 
@@ -1950,8 +1963,12 @@ def test_every_gate_fails_on_a_head_that_several_open_prs_share(opened: str):
         (HEAD, 'douwebot', 'failure'),
         (HEAD, 'github-dir', 'failure'),
         (HEAD, 'dispositions', 'failure'),
-        (HEAD, 'durable-exec', 'failure'),
     ]
+    areas = ReviewGitHub(shared=[9, 11])
+    assert review_gates.reconcile_areas(areas, ENV) == 0
+    assert areas.statuses == [(HEAD, 'durable-exec', 'failure')]
+    assert areas.descriptions[0].startswith('Several open PRs share this head commit.')
+    assert areas.durable_calls == []
 
 
 def test_the_shared_head_status_keeps_its_next_step_with_many_pull_requests():
@@ -1972,7 +1989,7 @@ def test_the_shared_head_status_keeps_its_next_step_with_many_pull_requests():
     next_step = (
         'Several open PRs share this head commit. Close all but one and rerun PR Review Gates, or push a new commit.'
     )
-    assert len(descriptions) == len(review_gates.REVIEW_CONTEXTS)
+    assert len(descriptions) == len(review_gates.REVIEW_GATE_CONTEXTS)
     assert all(len(description) == 140 and description.startswith(next_step) for description in descriptions)
 
 
@@ -2876,7 +2893,7 @@ def test_the_area_status_is_named_for_its_lane_and_listed_in_the_workflow():
 
 def test_durable_exec_not_touched_is_a_success():
     github = ReviewGitHub()
-    assert review_gates.reconcile_reviews(github, ENV) == 0
+    assert review_gates.reconcile_areas(github, ENV) == 0
     assert github.statuses[-1] == (HEAD, 'durable-exec', 'success')
     assert github.descriptions[-1] == 'Not touched.'
     assert github.durable_calls == [HEAD]
@@ -2885,7 +2902,7 @@ def test_durable_exec_not_touched_is_a_success():
 def test_durable_exec_signed_off_is_a_success_with_the_scripts_words_in_the_summary():
     detail = 'The durable-exec sign-off by maintainer at ' + SHA40 + ' still covers fingerprint ' + 'f' * 64 + '.'
     github = ReviewGitHub(durable=review_gates.DurableExecSignoff(2, True, detail))
-    assert review_gates.reconcile_reviews(github, ENV) == 0
+    assert review_gates.reconcile_areas(github, ENV) == 0
     assert github.statuses[-1] == (HEAD, 'durable-exec', 'success')
     # The status keeps 140 characters, which would cut the script's line off inside the fingerprint.
     assert github.descriptions[-1] == 'A durable-exec sign-off covers these changes.'
@@ -2894,7 +2911,7 @@ def test_durable_exec_signed_off_is_a_success_with_the_scripts_words_in_the_summ
 
 def test_durable_exec_without_a_sign_off_fails_and_says_the_next_step():
     github = ReviewGitHub(durable=review_gates.DurableExecSignoff(2, False, ''))
-    assert review_gates.reconcile_reviews(github, ENV) == 0
+    assert review_gates.reconcile_areas(github, ENV) == 0
     assert github.statuses[-1] == (HEAD, 'durable-exec', 'failure')
     description = github.descriptions[-1]
     assert len(description) <= 140
@@ -2907,7 +2924,7 @@ def test_durable_exec_without_a_sign_off_fails_and_says_the_next_step():
 )
 def test_a_classifier_that_cannot_tell_fails_the_status_and_the_job(error: Exception):
     github = ReviewGitHub(durable_error=error)
-    assert review_gates.reconcile_reviews(github, ENV) == 1
+    assert review_gates.reconcile_areas(github, ENV) == 1
     assert github.statuses[-1] == (HEAD, 'durable-exec', 'failure')
 
 
@@ -2915,7 +2932,50 @@ def test_size_s_still_evaluates_the_area_gate():
     github = ReviewGitHub(size_label='size: S', durable=review_gates.DurableExecSignoff(1, False, ''))
     assert review_gates.reconcile_reviews(github, ENV) == 0
     assert github.statuses[0] == (HEAD, 'douwebot', 'success')
+    assert review_gates.reconcile_areas(github, ENV) == 0
     assert github.statuses[-1] == (HEAD, 'durable-exec', 'failure')
+
+
+def test_the_review_gates_never_wait_for_the_classifier():
+    github = ReviewGitHub(durable_error=GateError('never classified'))
+    assert review_gates.reconcile_reviews(github, ENV) == 0
+    assert [gate for _, gate, _ in github.statuses] == ['douwebot', 'github-dir', 'dispositions']
+    assert github.durable_calls == []
+
+
+@pytest.mark.parametrize(
+    ('pull', 'code'),
+    [
+        ({'head': OLD_HEAD}, 0),
+        ({'closed': True}, 0),
+    ],
+    ids=['moved', 'closed'],
+)
+def test_the_area_job_writes_nothing_for_a_head_that_is_gone(pull: dict[str, Any], code: int):
+    github = ReviewGitHub(**pull)
+    assert review_gates.reconcile_areas(github, ENV) == code
+    assert github.statuses == []
+
+
+def test_the_area_job_fails_closed_when_a_later_read_fails():
+    class Flaky(ReviewGitHub):
+        def pulls_sharing_head(self, pull: review_gates.ReviewPullRequest) -> list[int]:
+            raise GateError('GitHub is down')
+
+    github = Flaky()
+    assert review_gates.reconcile_areas(github, ENV) == 1
+    assert github.statuses == [(HEAD, 'durable-exec', 'failure')]
+    assert github.descriptions == ['GateError: GitHub is down']
+
+
+def test_the_area_job_fails_without_a_status_when_the_pull_request_cannot_be_read():
+    class Unreadable(ReviewGitHub):
+        def pull_request(self) -> review_gates.ReviewPullRequest:
+            raise GateError('GitHub is down')
+
+    github = Unreadable()
+    assert review_gates.reconcile_areas(github, ENV) == 1
+    assert github.statuses == []
 
 
 def test_merge_group_reports_the_area_gate_admission_only():

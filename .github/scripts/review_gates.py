@@ -38,11 +38,14 @@ def area_context(lane: AreaLane) -> str:
     return f'area: {lane.id}'
 
 
-REVIEW_CONTEXTS: dict[ReviewGate, str] = {
+# The gates the `review-statuses` job publishes. The area lanes have a job of their own, which waits for the
+# classifier, so that classifying never delays these.
+REVIEW_GATE_CONTEXTS: dict[ReviewGate, str] = {
     'douwebot': 'Gate: clean douwebot approval',
     'github-dir': 'Gate: .github changes by a maintainer',
     'dispositions': 'Gate: review findings dispositioned',
-} | {lane.id: area_context(lane) for lane in AREA_LANES}
+}
+REVIEW_CONTEXTS: dict[ReviewGate, str] = REVIEW_GATE_CONTEXTS | {lane.id: area_context(lane) for lane in AREA_LANES}
 
 
 def admission_only_gates() -> list[ReviewGate]:
@@ -737,16 +740,13 @@ def reconcile_reviews(github: ReviewGitHub, env: Mapping[str, str]) -> int:
             if shared := github.pulls_sharing_head(pull):
                 others = ', '.join(f'#{number}' for number in shared)
                 failure = f'Several open PRs share this head commit. Close all but one and rerun PR Review Gates, or push a new commit. Others: {others}'
-                verdicts = {gate: Verdict(failures=[failure]) for gate in REVIEW_CONTEXTS}
+                verdicts = {gate: Verdict(failures=[failure]) for gate in REVIEW_GATE_CONTEXTS}
                 break
             reviews = github.reviews()
             comments = github.review_comments()
             resolved = github.resolved_comment_ids()
             verdicts = review_verdicts(github, pull, reviews, comments, resolved)
             verdicts['dispositions'], failed = _disposition_verdict(github, pull, reviews, comments, resolved)
-            for lane in AREA_LANES:
-                verdicts[lane.id], area_failed = _area_verdict(github, pull, lane)
-                failed = failed or area_failed
             # A push, relabel, thread resolution or new PR at the head during the API reads must not
             # publish an old snapshot.
             if (
@@ -766,7 +766,45 @@ def reconcile_reviews(github: ReviewGitHub, env: Mapping[str, str]) -> int:
             # Never write to a caller-supplied SHA when no PR snapshot was read.
             print(f'Cannot read live PR: {type(error).__name__}: {error}')
             return 1
-        verdicts = {gate: Verdict(failures=[f'{type(error).__name__}: {error}']) for gate in REVIEW_CONTEXTS}
+        verdicts = {gate: Verdict(failures=[f'{type(error).__name__}: {error}']) for gate in REVIEW_GATE_CONTEXTS}
+    publish_verdicts(github, head, verdicts, env, url)
+    return int(failed)
+
+
+def reconcile_areas(github: ReviewGitHub, env: Mapping[str, str]) -> int:
+    """Publish each area lane's status on the pull request's exact head, from the classification of that head.
+
+    Merge groups treat areas as admission-only, and `reconcile_merge_group` reports them.
+    """
+    url = f'{env["GITHUB_SERVER_URL"]}/{env["GITHUB_REPOSITORY"]}/actions/runs/{env["GITHUB_RUN_ID"]}'
+    head = ''
+    failed = False
+    verdicts: dict[ReviewGate, Verdict] = {}
+    try:
+        pull = github.pull_request()
+        if (
+            pull.state != 'open'
+            or pull.head.sha != env['EXPECTED_HEAD_SHA']
+            or pull.head.repo.id != int(env['EXPECTED_HEAD_REPOSITORY_ID'])
+        ):
+            print('Observed PR head is no longer open/current; no new statuses written.')
+            return 0
+        head = pull.head.sha
+        # Commit statuses belong to the head commit, so open PRs at one head share every area status too.
+        if shared := github.pulls_sharing_head(pull):
+            others = ', '.join(f'#{number}' for number in shared)
+            failure = f'Several open PRs share this head commit. Close all but one and rerun PR Review Gates, or push a new commit. Others: {others}'
+            verdicts = {lane.id: Verdict(failures=[failure]) for lane in AREA_LANES}
+        else:
+            for lane in AREA_LANES:
+                verdicts[lane.id], area_failed = _area_verdict(github, pull, lane)
+                failed = failed or area_failed
+    except (GateError, ValidationError, OSError) as error:
+        failed = True
+        if not head:
+            print(f'Cannot read live PR: {type(error).__name__}: {error}')
+            return 1
+        verdicts = {lane.id: Verdict(failures=[f'{type(error).__name__}: {error}']) for lane in AREA_LANES}
     publish_verdicts(github, head, verdicts, env, url)
     return int(failed)
 
@@ -1400,19 +1438,21 @@ def main() -> int:
         with open(env['GITHUB_OUTPUT'], 'a', encoding='utf-8') as output:
             output.write(f'durable-exec={classification.model_dump_json()}\n')
         return 0
+    if sys.argv[1:] == ['areas']:
+        github = ReviewGhCli(
+            repo,
+            int(env['PR_NUMBER']),
+            env['GATE_STATUS_TOKEN'],
+            durable_classification=env.get('DURABLE_EXEC_CLASSIFICATION', ''),
+        )
+        return reconcile_areas(github, env)
     verified = None
     if env.get('MERGE_GROUP_SHA') and env.get('VERIFY_RESULT') == 'success':
         try:
             verified = _VERIFIED_MERGES.validate_json(env['MERGE_VERIFICATION'])
         except ValidationError as error:
             print(f'Unreadable merge verification: {error.error_count()} errors.')
-    github = ReviewGhCli(
-        repo,
-        int(env.get('PR_NUMBER') or '0'),
-        env['GATE_STATUS_TOKEN'],
-        verified,
-        env.get('DURABLE_EXEC_CLASSIFICATION', ''),
-    )
+    github = ReviewGhCli(repo, int(env.get('PR_NUMBER') or '0'), env['GATE_STATUS_TOKEN'], verified)
     return reconcile_reviews(github, env)
 
 

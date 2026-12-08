@@ -347,11 +347,12 @@ change has merged. A pull request with no protected change in its own diff, or o
 merge.
 
 `scripts/durable_exec_contract.py` lives outside `.github/`. The maintainer-only gate covers it, but not the manifest
-it reads or the GitHub data it parses. It runs
-only in the `durable-exec-classify` job, which has no environment, no secret and only read permissions, because a
-child process of the token-holding job could read the parent's environment. `review-statuses` runs no classifier: it
-reads the job's `{head, touched, signed_off, detail}` output, and fails the `area: durable-exec` status when the output
-is missing, unreadable, or for another head.
+it reads or the GitHub data it parses. It runs only in the `durable-exec-classify` job, which has no environment, no
+secret and only read permissions, because a child process of a token-holding job could read the parent's environment.
+The `area-statuses` job publishes the area statuses and runs no classifier: it reads the job's
+`{head, touched, signed_off, detail}` output, and fails the `area: durable-exec` status when the output is missing,
+unreadable, or for another head. `review-statuses` does not wait for the classifier, so classifying never delays the
+`Gate:` statuses, a dismissed approval's included.
 
 Git runs on contributor-controlled objects only in the `merge-group-verify` job, which has no environment, no
 secret and only read permissions. It fetches objects into a bare repository with no checkout, takes no hooks, config,
