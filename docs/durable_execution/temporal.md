@@ -503,7 +503,7 @@ For handlers with I/O side effects, pass `event_stream_handler=` to [`TemporalDu
 
 !!! warning "Compatibility impact: rolling upgrades with an event stream handler"
 
-    Batched event-handler activities are recorded with the `pydantic-ai-batched-event-dispatch` patch marker. An upgraded worker replaying a history from before the upgrade finds no marker and keeps the original per-event activity sequence, so in-flight workflows replay as before. A worker on an older version can't decode a batched event-handler activity or replay a history that carries the marker, so upgrade every worker before new workflows start.
+    Batched event-handler activities are recorded with the `pydantic_ai:batched_event_dispatch` patch marker. An upgraded worker replaying a history from before the upgrade finds no marker and keeps the original per-event activity sequence, so in-flight workflows replay as before. A worker on an older version can't decode a batched event-handler activity or replay a history that carries the marker, so upgrade every worker before new workflows start.
 
 !!! warning "Compatibility impact: upgrading across v2.60.0 or v2.62.0 with an event stream handler"
 

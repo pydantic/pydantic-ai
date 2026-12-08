@@ -629,7 +629,7 @@ async def test_model_request_waits_for_events_pulled_before_it() -> None:
         yield 'Hi!'
 
     async def handler(ctx: RunContext[None], stream: AsyncIterable[AgentStreamEvent]) -> None:
-        pass  # pragma: no cover
+        pass
 
     agent = Agent(
         FunctionModel(stream_function=model_function),
