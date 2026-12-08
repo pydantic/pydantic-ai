@@ -5727,7 +5727,7 @@ async def test_delegate_agent_usage_is_not_merged_back_from_activity(client: Cli
     the delegate's 100 input tokens, 10 output tokens, and its request are missing from the
     workflow result, while the same agent run in-process (below) counts them.
 
-    See https://github.com/pydantic/pydantic-ai/issues/6886.
+    See https://github.com/pydantic/pydantic-ai/issues/16262.
     """
     async with Worker(
         client,
