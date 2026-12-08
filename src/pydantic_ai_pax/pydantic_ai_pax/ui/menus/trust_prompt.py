@@ -55,8 +55,11 @@ class TrustPrompt:
             return False
         return None
 
-    def frame(self, *, width: int) -> tuple[str, str]:
-        """Render the question row and single dim detail row, each clipped to `width` cells."""
+    def frame(self, *, width: int) -> tuple[str, ...]:
+        """Render the question row and a dim row for each line of the detail, each clipped to `width` cells.
+
+        A line of its own is never clipped by the one before it, so a notice such as the `.env` warning stays visible.
+        """
         shown = self.target
         budget = max(1, width - len('Trust ? Yes / No'))
         if cell_len(shown) > budget:
@@ -70,8 +73,8 @@ class TrustPrompt:
         yes = _choice('Yes', selected=self.trusted)
         no = _choice('No', selected=not self.trusted)
         question = truncate(f'\x1b[1mTrust {shown}?\x1b[0m {yes}{theme.sgr(theme.MUTED)} / \x1b[0m{no}', width)
-        detail = truncate(f'{theme.sgr(theme.MUTED)}{self.detail}\x1b[0m', width)
-        return (question, detail)
+        details = tuple(truncate(f'{theme.sgr(theme.MUTED)}{line}\x1b[0m', width) for line in self.detail.splitlines())
+        return (question, *details)
 
     def run(self, *, console: Console, key_source: Callable[[], QuestionKey]) -> bool | None:
         """Paint the inline prompt on a temporary `PromptSurface` and erase it cleanly once answered."""

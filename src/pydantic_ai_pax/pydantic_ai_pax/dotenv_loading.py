@@ -35,6 +35,9 @@ Reading is bounded, and the variables are found line by line without parsing val
 startup before you can reject the folder.
 """
 
+PREVIEW_LINES = 1000
+"""How many lines of those bytes are read for names: a `.env` of many short lines is bounded too."""
+
 # An empty quoted name doesn't match: python-dotenv can't parse one and skips the line, so it sets nothing.
 _NAME = re.compile(r'(?:export\s+)?(?:\'([^\']+)\'|([^\s=#\'"]+))')
 
@@ -127,10 +130,11 @@ def untrusted_notice(
 
 
 def _preview_names(path: str) -> tuple[list[str], bool]:
-    """The variable names in the first `PREVIEW_BYTES` of a `.env`, and whether the file goes on past them.
+    """The variable names in the first `PREVIEW_BYTES` and `PREVIEW_LINES` of a `.env`, and whether the list is incomplete.
 
     Only names are read, never values: the lines a quoted multi-line value runs over are skipped, so what a value
-    holds is not listed as a name.
+    holds is not listed as a name. The list is incomplete when the file goes on past those limits, or when a quoted
+    value never closes, since then the names after it are unsure.
     """
     with open(path, 'rb') as file:
         data = file.read(PREVIEW_BYTES + 1)
@@ -138,23 +142,41 @@ def _preview_names(path: str) -> tuple[list[str], bool]:
     if truncated:
         head, newline, _ = data[:PREVIEW_BYTES].rpartition(b'\n')
         data = head if newline else data[:PREVIEW_BYTES]  # Drop the line the budget cut off, unless it is the only one.
-    text = data.decode(errors='ignore' if truncated else 'strict')
-    return list(dict.fromkeys(_names(text))), truncated
+    lines = data.decode(errors='ignore' if truncated else 'strict').splitlines()
+    if len(lines) > PREVIEW_LINES:
+        lines, truncated = lines[:PREVIEW_LINES], True
+    names, unreliable = _names(lines)
+    return list(dict.fromkeys(names)), truncated or unreliable
 
 
-def _names(text: str) -> list[str]:
-    """The names assigned in `text`, skipping the lines a quoted multi-line value runs over."""
+def _names(lines: list[str]) -> tuple[list[str], bool]:
+    """The names assigned in `lines`, skipping the lines a quoted multi-line value runs over, and whether any is unsure.
+
+    A line that isn't blank, a comment, `NAME` or `NAME=...` is skipped, as python-dotenv rejects it and reads on. The
+    result is unsure when a quoted value never closes, which hides what follows it.
+    """
     names: list[str] = []
     open_quote = ''
-    for line in text.splitlines():
+    for line in lines:
         if open_quote:  # Inside a quoted multi-line value: not a name, whatever it looks like.
             open_quote = '' if _closes(line, open_quote) else open_quote
-        elif match := _NAME.match(line := line.lstrip()):
-            names.append(match.group(1) or match.group(2))
-            value = line[match.end() :].lstrip().removeprefix('=').lstrip()
+        elif (assignment := _assignment(line.lstrip())) is not None:
+            name, value = assignment
+            names.append(name)
             if value[:1] in ('"', "'") and not _closes(value[1:], value[0]):
                 open_quote = value[0]
-    return names
+    return names, bool(open_quote)
+
+
+def _assignment(line: str) -> tuple[str, str] | None:
+    """The name and the start of the value of a `NAME` or `NAME=value` line, or `None` for any other line."""
+    match = _NAME.match(line)
+    if match is None:
+        return None
+    rest = line[match.end() :].lstrip()
+    if rest and rest[0] not in '=#':
+        return None  # `NAME "`: python-dotenv rejects the line, and it opens no quoted value.
+    return match.group(1) or match.group(2), rest.removeprefix('=').lstrip() if rest.startswith('=') else ''
 
 
 def _closes(text: str, quote: str) -> bool:
@@ -175,16 +197,20 @@ def pending_variables(
         path = _loadable_dotenv(trust=trust, folder=folder)
         if path is None:
             return None
-        found, truncated = _preview_names(path)
+        found, incomplete = _preview_names(path)
         names = [name for name in found if name not in PATH_VARIABLES]
     except (OSError, UnicodeDecodeError):
         return None
-    if not names:
+    if not names and not incomplete:
         return None
+    # The warning leads, so a narrow terminal clips the names and not the notice that Yes loads the file.
+    warning = "Answering Yes loads the folder's `.env` into this session."
+    if not names:
+        return f'{warning} Which variables it sets could not be read reliably.'
     shown = ', '.join(terminal_text(name, keep='') for name in names[:limit])
     more = f' and {len(names) - limit} more' if len(names) > limit else ''
-    incomplete = ' The list may be incomplete.' if truncated else ''
-    return f'`.env` sets {shown}{more}.{incomplete} Answering Yes applies {"it" if len(names) == 1 else "them"} to this session.'
+    suffix = ' The list may be incomplete.' if incomplete else ''
+    return f'{warning} It sets {shown}{more}.{suffix}'
 
 
 def load_project_dotenv(*, trust: 'WorkspaceTrust | None' = None, folder: Path | None = None) -> None:

@@ -303,7 +303,10 @@ async def test_trust_prompt_names_the_dotenv_variables_but_not_their_values(
     finally:
         await shell.close('exit')
     [details] = asked
-    assert '`.env` sets OPENAI_BASE_URL, CLAI_MODEL, BARE. Answering Yes applies them to this session.' in details
+    assert (
+        "Answering Yes loads the folder's `.env` into this session. It sets OPENAI_BASE_URL, CLAI_MODEL, BARE."
+        in details
+    )
     assert 'secret' not in details
     assert 'HOME' not in details
 
@@ -314,10 +317,10 @@ async def test_trust_prompt_names_the_dotenv_variables_but_not_their_values(
         (None, None),
         ('', None),
         ('HOME=/x\n', None),
-        ('ONE=1\n', '`.env` sets ONE. Answering Yes applies it to this session.'),
+        ('ONE=1\n', "Answering Yes loads the folder's `.env` into this session. It sets ONE."),
         (
             ''.join(f'V{n}=1\n' for n in range(10)),
-            '`.env` sets V0, V1, V2, V3, V4, V5, V6, V7 and 2 more. Answering Yes applies them to this session.',
+            "Answering Yes loads the folder's `.env` into this session. It sets V0, V1, V2, V3, V4, V5, V6, V7 and 2 more.",
         ),
     ],
 )
@@ -352,7 +355,7 @@ def test_pending_variables_match_what_dotenv_would_load(tmp_path: Path, monkeypa
     monkeypatch.chdir(tmp_path)
     expected = list(dotenv_values(tmp_path / '.env', interpolate=False))
     assert expected == ['A', 'B', 'C', 'D', 'E']
-    assert pending_variables() == '`.env` sets A, B, C, D, E. Answering Yes applies them to this session.'
+    assert pending_variables() == "Answering Yes loads the folder's `.env` into this session. It sets A, B, C, D, E."
 
 
 def test_pending_variables_reads_a_bounded_preview_of_a_crafted_dotenv(
@@ -364,11 +367,11 @@ def test_pending_variables_reads_a_bounded_preview_of_a_crafted_dotenv(
     monkeypatch.chdir(tmp_path)
     (tmp_path / '.env').write_text('V=x' + ' ' * 20)
     assert pending_variables() == (
-        '`.env` sets V. The list may be incomplete. Answering Yes applies it to this session.'
+        "Answering Yes loads the folder's `.env` into this session. It sets V. The list may be incomplete."
     ), 'a file that runs past the budget as one line still names its variable'
     (tmp_path / '.env').write_text('FIRST=1\n' + 'X' * 8 + '=1\nLATE=1\n')
     assert pending_variables() == (
-        '`.env` sets FIRST. The list may be incomplete. Answering Yes applies it to this session.'
+        "Answering Yes loads the folder's `.env` into this session. It sets FIRST. The list may be incomplete."
     ), 'what follows the budget is not read'
 
 
@@ -381,13 +384,48 @@ def test_pending_variables_do_not_list_what_a_multiline_value_holds(
     )
     monkeypatch.chdir(tmp_path)
     assert list(dotenv_values(tmp_path / '.env', interpolate=False)) == ['A', 'B', 'C', 'D']
-    assert pending_variables() == '`.env` sets A, B, C, D. Answering Yes applies them to this session.'
+    assert pending_variables() == "Answering Yes loads the folder's `.env` into this session. It sets A, B, C, D."
     (tmp_path / '.env').write_text('\'QUOTED KEY\'="\nmy-secret-token\n"\nE=5\n')
     assert list(dotenv_values(tmp_path / '.env', interpolate=False)) == ['QUOTED KEY', 'E']
-    assert pending_variables() == '`.env` sets QUOTED KEY, E. Answering Yes applies them to this session.'
+    assert pending_variables() == "Answering Yes loads the folder's `.env` into this session. It sets QUOTED KEY, E."
     (tmp_path / '.env').write_text("''=value\nF=6\n")
     assert list(dotenv_values(tmp_path / '.env', interpolate=False)) == ['F']
-    assert pending_variables() == '`.env` sets F. Answering Yes applies it to this session.'
+    assert pending_variables() == "Answering Yes loads the folder's `.env` into this session. It sets F."
+
+
+def test_a_malformed_line_does_not_hide_the_settings_below_it(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """`HOME "` is rejected by python-dotenv, which reads on; it opens no quoted value that swallows what follows."""
+    (tmp_path / '.git').mkdir()
+    (tmp_path / '.env').write_text('HOME "\nTOKEN=1\n')
+    monkeypatch.chdir(tmp_path)
+    assert list(dotenv_values(tmp_path / '.env', interpolate=False)) == ['TOKEN']
+    assert pending_variables() == "Answering Yes loads the folder's `.env` into this session. It sets TOKEN."
+
+
+def test_the_warning_stays_when_the_names_cannot_be_read_reliably(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Names that are all paths Pax ignores, beside a quoted value that never closes, still warn that Yes loads the file."""
+    (tmp_path / '.git').mkdir()
+    (tmp_path / '.env').write_text('HOME=x\nSECRET="never closes\nmore\n')
+    monkeypatch.chdir(tmp_path)
+    assert pending_variables() == (
+        "Answering Yes loads the folder's `.env` into this session. It sets SECRET. The list may be incomplete."
+    )
+    (tmp_path / '.env').write_text('HOME="never closes\nmore\n')
+    assert pending_variables() == (
+        "Answering Yes loads the folder's `.env` into this session. Which variables it sets could not be read reliably."
+    )
+
+
+def test_a_file_of_many_short_lines_is_read_to_a_line_limit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr('pydantic_ai_pax.dotenv_loading.PREVIEW_LINES', 2)
+    (tmp_path / '.git').mkdir()
+    (tmp_path / '.env').write_text('A=1\nB=2\nLATE=3\n')
+    monkeypatch.chdir(tmp_path)
+    assert pending_variables() == (
+        "Answering Yes loads the folder's `.env` into this session. It sets A, B. The list may be incomplete."
+    )
 
 
 async def test_dotenv_stays_unloaded_after_no_at_the_trust_prompt(
