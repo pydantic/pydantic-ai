@@ -462,7 +462,7 @@ When a tool result has no application `_meta` and no user-only content blocks, [
 
 Use [`get_mcp_tool_result_metadata`][pydantic_ai.mcp.get_mcp_tool_result_metadata] on a [`ToolReturnPart`][pydantic_ai.messages.ToolReturnPart] or `ToolResult` to read the typed [`MCPToolResultMetadata`][pydantic_ai.mcp.MCPToolResultMetadata] view. Because the underlying `metadata['mcp_result']` record is stored in JSON-native wire form, `get_mcp_tool_result_metadata` returns the same typed objects (`BinaryImage`, `ResourceLink`, `EmbeddedResource`, `MCPContentMeta`) both in-process and after [`ModelMessagesTypeAdapter`][pydantic_ai.messages.ModelMessagesTypeAdapter] or durable-execution JSON round-trips. Like all `ToolReturn.metadata`, `'mcp_result'` is recorded on OpenTelemetry tool spans under the `gen_ai.tool.call.result` attribute when `include_content=True` (binary wire payloads in `user_content` are redacted when `include_binary_content=False`); set `include_content=False` or configure a scrubbing callback if `_meta` carries sensitive values.
 
-```python {title="mcp_result_metadata.py" test="skip"}
+```python {title="mcp_result_metadata.py" test="skip - connects to a live MCP server on localhost:8000"}
 from pydantic_ai import Agent, ModelRequest, ToolReturnPart
 from pydantic_ai.mcp import MCPToolset, get_mcp_tool_result_metadata
 
