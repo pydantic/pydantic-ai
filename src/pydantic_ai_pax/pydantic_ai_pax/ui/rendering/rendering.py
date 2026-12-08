@@ -4,7 +4,7 @@ import io
 import re
 import time
 import weakref
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Collection, Sequence
 from copy import deepcopy
 from dataclasses import dataclass
 from functools import partial
@@ -472,6 +472,7 @@ class StreamRenderer:
         tool_calls: ToolCallDisplay = 'detailed',
         transcript: TranscriptDisplay = 'full',
         renderers: Sequence[Callable[[AgentStreamEvent], RenderableType | None]] = (),
+        mcp_tools: Callable[[], Collection[str]] = frozenset,
         smooth: bool = True,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
@@ -486,9 +487,11 @@ class StreamRenderer:
             CompactTranscript(
                 console,
                 tool_arg_chars=tool_arg_chars,
+                shell_lines=shell_lines,
                 measure_thinking=smooth,
                 clock=clock,
                 render_markdown=render_markdown,
+                mcp_tools=mcp_tools,
             )
             if transcript == 'compact'
             else None
@@ -648,8 +651,11 @@ class StreamRenderer:
     def _append_provisional(self, text: str, *, block: MarkdownBlock | None = None) -> None:
         kept = self._bound_provisional(text, live=block is not None)
         if len(self._provisional_texts) >= _MAX_PROVISIONAL_PARTS:
-            self._provisional_texts[-1].text += kept
-            self._provisional_texts[-1].has_text |= bool(text)
+            if self._provisional_texts[-1].block_ref is not None:
+                self._provisional_texts.append(_ProvisionalText(text=kept, has_text=bool(text)))
+            else:
+                self._provisional_texts[-1].text += kept
+                self._provisional_texts[-1].has_text |= bool(text)
             return
         self._provisional_texts.append(
             _ProvisionalText(

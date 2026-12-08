@@ -75,6 +75,7 @@ from pydantic_ai_pax.config import (
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore, canonical_plugin_declarations
 from pydantic_ai_pax.errors import error_message
+from pydantic_ai_pax.mcp import MCPPlugin
 from pydantic_ai_pax.models import login_names
 from pydantic_ai_pax.models.chains import settings_model as chain_settings_model
 from pydantic_ai_pax.models.context_window import saved_context_window
@@ -167,6 +168,7 @@ from pydantic_ai_pax.ui.rendering.history import render_history
 from pydantic_ai_pax.ui.rendering.rendering import StreamRenderer, print_prompt
 from pydantic_ai_pax.ui.rendering.spinners import Spinner, Spinners
 from pydantic_ai_pax.ui.rendering.status import Status, StatusLine
+from pydantic_ai_pax.ui.rendering.tool_output import terminal_text
 from pydantic_ai_pax.ui.rendering.usage_report import session_usage
 from pydantic_ai_pax.ui.rendering.welcome import print_welcome
 
@@ -795,7 +797,13 @@ def create_shell(
         # The live panel swaps to the restored conversation; startup output above it stays.
         if shell.editor is not None:
             reset_screen()
-        renderer = _stream_renderer(console, settings=context.settings, renderers=loader.renderers(), smooth=False)
+        renderer = _stream_renderer(
+            console,
+            settings=context.settings,
+            renderers=loader.renderers(),
+            mcp_tools=lambda: _mcp_tool_names(loader.loaded_plugins()),
+            smooth=False,
+        )
         await render_history(messages, console=console, renderer=renderer)
 
     sessions.on_resume = show_resumed
@@ -2039,6 +2047,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
                         settings=self.context.settings,
                         status=self.status,
                         renderers=(*self.loader.renderers(), self.plan_mode.render),
+                        mcp_tools=lambda: _mcp_tool_names(self.loader.loaded_plugins()),
                         screen=self.screen,
                         spinner=self.spinners.active,
                         steering=(steering_send, steering_receive),
@@ -2103,8 +2112,20 @@ def _model_label(agent: AbstractAgent[DepsT, OutputT]) -> str:
     return model.model_name if model else 'agent default'
 
 
+def _mcp_tool_names(plugins: Sequence[object]) -> frozenset[str]:
+    """Prefixed tool names currently offered by loaded MCP plugins."""
+    return frozenset(
+        name for plugin in plugins if isinstance(plugin, MCPPlugin) for name in plugin.servers.tool_names()
+    )
+
+
 def _stream_renderer(
-    console: Console, *, settings: Settings, renderers: Sequence[Renderer], smooth: bool = True
+    console: Console,
+    *,
+    settings: Settings,
+    renderers: Sequence[Renderer],
+    mcp_tools: Callable[[], Collection[str]] = frozenset,
+    smooth: bool = True,
 ) -> StreamRenderer:
     """The renderer for a turn's events, configured by the display settings."""
     return StreamRenderer(
@@ -2119,6 +2140,7 @@ def _stream_renderer(
         tool_calls=settings.tool_calls,
         transcript=settings.transcript,
         renderers=renderers,
+        mcp_tools=mcp_tools,
         smooth=smooth,
     )
 
@@ -2218,13 +2240,17 @@ async def _run_prompt(
     renderers: Sequence[Renderer],
     screen: Screen,
     spinner: Callable[[], Spinner],
+    mcp_tools: Callable[[], Collection[str]] = frozenset,
     images: Sequence[BinaryContent] = (),
     tasks: Tasks | None = None,
     steering: tuple[MemoryObjectSendStream[str], MemoryObjectReceiveStream[str]] | None = None,
 ) -> TurnEnd:
     # Without the tasks' feed, a task-control run of a custom agent still shows its tasks' questions.
     renderer = _stream_renderer(
-        console, settings=settings, renderers=[*renderers, tasks.row if tasks is not None else question_row]
+        console,
+        settings=settings,
+        renderers=[*renderers, tasks.row if tasks is not None else question_row],
+        mcp_tools=mcp_tools,
     )
     status.streamed_chars = 0
     status.output_tokens = None
@@ -2273,7 +2299,7 @@ async def _run_prompt(
                     status.context_estimated = False
                     break
             if not renderer.rendered_text or not isinstance(result.output, str):
-                console.print(str(result.output), markup=False)
+                console.print(terminal_text(str(result.output)), markup=False)
                 console.print()
             return TurnEnd(text=text or '', outcome='completed', result=result)
         except asyncio.CancelledError:

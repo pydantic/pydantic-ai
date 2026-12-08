@@ -328,7 +328,8 @@ class Settings(BaseModel):
         description=(
             'How each turn renders: full prints thinking, intermediate text, tool calls, and file diffs as '
             'they arrive; compact folds a turn into a bounded process summary between the prompt and final '
-            'reply that Ctrl+O expands, overriding display.tool_calls.'
+            'reply that Ctrl+O expands, overriding display.tool_calls, display.tool_output, and '
+            'display.grep_lines while clipping expanded shell output to display.shell_lines.'
         ),
     )
     tool_calls: ToolCallDisplay = Field(

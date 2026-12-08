@@ -285,6 +285,39 @@ class ShellPreview:
         return self.completed_lines
 
 
+class FileChangeTracker:
+    """Correlate `FileChangeRequestedEvent` proposals with `FileWrittenEvent` and tool results."""
+
+    def __init__(self) -> None:
+        self._changes: dict[str | None, FileChangeRequestedEvent] = {}
+        self._writes: dict[tuple[str | None, str, str], FileChangeRequestedEvent] = {}
+
+    def record(self, event: FileChangeRequestedEvent) -> None:
+        """Remember a proposed file edit or write until its result or write event arrives."""
+        self._changes[event.tool_call_id] = event
+        if event.operation == 'write':
+            self._writes[event.tool_call_id, event.root_dir, event.path] = event
+
+    def take_write(self, event: FileWrittenEvent) -> FileChangeRequestedEvent | None:
+        """Return and remove the uncancelled write proposal for `event`, if one was recorded."""
+        request = self._writes.pop((event.tool_call_id, event.root_dir, event.path), None)
+        return request if request is not None and not request.cancelled else None
+
+    def change(self, tool_call_id: str | None) -> FileChangeRequestedEvent | None:
+        """Return the latest recorded change proposal for `tool_call_id`, if any."""
+        return self._changes.get(tool_call_id)
+
+    def discard(self, tool_call_id: str | None) -> FileChangeRequestedEvent | None:
+        """Remove and return any pending proposals for `tool_call_id` after its tool result."""
+        self._writes = {key: value for key, value in self._writes.items() if key[0] != tool_call_id}
+        return self._changes.pop(tool_call_id, None)
+
+    def clear(self) -> None:
+        """Release all pending proposals when a turn finishes or aborts."""
+        self._writes.clear()
+        self._changes.clear()
+
+
 class ToolOutput:
     """Present bounded shell chunks, Termflow-highlighted file diffs, and one result row per command or failure.
 
@@ -311,9 +344,7 @@ class ToolOutput:
         self.tool_calls = tool_calls
         self._shells: dict[str | None, ShellPreview] = {}
         self._headers: set[tuple[str | None, str]] = set()
-        self._writes: dict[tuple[str | None, str, str], FileChangeRequestedEvent] = {}
-        self._changes: dict[str | None, FileChangeRequestedEvent] = {}
-        """Each call's latest file change request, which a listener may cancel before the result."""
+        self._file_changes = FileChangeTracker()
         self._labels: dict[str | None, str] = {}
         """What each shown call's header said, for a row that does not land under it."""
         self._owed: str | None = None
@@ -410,7 +441,7 @@ class ToolOutput:
 
     def render_result(self, event: FunctionToolResultEvent) -> None:
         """Mark a call that failed, was refused, was interrupted, or has to be retried; a success shows only a native call's summary."""
-        reason = tool_failure_reason(event, change=self._changes.get(event.part.tool_call_id))
+        reason = tool_failure_reason(event, change=self._file_changes.change(event.part.tool_call_id))
         pending = self._outputs.pop(event.part.tool_call_id, None)
         if pending is not None and isinstance(event.part.content, str):
             block, pid = pending
@@ -491,8 +522,7 @@ class ToolOutput:
 
     def abort(self) -> None:
         """Release pending events when a run ends without tool results."""
-        self._writes.clear()
-        self._changes.clear()
+        self._file_changes.clear()
         self._headers.clear()
         self._shells.clear()
         self._labels.clear()
@@ -500,8 +530,7 @@ class ToolOutput:
 
     def discard_call(self, tool_call_id: str) -> None:
         """Release proposed diffs and the header label after a tool result, including refusals and retries."""
-        self._writes = {key: value for key, value in self._writes.items() if key[0] != tool_call_id}
-        self._changes.pop(tool_call_id, None)
+        self._file_changes.discard(tool_call_id)
         self._labels.pop(tool_call_id, None)
 
     def render(self, event: AgentStreamEvent) -> bool:
@@ -518,9 +547,7 @@ class ToolOutput:
                 else:
                     self._shells.pop(event.tool_call_id, None)
             case FileChangeRequestedEvent():
-                self._changes[event.tool_call_id] = event
-                if event.operation == 'write':
-                    self._writes[event.tool_call_id, event.root_dir, event.path] = event
+                self._file_changes.record(event)
             case FileEditedEvent():
                 self._file_edited(event)
             case FileWrittenEvent():
@@ -549,8 +576,7 @@ class ToolOutput:
         if key not in self._headers:
             self.header(event.tool_call_id, name='write_file', argument=event.path)
         self._headers.discard(key)
-        request = self._writes.pop((event.tool_call_id, event.root_dir, event.path), None)
-        if request is not None and not request.cancelled:
+        if (request := self._file_changes.take_write(event)) is not None:
             self._diff(request.diff, truncated=request.truncated)
         else:
             self.separate()

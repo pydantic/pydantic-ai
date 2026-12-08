@@ -1,8 +1,8 @@
-"""AGY-style compact transcript mode (`display.transcript = compact`): bounded turn process and Ctrl+O expansion."""
+"""Compact transcript mode (`display.transcript = compact`): bounded turn process and Ctrl+O expansion."""
 
 import gc
 import io
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Collection, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -64,6 +64,7 @@ from pydantic_ai_pax.ui.rendering import theme
 from pydantic_ai_pax.ui.rendering.compact_transcript import CompactTranscript
 from pydantic_ai_pax.ui.rendering.history import render_history
 from pydantic_ai_pax.ui.rendering.rendering import print_prompt, render_markdown
+from pydantic_ai_pax.ui.rendering.tool_output import ColorSystemName
 from tests.pax.menu_script import make_context
 
 
@@ -102,7 +103,9 @@ def _live(
     smooth: bool = False,
     tool_calls: str = 'detailed',
     show_tool_output: bool = False,
+    shell_lines: int = 20,
     renderers: Sequence[Callable[[AgentStreamEvent], RenderableType | None]] = (),
+    mcp_tools: Callable[[], Collection[str]] = frozenset,
     clock_values: list[float] | None = None,
 ) -> tuple[PromptSurface, StreamRenderer]:
     surface = PromptSurface(output=io.StringIO(), size=lambda: (width, 30))
@@ -113,9 +116,11 @@ def _live(
         stop_loading=lambda: None,
         show_thinking=show_thinking,
         show_tool_output=show_tool_output,
+        shell_lines=shell_lines,
         tool_calls='grouped' if tool_calls == 'grouped' else 'detailed',
         transcript='compact',
         renderers=renderers,
+        mcp_tools=mcp_tools,
         smooth=smooth,
         clock=(lambda: next(ticks)) if ticks is not None else (lambda: 0.0),
     )
@@ -173,7 +178,7 @@ def test_set_menu_previews_transcript_modes(tmp_path: Path, monkeypatch: pytest.
 
 
 async def test_consecutive_same_kind_actions_collapse_with_previews_and_status_dots() -> None:
-    surface, renderer = _live(width=100)
+    surface, renderer = _live(width=100, mcp_tools=lambda: frozenset({'github_list_prs'}))
     await renderer.on_stream_event(_call('read_file', 'r1', path='docs/herdr.md'))
     await renderer.on_stream_event(_call('file_info', 'r2', path='docs/agent-messaging.md'))
     await renderer.on_stream_event(_call('list_files', 'r3', path='src/pax', glob='*.py'))
@@ -214,10 +219,10 @@ async def test_consecutive_same_kind_actions_collapse_with_previews_and_status_d
         provider_name='anthropic',
     )
     await renderer.on_stream_event(PartStartEvent(index=2, part=mcp_return))
-    # Client-side mcp_ prefixed tool also groups as MCP.
-    await renderer.on_stream_event(_call('mcp_github__list_prs', 'm2', repo='pydantic/pydantic-ai'))
-    await renderer.on_stream_event(_result('mcp_github__list_prs', 'm2'))
-    # Generic custom tool.
+    # Client-side Pax MCP server tool (`{server}_{tool}` from `MCPServers.tool_names()`) also groups as MCP.
+    await renderer.on_stream_event(_call('github_list_prs', 'm2', repo='pydantic/pydantic-ai'))
+    await renderer.on_stream_event(_result('github_list_prs', 'm2'))
+    # Generic custom tool (not in `mcp_tools`, so stays in `tool` group).
     await renderer.on_stream_event(_call('lookup_ticket', 't1', ticket='123'))
     await renderer.on_stream_event(_result('lookup_ticket', 't1'))
     await renderer.finish()
@@ -227,7 +232,7 @@ async def test_consecutive_same_kind_actions_collapse_with_previews_and_status_d
         rendered[0]
         == "● Explored 3 files, 1 listing, 2 searches (+2 · pax *.py, 'StreamRenderer', '*.md', file=\"bad-arg\")"
     )
-    assert rendered[1] == '● Called 2 MCP tools (chrome-devtools/list_pages, mcp_github__list_prs)'
+    assert rendered[1] == '● Called 2 MCP tools · 1 failed (chrome-devtools/list_pages, github_list_prs)'
     assert rendered[2] == '● Called 1 tool (lookup_ticket) · ctrl+o to expand'
     mcp_row_ansi = surface.transcript.frame(width=100, height=20).rows[1]
     assert Text.from_ansi(mcp_row_ansi).get_style_at_offset(console, 0).color == console.get_style(theme.ERROR).color
@@ -286,8 +291,8 @@ async def test_run_code_wrapper_noise_is_hidden_in_both_arrival_orders() -> None
         '● Explored 1 file (app.py)',
         '● Ran 1 script (total = 2 + 2)',
         '● Explored 1 file (a.py)',
-        '● Ran 1 script (run_code)',
-        '● Explored 1 file (missing.py) · ctrl+o to expand',
+        '● Ran 1 script · 1 failed (run_code)',
+        '● Explored 1 file · 1 failed (missing.py) · ctrl+o to expand',
     ]
 
 
@@ -439,7 +444,7 @@ async def test_intermediate_text_and_file_diffs_fold_into_process_and_ctrl_o_exp
 
 
 async def test_long_turn_folds_middle_actions_and_surfaces_folded_failures() -> None:
-    surface, renderer = _live(width=100)
+    surface, renderer = _live(width=100, mcp_tools=lambda: frozenset({'srv_ping'}))
     # Create 13 alternating groups -> head 3 + fold (7 groups) + tail 3 = 7 rows.
     await renderer.on_stream_event(PartStartEvent(index=0, part=ThinkingPart('Initial plan')))
     await renderer.on_stream_event(PartEndEvent(index=0, part=ThinkingPart('Initial plan')))
@@ -454,8 +459,8 @@ async def test_long_turn_folds_middle_actions_and_surfaces_folded_failures() -> 
     await renderer.on_stream_event(_result('shell', 'c4', 'boom', outcome='failed'))
     await renderer.on_stream_event(_call('edit_file', 'c5', path='b.py'))
     await renderer.on_stream_event(_result('edit_file', 'c5'))
-    await renderer.on_stream_event(_call('mcp_srv__ping', 'c5m'))
-    await renderer.on_stream_event(_result('mcp_srv__ping', 'c5m'))
+    await renderer.on_stream_event(_call('srv_ping', 'c5m'))
+    await renderer.on_stream_event(_result('srv_ping', 'c5m'))
     await renderer.on_stream_event(_call('run_code', 'c5s', code='1 + 1'))
     await renderer.on_stream_event(_result('run_code', 'c5s'))
     await renderer.on_stream_event(_call('custom_lookup', 'c5t'))
@@ -938,7 +943,7 @@ async def test_pause_and_mid_turn_plugin_renderables_preserve_in_flight_correlat
 
     mid_rows = _rows(mid_surface, width=100)
     assert mid_rows == [
-        '● Ran 1 command (pytest) · ctrl+o to expand',
+        '● Ran 1 command · 1 failed (pytest) · ctrl+o to expand',
         '',
         'Cache notice',
         '',
@@ -1147,7 +1152,11 @@ async def test_attach_prompt_surface_materializes_hidden_compact_state_in_order(
     await renderer4.print_renderable(Text('Attached notice'))
     await renderer4.on_stream_event(_result('shell', 's-bg', 'failed', outcome='failed'))
     await renderer4.finish()
-    assert _rows(attached4, width=100) == ['● Ran 1 command (pytest) · ctrl+o to expand', '', 'Attached notice']
+    assert _rows(attached4, width=100) == [
+        '● Ran 1 command · 1 failed (pytest) · ctrl+o to expand',
+        '',
+        'Attached notice',
+    ]
     dot4 = (
         Text.from_ansi(attached4.transcript.frame(width=100, height=20).rows[0]).get_style_at_offset(console4, 0).color
     )
@@ -1396,3 +1405,104 @@ async def test_regex_safety_explore_arg_hiding_shell_attribution_and_provisional
         await rend_many.on_stream_event(PartEndEvent(index=idx, part=TextPart(f'p{idx} ')))
     await rend_many.finish()
     assert 'p0' in out_many.getvalue() and 'p259' in out_many.getvalue()
+
+
+async def test_mcp_runtime_expanded_caching_shell_lines_and_live_overflow(tmp_path: Path) -> None:
+    # 1. `MCPServers.tool_names()` surfaces connected server tools; non-MCP plugins are ignored.
+    from pydantic_ai.mcp import MCPToolset
+    from pydantic_ai_pax.mcp import MCPPlugin, MCPServers
+    from pydantic_ai_pax.mcp.client import StdioTransport
+    from pydantic_ai_pax.mcp.runtime import _Connection  # pyright: ignore[reportPrivateUsage]
+    from pydantic_ai_pax.mcp.settings import StdioServer
+    from pydantic_ai_pax.mcp.store import MCPStore
+    from pydantic_ai_pax.runtime.session_runtime import _mcp_tool_names  # pyright: ignore[reportPrivateUsage]
+
+    servers = MCPServers(MCPStore(tmp_path, workspace=tmp_path))
+    assert servers.tool_names() == frozenset()
+    stub_server = StdioServer(type='stdio', command='echo')
+    toolset: MCPToolset[None] = MCPToolset(StdioTransport(command='echo', args=[]))
+    conn = _Connection(
+        server=stub_server,
+        toolset=toolset,
+        prefixed=toolset.prefixed('github'),
+        tools=('github_list_prs', 'github_get_issue'),
+    )
+    servers._connections['github'] = conn  # pyright: ignore[reportPrivateUsage]
+    assert servers.tool_names() == frozenset({'github_list_prs', 'github_get_issue'})
+
+    fake_mcp = MCPPlugin.__new__(MCPPlugin)
+    fake_mcp.servers = servers
+    assert _mcp_tool_names([object(), fake_mcp]) == frozenset({'github_list_prs', 'github_get_issue'})
+
+    # 2. Collapsed thinking deltas after line 1 do not invalidate the block; expanded view caches finished entries.
+    render_calls = 0
+
+    def counting_render(*, source: str, width: int, thinking: bool, colors: ColorSystemName | None) -> str:
+        nonlocal render_calls
+        render_calls += 1
+        return render_markdown(source=source, width=width, thinking=thinking, colors=colors)
+
+    surf_cache = PromptSurface(output=io.StringIO(), size=lambda: (100, 30))
+    con_cache = Console(file=surf_cache, force_terminal=True, color_system=None, width=100)
+    compact_cache = CompactTranscript(con_cache, render_markdown=counting_render, shell_lines=2)
+    compact_cache.start_thinking('Line one\n')
+    block = compact_cache._block  # pyright: ignore[reportPrivateUsage]
+    assert block is not None
+    rev_after_line_one = block._revision  # pyright: ignore[reportPrivateUsage]
+    compact_cache.feed_thinking('Line two still collapsed')
+    assert block._revision == rev_after_line_one  # pyright: ignore[reportPrivateUsage]
+    compact_cache.end_thinking()
+    compact_cache.add_note('Finished note.')
+    # Expand mid-turn and stream a second thinking block; finished thinking + note hit cache on subsequent frames.
+    surf_cache.transcript.toggle_details()
+    compact_cache.start_thinking('Second thought')
+    _rows(surf_cache, width=100)
+    calls_first_frame = render_calls
+    compact_cache.feed_thinking(' more')
+    _rows(surf_cache, width=100)
+    # Only the in-progress second thinking entry re-rendered (+1), not the finished first thinking or note!
+    assert render_calls == calls_first_frame + 1
+
+    # 3. `shell_lines` clips expanded shell output and appends `… +N more lines`.
+    compact_cache.end_thinking()
+    compact_cache.add_tool_call(_call('shell', 'sh-clip', command='seq 1 5'))
+    compact_cache.handle_capability(CommandStartedEvent(tool_call_id='sh-clip', command='seq 1 5', pid=55))
+    compact_cache.handle_capability(
+        CommandFinishedEvent(
+            tool_call_id='sh-clip',
+            exit_code=0,
+            pid=55,
+            output_path='/tmp/seq.log',
+            status_path='/tmp/seq.status',
+            line_count=5,
+            truncated=False,
+        )
+    )
+    compact_cache.add_tool_result(_result('shell', 'sh-clip', '1\n2\n3\n4\n5'))
+    compact_cache.close(trailing_blank=True)
+    expanded_shell = '\n'.join(_rows(surf_cache, width=100))
+    assert '1' in expanded_shell and '2' in expanded_shell
+    assert '… +3 more lines' in expanded_shell
+    assert '\n    5' not in expanded_shell
+
+    # 4. Live compact mode preserves the 257th+ overflow `TextPart` after hitting `_MAX_PROVISIONAL_PARTS`.
+    surf_over, rend_over = _live(width=100)
+    for idx in range(258):
+        await rend_over.on_stream_event(PartStartEvent(index=idx, part=TextPart(f'part-{idx}')))
+        await rend_over.on_stream_event(PartEndEvent(index=idx, part=TextPart(f'part-{idx}')))
+    await rend_over.finish()
+    over_text = surf_over.transcript.printed(width=100)
+    assert 'part-0' in over_text and 'part-256' in over_text and 'part-257' in over_text
+
+    # 5. Non-TTY monochrome output includes `· 1 failed` in text when a tool fails.
+    mono_out = io.StringIO()
+    mono_rend = StreamRenderer(
+        Console(file=mono_out, width=100, color_system=None),
+        stop_loading=lambda: None,
+        transcript='compact',
+        smooth=False,
+    )
+    await mono_rend.on_stream_event(_call('write_file', 'w1', path='out.txt'))
+    await mono_rend.on_stream_event(_result('write_file', 'w1', 'permission denied', outcome='failed'))
+    await mono_rend.finish()
+    assert '● Wrote 1 file · 1 failed (out.txt)' in mono_out.getvalue()
