@@ -47,7 +47,7 @@ SUMMARY_PREFIX = 'Summary of previous conversation:\n\n'
 
 Summaries are now a `CompactionPart`; this only recognizes ones in histories saved before that.
 
-Byte-for-byte mirror of `pydantic_ai_harness.compaction._summarizing_compaction.SUMMARY_PREFIX`,
+Byte-for-byte mirror of `pydantic_ai_harness.compaction._summary.SUMMARY_PREFIX`,
 including the blank line: that is the marker compaction itself matches on to recognize its own
 prior summaries (`extract_previous_summary`), and the releases that wrote them set no metadata
 to mark them with instead. Matching the full literal keeps a user-authored system prompt that

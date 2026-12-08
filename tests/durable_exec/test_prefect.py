@@ -6388,7 +6388,11 @@ async def test_prefect_durability_mcp_tool_metadata_false_is_rejected(
 ) -> None:
     """The capability path rejects disabling the durable unit for an MCP tool."""
     assert blockbuster_enabled is False
-    mcp_toolset = MCPToolset(StdioTransport(command='python', args=['-m', 'tests.mcp_server']), id='cap_opt_out_mcp')
+    mcp_toolset = MCPToolset(
+        StdioTransport(command='python', args=['-m', 'tests.mcp_server']),
+        id='cap_opt_out_mcp',
+        init_timeout=READINESS_WAIT_TIMEOUT,
+    )
 
     tool = ToolsetTool(
         toolset=mcp_toolset,

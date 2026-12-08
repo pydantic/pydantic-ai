@@ -68,6 +68,7 @@ from pydantic_ai._utils import (
     ScopedTask,
     aclose_if_supported,
     cancel_and_drain,
+    dataclass_setstate,
     dataclasses_no_defaults_repr,
     fill_run_metadata,
     is_str_dict,
@@ -1418,6 +1419,8 @@ class GraphAgentState:
     exposed as the private `_mcp_tool_defs_cache` field. Recreated per run and reconstructed
     identically on durable replay/recovery, which is what keeps the Temporal/DBOS MCP wrappers'
     `get_tools` scheduling replay-deterministic."""
+
+    __setstate__ = dataclass_setstate
 
     def __post_init__(self) -> None:
         # Keep the persisted shape a plain list while ensuring every live graph state uses the
