@@ -54,6 +54,11 @@ if TYPE_CHECKING:
 _CURRENT: ContextVar[DelegationTasks | None] = ContextVar('pydantic_ai_harness.sub_agents.current', default=None)
 _CHILD: ContextVar[str | None] = ContextVar('pydantic_ai_harness.sub_agents.child', default=None)
 
+RUN_OWNER: ContextVar[tuple[str, DelegationTasks] | None] = ContextVar(
+    'pydantic_ai_harness.sub_agents.run_owner', default=None
+)
+"""The run ID and owner of the run that opened a `DelegationTasks` of its own, for its task-control `SubAgents`."""
+
 NOT_BACKGROUNDABLE = 'This workspace is owned by the parent run and cannot run background children'
 """Why a delegation can't run in the background."""
 
@@ -269,10 +274,6 @@ class _Tracker:
 
     registry: InFlightRegistry
     detach: bool
-
-    @staticmethod
-    def of(in_flight: InFlightRegistry | None, detach: bool) -> _Tracker | None:
-        return None if in_flight is None else _Tracker(registry=in_flight, detach=detach)
 
 
 @dataclass(kw_only=True)
@@ -832,14 +833,14 @@ class DelegationTasks:
         resumable: bool = True,
         working_directory: str | None = None,
         in_flight: InFlightRegistry | None = None,
-        detach: bool = False,
     ) -> str:
         """Start or resume a child; foreground waiting can be released by `background`.
 
         `task_id` names a new child, instead of a generated ID. A child is resumable unless `resumable`
         is off or its agent is one of `one_shot`. `in_flight`, the delegating run's registry, tracks the
-        child while it works: the run waits for it before ending, or with `detach` only lists it. A child
-        waiting for an answer isn't tracked, so the run doesn't wait for a question it may not answer.
+        child while it works: the run waits for it before ending, unless it's a top-level run of the
+        application that bound this owner, which only lists it. A child waiting for an answer isn't
+        tracked, so the run doesn't wait for a question it may not answer.
         """
         if not self._open:
             raise RuntimeError('Delegation task owner is closed')
@@ -871,7 +872,7 @@ class DelegationTasks:
                 self._settle_unstarted(record)
                 await self.save(record)
             return f'Task {record.id} was stopped before execution.'
-        worker = await self._schedule(record, run, _Tracker.of(in_flight, detach))
+        worker = await self._schedule(record, run, self._tracker(in_flight))
         if background:
             return self._receipt(record)
         waiter = asyncio.create_task(release.wait(), name=f'delegate-wait-{record.id}')
@@ -895,6 +896,12 @@ class DelegationTasks:
             waiter.cancel()
             with anyio.move_on_after(5, shield=True):
                 await asyncio.gather(waiter, return_exceptions=True)
+
+    def _tracker(self, in_flight: InFlightRegistry | None) -> _Tracker | None:
+        """Track work in `in_flight`, detached in a top-level run of the application that bound this owner."""
+        if in_flight is None:
+            return None
+        return _Tracker(registry=in_flight, detach=not run_owned(self) and _CHILD.get() is None)
 
     async def _schedule(self, record: DelegationTask, run: Runner, tracker: _Tracker | None) -> asyncio.Task[str]:
         """Start `record`'s worker, tracked with `tracker`; a worker that can't be tracked is stopped."""
@@ -1393,7 +1400,6 @@ class DelegationTasks:
         question_id: str,
         answer: str,
         in_flight: InFlightRegistry | None = None,
-        detach: bool = False,
     ) -> bool:
         """Answer the question a child is waiting on. `False` if it is not waiting on `question_id`.
 
@@ -1402,7 +1408,7 @@ class DelegationTasks:
         question = self._questions.get(task_id)
         if question is None or question.question_id != question_id or question.answer.done():
             return False
-        question.tracker = _Tracker.of(in_flight, detach)
+        question.tracker = self._tracker(in_flight)
         question.answer.set_result(answer)
         return True
 
@@ -1427,6 +1433,12 @@ def isolated(owner: DelegationTasks | None) -> Generator[None]:
     finally:
         _CHILD.reset(child)
         _CURRENT.reset(current)
+
+
+def run_owned(owner: DelegationTasks) -> bool:
+    """Whether `owner` was opened by a run for itself, rather than bound by the application."""
+    entry = RUN_OWNER.get()
+    return entry is not None and entry[1] is owner
 
 
 def enqueue_while_open(

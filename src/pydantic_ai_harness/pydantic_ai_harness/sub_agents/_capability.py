@@ -29,17 +29,22 @@ from pydantic_ai_harness._warn import (
 )
 from pydantic_ai_harness._workspace import require_workspace, secondary_workspace, workspace_path
 from pydantic_ai_harness.sub_agents._control import (
-    RUN_OWNER,
     DynamicAgents,
     DynamicAgentSpec,
     RemoteSubAgent,
     TaskControl,
-    run_owned,
 )
 from pydantic_ai_harness.sub_agents._deferred import DeferredStateStore, InMemoryDeferredStateStore
 from pydantic_ai_harness.sub_agents._disk import AgentOverride, DiskDefinition, load_definitions
 from pydantic_ai_harness.sub_agents._models import ModelOption, as_option, model_label, validate_restriction
-from pydantic_ai_harness.sub_agents._tasks import DelegationTask, DelegationTasks, enqueue_while_open, isolated
+from pydantic_ai_harness.sub_agents._tasks import (
+    RUN_OWNER,
+    DelegationTask,
+    DelegationTasks,
+    enqueue_while_open,
+    isolated,
+    run_owned,
+)
 from pydantic_ai_harness.sub_agents._toolset import (
     CONTROL_TOOL_NAMES,
     CREATE_AGENT_TOOL_NAME,

@@ -89,7 +89,6 @@ from pydantic_ai_harness.sub_agents._control import (
     TaskTelemetry,
     default_factory,
     reporting_settlement,
-    run_owned,
     run_remote,
     task_group,
     validate_agent_name,
@@ -129,6 +128,7 @@ from pydantic_ai_harness.sub_agents._tasks import (
     DelegationTask,
     DelegationTasks,
     preview,
+    run_owned,
 )
 
 logger = logging.getLogger(__name__)
@@ -419,14 +419,11 @@ def _local_abilities(ctx: RunContext[AgentDepsT], sub_agent: SubAgent[AgentDepsT
     return sub_agent.resumable, sub_agent.can_ask_questions
 
 
-def _in_flight(
-    ctx: RunContext[Any], owner: DelegationTasks, background: bool = False
-) -> tuple[bool, InFlightRegistry | None, bool]:
-    """`background`, the run's in-flight registry, and whether the delegations it tracks outlive the run.
+def _in_flight(ctx: RunContext[Any], background: bool = False) -> tuple[bool, InFlightRegistry | None]:
+    """`background`, and the run's in-flight registry, if it has one.
 
-    Only a top-level run of the application that bound `owner` leaves its delegations running. A durable run without
-    a registry, as on DBOS until https://github.com/pydantic/pydantic-ai/issues/14500, can't wait for a background
-    delegation, so it runs it in the foreground.
+    A durable run without a registry, as on DBOS until https://github.com/pydantic/pydantic-ai/issues/14500, can't
+    wait for a background delegation, so it runs it in the foreground.
     """
     try:
         registry = ctx.in_flight
@@ -434,8 +431,8 @@ def _in_flight(
         if background and ctx.in_durable_context:
             warnings.warn(f'`SubAgents` runs a background delegation in the foreground: {error}', stacklevel=2)
             background = False
-        return background, None, False
-    return background, registry, not run_owned(owner) and DelegationTasks.child_id() is None
+        return background, None
+    return background, registry
 
 
 def _new_task_id(ctx: RunContext[Any], owner: DelegationTasks) -> str:
@@ -901,7 +898,7 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
         if (exhausted := self._call_budget_message(ctx, agent_name, sub_agent)) is not None:
             return exhausted
         if owner is not None:
-            background, in_flight, detach = _in_flight(ctx, owner, background)
+            background, in_flight = _in_flight(ctx, background)
 
             async def run(record: DelegationTask) -> str:
                 ended = await self._run_delegation(
@@ -921,7 +918,6 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
                 resumable=sub_agent.resumable,
                 working_directory=directory,
                 in_flight=in_flight,
-                detach=detach,
             )
         ended = await self._delegate_recorded(ctx, agent_name, task, key)
         if ended is None:
@@ -1099,7 +1095,7 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
         backgroundable = _backgroundable(workspace)
         if background and not backgroundable:
             raise ModelRetry(NOT_BACKGROUNDABLE)
-        background, in_flight, detach = _in_flight(ctx, owner, background)
+        background, in_flight = _in_flight(ctx, background)
         remote = self._remote.get(agent_name)
         sub_agent: SubAgent[AgentDepsT] | None = None
         key: str | None = None
@@ -1167,7 +1163,6 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
                     resumable=resumable,
                     working_directory=directory,
                     in_flight=in_flight,
-                    detach=detach,
                 )
                 # Read before leaving the group yields: a task that never yields, like one replayed from a durable
                 # journal, would otherwise settle first and skip the announcement its original run made.
@@ -1430,8 +1425,7 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
         )
         if event.vetoed:
             return _vetoed_reply('The answer was not sent', event)
-        _, in_flight, detach = _in_flight(ctx, owner)
-        if not owner.answer(task_id, question_id=question[0], answer=event.answer, in_flight=in_flight, detach=detach):
+        if not owner.answer(task_id, question_id=question[0], answer=event.answer, in_flight=_in_flight(ctx)[1]):
             return f'Task {task_id} is no longer waiting for that answer.'
         return f'Answer sent to task {task_id}.'
 
