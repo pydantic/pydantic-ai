@@ -143,8 +143,8 @@ class WorkspaceTools:
         self.links: dict[str, _Link] = {}
         self._locks: defaultdict[str, anyio.Lock] = defaultdict(anyio.Lock)
         """One per workspace, so tool calls the model makes at once follow its session once, not once each."""
-        self._turns: dict[str, InFlightWork[None]] = {}
-        """The work a run tracks for each workspace's session, until it settles."""
+        self._turns: dict[str, tuple[str, InFlightWork[None]]] = {}
+        """Per workspace, the live session a run tracks and its work, until it settles."""
 
     def workspaces(self) -> Workspaces:
         """The registry with the kinds the `workspaces` plugin is configured with; `RuntimeError` while it is off."""
@@ -189,7 +189,7 @@ class WorkspaceTools:
 
     async def close(self) -> None:
         """Stop following every workspace's session, and tracking its turn."""
-        for work in list(self._turns.values()):
+        for _, work in list(self._turns.values()):
             work.cancel()
         for workspace_id in list(self.links):
             await self.disconnect(workspace_id)
@@ -197,11 +197,11 @@ class WorkspaceTools:
     def _track(self, ctx: RunContext[None], workspace_id: str, live_id: str) -> None:
         """Track the workspace session's work in the run's `in_flight` as detached work, settled once the session is idle."""
         registry = ctx.in_flight
-        tracked = self._turns.get(workspace_id)
-        if tracked is not None:
-            if tracked in registry.live(kind=TURN_KIND):
+        if (tracked := self._turns.get(workspace_id)) is not None:
+            tracked_id, old = tracked
+            if tracked_id == live_id and old in registry.live(kind=TURN_KIND):
                 return
-            tracked.cancel()  # An earlier run's: it stops listening, and the session goes on.
+            old.cancel()  # An earlier run's, or a replaced session's: it stops listening, and the session goes on.
 
         def untrack() -> None:
             unsubscribe()
@@ -214,7 +214,7 @@ class WorkspaceTools:
                 registry.settle(work)
 
         work = registry.register(kind=TURN_KIND, name=workspace_id, id=f'{TURN_KIND}:{workspace_id}', cancel=untrack)
-        self._turns[workspace_id] = work
+        self._turns[workspace_id] = (live_id, work)
         unsubscribe = self.service.live.subscribe(settle)
         settle()
 
@@ -266,8 +266,8 @@ class WorkspaceTools:
         async with self._locks[workspace], service.workspace_locks[workspace]:
             await self.disconnect(workspace)
             destroyed = await self.workspaces().destroy(workspace, live=service.live)
-        if (work := self._turns.get(workspace)) is not None:
-            work.cancel()  # Forgotten: a kept checkout's session goes on, untracked.
+        if (tracked := self._turns.get(workspace)) is not None:
+            tracked[1].cancel()  # Forgotten: a kept checkout's session goes on, untracked.
         del self._locks[workspace], service.workspace_locks[workspace]
         service.hub.publish(SessionsChanged())
         kept = 'removed' if destroyed.teardown == 'remove' else 'kept'

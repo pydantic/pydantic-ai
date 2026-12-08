@@ -356,8 +356,13 @@ async def test_a_runs_session_turns_are_its_in_flight_work(tmp_path: Path, repos
         await tools.session_send(later, first, 'say hi')
         assert blocked.state == 'cancelled', "a later run takes over the earlier run's tracking"
         [taken] = later.in_flight.live()
+        tools._track(later, first, 'replaced')  # pyright: ignore[reportPrivateUsage]
+        assert taken.state == 'cancelled' and later.in_flight.live() == (), "a replacement session's work is its own"
+
+        await tools.session_send(later, second, 'block')
+        [blocking] = later.in_flight.live()
         await tools.close()
-        assert taken.state == 'cancelled' and tools.links == {}, 'no longer tracked'
+        assert blocking.state == 'cancelled' and tools.links == {}, 'no longer tracked'
 
 
 async def test_a_sessions_turn_outlives_the_run_that_started_it(
