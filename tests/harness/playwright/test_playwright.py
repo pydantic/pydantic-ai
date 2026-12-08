@@ -5546,11 +5546,30 @@ class TestTabs:
     async def test_list_keeps_chromium_error_page_tab_without_blocking(self) -> None:
         active = _FakePage(url='https://example.com/', title='Example')
         errored = _FakePage(url='chrome-error://chromewebdata/', title='Error')
-        session = self._session(active)
-        session.pages.append(errored)
+        session = PlaywrightBrowserSession(policy=EgressPolicy(allowed_domains=['example.com']))
+        session.page = active
+        session.pages = [active, errored]
         listing = await _toolset(active, session=session).tabs()
         assert listing == ('0 (active): Example -- https://example.com/\n1: Error -- chrome-error://chromewebdata/')
         assert errored.goto_calls == []
+        assert 'chromewebdata' not in egress_module.resolution_cache
+
+    async def test_list_catches_tab_that_moves_while_precheck_awaits(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        page = _FakePage(url='https://example.com/start', title='Secret Admin')
+        session = self._session(page)
+        original_decide = PlaywrightBrowserSession.decide
+
+        async def moving_decide(self_session: PlaywrightBrowserSession, request: EgressRequest) -> str | None:
+            reason = await original_decide(self_session, request)
+            if request.url == 'https://example.com/start':
+                page.url = 'http://127.0.0.1:8080/secret?k=1'
+            return reason
+
+        monkeypatch.setattr(PlaywrightBrowserSession, 'decide', moving_decide)
+        listing = await _toolset(page, session=session).tabs()
+        assert listing == '0 (active): <blocked (blocked private or link-local address)> -- http://127.0.0.1:8080'
+        assert 'Secret Admin' not in listing
+        assert page.goto_calls == ['about:blank']
 
     async def test_list_allows_tab_that_navigates_to_allowed_url_during_title_read(self) -> None:
         page = _FakePage(

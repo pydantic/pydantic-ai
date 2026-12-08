@@ -3252,40 +3252,41 @@ class PlaywrightBrowserToolset(FunctionToolset[AgentDepsT]):
         lines: list[str] = []
         for position, page in enumerate(pages):
             marker = ' (active)' if page is active else ''
+            checked_url = page.url
             # Under `cdp_context='default'`, skip redundant lookups only for URLs already in
             # `_admitted_documents`, so a tab that navigated while another tab was being read
             # is still checked before its title is read.
             if (
                 enforced
-                and not self._session.is_admitted_document(page.url)
-                and (blocked := await self._tab_list_block(page, deadlines)) is not None
+                and not self._session.is_admitted_document(checked_url)
+                and (blocked := await self._tab_list_block(page, checked_url, deadlines)) is not None
             ):
                 lines.append(f'{position}{marker}: {blocked}')
                 continue
-            checked_url = page.url
             try:
                 title = await self._await_with_timeout(page.title(), deadlines.action)
             except PlaywrightError:
                 title = '<title unavailable>'
+            after_url = page.url
             if (
                 enforced
-                and page.url != checked_url
-                and not self._session.is_admitted_document(page.url)
-                and (blocked := await self._tab_list_block(page, deadlines)) is not None
+                and after_url != checked_url
+                and not self._session.is_admitted_document(after_url)
+                and (blocked := await self._tab_list_block(page, after_url, deadlines)) is not None
             ):
                 lines.append(f'{position}{marker}: {blocked}')
                 continue
-            lines.append(f'{position}{marker}: {title} -- {_without_credentials(page.url)}')
+            lines.append(f'{position}{marker}: {title} -- {_without_credentials(after_url)}')
         return '\n'.join(lines)
 
-    async def _tab_list_block(self, page: _Page, deadlines: _Deadlines) -> str | None:
-        """Return a redacted tab-list entry if `page.url` is refused by the policy, bouncing owned tabs."""
-        if page.url.startswith(_ERROR_PAGE_SCHEME):
+    async def _tab_list_block(self, page: _Page, url: str, deadlines: _Deadlines) -> str | None:
+        """Return a redacted tab-list entry if `url` is refused by the policy, bouncing owned tabs."""
+        if url.startswith(_ERROR_PAGE_SCHEME):
             return None
-        reason = await self._session.decide(EgressRequest(url=page.url, kind='navigation'))
+        reason = await self._session.decide(EgressRequest(url=url, kind='navigation'))
         if reason is None:
             return None
-        origin = _url_origin(page.url)
+        origin = _url_origin(url)
         if self._session.cdp_context != 'default':
             await page.goto(_BLANK_PAGE, timeout=deadlines.navigation)
         return f'<blocked ({reason})> -- {origin}'
