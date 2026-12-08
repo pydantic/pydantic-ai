@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import pytest
 from inline_snapshot import snapshot
+from pydantic_core import to_jsonable_python
 
 from pydantic_ai import Agent, ToolOutput, ToolReturn
 from pydantic_ai.agent.spec import AgentSpec
@@ -23,6 +24,7 @@ from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.tools import RunContext
 from pydantic_ai.usage import RunUsage
+from pydantic_ai_harness import CodeMode
 from pydantic_ai_harness.compaction import ClearToolResults, DeduplicateFileReads, pin
 from tests.function_model_prefix import COMPACTION_REWRITES_HISTORY
 
@@ -578,3 +580,34 @@ class TestClearToolResultsTargeting:
         ]['properties']
         assert params['placeholder'] == snapshot({'title': 'Placeholder', 'type': 'string'})
         assert {'tools', 'keep_turns', 'keep_pairs', 'exclude_tools'} <= set(params)
+
+
+@pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
+async def test_clearing_a_run_code_result_clears_its_nested_returns():
+    """`CodeMode` keeps each nested call's full result in `metadata['tool_returns']`, unseen by the model (#16758)."""
+    code = 'total = 0\nfor i in range(2):\n    total += len(await read_blob(i=i))\nprint(total)'
+    responses = [
+        ModelResponse(parts=[ToolCallPart('run_code', {'code': code}, tool_call_id='rc')]),
+        ModelResponse(parts=[TextPart('done')]),
+        ModelResponse(parts=[TextPart('again')]),
+    ]
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return responses.pop(0)
+
+    def read_blob(i: int) -> str:
+        """Return a large blob."""
+        return 'A' * 2_000
+
+    def agent(*capabilities: ClearToolResults[None]) -> Agent[None, str]:
+        return Agent(
+            FunctionModel(respond), deps_type=type(None), tools=[read_blob], capabilities=[CodeMode(), *capabilities]
+        )
+
+    history = (await agent().run('Read the blobs')).all_messages()
+    result = await agent(ClearToolResults(max_messages=1, keep_pairs=0)).run('Again', message_history=history)
+
+    cleared = _returns(result.all_messages())['rc']
+    assert cleared.content == CLEARED
+    nested = to_jsonable_python(cleared.metadata['tool_returns'])
+    assert [value['content'] for value in nested.values()] == ['[cleared with the enclosing result]'] * 2
