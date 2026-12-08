@@ -2020,7 +2020,7 @@ async def test_agent_to_cli_opens_pax(mocker: MockerFixture, monkeypatch: pytest
 
 
 def _pax_unused(name: str) -> Any:
-    raise AssertionError(f'Pax was imported: {name}')
+    raise AssertionError(f'Pax was imported: {name}')  # pragma: no cover
 
 
 @pytest.mark.parametrize(
