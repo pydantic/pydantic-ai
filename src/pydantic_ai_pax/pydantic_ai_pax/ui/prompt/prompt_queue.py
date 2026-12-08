@@ -1,7 +1,7 @@
 """Input queued for a session's next turn: one entry per prompt or `/command`, each editable until it is read."""
 
 import asyncio
-import itertools
+import time
 from collections import deque
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
@@ -10,8 +10,6 @@ from uuid import uuid4
 
 from pydantic_ai_pax.cli.shell_passthrough import shell_command
 from pydantic_ai_pax.commands import is_command_input
-
-_entered = itertools.count()
 
 NOT_QUEUED = 'That message is no longer queued: it was sent or removed.'
 
@@ -43,7 +41,7 @@ class QueuedPrompt:
     recorded: str = ''
     """The raw draft `accept` saved to history for this prompt, before command expansion."""
     id: str = field(default_factory=lambda: uuid4().hex)
-    order: int = field(default_factory=lambda: next(_entered))
+    order: int = field(default_factory=time.monotonic_ns)
     """When it was entered, which places a rewritten command that no longer runs ahead among the prompts."""
 
 

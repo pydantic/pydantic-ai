@@ -408,6 +408,16 @@ async def test_rewriting_around_a_held_edit_keeps_the_ahead_order(tmp_path: Path
         shell.edit_queued(next(entry for entry in live.queued_prompts() if entry.text == 'p2').id, '/compact y')
         live.stop_editing()
         assert live.queued_messages[-4:] == ('p1', '/new', '/compact x', '/compact y'), 'a held command still blocks'
+        for entry in live.queued_prompts():
+            shell.remove_queued(entry.id)
+        for text in ('/help', '/compact z', 'p'):
+            shell.send_input(text)
+        live.edit_queue_entry(live.queued_prompts()[-1])
+        shell.edit_queued(live.queued_prompts()[1].id, '/model')
+        live.stop_editing()
+        assert live.queued_messages == ('/help', '/model', 'p'), (
+            'a held prompt stays behind a command rewritten before it'
+        )
         shell.bind(None)
 
 

@@ -221,14 +221,35 @@ class LivePrompt:
 
         The one being edited is out of the queue so it cannot run, but is listed at the place it returns to.
         """
-        items = list(self._submissions)
-        if self._editing is not None:
-            items.insert(self._return_index(), self._editing)
-        return [item for item in items if isinstance(item, QueuedPrompt)]
+        return [item for item in self._held_queue() if isinstance(item, QueuedPrompt)]
 
     def runnable_prompts(self) -> list[QueuedPrompt]:
         """The queued prompts that can run, without the one being edited, which the pending count leaves out."""
         return [item for item in self._submissions if isinstance(item, QueuedPrompt)]
+
+    def _held_queue(self) -> list[_Submission]:
+        """The queue with the entry held for editing at the place it returns to, so changes order around it too."""
+        items = list(self._submissions)
+        if self._editing is not None:
+            items.insert(self._return_index(), self._editing)
+        return items
+
+    def _set_queue(self, items: list[_Submission]) -> None:
+        """Make `items`, from `_held_queue`, the queue, taking the held entry back out after the one now before it."""
+        if (held := self._editing) is not None:
+            index = items.index(held)
+            self._editing_after = items[index - 1] if index else None
+            del items[index]
+        self._submissions.clear()
+        self._submissions.extend(items)
+        if items:
+            self._submitted.set()
+
+    def _move(self, items: list[_Submission], entry: QueuedPrompt) -> None:
+        """Move `entry`, rewritten so it now runs ahead or no longer does, as `requeue_index` says."""
+        index = items.index(entry)
+        del items[index]
+        items.insert(requeue_index(items, index, entry, runs_ahead=self.commands.runs_ahead), entry)
 
     def _return_index(self) -> int:
         after = self._editing_after
@@ -256,16 +277,12 @@ class LivePrompt:
 
     def _put_back(self, entry: QueuedPrompt) -> None:
         """Return the prompt taken out to edit, maybe rewritten since, to its place in the queue."""
-        index, queue, ahead = self._return_index(), self._submissions, self.commands.runs_ahead
-        if ahead(self._editing_text) != ahead(entry.text):
-            index = requeue_index(queue, index, entry, runs_ahead=ahead)
-        elif input_kind(entry.text) == 'prompt':
-            # After any `/compact` queued while it was out.
-            while index < len(queue) and isinstance(item := queue[index], QueuedPrompt) and ahead(item.text):
-                index += 1
-        queue.insert(index, entry)
+        items = list(self._submissions)
+        items.insert(self._return_index(), entry)
+        if self.commands.runs_ahead(self._editing_text) != self.commands.runs_ahead(entry.text):
+            self._move(items, entry)
         self._editing = None
-        self._submitted.set()
+        self._set_queue(items)
 
     def _drop_editing(self) -> None:
         """Forget the prompt being edited, which leaves the queue for good, telling `queue_changed`."""
@@ -313,13 +330,9 @@ class LivePrompt:
         """Replace a queued prompt's text, as Enter on a recalled one does, keeping its place unless it now runs ahead or no longer does."""
         was, entry.text = entry.text, text
         if entry is not self._editing and self.commands.runs_ahead(was) != self.commands.runs_ahead(text):
-            index = self._submissions.index(entry)
-            behind_held = index >= self._held_barrier()  # and then stays behind the command held for editing
-            self._discard(entry)  # which moves a held edit's anchor off it
-            barrier = self._held_barrier() if behind_held else 0
-            index = requeue_index(self._submissions, index, entry, runs_ahead=self.commands.runs_ahead)
-            self._submissions.insert(max(index, barrier), entry)
-            self._submitted.set()
+            items = self._held_queue()
+            self._move(items, entry)
+            self._set_queue(items)
         self.queue_changed()
         self.paint()
 
@@ -339,16 +352,12 @@ class LivePrompt:
         if not isinstance(value, QueuedPrompt):
             self._submissions.append(value)
         else:
-            index = queue_index(self._submissions, text=value.text, runs_ahead=self.commands.runs_ahead)
-            self._submissions.insert(max(index, self._held_barrier()), value)
+            items = self._held_queue()
+            items.insert(queue_index(items, text=value.text, runs_ahead=self.commands.runs_ahead), value)
+            self._set_queue(items)
             self.queue_changed()
         self._submitted.set()
         self.paint()
-
-    def _held_barrier(self) -> int:
-        """The return slot of a command held for editing, which a `/compact` queued meanwhile stays behind; else 0."""
-        held = self._editing
-        return self._return_index() if held is not None and input_kind(held.text) != 'prompt' else 0
 
     def wake(self) -> None:
         """Wake an idle reader once, without changing its draft, history, or queue."""
