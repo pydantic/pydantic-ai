@@ -2277,6 +2277,13 @@ async def _get_lowered_instructions(
     authorities: dict[str, _messages.Authority] = {}
     for source in ctx.deps.root_capability._lowered_instruction_sources():  # pyright: ignore[reportPrivateUsage]
         capability = source.capability
+        # By `id` or identity, as `load_capability` resolves a registered capability.
+        if source.gate is not None and not any(
+            capability_id in run_context.active_capability_ids
+            and (registered is source.gate or capability_id == source.gate.id)
+            for capability_id, registered in run_context.capabilities.items()
+        ):
+            continue  # Held back until the deferred group it belongs to is loaded.
         block_id = lowered_block_id(capability)
         parts.setdefault(block_id, []).extend(
             await resolve_capability_block_instructions(
