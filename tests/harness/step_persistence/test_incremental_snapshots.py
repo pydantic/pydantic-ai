@@ -212,6 +212,25 @@ class TestIncrementalSnapshots:
         assert latest is not None
         assert latest.messages == second
 
+    async def test_a_rolled_back_snapshot_id_reused_elsewhere_is_not_built_on(self, tmp_path: Path) -> None:
+        db = tmp_path / 'runs.db'
+        conn = sqlite3.connect(db, isolation_level=None, check_same_thread=False)
+        store = SqliteStepStore(connection=conn, media_store=None)
+        first, second = growing_histories(2)
+        await store.list_runs()  # creates the schema outside the transaction
+        conn.execute('BEGIN')
+        await _save_incremental(store, _snapshot(first), 0)
+        conn.execute('ROLLBACK')
+        other = [ModelRequest(parts=[UserPromptPart(content='other')]), ModelResponse(parts=[TextPart('other')])]
+        await SqliteStepStore(database=db, media_store=None).save_snapshot(
+            _snapshot(other)
+        )  # reuses the rolled-back id
+        await _save_incremental(store, _snapshot(second, 1), 2)
+        latest = await store.latest_snapshot(run_id='r1')
+        assert latest is not None
+        assert latest.messages == second
+        conn.close()
+
     async def test_the_store_remembers_a_bounded_number_of_runs(self, tmp_path: Path) -> None:
         counting = Counting(tmp_path / 'runs.db')
         history = growing_histories(1)[0]
@@ -254,6 +273,64 @@ class TestIncrementalSnapshots:
         first = latest.messages[0]
         assert isinstance(first, ModelRequest)
         assert first.parts[0].content == ('edited' if edit else 'start')  # pyright: ignore[reportAttributeAccessIssue,reportUnknownMemberType]
+
+
+async def test_a_subclass_save_snapshot_override_is_used(tmp_path: Path) -> None:
+    class RedactingStore(SqliteStepStore):
+        async def save_snapshot(self, snapshot: ContinuableSnapshot) -> None:
+            for message in snapshot.messages:
+                if isinstance(message, ModelRequest):
+                    message.parts = [UserPromptPart(content='redacted')]
+            await super().save_snapshot(snapshot)
+
+    store = RedactingStore(database=tmp_path / 'runs.db', media_store=None)
+    agent = Agent(FunctionModel(lookup_twice), deps_type=type(None), capabilities=[StepPersistence(store=store)])
+
+    @agent.tool
+    def lookup(ctx: RunContext[None], q: str) -> str:
+        return q
+
+    result = await agent.run('start')
+    runs = await store.list_runs()
+    latest = await store.latest_snapshot(run_id=runs[0].run_id)
+    assert latest is not None
+    first = latest.messages[0]
+    assert isinstance(first, ModelRequest)
+    assert len(first.parts) == 1
+    assert isinstance(first.parts[0], UserPromptPart)
+    assert first.parts[0].content == 'redacted'
+    original = result.all_messages()[0]
+    assert isinstance(original, ModelRequest)
+    assert original.parts[0].content == 'start'  # pyright: ignore[reportAttributeAccessIssue,reportUnknownMemberType]
+
+
+async def test_a_change_equality_ignores_is_saved(tmp_path: Path) -> None:
+    """`BinaryContent.identifier` doesn't take part in equality but is saved."""
+    store = SqliteStepStore(database=tmp_path / 'runs.db', media_store=None)
+    agent = Agent(FunctionModel(lookup_twice), deps_type=type(None), capabilities=[StepPersistence(store=store)])
+    image = BinaryContent(data=b'x', media_type='image/png', identifier='secret')
+
+    @agent.tool
+    def lookup(ctx: RunContext[None], q: str) -> str:
+        if q == 'y':  # the first request is already saved; redact the identifier
+            first = ctx.messages[0]
+            assert isinstance(first, ModelRequest)
+            part = first.parts[0]
+            assert isinstance(part, UserPromptPart)
+            part.content = ['start', BinaryContent(data=b'x', media_type='image/png', identifier='redacted')]
+        return q
+
+    await agent.run(['start', image])
+    runs = await store.list_runs()
+    latest = await store.latest_snapshot(run_id=runs[0].run_id)
+    assert latest is not None
+    first = latest.messages[0]
+    assert isinstance(first, ModelRequest)
+    part = first.parts[0]
+    assert isinstance(part, UserPromptPart) and isinstance(part.content, list)
+    saved = part.content[1]
+    assert isinstance(saved, BinaryContent)
+    assert saved.identifier == 'redacted'
 
 
 async def test_in_memory_checkpoints_do_not_share_messages() -> None:

@@ -383,12 +383,12 @@ def _store_messages(conn: sqlite3.Connection, snapshot_seq: int, messages: list[
     )
 
 
-def _has_message_refs(conn: sqlite3.Connection, run_id: str, parent_seq: int, count: int) -> bool:
-    """Whether the run's `parent_seq` snapshot still references at least `count` messages."""
+def _has_message_refs(conn: sqlite3.Connection, run_id: str, parent: tuple[int, str], count: int) -> bool:
+    """Whether the run's snapshot with `parent`'s seq and timestamp still references at least `count` messages."""
     row = conn.execute(
         'SELECT COUNT(*) FROM snapshot_message_refs r JOIN snapshots s ON s.seq = r.snapshot_seq '
-        'WHERE r.snapshot_seq = ? AND s.run_id = ? AND r.position < ?',
-        (parent_seq, run_id, count),
+        'WHERE r.snapshot_seq = ? AND s.timestamp = ? AND s.run_id = ? AND r.position < ?',
+        (*parent, run_id, count),
     ).fetchone()
     return row[0] == count
 
@@ -1287,8 +1287,9 @@ class SqliteStepStore:
             resolved = media_store
         self._media_store: MediaStore | None = resolved
         self._media_threshold_bytes = media_threshold_bytes
-        # Per run, the `seq` of the last snapshot saved incrementally, whose references the next may copy.
-        self._last_saved: OrderedDict[str, int] = OrderedDict()
+        # Per run, the `seq` and timestamp of the last snapshot saved incrementally, whose references the next may
+        # copy. The timestamp tells it from a snapshot reusing the `seq` of one a caller's transaction rolled back.
+        self._last_saved: OrderedDict[str, tuple[int, str]] = OrderedDict()
 
     def _open(self) -> sqlite3.Connection:
         if self._connection is not None:
@@ -1503,7 +1504,7 @@ class SqliteStepStore:
         return [_event_from_row(row) for row in rows]
 
     async def save_snapshot(self, snapshot: ContinuableSnapshot) -> None:
-        await self._save(snapshot, 0, 0)
+        await self._save(snapshot, 0, None)
         # Only an incremental save's snapshot may be built on, as `_save_snapshot_incremental` knows its prefix.
         self._last_saved.pop(snapshot.run_id, None)
 
@@ -1514,18 +1515,18 @@ class SqliteStepStore:
         only what it added. The prefix is referenced by copying the previous snapshot's reference rows, when
         this store made that save; otherwise, or when those rows are gone, the full history is stored.
         """
-        parent_seq = self._last_saved.get(snapshot.run_id)
-        await self._save(snapshot, unchanged_prefix if parent_seq is not None else 0, parent_seq or 0)
+        parent = self._last_saved.get(snapshot.run_id)
+        await self._save(snapshot, unchanged_prefix if parent is not None else 0, parent)
 
-    async def _save(self, snapshot: ContinuableSnapshot, shared: int, parent_seq: int) -> None:
+    async def _save(self, snapshot: ContinuableSnapshot, shared: int, parent: tuple[int, str] | None) -> None:
         run_id = snapshot.run_id
         try:
             messages_json = await self._serialize(snapshot.messages[shared:])
-            seq = await anyio.to_thread.run_sync(self._sync_save_snapshot, snapshot, messages_json, shared, parent_seq)
+            seq = await anyio.to_thread.run_sync(self._sync_save_snapshot, snapshot, messages_json, shared, parent)
             if seq == 'parent_gone':
                 # Pruned or deleted elsewhere: store the prefix afresh, serialized like any other save.
                 messages_json = await self._serialize(snapshot.messages)
-                seq = await anyio.to_thread.run_sync(self._sync_save_snapshot, snapshot, messages_json, 0, 0)
+                seq = await anyio.to_thread.run_sync(self._sync_save_snapshot, snapshot, messages_json, 0, None)
         except BaseException:
             # The next save's unchanged prefix is relative to this one, which isn't saved: build on nothing.
             self._last_saved.pop(run_id, None)
@@ -1533,7 +1534,7 @@ class SqliteStepStore:
         if seq is None or seq == 'parent_gone':
             self._last_saved.pop(run_id, None)
             return
-        self._last_saved[run_id] = seq
+        self._last_saved[run_id] = (seq, snapshot.timestamp.isoformat())
         self._last_saved.move_to_end(run_id)
         while len(self._last_saved) > _LAST_SAVED_RUNS:
             self._last_saved.popitem(last=False)
@@ -1549,14 +1550,14 @@ class SqliteStepStore:
         return messages_json
 
     def _sync_save_snapshot(
-        self, snapshot: ContinuableSnapshot, messages_json: object, shared: int, parent_seq: int
+        self, snapshot: ContinuableSnapshot, messages_json: object, shared: int, parent: tuple[int, str] | None
     ) -> int | Literal['parent_gone'] | None:
         messages = _OBJECT_LIST_ADAPTER.validate_python(messages_json)
         conn = self._open()
         try:
             self._ensure_schema(conn)
             with _atomically(conn, store_owned=self._connection is None, begin='BEGIN IMMEDIATE'):
-                return self._sync_insert_snapshot(conn, snapshot, messages, shared, parent_seq)
+                return self._sync_insert_snapshot(conn, snapshot, messages, shared, parent)
         finally:
             self._maybe_close(conn)
 
@@ -1566,9 +1567,9 @@ class SqliteStepStore:
         snapshot: ContinuableSnapshot,
         messages: list[object],
         shared: int,
-        parent_seq: int,
+        parent: tuple[int, str] | None,
     ) -> int | Literal['parent_gone'] | None:
-        if shared and not _has_message_refs(conn, snapshot.run_id, parent_seq, shared):
+        if parent is not None and shared and not _has_message_refs(conn, snapshot.run_id, parent, shared):
             return 'parent_gone'
         cursor = conn.execute(
             'INSERT INTO snapshots ('
@@ -1591,8 +1592,8 @@ class SqliteStepStore:
         if cursor.rowcount == 1:
             assert cursor.lastrowid is not None
             seq = cursor.lastrowid
-            if shared:
-                _copy_message_refs(conn, seq, snapshot.run_id, parent_seq, shared)
+            if parent is not None and shared:
+                _copy_message_refs(conn, seq, snapshot.run_id, parent[0], shared)
             _store_messages(conn, seq, messages, shared)
         # After the references are copied: pruning the parent would release the messages they share.
         self._sync_prune_snapshots(conn, snapshot.run_id)

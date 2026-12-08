@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import base64
+from collections.abc import Mapping, Sequence
 from copy import deepcopy
-from dataclasses import KW_ONLY, dataclass, field, replace
+from dataclasses import KW_ONLY, dataclass, field, fields, is_dataclass, replace
 from datetime import UTC, datetime
-from typing import Any, Literal
+from typing import Any, Literal, cast
 from uuid import uuid4
 
 import anyio
@@ -53,6 +54,23 @@ def _has_model_response(messages: list[ModelMessage]) -> bool:
     so it is not worth persisting.
     """
     return any(isinstance(message, ModelResponse) for message in messages)
+
+
+def _identical(a: object, b: object) -> bool:
+    """Whether `a` equals `b`, including dataclass fields equality ignores, like `BinaryContent.identifier`."""
+    if a is b:
+        return True
+    if type(a) is not type(b):
+        return False
+    if is_dataclass(a) and not isinstance(a, type):
+        return all(_identical(getattr(a, f.name), getattr(b, f.name)) for f in fields(a))
+    if isinstance(a, list | tuple):
+        a_items, b_items = cast(Sequence[object], a), cast(Sequence[object], b)
+        return len(a_items) == len(b_items) and all(map(_identical, a_items, b_items))
+    if isinstance(a, dict):
+        a_dict, b_dict = cast(Mapping[object, object], a), cast(Mapping[object, object], b)
+        return a_dict.keys() == b_dict.keys() and all(_identical(v, b_dict[k]) for k, v in a_dict.items())
+    return a == b
 
 
 @positional_args_deprecated('store', 'agent_name', 'run_id', 'parent_run_id', 'metadata', 'capture_frontier')
@@ -352,12 +370,18 @@ class StepPersistence(AbstractCapability[AgentDepsT]):
         snapshot_index: int,
     ) -> None:
         store = self.store
+        # A subclass overriding `save_snapshot` may redact or keep what it is given, so it gets a full copy.
+        incremental = (
+            store
+            if isinstance(store, SqliteStepStore) and type(store).save_snapshot is SqliteStepStore.save_snapshot
+            else None
+        )
         snapshot = ContinuableSnapshot(
             run_id=run_id,
             step_index=step_index,
             # `messages` share their unchanged part with earlier snapshots. A store that serializes at once can
             # take them as they are; any other may keep what it is given, so each snapshot gets its own copy.
-            messages=list(messages) if isinstance(store, SqliteStepStore) else deepcopy(messages),
+            messages=list(messages) if incremental is not None else deepcopy(messages),
             conversation_id=conversation_id,
             parent_run_id=parent_run_id,
             agent_name=agent_name,
@@ -371,23 +395,22 @@ class StepPersistence(AbstractCapability[AgentDepsT]):
             # advances to a key no earlier write has used.
             idempotency_key=f'{snapshot_index}:{step_index}:{state}',
         )
-        if isinstance(store, SqliteStepStore):
-            await store._save_snapshot_incremental(snapshot, self._unchanged_prefix)  # pyright: ignore[reportPrivateUsage]
+        if incremental is not None:
+            await incremental._save_snapshot_incremental(snapshot, self._unchanged_prefix)  # pyright: ignore[reportPrivateUsage]
         else:
             await store.save_snapshot(snapshot)
 
     def _freeze(self, messages: list[ModelMessage]) -> list[ModelMessage]:
         """Copy `messages` so later changes to the live history can't reach the saved one.
 
-        Messages that still equal the previous snapshot's copy reuse that copy, so a step copies only
+        Messages identical to the previous snapshot's copy reuse that copy, so a step copies only
         what changed or was added, and a store can recognize the unchanged prefix by identity. A message
-        the run changed in place (such as one marked interrupted) no longer equals its copy, so it is
-        copied again from there on.
+        the run changed in place (such as one marked interrupted) is copied again from there on.
         """
         previous = self._last_snapshot_messages or []
         shared = 0
         for old, new in zip(previous, messages):
-            if old != new:
+            if not _identical(old, new):
                 break
             shared += 1
         self._unchanged_prefix = shared
