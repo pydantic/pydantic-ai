@@ -300,3 +300,55 @@ async def test_anthropic_placeholder_deferred_tool_does_not_satisfy_the_all_defe
         else:
             await model.request(messages, None, params)
     assert get_mock_chat_completion_kwargs(mock_client) == []
+
+
+@pytest.mark.vcr()
+async def test_anthropic_loading_a_deferred_capability_keeps_the_cached_prefix(
+    allow_model_requests: None, anthropic_model: AnthropicModelFactory, request_capture: RequestCapture
+):
+    """The request after a capability load reads the whole prefix the first request wrote.
+
+    Cache-behavior check across a capability load, kept for the load path itself (`load_capability` results and the
+    `tool_addition` reveal). The capability's tool is already declared deferred from request 1 here, so this passes
+    with or without the placeholder; the placeholder's cache benefit is recorded in
+    `test_anthropic_deferred_capability_tool_added_mid_run_follows_the_placeholder` (in
+    `test_anthropic_deferred_tools_placeholder.py`), where no tool is deferred on the first request.
+    """
+    model = anthropic_model('claude-sonnet-5-5', capture=True)
+    refunds = Capability[None](
+        id='refunds',
+        description='Refund policy tools. Load this capability before looking up refund policy.',
+        defer_loading=True,
+    )
+
+    @refunds.tool_plain
+    def lookup_refund_policy(order_id: str) -> str:
+        return f'{order_id}: refund allowed'
+
+    # Past the model's minimum cacheable prefix, so the instructions breakpoint caches the tools and system prompt.
+    policy_notes = ' '.join(
+        f'Policy note {i}: orders from region {i} are refundable within {10 + i} days of delivery.' for i in range(400)
+    )
+    agent: Agent[None, str] = Agent(
+        model,
+        deps_type=type(None),
+        instructions=f'You handle refund questions. {policy_notes}',
+        capabilities=[refunds],
+        model_settings=AnthropicModelSettings(anthropic_cache_instructions=True),
+    )
+    result = await agent.run(
+        'First load the refunds capability. Then call lookup_refund_policy for order-123. Return only the tool result.'
+    )
+
+    for body in request_capture.bodies('/v1/messages'):
+        assert [tool['name'] for tool in json_objects(body['tools'])] == [
+            'load_capability',
+            'pydantic_ai_deferred_tools',
+            'lookup_refund_policy',
+        ]
+    usages = [
+        (r.usage.cache_write_tokens, r.usage.cache_read_tokens)
+        for r in result.all_messages()
+        if isinstance(r, ModelResponse)
+    ]
+    assert usages == snapshot([(11799, 0), (0, 11799), (0, 11799)])
