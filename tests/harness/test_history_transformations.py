@@ -41,6 +41,7 @@ from pydantic_ai.messages import (
     Authority,
     CapabilityPart,
     CapabilityPartSource,
+    ImageUrl,
     InstructionBaselinePart,
     InstructionDeltaPart,
     ModelMessage,
@@ -48,6 +49,7 @@ from pydantic_ai.messages import (
     ModelRequest,
     ModelRequestPart,
     RetryFeedbackPart,
+    RetryInfo,
     SystemPromptPart,
     ToolReturnPart,
     UserPromptPart,
@@ -821,3 +823,28 @@ def test_a_note_holds_none_of_what_it_replaces(replaced: str, note: str, gains: 
         return False
 
     assert _Compared(compared.native, compared.output, replace(transform, notes=no_notes)).gained() == [receipt]
+
+
+@pytest.mark.parametrize(
+    ('part', 'expected'),
+    [
+        pytest.param(ToolReturnPart('fetch', 'the page', tool_call_id='call_0'), 'the page', id='tool-return'),
+        pytest.param(
+            RetryFeedbackPart('that was not valid JSON', retry=RetryInfo(cause='no_output')),
+            'that was not valid JSON',
+            id='retry-feedback',
+        ),
+        pytest.param(UserPromptPart('a question'), 'a question', id='text-prompt'),
+        pytest.param(
+            UserPromptPart(['a question', ImageUrl('https://example.com/a.png'), 'about this']),
+            'a questionabout this',
+            id='multimodal-prompt',
+        ),
+        pytest.param(SystemPromptPart('be brief'), 'be brief', id='system-prompt'),
+    ],
+)
+def test_text_reads_the_text_of_every_kind_of_part(part: ModelRequestPart, expected: str) -> None:
+    """The text a note is checked against holds the part's own text, and no media."""
+    text = _text(part)
+    assert expected in text
+    assert 'example.com' not in text
