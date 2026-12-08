@@ -76,7 +76,7 @@ Read the boundary, not the box count. Everything in the first group is your own 
 | Piece | Where it runs | Who operates it | Answered in |
 |---|---|---|---|
 | The agent loop, tools, output validation | Your process | Built in | the table above |
-| File and shell access | Your process, or a sandbox you point it at | [`LocalWorkspace`](workspace.md#supported-workspaces) is built in; Docker, a micro-VM, Modal, E2B and the rest are optional extras that **you** run or pay for | [limiting what the agent can touch](#safety) |
+| File and shell access | Your process, or a sandbox you point it at | [`LocalWorkspace`](workspace.md#supported-workspaces) is built in; the sandboxes, from Docker and a micro-VM to Modal and E2B, are in the Harness behind their own extras, and the container or account each one talks to is **yours** to run or pay for | [limiting what the agent can touch](#safety) |
 | Model access and keys | Your process | **Yours**: a key per provider, or one [Gateway](gateway.md) key for all of them | [where API keys go](#keys) |
 | Approving a risky action | Your process, plus whatever asks the person | Deferred tools are built in; the thing that asks, and the waiting, are **yours** | [how a human approves](#approval) |
 | Conversation state | Your database | **Yours entirely.** We give you the types, you own the rows | [keeping conversation state](#state) |
