@@ -9,13 +9,16 @@ from __future__ import annotations
 import sqlite3
 from contextlib import closing
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
+import anyio
 import pytest
 from pydantic import BaseModel
 
-from pydantic_ai import Agent, RunContext
+from pydantic_ai import Agent, CallToolsNode, RunContext
+from pydantic_ai.capabilities import AbstractCapability
+from pydantic_ai.capabilities.abstract import AgentNode, NodeResult
 from pydantic_ai.messages import (
     BinaryContent,
     ModelMessage,
@@ -26,7 +29,8 @@ from pydantic_ai.messages import (
     ToolReturnPart,
     UserPromptPart,
 )
-from pydantic_ai.models.function import FunctionModel
+from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai.run import AgentRunResult
 from pydantic_ai_harness.media import MediaContext, SqliteMediaStore
 from pydantic_ai_harness.step_persistence import (
     ContinuableSnapshot,
@@ -48,23 +52,13 @@ class CountingMediaStore(SqliteMediaStore):
 
 
 class Counting:
-    """A `SqliteStepStore` that externalizes every text part, and the number of parts each save serialized."""
+    """A `SqliteStepStore` that externalizes every text part so tests can count serialized parts."""
 
     def __init__(self, db: Path, max_snapshots_per_run: int | None = None) -> None:
         self.media = CountingMediaStore(database=db.with_suffix('.media.db'))
         self.store = SqliteStepStore(
             database=db, media_store=self.media, media_threshold_bytes=1, max_snapshots_per_run=max_snapshots_per_run
         )
-        self.serialized: list[int] = []
-
-    async def save(self, snapshot: ContinuableSnapshot, unchanged_prefix: int | None = None) -> None:
-        """Save incrementally like `StepPersistence`, or with `save_snapshot` when `unchanged_prefix` is `None`."""
-        before = self.media.puts
-        if unchanged_prefix is None:
-            await self.store.save_snapshot(snapshot)
-        else:
-            await _save_incremental(self.store, snapshot, unchanged_prefix)
-        self.serialized.append(self.media.puts - before)
 
 
 def _rows(db: Path) -> tuple[list[tuple[object, ...]], list[tuple[object, ...]]]:
@@ -78,49 +72,71 @@ def _snapshot(messages: list[ModelMessage], step: int = 0, run_id: str = 'r1') -
     return ContinuableSnapshot(run_id=run_id, step_index=step, messages=messages)
 
 
-async def _save_incremental(
-    store: SqliteStepStore,
-    snapshot: ContinuableSnapshot,
-    unchanged_prefix: int,
-    *,
-    parent_idempotency_key: str | None = None,
-) -> None:
-    """Save the way `StepPersistence` does, which knows how many leading messages are unchanged."""
-    await store._save_snapshot_incremental(  # pyright: ignore[reportPrivateUsage]
-        snapshot, unchanged_prefix, parent_idempotency_key=parent_idempotency_key
-    )
-
-
 class TestIncrementalSnapshots:
     async def test_each_save_serializes_only_the_new_messages(self, tmp_path: Path) -> None:
         counting = Counting(tmp_path / 'runs.db')
-        histories = growing_histories(5)
-        for step, history in enumerate(histories):
-            await counting.save(_snapshot(history, step), 2 * step)
-        assert counting.serialized == [2, 2, 2, 2, 2]
+        per_step: list[int] = []
+        last_puts = 0
+
+        def call_four_times(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            nonlocal last_puts
+            turn = len(messages) // 2
+            if turn > 0:
+                per_step.append(counting.media.puts - last_puts)
+                last_puts = counting.media.puts
+            if turn < 4:
+                return ModelResponse(parts=[ToolCallPart('lookup', {'q': f'q-{turn}'}, tool_call_id=f'call-{turn}')])
+            return ModelResponse(parts=[TextPart('done')])
+
+        agent = Agent(
+            FunctionModel(call_four_times),
+            deps_type=type(None),
+            capabilities=[StepPersistence(store=counting.store, run_id='r1')],
+        )
+
+        @agent.tool_plain
+        def lookup(q: str) -> str:
+            return q
+
+        result = await agent.run('start')
+        per_step.append(counting.media.puts - last_puts)
+        # Every boundary serializes only the 2 newly settled/added text parts, never the earlier prefix.
+        assert per_step == [2, 2, 2, 2, 2]
         latest = await counting.store.latest_snapshot(run_id='r1')
         assert latest is not None
-        assert latest.messages == histories[-1]
+        assert latest.messages == result.all_messages()
 
     async def test_stored_rows_match_a_store_that_serializes_everything(self, tmp_path: Path) -> None:
         incremental = SqliteStepStore(database=tmp_path / 'incremental.db')
-        histories = growing_histories(4)
-        for step, history in enumerate(histories):
-            await _save_incremental(incremental, _snapshot(history, step), 2 * step)
-        for step, history in enumerate(histories):
+        agent = Agent(
+            FunctionModel(lookup_twice),
+            deps_type=type(None),
+            capabilities=[StepPersistence(store=incremental, run_id='r1')],
+        )
+
+        @agent.tool_plain
+        def lookup(q: str) -> str:
+            return q
+
+        await agent.run('start')
+        snapshots = await incremental.list_snapshots(run_id='r1')
+        assert len(snapshots) == 3
+        full = SqliteStepStore(database=tmp_path / 'full.db')
+        for snapshot in snapshots:
             # `save_snapshot` serializes the whole history.
-            await SqliteStepStore(database=tmp_path / 'full.db').save_snapshot(_snapshot(history, step))
+            await full.save_snapshot(snapshot)
         assert _rows(tmp_path / 'incremental.db') == _rows(tmp_path / 'full.db')
 
     async def test_save_snapshot_serializes_everything_and_sees_in_place_changes(self, tmp_path: Path) -> None:
         counting = Counting(tmp_path / 'runs.db')
         history = growing_histories(2)[-1]
-        await counting.save(_snapshot(history))
+        await counting.store.save_snapshot(_snapshot(history))
+        after_first = counting.media.puts
         last = history[-1]
         assert isinstance(last, ModelResponse)
         last.parts = [TextPart(content='changed in place')]
-        await counting.save(_snapshot(history, 1))
-        assert counting.serialized == [4, 4]
+        await counting.store.save_snapshot(_snapshot(history, 1))
+        assert [after_first, counting.media.puts - after_first] == [4, 4]
         latest = await counting.store.latest_snapshot(run_id='r1')
         assert latest is not None
         assert latest.messages == history
@@ -129,35 +145,69 @@ class TestIncrementalSnapshots:
 
     async def test_a_direct_save_in_between_makes_the_next_incremental_save_full(self, tmp_path: Path) -> None:
         counting = Counting(tmp_path / 'runs.db')
-        first, second, third = growing_histories(3)
-        await counting.save(_snapshot(first), 0)
-        await counting.save(_snapshot(second, 1))
-        await counting.save(_snapshot(third, 2), 4)
-        assert counting.serialized == [2, 4, 6]
+        agent = Agent(
+            FunctionModel(lookup_twice),
+            deps_type=type(None),
+            capabilities=[StepPersistence(store=counting.store, run_id='r1')],
+        )
+        puts_after_direct = 0
+
+        @agent.tool
+        async def lookup(ctx: RunContext[None], q: str) -> str:
+            nonlocal puts_after_direct
+            if q == 'y':
+                await counting.store.save_snapshot(_snapshot(list(ctx.messages), step=99))
+                puts_after_direct = counting.media.puts
+            return q
+
+        result = await agent.run('start')
+        # After the direct `save_snapshot` invalidated the cache, step 2 re-serialized `'start'` too (5 vs 4 puts).
+        assert counting.media.puts - puts_after_direct == 5
+        latest = await counting.store.latest_snapshot(run_id='r1')
+        assert latest is not None
+        assert latest.messages == result.all_messages()
 
     async def test_saves_survive_the_previous_snapshot_being_pruned(self, tmp_path: Path) -> None:
-        store = SqliteStepStore(database=tmp_path / 'runs.db', media_store=None, max_snapshots_per_run=1)
-        histories = growing_histories(4)
-        for step, history in enumerate(histories):
-            await _save_incremental(store, _snapshot(history, step), 2 * step)
+        db = tmp_path / 'runs.db'
+        store = SqliteStepStore(database=db, media_store=None, max_snapshots_per_run=1)
+        agent = Agent(
+            FunctionModel(lookup_twice),
+            deps_type=type(None),
+            capabilities=[StepPersistence(store=store, run_id='r1')],
+        )
+
+        @agent.tool_plain
+        def lookup(q: str) -> str:
+            return q
+
+        result = await agent.run('start')
         latest = await store.latest_snapshot(run_id='r1')
         assert latest is not None
-        assert latest.messages == histories[-1]
-        refs, stored = _rows(tmp_path / 'runs.db')
-        assert len(refs) == len(stored) == len(histories[-1])
+        assert latest.messages == result.all_messages()
+        refs, stored = _rows(db)
+        assert len(refs) == len(stored) == len(result.all_messages())
 
     async def test_saves_survive_the_previous_snapshot_being_deleted_elsewhere(self, tmp_path: Path) -> None:
         db = tmp_path / 'runs.db'
         store = SqliteStepStore(database=db, media_store=None)
-        first, second = growing_histories(2)
-        await _save_incremental(store, _snapshot(first), 0)
-        with closing(sqlite3.connect(db)) as conn:
-            conn.execute('DELETE FROM snapshots')
-            conn.commit()
-        await _save_incremental(store, _snapshot(second, 1), 2)
+        agent = Agent(
+            FunctionModel(lookup_twice),
+            deps_type=type(None),
+            capabilities=[StepPersistence(store=store, run_id='r1')],
+        )
+
+        @agent.tool_plain
+        def lookup(q: str) -> str:
+            if q == 'y':
+                with closing(sqlite3.connect(db)) as conn:
+                    conn.execute('DELETE FROM snapshots')
+                    conn.commit()
+            return q
+
+        result = await agent.run('start')
         latest = await store.latest_snapshot(run_id='r1')
         assert latest is not None
-        assert latest.messages == second
+        assert latest.messages == result.all_messages()
 
     async def test_a_prefix_stored_afresh_is_externalized_and_escaped_like_any_save(self, tmp_path: Path) -> None:
         """When the previous snapshot is gone, the prefix still goes through `externalize_media`."""
@@ -165,119 +215,206 @@ class TestIncrementalSnapshots:
         store = SqliteStepStore(database=db, media_threshold_bytes=1024)
         forged = {'__harness_external_media__': True, 'status': 'ok'}
         big = BinaryContent(data=b'x' * 4096, media_type='application/pdf')
-        first: list[ModelMessage] = [
-            ModelRequest(parts=[UserPromptPart(content=['look', big]), ToolReturnPart('t', forged, 'c')]),
-            ModelResponse(parts=[TextPart(content='seen')]),
-        ]
-        second = [*first, ModelRequest(parts=[UserPromptPart(content='more')])]
-        await _save_incremental(store, _snapshot(first), 0)
-        with closing(sqlite3.connect(db)) as conn:
-            conn.execute('DELETE FROM snapshots')
-            conn.commit()
-        await _save_incremental(store, _snapshot(second, 1), 2)
+        agent = Agent(
+            FunctionModel(lookup_twice),
+            deps_type=type(None),
+            capabilities=[StepPersistence(store=store, run_id='r1')],
+        )
+
+        @agent.tool_plain
+        def lookup(q: str) -> object:
+            if q == 'x':
+                return forged
+            with closing(sqlite3.connect(db)) as conn:
+                conn.execute('DELETE FROM snapshots')
+                conn.commit()
+            return q
+
+        result = await agent.run(['look', big])
         latest = await store.latest_snapshot(run_id='r1')
         assert latest is not None
-        assert latest.messages == second  # the forged marker stays literal; the media comes back
+        assert latest.messages == result.all_messages()  # the forged marker stays literal; the media comes back
         _, stored = _rows(db)
         assert all(len(str(message)) < 2048 for _, message in stored)  # the large part was externalized
 
     async def test_a_failed_save_leaves_the_next_one_trusting_no_earlier_snapshot(self, tmp_path: Path) -> None:
-        """The next save's unchanged prefix is relative to the failed one, so it can't borrow the last saved."""
+        """A failed incremental save clears the cached parent so the next save serializes in full."""
         db = tmp_path / 'runs.db'
         # No busy timeout, so a save fails at once while another writer holds the database.
-        conn = sqlite3.connect(db, timeout=0, isolation_level=None, check_same_thread=False)
-        store = SqliteStepStore(connection=conn, media_store=None)
-        first, _, third = growing_histories(3)
-        await _save_incremental(store, _snapshot(first), 0)
-        edited = ModelRequest(parts=[UserPromptPart(content='edited')])
-        second = [edited, first[1]]
-        with closing(sqlite3.connect(db, isolation_level=None)) as writer:
-            writer.execute('BEGIN EXCLUSIVE')
+        with (
+            closing(sqlite3.connect(db, timeout=0, isolation_level=None, check_same_thread=False)) as conn,
+            closing(sqlite3.connect(db, isolation_level=None, check_same_thread=False)) as writer,
+        ):
+            media = CountingMediaStore(database=tmp_path / 'media.db')
+            store = SqliteStepStore(connection=conn, media_store=media, media_threshold_bytes=1)
+            locked = False
+            puts_before_rescue = 0
+
+            class LockSecondSaveThenUnlockForRescue(AbstractCapability[None]):
+                async def after_node_run(
+                    self, ctx: RunContext[None], *, node: AgentNode[None], result: NodeResult[None]
+                ) -> NodeResult[None]:
+                    nonlocal locked
+                    if isinstance(node, CallToolsNode) and ctx.run_step == 2:
+                        await anyio.to_thread.run_sync(writer.execute, 'BEGIN EXCLUSIVE')
+                        locked = True
+                    return result
+
+                async def on_run_error(self, ctx: RunContext[None], *, error: BaseException) -> AgentRunResult[Any]:
+                    nonlocal locked, puts_before_rescue
+                    if locked:
+                        await anyio.to_thread.run_sync(writer.execute, 'COMMIT')
+                        locked = False
+                        puts_before_rescue = media.puts
+                    raise error
+
+            agent = Agent(
+                FunctionModel(lookup_twice),
+                deps_type=type(None),
+                capabilities=[
+                    StepPersistence(store=store, run_id='r1'),
+                    # `after_node_run` and `on_run_error` run in reverse order, so this runs before `StepPersistence`.
+                    LockSecondSaveThenUnlockForRescue(),
+                ],
+            )
+
+            @agent.tool_plain
+            def lookup(q: str) -> str:
+                return q
+
             with pytest.raises(sqlite3.OperationalError, match='locked'):
-                await _save_incremental(store, _snapshot(second, 1), 1)
-            writer.execute('COMMIT')
-        await _save_incremental(store, _snapshot([*second, *third[2:]], 2), 2)
-        latest = await store.latest_snapshot(run_id='r1')
-        assert latest is not None
-        assert latest.messages == [*second, *third[2:]]
-        conn.close()
+                await agent.run('start')
+
+            # Rescue save ran without a cached parent, so it serialized both `'start'` and `'x'` again (not just `'x'`).
+            assert media.puts - puts_before_rescue == 2
+            latest = await store.latest_snapshot(run_id='r1', include_interrupted=True)
+            assert latest is not None
+            first = latest.messages[0]
+            assert isinstance(first, ModelRequest) and isinstance(first.parts[0], UserPromptPart)
+            assert first.parts[0].content == 'start'
 
     async def test_a_snapshot_never_borrows_another_runs_messages(self, tmp_path: Path) -> None:
         store = SqliteStepStore(database=tmp_path / 'runs.db', media_store=None)
-        first, second = growing_histories(2)
-        await _save_incremental(store, _snapshot(first, run_id='a'), 0)
-        await _save_incremental(store, _snapshot(second, run_id='b'), 2)
-        latest = await store.latest_snapshot(run_id='b')
-        assert latest is not None
-        assert latest.messages == second
+
+        def run_agent(run_id: str) -> Agent[None, str]:
+            agent = Agent(
+                FunctionModel(lookup_twice),
+                deps_type=type(None),
+                capabilities=[StepPersistence(store=store, run_id=run_id)],
+            )
+
+            @agent.tool_plain
+            def lookup(q: str) -> str:
+                return f'{run_id}:{q}'
+
+            return agent
+
+        first = await run_agent('a').run('prompt-a')
+        second = await run_agent('b').run('prompt-b')
+        latest_a = await store.latest_snapshot(run_id='a')
+        latest_b = await store.latest_snapshot(run_id='b')
+        assert latest_a is not None and latest_a.messages == first.all_messages()
+        assert latest_b is not None and latest_b.messages == second.all_messages()
 
     async def test_a_retried_save_is_ignored_and_the_next_serializes_everything(self, tmp_path: Path) -> None:
         counting = Counting(tmp_path / 'runs.db')
-        first, second = growing_histories(2)
-        retried = ContinuableSnapshot(run_id='r1', step_index=0, messages=first, idempotency_key='k')
-        await counting.save(retried, 0)
-        await counting.save(retried, 0)
-        await counting.save(_snapshot(second, 1), 2)
-        # The retry stored nothing, so the next save trusted no earlier snapshot.
-        assert counting.serialized == [2, 2, 4]
+        stale: list[ModelMessage] = [
+            ModelRequest(parts=[UserPromptPart(content='stale')]),
+            ModelResponse(parts=[TextPart(content='stale-reply')]),
+        ]
+        # Claim step 1's idempotency key beforehand so the run's first save is ignored as a retry.
+        await counting.store.save_snapshot(
+            ContinuableSnapshot(run_id='r1', step_index=1, messages=stale, idempotency_key='0:1:complete')
+        )
+        before_run = counting.media.puts
+        agent = Agent(
+            FunctionModel(lookup_twice),
+            deps_type=type(None),
+            capabilities=[StepPersistence(store=counting.store, run_id='r1')],
+        )
+
+        @agent.tool_plain
+        def lookup(q: str) -> str:
+            return q
+
+        result = await agent.run('start')
+        # Step 1 was ignored, so step 2 trusted no parent and serialized `'start'` again (7 puts vs 6 normally).
+        assert counting.media.puts - before_run == 7
         latest = await counting.store.latest_snapshot(run_id='r1')
         assert latest is not None
-        assert latest.messages == second
+        assert latest.messages == result.all_messages()
 
     async def test_a_rolled_back_snapshot_id_reused_elsewhere_is_not_built_on(self, tmp_path: Path) -> None:
         db = tmp_path / 'runs.db'
         with closing(sqlite3.connect(db, isolation_level=None, check_same_thread=False)) as conn:
             store = SqliteStepStore(connection=conn, media_store=None)
-            first, second = growing_histories(2)
-            same_time = datetime(2026, 1, 1, tzinfo=UTC)
-            await store.list_runs()  # creates the schema outside the transaction
-            conn.execute('BEGIN')
-            await _save_incremental(
-                store, ContinuableSnapshot(run_id='r1', step_index=0, messages=first, timestamp=same_time), 0
+            other: list[ModelMessage] = [
+                ModelRequest(parts=[UserPromptPart(content='other')]),
+                ModelResponse(parts=[TextPart('other')]),
+            ]
+
+            class BeginBeforeFirstSave(AbstractCapability[None]):
+                async def after_node_run(
+                    self, ctx: RunContext[None], *, node: AgentNode[None], result: NodeResult[None]
+                ) -> NodeResult[None]:
+                    if isinstance(node, CallToolsNode) and ctx.run_step == 1:
+                        await anyio.to_thread.run_sync(conn.execute, 'BEGIN')
+                    return result
+
+            agent = Agent(
+                FunctionModel(lookup_twice),
+                deps_type=type(None),
+                capabilities=[
+                    StepPersistence(store=store, run_id='r1'),
+                    # `after_node_run` runs in reverse order, so `BEGIN` opens before step 1's snapshot save.
+                    BeginBeforeFirstSave(),
+                ],
             )
-            conn.execute('ROLLBACK')
-            other = [ModelRequest(parts=[UserPromptPart(content='other')]), ModelResponse(parts=[TextPart('other')])]
-            await SqliteStepStore(database=db, media_store=None).save_snapshot(
-                ContinuableSnapshot(run_id='r1', step_index=0, messages=other, timestamp=same_time)
-            )  # reuses the rolled-back id with the same timestamp
-            await _save_incremental(store, _snapshot(second, 1), 2)
+
+            @agent.tool_plain
+            async def lookup(q: str) -> str:
+                if q == 'y':
+                    await anyio.to_thread.run_sync(conn.execute, 'ROLLBACK')
+                    # Another store reuses the rolled-back snapshot seq for the same run.
+                    await SqliteStepStore(database=db, media_store=None).save_snapshot(_snapshot(other))
+                return q
+
+            result = await agent.run('start')
             latest = await store.latest_snapshot(run_id='r1')
             assert latest is not None
-            assert latest.messages == second
-
-    async def test_a_mismatched_parent_key_falls_back_to_a_full_save(self, tmp_path: Path) -> None:
-        store = SqliteStepStore(database=tmp_path / 'runs.db', media_store=None)
-        first, second = growing_histories(2)
-        mutated = [ModelRequest(parts=[UserPromptPart(content='later-secret')]), *second[1:]]
-        await _save_incremental(
-            store, ContinuableSnapshot(run_id='r1', step_index=0, messages=first, idempotency_key='0:0:complete'), 0
-        )
-        await _save_incremental(
-            store,
-            ContinuableSnapshot(run_id='r1', step_index=1, messages=mutated, idempotency_key='1:1:complete'),
-            0,
-            parent_idempotency_key='0:0:complete',
-        )
-        forked = [*first, ModelRequest(parts=[UserPromptPart(content='forked')])]
-        await _save_incremental(
-            store,
-            ContinuableSnapshot(run_id='r1', step_index=1, messages=forked, idempotency_key='1:1:interrupted'),
-            2,
-            parent_idempotency_key='0:0:complete',
-        )
-        latest = await store.latest_snapshot(run_id='r1', include_interrupted=True)
-        assert latest is not None
-        assert latest.messages == forked
+            assert latest.messages == result.all_messages()
 
     async def test_the_store_remembers_a_bounded_number_of_runs(self, tmp_path: Path) -> None:
-        counting = Counting(tmp_path / 'runs.db')
-        history = growing_histories(1)[0]
-        runs = 100  # more than the store remembers
-        for run in range(runs):
-            await counting.save(_snapshot(history, run_id=f'run-{run}'), 0)
-        await counting.save(_snapshot(history, 1, run_id='run-0'), 2)  # forgotten: serialized in full
-        await counting.save(_snapshot(history, 1, run_id=f'run-{runs - 1}'), 2)
-        assert counting.serialized[-2:] == [2, 0]
+        async def run_with_intervening(db: Path, intervening_runs: int) -> int:
+            counting = Counting(db)
+            filler = Agent(
+                FunctionModel(lambda _m, _i: ModelResponse(parts=[TextPart('ok')])),
+                deps_type=type(None),
+                capabilities=[StepPersistence(store=counting.store)],
+            )
+            agent = Agent(
+                FunctionModel(lookup_twice),
+                deps_type=type(None),
+                capabilities=[StepPersistence(store=counting.store, run_id='target')],
+            )
+            puts_after_intervening = 0
+
+            @agent.tool_plain
+            async def lookup(q: str) -> str:
+                nonlocal puts_after_intervening
+                if q == 'y':
+                    for _ in range(intervening_runs):
+                        await filler.run('hi')
+                    puts_after_intervening = counting.media.puts
+                return q
+
+            await agent.run('start')
+            return counting.media.puts - puts_after_intervening
+
+        # 65 intervening runs evict `'target'` from the bounded cache, so `'start'` is serialized again (5 vs 4 puts).
+        kept = await run_with_intervening(tmp_path / 'kept.db', intervening_runs=1)
+        evicted = await run_with_intervening(tmp_path / 'evicted.db', intervening_runs=65)
+        assert (kept, evicted) == (4, 5)
 
     @pytest.mark.parametrize(
         ('edit', 'expected'),
@@ -309,8 +446,8 @@ class TestIncrementalSnapshots:
         assert latest is not None
         assert latest.messages == messages
         first = latest.messages[0]
-        assert isinstance(first, ModelRequest)
-        assert first.parts[0].content == ('edited' if edit else 'start')  # pyright: ignore[reportAttributeAccessIssue,reportUnknownMemberType]
+        assert isinstance(first, ModelRequest) and isinstance(first.parts[0], UserPromptPart)
+        assert first.parts[0].content == ('edited' if edit else 'start')
 
 
 async def test_a_subclass_save_snapshot_override_is_used(tmp_path: Path) -> None:
@@ -338,8 +475,8 @@ async def test_a_subclass_save_snapshot_override_is_used(tmp_path: Path) -> None
     assert isinstance(first.parts[0], UserPromptPart)
     assert first.parts[0].content == 'redacted'
     original = result.all_messages()[0]
-    assert isinstance(original, ModelRequest)
-    assert original.parts[0].content == 'start'  # pyright: ignore[reportAttributeAccessIssue,reportUnknownMemberType]
+    assert isinstance(original, ModelRequest) and isinstance(original.parts[0], UserPromptPart)
+    assert original.parts[0].content == 'start'
 
 
 async def test_a_change_equality_ignores_is_saved(tmp_path: Path) -> None:
@@ -369,64 +506,6 @@ async def test_a_change_equality_ignores_is_saved(tmp_path: Path) -> None:
     saved = part.content[1]
     assert isinstance(saved, BinaryContent)
     assert saved.identifier == 'redacted'
-
-
-async def test_a_subclass_opting_in_to_incremental_saves_is_used_until_overridden(tmp_path: Path) -> None:
-    class OptInStore(SqliteStepStore):
-        async def save_snapshot(self, snapshot: ContinuableSnapshot) -> None:
-            await super().save_snapshot(snapshot)
-
-        async def _save_snapshot_incremental(
-            self,
-            snapshot: ContinuableSnapshot,
-            unchanged_prefix: int,
-            *,
-            parent_idempotency_key: str | None = None,
-        ) -> None:
-            await super()._save_snapshot_incremental(
-                snapshot,
-                unchanged_prefix,
-                parent_idempotency_key=parent_idempotency_key,
-            )
-
-    class RedactingChildStore(OptInStore):
-        async def save_snapshot(self, snapshot: ContinuableSnapshot) -> None:
-            for message in snapshot.messages:
-                if isinstance(message, ModelRequest):
-                    message.parts = [UserPromptPart(content='redacted')]
-            await super().save_snapshot(snapshot)
-
-    media = CountingMediaStore(database=tmp_path / 'media.db')
-    opt_in = OptInStore(database=tmp_path / 'opt-in.db', media_store=media, media_threshold_bytes=1)
-    agent = Agent(FunctionModel(lookup_twice), deps_type=type(None), capabilities=[StepPersistence(store=opt_in)])
-
-    @agent.tool
-    def lookup(ctx: RunContext[None], q: str) -> str:
-        return q
-
-    await agent.run('start')
-    assert media.puts == 6
-
-    child = RedactingChildStore(database=tmp_path / 'child.db', media_store=None)
-    child_agent = Agent(FunctionModel(lookup_twice), deps_type=type(None), capabilities=[StepPersistence(store=child)])
-
-    @child_agent.tool
-    def lookup_child(ctx: RunContext[None], q: str) -> str:
-        return q
-
-    # A subclass overriding only `save_snapshot` on top of an opt-in store still goes through `save_snapshot`.
-    def call_child(messages: list[ModelMessage], info: object) -> ModelResponse:
-        if len(messages) == 1:
-            return ModelResponse(parts=[ToolCallPart('lookup_child', {'q': 'x'}, tool_call_id='call-1')])
-        return ModelResponse(parts=[TextPart('done')])
-
-    await child_agent.run('start', model=FunctionModel(call_child))
-    runs = await child.list_runs()
-    latest = await child.latest_snapshot(run_id=runs[0].run_id)
-    assert latest is not None
-    first = latest.messages[0]
-    assert isinstance(first, ModelRequest) and isinstance(first.parts[0], UserPromptPart)
-    assert first.parts[0].content == 'redacted'
 
 
 @pytest.mark.moves_cache_prefix(reason='redacts a prior tool return in place to verify checkpoint detection')
@@ -500,5 +579,5 @@ async def test_in_memory_checkpoints_do_not_share_messages() -> None:
         assert isinstance(part, UserPromptPart)
         part.content = 'edited'
     first = snapshots[0].messages[0]
-    assert isinstance(first, ModelRequest)
-    assert first.parts[0].content == 'start'  # pyright: ignore[reportAttributeAccessIssue,reportUnknownMemberType]
+    assert isinstance(first, ModelRequest) and isinstance(first.parts[0], UserPromptPart)
+    assert first.parts[0].content == 'start'

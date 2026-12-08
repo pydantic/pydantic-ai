@@ -574,6 +574,40 @@ async def test_session_step_store_serializes_only_new_messages_per_step(tmp_path
     assert latest is not None
     assert latest.messages == result.all_messages()
 
+    # A subclass overriding only `save_snapshot` on top of `SessionStepStore` still runs its override.
+    class RedactingSessionStore(SessionStepStore):
+        async def save_snapshot(self, snapshot: ContinuableSnapshot) -> None:
+            for message in snapshot.messages:
+                if isinstance(message, ModelRequest):
+                    message.parts = [UserPromptPart(content='redacted')]
+            await super().save_snapshot(snapshot)
+
+    redacting = RedactingSessionStore(database=tmp_path / 'redacting.db', media_store=None)
+    redacting_agent = Agent(
+        FunctionModel(lookup_twice), deps_type=type(None), capabilities=[StepPersistence(store=redacting)]
+    )
+
+    @redacting_agent.tool_plain
+    def lookup_redacting(q: str) -> str:
+        return q
+
+    await redacting_agent.run(
+        'start',
+        model=FunctionModel(
+            lambda m, _i: (
+                ModelResponse(parts=[ToolCallPart('lookup_redacting', {'q': 'x'}, tool_call_id='call-1')])
+                if len(m) == 1
+                else ModelResponse(parts=[TextPart('done')])
+            )
+        ),
+    )
+    redacting_runs = await redacting.list_runs()
+    redacting_latest = await redacting.latest_snapshot(run_id=redacting_runs[0].run_id)
+    assert redacting_latest is not None
+    first = redacting_latest.messages[0]
+    assert isinstance(first, ModelRequest) and isinstance(first.parts[0], UserPromptPart)
+    assert first.parts[0].content == 'redacted'
+
 
 async def test_step_store_still_raises_an_operational_error_sqlite_did_not_raise(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
