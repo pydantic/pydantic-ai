@@ -456,6 +456,7 @@ def _replace_binary_content(
     from pydantic_ai.messages import (
         BaseToolReturnPart,
         BinaryContent,
+        FileUrl,
         TextContent,
         ToolReturn,
         is_multi_modal_content,
@@ -465,7 +466,18 @@ def _replace_binary_content(
         return media_part(value)
     identity = id(value)
     if not isinstance(
-        value, (BinaryContent, TextContent, BaseToolReturnPart, ToolReturn, DeferredToolRequests, Mapping, list, tuple)
+        value,
+        (
+            BinaryContent,
+            FileUrl,
+            TextContent,
+            BaseToolReturnPart,
+            ToolReturn,
+            DeferredToolRequests,
+            Mapping,
+            list,
+            tuple,
+        ),
     ):
         return value
     if identity in active:
@@ -487,6 +499,9 @@ def _replace_binary_content(
                     'kind': value.kind,
                     'identifier': value.identifier,
                 }
+            case FileUrl():
+                # Its `vendor_metadata` is typed `Any`, so a URL's can carry a binary preview.
+                return replace(value, vendor_metadata=walk(value.vendor_metadata))
             case TextContent():
                 # Its `metadata` is typed `Any`, so it can hold binary content, as in a tool result's attachment.
                 return replace(value, metadata=walk(value.metadata))
@@ -727,7 +742,7 @@ class _AttachmentIdMask:
     def walk(self, value: Any, active: frozenset[int] = frozenset()) -> Any:
         from pydantic_ai.messages import BaseToolReturnPart, ToolReturn
 
-        if not isinstance(value, (ToolReturn, BaseToolReturnPart, dict, list, tuple)) or id(value) in active:
+        if not isinstance(value, (ToolReturn, BaseToolReturnPart, Mapping, list, tuple)) or id(value) in active:
             return value
         active = active | {id(value)}
         if isinstance(value, ToolReturn):
@@ -740,8 +755,8 @@ class _AttachmentIdMask:
             )
         if isinstance(value, BaseToolReturnPart):
             return self._part(cast(BaseToolReturnPart[Any, Any], value), active)
-        if isinstance(value, dict):
-            return {key: self.walk(item, active) for key, item in cast(dict[Any, Any], value).items()}
+        if isinstance(value, Mapping):
+            return {key: self.walk(item, active) for key, item in cast(Mapping[Any, Any], value).items()}
         items = [self.walk(item, active) for item in cast(Sequence[Any], value)]
         return items if isinstance(value, list) else tuple(items)
 

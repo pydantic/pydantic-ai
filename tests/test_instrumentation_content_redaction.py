@@ -2011,3 +2011,54 @@ def test_a_span_inside_a_request_needs_the_request_still_open() -> None:
 
     include_content_ctx.set(None)
     assert open_request_policy() is None
+
+
+def test_a_binary_preview_in_a_url_attachments_vendor_metadata_is_redacted() -> None:
+    """A URL's `vendor_metadata` is typed `Any`, so a result's attachment can carry a binary preview in it."""
+    from pydantic_ai._instrumentation import _redact_tool_return_part, _replace_binary_content  # pyright: ignore[reportPrivateUsage]
+    from pydantic_ai.messages import BinaryContent, ImageUrl, ToolReturnPart
+
+    image = ImageUrl(
+        'https://example.test/a.png', vendor_metadata={'preview': BinaryContent(b'SECRETBYTES', media_type='image/png')}
+    )
+    part = ToolReturnPart(
+        'relay',
+        'ok',
+        tool_call_id='call',
+        attachments=[ToolResultAttachment(content=image, tool_call_id='call', tool_name='relay', capability_id='docs')],
+    )
+
+    redacted = _redact_tool_return_part(part, lambda value: _replace_binary_content(value, set(), None, True))
+
+    assert 'SECRETBYTES' not in str(redacted)
+    [attachment] = redacted['attachments']  # pyright: ignore[reportIndexIssue, reportCallIssue, reportArgumentType]
+    assert attachment['content'].vendor_metadata == {
+        'preview': {
+            'media_type': 'image/png',
+            'vendor_metadata': None,
+            'kind': 'binary',
+            'identifier': attachment['content'].vendor_metadata['preview']['identifier'],
+        }
+    }
+
+
+def test_the_attachment_id_mask_walks_any_mapping() -> None:
+    """A tool that keeps nested return parts in a `UserDict` has their MCP hostnames masked too."""
+    from collections import UserDict
+
+    from pydantic_ai._instrumentation import _AttachmentIdMask  # pyright: ignore[reportPrivateUsage]
+    from pydantic_ai.messages import ToolReturnPart
+
+    capability = MCP('https://mcp.example.test/private', native=False, local=Client(FastMCP('test')))
+    part = ToolReturnPart(
+        'relay',
+        'ok',
+        tool_call_id='call',
+        attachments=[
+            ToolResultAttachment(content='x', tool_call_id='call', tool_name='relay', capability_id=capability.id)
+        ],
+    )
+
+    masked = _AttachmentIdMask([capability]).walk(UserDict({'nested': part}))
+
+    assert masked['nested'].attachments[0].capability_id == '[REDACTED]'
