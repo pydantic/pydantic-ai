@@ -108,6 +108,7 @@ from pydantic_ai.durable_exec._utils import (
 )
 from pydantic_ai.exceptions import ModelRetry, RunCancelled, UsageLimitExceeded, UserError
 from pydantic_ai.messages import (
+    CapabilityEvent,
     DocumentUrl,
     FileUrl,
     ImageUrl,
@@ -629,40 +630,45 @@ async def test_event_stream_dispatch_does_not_block_embedded_tool_execution() ->
 
 
 async def test_model_request_waits_for_events_pulled_before_it() -> None:
-    """A model request in the batched stream starts only once the events pulled before it reached the handler.
+    """A model request starts only once the events its node pulled before it reached the handler.
 
-    The ordering is between local tasks, which no cassette records, so the test drives it directly.
+    The ordering is between local tasks, which no cassette records, so a journal engine slows the dispatch down.
     """
-    finish_dispatch = asyncio.Event()
     ordering: list[str] = []
 
-    class BlockingJournalDurability(BatchingJournalDurability):
+    @dataclass
+    class Announced(CapabilityEvent, namespace='test_durable_operation.announced'):
+        pass
+
+    class Announce(AbstractCapability[Any]):
+        async def before_model_request(
+            self, ctx: RunContext[Any], request_context: ModelRequestContext
+        ) -> ModelRequestContext:
+            await ctx.emit(Announced())
+            return request_context
+
+    class SlowJournalDurability(BatchingJournalDurability):
         async def _dispatch_event_stream_events(self, ctx: RunContext[Any], events: list[AgentStreamEvent]) -> None:
             ordering.append('dispatch started')
-            await finish_dispatch.wait()
+            for _ in range(10):  # real-wait: yields that let a request which skips the wait start first
+                await asyncio.sleep(0)
             ordering.append('dispatch finished')
+
+    async def model_function(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        ordering.append('model request started')
+        yield 'Hi!'
 
     async def handler(ctx: RunContext[None], stream: AsyncIterable[AgentStreamEvent]) -> None:
         pass  # pragma: no cover
 
-    durability = BlockingJournalDurability(event_stream_handler=handler)
-    event = _tool_events(1)[0]
-    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
+    agent = Agent(
+        FunctionModel(stream_function=model_function),
+        name='waits-for-dispatch',
+        capabilities=[SlowJournalDurability(event_stream_handler=handler), Announce()],
+    )
 
-    async def stream() -> AsyncIterator[AgentStreamEvent]:
-        # Nothing pulled yet, so there is nothing to wait for.
-        await _await_pending_event_dispatch(ctx.run_id)
-        yield event
-        await asyncio.sleep(0)
-        ordering.append('model request waiting')
-        finish_dispatch.set()
-        await _await_pending_event_dispatch(ctx.run_id)
-        ordering.append('model request started')
-        # The pulled event is recorded by now.
-        await _await_pending_event_dispatch(ctx.run_id)
-
-    assert [item async for item in durability.wrap_run_event_stream(ctx, stream=stream())] == [event]
-    assert ordering == ['dispatch started', 'model request waiting', 'dispatch finished', 'model request started']
+    assert (await agent.run('Hello')).output == 'Hi!'
+    assert ordering == ['dispatch started', 'dispatch finished', 'model request started']
 
 
 async def test_a_delegated_run_does_not_wait_for_the_delegating_run_s_dispatch() -> None:
