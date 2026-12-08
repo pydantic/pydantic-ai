@@ -2580,7 +2580,6 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
 
         agent = Agent('openai:gpt-5.2', instructions='You always respond in Italian.')
         agent.to_cli_sync()
-        agent.to_cli_sync(prog_name='assistant')
         ```
         """
         return _utils.run_until_complete(
