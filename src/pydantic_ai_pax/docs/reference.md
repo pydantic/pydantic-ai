@@ -4277,6 +4277,9 @@ provider, and relies on argument repair and retries instead. A `NativeOutput` sc
 the provider's mode, as Anthropic and Bedrock only offer native output in strict mode. The built-in `compaction`
 plugin, [described in Compacting the conversation](#compacting-the-conversation), is on by default beside it:
 it summarises older messages before the context runs out and adds `/compact` and `/auto-compact`.
+When a tool raises an exception, such as a plugin's tool hitting a bug or an MCP server
+dropping its connection, the model gets a failed tool result that names the tool and the
+exception type, and the turn goes on; see [Tool errors](../PLUGINS.md#tool-errors).
 The built-in `refinement` plugin adds `/refine` and `/reflect`:
 - `/refine` has the model review its last answer and give it again, revised, as a turn of its own. Add words to say what to look at, such as `/refine check the error handling`. To have every answer reviewed without asking, add harness [Refine Output](../../../docs/harness/refine-output.md): `/plugins add refine_output pydantic_ai_harness.refine_output:RefineOutput`. Each turn then shows the first answer followed by the revised one.
 - `/reflect` asks the model to inspect friction in this session (and earlier saved sessions in this repository when `search_conversation_history` is available) and propose concrete `AGENTS.md` / `CLAUDE.md`, skill, hook, or plugin edits, waiting for your approval before changing any file. Add words to focus on a topic, such as `/reflect why the tests flaked`. It also runs in a fresh session to reflect across earlier saved sessions in the same repository.
@@ -4775,6 +4778,11 @@ plugin_settings = {'coder': {'unrestricted_filesystem': False, 'agent_folders': 
 
 `capabilities` adds your own capabilities. They are bound beside the built-ins, so
 delegated tasks carry them too.
+
+Unlike in `pax`, an exception a tool raises ends the run. To send it to the model as a
+failed tool result instead, pass harness
+[`ReportToolErrors`](../../../docs/harness/report-tool-errors.md):
+`capabilities=[ReportToolErrors()]`.
 
 #### Serving it over ACP
 
