@@ -220,7 +220,15 @@ async def test_page_scripts_open_no_refused_socket(
 @pytest.mark.parametrize('action', [pytest.param('prefetch', id='fetched'), pytest.param('prerender', id='rendered')])
 @pytest.mark.parametrize(
     'placement',
-    ['markup', 'script', 'own-matches', 'proto-matches', pytest.param('shadow', id='component'), 'header'],
+    [
+        'markup',
+        'script',
+        'own-matches',
+        'proto-matches',
+        'nodelist-length',
+        pytest.param('shadow', id='component'),
+        'header',
+    ],
 )
 async def test_page_content_loads_no_refused_url(
     action: str, placement: str, policy: EgressPolicy, server: _Server, monkeypatch: pytest.MonkeyPatch
@@ -235,6 +243,10 @@ async def test_page_content_loads_no_refused_url(
         'script': f'<body><script>{add} document.body.append(s)</script>',
         'own-matches': f'<body><script>{add} s.matches = () => false; document.body.append(s)</script>',
         'proto-matches': f'<body><script>Element.prototype.matches = () => false; {add} document.body.append(s)</script>',
+        'nodelist-length': (
+            "<body><script>Object.defineProperty(NodeList.prototype, 'length', { get: () => 0 }); "
+            f'{add} document.body.append(s)</script>'
+        ),
         'shadow': f"<body><div id=h></div><script>{add} h.attachShadow({{mode: 'closed'}}).append(s)</script>",
         'header': 'x',
     }[placement]

@@ -523,6 +523,8 @@ class _FakePage:
         aria_snapshot_error: PlaywrightError | None = None,
         title_error: PlaywrightError | None = None,
         navigate_during_capture_to: str | None = None,
+        navigate_during_screenshot_to: str | None = None,
+        on_title: Callable[[], None] | None = None,
     ) -> None:
         self._url = url
         self._title = title
@@ -553,6 +555,8 @@ class _FakePage:
         self._aria_snapshot_error = aria_snapshot_error
         self._title_error = title_error
         self._navigate_during_capture_to = navigate_during_capture_to
+        self._navigate_during_screenshot_to = navigate_during_screenshot_to
+        self._on_title = on_title
         self._context: _FakeBrowserContext | None = None
         self._popup_on_screenshot: _FakePage | None = None
         self.evaluated: list[str] = []
@@ -608,6 +612,8 @@ class _FakePage:
     async def title(self) -> str:
         if self._title_error is not None:
             raise self._title_error
+        if self._on_title is not None:
+            self._on_title()
         if self._navigate_during_capture_to is not None:
             self._url = self._navigate_during_capture_to
         return self._title
@@ -648,6 +654,8 @@ class _FakePage:
             raise self._screenshot_error
         if self._navigate_during_capture_to is not None:
             self._url = self._navigate_during_capture_to
+        if self._navigate_during_screenshot_to is not None:
+            self._url = self._navigate_during_screenshot_to
         if self._popup_on_screenshot is not None:
             for handler in self.popup_handlers:
                 handler(self._popup_on_screenshot)
@@ -4888,6 +4896,8 @@ class TestEnforcedPolicyPageApis:
             'Element.prototype.setAttribute',
             'MutationObserver.prototype.observe',
             "Object.getOwnPropertyDescriptor(Element.prototype, 'shadowRoot')",
+            "Object.getOwnPropertyDescriptor(NodeList.prototype, 'length')",
+            'Object.create(null)',
         ):
             assert intrinsic in script
         assert 'node.matches(' not in script
@@ -5512,6 +5522,35 @@ class TestTabs:
         assert listing == '0 (active): <blocked (blocked private or link-local address)> -- http://127.0.0.1:8080'
         assert 'Secret Admin' not in listing
         assert raced.goto_calls == []
+
+    async def test_list_default_context_checks_later_tab_that_moved_during_earlier_title(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        later = _FakePage(url='https://example.com/other', title='Secret Admin')
+        first = _FakePage(
+            url='https://example.com/',
+            title='First',
+            on_title=lambda: setattr(later, 'url', 'http://127.0.0.1:8080/secret?k=1'),
+        )
+        _install_fake_driver(monkeypatch, first)
+        _populate_default_context(monkeypatch, tabs=0, inherit=lambda ctx: ctx.opened.extend([first, later]))
+        async with PlaywrightBrowserSession(cdp_url='http://cdp.example', cdp_context='default') as session:
+            listing = await PlaywrightBrowserToolset[None](session=session).tabs()
+        assert listing == (
+            '0 (active): First -- https://example.com/\n'
+            '1: <blocked (blocked private or link-local address)> -- http://127.0.0.1:8080'
+        )
+        assert 'Secret Admin' not in listing
+        assert later.goto_calls == []
+
+    async def test_list_keeps_chromium_error_page_tab_without_blocking(self) -> None:
+        active = _FakePage(url='https://example.com/', title='Example')
+        errored = _FakePage(url='chrome-error://chromewebdata/', title='Error')
+        session = self._session(active)
+        session.pages.append(errored)
+        listing = await _toolset(active, session=session).tabs()
+        assert listing == ('0 (active): Example -- https://example.com/\n1: Error -- chrome-error://chromewebdata/')
+        assert errored.goto_calls == []
 
     async def test_list_allows_tab_that_navigates_to_allowed_url_during_title_read(self) -> None:
         page = _FakePage(
@@ -6486,18 +6525,28 @@ class TestBrowserWideRequestCheck:
             ('hover', 'hover'),
             ('scroll', 'scroll'),
             ('wait_for', 'wait_for'),
+            ('navigate', 'navigate'),
+            ('navigate_screenshot', 'navigate'),
+            ('click', 'click'),
+            ('press_key', 'press_key'),
+            ('select_option', 'select_option'),
+            ('go_back', 'go_back'),
+            ('go_forward', 'go_forward'),
+            ('tabs_select', 'tabs'),
         ],
     )
     async def test_read_and_action_tools_recheck_after_capture(self, case: str, tool: str) -> None:
+        screenshot_race = case == 'navigate_screenshot'
         page = _FakePage(
             url='https://example.com/',
             body='SECRET-DATA',
             element_text='SECRET-DATA',
             aria_snapshot_tree='SECRET-DATA',
             screenshot_bytes=b'SECRET-DATA',
-            navigate_during_capture_to='http://127.0.0.1/secret',
+            navigate_during_capture_to=None if screenshot_race else 'http://127.0.0.1/secret',
+            navigate_during_screenshot_to='http://127.0.0.1/secret' if screenshot_race else None,
         )
-        toolset = _toolset(page)
+        toolset = _toolset(page, screenshot_on_navigate=screenshot_race)
         calls: dict[str, Callable[[], Awaitable[object]]] = {
             'get_text': toolset.get_text,
             'get_text_selector': partial(toolset.get_text, '#a'),
@@ -6507,11 +6556,19 @@ class TestBrowserWideRequestCheck:
             'hover': partial(toolset.hover, '#a'),
             'scroll': partial(toolset.scroll, 'down'),
             'wait_for': partial(toolset.wait_for, selector='#a'),
+            'navigate': partial(toolset.navigate, 'https://example.com/'),
+            'navigate_screenshot': partial(toolset.navigate, 'https://example.com/'),
+            'click': partial(toolset.click, '#a'),
+            'press_key': partial(toolset.press_key, 'Enter'),
+            'select_option': partial(toolset.select_option, '#a', ['x']),
+            'go_back': toolset.go_back,
+            'go_forward': toolset.go_forward,
+            'tabs_select': partial(toolset.tabs, 'select', 0),
         }
         result = await calls[case]()
         assert str(result).startswith(f'Error: {tool} reached a')
         assert 'SECRET-DATA' not in str(result)
-        assert page.goto_calls == ['about:blank']
+        assert page.goto_calls[-1] == 'about:blank'
 
     async def test_get_text_with_selector_refuses_disallowed_page_before_capture(self) -> None:
         page = _FakePage(url='http://127.0.0.1/secret', element_text='SECRET-DATA')
