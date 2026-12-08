@@ -317,6 +317,29 @@ async def _run_call(ctx: RunContext[Any], call: Callable[[], Coroutine[Any, Any,
         group.start_soon(call)
 
 
+class _SettledCount:
+    """How many of a wait's calls have settled, counted as each settles, so a wait for many calls stays linear."""
+
+    def __init__(self, total: int) -> None:
+        self._total = total
+        self._settled = 0
+        self._event = anyio.Event()
+
+    def add(self, _: asyncio.Task[None]) -> None:
+        self._settled += 1
+        self._event.set()
+
+    @property
+    def all(self) -> bool:
+        return self._settled >= self._total
+
+    async def changed(self) -> None:
+        """Wait until another call has settled since the last time this returned."""
+        await self._event.wait()
+        # Nothing runs between the wake-up and this, so a call that settles later sets the new event.
+        self._event = anyio.Event()
+
+
 def _raise_failure(tool_name: str, error: BaseException) -> NoReturn:
     """Raise a background call's failure from the registry's task, which the registry raises in the run."""
     if isinstance(error, SystemExit):
@@ -696,31 +719,30 @@ class BackgroundTools(AbstractCapability[AgentDepsT]):
         other calls. Returns whether no call failed.
         """
         # Only the calls this capability started: other work can share their kind.
-        works: list[InFlightWork[None]] = [*self._works.values()]
+        works = [*self._works.values()]
+        settled = _SettledCount(len(works))
         waiters = [asyncio.create_task(work.wait()) for work in works]
+        for waiter in waiters:
+            waiter.add_done_callback(settled.add)
+        checked = 0
         try:
-            while not self._done_waiting(ctx, works, until):
-                await asyncio.wait(
-                    [waiter for waiter in waiters if not waiter.done()], return_when=asyncio.FIRST_COMPLETED
-                )
+            while True:
+                if until == 'all':
+                    # Only the completions that arrived since the last check, so each one is checked once.
+                    self._raise_if_retries_exhausted(ctx, self._completed[checked:])
+                    checked = len(self._completed)
+                # A call that failed before the wait began isn't live any more, so the flag, not `works`, says one has.
+                if self._failed or (until == 'first' and self._completed) or settled.all:
+                    break
+                await settled.changed()
         finally:
             # The waiters don't outlive this wait, however it ends.
             await cancel_and_drain(*waiters)
         return not self._failed
 
-    def _done_waiting(
-        self, ctx: RunContext[AgentDepsT], works: list[InFlightWork[None]], until: Literal['first', 'all']
-    ) -> bool:
-        if until == 'all':
-            self._raise_if_retries_exhausted(ctx)
-        # A call that failed before the wait began isn't live any more, so the flag, not `works`, says one has.
-        if self._failed:
-            return True
-        return bool(until == 'first' and self._completed) or all(work.state != 'running' for work in works)
-
-    def _raise_if_retries_exhausted(self, ctx: RunContext[AgentDepsT]) -> None:
+    def _raise_if_retries_exhausted(self, ctx: RunContext[AgentDepsT], completions: Sequence[_Completion]) -> None:
         assert ctx.tool_manager is not None  # Set once the run has started.
-        for completion in self._completed:
+        for completion in completions:
             if completion.retry is not None:
                 _raise_if_retries_exhausted(ctx.tool_manager, completion)
 
