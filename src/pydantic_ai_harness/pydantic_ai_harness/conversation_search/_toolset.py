@@ -111,7 +111,7 @@ a 32-term query over 2,000 short messages takes tens of milliseconds.
 def check_scope(scope: SearchScope) -> None:
     """Reject an unknown `scope`: only `conversation` filters, so any other value would search every run."""
     if scope not in get_args(SearchScope):
-        raise ValueError(f"scope must be 'all' or 'conversation', got {scope!r}.")
+        raise ValueError(f"`scope` must be 'all' or 'conversation', got {scope!r}.")
 
 
 def _echo_query(query: str) -> str:

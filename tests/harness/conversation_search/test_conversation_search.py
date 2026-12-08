@@ -1253,7 +1253,7 @@ class TestConfigValidation:
 
     def test_unknown_scope_is_rejected(self) -> None:
         source = SnapshotHistorySource(InMemoryStepStore())
-        message = re.escape("scope must be 'all' or 'conversation', got 'conversaton'.")
+        message = re.escape("`scope` must be 'all' or 'conversation', got 'conversaton'.")
         with pytest.raises(ValueError, match=message):
             ConversationSearch(source, scope='conversaton')  # pyright: ignore[reportArgumentType]
         with pytest.raises(ValueError, match=message):

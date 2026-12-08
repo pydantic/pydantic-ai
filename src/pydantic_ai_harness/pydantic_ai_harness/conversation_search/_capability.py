@@ -109,6 +109,7 @@ class ConversationSearch(AbstractCapability[AgentDepsT]):
     earlier releases and a store-wide caller would otherwise get a narrower corpus with no
     error. Pass either value to silence it; neither is deprecated. The warning will be
     removed in the next breaking release; the conversation-scoped default will remain.
+    Any other value raises `ValueError`.
     """
 
     tool_id: str = 'conversation-search'
