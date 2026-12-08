@@ -361,20 +361,22 @@ class SqliteSessionStore:
 
         Returns `None` when the row is no longer the one `written` describes.
         """
-        digests = await run_sync(_digests, messages)
+        # The prefix stops before a message whose search text holds a NUL, as `substr` can't keep text past it.
+        kept = written.text_ends if written else ()
+        digests = await run_sync(_digests, messages[: len(kept)])
         shared = 0
         for new, old in zip(digests, written.digests if written else ()):
             if new != old:
                 break
             shared += 1
-        text_ends = list(written.text_ends[:shared]) if written else []
+        del digests[shared:]
+        text_ends = list(kept[:shared])
         fragments: list[str] = []
-        # Kept messages past `text_ends` follow a NUL in the stored search text, so theirs is written again.
-        texts = [conversation_text([message]) for message in messages[len(text_ends) : shared]]
+        texts: list[str] = []
         for index in range(shared, len(messages)):
             # Snapshot the message, so what is stored is what is hashed even if the caller changes it meanwhile.
             data = _message_json(messages[index])
-            digests[index] = _digest(data)
+            digests.append(_digest(data))
             texts.append(conversation_text([messages[index]]))
             fragments.append(await self._fragment(data))
         message_ends = list(written.message_ends[:shared]) if written else []

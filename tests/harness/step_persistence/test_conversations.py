@@ -10,7 +10,6 @@ from contextlib import closing
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any
 
 import pytest
 
@@ -28,6 +27,7 @@ from pydantic_ai.messages import (
     UserPromptPart,
 )
 from pydantic_ai_harness import HarnessDeprecationWarning
+from pydantic_ai_harness.media import MediaStore
 from pydantic_ai_harness.step_persistence import ContinuableSnapshot, RunRecord, SqliteStepStore, StepEvent
 from pydantic_ai_harness.step_persistence.conversations import (
     ConversationSummary,
@@ -516,9 +516,9 @@ async def test_messages_changed_during_a_save_are_written_next(tmp_path: Path, m
     ]
     externalize = conversations_module.externalize_media
 
-    async def change_meanwhile(*args: Any, **kwargs: Any) -> Any:
+    async def change_meanwhile(node: object, *, media_store: MediaStore, threshold_bytes: int) -> object:
         part.content = 'during'
-        return await externalize(*args, **kwargs)
+        return await externalize(node, media_store=media_store, threshold_bytes=threshold_bytes)
 
     monkeypatch.setattr(conversations_module, 'externalize_media', change_meanwhile)
     summary = await store.save(summary=ConversationSummary(workspace='/w'), messages=history)

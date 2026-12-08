@@ -747,11 +747,12 @@ workspace's `GitCheckout` (repository, name, checkout root, branch), saved as
 given, so a browser can group the conversation by repository after the folder is
 removed.
 
-A save writes only the messages changed since this store instance last wrote the
-conversation, keeping the stored prefix. To know the prefix is still its own,
-the store records a per-write token in a `conversation_writes` table, which
-triggers on `conversations` drop on any other write or delete of the row; a save
-after an outside write rewrites the whole transcript.
+A save keeps the stored prefix of messages unchanged since this store instance
+last wrote the conversation, and writes the rest. To know the prefix is still its
+own, the store records a per-write token in a `conversation_writes` table, which
+triggers on `conversations` drop on any other insert or delete of the row, or
+write of its messages or search text; a save after an outside write rewrites the
+whole transcript.
 
 `ConversationSummary.created_at` is set on first save and kept after, so
 `listing(order_by='created_at')` pages stably and reusing an old conversation
