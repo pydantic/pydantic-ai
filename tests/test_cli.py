@@ -28,6 +28,7 @@ from pydantic_ai.models.test import TestModel
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.toolsets import FunctionToolset, WrapperToolset
 from pydantic_ai.usage import RunUsage, UsageLimits
+from tests._timeouts import READINESS_WAIT_TIMEOUT
 
 from ._inline_snapshot import snapshot
 from .conftest import IsInstance, IsStr, TestEnv, try_import
@@ -206,6 +207,20 @@ def test_agent_flag_bad_module_variable_path(capfd: CaptureFixture[str], mocker:
     assert 'Could not load agent from bad_path' in capfd.readouterr().out
 
 
+@pytest.fixture
+def patient_mcp_config_start(monkeypatch: pytest.MonkeyPatch) -> None:
+    # `load_mcp_toolsets` has no timeout setting, and a slow runner can take over the default 5s to start the server.
+    from pydantic_ai.mcp import MCPToolset, MCPToolsetClient
+
+    # A subclass, because the library passes the `MCPToolset` module global to `isinstance`.
+    class PatientMCPToolset(MCPToolset[None]):
+        def __init__(self, client: MCPToolsetClient, *, id: str | None = None):
+            super().__init__(client, id=id, init_timeout=READINESS_WAIT_TIMEOUT)
+
+    monkeypatch.setattr('pydantic_ai.mcp.MCPToolset', PatientMCPToolset)
+
+
+@pytest.mark.usefixtures('patient_mcp_config_start')
 @pytest.mark.subprocess(reason='connects to `tests.mcp_server` over stdio from an MCP config file')
 @pytest.mark.parametrize('stream', [False, True])
 def test_mcp_config(capfd: CaptureFixture[str], env: TestEnv, tmp_path: Path, stream: bool):
@@ -233,6 +248,7 @@ def test_mcp_config(capfd: CaptureFixture[str], env: TestEnv, tmp_path: Path, st
     assert ('Called tool temp_get_weather_forecast' in output) is stream
 
 
+@pytest.mark.usefixtures('patient_mcp_config_start')
 @pytest.mark.subprocess(reason='connects to `tests.mcp_server` over stdio from an MCP config file')
 def test_mcp_config_interactive(capfd: CaptureFixture[str], mocker: MockerFixture, env: TestEnv, tmp_path: Path):
     """Interactive `clai --mcp-config` can invoke a configured server tool before exiting."""
@@ -256,6 +272,7 @@ def test_mcp_config_interactive(capfd: CaptureFixture[str], mocker: MockerFixtur
     assert 'The weather in a is sunny and 26 degrees Celsius.' in ' '.join(output.split())
 
 
+@pytest.mark.usefixtures('patient_mcp_config_start')
 @pytest.mark.subprocess(reason='connects to `tests.mcp_server` over stdio from an MCP config file')
 def test_mcp_config_banner_omits_the_tool_count(
     capfd: CaptureFixture[str], mocker: MockerFixture, env: TestEnv, tmp_path: Path

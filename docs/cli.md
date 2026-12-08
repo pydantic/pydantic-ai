@@ -4,7 +4,9 @@ description: "Chat with LLMs from your terminal using clai, Pydantic AI's legacy
 
 # Legacy CLI
 
-Pydantic AI's legacy command line interface is `clai` (pronounced "clay"). You can use it to chat with various LLMs and quickly get answers, right from the command line, or spin up a uvicorn server to chat with your Pydantic AI agents from your browser.
+`clai` (pronounced "clay") is Pydantic AI's legacy command line interface for chatting with LLMs from
+the terminal. This page is the reference: how to install and run it, every flag, choosing a model, loading MCP
+servers from a configuration file, running a custom agent, and reusing message history.
 
 !!! warning "`clai` is deprecated in favour of Pax"
     `clai` (and its `pai` alias) warns when it starts and will be removed in Pydantic AI v3. [Pax](harness/pax.md) (`uv tool install pydantic-ai-pax`) runs any Pydantic AI agent or [agent spec](agent-spec.md) file with `pax --agent module:agent` (`--web` for your browser), and one prompt with `pax -p "..."`. [`Agent.to_cli()`](#custom-agents), which opens Pax when it is installed, and [`Agent.to_web()`](web.md) are not deprecated.
@@ -109,7 +111,7 @@ clai --mcp-config mcp_servers.json
 
 You can specify a custom agent using the `--agent` flag with a module path and variable name:
 
-```python {title="custom_agent.py" test="skip"}
+```python {title="custom_agent.py"}
 from pydantic_ai import Agent
 
 agent = Agent('{{ openai:medium }}', instructions='You always respond in Italian.')
@@ -128,7 +130,7 @@ The format must be `module:variable` where:
 
 Additionally, you can directly launch CLI mode from an `Agent` instance using `Agent.to_cli_sync()`:
 
-```python {title="agent_to_cli_sync.py" test="skip" hl_lines=4}
+```python {title="agent_to_cli_sync.py" test="skip - opens an interactive prompt that waits on stdin" hl_lines=4}
 from pydantic_ai import Agent
 
 agent = Agent('{{ openai:medium }}', instructions='You always respond in Italian.')
@@ -137,7 +139,7 @@ agent.to_cli_sync()
 
 You can also use the async interface with `Agent.to_cli()`:
 
-```python {title="agent_to_cli.py" test="skip" hl_lines=6}
+```python {title="agent_to_cli.py" test="skip - opens an interactive prompt that waits on stdin" hl_lines=6}
 from pydantic_ai import Agent
 
 agent = Agent('{{ openai:medium }}', instructions='You always respond in Italian.')
@@ -156,7 +158,7 @@ call as it runs and marks it done when the result arrives, exactly as described 
 
 Both `Agent.to_cli()` and `Agent.to_cli_sync()` support a `message_history` parameter, allowing you to continue an existing conversation or provide conversation context:
 
-```python {title="agent_with_history.py" test="skip"}
+```python {title="agent_with_history.py" test="skip - opens an interactive prompt that waits on stdin"}
 from pydantic_ai import (
     Agent,
     ModelMessage,
