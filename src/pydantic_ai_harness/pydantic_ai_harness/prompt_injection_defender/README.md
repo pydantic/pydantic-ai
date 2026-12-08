@@ -228,7 +228,8 @@ an inference failure. Tier 3 provider failures follow StackOne Defender's own
 handling.
 Under durable execution, the engine's retry policy applies to the failing `classify`
 operation, so the run fails once the attempts are exhausted. Temporal's default policy
-has no attempt limit: set a retry policy with `maximum_attempts` in `activity_config`.
+has no attempt limit. Set `maximum_attempts` on the `retry_policy` in
+`TemporalDurability(activity_config=...)`, and keep a `start_to_close_timeout` there.
 
 ## Further reading
 
