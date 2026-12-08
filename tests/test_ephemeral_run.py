@@ -297,6 +297,19 @@ async def test_record_summary_writes_single_host_note_and_saves_to_conversation_
     assert side.conversation.conversation_id == 'conv-note'
     assert side.conversation.revision == conv.revision
 
+    # A save made while the side turn ran doesn't change what the result is checked against.
+    other = (await agent.run('Other', conversation_id='conv-other')).conversation
+
+    def truncate_meanwhile(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        other.messages = other.messages[:1]
+        other.revision = 'meanwhile'
+        return ModelResponse(parts=[TextPart('ok')])
+
+    prior_revision, prior_messages = other.revision, list(other.messages)
+    raced = await agent.run_ephemeral('Side', conversation=other, model=FunctionModel(truncate_meanwhile))
+    assert raced.conversation.revision == prior_revision
+    assert raced.conversation.messages == prior_messages
+
     # Round-trip serialization through ConversationTypeAdapter.
     dumped = ConversationTypeAdapter.dump_json(side.conversation)
     restored = ConversationTypeAdapter.validate_json(dumped)

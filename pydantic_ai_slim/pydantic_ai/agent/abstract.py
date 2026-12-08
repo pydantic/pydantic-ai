@@ -1305,7 +1305,7 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
             _inner=run_result,
             _prior_messages=prepared.prior_messages,
             _durable_conversation_id=durable_conversation_id,
-            _source_conversation=conversation,
+            _source_conversation=prepared.source_conversation,
             _note=note,
         )
 

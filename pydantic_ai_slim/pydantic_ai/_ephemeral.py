@@ -7,7 +7,7 @@ import uuid
 from collections.abc import Callable, Generator, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
-from copy import deepcopy
+from copy import copy, deepcopy
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, Literal, TypeAlias, TypeVar
 
@@ -151,6 +151,8 @@ class PreparedEphemeralInputs:
     grounding_history: list[_messages.ModelMessage] | None
     side_conversation_id: str
     grounding_conversation_id: str | None
+    source_conversation: Conversation | None
+    """The source conversation as it was when the side turn started, so a save of the result is checked against it."""
 
 
 def prepare_ephemeral_inputs(
@@ -193,11 +195,17 @@ def prepare_ephemeral_inputs(
             None,
         )
     )
+    source_conversation = None
+    if conversation is not None:
+        source_conversation = copy(conversation)
+        source_conversation.messages = prior_messages
+        source_conversation.usage = copy(conversation.usage)
     return PreparedEphemeralInputs(
         prior_messages=prior_messages,
         grounding_history=grounding_history,
         side_conversation_id=resolved_side_cid,
         grounding_conversation_id=grounding_conversation_id,
+        source_conversation=source_conversation,
     )
 
 
