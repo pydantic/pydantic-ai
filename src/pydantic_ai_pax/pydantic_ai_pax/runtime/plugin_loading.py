@@ -109,7 +109,7 @@ class LoadAuthoredPlugin(AbstractCapability[DepsT]):
         loaded.pop(name, None)
         self._serve(run)
         try:
-            await self.plugins.reload_here(name)
+            await self.plugins.reload_here(name, by=self)
         except PluginSettingsError:
             # Its message can quote a pasted secret.
             return f'{name} rejected its settings; nothing was loaded. /plugins shows why.'

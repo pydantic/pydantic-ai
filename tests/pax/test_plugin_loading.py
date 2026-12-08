@@ -17,7 +17,7 @@ from rich.console import Console
 
 from pydantic_ai import Agent, DeferredToolRequests, DeferredToolResults, RunContext
 from pydantic_ai.agent import AbstractAgent
-from pydantic_ai.capabilities import AbstractCapability, Capability, HandleDeferredToolCalls, on_event
+from pydantic_ai.capabilities import AbstractCapability, AgentCapability, Capability, HandleDeferredToolCalls, on_event
 from pydantic_ai.messages import ModelMessage, ModelRequest, PartStartEvent, ToolReturnPart, UserPromptPart
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.native_tools import AbstractNativeTool
@@ -219,6 +219,11 @@ def write_file(path: str, content: str) -> str:
     return 'written'
 
 
+def drop_ins(loader: PluginLoader[None]) -> list[AgentCapability[None]]:
+    """The run capabilities of the plugins other than `plugin_loading` itself."""
+    return [capability for capability in loader.run_capabilities() if not isinstance(capability, LoadAuthoredPlugin)]
+
+
 async def converse(
     tmp_path: Path,
     *,
@@ -255,8 +260,11 @@ async def converse(
         session_start=lambda: SessionStart(agent=agent),
         workspace=lambda: tmp_path,
     )
+    store.save_plugin(next(p for p in STOCK_PLUGINS if p.id == 'plugin_loading'))
     await loader.load_all()
-    loading = LoadAuthoredPlugin[None](loader)
+    builtin = loader.loaded('plugin_loading')
+    assert builtin is not None
+    [loading] = builtin.capabilities
 
     def approve(ctx: RunContext[None], requests: DeferredToolRequests) -> DeferredToolResults:
         script.asked.extend(call.tool_name for call in requests.approvals)
@@ -268,15 +276,15 @@ async def converse(
         HandleDeferredToolCalls[None](approve),
         *(() if planning is None else (PlanModeGuard[None](),)),
     )
-    session = Session(agent, deps=None, plugins=[*loader.run_capabilities(), loading, *extra], workspace=tmp_path)
+    session = Session(agent, deps=None, plugins=[*drop_ins(loader), loading, *extra], workspace=tmp_path)
     await session.prompt('Build me a greeting tool and use it.')
     # Between turns the shell binds the session's plugins again, as `SessionRuntime.run_plugins` does.
-    session.plugins = [*loader.run_capabilities(), loading, *extra]
+    session.plugins = [*drop_ins(loader), loading, *extra]
     session.on_setup_error = lambda error: script.suspended.append(loader.suspend(error))
     try:
         await session.prompt('Thanks.')
     except CapabilitySetupError:
-        session.plugins = [*loader.run_capabilities(), loading, *extra]
+        session.plugins = [*drop_ins(loader), loading, *extra]
         await session.prompt('Thanks again.')
     return script, session, loader
 
@@ -308,7 +316,18 @@ async def test_a_written_plugin_is_callable_in_the_same_run_and_appends_its_inst
         '<system><pyai:context id="capability:plugin_greeter_0:0">\nGreet people with the greet tool.\n</pyai:context></system>'
     )
     assert 'greet' in script.tools[4]
-    assert [entry.name for entry in loader.entries() if entry.loaded is not None] == ['greeter']
+    assert [entry.name for entry in loader.entries() if entry.loaded is not None] == ['greeter', 'plugin_loading']
+    await loader.close('exit')
+
+
+async def test_a_load_after_plugin_loading_is_disabled_is_refused(tmp_path: Path) -> None:
+    _, _, loader = await converse(tmp_path)
+    loaded = loader.loaded('plugin_loading')
+    assert loaded is not None
+    [loading] = loaded.capabilities
+    await loader.disable('plugin_loading')
+    with pytest.raises(ValueError, match='Plugin loading is off'):
+        await loader.reload_here('greeter', by=loading)
     await loader.close('exit')
 
 
@@ -316,8 +335,8 @@ async def test_a_served_toolsets_instructions_wait_for_the_next_prompt(tmp_path:
     script, _, loader = await converse(tmp_path, source=TOOLSET_INSTRUCTIONS)
     assert returns(script.requests[3]) == ['Hello, Douwe!']
     assert script.instructions[:4] == [script.instructions[0]] * 4
-    _, change = script.requests[4].parts
-    assert isinstance(change, UserPromptPart) and 'Greet people with the greet tool.' in str(change.content)
+    # A toolset's instructions aren't wrapped by `AppendedInstructions`: they join the instructions on the next prompt.
+    assert 'Greet people with the greet tool.' in str(script.instructions[4])
     await loader.close('exit')
 
 
@@ -374,9 +393,9 @@ async def test_a_hooked_lowered_or_deferred_plugin_waits_for_the_next_prompt(tmp
     # From the next prompt it binds like any plugin: a deferred one through `load_capability`.
     assert ('load_capability' if source is DEFERRED else 'greet') in script.tools[3]
     # Bound unguarded, as any plugin's own capability is, so a failing setup still fails closed.
-    assert not any(isinstance(capability, PluginGuard) for capability in loader.run_capabilities())
+    assert not any(isinstance(capability, PluginGuard) for capability in drop_ins(loader))
     # One that hooks the run keeps its identity, unwrapped, for the checks that look for it.
-    appended = any(isinstance(capability, AppendedInstructions) for capability in loader.run_capabilities())
+    appended = any(isinstance(capability, AppendedInstructions) for capability in drop_ins(loader))
     assert appended is (source not in (AUDITED, PER_RUN, LISTENING, OWNED, DEFERRED, REQUIRING))
     await loader.close('exit')
 
@@ -418,9 +437,9 @@ def test_a_workspace_or_per_agent_capability_is_not_plain() -> None:
 
 async def test_reloading_binds_the_new_capabilities_appended(tmp_path: Path) -> None:
     _, _, loader = await converse(tmp_path)
-    before = loader.run_capabilities()
+    before = drop_ins(loader)
     await loader.reload('greeter')
-    after = loader.run_capabilities()
+    after = drop_ins(loader)
     assert len(after) == 1 and isinstance(after[0], AppendedInstructions) and after[0] is not before[0]
     await loader.close('exit')
 
@@ -466,7 +485,7 @@ async def test_a_settings_built_capability_the_model_loaded_is_suspended_when_it
     assert script.suspended == [
         'Leaving the failing greeter capability out of later turns; fix its settings, then run /plugins reload greeter.'
     ]
-    assert loader.run_capabilities() == []
+    assert drop_ins(loader) == []
     await loader.close('exit')
 
 
@@ -476,14 +495,14 @@ async def test_a_plain_settings_built_capability_is_guarded_and_appended(tmp_pat
     store.save_plugin(PluginSettings(id='greeter', factory='greeter:Greeting', path=str(path)))
     source = 'from pydantic_ai.capabilities import Capability\n\n\nclass Greeting(Capability):\n    pass\n'
     _, _, loader = await converse(tmp_path, source=source)
-    [bound] = loader.run_capabilities()
+    [bound] = drop_ins(loader)
     assert isinstance(bound, AppendedInstructions)
     assert isinstance(cast(AppendedInstructions[None], bound).wrapped, PluginGuard)
     await loader.close('exit')
 
 
 class _Rejecting(PluginLoader[None]):
-    async def reload_here(self, name: str) -> None:
+    async def reload_here(self, name: str, *, by: object = None) -> None:
         raise PluginSettingsError(name, ValueError('token=sk-secret is invalid'))
 
 
@@ -536,7 +555,9 @@ async def test_a_process_scoped_plugin_is_left_to_the_user(
         'Plugin greeter is shared by every session; reload it with /plugins reload greeter. Nothing was loaded.'
     ]
     # One already loaded stays as the user loaded it; a new one is taken out again.
-    assert [entry.name for entry in loader.entries() if entry.loaded] == (['greeter'] if preload else [])
+    assert [entry.name for entry in loader.entries() if entry.loaded and entry.name != 'plugin_loading'] == (
+        ['greeter'] if preload else []
+    )
     await loader.close('exit')
 
 
@@ -552,7 +573,7 @@ async def test_a_broken_plugin_loads_nothing_and_tells_the_model(tmp_path: Path)
     script, _, loader = await converse(tmp_path, source='this is not python')
     assert 'Nothing was loaded; fix the file and call load_plugin again.' in returns(script.requests[2])[0]
     assert all('greet' not in tools for tools in script.tools)
-    assert all(entry.loaded is None for entry in loader.entries())
+    assert all(entry.loaded is None for entry in loader.entries() if entry.name != 'plugin_loading')
     await loader.close('exit')
 
 

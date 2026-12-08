@@ -1045,10 +1045,15 @@ class SessionPlugins(Generic[DepsT]):
         """Unload, re-import the module, and load again, in every live session."""
         await self._process.change(name, lambda: self._reload(name), origin=self, again=True)
 
-    async def reload_here(self, name: str) -> None:
-        """`reload` in this session only, for a load the model asked for; a process-scoped plugin is refused."""
+    async def reload_here(self, name: str, *, by: object = None) -> None:
+        """`reload` in this session only, for a load the model asked for through capability `by`.
+
+        A process-scoped plugin is refused, and so is the load once `by`'s plugin is unloaded.
+        """
         async with self._process.changing:
-            # Under the lock, so a user's reload of a shared plugin can't be mid-way.
+            # Under the lock, so a user's reload of a shared plugin, or disable of `by`'s, can't be mid-way.
+            if by is not None and not any(by in loaded.capabilities for loaded in self._loaded.values()):
+                raise ValueError('Plugin loading is off.')
             if self._process.shared(name) is not None:
                 raise _SharedOnly(name)
             self._session_only = True
