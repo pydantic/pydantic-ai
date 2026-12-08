@@ -147,7 +147,7 @@ async def test_before_run_skips_warmup_without_semantic(monkeypatch: pytest.Monk
 
 
 async def test_non_matching_tool_filter_passes_through() -> None:
-    cap = PromptInjectionDefender(block_high_risk=True, tool_filter=['other_tool'])
+    cap = PromptInjectionDefender(block_high_risk=True, tools=['other_tool'])
     result = {'body': INJECTION}
     assert await _run(cap, result) is result
 

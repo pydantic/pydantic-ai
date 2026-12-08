@@ -396,7 +396,7 @@ def _check_planning(merged: Planning[None]) -> None:
 
 
 def _check_spend_limits(merged: SpendLimits[None]) -> None:
-    assert merged.expose_tools is False
+    assert tuple(merged.tools) == ('get_spend',)
 
 
 def _check_step_persistence(merged: StepPersistence[None]) -> None:
@@ -647,7 +647,7 @@ CASES: dict[str, CapabilityCase] = {
     'SpendLimits': CapabilityCase(
         Combines(
             'one spend authority per agent',
-            lambda: (SpendLimits[None](), SpendLimits[None](expose_tools=False)),
+            lambda: (SpendLimits[None](), SpendLimits[None](tools=['get_spend'])),
             _check_spend_limits,
         )
     ),
@@ -1623,7 +1623,9 @@ CASES: dict[str, CapabilityCase] = {
                 ('get_page', {'url': 'https://a.dev'}),
                 ('deep_search', {'question': 'q'}),
             ),
-            lambda _: pydantic_ai_harness.ExaSearch(client=ExaClient(), include_deep_search=True),
+            lambda _: pydantic_ai_harness.ExaSearch(
+                client=ExaClient(), tools=['web_search', 'get_page', 'deep_search']
+            ),
             durable_steps=DurableSteps(
                 dbos=(
                     'capability__exa_search.web_search',

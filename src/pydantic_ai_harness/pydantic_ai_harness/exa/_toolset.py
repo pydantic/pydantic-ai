@@ -21,7 +21,7 @@ from pydantic_ai.tools import AgentDepsT
 from pydantic_ai.toolsets import FunctionToolset
 from pydantic_ai_harness._durable import ToolOperation, raise_retry
 from pydantic_ai_harness._output import one_line
-from pydantic_ai_harness._warn import warn_argument_renamed
+from pydantic_ai_harness._warn import tools_from_flag, warn_argument_renamed
 from pydantic_ai_harness._web_search import defer_to_native_web_search
 
 try:
@@ -267,12 +267,23 @@ def recoverable(*, idempotent: bool = True) -> Callable[[Callable[_P, Awaitable[
     return decorate
 
 
+EXA_DEFAULT_TOOLS: tuple[str, ...] = ('web_search', 'get_page')
+"""The tools `ExaSearch` registers by default; `'deep_search'` is the optional one."""
+
+
+def check_exa_tools(tools: Sequence[str]) -> Sequence[str]:
+    """Return `tools`, raising `ValueError` on a name that isn't an Exa tool."""
+    if unknown := set(tools) - {'web_search', 'get_page', 'deep_search'}:
+        raise ValueError(f"Unknown Exa tools: {sorted(unknown)}. Available: ['deep_search', 'get_page', 'web_search'].")
+    return tools
+
+
 class ExaSearchToolset(FunctionToolset[AgentDepsT]):
     """Gives an agent web research tools backed by the Exa search API.
 
     `web_search` surveys the web and returns results with their most relevant
-    excerpts, and `get_page` retrieves the text of one specific URL. With
-    `include_deep_search=True`, `deep_search` runs Exa's multi-step deep search
+    excerpts, and `get_page` retrieves the text of one specific URL. Naming
+    `deep_search` in `tools` adds it: it runs Exa's multi-step deep search
     and returns a synthesized, cited answer in one call.
 
     Each tool returns a `ToolReturn` whose `return_value` is the text the
@@ -298,7 +309,8 @@ class ExaSearchToolset(FunctionToolset[AgentDepsT]):
         client: ExaClient | None,
         max_results: int = EXA_DEFAULT_MAX_RESULTS,
         max_text_chars: int,
-        include_deep_search: bool,
+        tools: Sequence[str] = EXA_DEFAULT_TOOLS,
+        include_deep_search: bool = False,
         include_domains: Sequence[str] = (),
         exclude_domains: Sequence[str] = (),
         text_summary: bool | str = False,
@@ -320,11 +332,24 @@ class ExaSearchToolset(FunctionToolset[AgentDepsT]):
         self._include_domains = list(include_domains) if include_domains else None
         self._exclude_domains = list(exclude_domains) if exclude_domains else None
         self._text_summary = text_summary
-        self.add_function(
-            self.web_search, name='web_search', prepare=defer_to_native_web_search if defer_to_native else None
+        tools = check_exa_tools(
+            tools_from_flag(
+                'ExaSearchToolset',
+                'include_deep_search',
+                include_deep_search,
+                tools,
+                default=EXA_DEFAULT_TOOLS,
+                tool='deep_search',
+                stacklevel=3,
+            )
         )
-        self.add_function(self.get_page, name='get_page')
-        if include_deep_search:
+        if 'web_search' in tools:
+            self.add_function(
+                self.web_search, name='web_search', prepare=defer_to_native_web_search if defer_to_native else None
+            )
+        if 'get_page' in tools:
+            self.add_function(self.get_page, name='get_page')
+        if 'deep_search' in tools:
             self.add_function(self.deep_search, name='deep_search')
 
     @recoverable()

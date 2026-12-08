@@ -40,6 +40,7 @@ from pydantic_ai_harness._warn import (
     SET_WORKING_DIR_ON_THE_WORKSPACE,
     HarnessDeprecationWarning,
     positional_args_deprecated,
+    tools_from_flag,
     warn_argument_ignored,
 )
 from pydantic_ai_harness._workspace import in_working_dir, innermost_backend, require_workspace, workspace_path
@@ -61,6 +62,8 @@ from pydantic_ai_harness.repo_context._loader import (
     resolve_extra_sources,
 )
 from pydantic_ai_harness.repo_context._toolset import RepoContextToolset
+
+_INVENTORY = 'inventory_agent_context'
 
 _INVENTORY_HINT = (
     'Call `{tool_name}` to map where this repo keeps its coding-assistant setup '
@@ -182,7 +185,7 @@ class RepoContext(AbstractCapability[AgentDepsT]):
        to read with its file tools, and an ancestor's file, which those tools can't
        reach, is sent as repository data, a `ContextFilePart`.
 
-    2. Asset inventory (`expose_inventory_tool`, off by default): a tool that
+    2. Asset inventory (`tools=['inventory_agent_context']`, off by default): a tool that
        reports where the repo's coding-assistant assets live (`.claude`/`.agents`/`.codex`/
        `.grok` and their `skills/`, `agents/`, `settings.json`). It locates
        assets; it does not parse them. It steps aside for `FileSystem`'s
@@ -255,8 +258,11 @@ class RepoContext(AbstractCapability[AgentDepsT]):
     [authority][pydantic_ai.workspaces.Workspace.authority_of] level.
     """
 
+    tools: Sequence[str] = ()
+    """Optional tools to register: `'inventory_agent_context'` is Strategy 2, the asset-inventory tool."""
+
     expose_inventory_tool: bool = False
-    """Strategy 2: expose the asset-inventory tool."""
+    """Deprecated: name `'inventory_agent_context'` in `tools` instead."""
 
     inventory_tool_name: str = 'inventory_agent_context'
     """Name of the inventory tool exposed to the model."""
@@ -385,6 +391,12 @@ class RepoContext(AbstractCapability[AgentDepsT]):
             )
         if self.workspace_dir is not None:
             warn_argument_ignored('RepoContext', 'workspace_dir', SET_WORKING_DIR_ON_THE_WORKSPACE)
+        self.tools = tools_from_flag(
+            'RepoContext', 'expose_inventory_tool', self.expose_inventory_tool, self.tools, default=(), tool=_INVENTORY
+        )
+        self.expose_inventory_tool = False
+        if unknown := set(self.tools) - {_INVENTORY}:
+            raise UserError(f'Unknown `RepoContext` tools: {sorted(unknown)}. Available: {[_INVENTORY]}.')
         self._sniff_traversal_tools = (
             self.traversal_tool_names != _DEFAULT_TRAVERSAL_TOOL_NAMES
             or self.traversal_path_arg != _DEFAULT_TRAVERSAL_PATH_ARG
@@ -555,7 +567,7 @@ class RepoContext(AbstractCapability[AgentDepsT]):
 
     def _static_instructions(self) -> list[str]:
         parts: list[str] = []
-        if self.expose_inventory_tool:
+        if _INVENTORY in self.tools:
             parts.append(self._inventory_hint())
         if self.nested_traversal and not self._lowered:
             # In operator voice, it would rank repository files nested deeper over the operator's own.
@@ -599,7 +611,7 @@ class RepoContext(AbstractCapability[AgentDepsT]):
 
     def get_toolset(self) -> AgentToolset[AgentDepsT] | None:
         """The asset-inventory toolset, or `None` when the tool is disabled."""
-        if not self.expose_inventory_tool:
+        if _INVENTORY not in self.tools:
             return None
         if self._toolset is None:
             toolset = RepoContextToolset[AgentDepsT](

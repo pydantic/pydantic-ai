@@ -167,7 +167,7 @@ class RepoContextPlugin(Plugin[RepoContextSettings, DepsT]):
             walk_up='repo_root' if settings.walk_up and home_dir is None else None,
             autoload_symlink_roots=[Path(root).expanduser() for root in symlink_roots],
             extra_sources=extra_sources,
-            expose_inventory_tool=settings.inventory_tool,
+            tools=('inventory_agent_context',) if settings.inventory_tool else (),
         )
 
     def _repo_context(self) -> RepoContext[DepsT]:

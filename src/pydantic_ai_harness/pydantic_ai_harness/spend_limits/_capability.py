@@ -24,7 +24,7 @@ from pydantic_ai.models._continuation import (
     resumed_response,
 )
 from pydantic_ai.tools import AgentDepsT, RunContext
-from pydantic_ai_harness._warn import HarnessDeprecationWarning, positional_args_deprecated
+from pydantic_ai_harness._warn import HarnessDeprecationWarning, positional_args_deprecated, tools_from_flag
 from pydantic_ai_harness.spend_limits._budget import (
     Budget,
     BudgetSpec,
@@ -148,12 +148,15 @@ class SpendLimits(AbstractCapability[AgentDepsT]):
     incomplete, they are lower bounds.
     """
 
-    expose_tools: bool = False
-    """Offer the agent a `get_spend` tool.
+    tools: Sequence[str] = ()
+    """Optional tools to offer the agent: `'get_spend'`.
 
-    Off by default: a tool costs schema tokens on every request, and most
+    None by default: a tool costs schema tokens on every request, and most
     applications want the number on a screen rather than in the model's context.
     """
+
+    expose_tools: bool = False
+    """Deprecated: name `'get_spend'` in `tools` instead."""
 
     clock: Callable[[], datetime] = utc_now
     """Supplies the time that day and month windows are derived from.
@@ -185,6 +188,12 @@ class SpendLimits(AbstractCapability[AgentDepsT]):
                 HarnessDeprecationWarning,
                 stacklevel=2,
             )
+        self.tools = tools_from_flag(
+            'SpendLimits', 'expose_tools', self.expose_tools, self.tools, default=(), tool='get_spend'
+        )
+        self.expose_tools = False
+        if unknown := set(self.tools) - {'get_spend'}:
+            raise UserError(f"Unknown `SpendLimits` tools: {sorted(unknown)}. Available: ['get_spend'].")
 
         if self.defer_loading is True:
             raise UserError(
@@ -266,8 +275,8 @@ class SpendLimits(AbstractCapability[AgentDepsT]):
         return CapabilityOrdering(position='innermost')
 
     def get_toolset(self) -> AgentToolset[AgentDepsT] | None:
-        """Offer `get_spend` when `expose_tools` is set."""
-        if not self.expose_tools:
+        """Offer `get_spend` when `tools` names it."""
+        if 'get_spend' not in self.tools:
             return None
         from pydantic_ai_harness.spend_limits._toolset import make_toolset
 
@@ -654,6 +663,7 @@ class SpendLimits(AbstractCapability[AgentDepsT]):
         *,
         budgets: Sequence[BudgetSpec] = (),
         on_unpriced: Literal['zero', 'raise'] = 'zero',
+        tools: Sequence[str] = (),
         expose_tools: bool = False,
         id: str | None = 'spend_limits',
         description: str | None = None,
@@ -684,6 +694,7 @@ class SpendLimits(AbstractCapability[AgentDepsT]):
         return cls(
             budgets=[_budget_from_spec(entry) for entry in budgets],
             on_unpriced=on_unpriced,
+            tools=tools,
             expose_tools=expose_tools,
             id=id,
             description=description,
