@@ -6,6 +6,7 @@ import asyncio
 import functools
 import re
 from collections.abc import Awaitable, Callable
+from dataclasses import replace
 from typing import Any
 
 import pytest
@@ -1019,7 +1020,7 @@ async def test_durable_sub_agents_charge_usage_against_parent_limits(durability:
         return 'next'
 
     ts = DynamicWorkflowToolset[object](agents=[WorkflowAgent(agent=failing)])
-    ctx = _ctx()
+    ctx = replace(_ctx(), root_capability=durability())
     ctx.usage_limits = UsageLimits(request_limit=2)
     ctx.usage.requests = 1
     with pytest.raises(ModelRetry, match='The next request would exceed the request_limit of 2'):
@@ -1042,7 +1043,7 @@ class _CancellingDurability(RecordingDurability):
 async def test_a_cancelled_durable_sub_agent_charges_what_it_added() -> None:
     sub: Agent[object, str] = Agent(TestModel(), name='sub', capabilities=[_CancellingDurability()])
     ts = DynamicWorkflowToolset[object](agents=[WorkflowAgent(agent=sub)])
-    ctx = _ctx()
+    ctx = replace(_ctx(), root_capability=RecordingDurability())
     with pytest.raises(asyncio.CancelledError):
         await _run_script(ts, "await sub(task='x')", ctx)
     assert ctx.usage.requests == 1

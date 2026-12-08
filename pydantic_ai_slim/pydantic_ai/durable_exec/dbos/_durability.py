@@ -538,8 +538,10 @@ class DBOSDurability(BaseDurabilityCapability[AgentDepsT]):
         return selects_child_workflow(metadata, 'dbos')
 
     def _has_own_units(self, tool_def: ToolDefinition) -> bool:
-        # A tool that runs in a child workflow of its own already has its own steps.
-        return selects_child_workflow(tool_def.metadata, 'dbos')
+        # A tool that runs in a child workflow of its own already has its own steps; only a registered toolset's do.
+        return tool_def.toolset_id in self._child_workflow_toolsets and selects_child_workflow(
+            tool_def.metadata, 'dbos'
+        )
 
     async def can_scope_concurrent_units(self, ctx: RunContext[AgentDepsT]) -> bool:
         return not self.in_durable_context or await self._units_patched()

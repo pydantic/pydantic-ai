@@ -339,14 +339,26 @@ class _LambdaBranches:
                     branch.future.set_result(result)
 
 
-async def _cannot_run_concurrently(ctx: RunContext[Any], agent: AbstractAgent[Any, object]) -> bool:
-    """Whether the agent runs durably on an engine where concurrent runs could read each other's recorded results."""
+def _unit_durability(
+    ctx: RunContext[Any], agent: AbstractAgent[Any, object]
+) -> tuple[BaseDurabilityCapability[Any], BaseDurabilityCapability[Any] | None] | None:
+    """The durability a sub-agent runs on durably, and the one of the parent run that names its units, if it does."""
     durability = BaseDurabilityCapability.from_agent(agent)
-    return (
-        durability is not None
-        and durability.in_durable_context
-        and not await durability.can_scope_concurrent_units(ctx)
-    )
+    if durability is None or not durability.in_durable_context:
+        return None
+    parent = BaseDurabilityCapability.from_run_context(ctx)
+    return durability, parent if parent is not None and parent.in_durable_context else None
+
+
+async def _cannot_run_concurrently(ctx: RunContext[Any], agent: AbstractAgent[Any, object]) -> bool:
+    """Whether the agent runs durably on an engine where concurrent runs could read each other's recorded results.
+
+    So it is when the parent run isn't durable too: its run ID, which names the units, changes on recovery.
+    """
+    if (found := _unit_durability(ctx, agent)) is None:
+        return False
+    durability, parent = found
+    return parent is None or not await durability.can_scope_concurrent_units(ctx)
 
 
 def _agent_return_schema(agent: AbstractAgent[AgentDepsT, object]) -> dict[str, Any] | None:
@@ -951,14 +963,12 @@ class DynamicWorkflowToolset(AbstractToolset[AgentDepsT]):
             if 'error' in recorded:
                 raise RuntimeError(recorded['error'])
             return recorded['output']
-        durability = BaseDurabilityCapability.from_agent(agent)
         runner = None
-        if durability is not None and durability.in_durable_context:
+        if (found := _unit_durability(ctx, agent)) is not None and (parent := found[1]) is not None:
             # Named by the parent run, in dispatch order, before the call first waits, so concurrent calls' units keep
             # their results; the delegate's name keeps different delegates' units apart.
-            namer = BaseDurabilityCapability.from_run_context(ctx) or durability
-            key = namer.next_concurrent_unit_key(ctx, f'sub-agent-{agent_name}')
-            runner = await durability.dispatch_concurrent_unit(ctx, key)
+            key = parent.next_concurrent_unit_key(ctx, f'sub-agent-{agent_name}')
+            runner = await found[0].dispatch_concurrent_unit(ctx, key)
         if runner is None:
             return await self._run_sub_agent(agent_name, task, ctx)
         return await self._run_sub_agent_unit(runner, agent_name, task, ctx)
