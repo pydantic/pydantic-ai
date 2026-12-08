@@ -191,6 +191,25 @@ Excerpts quoted when the conversation was compacted. Their sources are as the su
             CompactionPart(content='Greeted.'),
         ]
 
+    @pytest.mark.parametrize(
+        'record',
+        [
+            '<quotes></quotes><summary>s</summary><quote source="user">u</quote>',
+            'Here is the record with <quote> elements:\n<summary>s</summary><quote source="user">u</quote>',
+        ],
+    )
+    async def test_prose_mentioning_quotes_keeps_the_summary(self, record: str):
+        recorder = Recorder(record=record)
+        agent = Agent(FunctionModel(recorder), capabilities=[InContextCompaction()])
+
+        await agent.run('next', message_history=history(), compact=True)
+
+        part = sent_parts(recorder.requests[0])[1]
+        assert isinstance(part, CompactionPart)
+        assert part.content is not None
+        assert part.content.startswith('s\n\n')
+        assert '<compaction_quote source="user">u</compaction_quote>' in part.content
+
     async def test_a_tool_quote_in_tool_output_stays_one_excerpt(self):
         undecodable = '&#' + '1' * 5000 + ';'
         recorder = Recorder(

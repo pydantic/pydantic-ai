@@ -114,28 +114,40 @@ def _parse_record(
 
 
 def _top_level_summary(text: str) -> int:
-    """Where the first `<summary>` outside every `<quote>...</quote>` in *text* starts, or -1."""
+    """Where the first `<summary>` outside every quote element in *text* starts, or -1."""
+    start = text.find('<summary>')
     position = 0
-    while (start := text.find('<summary>', position)) >= 0:
-        opened = text.rfind('<quote', position, start)
-        if opened < 0 or (closed := text.find('</quote>', opened)) < 0 or closed < start:
+    while start >= 0:
+        if (opened := _quote_open(text, position, start)) < 0 or (closed := text.find('</quote>', opened)) < 0:
             return start
         position = closed + len('</quote>')
+        if closed > start:
+            start = text.find('<summary>', position)
     return -1
 
 
 def _quote_elements(text: str) -> Iterator[tuple[str, str]]:
-    """The attributes and body of each `<quote ...>...</quote>` in *text*, found without backtracking."""
+    """The attributes and body of each quote element in *text*, found without backtracking."""
     position = 0
-    while (start := text.find('<quote', position)) >= 0:
+    while (start := _quote_open(text, position)) >= 0:
         after = start + len('<quote')
-        if text[after : after + 1] not in ('>', ' ', '\n', '\t'):
-            position = after
-            continue
         if (opened := text.find('>', after)) < 0 or (closed := text.find('</quote>', opened)) < 0:
             return
         yield text[after:opened], text[opened + 1 : closed]
         position = closed + len('</quote>')
+
+
+def _quote_open(text: str, start: int, end: int | None = None) -> int:
+    """Where the first `<quote` opening a quote element, with attributes, starts in `text[start:end]`, or -1.
+
+    A bare `<quote>` or a `<quotes>` is prose, not a quote: the record's quotes always name their source.
+    """
+    end = len(text) if end is None else end
+    while (found := text.find('<quote', start, end)) >= 0:
+        if text[found + len('<quote') : found + len('<quote') + 1] in (' ', '\n', '\t'):
+            return found
+        start = found + len('<quote')
+    return -1
 
 
 def _attributes(text: str) -> dict[str, str]:
