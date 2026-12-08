@@ -299,7 +299,8 @@ project 111122223333: https://console.developers.google.com/apis?project=my-proj
 projects/111122223333/locations/global
 gen-lang-client-0000000000
 Permission denied on resource project my-env-project.
-kept: gs://my-env-project/file.png my-env-project-files /projects/my-project-123/items
+"projectId": "my-env-project"
+kept: gs://my-env-project/file.png {"bucket": "my-env-project"} /projects/my-project-123/items
 """
     assert scrub_vertex_project_in_text(text) == snapshot("""\
 projects/pydantic-ai/locations/global/models/m
@@ -310,7 +311,8 @@ project 123456789012: https://console.developers.google.com/apis?project=pydanti
 projects/123456789012/locations/global
 pydantic-ai
 Permission denied on resource project pydantic-ai.
-kept: gs://my-env-project/file.png my-env-project-files /projects/my-project-123/items
+"projectId": "pydantic-ai"
+kept: gs://my-env-project/file.png {"bucket": "my-env-project"} /projects/my-project-123/items
 """)
 
 

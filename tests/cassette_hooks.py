@@ -173,14 +173,15 @@ def scrub_vertex_project_in_text(text: str) -> str:
     """Anonymize the Google Cloud project ids and numbers that a recorded body, header or frame names.
 
     An id written in prose has no shape to match on, so the one the recording environment is configured with is
-    also replaced where it stands on its own, not as part of a path such as a bucket of the same name.
+    also replaced where the word `project` labels it. A bucket of the same name keeps its name.
     """
     text = _GOOGLE_PROJECT_NUMBER.sub(r'\g<1>123456789012', text)
     text = _GOOGLE_PROJECT_IN_TEXT.sub(r'\1pydantic-ai', text)
     text = _AI_STUDIO_PROJECT.sub('pydantic-ai', text)
     for variable in ('GOOGLE_PROJECT', 'GOOGLE_CLOUD_PROJECT'):
         if project := os.getenv(variable):
-            text = re.sub(rf'(?<![\w/.-]){re.escape(project)}(?![\w-])', 'pydantic-ai', text)
+            label = r"""((?<![a-zA-Z])[Pp]roject(?:_?[Ii][Dd])?["']?\s*[ :=]\s*["']?)"""
+            text = re.sub(rf'{label}{re.escape(project)}(?![\w-])', r'\1pydantic-ai', text)
     return text
 
 
