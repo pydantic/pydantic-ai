@@ -4,11 +4,12 @@ from collections.abc import Generator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, NoReturn, cast
 
+import anyio
 from pydantic import TypeAdapter
 
-from pydantic_ai._capability_activation import activate_capabilities
+from pydantic_ai._capability_activation import activate_capabilities, roll_back_activation
 from pydantic_ai._deferred_capabilities import (
     CAPABILITY_LOAD_KIND,
     LoadCapabilityArgs,
@@ -189,35 +190,49 @@ class DeferredCapabilityLoaderToolset(WrapperToolset[AgentDepsT]):
         error propagates instead, so the invocation fails and retries.
         """
         owned = owned_toolsets(self, capability)
+        activated_before = set(ctx._activated_capabilities)  # pyright: ignore[reportPrivateUsage]
         try:
             for toolset in owned:
                 await toolset.activate_and_list_tools(ctx)
             await activate_capabilities(ctx, loading=capability_id)
             loaded_ctx = replace(ctx, loaded_capability_ids={*ctx.loaded_capability_ids, capability_id})
             return {name: tool.tool_def for name, tool in (await self.wrapped.get_tools(loaded_ctx)).items()}
-        except Exception as error:
-            for toolset in owned:
-                await toolset.deactivate()
-            if _connects_in_replayed_container_code(ctx):
-                # Connecting happens in container code no unit records, so on a replay the connect may succeed where
-                # this one failed, and the run would take the success branch against the recorded failure's
-                # response. Failing the invocation retries it, as a connect failure at run start does. What the engine
-                # records is the message, naming the error's type alone, as for the model: the error's own message can
-                # hold a URL with credentials in its query. Our own errors (a misconfiguration, a limit, a model API
-                # error) are raised as they are, so the engine treats them as it does elsewhere instead of as a failure
-                # worth retrying.
-                if isinstance(error, UserError | AgentRunError):
-                    raise
-                raise RuntimeError(
-                    LOAD_CAPABILITY_FAILED_MESSAGE_TEMPLATE.format(
-                        capability_id=capability_id, error=_describe_error(error)
-                    )
-                ) from error
-            if ctx.retry < ctx.max_retries:
-                template, exception = LOAD_CAPABILITY_FAILED_MESSAGE_TEMPLATE, ModelRetry
-            else:
-                template, exception = LOAD_CAPABILITY_FAILED_FINAL_MESSAGE_TEMPLATE, ToolFailed
-            raise exception(template.format(capability_id=capability_id, error=_describe_error(error))) from error
+        except BaseException as error:
+            # Also a cancellation, such as a realtime user interrupting the load: nothing of the load stays entered or
+            # activated either way, and the cleanup is shielded so the cancellation can't skip it.
+            with anyio.CancelScope(shield=True):
+                rollback_errors = await roll_back_activation(ctx, since=activated_before)
+                for toolset in owned:
+                    await toolset.deactivate()
+            if not isinstance(error, Exception):
+                raise
+            if rollback_errors:
+                error = ExceptionGroup(
+                    'Loading the capability failed, and so did rolling back its activation', [error, *rollback_errors]
+                )
+            _raise_load_failure(ctx, capability_id, error)
+
+
+def _raise_load_failure(ctx: RunContext[Any], capability_id: str, error: Exception) -> NoReturn:
+    """Raise what a failed load of `capability_id` becomes, once nothing of it is left entered or activated."""
+    if _connects_in_replayed_container_code(ctx):
+        # Connecting happens in container code no unit records, so on a replay the connect may succeed where
+        # this one failed, and the run would take the success branch against the recorded failure's
+        # response. Failing the invocation retries it, as a connect failure at run start does. What the engine
+        # records is the message, naming the error's type alone, as for the model: the error's own message can
+        # hold a URL with credentials in its query. Our own errors (a misconfiguration, a limit, a model API
+        # error) are raised as they are, so the engine treats them as it does elsewhere instead of as a failure
+        # worth retrying.
+        if isinstance(error, UserError | AgentRunError):
+            raise error
+        raise RuntimeError(
+            LOAD_CAPABILITY_FAILED_MESSAGE_TEMPLATE.format(capability_id=capability_id, error=_describe_error(error))
+        ) from error
+    if ctx.retry < ctx.max_retries:
+        template, exception = LOAD_CAPABILITY_FAILED_MESSAGE_TEMPLATE, ModelRetry
+    else:
+        template, exception = LOAD_CAPABILITY_FAILED_FINAL_MESSAGE_TEMPLATE, ToolFailed
+    raise exception(template.format(capability_id=capability_id, error=_describe_error(error))) from error
 
 
 def _connects_in_replayed_container_code(ctx: RunContext[Any]) -> bool:
