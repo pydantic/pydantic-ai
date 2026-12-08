@@ -135,7 +135,7 @@ Plugins load and unload while Pax runs. The rules that make that safe:
   once, when unloaded (after every running turn that bound it) or when the last
   session closes; sessions load a name one at a time, so it is built once.
   Its host's `session_id`, `workspace`, `tasks`, `plugins`, `setting`, `send_input`,
-  `submit_prompt`, `interrupt`, and `ask_in_composer` follow the session being handled (moments,
+  `submit_prompt`, `append_to_draft`, `interrupt`, and `ask_in_composer` follow the session being handled (moments,
   commands, and runs set it); its other attributes are the loading session's.
   `restart` keeps it. A process plugin that includes a session plugin (`web` and
   `ask_user`) keeps it off in every session. `Plugin.scope`, `host.live`, and the
@@ -581,6 +581,13 @@ run through `menu_worker`. Metadata refreshes must preserve selection by ID.
 streams beside an input needs a frame loop. Its actions are Ctrl chords, since
 letters type the message. Keep `TaskView` free of the terminal and the event loop:
 `snapshot`, `act` and `size` are injected, and tests pass `open_tasks` a scripted `run`.
+`/diffs` (`ui/menus/diff_browser.py`, from the `diffs` built-in plugin) is a third exception: a split-pane diff browser
+with a file sidebar, dual-gutter syntax-highlighted diff rows rendered through
+`theme.diff_renderer()`, and inline line-anchored note editing cannot be built from
+`MenuBuilder` or `FieldMenu`. It keeps the resume browser's rules: keep `DiffBrowser.frame`
+pure, inject keys/size/IO/editor callbacks, use Termflow's `terminal_session` and
+`split_frame` with no idle repaint timer, run through `menu_worker.run_worker`, and
+pass a scripted `run` in tests.
 History-changing plugins use `await conversation.commit_messages`, not the legacy
 in-memory `replace_messages`, so exiting immediately after `/compact` is durable.
 

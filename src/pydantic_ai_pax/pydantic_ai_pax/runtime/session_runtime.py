@@ -667,6 +667,7 @@ def create_shell(
         resolve_model=models.resolve,
         model_settings=context.model_settings,
         composer=ask_in_composer,
+        append_to_draft=lambda text: shell.append_to_draft(text),
         inputs=lambda: shell,
         forks=lambda: shell.forks.listing(),
     )
@@ -1356,6 +1357,10 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         if not self.turning:
             self.session.plugins = self.run_plugins()
         await self.session.prompt_task(agent_name=record.agent_name, task_id=record.id, text=text)
+
+    def append_to_draft(self, text: str) -> bool:
+        """Append `text` to the editor's draft; `False` without an editor or when the draft is a command line."""
+        return self.editor is not None and self.editor.append_to_draft(text)
 
     def submit_prompt(self, text: str) -> None:
         """Queue `text` to run as a turn once the running `/command` returns."""
