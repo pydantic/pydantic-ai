@@ -77,7 +77,7 @@ from pydantic_ai._uuid import uuid7
 from pydantic_ai.capabilities._deferred_capability_loader import DeferredCapabilityLoader
 from pydantic_ai.capabilities._dynamic import has_per_step_capabilities, refresh_per_step_capabilities
 from pydantic_ai.capabilities.abstract import AbstractCapability, ModelSelector
-from pydantic_ai.capabilities.combined import _DeferredNativeTool
+from pydantic_ai.capabilities.combined import _DeferredNativeTool  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai.capabilities.compaction import CompactionModelRequest, CompactionRequest, CompactionResult
 from pydantic_ai.models import (
     CompletedStreamedResponse,

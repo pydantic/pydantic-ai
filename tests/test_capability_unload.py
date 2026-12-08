@@ -102,7 +102,7 @@ class Script:
         return Agent(FunctionModel(self), capabilities=[_refunds(), *capabilities])
 
 
-def _with_unloading_tool(agent: Agent[object, str]) -> None:
+def _with_unloading_tool(agent: Agent[object, Any]) -> None:
     @agent.tool
     def close_case(ctx: RunContext[object]) -> str:
         return f'unloaded: {ctx.unload_capability("refunds")}'
