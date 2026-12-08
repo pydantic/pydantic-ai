@@ -2197,7 +2197,8 @@ class InFlightRecorder(AbstractCapability[Any]):
     async def record(self, ctx: RunContext[Any], event: InFlightWorkEvent) -> None:
         self.events.append(event)
         if event.phase == 'started':
-            self.works.extend(ctx.in_flight.live(kind='delegation'))
+            [started] = event.work
+            self.works.extend(work for work in ctx.in_flight.live(kind='delegation') if work.id == started.id)
 
     def phases(self) -> list[tuple[str, str, str]]:
         return [(event.phase, work.on_end, work.state) for event in self.events for work in event.work]
@@ -2268,8 +2269,9 @@ class TestInFlight:
         assert result.output.endswith('(failed):\nRuntimeError: boom')
         [work] = recorder.works
         assert work.state == 'failed'
-        with pytest.raises(RuntimeError, match='boom'):
+        with pytest.raises(RuntimeError) as error:
             await work.result()
+        assert str(error.value) == 'boom'
 
     async def test_an_answered_task_is_tracked_again(self) -> None:
         asker = Agent(
@@ -2289,11 +2291,14 @@ class TestInFlight:
         with anyio.fail_after(READINESS_WAIT_TIMEOUT):
             result = await parent.run('Go.')
         assert '">this</task_output>' in task_texts(result.all_messages())[-1]
-        asked, answered = recorder.works
-        assert asked.id == answered.id
-        assert (asked.state, answered.state) == ('succeeded', 'succeeded')
+        # Only listed while it waits for the answer, then waited for again.
+        assert [(work.on_end, work.state) for work in recorder.works] == [
+            ('drain', 'succeeded'),
+            ('detach', 'succeeded'),
+            ('drain', 'succeeded'),
+        ]
 
-    async def test_a_task_answered_after_its_run_ended_is_not_tracked_again(self) -> None:
+    async def test_an_application_owner_task_stays_listed_while_it_waits_for_an_answer(self) -> None:
         asker = Agent(
             scripted(call('ask_parent', question='Which?'), lambda messages: text(tool_returns(messages)[-1]))
         )
@@ -2318,11 +2323,53 @@ class TestInFlight:
                 [record] = owner.records.values()
                 pending = owner.pending_question(record.id)
                 assert pending is not None
+                [work] = recorder.works
+                assert (work.on_end, work.state) == ('detach', 'running')
                 assert owner.answer(record.id, question_id=pending[0], answer='this')
                 await settled.wait()
         assert (record.outcome, record.output) == ('ok', 'this')
-        [work] = recorder.works
         assert work.state == 'succeeded'
+
+    async def test_a_task_answered_after_the_run_waiting_for_it_ended_stays_listed(self) -> None:
+        inner = Agent(
+            scripted(call('ask_parent', question='Inner?'), lambda messages: text(tool_returns(messages)[-1])),
+            name='inner',
+        )
+        recorder = InFlightRecorder()
+        middle = Agent(
+            # The question may reach the model at its second request or a third.
+            scripted(
+                call('delegate_task', agent_name='inner', task='Ask.', background=True),
+                text('middle done'),
+                text('middle done'),
+            ),
+            name='middle',
+            capabilities=[SubAgents(agents=[SubAgent(inner)], task_control=TaskControl()), recorder],
+        )
+        parent = Agent(
+            scripted(call('delegate_task', agent_name='middle', task='Go.'), echo_last_return),
+            capabilities=[SubAgents(agents=[SubAgent(middle)], task_control=TaskControl())],
+        )
+        settled = anyio.Event()
+
+        async def observe(event: DelegationTaskEvent) -> None:
+            if event.task.agent_name == 'inner' and event.task.status == 'finished':
+                settled.set()
+
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            async with DelegationTasks(observer=observe).opened() as owner:
+                with owner.bind():
+                    await parent.run('Go.', conversation_id='session')
+                [record] = [record for record in owner.records.values() if record.agent_name == 'inner']
+                pending = owner.pending_question(record.id)
+                assert pending is not None
+                assert owner.answer(record.id, question_id=pending[0], answer='this')
+                await settled.wait()
+        assert (record.outcome, record.output) == ('ok', 'this')
+        assert [(work.on_end, work.state) for work in recorder.works] == [
+            ('drain', 'succeeded'),
+            ('detach', 'succeeded'),
+        ]
 
     async def test_a_task_whose_id_is_taken_in_the_registry_is_stopped(self) -> None:
         @dataclass
@@ -2354,9 +2401,11 @@ class TestInFlight:
             result = await parent.run('Go.')
         assert result.output == 'Done.'
         assert '<task_question' in task_texts(result.all_messages())[-1]
-        # Settled when it asked; the run had ended by the time the owner stopped it.
-        [work] = recorder.works
-        assert work.state == 'succeeded'
+        # Only listed once it asked, and cancelled when the run's owner closed.
+        assert [(work.on_end, work.state) for work in recorder.works] == [
+            ('drain', 'succeeded'),
+            ('detach', 'cancelled'),
+        ]
 
     async def test_an_application_owner_task_outlives_the_run_and_settles(self) -> None:
         gate = Gate()

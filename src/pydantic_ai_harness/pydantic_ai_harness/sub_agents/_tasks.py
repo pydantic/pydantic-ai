@@ -283,6 +283,8 @@ class _Tracked:
     tracker: _Tracker
     work: InFlightWork[None]
     worker: asyncio.Task[str]
+    error: Exception | None = None
+    """What the worker's run failed with, to settle the work with."""
 
 
 @dataclass(kw_only=True)
@@ -839,8 +841,8 @@ class DelegationTasks:
         `task_id` names a new child, instead of a generated ID. A child is resumable unless `resumable`
         is off or its agent is one of `one_shot`. `in_flight`, the delegating run's registry, tracks the
         child while it works: the run waits for it before ending, unless it's a top-level run of the
-        application that bound this owner, which only lists it. A child waiting for an answer isn't
-        tracked, so the run doesn't wait for a question it may not answer.
+        application that bound this owner, which only lists it. While the child waits for an answer, the
+        run only lists it too, so it doesn't wait for a question it may not answer.
         """
         if not self._open:
             raise RuntimeError('Delegation task owner is closed')
@@ -924,9 +926,10 @@ class DelegationTasks:
         Raises:
             UserError: If the tracking run has ended, or its live work already has the task's ID.
         """
-        if tracker is None:
-            return
+        if tracker is not None:
+            self._tracked[record.id] = self._register(tracker, record, record.id)
 
+    def _register(self, tracker: _Tracker, record: DelegationTask, work_id: str) -> _Tracked:
         def cancel() -> None:
             # A worker whose run ended is saving its record, which a cancellation would cut short.
             if record.status == 'running':
@@ -935,11 +938,11 @@ class DelegationTasks:
         work = tracker.registry.register(
             kind='delegation',
             name=record.agent_name,
-            id=record.id,
+            id=work_id,
             on_end='detach' if tracker.detach else 'drain',
             cancel=cancel,
         )
-        self._tracked[record.id] = _Tracked(tracker=tracker, work=work, worker=self._workers[record.id])
+        return _Tracked(tracker=tracker, work=work, worker=self._workers[record.id])
 
     def _untrack(self, task_id: str, worker: asyncio.Task[str], *, finished: bool = True) -> _Tracked | None:
         """Settle `worker`'s in-flight work, as the task ended if `finished`, else as succeeded.
@@ -953,10 +956,39 @@ class DelegationTasks:
         record = self.records[task_id]
         if finished and (worker.cancelled() or record.outcome == 'cancelled'):
             tracked.work.cancel()
+        elif finished and record.outcome == 'failed':
+            tracked.tracker.registry.settle(tracked.work, error=tracked.error or RuntimeError(record.output))
         else:
-            error = RuntimeError(record.output) if finished and record.outcome == 'failed' else None
-            tracked.tracker.registry.settle(tracked.work, error=error)
+            tracked.tracker.registry.settle(tracked.work)
         return tracked
+
+    def _park(self, record: DelegationTask) -> _Tracker | None:
+        """Swap `record`'s `'drain'` work for `'detach'` work while it waits for an answer; return its tracker.
+
+        A run would otherwise wait for a question its model left unanswered.
+        """
+        tracked = self._tracked.get(record.id)
+        if tracked is None or tracked.tracker.detach:
+            return None
+        waiting = self._register(
+            _Tracker(registry=tracked.tracker.registry, detach=True), record, f'{record.id}:question'
+        )
+        self._untrack(record.id, tracked.worker, finished=False)
+        self._tracked[record.id] = waiting
+        return tracked.tracker
+
+    def _resume_tracking(self, record: DelegationTask, tracker: _Tracker | None) -> None:
+        """Track an answered task with `tracker` from then on, unless that run has ended."""
+        current = self._tracked.get(record.id)
+        if tracker is None or tracker.detach or current is None:
+            return
+        try:
+            tracked = self._register(tracker, record, record.id)
+        except UserError:
+            # The run has ended, so the task stays tracked as it waited.
+            return
+        self._untrack(record.id, current.worker, finished=False)
+        self._tracked[record.id] = tracked
 
     def _stop(self, task_id: str) -> asyncio.Task[str] | None:
         """Cancel the task's worker once, so a later stop doesn't interrupt its cleanup; return the worker."""
@@ -1048,6 +1080,8 @@ class DelegationTasks:
         except Exception as exc:
             record.outcome = record.outcome or 'failed'
             record.output = f'{type(exc).__name__}: {exc}'
+            if (tracked := self._tracked.get(record.id)) is not None:
+                tracked.error = exc
         finally:
             _CHILD.reset(token)
             self._unsteered.pop(record.id, None)
@@ -1373,7 +1407,7 @@ class DelegationTasks:
             question_id=question_id, text=question, answer=asyncio.get_running_loop().create_future()
         )
         self._wake()
-        tracked = self._untrack(task_id, self._workers[task_id], finished=False)
+        parked = self._park(record)
         self.queue_reports(conversation_id=record.conversation_id, parent_id=record.parent_id)
         # Saved, so a process exit while it waits leaves the question in the interrupted task's output.
         record.pending_question = question
@@ -1384,12 +1418,11 @@ class DelegationTasks:
                 await self.notify(record)
             except Exception:
                 logging.getLogger(__name__).exception('Task question observer failed for %s', record.id)
-            return await pending.answer
+            answer = await pending.answer
+            self._resume_tracking(record, pending.tracker or parked)
+            return answer
         finally:
             record.pending_question = None
-            # The delegating run may have ended while the task waited.
-            with suppress(UserError):
-                self._track(pending.tracker or (tracked and tracked.tracker), record)
             if self._questions.get(task_id) is pending:
                 del self._questions[task_id]
 
