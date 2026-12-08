@@ -47,6 +47,29 @@ agent = Agent(ClaudeAgentModel('{{ anthropic:medium.name }}', provider=provider)
 !!! warning "Use Claude Code 2.1.248 or later"
     Older versions of Claude Code ignore the setting that keeps the text they're sent verbatim. With one of them as `cli_path`, an `@path` mention in a prompt or tool result puts that local file's contents in the request, and a leading `/command` runs a slash command. Claude Code only logs a warning.
 
+### Several accounts
+
+Claude Code keeps its login in its configuration directory, `~/.claude` unless `CLAUDE_CONFIG_DIR` says otherwise. To sign in to another of your accounts, give it a directory of its own and sign in there with Claude Code's own login:
+
+```bash
+CLAUDE_CONFIG_DIR=~/.claude-work claude auth login
+```
+
+Then pass that directory as `config_dir`. Each provider runs its own Claude Code processes, so agents on different accounts can run side by side in one program:
+
+```python {title="claude_agent_accounts.py" test="skip - requires a Claude Code sign-in"}
+from pydantic_ai import Agent
+from pydantic_ai.models.claude_agent import ClaudeAgentModel
+from pydantic_ai.providers.claude_agent import ClaudeAgentProvider
+
+personal = Agent('claude-agent:{{ anthropic:medium.name }}')
+work = Agent(
+    ClaudeAgentModel('{{ anthropic:medium.name }}', provider=ClaudeAgentProvider(config_dir='~/.claude-work'))
+)
+```
+
+With `config_dir` set, Claude Code uses that directory's login even when a login token such as `CLAUDE_CODE_OAUTH_TOKEN` is in the environment. Pydantic AI still never opens the directory or reads the login: only Claude Code does. Each account has to be your own, under Anthropic's [terms](https://www.anthropic.com/legal/consumer-terms) for sharing account access.
+
 ## How it works
 
 Each request goes to a Claude Code process. Your agent's [instructions](../agent.md#instructions) replace Claude Code's own coding-agent system prompt, after the identity line and billing block Claude Code always puts first (see [what Claude Code adds](#what-claude-code-adds-to-the-request)), and its [function tools](../tools.md) reach Claude Code as tools of an in-process MCP server: when the model calls one, Pydantic AI runs it, as with any other model. Claude Code's own tools, settings files, `CLAUDE.md` files, skills, hooks, side requests, telemetry, memory and automatic compaction are turned off, and so are your MCP servers and claude.ai connectors unless you [bring them](#your-own-mcp-servers-and-connectors).

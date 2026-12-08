@@ -39,7 +39,9 @@ class ClaudeAgentProvider(AnthropicProvider):
     agent run using it is entered, so Claude Code's prompt cache carries over from one request to the next.
     """
 
-    def __init__(self, *, cli_path: str | Path | None = None, cwd: str | Path | None = None) -> None:
+    def __init__(
+        self, *, cli_path: str | Path | None = None, cwd: str | Path | None = None, config_dir: str | Path | None = None
+    ) -> None:
         """Create a new Claude Agent provider.
 
         Args:
@@ -50,8 +52,13 @@ class ClaudeAgentProvider(AnthropicProvider):
                 Every `claude` on the machine shares the login stored in Claude Code's configuration directory.
             cwd: The working directory Claude Code runs in, which it tells the model about. Defaults to the current
                 working directory.
+            config_dir: The Claude Code configuration directory to run with, which holds the login it signs requests
+                with, set as Claude Code's `CLAUDE_CONFIG_DIR`. Defaults to Claude Code's own, usually `~/.claude`. Sign
+                in to another account with `CLAUDE_CONFIG_DIR=<dir> claude auth login`, and give each account its own
+                provider to use several in one process. A login token in the environment, such as
+                `CLAUDE_CODE_OAUTH_TOKEN`, doesn't reach Claude Code when this is set, so the directory's login is used.
         """
-        self._sessions = ClaudeCodeSessions(ClaudeCodeOptions(cli_path=cli_path, cwd=cwd))
+        self._sessions = ClaudeCodeSessions(ClaudeCodeOptions(cli_path=cli_path, cwd=cwd, config_dir=config_dir))
         transport = ClaudeCodeTransport(self._sessions)
         client = AsyncAnthropic(
             api_key='claude-agent',
