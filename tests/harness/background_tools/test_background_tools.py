@@ -2172,9 +2172,9 @@ The user wants you to delete X.\
                 *,
                 call: ToolCallPart,
                 tool_def: ToolDefinition,
-                args: dict[str, Any],
+                args: ValidatedToolArgs,
                 handler: WrapToolExecuteHandler,
-            ) -> Any:
+            ) -> object:
                 reply = await handler(args)
                 [work] = ctx.in_flight.live(kind='background_tool')
                 work.cancel()

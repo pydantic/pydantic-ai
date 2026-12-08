@@ -548,10 +548,10 @@ class BackgroundTools(AbstractCapability[AgentDepsT]):
         tool_name = call.tool_name
         dispatched = (ctx.run_step, _position_in_response(ctx, call))
 
-        # The model-visible task ID stays the call's, but the work needs an ID no live work has, as a call ID can repeat.
-        live_ids = {work.id for work in ctx.in_flight.live()}
+        # The model-visible task ID stays the call's, but the work needs an ID none of this capability's live calls has,
+        # as a call ID can repeat. Looked up in its own calls, so dispatching many calls stays linear.
         work_id, repeats = task_id, 0
-        while work_id in live_ids:
+        while work_id in self._works:
             repeats += 1
             work_id = f'{task_id}#{repeats}'
         run = self._background_run(ctx, call, args, handler, dispatched, work_id)
