@@ -308,7 +308,7 @@ class ConnectFailsOnce(FakeMCPToolset):
         return self
 
     async def call_tool(  # pyright: ignore[reportIncompatibleMethodOverride]
-        self, name: str, tool_args: dict[str, Any], ctx: RunContext[object], tool: ToolsetTool[object]
+        self, name: str, tool_args: dict[str, object], ctx: RunContext[object], tool: ToolsetTool[object]
     ) -> str:
         return 'Invoice paid.'
 
@@ -328,7 +328,7 @@ def load_then_invoice(messages: list[ModelMessage], info: AgentInfo) -> ModelRes
     return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'billing'}, tool_call_id='load')])
 
 
-def deferred_billing(server: FakeMCPToolset, model: FunctionModel) -> Agent[Any, Any]:
+def deferred_billing(server: FakeMCPToolset, model: FunctionModel) -> Agent[object, str]:
     billing = Capability[object](id='billing', description='Billing.', toolsets=[server], defer_loading=True)
     return Agent(model, name='bill', capabilities=[billing, AWSLambdaDurability()])
 

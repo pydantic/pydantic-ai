@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Generator, Mapping
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, NoReturn, cast
@@ -204,7 +204,10 @@ class DeferredCapabilityLoaderToolset(WrapperToolset[AgentDepsT]):
             with anyio.CancelScope(shield=True):
                 rollback_errors = await roll_back_activation(ctx, since=activated_before)
                 for toolset in owned:
-                    await toolset.deactivate()
+                    # A failing exit is secondary to the load error, which is chained, and its message can hold
+                    # credentials, so it mustn't replace the sanitized error or stop the other toolsets from exiting.
+                    with suppress(Exception):
+                        await toolset.deactivate()
             # A cancellation, or the error a durable engine suspends the container with (an `on_activate` that
             # waits durably on Absurd or pgtask), passes through unchanged: turning it into a failed load would
             # let the task run on past a wait it never recorded.
