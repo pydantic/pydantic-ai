@@ -2197,7 +2197,7 @@ The user wants you to delete X.\
 
     async def test_call_the_model_did_not_make_still_runs_in_the_background(self) -> None:
         """A call a capability builds and runs itself isn't in the response, and still runs in the background."""
-        replies: list[str] = []
+        replies: list[object] = []
 
         @dataclass
         class Delegate(AbstractCapability[object]):
