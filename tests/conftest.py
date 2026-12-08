@@ -569,6 +569,10 @@ BLOCKBUSTER_EXEMPTIONS: list[tuple[str, str, str | tuple[str, ...]]] = [
         'pydantic_ai_harness/_monty_exec.py',
         ('get_session', 'call_monty', '_enter_monty', '_release_monty'),
     ),
+    # The `BackgroundTools` capability case lets its background `echo` finish from the model hook, which Temporal runs
+    # on a different thread than the tool's activity. The lock guards a flag and a list, and is never held across an
+    # await, so it only waits while the other thread runs those few lines.
+    ('threading.Lock.acquire', 'tests/harness/capability_cases.py', ('start', 'release', 'wait')),
     # `/sandbox local smol` looks for the `smolvm` CLI in the `PATH` directories, a few stats, to say what to install when
     # the user runs `/sandbox local` or `/sandbox local smol`, or a run reopens its VM.
     *((func, 'pydantic_ai_harness/_smolvm_cli.py', 'find_cli') for func in ('os.stat', 'os.access')),
