@@ -34,7 +34,7 @@ from pydantic_ai_pax.plugins.loader import PluginLoader, PluginSettingsError
 from pydantic_ai_pax.plugins.process_plugins import ProcessPlugins
 from pydantic_ai_pax.runtime.capability_guard import CapabilitySetupError, PluginGuard
 from pydantic_ai_pax.runtime.permissions import TOOL_UNANSWERED
-from pydantic_ai_pax.runtime.plugin_loading import LOAD_TOOL, LoadAuthoredPlugin, plain
+from pydantic_ai_pax.runtime.plugin_loading import LOAD_TOOL, LoadAuthoredPlugin, is_plain
 from pydantic_ai_pax.runtime.process import ClaiProcess
 from pydantic_ai_pax.runtime.session_runtime import create_shell
 
@@ -320,8 +320,8 @@ def test_a_workspace_provider_is_not_plain() -> None:
         def get_workspace(self, ctx: RunContext[None], *, ref: WorkspaceRef | None) -> WorkspaceBackend | None:
             return None  # pragma: no cover
 
-    assert plain(Scoped()) is None
-    assert plain(Capability[None]()) is not None
+    assert not is_plain(Scoped())
+    assert is_plain(Capability[None]())
 
 
 async def test_reloading_binds_the_new_capabilities_appended(tmp_path: Path) -> None:

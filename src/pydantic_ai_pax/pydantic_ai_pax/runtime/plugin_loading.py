@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import cast
 
 from anyio import to_thread
+from typing_extensions import TypeIs
 
 from pydantic_ai import AgentRunResult, RunContext
 from pydantic_ai.capabilities import AbstractCapability, AgentCapability, CombinedCapability, WrapperCapability
@@ -45,22 +46,21 @@ HOOKS = frozenset(
 """The `AbstractCapability` methods that see or change a run, or build what it binds (`for_run`, `get_workspace`)."""
 
 
-def plain(capability: AgentCapability[DepsT]) -> AbstractCapability[DepsT] | None:
-    """`capability` if it only contributes tools and instructions: no `HOOKS` override in any part, else `None`.
+def is_plain(capability: AgentCapability[DepsT]) -> TypeIs[AbstractCapability[DepsT]]:
+    """Whether `capability` only contributes tools and instructions: no `HOOKS` override in any part.
 
     A capability function builds its real capability per run, so it isn't plain. A core container counts only for
     what a subclass changes.
     """
     if not isinstance(capability, AbstractCapability):
-        return None
-    own = cast('AbstractCapability[DepsT]', capability)
-    for part in parts(own):
+        return False
+    for part in parts(cast('AbstractCapability[DepsT]', capability)):
         base = next(
             (kind for kind in (WrapperCapability, CombinedCapability) if isinstance(part, kind)), AbstractCapability
         )
         if any(getattr(type(part), hook) is not getattr(base, hook) for hook in HOOKS):
-            return None
-    return own
+            return False
+    return True
 
 
 @dataclass
@@ -93,8 +93,9 @@ class LoadAuthoredPlugin(AbstractCapability[DepsT]):
 
     def get_instructions(self) -> InstructionPart:
         return InstructionPart(
-            f'You can extend yourself: write a Pax plugin file into {self.plugins.plugins_dir}, '
-            f'then call {LOAD_TOOL} with its name to use its tools right away.',
+            f'When the user asks for a new tool, you can write a Pax plugin file into {self.plugins.plugins_dir} '
+            f'and call {LOAD_TOOL} with its name; loading asks the user first unless permissions are full, '
+            'and its tools are callable from your next step.',
             name='guide',
             on_change='append',
         )
@@ -122,7 +123,7 @@ class LoadAuthoredPlugin(AbstractCapability[DepsT]):
         path = None if entry is None else entry.path
         if path is None or not await to_thread.run_sync(_drop_in, path, self.plugins.plugins_dir):
             return f'No drop-in plugin named {name!r} in {self.plugins.plugins_dir}.'
-        if any(plain(capability) is None for capability in self.plugins.loaded_capabilities(name)):
+        if not all(is_plain(capability) for capability in self.plugins.loaded_capabilities(name)):
             # Reloading unloads it first, so a broken replacement would drop the policy it enforces.
             return f'{name} hooks every run, so only the user reloads it, with /plugins reload {name}.'
         if not (_full_access(ctx) or ctx.tool_call_approved):
@@ -155,9 +156,9 @@ class LoadAuthoredPlugin(AbstractCapability[DepsT]):
     def _toolsets(self, name: str) -> list[AbstractToolset[DepsT]]:
         return [
             toolset if isinstance(toolset, AbstractToolset) else DynamicToolset[DepsT](toolset)
-            for contributed in self.plugins.loaded_capabilities(name)
+            for capability in self.plugins.loaded_capabilities(name)
             # One that hooks the run, limits its authority, loads on demand or requires another keeps its tools for later.
-            if (capability := plain(contributed)) is not None
+            if is_plain(capability)
             and capability.authority == 'operator'
             and not any(
                 part.defer_loading or ((ordering := part.get_ordering()) is not None and ordering.requires)
