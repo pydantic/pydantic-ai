@@ -1232,6 +1232,54 @@ class TestCodeMode:
             assert large.outcome == 'retried'
             assert 'memory limit exceeded' in large.model_response_str()
 
+    @pytest.mark.parametrize(
+        ('engine', 'replays'),
+        [
+            ('DBOS', True),
+            ('AWS Lambda', True),
+            ('Absurd', True),
+            ('pgtask', True),
+            ('Prefect', False),
+            ('Render Workflows', False),
+        ],
+    )
+    async def test_elapsed_time_limit_applies_only_where_durable_code_is_not_replayed(
+        self, engine: str, replays: bool
+    ) -> None:
+        """The limit is read from the engine's `replays_orchestrator_code`, so only replayed code drops it.
+
+        Each fake engine copies one built-in engine's field. The engines' own test modules pin the real values, for
+        example `tests/durable_exec/test_prefect.py` (`False`) and `tests/durable_exec/test_dbos.py` (`True`), and
+        `tests/durable_exec/test_durable_exec_compat.py` pins the default (`True`). Not a VCR test: a recorded run
+        can't show which limits the sandbox was given.
+        """
+        busy = 'total = 0\nfor item in range(100_000):\n    total += item\ntotal'
+
+        class Durability(RecordingDurability):
+            engine_spec = dc_replace(
+                RecordingDurability.engine_spec, engine_name=engine, replays_orchestrator_code=replays
+            )
+
+        def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if len(messages) == 1:
+                return ModelResponse(parts=[ToolCallPart('run_code', {'code': busy})])
+            return ModelResponse(parts=[TextPart('done')])
+
+        agent = Agent(
+            FunctionModel(model),
+            name='replayed_time_limit',
+            deps_type=type(None),
+            capabilities=[CodeMode[None](resource_limits={'max_duration_seconds': 1e-6}), Durability()],
+        )
+
+        messages = (await agent.run('go')).all_messages()
+
+        request = messages[2]
+        assert isinstance(request, ModelRequest)
+        [part] = request.parts
+        assert isinstance(part, ToolReturnPart)
+        assert (part.outcome == 'retried') is not replays
+
     async def test_ordinary_runtime_error_does_not_mention_restart(self) -> None:
         """A plain exception keeps the message it always had; the hint is not bolted onto everything."""
         wrapper = CodeMode[object]().get_wrapper_toolset(_build_function_toolset(add))

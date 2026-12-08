@@ -133,8 +133,9 @@ sandbox, how that code must behave there:
   own must then be called through a blocking portal, with the container's thread waiting for each
   call. Temporal and Azure Durable Task set it to `False`.
 
-Leave both at their defaults when container code runs on an ordinary asyncio loop and the
-engine doesn't need replays to repeat the recorded path.
+Leave `thread_wakeable_loop` at its default when container code runs on an ordinary asyncio loop,
+and set `replays_orchestrator_code=False` when the engine runs container code once instead of
+replaying it.
 
 Define every field whose engine behavior differs from the defaults. The spec validates non-empty
 nouns and requires a lifecycle for every wrapped toolset kind when it is constructed, so an invalid
