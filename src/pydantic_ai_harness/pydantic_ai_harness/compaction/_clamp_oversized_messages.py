@@ -84,6 +84,8 @@ class ClampOversizedMessages(AbstractCapability[AgentDepsT]):
         ```
     """
 
+    strategy_id = 'clamp_oversized_messages'
+
     _: KW_ONLY
     max_part_tokens: int | None = None
     """Clamp a part whose estimated token count exceeds this value. `None` disables this trigger."""
@@ -186,7 +188,7 @@ class ClampOversizedMessages(AbstractCapability[AgentDepsT]):
         # Not recorded: clamping's own reclaim has never fed the usage-reporter correction.
         return await compact_with_span(
             ctx,
-            strategy='ClampOversizedMessages',
+            strategy=self.strategy_id,
             messages=messages,
             compact=lambda: self.compact(messages, ctx),
             tokenizer=self.tokenizer,
