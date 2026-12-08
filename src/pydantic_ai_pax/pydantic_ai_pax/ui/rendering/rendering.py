@@ -419,6 +419,7 @@ def render_markdown(
     system would change what the main console emits afterwards.
     """
     output = io.StringIO()
+    source = terminal_text(source)
     console = Console(file=io.StringIO(), force_terminal=True, color_system=colors, width=width)
     if thinking and source:
         output.write(thinking_heading(console))

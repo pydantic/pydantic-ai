@@ -222,7 +222,10 @@ async def test_consecutive_same_kind_actions_collapse_with_previews_and_status_d
     await renderer.finish()
 
     rendered = _rows(surface, width=100)
-    assert rendered[0].startswith('● Explored 3 files, 1 listing, 2 searches (+2 · ')
+    assert (
+        rendered[0]
+        == "● Explored 3 files, 1 listing, 2 searches (+2 · pax *.py, 'StreamRenderer', '*.md', file=\"bad-arg\")"
+    )
     assert rendered[1] == '● Called 2 MCP tools (chrome-devtools/list_pages, mcp_github__list_prs)'
     assert rendered[2] == '● Called 1 tool (lookup_ticket) · ctrl+o to expand'
     mcp_row_ansi = surface.transcript.frame(width=100, height=20).rows[1]
@@ -436,7 +439,7 @@ async def test_intermediate_text_and_file_diffs_fold_into_process_and_ctrl_o_exp
 
 async def test_long_turn_folds_middle_actions_and_surfaces_folded_failures() -> None:
     surface, renderer = _live(width=100)
-    # Create 9 alternating groups -> head 3 + fold (3 groups) + tail 3 = 7 rows.
+    # Create 13 alternating groups -> head 3 + fold (7 groups) + tail 3 = 7 rows.
     await renderer.on_stream_event(PartStartEvent(index=0, part=ThinkingPart('Initial plan')))
     await renderer.on_stream_event(PartEndEvent(index=0, part=ThinkingPart('Initial plan')))
     await renderer.on_stream_event(_call('read_file', 'c1', path='a.py'))
@@ -1174,3 +1177,87 @@ async def test_attach_prompt_surface_materializes_hidden_compact_state_in_order(
     await renderer6.finish()
     assert _rows(surf6_a, width=100) == ['On A']
     assert _rows(surf6_b, width=100) == ['On B']
+
+
+async def test_security_escaping_arg_hiding_file_identity_and_transcript_eviction() -> None:
+    # 1. Buffered replies and expanded thinking/notes escape terminal control sequences and transcript marks.
+    out = io.StringIO()
+    console = Console(file=out, width=100, color_system=None)
+    renderer = StreamRenderer(console, stop_loading=lambda: None, transcript='compact', smooth=False)
+    await renderer.on_stream_event(PartStartEvent(index=0, part=TextPart('clean \x1b[2J\x07\ufdd2tail')))
+    await renderer.on_stream_event(PartEndEvent(index=0, part=TextPart('clean \x1b[2J\x07\ufdd2tail')))
+    await renderer.finish()
+    assert '\x1b[2J' not in out.getvalue()
+    assert '\x07' not in out.getvalue()
+    assert '\ufdd2' not in out.getvalue()
+    assert '\\x1b[2J' in out.getvalue()
+
+    surf_esc, rend_esc = _live(width=100)
+    await rend_esc.on_stream_event(PartStartEvent(index=0, part=ThinkingPart('plan \x1b[31mred')))
+    await rend_esc.on_stream_event(PartEndEvent(index=0, part=ThinkingPart('plan \x1b[31mred')))
+    await rend_esc.on_stream_event(PartStartEvent(index=1, part=TextPart('note \x1b[2Jwipe')))
+    await rend_esc.on_stream_event(PartEndEvent(index=1, part=TextPart('note \x1b[2Jwipe')))
+    await rend_esc.on_stream_event(_call('read_file', 'r1', path='a.py'))
+    await rend_esc.on_stream_event(_result('read_file', 'r1'))
+    await rend_esc.finish()
+    surf_esc.transcript.toggle_details()
+    expanded_ansi = '\n'.join(surf_esc.transcript.frame(width=100, height=30).rows)
+    assert '\x1b[2J' not in expanded_ansi
+    assert '\\x1b[31m' in expanded_ansi
+    assert '\\x1b[2J' in expanded_ansi
+
+    # 2. `display.tool_arg_chars = 0` hides `run_code` script previews and expanded arguments.
+    surf_hide = PromptSurface(output=io.StringIO(), size=lambda: (100, 30))
+    rend_hide = StreamRenderer(
+        Console(file=surf_hide, force_terminal=True, color_system=None, width=100),
+        stop_loading=lambda: None,
+        tool_arg_chars=0,
+        transcript='compact',
+        smooth=False,
+    )
+    await rend_hide.on_stream_event(_call('run_code', 'rc0', code='secret = "token"\nprint(secret)'))
+    await rend_hide.on_stream_event(_result('run_code', 'rc0', 'ok'))
+    await rend_hide.finish()
+    assert _rows(surf_hide, width=100) == ['● Ran 1 script · ctrl+o to expand']
+    surf_hide.transcript.toggle_details()
+    assert 'secret' not in '\n'.join(_rows(surf_hide, width=100))
+
+    # 3. Exhausting `_max_expanded_chars` keeps distinct file paths separate (not collapsed by basename).
+    surf_id = PromptSurface(output=io.StringIO(), size=lambda: (100, 30))
+    con_id = Console(file=surf_id, force_terminal=True, color_system=None, width=100)
+    compact_id = CompactTranscript(con_id, render_markdown=render_markdown, max_expanded_chars=4)
+    compact_id.add_note('123456')  # Exhausts the 4-char expanded payload budget.
+    compact_id.add_tool_call(_call('edit_file', 'e1', path='a/config.py'))
+    compact_id.add_tool_result(_result('edit_file', 'e1'))
+    compact_id.add_tool_call(_call('edit_file', 'e2', path='b/config.py'))
+    compact_id.add_tool_result(_result('edit_file', 'e2'))
+    compact_id.close(trailing_blank=True)
+    assert _rows(surf_id, width=100) == ['● Edited 2 files (a/config.py, b/config.py) · ctrl+o to expand']
+    surf_id.transcript.toggle_details()
+    expanded_id = '\n'.join(_rows(surf_id, width=100))
+    assert 'edit_file a/config.py' in expanded_id and 'edit_file b/config.py' in expanded_id
+
+    # 4. Retained compact details charge `TranscriptBuffer.max_chars` so old turns evict,
+    #    `max_entries` bounds per-turn entries, and bare `MarkdownBlock.invalidate()` still works.
+    surf_evict = PromptSurface(output=io.StringIO(), size=lambda: (80, 20), transcript=TranscriptBuffer(max_chars=120))
+    con_evict = Console(file=surf_evict, force_terminal=True, color_system=None, width=80)
+    compact_evict = CompactTranscript(con_evict, render_markdown=render_markdown, max_expanded_chars=80, max_entries=2)
+    for turn in range(4):
+        compact_evict.add_note(f'turn-{turn} ' + 'x' * 70)
+        compact_evict.add_tool_call(_call('read_file', f't{turn}-a', path=f'first_{turn}.py'))
+        compact_evict.add_tool_call(_call('read_file', f't{turn}-b', path=f'dropped_{turn}.py'))
+        compact_evict.close(trailing_blank=True)
+    rows_evict = '\n'.join(_rows(surf_evict, width=80))
+    assert 'first_3.py' in rows_evict
+    assert 'first_0.py' not in rows_evict
+    assert 'dropped_3.py' not in rows_evict
+
+    # Calling `invalidate()` without `extra_chars` refreshes a block without altering its charged size.
+    def _echo(*, source: str, width: int) -> str:
+        del width
+        return source
+
+    block = surf_evict.markdown(render=_echo, width=80)
+    block.extend('ok\n')
+    block.invalidate()
+    assert block.chars == 3
