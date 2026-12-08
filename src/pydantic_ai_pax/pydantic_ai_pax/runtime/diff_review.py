@@ -288,14 +288,20 @@ def format_notes_for_prompt(notes: Sequence[ReviewNote]) -> str:
 def _format_note_block(note: ReviewNote) -> str:
     anchor = note.anchor
     suffix = ' (outdated)' if anchor.outdated else ' (removed)' if anchor.side == 'old' else ''
-    heading = f'`{anchor.label}`{suffix}:'
+    # A file name can hold backticks and line breaks: keep it one code span it can't close.
+    label = anchor.label.replace('\r', '\\r').replace('\n', '\\n')
+    tick = '`' * (_longest_backtick_run(label) + 1)
+    heading = f'{tick} {label} {tick}{suffix}:' if '`' in label else f'`{label}`{suffix}:'
     body = note.text.strip()
     if not note.context:
         return f'{heading}\n{body}'
     snippet = '\n'.join(note.context)
-    longest = max((len(match.group(0)) for match in _BACKTICK_RUN_RE.finditer(snippet)), default=0)
-    fence = '`' * max(3, longest + 1)
+    fence = '`' * max(3, _longest_backtick_run(snippet) + 1)
     return f'{heading}\n{fence}diff\n{snippet}\n{fence}\n{body}'
+
+
+def _longest_backtick_run(text: str) -> int:
+    return max((len(match.group(0)) for match in _BACKTICK_RUN_RE.finditer(text)), default=0)
 
 
 def editor_args(command: Sequence[str], path: Path, *, line: int | None = None) -> list[str] | None:
@@ -719,7 +725,12 @@ async def _repo_root(workspace: Path) -> Path:
 async def _diff_view(root: Path, target: str, *, right: str) -> tuple[list[ReviewedFile], int, frozenset[str]]:
     # Reports submodule commits even when `.gitmodules` ignores them.
     result = await git_diff.diff_against(
-        root, target, right=right, isolated=True, options=('--ignore-submodules=dirty',)
+        # `--submodule=short`: `diff.submodule=diff` would run a child `git diff` without `--no-ext-diff`.
+        root,
+        target,
+        right=right,
+        isolated=True,
+        options=('--ignore-submodules=dirty', '--submodule=short'),
     )
     return [_build_reviewed_file(entry) for entry in result.files], result.omitted, result.all_paths
 

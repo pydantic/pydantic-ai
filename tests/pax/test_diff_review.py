@@ -512,8 +512,16 @@ async def test_type_changes_and_ignored_submodule_commits_are_shown(repo: Path) 
     git(sub, 'commit', '-q', '--allow-empty', '-m', 'two')
     (repo / 'keep.py').unlink()
     (repo / 'keep.py').symlink_to('a.py')
+    # `diff.submodule=diff` would run a child `git diff` in the submodule, where an external diff helper applies.
+    marker = repo.parent / 'ext_diff_ran'
+    git(repo, 'config', 'diff.submodule', 'diff')
+    git(sub, 'config', 'diff.external', f'sh -c "touch {marker}"')
+    (sub / 'f.txt').write_text('x\n')
+    git(sub, 'add', 'f.txt')
+    git(sub, 'commit', '-q', '-m', 'three')
 
     bundle = await load_review_bundle(repo, conversation_id='types-1', persistent=True)
+    assert not marker.exists()
     by_path = {f.path: f for f in bundle.uncommitted.files}
     assert set(by_path) == {'keep.py', 'sub'}
     assert [(e.kind, e.raw) for e in by_path['keep.py'].lines if e.kind != 'hunk'] == [
@@ -965,6 +973,10 @@ Keep backwards compatibility.
 \\ No newline at end of file
 ````
 Use single quotes here.""")
+
+    # A file name with backticks and a line break stays one code span on one line.
+    forged = ReviewNote(anchor=NoteAnchor(path='a`.py\n`b.py`:', side='file'), text='x')
+    assert format_notes_for_prompt([forged]) == '`` a`.py\\n`b.py`: ``:\nx'
 
 
 def test_initial_scope_falls_back_to_uncommitted_when_all_is_empty() -> None:
