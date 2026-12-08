@@ -25,7 +25,7 @@ Everything in Pax is a plugin, the coding agent included, so you can add tools,
 commands and menus without forking anything, or swap any piece out. Sandboxes and
 workspaces are plugins too, so where the agent runs and where it works are yours to
 choose. To run an agent of your own instead, use `pax --agent my_module:agent`, which
-loads that agent on its own without Pax's plugins.
+loads that agent on its own without Pax's plugins, unless you name some with `-x`.
 
 ![Pax in a terminal running anthropic:claude-opus-5-5: the PAX banner, a question about how a forecast is fetched, the tool calls it made with counts, a three-step answer, and the status row with the model, its context meter at 12k of 1m tokens and the cost](https://raw.githubusercontent.com/pydantic/pydantic-ai/main/src/pydantic_ai_pax/docs/images/hero.png)
 
@@ -356,6 +356,12 @@ it, until the sandbox is deleted. Pax tells you which of the two you have when t
 If your origin is not on GitHub, pushing from the sandbox needs credentials the sandbox does not
 have. For what a sandboxed workspace can and cannot reach, and for
 running your own agent the same way, see [the workspace docs](https://pydantic.dev/docs/ai/core-concepts/workspace/#run-it-in-a-sandbox).
+
+On Linux, `/sandbox bubblewrap` is the lighter option: it keeps your conversations where they are and
+runs the agent's commands and file tools in a [bubblewrap](https://pydantic.dev/docs/ai/harness/bubblewrap-sandbox/) wrapper around the folder,
+where they can write only inside it. It needs the `bwrap` command, and is best effort, not a security
+boundary: commands still run as you, can read your files, and share your network. `/sandbox bubblewrap off`
+turns it off. In `/permissions auto`, the status row says `auto mode (no sandbox)` while neither is in place.
 
 ## Models and accounts
 

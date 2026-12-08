@@ -94,6 +94,7 @@ from pydantic_ai_pax.plugins import (
     TurnStart,
     bare_screen,
 )
+from pydantic_ai_pax.plugins.compatibility import agent_included
 from pydantic_ai_pax.plugins.loader import PluginError, SessionPlugins
 from pydantic_ai_pax.plugins.menus import SettingsMenu
 from pydantic_ai_pax.plugins.process_plugins import LiveRuntime, handling
@@ -125,6 +126,7 @@ from pydantic_ai_pax.runtime.session import (
     StockAgent,
     agent_capabilities,
     current_session_id,
+    runs_unwrapped,
     shell_line_workspace,
 )
 from pydantic_ai_pax.runtime.session_settings import SessionSettings
@@ -631,7 +633,11 @@ def create_shell(
     ) -> AskUserResponse | None:
         return await shell.ask_in_composer(request, approval=approval, preamble=preamble)
 
-    status = Status(fields=lambda: context.settings.footer_fields, permissions=lambda: context.settings.permissions)
+    status = Status(
+        fields=lambda: context.settings.footer_fields,
+        permissions=lambda: context.settings.permissions,
+        unwrapped=lambda: shell.runs_unwrapped(),
+    )
     _attach_trust(session, trust, process=process, status=status, commands=commands)
     status.restore_text_age(session.messages)
     loader = SessionPlugins[DepsT](
@@ -645,6 +651,7 @@ def create_shell(
         session_id=lambda: shell.session_id,
         status=status,
         enabled=load_plugins,
+        agent_includes=agent_included(agent_capabilities(agent) or ()),
         submit_prompt=lambda text: shell.submit_prompt(text),
         send_input=lambda text, images: shell.send_input(text, images=images),
         wake=None if headless else (lambda: shell.wake()),
@@ -999,7 +1006,10 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         return [QueuedInput(id=entry.id, text=entry.text) for entry in self._queued_prompts()]
 
     def edit_queued(self, input_id: str, text: str) -> None:
-        """Rewrite a waiting input in place, as Enter on a recalled queued prompt does; blank text is refused."""
+        """Rewrite a waiting input, as Enter on a recalled queued prompt does; blank text is refused.
+
+        It keeps its place, unless the rewrite changes whether it runs ahead (see `requeue_index`).
+        """
         text = expand_bare_command(text.strip())
         if not text:
             raise ValueError('Type a prompt or a /command.')
@@ -1007,7 +1017,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         if self.editor is not None:
             self.editor.rewrite(entry, text)  # which tells `host.live` through its `queue_changed`
         else:
-            entry.text = text
+            self._inbox.rewrite(entry, text, runs_ahead=self.commands.runs_ahead)
             self.live_session.changed()
 
     def remove_queued(self, input_id: str) -> None:
@@ -1143,8 +1153,13 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             task_renderers=self.loader.task_renderers,
         )
         self.status.subagent = self.tasks.focused
+
         # The footer counts what can run: a prompt the terminal edits stays in the queue plugins see, not in the count.
-        self.status.queued = lambda: len(self.editor.runnable_prompts()) if self.editor is not None else self.queued
+        def runnable() -> list[QueuedPrompt]:
+            return self.editor.runnable_prompts() if self.editor is not None else self._queued_prompts()
+
+        self.status.queued = lambda: len(runnable())
+        self.status.queued_at = lambda: next((entry.queued_at for entry in runnable()), None)
         self.status.updates = self.updates.segment
         self.status.live = self._live_segment
         self.forks = Forks(
@@ -1393,7 +1408,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         if self.editor is not None:
             self.editor.submit(text)
         else:
-            self._inbox.put(QueuedPrompt(text))
+            self._inbox.put(QueuedPrompt(text), runs_ahead=self.commands.runs_ahead)
         self.live_session.changed()
 
     @property
@@ -1790,10 +1805,22 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             return await self._command(text)
         return await self._prompt(text)
 
+    def _workspace_capabilities(self) -> list[AgentCapability[DepsT]]:
+        """The capabilities a run's workspace is chosen from: the agent's own, then the next run's."""
+        return [*(agent_capabilities(self.session.agent) or ()), *self.run_plugins()]
+
+    def runs_unwrapped(self) -> bool:
+        """Whether the conversation's next run works straight in this machine's folder, with no sandbox around it.
+
+        Read on every footer paint, so it skips `run_plugins`: what it adds besides the supplied capabilities,
+        such as speculation's code mode, supplies no workspace.
+        """
+        supplied = (*(agent_capabilities(self.session.agent) or ()), *self.plugins, *self.loader.run_capabilities())
+        return runs_unwrapped(supplied, self.session.messages)
+
     async def _shell_line(self, command: str) -> str | None:
         """Run a `!` line where the conversation's runs work, its sandbox or this machine; return what to save."""
-        # The capabilities a run's workspace is chosen from: the agent's own, then the next run's.
-        configured = [*(agent_capabilities(self.session.agent) or ()), *self.run_plugins()]
+        configured = self._workspace_capabilities()
         try:
             place = shell_line_workspace(configured, self.session.messages)
         except Exception as exc:  # noqa: BLE001 -- a sandbox that cannot be opened, as when deleted, must not end the shell.

@@ -887,7 +887,7 @@ and `/plugins configure linear` (or `c` in `/plugins`) opens it again later:
    Server instructions      Include
    Save & close
 
- / search - Space cycle - Enter edit - R reset - Esc close
+ / search - Space cycle - Enter edit - R reset - Esc close (changes are saved)
 ```
 
 | Row | Choices | Default |
@@ -1300,7 +1300,7 @@ settings using the former import paths are redirected to the new modules.
 | `detect_loops` | `pydantic_ai_pax.builtin_plugins.detect_loops` | `{}` | nudges the model to change its approach when it repeats the same tool calls or responses; see [Loop detection](docs/reference.md#loop-detection) |
 | `planning` (off until enabled) | `pydantic_ai_pax.builtin_plugins.planning` | `{}` | harness `Planning`: a todo plan the model keeps per saved conversation, in `plan.db` beside `sessions.db`, drawn under each plan tool call that changes it; see [Planning](docs/reference.md#planning-a-todo-plan-per-conversation) |
 | `hooks` | `pydantic_ai_pax.builtin_plugins.hooks` | `{}` | runs your commands before and after tool calls and turns; see [lifecycle hooks](#lifecycle-hooks-commands-from-settings) |
-| `sandbox` | `pydantic_ai_pax.builtin_plugins.sandbox` | `{}` | `/sandbox`: runs a new conversation in a sandbox, a VM on this machine (`local smol` or `local boxlite`) or a cloud one, signed in to GitHub as your `gh` login; `/computer-use` lets the model use its desktop; see [Sandboxes](docs/reference.md#sandboxes-sandbox) and [Computer use](docs/reference.md#computer-use-computer-use) |
+| `sandbox` | `pydantic_ai_pax.builtin_plugins.sandbox` | `{}` | `/sandbox`: runs a new conversation in a sandbox, a VM on this machine (`local smol` or `local boxlite`) or a cloud one, signed in to GitHub as your `gh` login; `/computer-use` lets the model use its desktop; `/sandbox bubblewrap on\|off` saves `bubblewrap`, wrapping this folder's commands on Linux; see [Sandboxes](docs/reference.md#sandboxes-sandbox), [Bubblewrap](docs/reference.md#bubblewrap-sandbox-bubblewrap) and [Computer use](docs/reference.md#computer-use-computer-use) |
 | `slack` (off until enabled) | `pydantic_ai_pax.builtin_plugins.slack` | `{}` | Slack's hosted tools as you, read-only by default; see [below](#slack-your-slack-workspace-as-you) |
 
 [`day_ai`](#day_ai-day-ai-crm-tools) and [`grain`](#grain-meetings-with-a-saved-sign-in)
@@ -1525,7 +1525,10 @@ Saved settings that need features absent from this build use defaults; see
 
 `repo_context` wraps harness `RepoContext` with the launch directory as the
 workspace and its default filenames: one instruction file per directory,
-`AGENTS.md` first and `CLAUDE.md` as the fallback. Its settings:
+`AGENTS.md` first and `CLAUDE.md` as the fallback. In a trusted folder, where it loads the
+working directory's file, it also tells the model the files are already in its context (and, with
+`nested_traversal` on and `nested_inject` set to `contents`, that a subdirectory's are added when it
+works there), as `Coder` does for the `RepoContext` it bundles. Its settings:
 
 | Key | Default | Does |
 |---|---|---|
@@ -1572,6 +1575,18 @@ disable `coder` first. Turning `coder` off loads any of them you had enabled.
 `coder` only clears old tool results, so `compaction` runs beside it. Were `coder`
 to bind its own history compaction, `compaction` would be greyed out the same way,
 so two compaction chains never run together.
+
+The same applies when you bring your own agent (via `pax --agent ... -x` or a
+launcher calling `chat(agent, load_plugins=True)`): if the agent's own
+capabilities bind a harness history compaction strategy (`FallbackCompaction`,
+`SummarizingCompaction`, `SlidingWindowCompaction`, `TieredCompaction`,
+`RelevanceCompaction`, or `ResetCompaction`, directly or inside a wrapper or
+combined capability), Pax skips the `compaction` plugin at startup with a notice
+(printed once per process to the terminal, or to stderr with `-p`). `/plugins`
+shows `compaction` greyed out with `in the agent`, `/plugins list` says
+`included in the agent`, and `/plugins enable compaction` is refused.
+`ClearToolResults`, `ProcessHistory`, and `NativeCompaction` do not count, so
+`compaction` still loads alongside them.
 
 `compaction` directly registers harness `FallbackCompaction` with
 `max_fraction=threshold`, or `max_tokens=threshold_tokens` when that is set; harness owns the
@@ -3138,7 +3153,7 @@ builds the handler, Tab completion, and usage error from a mapping of subcommand
 names to zero-argument sync or async callables. Pass `default='status'` to run
 that subcommand on a bare `/NAME`, a callable to run it on bare `/NAME` (such as
 `self.configure`), or `None` to show the usage line. Other `Command` options such
-as `during_turn`, `args_during_turn`, `available`, `live`, `overridable`, and
+as `during_turn`, `args_during_turn`, `ahead`, `available`, `live`, `overridable`, and
 `menu` pass through as keyword arguments. Call `await command.run(args)` to invoke
 any `Command`'s handler uniformly whether it returns `str` or `Awaitable[str]`.
 

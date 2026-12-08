@@ -57,7 +57,7 @@ everything it does, in detail. For an overview with screenshots, start with the
 | `/tasks` | Inspect and control delegated tasks |
 | `/timers [cancel <id\|all>]` | List or cancel scheduled wake-up timers for the current conversation (cancelled automatically on `/clear`, `/new`, `/resume`, or conversation delete) |
 | `/commit [MESSAGE]` | Commit every change in the session's directory; the model drafts the message when none is given |
-| `/sandbox [local smol\|local boxlite\|e2b\|boxd\|daytona\|opensandbox\|modal\|render\|sprites\|kubernetes\|delete]` | Start a new conversation in a sandbox: `local smol` (SmolVM) and `local boxlite` (BoxLite) run a VM on this machine, the others are cloud sandboxes; `/sandbox local` asks which engine, and no argument says where this one runs. See [Sandboxes](#sandboxes-sandbox) |
+| `/sandbox [local smol\|local boxlite\|e2b\|boxd\|daytona\|opensandbox\|modal\|render\|sprites\|kubernetes\|bubblewrap [on\|off]\|delete]` | Start a new conversation in a sandbox: `local smol` (SmolVM) and `local boxlite` (BoxLite) run a VM on this machine, the others are cloud sandboxes; `/sandbox local` asks which engine, and no argument says where this one runs. See [Sandboxes](#sandboxes-sandbox). `bubblewrap` instead wraps every conversation's commands in bubblewrap on Linux, in place; see [Bubblewrap](#bubblewrap-sandbox-bubblewrap) |
 | `/computer-use [on\|off]` | Let the model see and control the sandbox's desktop. See [Computer use](#computer-use-computer-use) |
 | `/push [confirm]` | `git push -u origin BRANCH`; `confirm` is needed on the default branch |
 | `/pr [confirm\|TITLE]` | Show a pull request the model drafts; `confirm`, or a `TITLE` of your own, pushes the branch and opens it with `gh` |
@@ -79,7 +79,7 @@ Plugins add their own commands, such as `/notion login` or `/google_workspace`. 
 | `--output-format text\|json` | With a prompt, how the answer is printed; see [Headless mode](#headless-mode) |
 | `-a`, `--agent MODULE:ATTR\|FILE` | Chat with your own Pydantic AI agent or an agent spec file such as `agent.yml`; see [Your own agent](#your-own-agent) |
 | `--minimal` | Load only the `coder`, `ask_user`, and `persistence` plugins for this launch; see [Startup](#startup) |
-| `-x`, `--plugin NAME` | Load this plugin for this launch only, even if disabled, without saving it; repeatable; see [Plugins for one launch](#plugins-for-one-launch) |
+| `-x`, `--plugin NAME` | Load this plugin for this launch only, even if disabled, without saving it; repeatable; with `--agent`, only these plugins load; see [Plugins for one launch](#plugins-for-one-launch) |
 | `--resume [SESSION-ID]` | Restore a saved session; no ID opens the browser |
 | `-c`, `--continue` | Restore the most recent saved session in this directory; see [Saved sessions](#saved-sessions-and-resume) |
 | `--resume-claude [SESSION-ID]`, `--resume-codex [SESSION-ID]` | Import and restore a Claude Code or Codex session |
@@ -1539,10 +1539,14 @@ with the editor. By default, Enter submits a message to an in-memory queue.
 Pending text appears above the editor as `Follow-up:` previews, with queued
 slash commands labeled `Command:`; in next-checkpoint mode they read
 `Follow-up (after turn):` and `Command (after turn):`. Previews are shown in
-execution order and disappear as each submission starts. Long or multiline messages
+execution order and disappear as each submission starts. A queued `/compact` or
+`/auto-compact` goes ahead of the prompts queued since the last command, so they
+run on the compacted context, but stays behind earlier commands. An edit that turns a
+queued entry into one of these, or one of these into something else, moves it only among the
+prompts between the same two commands. Long or multiline messages
 have a single-line preview; large queues show a `+N more queued` summary to leave
 room for the editor. The original message text is unchanged. The footer also shows
-the number waiting when the `queued` footer field is visible, excluding the entry held for editing. Press F4 for visible
+the number waiting when the `queued` footer field is visible, excluding the entry held for editing, and, once the oldest has waited a minute, how long (`queued: 3, oldest waiting 21m`). Press F4 for visible
 **Edit**, **Remove**, **Steer**, and **Delivery** controls.
 Up/Down chooses an entry; `e` edits, `d` removes, `s` steers, and Esc closes without
 interrupting. Any other key closes the panel and acts as it would without it, so typing keeps its letters. Edit shows **Editing - won't send while you edit it**.
@@ -1930,6 +1934,10 @@ does not sit under its own header ends with the command or call it belongs to. A
 for the terminal is clipped at its end; a log path after it wraps instead, so it stays whole. Other shell
 output and grep results stay out of the terminal; the model still receives full tool results.
 Long summaries are clipped to the terminal width.
+Calls the provider runs itself, such as web search or an MCP server the model connects to, show like other calls,
+named with the provider: `web_search (anthropic)`, or `server/tool (provider)` with the tool's own arguments for MCP.
+Their result row is muted: the number of results and their domains for a search, or the MCP tool's text. The web UI and
+the `/tasks` transcript show them too.
 Use `/set display.tool_output true` to show shell and grep details, or
 `/set display.tool_output false` to hide those details without hiding file diffs. With `display.tool_output` on,
 `display.shell_lines` and `display.grep_lines` limit previews to 20 lines by
@@ -2133,17 +2141,17 @@ Every field is independently selectable and reorderable:
 
 | Field | Shows |
 |---|---|
-| `model` | Selected model, including the focused subagent's name and short task ID when its figures are shown |
+| `model` | Selected model, or the focused subagent's model when its figures are shown |
 | `workspace` | Working directory, abbreviated to its tail, with its `trusted` / `untrusted` state when folder trust applies; hidden when empty |
-| `permissions` | The `/permissions` mode: `full access` (in the warning colour), `auto mode`, or `read-only` |
+| `permissions` | The `/permissions` mode: `full access` (in the warning colour), `auto mode`, or `read-only`; `auto mode (no sandbox)` while the agent's commands run straight on this machine, with neither a [`/sandbox`](#sandboxes-sandbox) nor [bubblewrap](#bubblewrap-sandbox-bubblewrap) around them |
 | `context` | Used and maximum context tokens, with `?` for unknown figures |
 | `output` | Streamed output estimate, then reported output tokens |
 | `cost` | Retained-history cost; hidden until priced usage exists |
-| `activity` | Current activity, including the tool name while one runs |
+| `activity` | Current activity, including the tool name while one runs and the subagent it belongs to |
 | `plugins` | All plugin status fragments as one group, in registration order; hidden when empty |
 | `updates` | Available-update notice; hidden when none is available |
 | `live` | Live-session indicator; hidden with only one live session |
-| `queued` | Queued-input count; hidden when zero |
+| `queued` | Queued-input count and, after a minute, the oldest's wait; hidden when zero |
 | `assistant_age` | Time since the main assistant last emitted nonempty text; hidden until text exists, and off by default |
 
 Reordering preserves each field's colours and conditional visibility. Plugin
@@ -2208,15 +2216,16 @@ After `/compact`, the footer keeps the previous figure until the next turn;
 `/cost` and `/usage` read the retained history immediately.
 
 While the main run waits on a subagent, the footer shows that subagent's own
-figures instead: its name and short task ID, the model it is using, its context
-over that model's window, its streamed output estimate, and its activity, such
-as `Explore [abcd1234]: claude-sonnet-4-5 | context: 8k/200k tokens | ~1,204
-streamed tokens | running: grep`. The newest such subagent wins, so a nested
-child takes the row from its parent. When it settles, the row returns to the
-next one still running, then to the main conversation, with its figures as they
-were. Background tasks, and children below one, stay in the task panel and
-leave the footer to the main run. A subagent's figures show `?` until its model
-reports them.
+figures instead: the model it is using, its context over that model's window,
+its streamed output estimate, and its activity followed by its name and short
+task ID, such as `claude-sonnet-4-5 | context: 8k/200k tokens | ~1,204 streamed
+tokens | running: grep (Explore [abcd1234])`. An activity with no name is the
+main run's own, and the web UI's activity names a subagent the same way. The
+newest such subagent wins, so a nested child takes the row from its parent.
+When it settles, the row returns to the next one still running, then to the
+main conversation, with its figures as they were. Background tasks, and
+children below one, stay in the task panel and leave the footer to the main
+run. A subagent's figures show `?` until its model reports them.
 
 The shell owns a pinned editor below a Termflow live transcript panel. It uses
 Termflow's cell buffer and changed-cell painter, not a second terminal canvas or
@@ -2601,6 +2610,10 @@ the run finishes. A session with the terminal picker or the web UI's approval ca
 sub-agent, or a delegation to `self` from an agent you supply (`pax --agent`), which gets `/permissions`
 per run rather than bound to the agent. The model is told to do the work itself instead. Outside `full` the model also gets no
 [`computer`](#computer-use-computer-use) tool.
+
+The commands `auto` runs without asking reach the whole machine unless something wraps them, so the status row
+says `auto mode (no sandbox)` until a [`/sandbox`](#sandboxes-sandbox) conversation or, on Linux,
+[`/sandbox bubblewrap`](#bubblewrap-sandbox-bubblewrap) does.
 
 ### Plan mode
 
@@ -3758,6 +3771,37 @@ needs a restart. The table says how long it lasts: one kept for this Pax session
 closes the sandbox, as an idle session does, or in a `/fork`, so the agent asks again. The agent asks only in the terminal,
 not in the web UI.
 
+### Bubblewrap: `/sandbox bubblewrap`
+
+On Linux, `/sandbox bubblewrap` (or `/sandbox bubblewrap on`) runs the agent's commands and file tools in a
+[bubblewrap](../../../docs/harness/bubblewrap-sandbox.md) wrapper around the folder each conversation works in,
+from the next turn. Unlike `/sandbox PROVIDER`, it starts nothing new and copies nothing: every conversation on
+this machine keeps its history and its folder, and only how its commands run changes. `/sandbox bubblewrap off`
+turns it off, and `/sandbox` says whether it is on. The status row shows `bubblewrap` while it is.
+
+It is best effort, not a security boundary. It keeps a trusted agent from accidentally changing files outside
+its folder:
+
+- Commands and file tools can write only inside the folder. They see the rest of the machine read-only, and
+  each command gets its own empty `/tmp` and `/run`.
+- They share this machine's network. `/permissions auto` asks before commands that match known network-command
+  patterns; it does not block network access from other commands. They can also connect to host Unix sockets
+  outside `/tmp` and `/run`, so a host service listening on one can still write on their behalf.
+- They still run as you: they can read every file you can, such as SSH keys and cloud credentials, and see
+  and signal your other processes.
+- Files a command writes in the folder, such as Git hooks or a `Makefile`, run unwrapped when you run them later.
+- `!` lines are yours, and run without it.
+
+Don't start Pax in your home directory, or a folder containing it, with bubblewrap on: files there, such as
+shell startup files, run later outside the wrapper. The
+[harness docs](../../../docs/harness/bubblewrap-sandbox.md#what-it-doesnt-stop) list what it doesn't stop.
+
+It needs the `bwrap` command (the `bubblewrap` package) and user namespaces, which some containers turn off.
+`/sandbox bubblewrap` refuses on other systems and without `bwrap`. If `bwrap` goes missing later, or cannot
+start, each command fails and says why, rather than running unwrapped; on a system other than Linux, the turn
+fails. The setting is the `sandbox` plugin's `bubblewrap`, saved for every session on this machine; a Pax
+build that predates it ignores it.
+
 ### Computer use: `/computer-use`
 
 `/computer-use` gives the model a `computer` tool that sees and controls the sandbox's desktop.
@@ -3997,8 +4041,8 @@ the plugin saved its settings meanwhile. If it fails to load, `/plugins` and the
 web UI show it as `failed` with the error, and `/plugins list` reads `disabled,
 failed for this launch: ERROR`. `/plugins disable NAME` or
 `/plugins remove NAME` turns it off for the rest of the launch, also through
-`/reload` and `/update`, and is saved as usual. `-x` can't be combined with
-`--agent`, which loads no plugins.
+`/reload` and `/update`, and is saved as usual. With `--agent`, `-x` names the
+only plugins that load; see [Your own agent](#your-own-agent).
 
 ### Built-in plugins at a glance
 
@@ -4392,21 +4436,22 @@ instructions: Review code changes for bugs and unclear names.
 
 Pax names the file in the error when it is missing or not a valid spec.
 
-For that session
-only, no plugins load: no built-ins (including the stock coder tools), no saved or
-drop-in user plugins, and no project plugins, and `/plugins` reports that they are
-off. Nothing saved changes, so plain `pax` loads plugins as before. The agent
-keeps its own model unless `-m` or `PAX_MODEL` selects another, and code mode
-starts off, whatever is saved; `/set run.code_mode true` turns it on. `-p`, `--resume`,
-`--web`, and `--worktree` still apply; `config` and `plugins` subcommands reject `--agent`.
-With `--web`, every session of the [web UI](#several-sessions-in-the-web-ui-alpha) runs the agent,
-including the ones the sidebar opens, and the model picker switches its model as `/model`
-does. The `web` plugin is the one plugin that loads, with its saved settings. It adds no
-tool or instructions of its own, so the model sees only the tools the agent defines. It
+For that session only, no plugins load unless `-x` names some: no built-ins
+(including the stock coder tools), no saved or drop-in user plugins, and no
+project plugins, and `/plugins` reports that they are off. Nothing saved
+changes, so plain `pax` loads plugins as before. The agent keeps its own model
+unless `-m` or `PAX_MODEL` selects another, and code mode starts off, whatever
+is saved; `/set run.code_mode true` turns it on. `-p`, `--resume`, `--web`, and
+`--worktree` still apply; `config` and `plugins` subcommands reject `--agent`.
+With `--web`, every session of the [web UI](#several-sessions-in-the-web-ui-alpha)
+runs the agent, including the ones the sidebar opens, and the model picker
+switches its model as `/model` does. The `web` plugin is the one plugin that
+loads unless `-x` names others, with its saved settings. It adds no tool or
+instructions of its own, so the model sees only the tools the agent defines. It
 asks in the browser about each call that needs approval, such as a call to a
-`requires_approval=True` tool: **Approve** runs it, and **Deny** or a typed reason tells
-the model it was denied. With `web`'s `ask_user` setting off, such calls are denied
-without asking.
+`requires_approval=True` tool: **Approve** runs it, and **Deny** or a typed
+reason tells the model it was denied. With `web`'s `ask_user` setting off, such
+calls are denied without asking.
 
 If your agent pairs [`LocalWorkspace`](https://pydantic.dev/docs/ai/core-concepts/workspace/)
 with [`Coder`](https://pydantic.dev/docs/ai/harness/coder/) (for example,
@@ -4414,7 +4459,8 @@ with [`Coder`](https://pydantic.dev/docs/ai/harness/coder/) (for example,
 its `shell` tool to `root`: `Coder`'s file tools stay inside `root` (unless you pass
 `unrestricted_filesystem=True`), while its `shell` tool runs unrestricted commands on
 your machine as you and can reach paths outside `root`. Pax does not add a sandbox around
-supplied agents. When you need confinement, give the agent a
+supplied agents. `-x sandbox` enables `/sandbox PROVIDER` and lets you resume a sandboxed
+conversation; it does not isolate a fresh run. When you need confinement, give the agent a
 [sandbox workspace](https://pydantic.dev/docs/ai/core-concepts/workspace/#supported-workspaces)
 for isolation, add [`Permissions`](https://pydantic.dev/docs/ai/harness/permissions/)
 (on the agent or with [`/permissions`](#permissions)) to require approval or rules for
@@ -4422,8 +4468,19 @@ for isolation, add [`Permissions`](https://pydantic.dev/docs/ai/harness/permissi
 without [`Shell`](https://pydantic.dev/docs/ai/harness/shell/) to limit the agent to file
 tools scoped to `root`.
 
-To pass deps or plugins, write a launcher that calls `chat` (see
-`customization.md`).
+To give the agent some of Pax's plugins, name them with `-x`, as in
+`pax --agent my_agents:reviewer -x sandbox -x observability`, in the terminal, with `-p`,
+or with `--web` (which also loads `web`). Then only those plugins load, whether enabled or
+not: nothing else does, and the stock `coder` and `ask_user` plugins load only if you name
+them. Plugin names work as for [`-x`](#plugins-for-one-launch): an unknown one fails before
+the first prompt, and naming a plugin the project declares fails until `/plugins enable NAME`
+approves it. `/plugins enable` and `/plugins add` can load more plugins for the rest of the
+launch, and `/reload` and `/update` keep the launch's restriction. Pax does not check the
+plugins' tools against the agent's own, so a plugin that adds a tool the agent already has
+fails with the usual duplicate tool name error. If the agent already configures history
+compaction, Pax skips the `compaction` plugin with a notice instead of running a second
+compaction chain. To pass deps or plugins from code instead, write a launcher that calls
+`chat` (see `customization.md`).
 
 ### Headless mode
 
