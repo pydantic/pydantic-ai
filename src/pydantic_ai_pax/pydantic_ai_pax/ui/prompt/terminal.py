@@ -43,6 +43,11 @@ class _Nowhere(io.StringIO):
 NOWHERE = _Nowhere()
 
 
+def is_hidden(console: Console) -> bool:
+    """Whether `console` belongs to a session the terminal does not show."""
+    return console.file is NOWHERE
+
+
 class Terminal(Generic[DepsT, OutputT]):
     """The terminal Pax runs in, showing one live session of its process at a time.
 

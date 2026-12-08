@@ -64,11 +64,16 @@ class Screen:
 
     @asynccontextmanager
     async def releasing(self) -> AsyncGenerator[None]:
-        """Stop an active picker and hold the screen until focus moves; non-picker `full()` owners are untouched."""
-        if self._picker is None:
+        """Stop an active picker and wait for any active `full()` owner to release the screen before focus moves.
+
+        Non-picker `full()` owners (such as a key dialog) are never cancelled; focus waits until they finish.
+        Inside `overlay()`, the caller already owns the screen, so this passes straight through.
+        """
+        if self._overlay is not None and _OVERLAY.get() is self._overlay:
             yield
             return
-        self._picker.cancel()
+        if self._picker is not None:
+            self._picker.cancel()
         async with self._owner:
             yield
 

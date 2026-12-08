@@ -738,8 +738,8 @@ async def test_resuming_another_session_stops_a_background_forks_open_picker(
         assert await desk.run(body) == 'exit'
 
 
-async def test_resuming_another_session_does_not_cancel_a_non_picker_full_screen_owner(tmp_path: Path) -> None:
-    """`Terminal.show` only cancels an open picker, leaving other `host.full_screen()` owners untouched."""
+async def test_resuming_another_session_waits_for_a_non_picker_full_screen_owner(tmp_path: Path) -> None:
+    """`Terminal.show` leaves non-picker `host.full_screen()` owners running and defers focus until they finish."""
     desk = Desk(tmp_path, settings=Settings(model=None, question_placement='picker'))
     home, terminal = desk.home, desk.terminal
     entered, finish = anyio.Event(), anyio.Event()
@@ -760,10 +760,11 @@ async def test_resuming_another_session_does_not_cancel_a_non_picker_full_screen
         async with anyio.create_task_group() as group:
             group.start_soon(plugin_menu)
             await entered.wait()
-            await terminal.show(other)
-            assert result == [], 'the non-picker full_screen() owner was not cancelled'
+            group.start_soon(terminal.show, other)
+            await anyio.wait_all_tasks_blocked()
+            assert terminal.shown is home and result == [], 'focus waits without cancelling the dialog'
             finish.set()
-        assert result == ['chosen']
+        assert result == ['chosen'] and terminal.shown is other
         b.send_input('/exit')
 
     assert await desk.run(body) == 'exit'

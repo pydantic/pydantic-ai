@@ -36,7 +36,7 @@ from pydantic_ai_pax.ui.menus.menu_worker import run_worker
 from pydantic_ai_pax.ui.menus.question_menu import QuestionMenu
 from pydantic_ai_pax.ui.prompt.question_input import QuestionKey, question_input
 from pydantic_ai_pax.ui.prompt.screen import picker_scope
-from pydantic_ai_pax.ui.prompt.terminal import NOWHERE
+from pydantic_ai_pax.ui.prompt.terminal import is_hidden
 from pydantic_ai_pax.ui.rendering import theme
 from pydantic_ai_pax.ui.rendering.rendering import prompt_line
 from pydantic_ai_pax.ui.rendering.tool_output import terminal_text, tool_header
@@ -100,7 +100,7 @@ class TerminalAnswerer:
                 response = await self._composer(request, approval=approval, preamble=held)
                 if response is not None:
                     return response
-                if self._resolve_console().file is NOWHERE:
+                if is_hidden(self._resolve_console()):
                     # Line-mode and headless sessions never open a picker (`is_terminal` is False); park so a racing browser can answer.
                     await anyio.sleep_forever()
             if (response := await self._ask(request, held=held)) is not None:
@@ -109,7 +109,7 @@ class TerminalAnswerer:
     async def _ask(self, request: AskUserRequest, *, held: Text | None = None) -> AskUserResponse | None:
         async with self._terminal, self._full_screen():
             console = self._resolve_console()
-            if self._runner is None and self._composer is not None and console.file is NOWHERE:
+            if self._runner is None and self._composer is not None and is_hidden(console):
                 return None
             with picker_scope():
                 child_id = DelegationTasks.child_id()
