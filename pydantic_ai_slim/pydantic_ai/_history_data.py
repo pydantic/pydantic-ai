@@ -4,7 +4,8 @@ from __future__ import annotations as _annotations
 
 import re
 from collections.abc import Callable, Mapping, Sequence
-from typing import Literal
+from dataclasses import dataclass, field
+from typing import Literal, get_args
 
 from ._capability_parts import effective_authority
 from ._framing import DataTag, RegisteredTag, neutralize_tags, refuse_framework_tag, wrap as _wrap
@@ -45,8 +46,26 @@ HISTORY_AS_DATA_NOTE = (
 )
 """What to tell a model that reads a conversation rendered by [`render_history_as_data`][pydantic_ai.framing.render_history_as_data], in its instructions."""
 
-PartDescriber = Callable[[ModelRequestPart | ModelResponsePart], tuple[str, Authority, Mapping[str, str | None]] | None]
-"""A relabeling of a part: its `(role, authority, attributes)`, or `None` to keep the default."""
+PartRole = Literal['user', 'assistant', 'tool_call', 'tool_return', 'retry', 'summary', 'data']
+"""The roles a part can be given, which `HISTORY_AS_DATA_NOTE` explains. Not `'system'`: nothing can relabel a part into the application's voice."""
+
+
+@dataclass(frozen=True, kw_only=True)
+class PartLabel:
+    """How a [`PartDescriber`][pydantic_ai.framing.PartDescriber] relabels a part in the rendered history."""
+
+    role: PartRole
+    """The element's `role`."""
+
+    authority: Authority = 'none'
+    """The `authority` it reaches the reader with: only ever lowered to the lower of this and the part's own."""
+
+    attributes: Mapping[str, str | None] = field(default_factory=dict[str, str | None])
+    """Attributes added to the element's, such as an `origin`. `role`, `step` and `authority` are the helper's."""
+
+
+PartDescriber = Callable[[ModelRequestPart | ModelResponsePart], PartLabel | None]
+"""A relabeling of a part, or `None` to keep its default."""
 
 _MARKUP_OPENER = re.compile(r'<(?=\s*\\+/|!--|!\[CDATA\[|\?)')
 """The `<` of markup a reader could take as hiding or ending what follows: a comment, a CDATA section or a processing
@@ -94,12 +113,12 @@ def render_history_as_data(
         include: Called with each part the reader would otherwise be shown; return `False` to leave it out.
         part_max_chars: The most characters of the text of each tool return, retry and data part to include, cut after
             escaping with a marker, or `None` for all of it. What the user and the model said is never cut by it.
-        describe: Called with each part the reader is shown, to relabel it: return `(role, authority, attributes)`, or
-            `None` to keep the default. The `attributes` are added to the element's. A harness uses it to say that a
+        describe: Called with each part the reader is shown, to relabel it: return a
+            [`PartLabel`][pydantic_ai.framing.PartLabel], or `None` to keep the default. A harness uses it to say that a
             user-channel part it added is its own data, at authority `'none'`. It can only lower: the `authority` is
-            clamped to the lower of the one returned and the part's own (`effective_authority`), and a `role` of
-            `'system'` or `'operator'` raises a `UserError` naming the part, since nothing can make a part look more
-            authoritative than it is.
+            clamped to the lower of the one returned and the part's own (`effective_authority`), and a `role` that
+            isn't one of the [`PartRole`][pydantic_ai.framing.PartRole]s, such as `'system'`, raises a `UserError`
+            naming the part, since nothing can make a part look more authoritative than it is.
     """
     refuse_framework_tag(tag)
     elements = _elements(
@@ -359,11 +378,12 @@ def _relabeled(
     _, text, attributes = described
     if describe is None or (label := describe(part)) is None:
         return described
-    new_role, new_authority, extra = label
-    if new_role in ('system', 'operator'):
+    new_role, new_authority, extra = label.role, label.authority, label.attributes
+    if new_role not in get_args(PartRole):
         raise UserError(
-            f"`describe` gave a {type(part).__name__} the role {new_role!r}, which speaks in the application's voice: "
-            'a part can be relabeled to a lower authority, never a higher one.'
+            f"`describe` gave a {type(part).__name__} the role {new_role!r}, which isn't one the reader is told about "
+            "(and `'system'` speaks in the application's voice): a part can be relabeled to a lower authority, never "
+            'a higher one.'
         )
     # Capped by what the default rendering says (a part that speaks for no one has none), never by more.
     own = attributes.get('authority') or 'none'

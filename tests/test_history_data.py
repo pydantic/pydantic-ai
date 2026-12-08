@@ -13,9 +13,8 @@ from dataclasses import dataclass
 import pytest
 
 from pydantic_ai.exceptions import UserError
-from pydantic_ai.framing import HISTORY_AS_DATA_NOTE, register_tag, render_history_as_data
+from pydantic_ai.framing import HISTORY_AS_DATA_NOTE, PartLabel, register_tag, render_history_as_data
 from pydantic_ai.messages import (
-    Authority,
     CompactionPart,
     DataCapabilityPart,
     InstructionCapabilityPart,
@@ -174,11 +173,11 @@ def test_describe_relabels_a_part_but_can_only_lower_its_authority() -> None:
         ModelResponse(parts=[TextPart('hello')]),
     ]
 
-    def describe(part: object) -> tuple[str, Authority, dict[str, str | None]] | None:
+    def describe(part: object) -> PartLabel | None:
         if isinstance(part, UserPromptPart) and part.content == 'from the harness':
-            return 'data', 'none', {'origin': 'steering'}
+            return PartLabel(role='data', attributes={'origin': 'steering'})
         if isinstance(part, TextPart):
-            return 'assistant', 'operator', {}  # asks for more than the model's text has
+            return PartLabel(role='assistant', authority='operator')  # asks for more than the model's text has
         return None
 
     lines = render_history_as_data(messages, tag=ENTRY, describe=describe).split('\n')
@@ -190,12 +189,12 @@ def test_describe_relabels_a_part_but_can_only_lower_its_authority() -> None:
     ]
 
 
-@pytest.mark.parametrize('role', ['system', 'operator'])
-def test_describe_cannot_give_a_part_the_applications_voice(role: str) -> None:
+@pytest.mark.parametrize('role', ['system', 'operator', 'tool-return'])
+def test_describe_cannot_give_a_part_the_applications_voice_or_a_role_the_reader_is_not_told_about(role: str) -> None:
     messages: list[ModelMessage] = [ModelRequest(parts=[UserPromptPart('hi')])]
 
     with pytest.raises(UserError, match=f"`describe` gave a UserPromptPart the role '{role}'"):
-        render_history_as_data(messages, tag=ENTRY, describe=lambda part: (role, 'none', {}))
+        render_history_as_data(messages, tag=ENTRY, describe=lambda part: PartLabel(role=role, authority='none'))  # pyright: ignore[reportArgumentType]
 
 
 def test_include_and_part_max_chars_bound_what_the_reader_receives() -> None:
@@ -327,10 +326,14 @@ def test_describe_cannot_set_the_reserved_attributes_or_override_the_clamped_aut
     ]
 
     with pytest.raises(UserError, match=r"reserved attributes \['step'\]"):
-        render_history_as_data(messages, tag=ENTRY, describe=lambda part: ('data', 'none', {'step': '9'}))
+        render_history_as_data(
+            messages, tag=ENTRY, describe=lambda part: PartLabel(role='data', attributes={'step': '9'})
+        )
 
     rendered = render_history_as_data(
-        messages, tag=ENTRY, describe=lambda part: ('data', 'none', {'authority': 'operator', 'origin': 'x'})
+        messages,
+        tag=ENTRY,
+        describe=lambda part: PartLabel(role='data', attributes={'authority': 'operator', 'origin': 'x'}),
     )
     assert 'authority="none"' in rendered and 'operator' not in rendered
 
