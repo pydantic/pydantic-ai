@@ -706,8 +706,9 @@ def test_openai_gpt_image_2_rejects_out_of_bounds_dimensions(
 ):
     """GPT Image 2.5 and 2.6 take the GPT Image 2 size limits.
 
-    The live Images API rejects `1000x1000`, `800x800`, `3856x1296`, `3840x1024` and `3840x2224` for
-    both 2.6 models with the same messages as for `gpt-image-2`.
+    OpenAI's image generation guide gives GPT Image 2.5 the GPT Image 2 limits. The live Images API
+    rejects `1000x1000`, `800x800`, `3856x1296`, `3840x1024` and `3840x2224` for both 2.6 models with
+    the same messages as for `gpt-image-2`.
     """
     with pytest.raises(UserError, match=error_message):
         openai_geometry.resolve_openai_dimensions(model_name, dimensions)
