@@ -44,6 +44,7 @@ from pydantic_ai.durable_exec._toolset import (
 )
 from pydantic_ai.durable_exec._workspace import DurableWorkspace
 from pydantic_ai.exceptions import UserError
+from pydantic_ai.external_events import external_event_scope
 from pydantic_ai.messages import AgentStreamEvent, ModelResponseRejectedEvent
 from pydantic_ai.models import Model
 from pydantic_ai.run import AgentRunResult
@@ -52,6 +53,7 @@ from pydantic_ai.toolsets import AbstractToolset, FunctionToolset, ToolsetTool
 from pydantic_ai.toolsets.function import FunctionToolsetTool
 
 from ._agent import DBOSParallelExecutionMode
+from ._external_events import DBOSExternalEventWaiter
 from ._function_toolset import (
     ToolInstanceDefaultsGateToolset,
     patch_child_workflow_usage,
@@ -526,7 +528,7 @@ class DBOSDurability(BaseDurabilityCapability[AgentDepsT]):
         *,
         handler: WrapRunHandler,
     ) -> AgentRunResult[Any]:
-        """Apply the configured parallel-execution mode to every run, inside a workflow or not."""
+        """Apply the configured parallel-execution mode to every run, and make external-event waits durable in workflows."""
         agent = self._agent
         if agent is None:  # pragma: no cover
             return await handler()
@@ -545,7 +547,10 @@ class DBOSDurability(BaseDurabilityCapability[AgentDepsT]):
         try:
             if self._child_workflow_toolsets and self.in_durable_context:
                 await patch_child_workflow_usage()
-            with agent.parallel_tool_call_execution_mode(mode):
+            with (
+                agent.parallel_tool_call_execution_mode(mode),
+                external_event_scope(DBOSExternalEventWaiter(self.name)) if self.in_durable_context else nullcontext(),
+            ):
                 return await super().wrap_run(ctx, handler=handler)
         finally:
             if reserve_events:

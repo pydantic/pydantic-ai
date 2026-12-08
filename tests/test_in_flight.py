@@ -982,6 +982,66 @@ async def test_a_failing_cancel_callback_at_a_durable_wait_fails_the_run_without
     assert handles['task'].state == 'cancelled'
 
 
+@dataclass
+class _RefusingWaiter(ExternalEventWaiter):
+    """Stands in for an engine that refuses the wait: it asks, then raises."""
+
+    on_ask: Callable[[], None]
+
+    async def wait(
+        self, name: str, *, ask: Callable[[str], Awaitable[JsonValue]], timeout: timedelta | None
+    ) -> JsonValue:
+        self.on_ask()
+        await ask('token')
+        raise UserError('waits are not supported here')
+
+
+@pytest.mark.skipif(not otel_sdk_installed(), reason='opentelemetry-sdk not installed')
+async def test_a_refused_durable_wait_raises_without_waiting_for_drain_work(emitted: _Emitted):
+    """The waiter's error ends the run once `'cancel'` work is cancelled, without waiting for `'drain'` work."""
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    handles: dict[str, InFlightWork[bool]] = {}
+    states_when_asked: dict[str, InFlightWorkState] = {}
+
+    agent = Agent(
+        _start_then_delete_then_report([]),
+        capabilities=[
+            HandleDeferredToolCalls(_approve_all, timeout=timedelta(minutes=1)),
+            Instrumentation(settings=InstrumentationSettings(tracer_provider=provider)),
+        ],
+    )
+
+    @agent.tool
+    async def start(ctx: RunContext) -> str:
+        handles['cancel'] = ctx.in_flight.start(
+            asyncio.Event().wait, kind='test', name='cancel', id='cancel', on_end='cancel'
+        )
+        handles['drain'] = ctx.in_flight.start(asyncio.Event().wait, kind='test', name='drain', id='drain')
+        return 'started'
+
+    @agent.tool_plain(requires_approval=True)
+    def delete() -> str:
+        return 'deleted'  # pragma: no cover
+
+    def on_ask() -> None:
+        states_when_asked.update({name: work.state for name, work in handles.items()})
+
+    with (
+        no_leaked_tasks(),
+        external_event_scope(_RefusingWaiter(on_ask)),
+        pytest.raises(UserError, match='waits are not supported here'),
+    ):
+        # The drain work never finishes, so only a regression that waits for it reaches the timeout.
+        await asyncio.wait_for(agent.run('go'), READINESS_WAIT_TIMEOUT)
+
+    assert states_when_asked == {'cancel': 'cancelled', 'drain': 'running'}
+    assert handles['drain'].state == 'cancelled'
+    assert 'draining' not in emitted.phases and 'drained' not in emitted.phases
+    assert not [span for span in exporter.get_finished_spans() if span.name == 'in_flight drain']
+
+
 async def test_work_that_reaches_a_durable_wait_doesnt_wait_for_itself():
     """Work that asks for approvals itself, here from tasks it starts, reaches the durable wait, which doesn't wait for it."""
     handles: dict[str, InFlightWork[list[DeferredToolResults | None]]] = {}
