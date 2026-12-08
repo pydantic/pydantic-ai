@@ -6,7 +6,7 @@ import os
 import stat
 import subprocess
 import sys
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterable, Iterator, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -424,7 +424,7 @@ async def test_filtered_file_recreated_during_snapshot_is_never_staged(
     raw_oid = git(repo, 'hash-object', '--no-filters', 'flip.enc').strip()
     real_placeholders = module._placeholders  # pyright: ignore[reportPrivateUsage]
 
-    def recreated(root: Path, paths: Any) -> dict[bytes, bytes]:
+    def recreated(root: Path, paths: Iterable[bytes]) -> dict[bytes, bytes]:
         content = (repo / 'flip.enc').read_bytes()
         (repo / 'flip.enc').unlink()
         result = real_placeholders(root, paths)

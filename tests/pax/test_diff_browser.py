@@ -4,12 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import os
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Sequence
 from dataclasses import replace
 from functools import partial
 from io import StringIO
 from pathlib import Path
-from typing import cast
 
 import pytest
 from rich.console import Console
@@ -1235,9 +1234,10 @@ async def test_open_diff_browser_and_session_runtime_integration(
     )
     try:
         await shell.loader.load_all()
-        command = shell.commands.get('diffs')
-        assert command is not None
-        diffs = cast(Callable[[list[str]], Awaitable[str]], command.handler)
+
+        async def diffs(args: list[str]) -> str:
+            return await shell.commands.execute_async(' '.join(['/diffs', *args]))
+
         assert shell.commands.runs_during_turn('/diffs')
         assert shell.commands.runs_during_turn('/diffs uncommitted')
         assert [c.text for c in shell.commands.get_completions(Document('/diffs '), CompleteEvent())] == [
