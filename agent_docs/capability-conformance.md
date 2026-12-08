@@ -89,7 +89,7 @@ The engine-side rules (what crosses a durable boundary, workspace routing, workf
   - `broken`: the engine runs the calls and gets them wrong. It carries the `issue` that tracks the bug, and the suite fails once the bug no longer reproduces.
   - `untested`: no suite runs the calls under the engine yet; it carries the `issue` that tracks adding one. `test_untested_cells_only_go_down` pins how many each engine has: a PR may lower the count, never raise it.
   - A cell is the only place a case's support is written down: `DURABLE_DBOS` and `DURABLE_TEMPORAL` exempt exactly the cases their engine's column marks `refused` or `broken`, and `test_every_durability_capability_is_an_engine` fails until a new engine's durability capability is in `ENGINE_CAPABILITIES`.
-- A case that can't run under an engine is exempt from that engine's contract, with the reason: an exemption, never a skip. As in every contract, a case whose optional dependency (`requires`) isn't installed is skipped: `BrowserUse`'s is installed only by its own CI job, which doesn't run these suites yet.
+- A case that can't run under an engine is exempt from that engine's contract, with the reason: an exemption, never a skip. As in every contract, a case whose optional dependency (`requires`) isn't installed is skipped: `BrowserUse`'s is installed only by its own CI job, which runs these suites for it.
 - Prefect and the Harness engines are next; until then, `test_prefect_wraps_every_toolset_temporal_does` checks Prefect accepts every case Temporal runs.
 
 ## Workspaces and sandboxes
