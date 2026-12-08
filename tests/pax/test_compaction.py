@@ -1343,8 +1343,8 @@ async def test_search_history_yields_to_coder_session_recall(tmp_path: Path) -> 
         assert searches(plugins.run_capabilities()) == coder_searches
         source = CompactionSource(by_id['compaction'].host)
         search_row = next(row for row in source.rows() if row.key == 'search_history')
-        assert "inactive while coder's session_recall is on" in search_row.description
-        assert "inactive while coder's session_recall is on" in source.apply(search_row, 'true')
+        assert 'inactive while coder provides conversation search' in search_row.description
+        assert 'inactive while coder provides conversation search' in source.apply(search_row, 'true')
         session.plugins = plugins.run_capabilities()
         await session.prompt('hi')
         assert 'search_conversation_history' in requests[-1][0]
@@ -1352,7 +1352,7 @@ async def test_search_history_yields_to_coder_session_recall(tmp_path: Path) -> 
         await plugins.disable('coder')
         assert searches(plugins.run_capabilities()) == compaction_searches
         search_row = next(row for row in source.rows() if row.key == 'search_history')
-        assert "inactive while coder's session_recall is on" not in search_row.description
+        assert 'inactive while' not in search_row.description
         assert source.apply(search_row, 'true') == 'Saved Search history.'
         session.plugins = plugins.run_capabilities()
         await session.prompt('hi again')

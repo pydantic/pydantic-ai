@@ -98,6 +98,36 @@ def binds(capability: AbstractCapability[DepsT], kind: Binds) -> bool:
     return False
 
 
+def _bound(
+    active: Sequence[tuple[str, AgentCapability[DepsT]]],
+    factory_of: Callable[[str], str | None],
+) -> list[tuple[str, str | None, AbstractCapability[DepsT]]]:
+    return [
+        (name, factory_of(name), capability)
+        for name, capability in active
+        if isinstance(capability, AbstractCapability)
+    ]
+
+
+def yielded_to(
+    factory: str,
+    active: Sequence[tuple[str, AgentCapability[DepsT]]],
+    factory_of: Callable[[str], str | None],
+) -> str | None:
+    """Name of another loaded plugin whose bound capability covers `YIELDS[factory]`, or `None`."""
+    kind = YIELDS.get(factory)
+    if kind is None:
+        return None
+    return next(
+        (
+            name
+            for name, other_factory, capability in _bound(active, factory_of)
+            if other_factory != factory and binds(capability, kind)
+        ),
+        None,
+    )
+
+
 def filter_yielded(
     active: Sequence[tuple[str, AgentCapability[DepsT]]],
     factory_of: Callable[[str], str | None],

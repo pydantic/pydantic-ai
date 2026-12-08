@@ -156,7 +156,8 @@ class CompactionSource(ModelFieldSource[CompactionSettings]):
                 allow_custom=not choices,
             )
 
-        recall_note = "Currently inactive while coder's session_recall is on." if self._coder_recall_active() else ''
+        owner = self._yielded_to()
+        recall_note = f'Currently inactive while {owner} provides conversation search.' if owner is not None else ''
         return (
             self._compact_at(),
             row('strategy', 'Strategy', ('summarization', 'truncation')),
@@ -168,18 +169,12 @@ class CompactionSource(ModelFieldSource[CompactionSettings]):
             row('search_history', 'Search history', ('true', 'false'), note=recall_note),
         )
 
-    def _coder_recall_active(self) -> bool:
-        """Whether `coder` is loaded with `session_recall` on, which already covers compacted history."""
+    def _yielded_to(self) -> str | None:
+        """Name of the loaded plugin currently superseding `search_history`, if any."""
         catalog = self.host.plugins
         if catalog is None:
-            return False
-        return any(
-            info.status == 'on'
-            and info.source == 'pydantic_ai_pax.builtin_plugins.coder'
-            and info.settings is not None
-            and getattr(info.settings, 'session_recall', False) is True
-            for info in catalog.listing()
-        )
+            return None
+        return next((info.yielded_to for info in catalog.listing() if info.name == self.host.name), None)
 
     def _compact_at(self) -> FieldRow:
         """`threshold` and `threshold_tokens` as one row: shares of the window to step through, or a token count."""
@@ -219,8 +214,8 @@ class CompactionSource(ModelFieldSource[CompactionSettings]):
         self.save(settings)
         if row.key == COMPACT_AT and (note := _beyond_window(settings, self.host.status.window)):
             return f'Saved {row.label}{note}.'
-        if row.key == 'search_history' and settings.search_history and self._coder_recall_active():
-            return f"Saved {row.label} (inactive while coder's session_recall is on)."
+        if row.key == 'search_history' and settings.search_history and (owner := self._yielded_to()) is not None:
+            return f'Saved {row.label} (inactive while {owner} provides conversation search).'
         return f'Saved {row.label}.'
 
     def reset(self, row: FieldRow) -> str:

@@ -72,6 +72,7 @@ from pydantic_ai_pax.plugins.compatibility import (
     binds,
     filter_yielded,
     included_by,
+    yielded_to,
 )
 from pydantic_ai_pax.plugins.describe import describe
 from pydantic_ai_pax.plugins.factories import build, scope, settings_capability
@@ -422,14 +423,16 @@ class SessionPlugins(Generic[DepsT]):
             self._guards[name] = PluginGuard[DepsT](built, plugin=name)
         return self._guards[name]
 
-    def _active_capabilities(self) -> list[tuple[str, AgentCapability[DepsT]]]:
-        active = [
+    def _raw_active_capabilities(self) -> list[tuple[str, AgentCapability[DepsT]]]:
+        return [
             (name, capability)
             for name, host in self._loaded.items()
             for capability in host.capabilities
             if not any(capability is suspended for suspended in self._suspended.get(name, ()))
         ]
-        return filter_yielded(active, self._factory)
+
+    def _active_capabilities(self) -> list[tuple[str, AgentCapability[DepsT]]]:
+        return filter_yielded(self._raw_active_capabilities(), self._factory)
 
     def _factory(self, name: str) -> str | None:
         entry = self._entries.get(name)
@@ -1051,7 +1054,11 @@ class SessionPlugins(Generic[DepsT]):
 
     def listing(self) -> list[PluginInfo]:
         """Every plugin as `/plugins` shows it, for `host.plugins`; see `PluginCatalog`."""
-        return [_info(entry) for entry in self.entries()]
+        active = self._raw_active_capabilities()
+        return [
+            _info(entry, yielded_to=yielded_to(entry.declaration.factory, active, self._factory))
+            for entry in self.entries()
+        ]
 
     async def save_settings(self, name: str, settings: BaseModel) -> None:
         """Save a loaded plugin's settings through its host, then load it again if they changed, as `configure` does."""
@@ -1275,7 +1282,7 @@ def _has_render_task(plugin: Plugin[BaseModel, DepsT]) -> bool:
     return type(plugin).render_task is not Plugin.render_task
 
 
-def _info(entry: PluginEntry[DepsT]) -> PluginInfo:
+def _info(entry: PluginEntry[DepsT], *, yielded_to: str | None = None) -> PluginInfo:
     """A `/plugins` row for `host.plugins`, with the settings model and saved settings of a loaded plugin."""
     loaded = entry.loaded
     model = loaded.plugin.settings_type if loaded is not None else NoSettings
@@ -1287,6 +1294,7 @@ def _info(entry: PluginEntry[DepsT]) -> PluginInfo:
         source=entry.declaration.factory if entry.path is None else str(entry.path),
         status=entry.status,
         included_in=entry.included_in,
+        yielded_to=yielded_to,
         error=entry.error,
         notice=entry.ignored,
         provides=loaded.summary() if loaded is not None else '',

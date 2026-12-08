@@ -361,6 +361,8 @@ class PluginInfo:
     status: PluginStatus
     included_in: str | None = None
     """The loaded plugin that includes this one, when `status` is `included`."""
+    yielded_to: str | None = None
+    """Another loaded plugin whose bound capability currently supersedes a yielded capability of this one."""
     error: str | None = None
     """Why it failed to load, when `status` is `failed`."""
     notice: str | None = None
