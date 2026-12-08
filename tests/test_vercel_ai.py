@@ -4251,7 +4251,7 @@ async def test_run_stream_closes_call_skipped_after_final_result_with_input_erro
                 'toolCallId': 'skipped_call',
                 'toolName': 'my_tool',
                 'input': {'query': 'hi'},
-                'providerMetadata': {'pydantic_ai': {'outcome': 'success'}},
+                'providerMetadata': {'pydantic_ai': {'outcome': 'skipped'}},
                 'errorText': 'Tool not executed - a final result was already processed.',
             },
             {
@@ -4349,7 +4349,7 @@ async def test_run_stream_closes_output_call_skipped_after_final_result_with_inp
                 'toolCallId': 'skipped_output',
                 'toolName': 'final_result',
                 'input': {'response': 'again'},
-                'providerMetadata': {'pydantic_ai': {'tool_kind': 'output', 'outcome': 'success'}},
+                'providerMetadata': {'pydantic_ai': {'tool_kind': 'output', 'outcome': 'skipped'}},
                 'errorText': 'Output tool not used - a final result was already processed.',
             },
         ]
@@ -11974,6 +11974,86 @@ async def test_adapter_dump_messages_tool_return_interrupted_is_neutral():
     assert reloaded_return.tool_kind is None
 
 
+async def test_adapter_dump_load_skipped_calls_round_trip():
+    """Calls skipped because a final result was processed (an extra output call, a function call under
+    `end_strategy='early'`) dump as neutral output with a `'skipped'` claim that `load_messages` restores.
+
+    Not VCR-backed: it pins local adapter serialization, with a `FunctionModel` run for the history.
+    """
+
+    def respond(_messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        assert info.output_tools
+        return ModelResponse(
+            parts=[
+                ToolCallPart(info.output_tools[0].name, {'response': {'value': 1}}, tool_call_id='out1'),
+                ToolCallPart(info.output_tools[0].name, {'response': {'value': 2}}, tool_call_id='out2'),
+                ToolCallPart('lookup', {}, tool_call_id='fn'),
+            ]
+        )
+
+    agent = Agent(FunctionModel(respond), output_type=ToolOutput(dict[str, int]), end_strategy='early')
+
+    @agent.tool_plain
+    def lookup() -> str:  # pragma: no cover
+        return 'never runs'
+
+    result = await agent.run('Go.')
+    ui_messages = VercelAIAdapter.dump_messages(result.all_messages())
+    [assistant] = [msg for msg in ui_messages if msg.role == 'assistant']
+    # Every call dumps as neutral `output-available`; only the skipped ones carry the claim.
+    metadata = {
+        part.tool_call_id: part.call_provider_metadata
+        for part in assistant.parts
+        if isinstance(part, ToolOutputAvailablePart)
+    }
+    assert set(metadata) == {'out1', 'out2', 'fn'}
+    assert 'outcome' not in (metadata['out1'] or {}).get('pydantic_ai', {})
+    for tool_call_id in ('out2', 'fn'):
+        claims = metadata[tool_call_id]
+        assert claims is not None and claims['pydantic_ai']['outcome'] == 'skipped'
+
+    reloaded = VercelAIAdapter.load_messages(ui_messages)
+    outcomes = {
+        part.tool_call_id: part.outcome
+        for message in reloaded
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, ToolReturnPart)
+    }
+    assert outcomes == {'out1': 'success', 'out2': 'skipped', 'fn': 'skipped'}
+
+
+async def test_adapter_load_skipped_claim_on_tool_input_error_part():
+    """A skipped call that the live stream closed with `tool-input-error` reloads as `'skipped'`, not `'failed'`.
+
+    The part has the shape the AI SDK keeps for that chunk, with the claim in `resultProviderMetadata` (see
+    `tests/ui_roundtrip`). Not VCR-backed: it pins local deserialization of a client-supplied claim and makes no
+    model request.
+    """
+    ui_messages = [
+        UIMessage(
+            id='a',
+            role='assistant',
+            parts=[
+                ToolOutputErrorPart(
+                    type='tool-lookup',
+                    tool_call_id='fn',
+                    input={'query': 'hi'},
+                    error_text='Tool not executed - a final result was already processed.',
+                    provider_executed=False,
+                    result_provider_metadata={'pydantic_ai': {'outcome': 'skipped'}},
+                )
+            ],
+        )
+    ]
+    reloaded = VercelAIAdapter.load_messages(ui_messages)
+    [called] = [part for message in reloaded for part in message.parts if isinstance(part, ToolCallPart)]
+    assert called.args_as_dict() == {'query': 'hi'}
+    [returned] = [part for message in reloaded for part in message.parts if isinstance(part, ToolReturnPart)]
+    assert returned.outcome == 'skipped'
+    assert returned.content == 'Tool not executed - a final result was already processed.'
+
+
 async def test_event_stream_function_tool_return_interrupted_is_neutral():
     """A synthesized `ToolReturnPart(outcome='interrupted')` streams as neutral output, not an error.
 
@@ -15291,6 +15371,172 @@ async def test_server_message_history_rejects_an_approval_for_a_call_not_pending
         'answer at the end of the stored conversation. If the conversation changed since the client loaded it, '
         'reload it from the server.'
     ]
+
+
+@pytest.mark.parametrize(
+    'approved,output,expected',
+    [
+        pytest.param(
+            True,
+            DynamicToolOutputAvailablePart(
+                tool_name='delete_file', tool_call_id='del-1', input={'path': 'a.txt'}, output='Deleted a.txt'
+            ),
+            snapshot(
+                [
+                    'user-prompt: delete a.txt',
+                    'call del-1',
+                    'return del-1: Deleted a.txt',
+                    'text: ok',
+                    'user-prompt: delete b.txt',
+                    'call del-2',
+                    'return del-2: Deleted b.txt',
+                ]
+            ),
+            id='output-available',
+        ),
+        pytest.param(
+            True,
+            DynamicToolOutputErrorPart(
+                tool_name='delete_file', tool_call_id='del-1', input={'path': 'a.txt'}, error_text='Disk is read-only'
+            ),
+            snapshot(
+                [
+                    'user-prompt: delete a.txt',
+                    'call del-1',
+                    'return del-1: Disk is read-only',
+                    'text: ok',
+                    'user-prompt: delete b.txt',
+                    'call del-2',
+                    'return del-2: Deleted b.txt',
+                ]
+            ),
+            id='output-error',
+        ),
+        pytest.param(
+            False,
+            DynamicToolOutputDeniedPart(
+                tool_name='delete_file',
+                tool_call_id='del-1',
+                input={'path': 'a.txt'},
+                approval=ToolApprovalResponded(id='approval-del-1', approved=False, reason='Keep it'),
+            ),
+            snapshot(
+                [
+                    'user-prompt: delete a.txt',
+                    'call del-1',
+                    'return del-1: Keep it',
+                    'text: ok',
+                    'user-prompt: delete b.txt',
+                    'call del-2',
+                    'return del-2: Deleted b.txt',
+                ]
+            ),
+            id='output-denied',
+        ),
+    ],
+)
+async def test_approval_responded_beside_its_output_is_not_pending(
+    approved: bool, output: DynamicToolUIPart, expected: list[str]
+):
+    """An `approval-responded` part whose message also holds that call's output loads as if it had been replaced.
+
+    `useChat` replaces the part in place once the call has its output, but a conversation restored from a snapshot
+    taken in between sends both for the same `toolCallId`. The call is answered, so it is neither re-answered nor
+    loaded twice, and a later approval for another call still applies.
+    """
+    agent, requests, deleted = server_history_agent()
+    answered = DynamicToolApprovalRespondedPart(
+        tool_name='delete_file',
+        tool_call_id='del-1',
+        input={'path': 'a.txt'},
+        approval=ToolApprovalResponded(id='approval-del-1', approved=approved),
+    )
+    messages = [
+        UIMessage(id='u1', role='user', parts=[TextUIPart(text='delete a.txt')]),
+        UIMessage(id='a1', role='assistant', parts=[answered, output, TextUIPart(text='ok')]),
+        UIMessage(id='u2', role='user', parts=[TextUIPart(text='delete b.txt')]),
+        _responded(('del-2', 'b.txt')),
+    ]
+    adapter = VercelAIAdapter(agent, SubmitMessage(id='chat', messages=messages), sdk_version=6)
+
+    events = [event async for event in adapter.run_stream()]
+
+    assert [event.error_text for event in events if isinstance(event, ErrorChunk)] == []
+    assert deleted == ['b.txt']
+    assert conversation_view(requests[-1]) == expected
+
+
+@pytest.mark.parametrize(
+    'approval_first', [pytest.param(True, id='output-later'), pytest.param(False, id='output-earlier')]
+)
+def test_approval_responded_is_read_beside_an_output_in_another_message(approval_first: bool):
+    """Only an output part in the approval's own message supersedes it.
+
+    A provider can reuse a call id across responses (#6531), so an output for the same `toolCallId` in another message
+    can belong to another call. Unit test rather than a VCR test because the claim is the adapter's inbound message
+    loading and deferred-result extraction from client UI parts, which a provider recording does not exercise.
+    """
+    agent, _, _ = server_history_agent()
+    output = UIMessage(
+        id='a-output',
+        role='assistant',
+        parts=[
+            DynamicToolOutputAvailablePart(
+                tool_name='delete_file', tool_call_id='del-1', input={'path': 'a.txt'}, output='Deleted a.txt'
+            )
+        ],
+    )
+    approval = _responded(('del-1', 'b.txt'))
+    messages = [
+        UIMessage(id='u1', role='user', parts=[TextUIPart(text='delete a.txt')]),
+        *([approval, output] if approval_first else [output, approval]),
+    ]
+    adapter = VercelAIAdapter(agent, SubmitMessage(id='chat', messages=messages), sdk_version=6)
+
+    assert adapter.deferred_tool_results == DeferredToolResults(approvals={'del-1': True})
+    assert conversation_view(adapter.messages) == (
+        snapshot(['user-prompt: delete a.txt', 'call del-1', 'call del-1', 'return del-1: Deleted a.txt'])
+        if approval_first
+        else snapshot(['user-prompt: delete a.txt', 'call del-1', 'return del-1: Deleted a.txt', 'call del-1'])
+    )
+
+
+async def test_server_message_history_ignores_an_approval_responded_beside_its_output():
+    """With the history on the server, an `approval-responded` part sent beside its call's output answers nothing."""
+    agent, requests, deleted = server_history_agent()
+    delete = UIMessage(id='u1', role='user', parts=[TextUIPart(text='delete a.txt')])
+    stored = await _server_history_turn(agent, SubmitMessage(id='chat', messages=[delete]), None, sdk_version=6)
+    stored = await _server_history_turn(
+        agent, SubmitMessage(id='chat', messages=[delete, _responded(('del-1', 'a.txt'))]), stored, sdk_version=6
+    )
+    deleted.clear()
+    # The `tool-<name>` part family, where the other test uses `dynamic-tool`.
+    answered = UIMessage(
+        id='a1',
+        role='assistant',
+        parts=[
+            ToolApprovalRespondedPart(
+                type='tool-delete_file',
+                tool_call_id='del-1',
+                input={'path': 'a.txt'},
+                approval=ToolApprovalResponded(id='approval-del-1', approved=True),
+            ),
+            ToolOutputAvailablePart(
+                type='tool-delete_file', tool_call_id='del-1', input={'path': 'a.txt'}, output='Deleted a.txt'
+            ),
+            TextUIPart(text='ok'),
+        ],
+    )
+    follow_up = UIMessage(id='u2', role='user', parts=[TextUIPart(text='thanks')])
+
+    await _server_history_turn(
+        agent, SubmitMessage(id='chat', messages=[delete, answered, follow_up]), stored, sdk_version=6
+    )
+
+    assert deleted == []
+    assert conversation_view(requests[-1]) == snapshot(
+        ['user-prompt: delete a.txt', 'call del-1', 'return del-1: Deleted a.txt', 'text: ok', 'user-prompt: thanks']
+    )
 
 
 async def _stored_turn(

@@ -1,0 +1,5 @@
+{
+  "against": "v2.79.0",
+  "reason": "Widens Pax's `Settings.decision_model` pattern to also accept `typesafe:` decision models and updates its description. Every value the old pattern accepted still validates.",
+  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/16316"
+}

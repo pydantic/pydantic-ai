@@ -98,6 +98,24 @@ class LenientChatCompletionMessage(chat.ChatCompletionMessage):
     def _join_content_parts(cls, value: object) -> object:
         return split_content_parts(value)[0]
 
+    @field_validator('tool_calls', mode='before')
+    @classmethod
+    def _default_tool_call_type(cls, value: object) -> object:
+        """Read a tool call that carries a `function` but leaves out its required `type` as a function call.
+
+        Some OpenAI-compatible servers leave `type` out. The SDK doesn't validate the response, so the `model_dump` that
+        feeds this reads the missing `type` as `None`. It also dumps a `custom` call with `function: None`, so the
+        value decides, not the key.
+        """
+        if not isinstance(value, list):
+            return value
+        return [
+            {**tool_call, 'type': 'function'}
+            if _utils.is_str_dict(tool_call) and tool_call.get('type') is None and tool_call.get('function') is not None
+            else tool_call
+            for tool_call in cast(list[object], value)
+        ]
+
 
 class LenientChatCompletionChoice(chat_completion.Choice):
     finish_reason: Annotated[str, Field(min_length=1)]  # type: ignore[reportIncompatibleVariableOverride]

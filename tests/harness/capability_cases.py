@@ -1448,9 +1448,11 @@ CASES: dict[str, CapabilityCase] = {
         calls=Calls(
             (('read_pyai_docs', {'topic': 'hooks'}),),
             _pydantic_ai_docs,
-            # Temporal refuses the toolset its `for_run` copy builds (a `broken` cell in `ENGINE_SUPPORT`, #14403), so it
-            # records nothing there.
-            durable_steps=DurableSteps(dbos=_workspace_steps(2)),
+            # Temporal refused it before its run copies shared one toolset, so no earlier history records these names.
+            durable_steps=DurableSteps(
+                dbos=_workspace_steps(2),
+                temporal=('capability__workspace__call', 'toolset__pydantic_ai_docs__call_tool'),
+            ),
         ),
     ),
     'Notion': CapabilityCase(
@@ -1560,13 +1562,16 @@ CASES: dict[str, CapabilityCase] = {
     'BrowserUse': CapabilityCase(
         Collides('its toolset registers its browser tools under fixed names'),
         requires='browser_use',
-        # Only the browser-use CI job installs `browser_use`, and it doesn't run the durable suites, so neither checks
-        # this case in CI.
+        # Only the browser-use CI job installs `browser_use`, so only that job runs both durable suites for this
+        # case. Under DBOS its first run must make the `requests` below, and recovering it makes both again (its
+        # `ENGINE_SUPPORT` cell is `broken`, and `test_dbos_recovery_sends_the_browser_agents_requests_again` pins the
+        # repeat). Temporal refuses it without `llm` (its cell is `refused`), so it records nothing there.
         calls=Calls(
             (('browse_web', {'task': 'Find the price of the Pro plan.'}),),
             _browser_use,
-            # Its browser agent's request, which `_durable_cases.UNPROMPTED_REQUEST` names.
-            durable_steps=DurableSteps(requests=('model.unprompted_request',)),
+            # Its stand-in browser agent's two requests, one per step, which `_durable_cases` counts under
+            # `UNPROMPTED_REQUEST`, the second one numbered.
+            durable_steps=DurableSteps(requests=('model.unprompted_request', 'model.unprompted_request.2')),
         ),
     ),
     'SmartSearch': CapabilityCase(

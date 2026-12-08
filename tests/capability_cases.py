@@ -34,6 +34,7 @@ from pydantic_ai.capabilities import (
     Caching,
     Citations,
     CombinedCapability,
+    CompactionThreshold,
     DynamicCapability,
     FileUnderstanding,
     HandleDeferredToolCalls,
@@ -42,6 +43,7 @@ from pydantic_ai.capabilities import (
     Instrumentation,
     LocalWorkspace,
     ModelFallback,
+    ModelInstructions,
     NativeCompaction,
     NativeTool,
     PrefixTools,
@@ -441,6 +443,12 @@ def _check_native_compaction(merged: NativeCompaction) -> None:
     assert merged.focus_as_system_prompt is True, 'a scalar takes the later value'
 
 
+def _check_compaction_threshold(merged: CompactionThreshold) -> None:
+    assert (merged.fraction, merged.tokens, merged.context_window) == (None, 1000, None), (
+        'the later threshold replaces the earlier one whole'
+    )
+
+
 def _check_thread_executor(merged: UseThreadExecutor) -> None:
     assert merged.executor is _SECOND_EXECUTOR, 'the executor that would have shadowed the other'
 
@@ -571,6 +579,16 @@ CASES: dict[str, CapabilityCase] = {
             _check_native_compaction,
         )
     ),
+    'CompactionThreshold': CapabilityCase(
+        Combines(
+            'an agent compacts past one threshold, and a `fraction` and `tokens` from two would conflict',
+            # A window of its own, so it runs on a model whose window isn't known without warning.
+            lambda: (CompactionThreshold(fraction=0.5, context_window=1000), CompactionThreshold(tokens=1000)),
+            _check_compaction_threshold,
+        ),
+        # A window of its own: the suites that build every case run it on models whose window isn't known.
+        build=lambda _: CompactionThreshold(tokens=1000),
+    ),
     'UseThreadExecutor': CapabilityCase(
         Combines(
             'exactly one executor is in effect; nesting already made this last-wins implicitly',
@@ -578,6 +596,13 @@ CASES: dict[str, CapabilityCase] = {
             _check_thread_executor,
         ),
         build=lambda _: UseThreadExecutor(ThreadPoolExecutor(max_workers=1)),
+    ),
+    'ModelInstructions': CapabilityCase(
+        Narrows(
+            'one block per id; merging two mappings would let one shadow the other, so two that differ need their own ids',
+            lambda cls: (cls({'*': 'One.'}), cls({'*': 'Two.'})),
+        ),
+        build=lambda _: ModelInstructions({'*': 'Instructions for every model.'}),
     ),
     # -- Several of these is the normal case, so they stay anonymous. --
     'Capability': CapabilityCase(Anonymous('a generic bundle; several per agent is the usual shape')),
@@ -967,15 +992,24 @@ SUITE_ENGINES: tuple[Engine, ...] = ('dbos', 'temporal')
 there, and `untested` under the others."""
 
 ENGINE_SUPPORT: Mapping[str, Mapping[Engine, Support]] = {
-    **{
-        name: {
-            'temporal': Support(
-                'broken',
-                'its `for_run` copy builds a new toolset, which Temporal refuses as one added at run time',
-                issue=14403,
-            )
-        }
-        for name in ('CompactOnRequest', 'PydanticAIDocs')
+    'BrowserUse': {
+        'dbos': Support(
+            'broken',
+            "its browser agent's model requests don't run in DBOS steps, so recovery sends them again",
+            issue=14885,
+        ),
+        'temporal': Support(
+            'refused',
+            "without `llm`, `BrowserUse.durable_unsupported_reason` refuses Temporal: an activity has no run's model",
+            raises=r'`BrowserUse` does not support durable execution with',
+        ),
+    },
+    'CompactOnRequest': {
+        'temporal': Support(
+            'broken',
+            'its `for_run` copy builds a new toolset, which Temporal refuses as one added at run time',
+            issue=14403,
+        )
     },
     'Timers': {
         engine: Support(
@@ -1048,10 +1082,10 @@ SCENARIO_SUPPORT: Mapping[Scenario, Mapping[Engine, Support]] = {
     },
     'BackgroundTools.survives_approval_wait': {
         'temporal': Support('supported'),
-        'dbos': Support('refused', _NO_DURABLE_WAIT, raises=_WAIT_REFUSED, issue=14443),
+        'dbos': Support('supported'),
         'prefect': Support('refused', _NO_DURABLE_WAIT, raises=_WAIT_REFUSED),
         'aws_lambda': Support('limited', f'{_FOREGROUND}, so no call is in flight across the wait'),
-        'absurd': Support('refused', _NO_DURABLE_WAIT, raises=_WAIT_REFUSED),
+        'absurd': Support('limited', f'{_SEQUENTIAL_DEFAULT}, so no call is in flight across the wait'),
         'pgtask': Support('limited', f'{_SEQUENTIAL_DEFAULT}, so no call is in flight across the wait'),
         'azure_durable_task': Support('refused', _NO_DURABLE_WAIT, raises=_WAIT_REFUSED),
         'render': Support('refused', _NO_DURABLE_WAIT, raises=_WAIT_REFUSED),

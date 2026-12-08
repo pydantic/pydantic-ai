@@ -41,6 +41,8 @@ _HARNESS_DOCS = (
     'ask_user',
     'boxd_sandbox',
     'boxlite_sandbox',
+    'bubblewrap_sandbox',
+    'cdp_browser',
     'code_mode',
     'coder',
     'compaction',
