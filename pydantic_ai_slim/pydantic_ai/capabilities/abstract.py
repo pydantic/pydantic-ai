@@ -348,10 +348,9 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
 
     Internal, in-tree only. Built-in capabilities that need nothing registered when the agent is
     built, like [`Instrumentation`][pydantic_ai.capabilities.Instrumentation], set this to `True`.
-    When it's `True`, the bundled
-    `durable_exec` integrations skip their structural check of a per-run capability (whether it
-    contributes executing toolsets or `@durable_operation` methods, or chooses or wraps the model)
-    and always allow it.
+    When it's `True`, the bundled `durable_exec` integrations skip their structural check of a per-run
+    capability (executing toolsets, `@durable_operation` methods, toolset wrapping, a workspace, or
+    choosing or wrapping the model) and always allow it.
     """
 
     @property
