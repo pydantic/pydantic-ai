@@ -752,6 +752,65 @@ class TestToolResults:
         assert returned(second.all_messages()) == returned(first.all_messages()) == [value]
         assert calls['calls'] == 1
 
+    async def test_tool_emit_and_enqueue_round_trip_through_replay(self, absurd: AsyncAbsurd) -> None:
+        from dataclasses import dataclass
+
+        from pydantic_ai import AgentRunResultEvent
+        from pydantic_ai.messages import CustomEvent, UserPromptPart
+
+        @dataclass(kw_only=True)
+        class _Notice(CustomEvent, name='absurd_pg_tool_notice'):
+            text: str
+
+        tool_calls = {'calls': 0}
+        model_calls = {'calls': 0}
+        toolset = FunctionToolset(id='tools')
+
+        @toolset.tool
+        async def announce(ctx: RunContext[object]) -> str:
+            tool_calls['calls'] += 1
+            await ctx.emit(_Notice(text='tool'))
+            ctx.enqueue('note from the tool')
+            return 'ok'
+
+        async def stream_model(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+            del info
+            model_calls['calls'] += 1
+            if not any(isinstance(p, ToolReturnPart) for m in messages for p in m.parts):
+                yield {0: DeltaToolCall(name='announce', json_args='{}', tool_call_id='c1')}
+                return
+            if model_calls['calls'] == 2:
+                raise RuntimeError('crash before second model response')
+            yield 'done'
+
+        agent = Agent(
+            FunctionModel(stream_function=stream_model, model_name='fn'),
+            name='effects',
+            toolsets=[toolset],
+            capabilities=[AbsurdDurability()],
+        )
+
+        async with running_task_context(absurd) as ctx:
+            with pytest.raises(RuntimeError, match='crash before second model response'):
+                async with agent.run_stream_events('go') as stream:
+                    async for _ in stream:
+                        pass
+
+        async with reenter_running_task(absurd, ctx.task_id):
+            async with agent.run_stream_events('go') as stream:
+                events = [event async for event in stream]
+
+        assert tool_calls['calls'] == 1
+        assert [event.text for event in events if isinstance(event, _Notice)] == ['tool']
+        result_event = next(event for event in events if isinstance(event, AgentRunResultEvent))
+        assert result_event.result.output == 'done'
+        assert any(
+            isinstance(part, UserPromptPart) and part.content == 'note from the tool'
+            for msg in result_event.result.all_messages()
+            if isinstance(msg, ModelRequest)
+            for part in msg.parts
+        )
+
 
 class TestCrashMidRun:
     async def test_model_step_served_from_checkpoint_while_failed_tool_reruns(self, absurd: AsyncAbsurd) -> None:

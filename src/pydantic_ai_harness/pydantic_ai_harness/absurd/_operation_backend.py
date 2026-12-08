@@ -24,7 +24,7 @@ from .._non_retryable import (
 from .._retry_after import MINIMUM_RETRY_AFTER_CAP, MODEL_OPERATION_IDS, Step, step_waiting_retry_after
 from ._context import current_async_task_context
 
-# A tool-call checkpoint holds the raw return value; a `ToolReturn` has no raw form, so it goes under this key.
+# A tool-call checkpoint holds the raw return value; a `ToolReturn`, or a result with `side_effects`, goes under this key.
 _ENVELOPE_KEY = '__pydantic_ai_harness_absurd_tool_result__'
 _RAW_RESULT_KINDS = frozenset({'tool_return', 'tool_content_result'})
 # Control flow (`ModelRetry`, `CallDeferred`, ...) is not checkpointed, so the call runs again on replay.
@@ -53,9 +53,11 @@ def _is_envelope(stored: object) -> TypeGuard[dict[str, object]]:
 def _to_checkpoint(payload: dict[str, object]) -> object:
     """Reduce an encoded `CallToolResult` to the stored checkpoint: the raw return value."""
     result = payload['result']
-    # A raw value shaped like the envelope or a recorded failure is enveloped too, so it reads back as itself.
+    # Results carrying `side_effects`, `ToolReturn`s, or raw values shaped like the envelope or a recorded
+    # failure are enveloped so they read back whole.
     if (
-        _is_envelope(result)
+        payload.get('side_effects') is not None
+        or _is_envelope(result)
         or is_recorded_failure(result)
         or (payload['kind'] == 'tool_return' and _is_tool_return_object(result))
     ):
