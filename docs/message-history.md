@@ -291,7 +291,7 @@ The right-hand column pools two runs of the same requests. Between two such runs
 
 The two tie at 24/24 on the other 13 measures in this set, including changes after a tool result and text in tool results. We couldn't measure an operator's grant of authority to a sender on this model: the API refused all 24 runs under both renderings. If your users don't write `<system>` tags and your application changes instructions mid-conversation, the native role may suit you better.
 
-**The `<system verified>` block rather than a native system role, on GPT-6.1 Sol.** Opt out with `supports_inline_system_prompts=True` in the model's profile.
+**The `<system verified>` block rather than a native system role, on GPT-6.1 Sol.** Opt out with `supports_inline_system_prompts=True` in the model's profile (on routes with a system role; on Bedrock Converse, which has none, `needs_sealed_system_blocks=False` gives plain `<system>` blocks).
 
 | Measure | `<system verified>` (default) | Native system role |
 |---|---|---|
