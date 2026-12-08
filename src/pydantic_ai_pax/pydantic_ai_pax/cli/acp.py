@@ -22,7 +22,7 @@ from pydantic_ai_pax.cli.install import agent_name, command_name
 from pydantic_ai_pax.cli.self_update import installed
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.models.chains import chain_name
-from pydantic_ai_pax.runtime.session import global_files_authority, local_workspace
+from pydantic_ai_pax.runtime.session import local_workspace, workspace_path_authority
 from pydantic_ai_pax.runtime.stock_agent import open_configured_stock_agent
 from pydantic_ai_pax.runtime.workspace_trust import WorkspaceTrust, undecided_notice
 
@@ -89,6 +89,8 @@ async def _session_config(
 ) -> ACPSessionConfig[None]:
     """Root a session's tools at the folder the client opened, with the trust you gave that folder before.
 
+    As in the terminal app, vendored code, git submodules and `workspace.untrusted_paths` get no authority there.
+
     Pax does not put its trust question to an ACP client, so, as with `pax -p`, a folder you never decided about
     stays untrusted, and stderr says so. The MCP servers a client offers are not connected yet; stderr names them.
     """
@@ -100,7 +102,11 @@ async def _session_config(
         names = ', '.join(server.name for server in session.mcp_servers)
         print(f'The MCP servers the client offered are not connected: {names}.', file=sys.stderr)
     # With nothing configured beside it, this is the folder's `LocalWorkspace`, which replaces the launch directory's.
-    path_authority = global_files_authority(global_file_paths, working_dir=folder)
+    path_authority = await to_thread.run_sync(
+        lambda: workspace_path_authority(
+            global_file_paths, store.load().workspace_untrusted_paths, working_dir=folder, authority=trust.authority
+        )
+    )
     workspace: AgentCapability[None] | None = local_workspace(
         [], folder, authority=trust.authority, path_authority=path_authority
     )

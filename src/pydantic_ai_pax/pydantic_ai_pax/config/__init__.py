@@ -280,8 +280,8 @@ class Settings(BaseModel):
     workspace_untrusted_paths: list[str] = Field(
         default=[],
         description=(
-            'JSON list of workspace paths, such as vendored code, whose files have no authority in a trusted '
-            'folder, added to node_modules, vendor, third_party, .venv, venv, site-packages and every git '
+            'User-only JSON list of workspace paths, such as vendored code, whose files have no authority in a '
+            'trusted folder, added to node_modules, vendor, third_party, .venv, venv, site-packages and every git '
             'submodule, which always apply.'
         ),
     )
@@ -497,6 +497,7 @@ USER_ONLY_SETTINGS = frozenset(
         'repo_context_walk_up_roots',
         'repo_context_autoload_symlink_roots',
         'repo_context_global_file_paths',
+        'workspace_untrusted_paths',
         'worktree_remove_commands',
         'update_channel',
     }

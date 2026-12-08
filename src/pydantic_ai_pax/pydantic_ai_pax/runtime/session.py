@@ -581,7 +581,7 @@ def global_files_authority(paths: Sequence[str], *, working_dir: str | Path) -> 
 
 def _submodule_paths(working_dir: Path) -> list[str]:
     """The paths `working_dir/.gitmodules` gives to git submodules, relative to `working_dir`; none when unreadable."""
-    parser = configparser.RawConfigParser(strict=False)
+    parser = configparser.RawConfigParser(strict=False, inline_comment_prefixes=('#', ';'))
     try:
         parser.read_string((working_dir / '.gitmodules').read_text(encoding='utf-8', errors='replace'))
     except (OSError, configparser.Error):
@@ -593,28 +593,60 @@ def _submodule_paths(working_dir: Path) -> list[str]:
     ]
 
 
+def _resolved(path: Path) -> Path | None:
+    """`path` resolved; `None` when it cannot be, as for a symlink loop before Python 3.13."""
+    resolved = None
+    with suppress(OSError, RuntimeError):
+        resolved = path.resolve()
+    return resolved
+
+
 def untrusted_paths_authority(
     extra: Sequence[str], *, working_dir: str | Path, authority: Authority = 'operator'
 ) -> dict[str, Authority] | None:
     """`'none'` `path_authority` entries for code in `working_dir` that its owner did not write.
 
     That is `DEFAULT_UNTRUSTED_PATHS`, the git submodules `.gitmodules` lists, and `extra`, the `workspace.untrusted_paths`
-    setting. A folder whose `authority` is `'none'` already has every path there, so it adds nothing. A relative
-    entry that links outside `working_dir` is skipped, so naming it does not bring the target into the workspace.
+    setting. A folder whose `authority` is `'none'` already has every path there, so it adds nothing. Only `extra`
+    may name a path outside `working_dir`, absolute or with `~`; any other entry, and a relative `extra` entry, that
+    resolves outside it is skipped, so naming it does not bring the target into the workspace.
     """
     if authority == 'none':
         return None
-    resolved_working_dir = Path(working_dir).resolve()
-    entries: dict[str, Authority] = {}
-    for raw in (*DEFAULT_UNTRUSTED_PATHS, *_submodule_paths(resolved_working_dir), *extra):
-        expanded = Path(raw).expanduser()
-        # Before Python 3.13, resolving a symlink loop raises; skip any path that cannot be resolved.
-        with suppress(OSError, RuntimeError):
-            if expanded.is_absolute() or (resolved_working_dir / expanded).resolve().is_relative_to(
-                resolved_working_dir
-            ):
-                entries[str(expanded)] = 'none'
+    root = Path(working_dir).resolve()
+
+    def inside(path: str) -> bool:
+        resolved = _resolved(root / path)
+        return resolved is not None and resolved.is_relative_to(root)
+
+    own = (*DEFAULT_UNTRUSTED_PATHS, *_submodule_paths(root))
+    entries: dict[str, Authority] = {path: 'none' for path in own if not path.startswith('~') and inside(path)}
+    for raw in extra:
+        with suppress(RuntimeError):  # An unknown `~user`.
+            if (path := Path(raw).expanduser()).is_absolute() or inside(raw):
+                entries[str(path)] = 'none'
     return entries or None
+
+
+def workspace_path_authority(
+    global_files: Sequence[str], untrusted: Sequence[str], *, working_dir: str | Path, authority: Authority
+) -> dict[str, Authority] | None:
+    """Pax's `path_authority` for `working_dir`: `global_files_authority` and `untrusted_paths_authority` together.
+
+    A user-global file inside an untrusted path loses its grant, which would otherwise win as the longer match.
+    Reads `.gitmodules` and resolves paths, so call it off the event loop.
+    """
+    lowered: dict[str, Authority] = (
+        untrusted_paths_authority(untrusted, working_dir=working_dir, authority=authority) or {}
+    )
+    root = Path(working_dir).resolve()
+    caps = [cap for path in lowered if (cap := _resolved(root / path))]
+    granted: dict[str, Authority] = {
+        path: level
+        for path, level in (global_files_authority(global_files, working_dir=working_dir) or {}).items()
+        if not ((resolved := _resolved(Path(path))) and any(resolved.is_relative_to(cap) for cap in caps))
+    }
+    return {**granted, **lowered} or None
 
 
 def local_workspace(
@@ -1510,19 +1542,15 @@ class Session(Generic[DepsT, OutputT]):
         configured = [*(agent_capabilities(self.agent) or ()), *self.plugins]
         authority: Authority = 'operator' if self.trust is None else self.trust.authority
         _FOLDER_AUTHORITY.set((self.workspace, authority))
-        # Reads `.gitmodules` and resolves paths, so off the event loop.
-        untrusted = await to_thread.run_sync(
+        path_authority = await to_thread.run_sync(
             partial(
-                untrusted_paths_authority,
+                workspace_path_authority,
+                self.global_instruction_files(),
                 self.untrusted_paths(),
                 working_dir=self.workspace,
                 authority=authority,
             )
         )
-        path_authority = {
-            **(global_files_authority(self.global_instruction_files(), working_dir=self.workspace) or {}),
-            **(untrusted or {}),
-        } or None
         if (
             local := local_workspace(
                 configured, self.workspace, self._messages, authority=authority, path_authority=path_authority

@@ -140,7 +140,7 @@ Change these with `/set KEY VALUE`, or open `/set` to browse them. See
 | `repo_context.walk_up_roots` | `["~"]` | User-only JSON list of inclusive stops for instruction autoload when the plugin's `walk_up` is on; the nearest one containing the workspace applies, and with none the walk stops at the repository root. |
 | `repo_context.autoload_symlink_roots` | `[]` | User-only JSON list of authorized external instruction-symlink target directories, for autoload only. |
 | `repo_context.global_file_paths` | `["~/.claude/CLAUDE.md", "~/.agents/AGENTS.md", "~/.codex/AGENTS.md"]` | User-only JSON list of user-global instruction files or directories loaded before repository instructions when `repo_context` `global_files` is on. Use `[]` to turn them off. |
-| `workspace.untrusted_paths` | `[]` | JSON list of paths, relative to the workspace, `~/...` or absolute, whose files have no authority even in a trusted folder, added to the ones Pax always lowers. See [Code in a trusted folder that is not yours](#code-in-a-trusted-folder-that-is-not-yours). |
+| `workspace.untrusted_paths` | `[]` | User-only JSON list of paths, relative to the workspace, `~/...` or absolute, whose files have no authority even in a trusted folder, added to the ones Pax always lowers. See [Code in a trusted folder that is not yours](#code-in-a-trusted-folder-that-is-not-yours). |
 | `worktrees.remove_commands` | `{}` | User-only repository-to-argv map for confirmed exit cleanup. See [Register a worktree removal command](#register-a-worktree-removal-command). |
 
 ### Environment variables at a glance
@@ -384,9 +384,9 @@ skills in them reach the model as the repository's data, as in an untrusted fold
 Entries are relative to the workspace unless they are absolute or start with `~`. A path that
 does not exist is harmless, and a relative entry that is a link leaving the folder is skipped.
 Only the voice of the files changes: the agent still reads, edits, and runs code in these
-paths. A project file may set `workspace.untrusted_paths` only after `/project approve`, and
-what it sets replaces your own entries, never the defaults. The setting applies from the next
-prompt. `pax acp` does not read it yet.
+paths. Only you set `workspace.untrusted_paths`: like other user-only settings, a project file
+that sets it stops startup. The setting applies from the next prompt, and `pax acp` applies it
+to each session's folder.
 
 ### Startup
 

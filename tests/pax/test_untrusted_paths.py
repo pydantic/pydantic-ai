@@ -3,6 +3,7 @@
 import io
 import sys
 from pathlib import Path
+from typing import Any
 
 import pytest
 from rich.console import Console
@@ -11,10 +12,12 @@ from pydantic_ai import Agent, RunContext
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.messages import Authority
 from pydantic_ai.models.test import TestModel
+from pydantic_ai_harness.experimental.acp import ACPSession
+from pydantic_ai_pax.cli.acp import _session_config  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai_pax.config import Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
-from pydantic_ai_pax.runtime.session import untrusted_paths_authority
+from pydantic_ai_pax.runtime.session import untrusted_paths_authority, workspace_path_authority
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
 from pydantic_ai_pax.runtime.workspace_trust import trust_scope
 
@@ -41,12 +44,19 @@ class AuthorityProbe(AbstractCapability[None]):
         self.seen = {path: await ctx.workspace.authority_of(path) for path in PATHS}
 
 
-def _shell(tmp_path: Path, probe: AuthorityProbe, *, trusted: bool) -> SessionRuntime[None, str]:
+def _folder(tmp_path: Path, *, trusted: bool) -> tuple[Path, SettingsStore]:
     folder = tmp_path / 'repo'
     folder.mkdir()
-    (folder / '.gitmodules').write_text('[submodule "sub"]\n\tpath = libs/sub\n\turl = https://example.com/sub.git\n')
+    (folder / '.gitmodules').write_text(
+        '[submodule "sub"]\n\tpath = libs/sub # pinned\n\turl = https://example.com/sub.git\n'
+    )
     store = SettingsStore(tmp_path / 'config.db')
     store.set_workspace_trust(trust_scope(folder).key, trusted=trusted)
+    return folder, store
+
+
+def _shell(tmp_path: Path, probe: AuthorityProbe, *, trusted: bool) -> SessionRuntime[None, str]:
+    folder, store = _folder(tmp_path, trusted=trusted)
     return create_shell(
         Agent(TestModel(call_tools=[]), deps_type=type(None), output_type=str),
         deps=None,
@@ -85,6 +95,26 @@ async def test_a_trusted_folder_lowers_vendored_code_submodules_and_your_entries
         await shell.close('exit')
 
 
+async def test_pax_acp_lowers_them_too(tmp_path: Path) -> None:
+    folder, store = _folder(tmp_path, trusted=True)
+    store.set('workspace.untrusted_paths', ['extra'])
+    client: Any = None
+    session = ACPSession(cwd=str(folder), mcp_servers=[], client_capabilities=None, client=client, session_id='s')
+    config = await _session_config(session, store=store, global_file_paths=())
+    probe = AuthorityProbe()
+    agent = Agent(TestModel(call_tools=[]), deps_type=type(None), capabilities=[*(config.capabilities or ()), probe])
+    await agent.run('one')
+    assert probe.seen == {
+        'AGENTS.md': 'operator',
+        'src/AGENTS.md': 'operator',
+        'vendor/x/AGENTS.md': 'none',
+        'node_modules/pkg/SKILL.md': 'none',
+        'libs/sub/AGENTS.md': 'none',
+        'extra/AGENTS.md': 'none',
+        'missing/AGENTS.md': 'operator',
+    }
+
+
 async def test_an_untrusted_folder_has_no_authority_anywhere(tmp_path: Path) -> None:
     probe = AuthorityProbe()
     shell = _shell(tmp_path, probe, trusted=False)
@@ -107,17 +137,37 @@ def test_untrusted_paths_authority(tmp_path: Path) -> None:
         '[submodule "a"]\n\tpath = "linked"\n[submodule "b"]\n\tpath = real\n[submodule "c"]\n\turl = x\n'
     )
 
-    paths = untrusted_paths_authority(['/abs/shared', '~/code'], working_dir=folder)
+    paths = untrusted_paths_authority(['/abs/shared', '~/code', '~no-such-user-pax/x'], working_dir=folder)
     assert paths is not None
     assert set(paths.values()) == {'none'}
     assert {'real', 'node_modules', '/abs/shared', str(Path('~/code').expanduser())} <= paths.keys()
     assert not {'vendor', 'linked'} & paths.keys()
+    assert not any(key.startswith('~') for key in paths), 'an unknown `~user` is skipped'
     assert untrusted_paths_authority([], working_dir=folder, authority='none') is None
 
     # An unreadable or malformed `.gitmodules`, or other sections in it, add no submodules.
+    # A submodule path is relative to the folder: `~` and absolute paths there name nothing outside it.
+    (folder / '.gitmodules').write_text('[submodule "a"]\n\tpath = ~/.claude\n[submodule "b"]\n\tpath = /etc\n')
+    assert (
+        not {str(Path('~/.claude').expanduser()), '~/.claude', '/etc'}
+        & (untrusted_paths_authority([], working_dir=folder) or {}).keys()
+    )
     (folder / '.gitmodules').write_text('[core]\n\tpath = other\n')
     assert 'other' not in (untrusted_paths_authority([], working_dir=folder) or {})
     (folder / '.gitmodules').write_text('not a config')
     assert 'real' not in (untrusted_paths_authority([], working_dir=folder) or {})
     (folder / '.gitmodules').unlink()
     assert 'real' not in (untrusted_paths_authority([], working_dir=folder) or {})
+
+
+def test_a_global_file_inside_an_untrusted_path_loses_its_grant(tmp_path: Path) -> None:
+    folder = tmp_path / 'repo'
+    folder.mkdir()
+    shared = tmp_path / 'shared'
+    paths = workspace_path_authority(
+        [str(shared / 'AGENTS.md'), str(tmp_path / 'own.md')], [str(shared)], working_dir=folder, authority='operator'
+    )
+    assert paths is not None
+    assert paths[str(shared)] == 'none'
+    assert str(shared / 'AGENTS.md') not in paths
+    assert paths[str(tmp_path / 'own.md')] == 'operator'
