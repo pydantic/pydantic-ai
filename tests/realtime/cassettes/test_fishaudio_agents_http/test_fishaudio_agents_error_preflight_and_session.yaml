@@ -379,6 +379,6 @@ interactions:
         expires_at: 2026-12-07T18:01:31.654Z
         max_duration_seconds: 1800
         transport: livekit
-        livekit_url: wss://fish-agent-dn1z7qaf.livekit.cloud
+        livekit_url: wss://livekit.example
         token: scrubbed
   recorded_at: 2026-12-07T17:56:31.898381+00:00

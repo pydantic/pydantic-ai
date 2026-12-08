@@ -146,7 +146,7 @@ def test_fishaudio_livekit_join_token_and_workspace_id_are_scrubbed():
     assert json.loads(session.body or b'') == {
         'session_id': 'sess_1',
         'transport': 'livekit',
-        'livekit_url': 'wss://livekit.fish.audio',
+        'livekit_url': 'wss://livekit.example',
         'token': 'scrubbed',
     }
     listing = before_record_response(

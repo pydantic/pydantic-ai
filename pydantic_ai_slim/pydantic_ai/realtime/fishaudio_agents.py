@@ -161,6 +161,9 @@ _CLEAN_END_REASONS = frozenset({'user_hangup', 'agent_hangup', 'escalated'})
 _LIVEKIT_RUNTIME_ERRORS = (rtc.StreamError, RuntimeError, OSError)
 """LiveKit SDK and transport runtime errors surfaced during room I/O and teardown."""
 
+_PUBLISH_TRACK_ERRORS = (PublishTrackError, RuntimeError, OSError)
+"""LiveKit errors raised when publishing the local microphone track during connect or `send_audio`."""
+
 
 class FishAudioAgentsContextSettings(TypedDict, total=False):
     """Per-session overrides for Fish Audio agent context switches."""
@@ -591,7 +594,7 @@ class _LiveKitRoomTransport:
             self._seed_existing_participants()
             if self._publish_audio:
                 await self._publish_microphone_track()
-        except (rtc.ConnectError, PublishTrackError, OSError) as e:
+        except (rtc.ConnectError, *_PUBLISH_TRACK_ERRORS) as e:
             await self.close()
             raise _LiveKitTransportError(f'LiveKit connect failed: {e}') from e
         except BaseException as exc:
@@ -812,7 +815,7 @@ class _LiveKitRoomTransport:
         if self._audio_source is None:
             try:
                 await self._publish_microphone_track()
-            except (PublishTrackError, OSError, RuntimeError) as e:
+            except _PUBLISH_TRACK_ERRORS as e:
                 raise _LiveKitTransportError(f'Failed to publish audio track: {e}') from e
         source = self._audio_source
         assert source is not None

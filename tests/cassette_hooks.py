@@ -229,7 +229,8 @@ def scrub_json_body(body: bytes, fields: tuple[str, ...] = SCRUBBED_JSON_FIELDS)
                 parsed[field] = 'scrubbed'
         if isinstance(signed_url := parsed.get('signed_url'), str):
             parsed['signed_url'] = _SIGNED_URL_TOKEN.sub(r'\1=scrubbed', signed_url)
-        if 'livekit_url' in parsed and isinstance(parsed.get('token'), str):
+        if isinstance(parsed.get('livekit_url'), str) and isinstance(parsed.get('token'), str):
+            parsed['livekit_url'] = 'wss://livekit.example'
             parsed['token'] = 'scrubbed'
     _scrub_nested_fields(parsed)
     return json.dumps(parsed).encode('utf-8')
