@@ -1305,10 +1305,13 @@ async def test_a_process_plugin_host_goes_to_the_oldest_session_holding_it(tmp_p
     await a.loader.close('exit')
     await c.loader.fire(TurnEnd(text='hi', outcome='completed'))
     assert (c.text, off.text) == ('turn in c for conversation-c\n', '')
+    closed = weakref.ref(off.loader), weakref.ref(c.loader)
     await c.loader.close('exit')
     await off.loader.close('eof')
     assert off.text == 'shared stopped eof\n'
-    assert not process._bound  # pyright: ignore[reportPrivateUsage]
+    del off, c, session
+    gc.collect()
+    assert [ref() for ref in closed] == [None, None], 'process keeps no closed session'
 
 
 async def test_live_sessions_tell_listeners_when_one_joins_or_leaves(tmp_path: Path) -> None:

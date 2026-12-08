@@ -692,8 +692,14 @@ class SessionPlugins(Generic[DepsT]):
         await self._unload_included(entry, loaded)
 
     def adopt(self, loaded: LoadedPlugin[DepsT]) -> None:
-        """Take over a process-scoped plugin's host from the session it was bound to, which has closed."""
-        loaded.host.rebind(self._base)
+        """Take over a process-scoped plugin's host from the session it was bound to, which has closed.
+
+        Its routed callbacks, such as `full_screen`, already follow the session being handled.
+        """
+        host, base = loaded.host, self._base
+        host.console, host.conversation = base.console, base.conversation
+        host.status, host.sessions = base.status, base.sessions
+        host._commands = base._commands  # pyright: ignore[reportPrivateUsage]
 
     def holds(self, name: str, loaded: LoadedPlugin[DepsT]) -> bool:
         """Whether this session has `loaded` as its plugin `name`."""

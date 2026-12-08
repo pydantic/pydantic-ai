@@ -4580,11 +4580,11 @@ What changes for a process-scoped plugin:
   `interrupt`, `full_screen`, and `ask_in_composer` act on
   `host.live.current()`: the session whose moment, command, or agent run is being
   handled. A task started meanwhile, such as a server started from a command, keeps
-  that session. Outside one, they act on the session that loaded the plugin, or the
-  oldest live session once that one has closed; a status segment, painted outside
-  any moment, sees that session too. Its other attributes, such as
-  `conversation`, `status`, and `console`, belong to the session that loaded it; once that one
-  closes, they move to the oldest live session holding the plugin, so a closed session is not kept
+  that session. Outside one, they act on the session that loaded the plugin; a status
+  segment, painted outside any moment, sees that session too. Its other attributes, such as
+  `conversation`, `status`, and `console`, belong to the session that loaded it. Once that one
+  closes, both move to the oldest live session holding the plugin (else the oldest live one),
+  so a closed session is not kept
   (`TerminalAnswerer` follows the asking session's console automatically when given
   `composer=self.host.ask_in_composer`).
   Reach any other session through `host.live`.
