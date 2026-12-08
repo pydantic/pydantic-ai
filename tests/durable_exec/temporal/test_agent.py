@@ -58,6 +58,7 @@ from pydantic_ai import (
     ToolReturnPart,
     UserPromptPart,
 )
+from pydantic_ai._durable_replay import in_replay_scope
 from pydantic_ai._enqueue import recording_unit_side_effects
 from pydantic_ai._run_context import AnchoredEvidence, get_current_run_context
 from pydantic_ai._warnings import PydanticAIDeprecationWarning
@@ -2420,6 +2421,19 @@ async def test_temporal_agent_with_sync_history_processor(allow_model_requests: 
             task_queue=TASK_QUEUE,
         )
         assert output == snapshot('The capital of Mexico is Mexico City.')
+
+
+def test_temporal_agent_overrides_run_in_a_replay_scope():
+    """The deprecated `TemporalAgent` installs `replay_scope()` like `TemporalDurability`.
+
+    Core uses it to skip `RequestLimitApproachingWarning` on a replayed request and to drop an error filter
+    on it, which would otherwise fail the workflow task on every retry.
+    """
+    agent = TemporalAgent(Agent(model, name='agent_in_replay_scope'), activity_config=BASE_ACTIVITY_CONFIG)  # pyright: ignore[reportDeprecated]
+    assert not in_replay_scope()
+    with agent._temporal_overrides(force=True):  # pyright: ignore[reportPrivateUsage]
+        assert in_replay_scope()
+    assert not in_replay_scope()
 
 
 agent_with_sync_instructions = Agent(model, name='agent_with_sync_instructions')
