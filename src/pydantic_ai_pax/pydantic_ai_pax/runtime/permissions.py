@@ -54,7 +54,6 @@ from pydantic_ai_harness.plan_mode import PlanApprover, ask_plan_approval, plan_
 from pydantic_ai_harness.sub_agents import SELF_AGENT_NAME, SubAgents
 from pydantic_ai_pax.cli.command_context import CommandContext
 from pydantic_ai_pax.config import PERMISSION_MODES, PERMISSIONS_SETTING as SETTING
-from pydantic_ai_pax.runtime.monty_cells import NOTE_PREFIX
 from pydantic_ai_pax.runtime.task_prompts import is_delegate_tool
 
 MODES: dict[PermissionMode, str] = {
@@ -97,10 +96,12 @@ def permissions_command(context: CommandContext, args: list[str]) -> str:
 def session_permissions(
     mode: Callable[[], PermissionMode],
     conversation_id: Callable[[], str | None] = lambda: None,
+    typed_prompt: Callable[[], str | Sequence[UserContent] | None] = lambda: None,
 ) -> 'tuple[Permissions[AgentDepsT], DenyUnanswered[AgentDepsT], KeepDelegatesChecked[AgentDepsT]]':
     """What a session binds: `Permissions` reading `mode` on each call, reviewing with `review_call`, and two backstops.
 
-    Only the session's own runs, in conversation `conversation_id`, are reviewed. A delegate's prompt is the parent
+    The reviewer sees `typed_prompt`, what the user typed for the turn. Only the session's own runs, in conversation
+    `conversation_id`, are reviewed. A delegate's prompt is the parent
     model's task, not the user's, so its commands keep the rule-based `auto`. The runtime keeps them for the session,
     so approvals remembered for its conversations end with it. It binds the `DenyUnanswered` backstop only to runs no
     one can be asked in: see `unattended_only`.
@@ -108,7 +109,7 @@ def session_permissions(
 
     async def review(ctx: RunContext[AgentDepsT], call: ToolCallPart) -> bool:
         own = conversation_id()
-        return own is None or ctx.conversation_id != own or await review_call(ctx, call)
+        return own is None or ctx.conversation_id != own or await review_call(ctx, call, typed_prompt())
 
     permissions = Permissions[AgentDepsT](lambda ctx: mode(), review=review)
     return (
@@ -118,11 +119,13 @@ def session_permissions(
     )
 
 
-async def review_call(ctx: RunContext[AgentDepsT], call: ToolCallPart) -> bool:
+async def review_call(
+    ctx: RunContext[AgentDepsT], call: ToolCallPart, prompt: str | Sequence[UserContent] | None = None
+) -> bool:
     """Whether a command `auto` leaves undecided runs: the run's model clears it, through harness `ApprovalReviewer`.
 
     The reviewer sees the call the model made, or for a command inside a `run_code` cell, that cell, when the command
-    is written in it. It also sees this turn's typed prompt, never tool results, so text the agent read can't talk it
+    is written in it. It also sees `prompt`, what the user typed for the turn, never tool results, so text the agent read can't talk it
     into approving. A command the user denied before, one computed in a cell, or one with no model call to review
     goes to the user. Without a request-response model, `auto` stays rule-based and the command runs.
     """
@@ -132,8 +135,7 @@ async def review_call(ctx: RunContext[AgentDepsT], call: ToolCallPart) -> bool:
     if made is None or _denied_before(ctx.messages, call):
         return False
     reviewer = ApprovalReviewer[AgentDepsT](ctx.model, question=REVIEW_QUESTION, include_conversation=True)
-    prompt = _typed(ctx.prompt)
-    messages: list[ModelMessage] = [] if prompt is None else [ModelRequest(parts=[UserPromptPart(prompt)])]
+    messages: list[ModelMessage] = [] if not prompt else [ModelRequest(parts=[UserPromptPart(prompt)])]
     return (await reviewer.review(replace(ctx, messages=messages), made)).decision == 'approve'
 
 
@@ -167,23 +169,28 @@ def _denied_before(messages: Sequence[ModelMessage], call: ToolCallPart) -> bool
 
 
 def _denied_calls(messages: Sequence[ModelMessage]) -> list[tuple[str, dict[str, Any]]]:
-    """The tool and arguments of each denied call in `messages`, and of each denied call code mode records."""
+    """The tool and arguments of each denied call in `messages`, and of each denied call code mode records.
+
+    Each is read when its denial is, so a later call that reuses its id can't change what was denied.
+    """
     calls: dict[str, ToolCallPart] = {}
-    denied: set[str] = set()
+    denied: list[ToolCallPart] = []
     for message in messages:
         for part in message.parts:
             if isinstance(part, ToolCallPart):
                 calls[part.tool_call_id] = part
             elif isinstance(part, ToolReturnPart):
-                if part.outcome == 'denied':
-                    denied.add(part.tool_call_id)
+                if part.outcome == 'denied' and part.tool_call_id in calls:
+                    denied.append(calls[part.tool_call_id])
                 try:
                     cell = _CellRecord.model_validate(part.metadata)
                 except ValidationError:
                     continue
-                calls.update(cell.tool_calls)
-                denied.update(call_id for call_id, nested in cell.tool_returns.items() if nested.outcome == 'denied')
-    return [(calls[call_id].tool_name, calls[call_id].args_as_dict()) for call_id in denied if call_id in calls]
+                nested = cell.tool_calls
+                denied += [
+                    nested[id] for id, ret in cell.tool_returns.items() if ret.outcome == 'denied' and id in nested
+                ]
+    return [(call.tool_name, call.args_as_dict()) for call in denied]
 
 
 class _CellRecord(BaseModel):
@@ -191,14 +198,6 @@ class _CellRecord(BaseModel):
 
     tool_calls: dict[str, ToolCallPart]
     tool_returns: dict[str, ToolReturnPart]
-
-
-def _typed(prompt: str | Sequence[UserContent] | None) -> str | list[UserContent] | None:
-    """The run's prompt without the Monty cell notes Pax puts before it."""
-    if prompt is None or isinstance(prompt, str):
-        return prompt
-    typed = [item for item in prompt if not (isinstance(item, str) and item.startswith(NOTE_PREFIX))]
-    return typed or None
 
 
 @dataclass(kw_only=True)

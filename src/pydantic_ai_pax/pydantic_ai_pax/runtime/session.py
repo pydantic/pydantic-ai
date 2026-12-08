@@ -791,6 +791,8 @@ class Session(Generic[DepsT, OutputT]):
         self._run_context: RunContext[DepsT] | None = None
         self._pending_steering: list[ModelRequest] = []
         self._monty_notes: list[tuple[str, str]] = []
+        self.typed_prompt: str | Sequence[UserContent] | None = None
+        """What the user typed for the latest prompt, without what Pax added to it; `None` for a run no one typed."""
         """Cells the user ran in Monty since the last prompt, with the conversation they ran in."""
         self.on_context_usage: Callable[[int], None] | None = None
         self.on_usage: Callable[[Sequence[ModelMessage]], None] | None = None
@@ -1446,6 +1448,7 @@ class Session(Generic[DepsT, OutputT]):
         """Execute the complete native agent loop, including tool calls."""
         if self._running:
             raise RuntimeError('A conversation can only run one prompt at a time')
+        self.typed_prompt = [*([text] if text else []), *images] if images else text
         content = self._prompt_content(text, images)
         submitted = [ModelRequest(parts=[UserPromptPart(content)])] if content is not None else []
         self._running = True
