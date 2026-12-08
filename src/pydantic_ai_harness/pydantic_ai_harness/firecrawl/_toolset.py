@@ -83,6 +83,7 @@ class HttpFirecrawlClient(JsonApiClient):
     # Above Firecrawl's 60-second server-side default, so a slow search that
     # scrapes every result fails there first, with a status the model sees.
     _TIMEOUT_SECONDS = 90.0
+    _DIRECT_ON_LOOPBACK = True
 
     def __init__(
         self,

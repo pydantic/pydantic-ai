@@ -37,6 +37,7 @@ class JsonApiClient:
     # the deadline for the request as a whole.
     _TIMEOUT_SECONDS: ClassVar[float] = 30.0
     _MAX_RESPONSE_BYTES: ClassVar[int] = 10 * 1024 * 1024
+    _DIRECT_ON_LOOPBACK: ClassVar[bool] = False
 
     def __init__(
         self, *, base_url: str | None, http_client: httpx2.AsyncClient | None, headers: Mapping[str, str]
@@ -95,13 +96,15 @@ class JsonApiClient:
         try:
             # The default client lives for one request: nothing here would close
             # a shared one, and its connections belong to the event loop that
-            # opened them, which each `run_sync` call replaces. Plaintext loopback
-            # skips ambient `HTTP_PROXY`/`ALL_PROXY` so credentials stay local.
+            # opened them, which each `run_sync` call replaces. When a subclass
+            # opts into `_DIRECT_ON_LOOPBACK`, plaintext loopback skips ambient
+            # `HTTP_PROXY`/`ALL_PROXY` so credentials stay local.
+            trust_env = not (self._DIRECT_ON_LOOPBACK and self._loopback_http)
             client = (
                 self._http_client
                 if self._http_client is not None
                 else await stack.enter_async_context(
-                    httpx2.AsyncClient(timeout=self._TIMEOUT_SECONDS, trust_env=not self._loopback_http)
+                    httpx2.AsyncClient(timeout=self._TIMEOUT_SECONDS, trust_env=trust_env)
                 )
             )
             with anyio.fail_after(self._TIMEOUT_SECONDS):
