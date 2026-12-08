@@ -6,6 +6,7 @@ appear too; a plugin keeps its own tokens, so its accounts are the ones signed i
 The `accounts` setting lists accounts first, in its order, with their labels and model settings.
 """
 
+import os
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from functools import cache
@@ -62,7 +63,7 @@ def accounts(store: SettingsStore, listed: Sequence[AccountSettings] = ()) -> li
 
     Logins found in the credential store are saved first, so they keep their place. A listed account
     Pax has no record of is signed out, as nothing is looked up under a name a settings file chose,
-    unless it is a core provider's default account, which uses the environment's key.
+    unless it is a core provider's default account whose `PROVIDER_API_KEY` is set.
     """
     for provider, profile in _found():
         store.add_account(StoredAccount(provider=provider, profile=profile))
@@ -96,20 +97,13 @@ def _signed_in(row: StoredAccount) -> bool:
 
 
 def _environment(row: StoredAccount) -> bool:
-    """Whether `row` is a core provider's default account and the environment holds what core builds it with."""
-    from pydantic_ai.exceptions import UserError
-    from pydantic_ai.providers import infer_provider
+    """Whether `row` is a core provider's default account with `PROVIDER_API_KEY` set; no SDK is built to check."""
     from pydantic_ai_pax.models.model_catalog import runnable_providers
 
     if row.profile is not None or row.provider in (*SUBSCRIPTIONS, *CONNECTIONS):
         return False
-    if row.provider not in runnable_providers():
-        return False
-    try:
-        infer_provider(row.provider)
-    except (UserError, ImportError, ValueError):
-        return False
-    return True
+    variable = f'{row.provider.upper().replace("-", "_")}_API_KEY'
+    return row.provider in runnable_providers() and bool(os.environ.get(variable))
 
 
 def _found() -> list[tuple[str, str | None]]:
