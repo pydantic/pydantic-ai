@@ -263,6 +263,18 @@ class ConversationWorkspace(AbstractCapability[DepsT]):
         """
         return None
 
+    def local_wrapper(self) -> 'LocalWrapper[DepsT] | None':
+        """What wraps the session's directory wherever Pax attaches it, such as a bubblewrap wrapper; `None` for nothing.
+
+        Pax asks it each time it attaches the directory, so a conversation keeps its history and its folder
+        while the wrapper changes how commands run there. `!` lines are the user's own and run unwrapped.
+        """
+        return None
+
+
+LocalWrapper = Callable[[AbstractCapability[DepsT]], AbstractCapability[DepsT]]
+"""Wraps the capability that supplies the session's directory, such as in harness `BubblewrappedWorkspace`."""
+
 
 @dataclass(frozen=True, kw_only=True)
 class ShellLineWorkspace:
@@ -284,16 +296,39 @@ def shell_line_workspace(
     `ConversationWorkspace` gives the agent's commands. Another capability overriding `get_workspace` is
     not asked, and its `!` lines run on this machine.
     """
+    for supplier in _conversation_workspaces(plugins):
+        if supplier.supplies(messages):
+            return supplier.shell_line_workspace(messages)
+    return None
+
+
+def _conversation_workspaces(plugins: Sequence[AgentCapability[DepsT]]) -> list[ConversationWorkspace[DepsT]]:
+    """The `ConversationWorkspace`s among `plugins` loaded up front, looking through plain wrappers, in order."""
     leaves: list[AbstractCapability[DepsT]] = []
     for plugin in plugins:
         if isinstance(plugin, AbstractCapability):
             cast('AbstractCapability[DepsT]', plugin).apply(leaves.append)
-    for leaf in leaves:
-        if leaf.defer_loading:
-            continue
-        if isinstance(supplier := _workspace_leaf(leaf), ConversationWorkspace) and supplier.supplies(messages):
-            return supplier.shell_line_workspace(messages)
-    return None
+    return [
+        supplier
+        for leaf in leaves
+        if not leaf.defer_loading and isinstance(supplier := _workspace_leaf(leaf), ConversationWorkspace)
+    ]
+
+
+def _local_wrappers(configured: Sequence[AgentCapability[DepsT]]) -> list['LocalWrapper[DepsT]']:
+    """What wraps the session's directory where Pax attaches it, innermost first."""
+    return [wrapper for supplier in _conversation_workspaces(configured) if (wrapper := supplier.local_wrapper())]
+
+
+def runs_unwrapped(configured: Sequence[AgentCapability[DepsT]], messages: Sequence[ModelMessage]) -> bool:
+    """Whether a run continuing `messages` runs its commands straight in the session's directory, as the footer says.
+
+    True when Pax attaches the directory and nothing wraps it, and when only a capability function might
+    supply the workspace instead, since what it supplies is known only once the run starts.
+    """
+    return not _supplies_workspace(configured, include_dynamic=False, messages=messages) and not _local_wrappers(
+        configured
+    )
 
 
 class WorkspacelessCapability(DynamicCapability[DepsT]):
@@ -537,9 +572,10 @@ def local_workspace(
 ) -> AgentCapability[DepsT] | None:
     """The workspace at `directory` that Pax adds beside `configured`; `None` when it adds none.
 
-    That is a `LocalWorkspace`, or a `WindowsWorkspace` on Windows, whose files have `authority`. None is
-    added when a capability loaded up front supplies the workspace of a run continuing `messages`, such as a
-    sandbox. When only a capability function might, the local one defers to it.
+    That is a `LocalWorkspace`, or a `WindowsWorkspace` on Windows, whose files have `authority`, in what each
+    `ConversationWorkspace.local_wrapper` wraps it in. None is added when a capability loaded up front supplies
+    the workspace of a run continuing `messages`, such as a sandbox. When only a capability function might,
+    the local one defers to it.
     """
     if _supplies_workspace(configured, include_dynamic=False, messages=messages):
         return None
@@ -548,13 +584,20 @@ def local_workspace(
         if supports_local_workspace()
         else (WindowsWorkspace[DepsT], _WindowsFallback[DepsT])
     )
+    wrappers = _local_wrappers(configured)
+
+    def wrapped(capability: AbstractCapability[DepsT]) -> AbstractCapability[DepsT]:
+        for wrapper in wrappers:
+            capability = wrapper(capability)
+        return capability
+
     if _supplies_workspace(configured):
         # No id: a function's `LocalWorkspace` shares the default id and would replace this whole.
-        fallback = fallback_type(
-            directory, env=_command_env(), id=None, authority=authority, path_authority=path_authority
+        fallback = wrapped(
+            fallback_type(directory, env=_command_env(), id=None, authority=authority, path_authority=path_authority)
         )
         return DynamicCapability[DepsT](lambda ctx: fallback)
-    return local(directory, env=_command_env(), authority=authority, path_authority=path_authority)
+    return wrapped(local(directory, env=_command_env(), authority=authority, path_authority=path_authority))
 
 
 def interrupted_history(messages: Sequence[ModelMessage]) -> list[ModelMessage]:
@@ -638,14 +681,19 @@ async def continuing_fork(conversations: SqliteSessionStore, source: Conversatio
     return None if fork is None else Continuation(conversation_id=fork.id, busy=busy)
 
 
+def latest_workspace_ref(messages: Sequence[ModelMessage]) -> WorkspaceRef | None:
+    """The workspace the history's latest response worked in, if it names one."""
+    response = next((message for message in reversed(messages) if isinstance(message, ModelResponse)), None)
+    return response.workspace_ref if response is not None else None
+
+
 def _stale_local_workspace(messages: Sequence[ModelMessage], workspace: str) -> bool:
     """Whether the history's latest response names a local directory other than `workspace`.
 
     `LocalWorkspace` declines such a reference, so continuing from it would leave the run without a
     workspace. A sandbox plugin's reference is not stale here: it continues in that sandbox.
     """
-    response = next((message for message in reversed(messages) if isinstance(message, ModelResponse)), None)
-    ref = response.workspace_ref if response is not None else None
+    ref = latest_workspace_ref(messages)
     local = local_workspace_provider()
     return ref is not None and ref.provider == local and ref != WorkspaceRef(provider=local, id=workspace)
 

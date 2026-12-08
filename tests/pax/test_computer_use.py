@@ -60,7 +60,7 @@ from pydantic_ai_pax.builtin_plugins.sandbox.providers import (
     GitHubCredential,
 )
 from pydantic_ai_pax.builtin_plugins.sandbox.seed import SandboxBackend
-from pydantic_ai_pax.config import PERMISSIONS_SETTING, Settings
+from pydantic_ai_pax.config import PERMISSIONS_SETTING
 from pydantic_ai_pax.plugins import ConversationChanged, SessionEnd, SessionStart, Transcript, TurnStart
 from pydantic_ai_pax.ui.rendering.status import StatusLink
 
@@ -523,7 +523,7 @@ async def test_the_status_row_links_to_the_desktop_while_it_is_on(
     # A Pax resuming the conversation leaves a stopped sandbox alone, so no link until a turn reaches it.
     resumed_loaded = load(checkout, Transcript(messages=[*loaded.host.conversation.messages[:-2]]))
     resumed = plugin_of(resumed_loaded)
-    await resumed_loaded.dispatch(SessionStart(agent=Agent(TestModel()), settings=Settings()))
+    await resumed_loaded.dispatch(SessionStart(agent=Agent(TestModel())))
     assert row(resumed) == ['fake sandbox (computer-use)', ''] and len(linked.links) == 1
     await resumed_loaded.dispatch(TurnStart(text='go'))
     await anyio.wait_all_tasks_blocked()

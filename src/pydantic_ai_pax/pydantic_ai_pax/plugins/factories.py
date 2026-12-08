@@ -14,7 +14,7 @@ from pydantic_ai.capabilities import AbstractCapability, AgentCapability
 from pydantic_ai_pax.config import PluginSettings
 from pydantic_ai_pax.plugins import DepsT, NoSettings, Plugin, PluginHost, PluginScope
 
-_FOLDER_PACKAGE = 'pydantic_clai2_plugins'
+_FOLDER_PACKAGE = 'pax_plugins'
 
 
 def import_file(name: str, path: Path, source: bytes | None = None) -> ModuleType:

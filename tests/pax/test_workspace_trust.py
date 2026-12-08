@@ -137,6 +137,29 @@ async def test_trust_shows_what_it_covers(repository: Path) -> None:
         await shell.close('exit')
 
 
+async def test_trust_prefers_pax_over_legacy_clai_files(repository: Path) -> None:
+    """When both `.pax/` and `.clai/` files exist, `/trust` reports `.pax/`; otherwise it falls back to `.clai/`."""
+    (repository / '.clai').mkdir()
+    (repository / '.clai' / 'settings.json').write_text('{}')
+    (repository / '.clai' / 'mcp_servers.json').write_text('{}')
+    store = SettingsStore(repository.parent / 'config.db')
+    shell = shell_in(repository, store)
+    try:
+        output = await shell.commands.execute_async('/trust')
+        assert '.clai/settings.json (/project approve, /plugins enable)' in output
+        assert '.clai/mcp_servers.json (/mcp trust)' in output
+
+        (repository / '.pax').mkdir()
+        (repository / '.pax' / 'settings.json').write_text('{}')
+        (repository / '.pax' / 'mcp_servers.json').write_text('{}')
+        output = await shell.commands.execute_async('/trust')
+        assert '.pax/settings.json (/project approve, /plugins enable)' in output
+        assert '.pax/mcp_servers.json (/mcp trust)' in output
+        assert '.clai/' not in output
+    finally:
+        await shell.close('exit')
+
+
 @pytest.fixture
 def terminal(monkeypatch: pytest.MonkeyPatch) -> Console:
     """A terminal console with a terminal to answer in, as the interactive shell has."""
@@ -251,7 +274,9 @@ async def test_the_question_defaults_to_untrusted(
         assert shell.session.trust.decided is (saved is not None)
     finally:
         await shell.close('exit')
-    shown = Text.from_ansi(terminal.file.getvalue()).plain  # pyright: ignore[reportAttributeAccessIssue,reportUnknownMemberType,reportUnknownArgumentType]
+    # Rich 15.0.0's `from_ansi` drops a row's text before a `\r`, which the prompt writes after each row:
+    # https://github.com/Textualize/rich/issues/4090
+    shown = Text.from_ansi(terminal.file.getvalue().replace('\r', '')).plain  # pyright: ignore[reportAttributeAccessIssue,reportUnknownMemberType,reportUnknownArgumentType]
     assert f'Trust {tmp_path.resolve()}? Yes / No' in shown
     assert 'No keeps this folder untrusted; /trust changes it.' in shown
     recorded = [
@@ -762,12 +787,20 @@ def test_prompt_detail_is_one_concise_line(repository: Path, tmp_path: Path) -> 
         == 'No keeps its AGENTS.md and skills untrusted; .clai/settings.json still needs approval.'
     )
 
+    (repository / '.pax').mkdir()
+    (repository / '.pax' / 'settings.json').write_text('{}')
+    assert (
+        prompt_detail(trust, repository)
+        == 'No keeps its AGENTS.md and skills untrusted; .pax/settings.json still needs approval.'
+    )
+
     (repository / '.mcp.json').write_text('{}')
     assert (
         prompt_detail(trust, repository)
-        == 'No keeps its AGENTS.md and skills untrusted; .clai/settings.json and MCP servers still need approval.'
+        == 'No keeps its AGENTS.md and skills untrusted; .pax/settings.json and MCP servers still need approval.'
     )
 
+    (repository / '.pax' / 'settings.json').unlink()
     (repository / '.clai' / 'settings.json').unlink()
     assert (
         prompt_detail(trust, repository)
@@ -858,4 +891,6 @@ async def test_trust_prompt_run_handles_transcript_keys_and_default_target(monke
         monkeypatch.setattr('pydantic_ai_pax.ui.prompt.question_input.create_input', lambda: pipe)
         pipe.send_text('n')
         assert await ask_trust('No keeps this folder untrusted.', console=compat_console) is False
-    assert 'Trust this folder? Yes / No' in Text.from_ansi(compat_output.getvalue()).plain
+    # Rich 15.0.0's `from_ansi` drops a row's text before a `\r`, which the prompt writes after each row:
+    # https://github.com/Textualize/rich/issues/4090
+    assert 'Trust this folder? Yes / No' in Text.from_ansi(compat_output.getvalue().replace('\r', '')).plain

@@ -52,7 +52,7 @@ pip/uv-add "pydantic-ai-harness[pgtask]" "pydantic-ai-slim[openai]"
 
 pgtask keeps its state in tables in your database. Create them once per database:
 
-```python {test="skip"}
+```python {test="skip - fragment: awaits at the top level; needs a Postgres database for pgtask"}
 from pgtask import Client
 
 client = await Client.connect('postgresql://localhost/agents')
@@ -64,7 +64,7 @@ await client.migrate()
 Give the agent a `name` and write a pgtask task that runs it. Then add tasks to the queue, and run a
 worker to process them:
 
-```python {test="skip"}
+```python {test="skip - needs a Postgres database for pgtask"}
 from pgtask import Client, Task, TaskRegistry, Worker
 from pydantic_ai import Agent
 from pydantic_ai_harness.pgtask import PGTaskDurability
@@ -236,6 +236,9 @@ events are sent in the order the model asked for the calls, once all of them fin
 Keep the default if another capability's `before_tool_execute` or `wrap_tool_execute` hook waits on
 something before the tool runs. With tools running at the same time, that wait can change which
 call of a tool gets which number, so after a crash a call could get another call's saved result.
+
+Inside a task, [`BackgroundTools`](background-tools.md) refuses this mode with a `UserError`: a
+suspension ends the run, which would cancel background tasks and lose their results.
 
 ## Code Mode
 

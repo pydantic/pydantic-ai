@@ -44,13 +44,13 @@ from ..messages import (
 )
 from ..models import (
     ModelRequestParameters,
+    _download_item,  # pyright: ignore[reportPrivateUsage]
     _drop_superseded_request_scoped_prompts,  # pyright: ignore[reportPrivateUsage]
     _project_instruction_state,  # pyright: ignore[reportPrivateUsage]
     _render_append_blocks,  # pyright: ignore[reportPrivateUsage]
     _render_system_prompt_contexts,  # pyright: ignore[reportPrivateUsage]
     _standing_system_prompt_count,  # pyright: ignore[reportPrivateUsage]
     _wrap_non_leading_system_prompts,  # pyright: ignore[reportPrivateUsage]
-    download_item,
     prepare_return_schemas,
     resolve_request_tools,
 )
@@ -327,7 +327,7 @@ async def _seed_image_url(item: ImageUrl, *, provider_name: str, supports_images
             f'{provider_name} realtime sessions do not support images in seeded history or tool results. '
             'Remove the image, or use a realtime provider that supports images.'
         )
-    downloaded = await download_item(item, data_format='bytes')
+    downloaded = await _download_item(item, data_format='bytes')
     image = BinaryContent(data=downloaded['data'], media_type=downloaded['data_type'])
     if not image.is_image:
         raise UserError(
