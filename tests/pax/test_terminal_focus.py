@@ -2,8 +2,7 @@
 
 import io
 import signal
-from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Sequence
-from contextlib import asynccontextmanager
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from pathlib import Path
 from typing import ClassVar, cast
 
@@ -44,6 +43,7 @@ from pydantic_ai_pax.ui.prompt.terminal import NOWHERE, Terminal
 from tests.pax.dialog_script import ScriptedDialogs
 from tests.pax.menu_script import Script, pick
 from tests.pax.surface_terminal import SurfaceTerminal
+from tests.pax.test_ask_user_menu import ScreenLog
 from tests.pax.test_input_ergonomics import question_request
 from tests.pax.test_live_runtimes import RECORDER, Fleet, Recorder, blocked, until
 from tests.pax.test_permissions import COMMAND, removing_agent
@@ -678,19 +678,13 @@ async def test_a_picker_waiting_on_an_overlay_does_not_open_after_focus_moves(
 
 async def test_a_hidden_session_whose_composer_returns_none_never_opens_an_unseen_picker() -> None:
     """When a hidden session's composer returns `None` immediately, the picker stays parked instead of reading unseen keys."""
-    opened = False
 
     async def no_composer(
         request: AskUserRequest, /, *, approval: bool, preamble: RenderableType | None
     ) -> AskUserResponse | None:
         return None
 
-    @asynccontextmanager
-    async def screen() -> AsyncGenerator[None]:
-        nonlocal opened
-        opened = True
-        yield
-
+    screen = ScreenLog()
     answerer = TerminalAnswerer(full_screen=screen, console=Console(file=NOWHERE), composer=no_composer)
     answers: list[AskUserResponse] = []
 
@@ -700,7 +694,7 @@ async def test_a_hidden_session_whose_composer_returns_none_never_opens_an_unsee
     async with anyio.create_task_group() as group:
         group.start_soon(ask)
         await anyio.wait_all_tasks_blocked()
-        assert not opened and answers == []
+        assert screen.events == [] and answers == []
         group.cancel_scope.cancel()
 
 
