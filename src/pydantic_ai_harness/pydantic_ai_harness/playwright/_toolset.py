@@ -171,7 +171,7 @@ from dataclasses import dataclass, replace
 from enum import Enum
 from functools import partial
 from time import monotonic
-from typing import TYPE_CHECKING, Literal, Protocol, Self, TypeVar
+from typing import TYPE_CHECKING, Literal, NamedTuple, Protocol, Self, TypeVar
 from urllib.parse import quote, quote_plus, unquote, unquote_plus, urlparse
 
 import anyio
@@ -1043,6 +1043,13 @@ class _PausedOutcome(Enum):
     STRIP_SPECULATION_RULES = 'strip_speculation_rules'
 
 
+class _TargetInfo(NamedTuple):
+    """Cached CDP target metadata used for request ownership and document classification."""
+
+    browser_context_id: str | None
+    type: str
+
+
 @dataclass(frozen=True)
 class _Blocked:
     """Policy refusal error returned by `_capture_checked`."""
@@ -1125,7 +1132,7 @@ class PlaywrightBrowserSession:
         self._browser: PlaywrightBrowserHandle | None = None
         self._browser_context_id: str | None = None
         self._frame_ids: set[str] = set()
-        self._targets: dict[str, tuple[object, str]] = {}
+        self._targets: dict[str, _TargetInfo] = {}
         self._pending_child_replies: dict[int, anyio.Event] = {}
         self._message_ids = itertools.count(1)
         self._context: PlaywrightBrowserContext | None = None
@@ -1483,15 +1490,6 @@ class PlaywrightBrowserSession:
         """Which browser context the session uses."""
         return self._cdp_context
 
-    @property
-    def _policy_enforced(self) -> bool:
-        """Whether the session enforces an egress policy on browser requests."""
-        return self.policy.enforced()
-
-    def _is_admitted_document(self, url: str) -> bool:
-        """Whether `url` was already admitted as a top-level document in this default-context session."""
-        return self._cdp_context == 'default' and (url, True) in self._admitted_documents
-
     def withholds_subframe(self, url: str) -> bool:
         """Whether the session keeps a subframe showing `url` from the agent.
 
@@ -1660,7 +1658,9 @@ class PlaywrightBrowserSession:
         key = str(target_id)
         if key not in self._targets and len(self._targets) >= _MAX_CACHED_TARGETS:
             del self._targets[next(iter(self._targets))]
-        self._targets[key] = (target.get('browserContextId'), str(target.get('type', '')))
+        raw_context_id = target.get('browserContextId')
+        context_id = raw_context_id if isinstance(raw_context_id, str) else None
+        self._targets[key] = _TargetInfo(context_id, str(target.get('type', '')))
         return key
 
     def _on_child_target(self, cdp: _CDPSession, parents: tuple[str, ...], event: dict[str, object]) -> None:
@@ -1741,14 +1741,14 @@ class PlaywrightBrowserSession:
         for child in children:
             self._add_frame_tree(child)
 
-    def _owns_request(self, frame_id: str, target: tuple[object, str] | None) -> bool:
+    def _owns_request(self, frame_id: str, target: _TargetInfo | None) -> bool:
         """Whether a paused request is the session's to decide."""
         # A launched browser holds nothing but the session's own context.
         if self._cdp_url is None:
             return True
         if target is None:
             return frame_id in self._frame_ids
-        return target[0] == self._browser_context_id
+        return target.browser_context_id == self._browser_context_id
 
     async def _decide_paused_event(self, cdp: _CDPSession, event: dict[str, object]) -> _PausedOutcome | str:
         """Return whether to continue, strip response headers, or fail (with a refusal reason)."""
@@ -1772,7 +1772,7 @@ class PlaywrightBrowserSession:
         else:
             target = await self._target(cdp, frame_id)
             owned = self._owns_request(frame_id, target)
-            top_level = is_document and target is not None and target[1] == 'page'
+            top_level = is_document and target is not None and target.type == 'page'
         if not owned:
             return _PausedOutcome.CONTINUE
         kind = request_kind(resource_type, is_navigation=is_document, top_level=top_level)
@@ -1824,7 +1824,7 @@ class PlaywrightBrowserSession:
             # `Speculation-Rules` intact on disconnect, without recording a policy error.
             await cdp.send('Fetch.failRequest', {'requestId': event['requestId'], 'errorReason': 'Failed'})
 
-    async def _target(self, cdp: _CDPSession, frame_id: str) -> tuple[object, str] | None:
+    async def _target(self, cdp: _CDPSession, frame_id: str) -> _TargetInfo | None:
         """The `(browserContextId, type)` for the target whose id is `frame_id`, which a main frame shares with its page."""
         if (cached := self._targets.get(frame_id)) is not None:
             return cached
@@ -2509,9 +2509,13 @@ class PlaywrightBrowserToolset(FunctionToolset[AgentDepsT]):
         await page.goto(_BLANK_PAGE, timeout=timeout)
         return self._error(f'Error: {action} reached a {reason}: {blocked}')
 
+    @property
+    def _policy_enforced(self) -> bool:
+        return self._session.policy.enforced()
+
     async def _enforce_before_read(self, page: _Page, action: str, timeout: int) -> str | None:
         """`_enforce_navigation_policy` for a tool that only reads, when there is a policy to enforce."""
-        if not self._session._policy_enforced:  # pyright: ignore[reportPrivateUsage]
+        if not self._policy_enforced:
             return None
         return await self._enforce_navigation_policy(page, action, timeout)
 
@@ -3334,12 +3338,19 @@ class PlaywrightBrowserToolset(FunctionToolset[AgentDepsT]):
         """
         if not pages:
             return 'No tabs open.'
-        enforced = self._session._policy_enforced  # pyright: ignore[reportPrivateUsage]
+        enforced = self._policy_enforced
+        # Under `cdp_context='default'`, `ensure_page()` just validated every open tab;
+        # snapshot those URLs so we skip redundant lookups unless a tab navigates during listing.
+        admitted_urls = {p.url for p in pages} if self._session.cdp_context == 'default' else set[str]()
         lines: list[str] = []
         for position, page in enumerate(pages):
             marker = ' (active)' if page is active else ''
             checked_url = page.url
-            if enforced and (blocked := await self._tab_list_block(checked_url)) is not None:
+            if (
+                enforced
+                and checked_url not in admitted_urls
+                and (blocked := await self._tab_list_block(checked_url)) is not None
+            ):
                 lines.append(f'{position}{marker}: {blocked}')
                 continue
             try:
@@ -3357,10 +3368,7 @@ class PlaywrightBrowserToolset(FunctionToolset[AgentDepsT]):
 
     async def _tab_list_block(self, url: str) -> str | None:
         """Return a redacted tab-list entry if `url` is refused by the policy."""
-        # Under `cdp_context='default'`, skip redundant lookups only for URLs already in
-        # `_admitted_documents`, so a tab that navigated while another tab was being read
-        # is still checked before its title is read.
-        if url.startswith(_ERROR_PAGE_SCHEME) or self._session._is_admitted_document(url):  # pyright: ignore[reportPrivateUsage]
+        if url.startswith(_ERROR_PAGE_SCHEME):
             return None
         reason = await self._session.decide(EgressRequest(url=url, kind='navigation'))
         if reason is None:
