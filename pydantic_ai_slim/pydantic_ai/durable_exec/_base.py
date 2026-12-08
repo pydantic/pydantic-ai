@@ -1233,19 +1233,17 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
             return
         names = ', '.join(sorted(type(capability).__name__ for capability in unsafe_capabilities))
         raise UserError(
-            f'Capabilities added per-run inside a {self.engine_name} {self.durable_container_noun} are not '
-            f'supported: {names}. {self.engine_name} registers durable {self.durable_unit_plural} when a '
-            f'capability is bound to the agent, before the {self.durable_container_noun} starts. A capability '
-            f'added per-run therefore has no registered durable {self.durable_unit_plural} for the toolsets it '
-            f"contributes or its own `@durable_operation` methods. A per-run capability that wraps the run's "
-            'toolsets (`get_wrapper_toolset`) is refused because its wrapper runs outside the durable wrapping, '
-            "and one that supplies a workspace (`get_workspace`) because units rebuild it from the agent's own "
-            'capabilities. '
-            'One that chooses or wraps the model (`resolve_model_id`, `get_model` or `get_wrapper_model`) is '
-            f'refused too, because only the model ID reaches the model request {self.durable_unit_noun}, so it '
-            f'would be bypassed there. Only '
-            f'capabilities that add hooks, instructions or settings can be added per-run; attach the rest at agent '
-            f'construction time so `{type(self).__name__}.for_agent()` can register their durable '
+            f'Capabilities added per-run inside a {self.engine_name} {self.durable_container_noun} are not supported: '
+            f'{names}. {self.engine_name} registers durable {self.durable_unit_plural} when a capability is bound to the '
+            f'agent, before the {self.durable_container_noun} starts. A capability added per-run therefore has no '
+            f'registered durable {self.durable_unit_plural} for the toolsets it contributes or its own '
+            "`@durable_operation` methods. A per-run capability that wraps the run's toolsets "
+            '(`get_wrapper_toolset`) is refused because its wrapper runs outside the durable wrapping, and one that '
+            "supplies a workspace (`get_workspace`) because units rebuild it from the agent's own capabilities. One "
+            'that chooses or wraps the model (`resolve_model_id`, `get_model` or `get_wrapper_model`) is refused too, '
+            f'because only the model ID reaches the model request {self.durable_unit_noun}, so it would be bypassed '
+            'there. Only capabilities that add hooks, instructions or settings can be added per-run; attach the rest '
+            f'at agent construction time so `{type(self).__name__}.for_agent()` can register their durable '
             f'{self.durable_unit_plural}.'
         )
 
