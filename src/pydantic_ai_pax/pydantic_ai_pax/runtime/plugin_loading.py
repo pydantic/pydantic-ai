@@ -57,8 +57,8 @@ class LoadAuthoredPlugin(AbstractCapability[DepsT]):
     _bound_at_start: dict[str, frozenset[str]] = field(
         default_factory=dict[str, frozenset[str]], init=False, repr=False
     )
-    # Per run, the `load_plugin` calls held for the host-code question.
-    _held: dict[str, set[str]] = field(default_factory=dict[str, set[str]], init=False, repr=False)
+    # Per run, the `load_plugin` calls held for the host-code question, by call id, with the file each was held for.
+    _held: dict[str, dict[str, Path]] = field(default_factory=dict[str, dict[str, Path]], init=False, repr=False)
     # Built once per load, so a toolset keeps its state across the run's steps.
     _served: dict[str, AbstractToolset[DepsT]] = field(
         default_factory=dict[str, AbstractToolset[DepsT]], init=False, repr=False
@@ -94,27 +94,31 @@ class LoadAuthoredPlugin(AbstractCapability[DepsT]):
     async def before_tool_execute(
         self, ctx: RunContext[DepsT], *, call: ToolCallPart, tool_def: ToolDefinition, args: dict[str, Any]
     ) -> dict[str, Any]:
+        if tool_def.capability_id != self.id or call.tool_name != LOAD_TOOL:
+            return args
+        if not ctx.tool_call_approved:
+            # A new call: a hold left by an earlier call with a reused id doesn't carry over.
+            self._held.get(ctx.run_id or '', {}).pop(call.tool_call_id, None)
         if (
-            tool_def.capability_id == self.id
-            and call.tool_name == LOAD_TOOL
-            and isinstance(name := args.get('name'), str)
-            and not isinstance(await self._found(name), str)
+            isinstance(name := args.get('name'), str)
+            and not isinstance(path := await self._found(name), str)
             and self._held_policy(name, self._mine(ctx.run_id or '', name)) is None
         ):
-            self._approve(ctx, name)
+            self._approve(ctx, path)
         return args
 
-    def _approve(self, ctx: RunContext[DepsT], name: str) -> None:
-        """Hold the call for the host-code question unless access is full or the user approved this hold.
+    def _approve(self, ctx: RunContext[DepsT], path: Path) -> None:
+        """Hold the call for the host-code question unless access is full or the user approved this hold of `path`.
 
         Only a hold of ours counts, so an approval another rule asked for can't stand in for it.
         """
-        held = self._held.setdefault(ctx.run_id or '', set())
-        if _full_access(ctx) or (ctx.tool_call_approved and ctx.tool_call_id in held):
+        held = self._held.setdefault(ctx.run_id or '', {})
+        call_id = ctx.tool_call_id or ''
+        if _full_access(ctx) or (ctx.tool_call_approved and held.get(call_id) == path):
             return
-        held.add(ctx.tool_call_id or '')
+        held[call_id] = path
         raise require_tool_approval(
-            f'Loads the plugin file {name}.py: its Python runs inside Pax, as you, with your environment.'
+            f'Loads the plugin file {path.name}: its Python runs inside Pax, as you, with your environment.'
         )
 
     async def wrap_run(self, ctx: RunContext[DepsT], *, handler: WrapRunHandler) -> AgentRunResult[object]:
@@ -133,11 +137,12 @@ class LoadAuthoredPlugin(AbstractCapability[DepsT]):
 
         Its tools are callable from your next step; its instructions and hooks apply from the next prompt.
         """
-        if isinstance(missing := await self._found(name), str):
-            return missing
-        # Again here: a file written after `before_tool_execute` found none still loads only with approval.
-        self._approve(ctx, name)
+        if isinstance(path := await self._found(name), str):
+            return path
         run = ctx.run_id or ''
+        # Again here: a file written after `before_tool_execute` found none still loads only with approval.
+        self._approve(ctx, path)
+        self._held.get(run, {}).pop(ctx.tool_call_id or '', None)
         # Checked under the reload lock, against what this run loaded before the pop below.
         refuse = partial(self._held_policy, name, self._mine(run, name))
         # Reloading unloads it first, so the tools this run served for it go now, whether or not the new file loads.

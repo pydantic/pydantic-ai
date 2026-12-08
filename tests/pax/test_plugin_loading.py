@@ -18,15 +18,20 @@ from rich.console import Console
 from pydantic_ai import Agent, DeferredToolRequests, DeferredToolResults, RunContext
 from pydantic_ai.agent import AbstractAgent
 from pydantic_ai.capabilities import AbstractCapability, AgentCapability, Capability, HandleDeferredToolCalls, on_event
+from pydantic_ai.exceptions import ApprovalRequired
 from pydantic_ai.messages import (
     ModelMessage,
     ModelRequest,
     PartStartEvent,
+    ToolCallPart,
     ToolReturnPart,
     UserPromptPart,
 )
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
+from pydantic_ai.models.test import TestModel
 from pydantic_ai.native_tools import AbstractNativeTool
+from pydantic_ai.tools import ToolDefinition
+from pydantic_ai.usage import RunUsage
 from pydantic_ai.workspaces import WorkspaceBackend, WorkspaceRef
 from pydantic_ai_harness.permissions import PermissionRule, Permissions
 from pydantic_ai_harness.plan_mode import PlanModeGuard
@@ -381,8 +386,47 @@ async def test_a_file_written_after_the_hold_check_still_asks(tmp_path: Path, mo
     monkeypatch.setattr(LoadAuthoredPlugin, '_found', written_late)
     script, _, loader = await converse(tmp_path, mode='auto')
     assert script.asked == [LOAD_TOOL]
-    assert 'its Python runs inside Pax, as you' in script.reasons[0]
+    assert 'Loads the plugin file greeter.py: its Python runs inside Pax, as you' in script.reasons[0]
     assert returns(script.requests[3]) == ['Hello, Douwe!']
+    await loader.close('exit')
+
+
+async def test_a_hold_left_by_an_earlier_call_with_the_same_id_does_not_count(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, _, loader = await converse(tmp_path, mode='auto')
+    builtin = loader.loaded('plugin_loading')
+    assert builtin is not None
+    [loading] = cast(list[LoadAuthoredPlugin[None]], builtin.capabilities)
+    path = await loading._found('greeter')  # pyright: ignore[reportPrivateUsage]
+    assert isinstance(path, Path)
+    # An earlier `load` call, held and then denied; a provider reuses its id.
+    loading._held['run'] = {'load': path}  # pyright: ignore[reportPrivateUsage]
+    found = LoadAuthoredPlugin._found  # pyright: ignore[reportPrivateUsage]
+    looked: list[str] = []
+
+    async def written_late(self: LoadAuthoredPlugin[None], name: str) -> str | Path:
+        looked.append(name)
+        return 'not yet' if len(looked) == 1 else await found(self, name)
+
+    monkeypatch.setattr(LoadAuthoredPlugin, '_found', written_late)
+
+    def ctx(*, approved: bool) -> RunContext[None]:
+        return RunContext(
+            deps=None,
+            model=TestModel(),
+            usage=RunUsage(),
+            run_id='run',
+            tool_call_id='load',
+            tool_call_approved=approved,
+        )
+
+    call = ToolCallPart(LOAD_TOOL, {'name': 'greeter'}, tool_call_id='load')
+    tool_def = ToolDefinition(name=LOAD_TOOL, capability_id=loading.id)
+    await loading.before_tool_execute(ctx(approved=False), call=call, tool_def=tool_def, args={'name': 'greeter'})
+    # Approved by another rule's question, not the host-code one.
+    with pytest.raises(ApprovalRequired):
+        await loading.load_plugin(ctx(approved=True), 'greeter')
     await loader.close('exit')
 
 
