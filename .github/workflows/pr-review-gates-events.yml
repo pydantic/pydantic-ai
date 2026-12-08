@@ -22,5 +22,8 @@ concurrency:
 jobs:
   wake:
     runs-on: ubuntu-latest
+    timeout-minutes: 2
     steps:
-      - run: echo 'Pull request or review metadata changed.'
+      # Debounce: a newer event on the PR within this wait cancels this run (see `concurrency`), and
+      # PR Review Gates skips a cancelled wake-up, so a burst of review comments makes one evaluation.
+      - run: sleep 45 && echo 'Pull request or review metadata changed.'
