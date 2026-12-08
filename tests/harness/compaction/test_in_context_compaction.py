@@ -29,6 +29,7 @@ from pydantic_ai.messages import (
 from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings
+from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.settings import ModelSettings, ToolOrOutput
 from pydantic_ai.tools import AgentDepsT
 from pydantic_ai.usage import RequestUsage, UsageLimits
@@ -445,7 +446,17 @@ Excerpts quoted when the conversation was compacted. Their sources are as the su
         )
         await fallback_agent.run('next', message_history=history(), compact=True)
 
-        (_, tool_info), (_, native_info), (_, prompted_info), (_, fallback_info) = recorder.compactions
+        profile = ModelProfile(supports_json_schema_output=True, default_structured_output_mode='prompted')
+        defaulted_agent = Agent(
+            FunctionModel(respond, profile=profile), output_type=Booking, capabilities=[InContextCompaction()]
+        )
+        await defaulted_agent.run('next', message_history=history(), compact=True)
+
+        (_, tool_info), (_, native_info), (_, prompted_info), (_, fallback_info), (_, defaulted_info) = (
+            recorder.compactions
+        )
+        assert defaulted_info.model_request_parameters.output_mode == 'text'
+        assert defaulted_info.model_request_parameters.output_object is None
         assert tool_info.allow_text_output
         assert fallback_info.allow_text_output
         assert [tool.name for tool in tool_info.output_tools] == ['final_result']
