@@ -36,7 +36,7 @@ from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import AgentDepsT, RunContext
 
 from .._operation_backend import durable_unit_scope
-from .._utils import managed_model_scope, reject_serving_wrapper, without_compacted_history
+from .._utils import managed_model_scope, reject_serving_wrapper
 from ._activity_execution import execute_activity
 from ._durability import (
     IMAGE_OUTPUT_UNSUPPORTED_MESSAGE,
@@ -260,7 +260,7 @@ class TemporalModel(WrapperModel):
                 activity=self.request_activity,
                 args=[
                     _RequestParams(
-                        messages=without_compacted_history(self._current_model(), messages),
+                        messages=self._durable_unit_messages(messages, model_settings),
                         model_settings=cast(dict[str, Any] | None, model_settings),
                         model_request_parameters=model_request_parameters,
                         telemetry_mcp_url_ids=model_request_telemetry_url_ids(model_request_parameters),
@@ -309,7 +309,7 @@ class TemporalModel(WrapperModel):
                 activity=self.request_stream_activity,
                 args=[
                     _RequestParams(
-                        messages=without_compacted_history(self._current_model(), messages),
+                        messages=self._durable_unit_messages(messages, model_settings),
                         model_settings=cast(dict[str, Any] | None, model_settings),
                         model_request_parameters=model_request_parameters,
                         telemetry_mcp_url_ids=model_request_telemetry_url_ids(model_request_parameters),
@@ -472,6 +472,13 @@ class TemporalModel(WrapperModel):
     def _model_for_response(self, response: ModelResponse) -> models.Model:
         current = self._current_model()
         return self if isinstance(current, str) else current._model_for_response(response)
+
+    def _durable_unit_messages(
+        self, messages: list[ModelMessage], model_settings: ModelSettings | None
+    ) -> list[ModelMessage]:
+        """The currently active model's; the whole history for an unregistered model ID, whose model the activity builds."""
+        current = self._current_model()
+        return messages if isinstance(current, str) else current._durable_unit_messages(messages, model_settings)
 
     @property
     def model_id(self) -> str:

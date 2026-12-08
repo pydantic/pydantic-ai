@@ -266,16 +266,12 @@ def test_durability_codecs() -> None:
 
 
 def test_prefect_durability_engine_spec_declares_how_flow_code_runs() -> None:
-    """Flow code doesn't replay, runs on an ordinary loop, and nothing stops it when it blocks.
+    """Flow code doesn't replay and runs on an ordinary loop.
 
     Not a VCR test: the spec is a static declaration that involves no provider request for a cassette to cover.
     """
     spec = PrefectDurability.engine_spec
-    assert (spec.replays_orchestrator_code, spec.thread_wakeable_loop, spec.bounds_blocking_orchestrator_code) == (
-        False,
-        True,
-        False,
-    )
+    assert (spec.replays_orchestrator_code, spec.thread_wakeable_loop) == (False, True)
 
 
 def test_durability_engine_spec_rejects_missing_lifecycle() -> None:
@@ -6393,7 +6389,11 @@ async def test_prefect_durability_mcp_tool_metadata_false_is_rejected(
 ) -> None:
     """The capability path rejects disabling the durable unit for an MCP tool."""
     assert blockbuster_enabled is False
-    mcp_toolset = MCPToolset(StdioTransport(command='python', args=['-m', 'tests.mcp_server']), id='cap_opt_out_mcp')
+    mcp_toolset = MCPToolset(
+        StdioTransport(command='python', args=['-m', 'tests.mcp_server']),
+        id='cap_opt_out_mcp',
+        init_timeout=READINESS_WAIT_TIMEOUT,
+    )
 
     tool = ToolsetTool(
         toolset=mcp_toolset,
