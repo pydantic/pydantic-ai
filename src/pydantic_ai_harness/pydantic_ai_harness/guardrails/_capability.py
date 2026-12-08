@@ -522,7 +522,9 @@ class InputGuardrail(AbstractCapability[AgentDepsT]):
             return await handler(request_context)
         if _all_delegated(parts):
             # Messages a delegating agent sent: each is screened, and redacted, on its own.
-            await self._screen_delegated(ctx, request_context.messages, parts)
+            await self._screen_delegated(
+                ctx, request_context.messages, _latest_prompt_parts(ctx.messages, skip_harness_data=ctx.prompt is None)
+            )
             return await handler(request_context)
         if ctx.prompt is not None:
             # A user prompt doesn't leave out the delegating agent's messages that enter the same request.
