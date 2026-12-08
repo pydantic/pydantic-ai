@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Literal
 
 import pytest
 
@@ -25,17 +25,16 @@ from pydantic_ai._deferred_capabilities import parse_loaded_capabilities
 from pydantic_ai.capabilities import MCP, Capability, CombinedCapability, DynamicCapability
 from pydantic_ai.capabilities.hooks import Hooks
 from pydantic_ai.messages import InstructionDeltaPart
+from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.toolsets._deferred_capability_loader import LOAD_CAPABILITY_TOOL_NAME
 
 from .conftest import iter_message_parts
 
-pytestmark = pytest.mark.anyio
-
 APPROVAL_SUFFIX = " (needs the user's approval to load)"
 
 
-def _browser(defer_loading: Any = 'requires_approval') -> Capability[object]:
+def _browser(defer_loading: bool | Literal['requires_approval'] = 'requires_approval') -> Capability[object]:
     def open_page(url: str) -> str:
         return f'opened {url}'
 
@@ -166,7 +165,7 @@ async def test_load_from_code_is_not_gated() -> None:
     hooks = Hooks[object]()
 
     @hooks.on.before_model_request
-    async def load_browser(ctx: RunContext[object], request_context: Any) -> Any:
+    async def load_browser(ctx: RunContext[object], request_context: ModelRequestContext) -> ModelRequestContext:
         ctx.load_capability('browser')
         return request_context
 
@@ -238,6 +237,18 @@ def test_requires_approval_validation_matches_true() -> None:
             )
 
 
+def test_misspelled_requires_approval_is_rejected() -> None:
+    """A typo like `'require_approval'` would leave the capability always on, so it's an error."""
+    mcp = {
+        'url': 'https://mcp.example.com/sse',
+        'id': 'search-mcp',
+        'description': 'Search MCP server.',
+        'defer_loading': 'require_approval',
+    }
+    with pytest.raises(UserError, match="`defer_loading='require_approval'`, which isn't `True`, `False` or"):
+        Agent.from_spec({'model': 'test', 'capabilities': [{'MCP': mcp}]})
+
+
 def test_requires_approval_round_trips_through_a_spec() -> None:
     pytest.importorskip('mcp', reason='mcp package not installed')
     agent = Agent.from_spec(
@@ -255,5 +266,5 @@ def test_requires_approval_round_trips_through_a_spec() -> None:
             ],
         }
     )
-    children = agent._root_capability.capabilities  # pyright: ignore[reportPrivateUsage]
+    children = agent.root_capability.capabilities
     assert next(c for c in children if isinstance(c, MCP)).defer_loading == 'requires_approval'

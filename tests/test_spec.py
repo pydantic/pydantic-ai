@@ -1111,6 +1111,40 @@ class TestBuildSchemaTypes:
         assert [type(c) for c in capabilities if isinstance(c, MyThinking)] == [MyThinking]
 
     @pytest.mark.skipif(not jsonschema_imports_successful(), reason='jsonschema not installed')
+    def test_inherited_field_hints_decorated_init_with_required_callable_publishes_no_form(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        """A decorated `__init__` taking a required callable publishes no entry, as when every hint resolves as written.
+
+        `Thinking.defer_loading` names `Literal`, which this class's module doesn't import. Not a VCR test: schema
+        generation runs before any model request.
+        """
+        bare_module = ModuleType('bare_callable_thinking')
+        bare_module.__dict__['Callable'] = Callable
+        monkeypatch.setitem(sys.modules, 'bare_callable_thinking', bare_module)
+
+        class KeyedThinking(Thinking):
+            pass
+
+        KeyedThinking.__module__ = 'bare_callable_thinking'
+        KeyedThinking.__annotations__ = {'key': 'Callable[[str], str]'}
+        keyed = dataclass(kw_only=True)(KeyedThinking)
+        generated_init = keyed.__init__
+
+        @functools.wraps(generated_init)
+        def decorated_init(self: Any, *args: Any, **kwargs: Any) -> None:
+            generated_init(self, *args, **kwargs)
+
+        keyed.__init__ = decorated_init  # pyright: ignore[reportAttributeAccessIssue]
+
+        with warnings.catch_warnings():
+            warnings.simplefilter('error')
+            schema = AgentSpec.model_json_schema_with_capabilities([keyed])
+        assert [key for key in schema['$defs'] if key.endswith('_KeyedThinking')] == []
+        name_only = {'model': 'test', 'capabilities': ['KeyedThinking']}
+        assert list(validator_for(schema)(schema).iter_errors(name_only)) != []
+
+    @pytest.mark.skipif(not jsonschema_imports_successful(), reason='jsonschema not installed')
     def test_inherited_field_hints_final_field_capability_schema(self):
         """A subclass of `Thinking` with a `Final` field keeps the name-only entry, with no warning.
 

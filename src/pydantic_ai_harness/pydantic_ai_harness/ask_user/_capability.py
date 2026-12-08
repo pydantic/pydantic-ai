@@ -7,7 +7,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from datetime import timedelta
 from functools import partial
-from typing import TYPE_CHECKING, Any, ClassVar, overload
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, overload
 
 from pydantic import JsonValue, TypeAdapter, ValidationError
 from typing_extensions import TypeIs
@@ -130,7 +130,7 @@ class AskUser(AbstractCapability[AgentDepsT]):
             timeout: float | None = None,
             id: str | None = 'ask_user',
             description: str | None = None,
-            defer_loading: bool = False,
+            defer_loading: bool | Literal['requires_approval'] = False,
         ) -> None: ...
 
         @overload
@@ -141,7 +141,7 @@ class AskUser(AbstractCapability[AgentDepsT]):
             timeout: float | None = None,
             id: str | None = 'ask_user',
             description: str | None = None,
-            defer_loading: bool = False,
+            defer_loading: bool | Literal['requires_approval'] = False,
         ) -> None: ...
 
         def __init__(
@@ -151,7 +151,7 @@ class AskUser(AbstractCapability[AgentDepsT]):
             timeout: float | None = None,
             id: str | None = 'ask_user',
             description: str | None = None,
-            defer_loading: bool = False,
+            defer_loading: bool | Literal['requires_approval'] = False,
         ) -> None: ...
 
     # Core reads this signature to generate the spec's JSON schema. Inherited, core reads `__init__`, and generating
@@ -165,7 +165,7 @@ class AskUser(AbstractCapability[AgentDepsT]):
         timeout: None = None,
         id: str | None = 'ask_user',
         description: str | None = None,
-        defer_loading: bool = False,
+        defer_loading: bool | Literal['requires_approval'] = False,
     ) -> AskUser[AgentDepsT]:
         """Build from an agent spec, where `answerer` and `timeout` can only be `None`, which defers every call."""
         return cls(answerer=answerer, timeout=timeout, id=id, description=description, defer_loading=defer_loading)

@@ -84,7 +84,7 @@ def capability_loader_target(cls: type[AbstractCapability[None]]) -> Callable[..
     return cls if owner is AbstractCapability else cls.from_spec
 
 
-def spec_parameters(function: Callable[..., object]) -> dict[str, str]:
+def spec_parameters(function: Callable[..., object], cls: type | None = None) -> dict[str, str]:
     """The parameters of `function` a spec can set, each with why it counts.
 
     A parameter counts when its type, once callables and type variables are filtered out as the schema builder does,
@@ -96,7 +96,7 @@ def spec_parameters(function: Callable[..., object]) -> dict[str, str]:
         if parameter.name in ('self', 'cls') or parameter.kind in _VARIADIC:
             continue
         try:
-            hint: object = get_function_type_hints(function, include_keys={parameter.name}).get(parameter.name, Any)
+            hint: object = _hint(function, parameter.name, cls).get(parameter.name, Any)
         except (NameError, TypeError, AttributeError) as error:
             parameters[parameter.name] = f'its type hint does not resolve ({type(error).__name__}: {error})'
             continue
@@ -308,12 +308,12 @@ def check_capability_parameters(cls: type[AbstractCapability[None]], schema: Jso
     """
     name = cls.get_serialization_name()
     assert name is not None
-    settable = spec_parameters(cls.__init__)
+    settable = spec_parameters(cls.__init__, cls)
     assert left_out.keys() <= settable.keys(), f'Remove the left-out entries `{name}` no longer takes'
     target = capability_loader_target(cls)
     forms = capability_forms(schema, name)
     if not forms:
-        target_settable = spec_parameters(_hinted(target))
+        target_settable = spec_parameters(_hinted(target), target if isinstance(target, type) else None)
         unspecifiable = [
             p.name
             for p in inspect.signature(target).parameters.values()

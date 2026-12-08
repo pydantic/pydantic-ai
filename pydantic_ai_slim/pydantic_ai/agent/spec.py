@@ -688,7 +688,11 @@ def _capability_schema_target(cls: type[Any]) -> Any:
     overridden = getattr(cls.from_spec, '__func__', None) is not AbstractCapability.from_spec.__func__
     # A hint inherited from a base class may name something that `cls`'s module doesn't import, like `Literal`, and
     # resolves in the module of the class declaring it, so a decorated `__init__` is as good as a generated one.
-    if overridden or not (has_generated_dataclass_init(cls) or init_hints_resolve_in_declaring_modules(cls)):
+    if not overridden and not has_generated_dataclass_init(cls) and init_hints_resolve_in_declaring_modules(cls):
+        # A decorated `__init__` whose hints resolve as written is the schema target, as above: a class a spec can't
+        # build forms for (say, with a required callable) publishes none, not a name-only entry that can't load.
+        return cls.__init__
+    if overridden or not has_generated_dataclass_init(cls):
         return cls.from_spec
     # Any exception while building the spec forms keeps the class on from_spec, not only the ones a hint is known to
     # raise: its name-only entry always builds.

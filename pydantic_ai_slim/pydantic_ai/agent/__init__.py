@@ -6136,6 +6136,15 @@ def _reject_nested_deferral(capability: AbstractCapability[Any]) -> None:
             )
 
 
+def _validate_defer_loading(cap: AbstractCapability[Any]) -> None:
+    """Reject a `defer_loading` that isn't a bool or `'requires_approval'`: a typo would leave the capability always on."""
+    if not isinstance(cap.defer_loading, bool) and cap.defer_loading != 'requires_approval':
+        raise exceptions.UserError(
+            f"`{type(cap).__name__}` has `defer_loading={cap.defer_loading!r}`, which isn't `True`, `False` or "
+            "`'requires_approval'`."
+        )
+
+
 def _validate_capability_ids(capabilities: Sequence[AbstractCapability[Any]]) -> set[str]:
     """Validate capability `id`s and return the set of explicit ones.
 
@@ -6153,6 +6162,7 @@ def _validate_capability_ids(capabilities: Sequence[AbstractCapability[Any]]) ->
     """
     owners: dict[str, AbstractCapability[Any]] = {}
     for cap in capabilities:
+        _validate_defer_loading(cap)
         if is_deferred(cap) and cap._has_get_workspace:  # pyright: ignore[reportPrivateUsage]
             raise exceptions.UserError(
                 f"`{type(cap).__name__}` supplies the run's workspace, which is chosen when the run starts, so it "
