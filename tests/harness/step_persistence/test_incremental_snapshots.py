@@ -262,10 +262,10 @@ class TestIncrementalSnapshots:
 
                 async def on_run_error(self, ctx: RunContext[None], *, error: BaseException) -> AgentRunResult[Any]:
                     nonlocal locked, puts_before_rescue
-                    if locked:
-                        await anyio.to_thread.run_sync(writer.execute, 'COMMIT')
-                        locked = False
-                        puts_before_rescue = media.puts
+                    assert locked
+                    await anyio.to_thread.run_sync(writer.execute, 'COMMIT')
+                    locked = False
+                    puts_before_rescue = media.puts
                     raise error
 
             agent = Agent(
