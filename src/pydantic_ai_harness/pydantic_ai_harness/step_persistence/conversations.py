@@ -218,8 +218,6 @@ def conversation_text(messages: Sequence[ModelMessage]) -> str:
 
 _MEDIA_THRESHOLD = 64 * 1024
 _MESSAGE = TypeAdapter(ModelMessage, config=ConfigDict(ser_json_bytes='base64'))
-_KEEP_PREFIX = "CAST(ifnull(substr(CAST({0} AS BLOB), 1, ?), '') || ? AS TEXT)"
-"""A column's first UTF-8 bytes and then the bound ones, as text; text functions would stop at a NUL."""
 _WRITTEN_CONVERSATIONS = 64
 """How many conversations' last writes a store remembers, so a long-lived store doesn't grow with them."""
 
@@ -234,15 +232,14 @@ def _message_json(message: ModelMessage) -> bytes:
 
 @dataclass(frozen=True)
 class _Written:
-    """A conversation as a store last wrote it: per message, a digest of its JSON and its UTF-8 end in each column."""
+    """A conversation as a store last wrote it: per message, a digest of its JSON and where it ends in each column."""
 
+    token: str
+    """The write's ID in `conversation_writes`, which any later write replaces."""
     revision: int
-    updated_at: datetime
     digests: tuple[bytes, ...]
     message_ends: tuple[int, ...]
     text_ends: tuple[int, ...]
-    size: tuple[int, int]
-    """Both columns' UTF-8 lengths."""
 
 
 class SqliteSessionStore:
@@ -272,6 +269,7 @@ class SqliteSessionStore:
                 'id TEXT PRIMARY KEY, revision INTEGER NOT NULL, metadata TEXT NOT NULL, '
                 'messages TEXT NOT NULL, search_text TEXT NOT NULL, updated_at TEXT NOT NULL)'
             )
+            conn.execute('CREATE TABLE IF NOT EXISTS conversation_writes (id TEXT PRIMARY KEY, token TEXT NOT NULL)')
             # `updated_at` is stored after the transcript, so ordering by it without an index reads every transcript.
             conn.execute('CREATE INDEX IF NOT EXISTS conversations_updated_at ON conversations (updated_at DESC, id)')
             # As `listing(order_by='created_at')` sorts, so it reads no more of the table than the default order does.
@@ -319,75 +317,79 @@ class SqliteSessionStore:
         Returns `None` when the row is no longer the one `written` describes.
         """
         digests: list[bytes] = []
-        tail: list[tuple[bytes, bytes]] = []
+        tail: list[tuple[str, str]] = []
         for index, message in enumerate(messages):
             data = _message_json(message)
             digests.append(blake2b(data, digest_size=16).digest())
             if not tail and written and index < len(written.digests) and written.digests[index] == digests[-1]:
                 continue
-            tail.append((await self._fragment(message, data), conversation_text([message]).encode()))
+            tail.append((await self._fragment(message, data), conversation_text([message]).replace('\0', ' ')))
         shared = len(messages) - len(tail)
         message_ends = list(written.message_ends[:shared]) if written else []
         text_ends = list(written.text_ends[:shared]) if written else []
         prefix = (message_ends[-1], text_ends[-1]) if message_ends else (0, 0)
-        message_tail: list[bytes] = []
-        text_tail: list[bytes] = []
+        message_tail: list[str] = []
+        text_tail: list[str] = []
         for index, (fragment, text) in enumerate(tail, shared):
-            message_tail.append((b'[' if index == 0 else b',') + fragment)
+            message_tail.append(('[' if index == 0 else ',') + fragment)
             message_ends.append((message_ends[-1] if message_ends else 0) + len(message_tail[-1]))
             end = text_ends[-1] if text_ends else 0
             if text:
-                text_tail.append((b'\n' if end else b'') + text)
+                text_tail.append(('\n' if end else '') + text)
                 end += len(text_tail[-1])
             text_ends.append(end)
+        token = uuid4().hex
         saved = await run_sync(
             self._save,
             expected,
             summary,
             prefix,
-            b''.join(message_tail) + (b'' if messages else b'[') + b']',
-            b''.join(text_tail),
-            written if shared else None,
+            ''.join(message_tail) + ('' if messages else '[') + ']',
+            ''.join(text_tail),
+            written.token if written and shared else None,
+            token,
         )
         if saved is None:
             return None
         return saved, _Written(
+            token=token,
             revision=saved.revision,
-            updated_at=saved.updated_at,
             digests=tuple(digests),
             message_ends=tuple(message_ends),
             text_ends=tuple(text_ends),
-            size=(message_ends[-1] + 1, text_ends[-1]) if messages else (2, 0),
         )
 
-    async def _fragment(self, message: ModelMessage, data: bytes) -> bytes:
+    async def _fragment(self, message: ModelMessage, data: bytes) -> str:
         """The stored JSON of `message`, whose JSON is `data`: with its large media and text in the media store."""
         if not may_externalize(data, threshold_bytes=_MEDIA_THRESHOLD):
-            return data
+            return data.decode()
         payload = await externalize_media(
             _MESSAGE.dump_python(message, mode='json'), media_store=self.media, threshold_bytes=_MEDIA_THRESHOLD
         )
-        return json.dumps(payload).encode()
+        return json.dumps(payload)
 
     def _save(
         self,
         expected: int,
         summary: ConversationSummary,
         prefix: tuple[int, int],
-        messages: bytes,
-        text: bytes,
-        written: _Written | None,
+        messages: str,
+        text: str,
+        kept_token: str | None,
+        token: str,
     ) -> ConversationSummary | None:
         with self._connection() as conn:
             conn.execute('BEGIN IMMEDIATE')
             row = conn.execute(
-                'SELECT metadata, length(CAST(messages AS BLOB)), length(CAST(search_text AS BLOB)) '
-                'FROM conversations WHERE id = ?',
+                'SELECT metadata, token FROM conversations LEFT JOIN conversation_writes USING (id) WHERE id = ?',
                 (summary.id,),
             ).fetchone()
+            if row is None and expected != 0:
+                raise SessionConflict('Session was deleted. Start a new session before saving.')
+            if row is not None and kept_token is not None and row[1] != kept_token:
+                return None
+            conn.execute('INSERT OR REPLACE INTO conversation_writes VALUES (?, ?)', (summary.id, token))
             if row is None:
-                if expected != 0:
-                    raise SessionConflict('Session was deleted. Start a new session before saving.')
                 summary = replace(summary, created_at=summary.created_at or summary.updated_at)
                 conn.execute(
                     'INSERT INTO conversations VALUES (?, ?, ?, ?, ?, ?)',
@@ -395,8 +397,8 @@ class SqliteSessionStore:
                         summary.id,
                         summary.revision,
                         self._summary.dump_json(summary).decode(),
-                        messages.decode(),
-                        text.decode(),
+                        messages,
+                        text,
                         summary.updated_at.isoformat(),
                     ),
                 )
@@ -404,8 +406,6 @@ class SqliteSessionStore:
             prior = self._summary.validate_json(row[0])
             if prior.revision != expected:
                 raise SessionConflict('Session changed in another process. Resume it again before continuing.')
-            if written is not None and (prior.updated_at, row[1:]) != (written.updated_at, written.size):
-                return None
             # Preserve a background naming commit which raced with this content save. New content is activity,
             # so it lists an archived conversation again.
             summary = replace(
@@ -421,8 +421,8 @@ class SqliteSessionStore:
                 created_at=prior.created_at or prior.updated_at,
             )
             conn.execute(
-                f'UPDATE conversations SET revision=?, metadata=?, messages={_KEEP_PREFIX.format("messages")}, '
-                f'search_text={_KEEP_PREFIX.format("search_text")}, updated_at=? WHERE id=?',
+                'UPDATE conversations SET revision=?, metadata=?, messages=substr(messages, 1, ?) || ?, '
+                'search_text=substr(search_text, 1, ?) || ?, updated_at=? WHERE id=?',
                 (
                     summary.revision,
                     self._summary.dump_json(summary).decode(),
@@ -580,6 +580,7 @@ class SqliteSessionStore:
             deleted = conn.execute('DELETE FROM conversations WHERE id=? AND revision=?', (source.id, source.revision))
             if deleted.rowcount != 1:
                 raise SessionConflict('Session changed or was deleted. Refresh the browser.')
+            conn.execute('DELETE FROM conversation_writes WHERE id=?', (source.id,))
             tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
             if 'runs' in tables:
                 for table in ('events', 'snapshots', 'snapshot_idempotency_keys', 'tool_effects'):
