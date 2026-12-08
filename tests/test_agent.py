@@ -79,6 +79,7 @@ from pydantic_ai._output import (
     OutputSpec,
     PromptedOutput,
     TextOutput,
+    mark_tool_calls_finished,
 )
 from pydantic_ai.agent import AbstractAgent, AgentRunResult, EventStreamHandler, WrapperAgent
 from pydantic_ai.capabilities import (
@@ -7080,10 +7081,11 @@ def test_incomplete_response_function_tool_call_after_a_valid_output_is_retried_
         if len(messages) == 1:
             return ModelResponse(
                 parts=[
-                    ToolCallPart(info.output_tools[0].name, '{"name": "Paris", "population": 3}'),
+                    ToolCallPart(info.output_tools[0].name, '{"name": "Paris", "population": 3}', tool_call_id='out'),
                     ToolCallPart('get_weather', '{"city": "Paris"}'),
                 ],
                 state='incomplete',
+                metadata=mark_tool_calls_finished(None, ['out']),
             )
         return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, '{"name": "Lyon", "population": 2}')])
 
@@ -7121,20 +7123,29 @@ def test_incomplete_response_with_only_text_is_unchanged():
     assert Agent(FunctionModel(respond)).run_sync('Hello').output == 'partial answer'
 
 
-def test_incomplete_response_only_cuts_off_its_last_tool_call():
-    """Only the last tool call of the response can have been cut off, so an earlier one is validated as usual.
+@pytest.mark.parametrize(
+    'finished',
+    [['first'], ['last'], [], ['first', 'last']],
+    ids=['last-unfinished', 'earlier-unfinished', 'none-finished', 'all-finished'],
+)
+def test_incomplete_response_cuts_off_each_tool_call_whose_own_block_did_not_finish(finished: list[str]):
+    """Any tool call whose own block didn't finish is refused, not only the last one, and none of them runs.
 
-    The calls are validated up front, so the run raises on the last call before the first one has run.
+    The calls are validated up front, so the run raises on the unfinished call before the others have run. Only
+    when every call's block finished, so just the terminal event is missing, do they run.
     """
     ran: list[str] = []
 
-    def respond(_: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) > 1:
+            return ModelResponse(parts=[TextPart('done')])
         return ModelResponse(
             parts=[
                 ToolCallPart('get_weather', '{"city": "Lyon"}', tool_call_id='first'),
                 ToolCallPart('get_weather', '{"city": "Paris"}', tool_call_id='last'),
             ],
             state='incomplete',
+            metadata=mark_tool_calls_finished(None, finished),
         )
 
     recorder = _RecordValidateCalls()
@@ -7142,13 +7153,18 @@ def test_incomplete_response_only_cuts_off_its_last_tool_call():
 
     @agent.tool_plain
     def get_weather(city: str) -> str:
-        ran.append(city)  # pragma: no cover
-        return 'sunny'  # pragma: no cover
+        ran.append(city)
+        return 'sunny'
 
-    with pytest.raises(IncompleteToolCall, match=_STREAM_ENDED_MATCH):
-        agent.run_sync('Hello')
-    assert recorder.calls == ['get_weather']
-    assert ran == []
+    if len(finished) == 2:
+        assert agent.run_sync('Hello').output == 'done'
+        assert ran == ['Lyon', 'Paris']
+    else:
+        with pytest.raises(IncompleteToolCall, match=_STREAM_ENDED_MATCH):
+            agent.run_sync('Hello')
+        assert ran == []
+        # A finished call before the unfinished one is validated, as validation is up front. It doesn't run.
+        assert recorder.calls == (['get_weather'] if finished == ['first'] else [])
 
 
 async def test_streamed_incomplete_output_tool_call_raises_before_validation():

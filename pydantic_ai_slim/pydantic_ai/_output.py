@@ -3,7 +3,7 @@ from __future__ import annotations as _annotations
 import inspect
 import json
 from abc import ABC, abstractmethod
-from collections.abc import Awaitable, Callable, Container, Generator, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Container, Generator, Iterable, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -191,52 +191,62 @@ def are_tool_call_args_cut_off(call: _messages.ToolCallPart) -> bool:
     return False
 
 
-# Internal, not public API: on a streamed response recorded as `'incomplete'`, whether the provider ended the block of
-# its last tool call before the stream stopped, so only the terminal event is missing. A response without it, such as one
-# from a provider that has no such signal or from a client-supplied history, counts that call as cut off.
-_LAST_TOOL_CALL_FINISHED_KEY = 'last_tool_call_finished'
+# Internal, not public API: on a streamed response recorded as `'incomplete'`, the ids of the tool calls whose own
+# block the provider ended before the stream stopped, so for those only the terminal event is missing. A response
+# without the record, such as one from a provider that has no such signal or from a client-supplied history, counts
+# every one of its tool calls as cut off.
+_FINISHED_TOOL_CALL_IDS_KEY = 'finished_tool_call_ids'
 
 
-def mark_last_tool_call_finished(metadata: dict[str, Any] | None) -> dict[str, Any]:
-    """Return a copy of `metadata` recording that the response's last tool call finished before its stream stopped."""
+def mark_tool_calls_finished(metadata: dict[str, Any] | None, tool_call_ids: Iterable[str]) -> dict[str, Any]:
+    """Return a copy of `metadata` recording that these tool calls finished before the response's stream stopped."""
     namespace = (metadata or {}).get(_PYDANTIC_AI_METADATA_KEY)
     return {
         **(metadata or {}),
         _PYDANTIC_AI_METADATA_KEY: {
             **(namespace if _utils.is_str_dict(namespace) else {}),
-            _LAST_TOOL_CALL_FINISHED_KEY: True,
+            _FINISHED_TOOL_CALL_IDS_KEY: list(tool_call_ids),
         },
     }
 
 
-def is_last_tool_call_marked_finished(response: _messages.ModelResponse) -> bool:
-    """Whether `mark_last_tool_call_finished` recorded that the response's last tool call finished."""
+def _finished_tool_call_ids(response: _messages.ModelResponse) -> set[str]:
+    """The ids `mark_tool_calls_finished` recorded on the response, if any."""
     namespace = (response.metadata or {}).get(_PYDANTIC_AI_METADATA_KEY)
-    return _utils.is_str_dict(namespace) and namespace.get(_LAST_TOOL_CALL_FINISHED_KEY) is True
+    ids = namespace.get(_FINISHED_TOOL_CALL_IDS_KEY) if _utils.is_str_dict(namespace) else None
+    return {i for i in ids if isinstance(i, str)} if isinstance(ids, list) else set()
 
 
 def is_tool_call_cut_off(response: _messages.ModelResponse, call: _messages.ToolCallPart | None = None) -> bool:
     """Whether the response was cut off mid-tool-call, which is decided from the response alone, before any validation.
 
-    When `call` is given, only whether it is the tool call that was cut off. Only the response's last tool call can
-    have been cut off, in one of two ways:
+    When `call` is given, only whether it is a tool call that was cut off. A call can have been cut off in one of
+    two ways:
 
-    - `finish_reason == 'length'`: the token limit ended the response, so the call is cut off when its arguments
-      are empty or JSON that doesn't parse (see `are_tool_call_args_cut_off`). Arguments that parse are complete.
-    - `state == 'incomplete'`: the stream ended before the provider's terminal event. The call counts as cut off
-      even if its arguments parse, unless its own block finished before the stream stopped (the provider sent the
-      event that ends it, so only the terminal event is missing), which the response records when it's built.
-      A response without that record, such as one from a provider with no such signal, counts the call as cut off.
+    - `finish_reason == 'length'`: the token limit ended the response, which can only cut off its last tool call.
+      That call is cut off when its arguments are empty or JSON that doesn't parse (see `are_tool_call_args_cut_off`).
+      Arguments that parse are complete.
+    - `state == 'incomplete'`: the stream ended before the provider's terminal event. Every tool call counts as cut
+      off even if its arguments parse, unless its own block finished before the stream stopped (the provider sent
+      the event that ends it, so only the terminal event is missing), which the response records when it's built.
+      A response without that record, such as one from a provider with no such signal, counts every call as cut off.
     """
-    if not (
-        response.parts
-        and isinstance(tool_call := response.parts[-1], _messages.ToolCallPart)
-        and (call is None or call.tool_call_id == tool_call.tool_call_id)
-    ):
-        return False
     if response.finish_reason == 'length':
-        return are_tool_call_args_cut_off(tool_call)
-    return response.state == 'incomplete' and not is_last_tool_call_marked_finished(response)
+        return bool(
+            response.parts
+            and isinstance(tool_call := response.parts[-1], _messages.ToolCallPart)
+            and (call is None or call.tool_call_id == tool_call.tool_call_id)
+            and are_tool_call_args_cut_off(tool_call)
+        )
+    if response.state != 'incomplete':
+        return False
+    finished = _finished_tool_call_ids(response)
+    return any(
+        isinstance(part, _messages.ToolCallPart)
+        and part.tool_call_id not in finished
+        and (call is None or call.tool_call_id == part.tool_call_id)
+        for part in response.parts
+    )
 
 
 def truncated_output_message(max_tokens: int | None) -> str:

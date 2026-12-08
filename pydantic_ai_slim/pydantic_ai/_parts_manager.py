@@ -242,19 +242,19 @@ class ModelResponsePartsManager:
 
         A streamed model calls this from the event that ends a tool call's block (such as Anthropic's
         `content_block_stop`), so a stream that stops later can tell a call whose arguments were complete from one
-        cut off mid-block: see `last_tool_call_finished`. A tool call that arrives whole in one event counts as
+        cut off mid-block: see `finished_tool_call_ids`. A tool call that arrives whole in one event counts as
         finished already; one streamed as deltas with no end signal stays unfinished.
         """
         if (part_index := self._vendor_id_to_part_index.get(vendor_part_id)) is not None:
             self._finished_part_indices.add(part_index)
 
-    def last_tool_call_finished(self) -> bool:
-        """Whether the last part `get_parts()` returns is a tool call whose block the provider ended."""
-        for index in range(len(self._parts) - 1, -1, -1):
-            part = self._parts[index]
-            if not isinstance(part, ToolCallPartDelta):
-                return index in self._finished_part_indices and isinstance(self._materialized_part(index), ToolCallPart)
-        return False
+    def finished_tool_call_ids(self) -> list[str]:
+        """The ids of the tool calls `get_parts()` returns whose block the provider ended."""
+        return [
+            part.tool_call_id
+            for index in sorted(self._finished_part_indices)
+            if isinstance(part := self._materialized_part(index), ToolCallPart)
+        ]
 
     def get_part(self, index: int) -> ManagedPart:
         """Return the part its `PartStartEvent` gave `index`, restored as `get_parts()` restores it.

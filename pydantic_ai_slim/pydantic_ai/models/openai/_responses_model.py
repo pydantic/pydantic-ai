@@ -59,7 +59,7 @@ from ... import ModelHTTPError, UnexpectedModelBehavior, _utils, usage
 from ..._file_input import NamedToolFiles
 from ..._http import to_httpx2_timeout
 from ..._instrumentation import current_model_request_span, get_instructions
-from ..._output import mark_last_tool_call_finished
+from ..._output import mark_tool_calls_finished
 from ..._run_context import RunContext
 from ..._special_tokens import break_special_tokens
 from ..._thinking_part import render_replayed_thinking
@@ -354,6 +354,20 @@ def batch_module():
     from . import _batch
 
     return _batch
+
+
+def _finished_tool_call_ids(response: responses.Response, parts: list[ModelResponsePart]) -> list[str]:
+    """The ids of the tool calls of a non-streamed response whose own item finished.
+
+    A non-streamed response holds each output item whole, so a call whose own item finished has complete
+    arguments even when the response itself is still pending.
+    """
+    finished_item_ids = {
+        item.id
+        for item in response.output
+        if isinstance(item, responses.ResponseFunctionToolCall) and item.status in (None, 'completed')
+    }
+    return [part.tool_call_id for part in parts if isinstance(part, ToolCallPart) and part.id in finished_item_ids]
 
 
 @dataclass(init=False)
@@ -1278,15 +1292,8 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             provider_details['refusal'] = refusal_text
 
         metadata: dict[str, Any] | None = None
-        if (
-            state == 'incomplete'
-            and response.output
-            and isinstance(last_item := response.output[-1], responses.ResponseFunctionToolCall)
-            and last_item.status in (None, 'completed')
-        ):
-            # A non-streamed response holds each output item whole, and this call's own item finished: only the
-            # response itself is still pending, so the call's arguments are complete.
-            metadata = mark_last_tool_call_finished(None)
+        if state == 'incomplete' and (finished_ids := _finished_tool_call_ids(response, items)):
+            metadata = mark_tool_calls_finished(None, finished_ids)
 
         return ModelResponse(
             # OpenAI says not to run the actions of a response that didn't complete. Some compatible APIs send no status.

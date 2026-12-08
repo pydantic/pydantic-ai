@@ -836,7 +836,7 @@ print(result.output)
     tool alike, whose arguments were cut off into JSON that doesn't parse, or into no arguments that the tool's
     schema doesn't accept, raises [`IncompleteToolCall`][pydantic_ai.exceptions.IncompleteToolCall] (a subclass of
     `OutputTokenLimitExceeded`, itself an `UnexpectedModelBehavior`) right away, before any validate hook (such as one
-    that repairs JSON) runs on it. The last tool call of a response whose stream ended before the provider's terminal
+    that repairs JSON) runs on it. A tool call of a response whose stream ended before the provider's terminal
     event (its `state` is `'incomplete'`) counts as cut off even when its arguments parse, as nothing confirms it
     finished, unless its own block finished before the stream stopped (Anthropic's `content_block_stop`, OpenAI
     Responses' `output_item.done`, or a call a provider sends whole in one event). A function tool call in a response
