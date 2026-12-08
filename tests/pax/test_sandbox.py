@@ -3169,14 +3169,54 @@ async def test_a_computer_use_record_carries_the_trust_the_sandbox_is_held_to(
     session = Session(agent, deps=None, plugins=loaded.capabilities, workspace=checkout)
     session.trust = WorkspaceTrust(scope=trust_scope(checkout), trusted=False)
     loaded.host.conversation = session
+    await plugin_of(loaded).computer_use_command(['on'])
     await plugin_of(loaded).command(['fake'])
     await session.prompt('go')
-    sandbox = plugin_of(loaded).sandbox(history_sandbox(session.messages), session.messages)
 
-    await plugin_of(loaded)._record_computer_use(sandbox, on=False)  # pyright: ignore[reportPrivateUsage]
+    await plugin_of(loaded).computer_use_command(['off'])
 
     last = session.messages[-1]
     assert isinstance(last, ModelResponse) and last.metadata == {COMPUTER_USE: False, SANDBOX_AUTHORITY: 'none'}
+
+
+async def test_a_fresh_process_resuming_the_history_reads_the_trust_the_sandbox_ran_with(
+    checkout: Path, provider: FakeProvider
+) -> None:
+    """A plugin that holds nothing in memory still reads the recorded trust from the history it resumes."""
+    seen: list[Authority] = []
+
+    class Probe(AbstractCapability[None]):
+        async def before_run(self, ctx: RunContext[None]) -> None:
+            seen.append(await ctx.workspace.authority_of('AGENTS.md'))
+
+    async def respond(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        yield 'done'
+
+    first = load(checkout)
+    first_session = Session(
+        Agent(FunctionModel(stream_function=respond), deps_type=type(None)),
+        deps=None,
+        plugins=first.capabilities,
+        workspace=checkout,
+    )
+    first_session.trust = WorkspaceTrust(scope=trust_scope(checkout), trusted=False)
+    first.host.conversation = first_session
+    await plugin_of(first).command(['fake'])
+    await first_session.prompt('go')
+
+    resumed = load(checkout)
+    session = Session(
+        Agent(FunctionModel(stream_function=respond), deps_type=type(None)),
+        deps=None,
+        plugins=[*resumed.capabilities, Probe()],
+        workspace=checkout,
+    )
+    session.trust = WorkspaceTrust(scope=trust_scope(checkout), trusted=True)
+    session.replace_messages(first_session.messages)
+    resumed.host.conversation = session
+    await session.prompt('again')
+
+    assert seen == ['none']
 
 
 @pytest.mark.moves_cache_prefix(reason='the test rewinds a conversation past a run')
