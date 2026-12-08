@@ -278,7 +278,7 @@ class _ServerTools(WrapperToolset[AgentDepsT]):
                     # policy keyed on `toolset_id` still sees the server's tools.
                     toolset_id=tool.tool_def.toolset_id
                     if tool.tool_def.toolset_id is not None
-                    else tool.toolset._explicit_id,  # pyright: ignore[reportPrivateUsage]
+                    else tool.toolset._explicit_id,
                     # The capability offers no native MCP tool at `'none'`, so a local tool never steps aside for one.
                     unless_native=None,
                 ),
