@@ -2850,8 +2850,9 @@ Pax for a new tool it can write a plugin file into the plugins folder and use it
 runs included, without a restart or `/plugins reload`.
 
 - Only plugin files in the plugins folder qualify, not symlinks. Plugins from elsewhere (a project's, a package's),
-  process-scoped plugins, and a loaded plugin whose capabilities hook the run or build themselves per run (it may enforce a policy)
-  are left to you, with `/plugins reload NAME`.
+  process-scoped plugins, and a loaded plugin that may enforce a policy (its capabilities hook the run or build
+  themselves per run, or it handles `turn_start`, which can rewrite or refuse a prompt) are left to you, with
+  `/plugins reload NAME`.
 - The plugin loads through the `/plugins reload` path, in this session only. A file that fails to import or set up
   loads nothing, and the model is told why; a plugin that rejects its settings is reported without them.
 - Its tools are callable from the model's next step; a new version of a plugin the turn started with applies from
