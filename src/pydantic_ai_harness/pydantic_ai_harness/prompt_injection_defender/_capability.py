@@ -154,7 +154,8 @@ class PromptInjectionDefender(AbstractCapability[AgentDepsT]):
 
     When the defense blocks (`block_high_risk=True` on the capability or on a supplied `defense`), `classify`
     loads the classifier first and raises `UserError` if it can't: always with `semantic_detection=True`, and for
-    a supplied `defense` when the classifier's dependencies are installed. A classifier failure on a result the defense doesn't already block fails the run too.
+    a supplied `defense` when the classifier's dependencies are installed.
+    A classifier failure on a result the defense doesn't already block fails the run too.
 
     Inside a durable workflow or flow, semantic warmup and, with `semantic_detection` or a supplied
     `defense`, classification are durable operations addressed by the capability's `id`. It has no

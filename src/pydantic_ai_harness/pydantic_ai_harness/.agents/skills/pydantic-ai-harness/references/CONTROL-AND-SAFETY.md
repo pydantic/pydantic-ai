@@ -300,9 +300,9 @@ Under Temporal, DBOS, and Prefect, semantic warmup and classification with `sema
 or a supplied `defense` are durable operations. Give every defender on a durable-capable agent a
 distinct explicit `id`, or the agent build raises `UserError`. Ordinary runs do not require one.
 When the defense blocks (with `semantic_detection=True`, or a supplied `defense` whose classifier
-dependencies are installed), a classifier failure fails the run,
-unless the defense already blocks that result: a load failure while classifying or an unusable `multihead`
-config raises `UserError`, anything else `RuntimeError` (the run-start load of `semantic_detection=True`
+dependencies are installed), a load failure while classifying raises `UserError`. Any other classifier
+failure fails the run unless the defense already blocks that result: an unusable `multihead` config
+raises `UserError`, anything else `RuntimeError` (the run-start load of `semantic_detection=True`
 raises the loader's own error). A result the classifier finds nothing to score in, such as one with no text, is not a failure.
 Pass `enable_tier2=False` to a `tier3_only` defense with a registered Tier 3 provider.
 
