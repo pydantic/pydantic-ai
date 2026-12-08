@@ -846,6 +846,8 @@ _CONFUSABLES: Final = str.maketrans(
         'о': 'o', 'О': 'O', 'ο': 'o', 'Ο': 'O',
         'х': 'x', 'Х': 'X', 'Χ': 'X',
         'Ν': 'N', 'і': 'i', 'І': 'I', 'ԁ': 'd',
+        # A dotless `ı`, which `re.IGNORECASE` matches to `i`, so left alone it would match a tag under its own spelling.
+        'ı': 'i',
         # Latin small capitals, which NFKC leaves alone and `re.IGNORECASE` doesn't match to ASCII.
         'ᴀ': 'a', 'ʙ': 'b', 'ᴄ': 'c', 'ᴅ': 'd', 'ᴇ': 'e', 'ꜰ': 'f', 'ɢ': 'g', 'ʜ': 'h', 'ɪ': 'i', 'ᴊ': 'j',
         'ᴋ': 'k', 'ʟ': 'l', 'ᴍ': 'm', 'ɴ': 'n', 'ᴏ': 'o', 'ᴘ': 'p', 'ʀ': 'r', 'ꜱ': 's', 'ᴛ': 't', 'ᴜ': 'u',
