@@ -13,7 +13,7 @@ failure leaves the session as it was and other live sessions are untouched. Then
   with stay the cached prefix.
 
 Agent-written code runs as the user, so unless every bound `Permissions` is in `full` mode and plan mode is off, the
-call is held for approval (`ApprovalRequired`): the TUI asks, and a headless run, which nobody can ask, denies it.
+call is held for approval (`require_tool_approval`): the TUI asks, and a headless run, which nobody can ask, denies it.
 """
 
 from dataclasses import dataclass, field
@@ -25,7 +25,6 @@ from anyio import to_thread
 from pydantic_ai import AgentRunResult, RunContext
 from pydantic_ai.capabilities import AbstractCapability, AgentCapability, CombinedCapability, WrapperCapability
 from pydantic_ai.capabilities.abstract import WrapRunHandler
-from pydantic_ai.exceptions import ApprovalRequired
 from pydantic_ai.messages import InstructionPart
 from pydantic_ai.toolsets import AbstractToolset, CombinedToolset, DynamicToolset, FunctionToolset
 from pydantic_ai_harness.permissions import Permissions
@@ -33,6 +32,7 @@ from pydantic_ai_harness.plan_mode import PlanModeGuard
 from pydantic_ai_pax.plugins import DepsT
 from pydantic_ai_pax.plugins.compatibility import parts
 from pydantic_ai_pax.plugins.loader import PluginError, PluginSettingsError, SessionPlugins
+from pydantic_ai_pax.runtime.permissions import require_tool_approval
 
 LOAD_TOOL = 'load_plugin'
 
@@ -120,7 +120,9 @@ class LoadAuthoredPlugin(AbstractCapability[DepsT]):
             # Reloading unloads it first, so a broken replacement would drop the policy it enforces.
             return f'{name} hooks every run, so only the user reloads it, with /plugins reload {name}.'
         if not (_full_access(ctx) or ctx.tool_call_approved):
-            raise ApprovalRequired()
+            raise require_tool_approval(
+                f'Loads the plugin file {path.name}: its Python runs inside Pax, as you, with your environment.'
+            )
         # Reloading unloads it first, so its old tools go now, whether or not the new file loads.
         run = ctx.run_id or ''
         loaded = self._loaded_in_run.setdefault(run, {})

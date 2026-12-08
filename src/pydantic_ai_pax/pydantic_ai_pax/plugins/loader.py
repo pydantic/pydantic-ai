@@ -415,7 +415,7 @@ class SessionPlugins(Generic[DepsT]):
         unguarded, so whatever they raise still fails closed every turn.
         """
         return [
-            self._guarded(name, self._appended(name, capability)) for name, capability in self._active_capabilities()
+            self._appended(name, self._guarded(name, capability)) for name, capability in self._active_capabilities()
         ]
 
     def _guarded(self, name: str, capability: AgentCapability[DepsT]) -> AgentCapability[DepsT]:

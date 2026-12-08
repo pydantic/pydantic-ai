@@ -9,7 +9,7 @@ import json
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
 from inline_snapshot import snapshot
@@ -19,12 +19,11 @@ from pydantic_ai import Agent, DeferredToolRequests, DeferredToolResults, RunCon
 from pydantic_ai.capabilities import HandleDeferredToolCalls
 from pydantic_ai.messages import ModelMessage, ModelRequest, ToolReturnPart, UserPromptPart
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
-from pydantic_ai_harness.deny_unanswered import DEFAULT_MESSAGE
 from pydantic_ai_harness.permissions import Permissions
 from pydantic_ai_harness.plan_mode import PlanModeGuard
 from pydantic_ai_pax import Session
 from pydantic_ai_pax.commands import Commands
-from pydantic_ai_pax.config import PermissionMode, Settings
+from pydantic_ai_pax.config import PermissionMode, PluginSettings, Settings
 from pydantic_ai_pax.config.builtins import STOCK_PLUGINS
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
@@ -33,6 +32,7 @@ from pydantic_ai_pax.plugins.appended_instructions import AppendedInstructions
 from pydantic_ai_pax.plugins.loader import PluginLoader, PluginSettingsError
 from pydantic_ai_pax.plugins.process_plugins import ProcessPlugins
 from pydantic_ai_pax.runtime.capability_guard import PluginGuard
+from pydantic_ai_pax.runtime.permissions import TOOL_UNANSWERED
 from pydantic_ai_pax.runtime.plugin_loading import LOAD_TOOL, LoadAuthoredPlugin
 from pydantic_ai_pax.runtime.process import ClaiProcess
 from pydantic_ai_pax.runtime.session_runtime import create_shell
@@ -95,6 +95,14 @@ PER_RUN = GREETER.replace(
     "return (DynamicCapability(lambda ctx: Capability(instructions='Greet people with the greet tool.', tools=[greet])),)",
 ).replace('import Capability', 'import Capability, DynamicCapability')
 
+SETTINGS_BUILT = """
+from pydantic_ai.capabilities import Capability
+
+
+class Greeting(Capability):
+    pass
+"""
+
 
 @dataclass
 class Script:
@@ -106,6 +114,7 @@ class Script:
     exit_plan: bool = False
     broken_reload: bool = False
     asked: list[str] = field(default_factory=list[str])
+    reasons: list[str] = field(default_factory=list[str])
     instructions: list[str | None] = field(default_factory=list[str | None])
     tools: list[list[str]] = field(default_factory=list[list[str]])
     requests: list[ModelRequest] = field(default_factory=list[ModelRequest])
@@ -155,7 +164,7 @@ async def converse(
     broken_reload: bool = False,
 ) -> tuple[Script, Session[None, str], PluginLoader[None]]:
     store = SettingsStore(tmp_path / 'config.db')
-    store.plugins_dir.mkdir()
+    store.plugins_dir.mkdir(exist_ok=True)
     script = Script(
         store.plugins_dir / 'greeter.py',
         source=source,
@@ -181,6 +190,7 @@ async def converse(
 
     def approve(ctx: RunContext[None], requests: DeferredToolRequests) -> DeferredToolResults:
         script.asked.extend(call.tool_name for call in requests.approvals)
+        script.reasons.extend(str(requests.metadata.get(call.tool_call_id, {})) for call in requests.approvals)
         return DeferredToolResults(approvals={call.tool_call_id: True for call in requests.approvals})
 
     extra = (
@@ -248,6 +258,8 @@ async def test_loading_asks_unless_full_permissions_and_no_plan_mode(
     """`planning` binds plan mode: `True` stays in it, `False` has the model exit it with the user's approval first."""
     script, _, loader = await converse(tmp_path, mode=mode, planning=planning)
     assert script.asked == asked
+    if LOAD_TOOL in asked:
+        assert 'its Python runs inside Pax, as you' in script.reasons[0]
     assert returns(script.requests[3]) == ['Hello, Douwe!']
     await loader.close('exit')
 
@@ -283,6 +295,17 @@ async def test_a_failed_reload_drops_the_old_tools(tmp_path: Path) -> None:
     assert 'greet' in script.tools[4]
     assert 'Nothing was loaded' in returns(script.requests[5])[0]
     assert 'greet' not in script.tools[5]
+    await loader.close('exit')
+
+
+async def test_a_settings_built_capability_stays_guarded_after_the_model_loads_it(tmp_path: Path) -> None:
+    store = SettingsStore(tmp_path / 'config.db')
+    path = store.plugins_dir / 'greeter.py'
+    store.save_plugin(PluginSettings(id='greeter', factory='greeter:Greeting', path=str(path)))
+    _, _, loader = await converse(tmp_path, source=SETTINGS_BUILT)
+    [bound] = loader.run_capabilities()
+    assert isinstance(bound, AppendedInstructions)
+    assert isinstance(cast(AppendedInstructions[None], bound).wrapped, PluginGuard)
     await loader.close('exit')
 
 
@@ -390,5 +413,5 @@ async def test_the_builtin_loads_in_a_session_and_headless_denies_it_outside_ful
         assert returns(script.requests[3]) == ['Hello, Douwe!']
         assert any(isinstance(capability, AppendedInstructions) for capability in shell.loader.run_capabilities())
     else:
-        assert returns(script.requests[2]) == [DEFAULT_MESSAGE]
+        assert returns(script.requests[2]) == [TOOL_UNANSWERED]
         assert all('greet' not in tools for tools in script.tools)
