@@ -182,13 +182,22 @@ This domain is for use in documentation examples without needing permission. Thi
             )
         )
 
-    def test_default_instructions_mention_both_tools(self):
-        instructions = FirecrawlSearch[None]().get_instructions()
+    @pytest.mark.parametrize(
+        ('extraction_mode', 'expected', 'unexpected'),
+        [
+            ('highlights', 'query-relevant excerpts', 'already contain'),
+            ('full_page', 'already contain', 'query-relevant excerpts'),
+        ],
+    )
+    def test_default_instructions_mention_both_tools(self, extraction_mode: str, expected: str, unexpected: str):
+        instructions = FirecrawlSearch[None](extraction_mode=extraction_mode).get_instructions()  # pyright: ignore[reportArgumentType]
 
         assert isinstance(instructions, str)
         assert '`web_search`' in instructions
         assert '`get_page`' in instructions
         assert 'untrusted' in instructions
+        assert expected in instructions
+        assert unexpected not in instructions
 
     def test_guidance_overrides_and_disables_instructions(self):
         assert FirecrawlSearch[None](guidance='Just search.').get_instructions() == 'Just search.'
