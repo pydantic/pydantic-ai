@@ -111,7 +111,7 @@ You can use Logfire while you develop, whatever your company runs in production.
 
 Pydantic AI's instrumentation is plain OpenTelemetry, so the same spans can go to your company's backend in production and to Logfire on your laptop. Tell Logfire to send only when it has a token:
 
-```python {test="skip"}
+```python {}
 import logfire
 
 logfire.configure(send_to_logfire='if-token-present')
@@ -187,7 +187,7 @@ docker run --rm -it -p 4318:4318 --name otel-tui ymtdzzz/otel-tui:latest
 
 then run,
 
-```python {title="otel_tui.py" hl_lines="7 8" test="skip"}
+```python {title="otel_tui.py" hl_lines="7 8" test="skip - exports spans to an OTLP collector on localhost and sets process-wide instrumentation"}
 import os
 
 import logfire
@@ -233,7 +233,7 @@ uv run \
   raw_otel.py
 ```
 
-```python {title="raw_otel.py" test="skip"}
+```python {title="raw_otel.py" test="skip - exports spans to an OTLP collector on localhost and sets process-wide instrumentation"}
 import os
 
 from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter

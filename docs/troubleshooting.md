@@ -51,7 +51,7 @@ These conditions do not raise an exception. Each appears in a different place: a
 
 **Modern Jupyter/IPython (7.0+)**: This environment supports top-level `await` natively. You can use [`Agent.run()`][pydantic_ai.agent.Agent.run] directly in notebook cells without additional setup:
 
-```python {test="skip" lint="skip"}
+```python {test="skip - fragment: awaits at the top level, as in a Jupyter notebook" lint="skip"}
 from pydantic_ai import Agent
 
 agent = Agent('{{ openai:medium }}')
@@ -60,7 +60,7 @@ result = await agent.run('Who let the dogs out?')
 
 **Legacy environments or specific integrations**: If you encounter event loop conflicts, use [`nest-asyncio`](https://pypi.org/project/nest-asyncio/):
 
-```python {test="skip"}
+```python {}
 import nest_asyncio
 
 from pydantic_ai import Agent

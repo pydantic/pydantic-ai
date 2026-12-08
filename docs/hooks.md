@@ -49,7 +49,7 @@ print(result.output)
 
 The `hooks.on` namespace provides decorator methods for every lifecycle hook. Use them as bare decorators or with parameters:
 
-```python {test="skip" lint="skip"}
+```python {test="skip - fragment: `hooks` is the `Hooks` instance above" lint="skip"}
 # Bare decorator
 @hooks.on.before_model_request
 async def my_hook(ctx, request_context):

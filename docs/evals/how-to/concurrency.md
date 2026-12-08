@@ -220,7 +220,7 @@ async def run_evaluation():
 
 Track execution to optimize settings:
 
-```python {test="skip"}
+```python {}
 import time
 
 from pydantic_evals import Case, Dataset

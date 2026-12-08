@@ -70,7 +70,7 @@ pip/uv-add pydantic-ai-slim[dbos]
 
 After that, run the following example code:
 
-```python {title="dbos_durability.py" test="skip"}
+```python {title="dbos_durability.py" test="skip - launches DBOS, whose process-wide instance would outlive the example"}
 from dbos import DBOS, DBOSConfig
 
 from pydantic_ai import Agent
@@ -125,7 +125,7 @@ For more information on how to use DBOS in Python applications, see their [Pytho
 
 Any agent can be wrapped in a [`DBOSAgent`][pydantic_ai.durable_exec.dbos.DBOSAgent] to get a durable agent variant that routes model requests and MCP communication through DBOS steps:
 
-```python {title="dbos_agent.py" test="skip"}
+```python {title="dbos_agent.py" test="skip - shows the deprecated `DBOSAgent`, whose warning fails the docs tests"}
 from pydantic_ai import Agent
 from pydantic_ai.durable_exec.dbos import DBOSAgent
 
@@ -192,7 +192,7 @@ A plain function tool runs as workflow code. Recovering a workflow runs its code
 
 Put the call in a `@DBOS.step`, so a recovered workflow replays its recorded result instead of calling again. A crash in the middle of the step, after the effect happened but before DBOS recorded the result, still runs the step again, so also pass the external system an idempotency key. Key it on `f'{DBOS.workflow_id}:{ctx.run_step}:{ctx.tool_call_id}'`:
 
-```python {title="dbos_side_effects.py" test="skip"}
+```python {title="dbos_side_effects.py"}
 import httpx
 from dbos import DBOS
 
@@ -235,7 +235,7 @@ To find out after a crash which tool calls completed and which may or may not ha
 
 A tool that [requires approval](../deferred-tools.md#human-in-the-loop-tool-approval) or is executed externally ends the run with [`DeferredToolRequests`][pydantic_ai.tools.DeferredToolRequests] output. On DBOS, end the workflow there as well, and resume the conversation in a new workflow with the stored history and the [`DeferredToolResults`][pydantic_ai.tools.DeferredToolResults]. Nothing stays pending while a person decides, so you can deploy in between:
 
-```python {title="dbos_human_in_the_loop.py" test="skip"}
+```python {title="dbos_human_in_the_loop.py" test="skip - runs a DBOS workflow, which needs DBOS launched"}
 from dbos import DBOS
 
 from pydantic_ai import Agent, Conversation, DeferredToolRequests, DeferredToolResults
@@ -407,7 +407,7 @@ An async function tool can run as a DBOS [child workflow](https://docs.dbos.dev/
 
 Set the tool's `'dbos'` metadata to a dictionary whose only key is `'child_workflow'`, with a [`ChildWorkflowConfig`][pydantic_ai.durable_exec.dbos.ChildWorkflowConfig] value, directly or with [`SetToolMetadata`][pydantic_ai.capabilities.SetToolMetadata]:
 
-```python {title="dbos_child_workflow.py" test="skip"}
+```python {title="dbos_child_workflow.py"}
 from dbos import DBOS
 
 from pydantic_ai import Agent
@@ -451,7 +451,7 @@ A child workflow inherits its parent's deadline. `ChildWorkflowConfig(workflow_t
 
 The child workflows Pydantic AI starts don't go through a queue. If a tool enqueues workflows itself and waits for them, don't enqueue them on a queue with a concurrency limit whose slots their waiting parents also hold: once parents fill every slot, no child can start, and the parents wait forever. Give the children a queue of their own, or start them directly. To give such a workflow a deterministic ID of your own, use [`SetWorkflowID`](https://docs.dbos.dev/python/reference/contexts#setworkflowid) with an ID built from the run, which stays the same when the parent is recovered:
 
-```python {title="dbos_enqueue_children.py" test="skip"}
+```python {title="dbos_enqueue_children.py" test="skip - launches DBOS without the `DBOS(config=...)` set up earlier on the page"}
 import asyncio
 
 from dbos import DBOS, SetWorkflowID, SetWorkflowTimeout
@@ -498,7 +498,7 @@ A run holding a `Tool` instance that a `FunctionToolset` made sequential or defe
 
 Give each concurrent run a workflow of its own, so its steps are recorded and replayed in a sequence of their own: call a `@DBOS.workflow` function that runs the agent once, or run a tool that runs a nested agent in a [child workflow](#child-workflows).
 
-```python {title="dbos_concurrent_runs.py" test="skip"}
+```python {title="dbos_concurrent_runs.py"}
 import asyncio
 
 from dbos import DBOS
