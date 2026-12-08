@@ -192,11 +192,15 @@ class PGTaskEngine:
         return row == (attempt, 'pending')
 
     async def _checkpoints(self, run: _Run) -> list[StepKey]:
-        """The task's stored checkpoints in the order they were stored."""
+        """The task's stored checkpoints in the order they were stored.
+
+        `created_at` is each insert's statement time, which two checkpoints stored within the clock's resolution share,
+        so the transaction that wrote each row breaks the tie, rather than the step's name.
+        """
         async with await AsyncConnection.connect(self.dsn, autocommit=True) as conn:
             cursor = await conn.execute(
-                'SELECT step_name, occurrence FROM pgtask.checkpoint_view WHERE task_id = %s '
-                'ORDER BY created_at, step_name, occurrence',
+                'SELECT step_name, occurrence FROM pgtask.checkpoints WHERE task_id = %s '
+                'ORDER BY created_at, xmin::text::bigint, step_name, occurrence',
                 (run.task_id,),
             )
             return [(name, occurrence) for name, occurrence in await cursor.fetchall()]
