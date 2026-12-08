@@ -242,7 +242,7 @@ class _RunState:
         return partial(callbacks.remove, callback)
 
     def settle(self, timer_id: str) -> None:
-        for callback in self.settlers.pop(timer_id, ()):
+        for callback in tuple(self.settlers.pop(timer_id, ())):
             callback()
 
 
