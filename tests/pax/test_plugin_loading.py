@@ -436,10 +436,9 @@ async def test_a_process_scoped_plugin_is_left_to_the_user(
     script, _, loader = await converse(tmp_path, source=shared, preload=preload)
     # The model's load never shares it with other sessions; only the user's start-up load did.
     assert shared_with == (['greeter'] if preload else [])
-    assert (
-        'Plugin greeter is shared by every session; reload it with /plugins reload greeter.'
-        in (returns(script.requests[2])[0])
-    )
+    assert returns(script.requests[2]) == [
+        'Plugin greeter is shared by every session; reload it with /plugins reload greeter. Nothing was loaded.'
+    ]
     # One already loaded stays as the user loaded it; a new one is taken out again.
     assert [entry.name for entry in loader.entries() if entry.loaded] == (['greeter'] if preload else [])
     await loader.close('exit')

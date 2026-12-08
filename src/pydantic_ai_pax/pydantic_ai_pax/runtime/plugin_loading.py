@@ -140,8 +140,11 @@ class LoadAuthoredPlugin(AbstractCapability[DepsT]):
         except PluginSettingsError:
             # Its message can quote a pasted secret.
             return f'{name} rejected its settings; nothing was loaded. /plugins shows why.'
-        except (PluginError, ValueError) as exc:
+        except PluginError as exc:
             return f'{exc}\nNothing was loaded; fix the file and call {LOAD_TOOL} again.'
+        except ValueError as exc:
+            # Refused as it stands (off, shared): the file isn't the problem.
+            return f'{exc} Nothing was loaded.'
         self.plugins.append_instructions(name)
         if name in self._bound_at_start.get(run, ()):
             return f'Reloaded {name}. Its new version applies from the next prompt; this one keeps the old.'

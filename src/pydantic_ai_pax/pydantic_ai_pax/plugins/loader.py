@@ -587,7 +587,7 @@ class SessionPlugins(Generic[DepsT]):
             activating = True
             process = scope(module, declaration) == 'process'
             if process and self._session_only:
-                raise ValueError(_shared_only(name))
+                raise _SharedOnly(name)
             plugin = build(module, declaration, self._host(entry, declaration, process=process))
             built = settings_capability(plugin)
             if built is not None:
@@ -1034,11 +1034,15 @@ class SessionPlugins(Generic[DepsT]):
     async def reload_here(self, name: str) -> None:
         """`reload` in this session only, for a load the model asked for; a process-scoped plugin is refused."""
         if self._process.shared(name) is not None:
-            raise ValueError(_shared_only(name))
+            raise _SharedOnly(name)
         async with self._process.changing:
             self._session_only = True
             try:
                 await self._reload(name)
+            except PluginError as exc:
+                if isinstance(exc.__cause__, _SharedOnly):
+                    raise exc.__cause__ from None
+                raise
             finally:
                 self._session_only = False
 
@@ -1277,8 +1281,11 @@ class _HerePlugins(Generic[DepsT]):
         return await self._here().edit_settings(name, edit)
 
 
-def _shared_only(name: str) -> str:
-    return f'Plugin {name} is shared by every session; reload it with /plugins reload {name}.'
+class _SharedOnly(ValueError):
+    """`reload_here` refused a process-scoped plugin, which only the user reloads."""
+
+    def __init__(self, name: str) -> None:
+        super().__init__(f'Plugin {name} is shared by every session; reload it with /plugins reload {name}.')
 
 
 def _includes(factory: str, loaded: LoadedPlugin[DepsT]) -> frozenset[str]:
