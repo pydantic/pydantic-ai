@@ -282,6 +282,8 @@ def _scrub(value: Any) -> Any:
             if isinstance(item, str | int):
                 # The key can name a project too, so take both back from the scrubbed pair.
                 ((key, item),) = json.loads(scrub_vertex_project_in_text(json.dumps({key: item}))).items()
+            else:
+                key = scrub_vertex_project_in_text(key)
             scrubbed[key] = item
         return scrubbed
     if isinstance(value, list):

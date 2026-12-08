@@ -301,6 +301,7 @@ def test_scrub_vertex_project_in_text(monkeypatch: pytest.MonkeyPatch):
 projects/my-project-123/locations/global/models/m
 //aiplatform.googleapis.com/projects/my-project-123
 projects%2Fmy-project-123%2Flocations%2Fglobal
+projects%2fmy-project-123%2flocations%2fglobal
 consumer: projects/111122223333, project_number:111122223333, "projectNumber": "111122223333"
 project 111122223333: https://console.developers.google.com/apis?project=my-project-123
 projects/111122223333/locations/global
@@ -315,6 +316,7 @@ kept: gs://my-env-project/file.png {"bucket": "my-env-project"} /projects/my-pro
 projects/pydantic-ai/locations/global/models/m
 //aiplatform.googleapis.com/projects/pydantic-ai
 projects%2Fpydantic-ai%2Flocations%2Fglobal
+projects%2fpydantic-ai%2flocations%2fglobal
 consumer: projects/123456789012, project_number:123456789012, "projectNumber": "123456789012"
 project 123456789012: https://console.developers.google.com/apis?project=pydantic-ai
 projects/123456789012/locations/global

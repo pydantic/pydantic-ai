@@ -129,11 +129,11 @@ _VERTEX_PROJECT = re.compile(r'/projects/[a-z0-9-]+/')
 # A Google Cloud URI names the project in its path, or in a `project` or billing `userProject` query parameter. Cloud Storage writes `_` for
 # "any project", which the character class leaves alone.
 _GOOGLE_PROJECT_IN_URI = re.compile(
-    r'(/projects(?:/|%2F)|[?&](?:project|(?:\$|%24)?userProject)=)(?!123456789012)[a-z0-9-]+'
+    r'(/projects(?:/|%2[Ff])|[?&](?:project|(?:\$|%24)?userProject)=)(?!123456789012)[a-z0-9-]+'
 )
 # Project numbers, as resource names, error messages and storage metadata spell them.
 _GOOGLE_PROJECT_NUMBER = re.compile(
-    r"""((?<![a-zA-Z])(?:projects(?:/|%2F)|[Pp]roject(?:_number|Number)?["']?\s*[ :=#]\s*["']?))\d{9,}"""
+    r"""((?<![a-zA-Z])(?:projects(?:/|%2[Ff])|[Pp]roject(?:_number|Number)?["']?\s*[ :=#]\s*["']?))\d{9,}"""
 )
 # Service account addresses carry the project number, or the project id as their domain. `gcp-sa-*` domains are Google's.
 _GOOGLE_SERVICE_ACCOUNT_NUMBER = re.compile(
@@ -143,7 +143,7 @@ _GOOGLE_SERVICE_ACCOUNT_PROJECT = re.compile(r'(?<=@)(?!gcp-sa-)[a-z0-9-]+(?=\.i
 # Response hooks aren't told the host, so these only match shapes that are Google's own.
 _GOOGLE_PROJECT_IN_TEXT = re.compile(
     r"""(googleapis\.com/projects/|\.google\.com/[^\s"']*[?&]project="""
-    r'|projects(?:/|%2F)(?=[a-z0-9-]+(?:/|%2F)(?:locations|global|buckets|topics|subscriptions|secrets|serviceAccounts)\b))'
+    r'|projects(?:/|%2[Ff])(?=[a-z0-9-]+(?:/|%2[Ff])(?:locations|global|buckets|topics|subscriptions|secrets|serviceAccounts)\b))'
     r'(?!123456789012)[a-z0-9-]+'
 )
 # The shape of the project ids Google AI Studio generates, recognizable wherever it appears.
