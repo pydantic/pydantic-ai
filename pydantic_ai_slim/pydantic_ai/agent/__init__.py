@@ -4110,9 +4110,9 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
 
         A name that only `infer_model` can resolve builds a new model, with its own provider and HTTP client.
         While the agent is entered and has no `resolve_model_id` capability, that model is entered on the agent's
-        exit stack and reused by later runs. Otherwise it, or the model a `resolve_model_id` capability returns when
-        the agent has no durability capability, is added to `run_built_models` so the run can enter it and close its
-        client when it ends.
+        exit stack and reused by later runs. Otherwise it's added to `run_built_models` so the run can enter it and
+        close its client when it ends. So is a model a `resolve_model_id` capability returns, unless a durability
+        capability manages its lifetime.
         """
         if not isinstance(selection, str):
             return selection
