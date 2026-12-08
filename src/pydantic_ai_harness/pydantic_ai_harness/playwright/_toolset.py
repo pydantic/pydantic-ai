@@ -154,7 +154,7 @@ import anyio
 from opentelemetry import trace
 
 from pydantic_ai._egress import resolve_egress_proxy
-from pydantic_ai.capabilities import EgressProxyParam
+from pydantic_ai.capabilities import EgressProxy, EgressProxyParam
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import BinaryContent, ToolReturn
 from pydantic_ai.tools import AgentDepsT
@@ -944,6 +944,7 @@ class PlaywrightBrowserSession:
         self.policy = policy if policy is not None else EgressPolicy()
         """Egress policy the route guard enforces, and the default for a toolset built on this session."""
         self._proxy_param: EgressProxyParam = proxy
+        self._launched_proxy: EgressProxy | None = None
         self._tunnel_ports: tuple[int, int] | None = None
         """Loopback `(http_port, ws_port)` of the HTTP(S) and WebSocket egress proxy tunnels, once started."""
         self._egress_stack: AsyncExitStack | None = None
@@ -1101,6 +1102,7 @@ class PlaywrightBrowserSession:
         installed the browser gets one, instead of a session that refuses for the
         rest of the run.
         """
+        self._check_egress_route()
         if self.launch_error is not None:
             raise BrowserUnavailableError(self.launch_error)
         if self.page is None:
@@ -1220,14 +1222,24 @@ class PlaywrightBrowserSession:
             'or navigate that tab to an allowed URL, then retry.'
         )
 
+    def _check_egress_route(self) -> None:
+        if (self.page is not None or self._tunnel_ports is not None) and resolve_egress_proxy(
+            self._proxy_param
+        ) != self._launched_proxy:
+            raise UserError(
+                '`PlaywrightBrowserSession` is already bound to a different egress proxy; '
+                'use a separate session per egress route.'
+            )
+
     @property
     def _request_policy(self) -> EgressPolicy:
         """What `decide` and guard installation apply: `policy`, less the private-address block under a launched proxy."""
-        if (
-            self._cdp_url is None
-            and self._cdp_url_function is None
-            and (self._tunnel_ports is not None or resolve_egress_proxy(self._proxy_param) is not None)
-        ):
+        proxied = (
+            self._tunnel_ports is not None
+            if self.page is not None
+            else resolve_egress_proxy(self._proxy_param) is not None
+        )
+        if self._cdp_url is None and self._cdp_url_function is None and proxied:
             return proxied_egress_policy(self.policy)
         return self.policy
 
@@ -1248,6 +1260,7 @@ class PlaywrightBrowserSession:
                 '`PlaywrightBrowser(cdp_url=...)` cannot route an external browser through `Egress`: configure '
                 'the proxy on that browser and pass `proxy=False` to `PlaywrightBrowser`.'
             )
+        self._launched_proxy = egress_proxy
         self._egress_stack = AsyncExitStack()
         http_port = await self._egress_stack.enter_async_context(egress_proxy_tunnel(egress_proxy, self.policy))
         ws_port = await self._egress_stack.enter_async_context(
@@ -1812,6 +1825,7 @@ class PlaywrightBrowserSession:
                     raise
             finally:
                 stack, self._egress_stack = self._egress_stack, None
+                self._launched_proxy = None
                 self._tunnel_ports = None
                 if stack is not None:
                     await stack.aclose()

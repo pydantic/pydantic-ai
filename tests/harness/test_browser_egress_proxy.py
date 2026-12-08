@@ -772,6 +772,23 @@ class TestPlaywrightBrowser:
 
             await agent.run('check')
 
+            # A session already launched without a proxy keeps its direct-mode policy and refuses reuse under `Egress`.
+            async with PlaywrightBrowserSession() as prelaunched:
+                await prelaunched.ensure_page()
+                reuse_agent = Agent(TestModel(), capabilities=[Egress(upstream.url)])
+
+                @reuse_agent.tool_plain
+                async def reuse() -> str:
+                    assert (
+                        await prelaunched.decide(EgressRequest(url='http://10.0.0.5/x', kind='navigation'))
+                        == PRIVATE_ADDRESS_BLOCKED
+                    )
+                    await prelaunched.ensure_page()
+                    return 'unreachable'  # pragma: no cover
+
+                with pytest.raises(UserError, match='already bound to a different egress proxy'):
+                    await reuse_agent.run('reuse')
+
         # Instructions omit `(private/internal addresses blocked)` in proxy mode and retain it in direct mode.
         ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage())
         proxied_instructions = PlaywrightBrowser(proxy='http://127.0.0.1:4750').get_instructions()(ctx)
