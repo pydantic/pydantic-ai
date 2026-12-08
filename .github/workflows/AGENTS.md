@@ -522,10 +522,13 @@ The status blocks merge only while the `main` ruleset lists `PR Review Checks` a
   the path floor. It only adds: no code path removes an `area-review:*` label, a label already present is left
   alone, and a label an account of type `User` once removed is not added again, because that removal is a
   maintainer's decision. Each new label and its evidence line go in the review comment, which the new label
-  alone is enough to post. A failed or incomplete labeler leaves only the floor labels, and never fails the
-  status or the publish: a label API error is logged. Model text is untrusted data, so evidence is
-  length-limited, flattened to one line and stripped of mentions. A label `publish` adds that does not exist yet
-  is created by GitHub with a default color, so a maintainer creates the 14 labels first to give them one.
+  alone is enough to post. A labeler run that failed (no result) leaves only the floor labels. An INCOMPLETE
+  run's claims still count, since over-claiming is preferred and a maintainer's removal is the waiver. The
+  labeler never fails the status or the publish: a label API error is logged. A removal waives a label only when
+  a `User` with write access made it. Model text is untrusted data, so evidence is length-limited, flattened to
+  one line and stripped of mentions, tags, code spans and links; a floor path is shown in a code span. A
+  label `publish` adds that does not exist yet is created by GitHub with a default color, so a maintainer
+  creates the 14 labels first to give them one.
 - A `User` with write access applies `pr-review-checks:accepted` to pass the current head despite its
   findings. Every event that reviews the head again, a push included, removes the label; apply it
   again after that review.

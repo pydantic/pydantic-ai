@@ -32,6 +32,8 @@ CommitStatus = Literal['pending', 'success', 'failure']
 # The check that labels the pull request with the areas it touches. Its result never decides the status.
 LABELER = 'area-labeler'
 EVIDENCE_LIMIT = 300
+# Why an area label was added: the path floor names a path, a claim carries the labeler's own text.
+AreaEvidence = tuple[Literal['floor', 'claim'], str]
 
 
 class ReviewFinding(BaseModel):
@@ -146,7 +148,7 @@ class ReviewChecksGitHub(Protocol):
     def labeler(self, label: str) -> Actor | None: ...
     def remove_label(self, label: str) -> None: ...
     def add_labels(self, labels: list[str]) -> None: ...
-    def labels_removed_by_users(self) -> set[str]: ...
+    def label_removals(self) -> list[tuple[Actor, str]]: ...
     def status(self, head: str, state: CommitStatus, description: str, url: str) -> None: ...
     def post_review(self, payload: str) -> str | None: ...
     def posted_finding_keys(self) -> set[str]: ...
@@ -251,7 +253,7 @@ def review_payload(
     inline: bool,
     lines: Mapping[str, Mapping[tuple[str, int], str]],
     posted: Set[str] = frozenset(),
-    areas: Mapping[str, str] = {},
+    areas: Mapping[str, AreaEvidence] = {},
 ) -> str:
     """One `COMMENT` review for every check's findings that no earlier run posted, bound to this run and head."""
     comments: list[dict[str, object]] = []
@@ -270,11 +272,11 @@ def review_payload(
             else:
                 sections += f'\n\n### `{finding.path}:{finding.line}` (`{finding.side}`)\n\n{text}'
     body = '## PR Review Checks\n\n' + '\n'.join(
-        f'- `{result.check}` ({result.outcome.lower()}): {result.coverage}' for result in results
+        f'- `{result.check}` ({result.outcome.lower()}): {_one_line(result.coverage, limit=None)}' for result in results
     )
     if areas:
         body += '\n\nAdded area labels, so that each area is reviewed by its owner:\n\n' + '\n'.join(
-            f'- `{label}`: {_one_line(evidence)}' for label, evidence in areas.items()
+            f'- `{label}`: {_evidence_text(kind, text)}' for label, (kind, text) in areas.items()
         )
     if repeated:
         body += f'\n\n{repeated} more findings repeat findings an earlier run posted.'
@@ -283,31 +285,50 @@ def review_payload(
     return json.dumps({'commit_id': head, 'event': 'COMMENT', 'body': body, 'comments': comments})
 
 
-def _one_line(text: str) -> str:
-    """Model text as one line that mentions nobody and opens no tag or code span."""
-    return ' '.join(text.split()).replace('`', "'").replace('@', '@\u200b').replace('<', '&lt;')[:EVIDENCE_LIMIT]
+def _one_line(text: str, *, limit: int | None = EVIDENCE_LIMIT) -> str:
+    """Model text as one line that mentions nobody and opens no tag, code span or link."""
+    line = ' '.join(text.split()).replace('`', "'").replace('@', '@\u200b').replace('<', '&lt;')
+    for char in '[]()':
+        line = line.replace(char, '\\' + char)
+    return line if limit is None else line[:limit]
+
+
+def _evidence_text(kind: str, text: str) -> str:
+    """A floor path goes in a code span with no backtick left to close it; a claim is flattened model text."""
+    if kind == 'floor':
+        return f'path floor, `{" ".join(text.replace("`", "").split())}` changed'
+    return _one_line(text)
 
 
 def area_labels(
     github: ReviewChecksGitHub, files: list[PullFile], result: CheckResult | None, existing: set[str]
-) -> dict[str, str]:
+) -> dict[str, AreaEvidence]:
     """Add the `area-review:<id>` labels the path floor and the labeler's claims call for, and return the new ones.
 
-    This only adds. A label an account with write access removed stays off, because that removal is a decision;
+    This only adds. A label a `User` with write access removed stays off, because that removal is a decision;
     the gate recomputes the path floor itself. The labeler's ids come from model output, so only ids in the area table
     count, and a label failure never fails the publish.
     """
-    wanted: dict[str, str] = {}
+    wanted: dict[str, AreaEvidence] = {}
     if result is not None:
         claims = [(claim.area, claim.evidence) for claim in result.areas]
         accepted = valid_claims(claims)
         if len(claims) != len(accepted):
             print(f'{LABELER}: discarded {len(claims) - len(accepted)} claims that name no area or repeat one.')
-        wanted = {f'{LABEL_PREFIX}{area}': evidence for area, evidence in accepted.items()}
+        wanted = {f'{LABEL_PREFIX}{area}': ('claim', evidence) for area, evidence in accepted.items()}
     floor = floor_areas(path for file in files for path in (file.filename, file.previous_filename))
-    wanted |= {f'{LABEL_PREFIX}{area}': f'path floor, `{path}` changed' for area, path in floor.items()}
+    wanted |= {f'{LABEL_PREFIX}{area}': ('floor', path) for area, path in floor.items()}
     try:
-        declined = github.labels_removed_by_users()
+        # A removal is a waiver only from a person who may waive: a `User` with write access.
+        writers: dict[str, bool] = {}
+        declined: set[str] = set()
+        for actor, label in github.label_removals():
+            if actor.type != 'User':
+                continue
+            if actor.login not in writers:
+                writers[actor.login] = github.permission(actor.login) in WRITE_PERMISSIONS
+            if writers[actor.login]:
+                declined.add(label)
         new = {label: evidence for label, evidence in wanted.items() if label not in existing and label not in declined}
         if new:
             github.add_labels(sorted(new))
@@ -438,19 +459,18 @@ class ReviewChecksGhCli(GhCli):
     def add_labels(self, labels: list[str]) -> None:
         self._api('--method', 'POST', '--input', '-', f'{self._issue}/labels', input=json.dumps({'labels': labels}))
 
-    def labels_removed_by_users(self) -> set[str]:
-        """The area labels an account of type `User` ever removed from this pull request."""
+    def label_removals(self) -> list[tuple[Actor, str]]:
+        """Each removal of an area label from this pull request, with the account that removed it."""
         pages = _EVENT_PAGES.validate_json(self._api('--paginate', '--slurp', f'{self._issue}/events?per_page=100'))
-        return {
-            event.label.name
+        return [
+            (event.actor, event.label.name)
             for page in pages
             for event in page
             if event.event == 'unlabeled'
             and event.label is not None
             and event.label.name.startswith(LABEL_PREFIX)
             and event.actor is not None
-            and event.actor.type == 'User'
-        }
+        ]
 
     def status(self, head: str, state: CommitStatus, description: str, url: str) -> None:
         payload = {'context': CONTEXT, 'state': state, 'description': description, 'target_url': url}

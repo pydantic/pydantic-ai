@@ -199,7 +199,10 @@ def _general_reviews(file: ChangedFile) -> bool:
 
 
 def select(files: list[ChangedFile]) -> dict[str, list[str]]:
-    """Map each selected security check to the paths it reviews."""
+    """Map each selected check to the paths it reviews: specialist checks in table order, the general check first.
+
+    `select_checks` puts the area labeler ahead of these.
+    """
     selected: dict[str, list[str]] = {}
     owned: set[str] = set()
     for check in SPECIALIST_CHECKS:

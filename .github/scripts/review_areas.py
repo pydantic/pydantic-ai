@@ -2,6 +2,9 @@
 
 A pull request carries `area-review:<id>` for every area whose owner should sign off on it. The labeler adds the
 labels, and nothing removes them. The path floor below is the part of the claim that needs no model.
+
+One rule shapes every floor: an area owns its source, its own `docs/<area>/` subtree and its own `tests/<area>/`
+subtrees, so a change to any of them puts the pull request in the area. Only directories that exist are listed.
 """
 
 from __future__ import annotations
@@ -41,7 +44,9 @@ AREAS: tuple[Area, ...] = (
             'model settings, and the known model names.'
         ),
         doc='pydantic_ai_slim/pydantic_ai/models/AGENTS.md, agent_docs/provider-adapters.md',
-        floor=re.compile(rf'{_SLIM}(models|providers|profiles|embeddings|images)/.*'),
+        floor=re.compile(
+            rf'{_SLIM}(models|providers|profiles|embeddings|images)/.*|docs/models/.*|tests/(models|providers|profiles)/.*'
+        ),
     ),
     Area(
         id='message-history',
@@ -82,6 +87,7 @@ AREAS: tuple[Area, ...] = (
             rf'{_SLIM}(tools|tool_manager|mcp|_mcp|_mcp_apps|_mcp_compat|_function_schema|_tool_execution'
             rf'|_tool_search|_json_schema[^/]*)\.py'
             rf'|{_SLIM}(toolsets|native_tools|common_tools)/.*'
+            r'|docs/mcp/.*'
         ),
     ),
     Area(
@@ -91,7 +97,9 @@ AREAS: tuple[Area, ...] = (
             'deferred capabilities, and the built-in capabilities that ship with the framework.'
         ),
         doc='pydantic_ai_slim/pydantic_ai/capabilities/AGENTS.md, agent_docs/capability-conformance.md',
-        floor=re.compile(rf'{_SLIM}(capabilities/.*|_capability_[^/]*\.py|_deferred_capabilities\.py)'),
+        floor=re.compile(
+            rf'{_SLIM}(capabilities/.*|_capability_[^/]*\.py|_deferred_capabilities\.py)|docs/capabilities/.*'
+        ),
     ),
     Area(
         id='durable-exec',
@@ -101,7 +109,7 @@ AREAS: tuple[Area, ...] = (
         ),
         doc='pydantic_ai_slim/pydantic_ai/durable_exec/AGENTS.md',
         floor=re.compile(
-            rf'{_SLIM}(durable_exec/.*|_durable_replay\.py)'
+            rf'{_SLIM}(durable_exec/.*|_durable_replay\.py)|docs/durable_execution/.*|tests/durable_exec/.*'
             rf'|{_HARNESS}(_durable\.py|temporal/.*|dbos/.*|prefect/.*|absurd/.*|azure_durable_task/.*)'
             r'|scripts/durable_exec_contract\.(json|py)'
         ),
@@ -110,7 +118,7 @@ AREAS: tuple[Area, ...] = (
         id='realtime',
         scope='Realtime and voice sessions: the realtime API, its transports, events and session handling.',
         doc='pydantic_ai_slim/pydantic_ai/realtime/AGENTS.md',
-        floor=re.compile(rf'{_SLIM}realtime/.*|docs/realtime/.*'),
+        floor=re.compile(rf'{_SLIM}realtime/.*|docs/realtime/.*|tests/realtime/.*'),
     ),
     Area(
         id='ui-adapters',
@@ -119,7 +127,7 @@ AREAS: tuple[Area, ...] = (
             'boundary, and their round trips.'
         ),
         doc='pydantic_ai_slim/pydantic_ai/ui/AGENTS.md',
-        floor=re.compile(rf'{_SLIM}ui/.*|docs/ui/.*'),
+        floor=re.compile(rf'{_SLIM}ui/.*|docs/ui/.*|tests/ui_roundtrip/.*'),
     ),
     Area(
         id='instrumentation',
@@ -154,7 +162,10 @@ AREAS: tuple[Area, ...] = (
             'shell. Compaction, memory, step persistence and the durable engines belong to other areas.'
         ),
         doc='src/pydantic_ai_harness/AGENTS.md, docs/harness/AGENTS.md',
-        floor=re.compile(rf'src/pydantic_ai_harness/.*|{_SLIM}(workspaces/.*|computer_use\.py)|docs/harness/.*'),
+        floor=re.compile(
+            rf'src/pydantic_ai_harness/.*|{_SLIM}(workspaces/.*|computer_use\.py)'
+            r'|docs/harness/.*|tests/harness/.*'
+        ),
     ),
     Area(
         id='pax',
@@ -166,7 +177,7 @@ AREAS: tuple[Area, ...] = (
         id='evals-graph',
         scope='pydantic_evals and pydantic_graph: evaluators, datasets, reporting, graph nodes and persistence.',
         doc='none yet',
-        floor=re.compile(r'(pydantic_evals|pydantic_graph)/.*'),
+        floor=re.compile(r'(pydantic_evals|pydantic_graph)/.*|docs/(evals|graph)/.*|tests/(evals|graph)/.*'),
     ),
     Area(
         id='ci-meta',

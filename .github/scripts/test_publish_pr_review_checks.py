@@ -78,7 +78,7 @@ class FakeGitHub:
     reviews: list[PostedReview] = field(default_factory=list[PostedReview])
     removed: list[str] = field(default_factory=list[str])
     added: list[str] = field(default_factory=list[str])
-    declined: set[str] = field(default_factory=set[str])
+    removals: list[tuple[Actor, str]] = field(default_factory=list[tuple[Actor, str]])
     label_error: bool = False
 
     def add_labels(self, labels: list[str]) -> None:
@@ -86,8 +86,8 @@ class FakeGitHub:
             raise GateError('`gh api labels` failed')
         self.added.extend(labels)
 
-    def labels_removed_by_users(self) -> set[str]:
-        return self.declined
+    def label_removals(self) -> list[tuple[Actor, str]]:
+        return self.removals
 
     def pull_files(self) -> list[PullFile]:
         return self.files
@@ -566,9 +566,22 @@ def test_labeler_never_removes_or_duplicates_a_label(tmp_path: Path) -> None:
 
 def test_labeler_does_not_re_add_a_label_a_user_removed(tmp_path: Path) -> None:
     """A maintainer's removal is the waiver, so the next push must not put the label back."""
-    github = FakeGitHub(declined={'area-review:realtime'})
+    github = FakeGitHub(removals=[(MAINTAINER, 'area-review:realtime')])
     publish(github, _publish_env(tmp_path, _labeler(('realtime', 'y'), ('pax', 'z'))))
     assert github.added == ['area-review:pax']
+
+
+def test_a_removal_by_a_user_without_write_access_is_not_a_waiver(tmp_path: Path) -> None:
+    """Only a `User` with write access can waive a label; a triager, a reader or an app cannot."""
+    triager = Actor(login='triager', type='User')
+    bot = Actor(login='maintainer', type='Bot')
+    github = FakeGitHub(
+        permissions={'maintainer': 'write', 'triager': 'triage'},
+        removals=[(triager, 'area-review:realtime'), (bot, 'area-review:pax'), (MAINTAINER, 'area-review:agent-loop')],
+    )
+    claims = [('realtime', 'y'), ('pax', 'z'), ('agent-loop', 'w')]
+    publish(github, _publish_env(tmp_path, _labeler(*claims)))
+    assert github.added == ['area-review:pax', 'area-review:realtime']
 
 
 def test_path_floor_labels_come_from_the_changed_paths(tmp_path: Path) -> None:
@@ -586,7 +599,10 @@ def test_path_floor_labels_come_from_the_changed_paths(tmp_path: Path) -> None:
 
 
 def test_a_failed_labeler_leaves_the_floor_and_never_fails_the_status(tmp_path: Path) -> None:
-    """A missing or incomplete labeler result adds only the floor, and its failure does not fail the head."""
+    """A labeler run with no result adds only the floor, and its failure does not fail the head.
+
+    An INCOMPLETE run's claims still count: over-claiming is preferred, and a maintainer's removal is the waiver.
+    """
     files = [PullFile(filename='pydantic_ai_slim/pydantic_ai/realtime/x.py', patch='@@ -1 +1 @@\n-a\n+b')]
     missing = FakeGitHub(files=files)
     env = {**_publish_env(tmp_path), 'REVIEW_CHECKS': json.dumps(['area-labeler'])}
@@ -597,6 +613,15 @@ def test_a_failed_labeler_leaves_the_floor_and_never_fails_the_status(tmp_path: 
     publish(incomplete, _publish_env(tmp_path, _labeler(outcome='INCOMPLETE')))
     assert incomplete.added == ['area-review:realtime']
     assert _states(incomplete) == [(HEAD, 'success')]
+
+
+def test_an_incomplete_labeler_keeps_its_claims(tmp_path: Path) -> None:
+    """Partial claims from an INCOMPLETE run are added with the floor, and the status still passes."""
+    files = [PullFile(filename='pydantic_ai_slim/pydantic_ai/realtime/x.py', patch='@@ -1 +1 @@\n-a\n+b')]
+    github = FakeGitHub(files=files)
+    publish(github, _publish_env(tmp_path, _labeler(('pax', 'partial'), outcome='INCOMPLETE')))
+    assert github.added == ['area-review:pax', 'area-review:realtime']
+    assert _states(github) == [(HEAD, 'success')]
 
 
 def test_malformed_labeler_output_is_rejected_when_loaded(tmp_path: Path) -> None:
@@ -620,7 +645,33 @@ def test_a_label_failure_does_not_fail_the_publish(tmp_path: Path) -> None:
 def test_evidence_cannot_mention_or_open_markup() -> None:
     """Evidence is model text in a pull request comment."""
     payload = review_payload(
-        [_labeler(('pax', 'x'))], HEAD, 1, inline=True, lines={}, areas={'area-review:pax': 'ping @maintainer <b>\n`x`'}
+        [_labeler(('pax', 'x'))],
+        HEAD,
+        1,
+        inline=True,
+        lines={},
+        areas={'area-review:pax': ('claim', 'ping @maintainer <b>\n`x`')},
     )
     body = PostedReview.model_validate_json(payload).body
     assert "ping @\u200bmaintainer &lt;b> 'x'" in body
+
+
+def test_a_floor_path_cannot_render_as_a_link(tmp_path: Path) -> None:
+    """The path is author-controlled: it renders inside a code span, with no backtick to break out."""
+    path = 'docs/ui/[x](https://example.com).md'
+    github = FakeGitHub(
+        files=[PullFile(filename=path, patch='@@ -1 +1 @@\n-a\n+b'), PullFile(filename='docs/ui/`y`.md')]
+    )
+    publish(github, _publish_env(tmp_path))
+    [review] = github.reviews
+    line = next(line for line in review.body.splitlines() if line.startswith('- `area-review:ui-adapters`'))
+    assert f'`{path}`' in line
+    outside = ''.join(part for index, part in enumerate(line.split('`')) if index % 2 == 0)
+    assert '](' not in outside
+
+
+def test_coverage_cannot_inject_a_link() -> None:
+    """The labeler's coverage text is model output in a pull request review."""
+    result = _labeler().model_copy(update={'coverage': 'see [x](https://example.com) and ![i](https://e.com/i.png)'})
+    body = PostedReview.model_validate_json(review_payload([result], HEAD, 1, inline=True, lines={})).body
+    assert '](' not in body.replace('\\]\\(', '')

@@ -425,7 +425,7 @@ def main() -> None:
             output=stream,
             steps=check.max_steps,
             attributes=attributes,
-            # The `detect` job builds the matrix in `select` order.
+            # The `detect` job builds the matrix in `select_checks` order, area labeler first.
             matrix_index=list(selected).index(check.name),
             attempts=attempts,
             trace_id=trace_id,
