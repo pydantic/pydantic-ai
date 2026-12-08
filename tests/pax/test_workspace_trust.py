@@ -398,7 +398,7 @@ def test_a_workspace_link_retargeted_into_the_launch_folder_is_still_under_the_a
     assert not needs_folder_trust([LocalWorkspace(launch / 'sub')], launch), (
         'a root named in the folder is the agent code'
     )
-    [lowered] = lowered_folder_workspaces([LocalWorkspace(inside)], launch, 'none')
+    [lowered] = lowered_folder_workspaces([LocalWorkspace(inside)], launch, 'none', lambda capability: False)
     assert isinstance(lowered, LocalWorkspace) and lowered.authority == 'none'
 
 

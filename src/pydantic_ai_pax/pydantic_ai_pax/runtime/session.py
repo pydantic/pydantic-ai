@@ -1453,7 +1453,14 @@ class Session(Generic[DepsT, OutputT]):
             # The `LocalWorkspace` on the folder Pax picked takes the answer too, for this run: the agent's own and a
             # caller's, whose settings (`read_only`) the lowered copy keeps, and the one that wins stays the last.
             capabilities.extend(
-                lowered_folder_workspaces(configured, folder_pax_picked(Path(self.workspace)), authority)
+                lowered_folder_workspaces(
+                    configured,
+                    folder_pax_picked(Path(self.workspace)),
+                    authority,
+                    lambda capability: _supplies_workspace(
+                        [capability], include_dynamic=False, messages=self._messages
+                    ),
+                )
             )
             return False
         capabilities.append(local)

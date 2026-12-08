@@ -19,13 +19,12 @@ plugin, which doesn't take this decision yet.
 
 import contextlib
 import os
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Self
 
 from pydantic_ai.capabilities import AbstractCapability, AgentCapability, LocalWorkspace, WrapperCapability
-from pydantic_ai.capabilities.combined import CombinedCapability
 from pydantic_ai.messages import Authority
 from pydantic_ai.tools import RunContext
 from pydantic_ai.workspaces import WorkspaceBackend, WorkspaceRef
@@ -149,24 +148,18 @@ def trust_folder(capabilities: Sequence[AgentCapability[Any]], session_folder: P
     return session_folder
 
 
-def _supplies_workspace_itself(capability: AbstractCapability[Any]) -> bool:
-    """Whether `capability`, not only a capability inside it, supplies a workspace the run could start in."""
-    if capability.defer_loading:
-        return False
-    if isinstance(capability, CombinedCapability | WrapperCapability):
-        return type(capability).get_workspace not in (CombinedCapability.get_workspace, WrapperCapability.get_workspace)
-    return capability._has_get_workspace  # pyright: ignore[reportPrivateUsage]
-
-
 def lowered_folder_workspaces(
-    capabilities: Sequence[AgentCapability[Any]], launch_directory: Path, authority: Authority
+    capabilities: Sequence[AgentCapability[Any]],
+    launch_directory: Path,
+    authority: Authority,
+    supplies_workspace: Callable[[AbstractCapability[Any]], bool],
 ) -> list[AbstractCapability[Any]]:
     """Copies of the agent's `LocalWorkspace`s that Pax picked (see `needs_folder_trust`), at `authority`.
 
     The copies keep their `id`, so adding them to a run replaces the agent's own: answering "No" reaches a workspace
     the agent supplies, as it does Pax's. It only lowers: nothing for `'operator'`, and a workspace the agent chose
     keeps what it declared. A copy gives way to a workspace the agent lists before it, so the run stays where the agent
-    put it.
+    put it: `supplies_workspace` says whether a capability supplies the run's workspace, as the session decides it.
     """
     if authority == 'operator':
         return []
@@ -179,7 +172,7 @@ def lowered_folder_workspaces(
     found = _local_workspaces(capabilities)
     winners = {workspace.id: original for original, workspace in found}
     return [
-        _lowered_copy(original, workspace, registered, authority, launch_directory)
+        _lowered_copy(original, workspace, registered, authority, launch_directory, supplies_workspace)
         for original, workspace in found
         if winners[workspace.id] is original and _is_pax_pick(workspace, launch_directory)
     ]
@@ -191,13 +184,14 @@ def _lowered_copy(
     registered: Sequence[AbstractCapability[Any]],
     authority: Authority,
     launch_directory: Path,
+    supplies_workspace: Callable[[AbstractCapability[Any]], bool],
 ) -> AbstractCapability[Any]:
     """`original` with `workspace` at `authority`, giving way to a workspace the agent lists before it."""
     before = registered[: registered.index(original)] if original in registered else []
     earlier = tuple(
         capability
         for capability in before
-        if _supplies_workspace_itself(capability) and not _same_workspace(capability, workspace)
+        if supplies_workspace(capability) and not _same_workspace(capability, workspace)
     )
     grants = _grants_outside(workspace.path_authority, launch_directory)
     copy = _rebuilt(original, workspace, replace(workspace, authority=authority, path_authority=grants))
