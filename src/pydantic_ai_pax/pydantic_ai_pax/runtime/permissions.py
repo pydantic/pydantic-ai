@@ -152,7 +152,7 @@ async def review_call(
         if len(texts) < len(prompt):
             return False
         prompt = '\n\n'.join(texts)
-    if made is None or _denied_before(ctx.messages, call):
+    if made is None or _denied_before(ctx, call):
         return False
     reviewer = ApprovalReviewer[AgentDepsT](
         ctx.model,
@@ -182,17 +182,27 @@ def _model_call(ctx: RunContext[AgentDepsT], call: ToolCallPart) -> ToolCallPart
 
 def _written_in(ctx: RunContext[AgentDepsT], call: ToolCallPart, code: str) -> bool:
     """Whether `call`'s command appears as written in `code`, rather than computed from what the cell read."""
-    tool_def = ctx.tool_manager.get_tool_def(call.tool_name) if ctx.tool_manager is not None else None
-    name = (tool_def.metadata or {}).get('code_arg_name') if tool_def is not None else None
-    command = call.args_as_dict().get(name) if isinstance(name, str) else None
+    command = _command(ctx, call.tool_name, call.args_as_dict())
     return isinstance(command, str) and command in code
 
 
-def _denied_before(messages: Sequence[ModelMessage], call: ToolCallPart) -> bool:
-    """Whether a call with the same tool and arguments was denied earlier in `messages`, also in a `run_code` cell."""
-    args = call.args_as_dict().items()
-    # The call under review has its defaults filled in; an earlier one is as the model or the cell sent it.
-    return any(name == call.tool_name and earlier.items() <= args for name, earlier in _denied_calls(messages))
+def _denied_before(ctx: RunContext[AgentDepsT], call: ToolCallPart) -> bool:
+    """Whether the same command was denied earlier in the run's messages, also in a `run_code` cell.
+
+    Only the command counts, so a retry that changes how it runs, such as its timeout, is still the denied command.
+    """
+    command = _command(ctx, call.tool_name, call.args_as_dict())
+    return command is not None and any(
+        name == call.tool_name and _command(ctx, name, earlier) == command
+        for name, earlier in _denied_calls(ctx.messages)
+    )
+
+
+def _command(ctx: RunContext[AgentDepsT], tool_name: str, args: dict[str, Any]) -> object:
+    """The command in a call to `tool_name` with `args`, from the argument the tool's `code_arg_name` names."""
+    tool_def = ctx.tool_manager.get_tool_def(tool_name) if ctx.tool_manager is not None else None
+    name = (tool_def.metadata or {}).get('code_arg_name') if tool_def is not None else None
+    return args.get(name) if isinstance(name, str) else None
 
 
 def _denied_calls(messages: Sequence[ModelMessage]) -> list[tuple[str, dict[str, Any]]]:

@@ -221,7 +221,7 @@ permissions = Permissions(lambda ctx: current)
 | Attribute | Value |
 | --- | --- |
 | `permissions.decision` | `allow`, `ask`, or `deny` |
-| `permissions.source` | what decided: `rule`, `mode`, `approved` (a held call a person approved), or `remembered` (an approval given with `remember=True`) |
+| `permissions.source` | what decided: `rule`, `mode`, `approved` (a held call a person approved), `remembered` (an approval given with `remember=True`), or `reviewed` (a command `review` cleared). A command `review` didn't clear is `decision='ask'` with `source='mode'` |
 | `permissions.mode` | the permission mode in effect |
 | `permissions.reason` | the rule's reason, or why the mode asks, only when `trace_include_content` is on |
 
