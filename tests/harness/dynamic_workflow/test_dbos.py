@@ -200,11 +200,18 @@ def mixed_catalog_workflow(dbos: DBOS, model_calls: list[str]) -> Callable[[], A
 
 
 async def test_a_dbos_sub_agent_runs_alongside_the_others(
-    mixed_catalog_workflow: Callable[[], Awaitable[str]], model_calls: list[str]
+    dbos: DBOS, mixed_catalog_workflow: Callable[[], Awaitable[str]], model_calls: list[str]
 ) -> None:
-    assert await mixed_catalog_workflow() == EXPECTED
+    workflow_id = str(uuid.uuid4())
+    with SetWorkflowID(workflow_id):
+        assert await mixed_catalog_workflow() == EXPECTED
     # Alpha, dispatched first, finished last.
     assert model_calls[-1] == 'alpha 3'
+    # The plain sub-agent runs in a unit of the orchestrator's too, where steps its tools record keep their numbers.
+    units = [
+        w.workflow_id for w in await DBOS.list_workflows_async() if w.workflow_id.startswith(f'{workflow_id}-unit-')
+    ]
+    assert len(units) == 2
 
 
 @pytest.fixture

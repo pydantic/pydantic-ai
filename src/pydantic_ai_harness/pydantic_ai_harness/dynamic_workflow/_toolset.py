@@ -349,6 +349,10 @@ def _unit_durability(
     return durability, parent if parent is not None and parent.in_durable_context else None
 
 
+class _SubAgentError(RuntimeError):
+    """A sub-agent's error whose message is safe for the model; the script sees a `RuntimeError`."""
+
+
 def _model_safe_error(agent_name: str, exc: Exception) -> RuntimeError:
     """An error for the script naming the failing sub-agent and the error's type, without host internals.
 
@@ -357,7 +361,7 @@ def _model_safe_error(agent_name: str, exc: Exception) -> RuntimeError:
     message = f'sub-agent {agent_name!r} raised {type(exc).__name__}'
     if isinstance(exc, _MODEL_SAFE_EXCEPTION_MESSAGE_TYPES):
         message = f'{message}: {exc}'
-    return RuntimeError(message)
+    return _SubAgentError(message)
 
 
 async def _cannot_run_concurrently(ctx: RunContext[Any], agent: AbstractAgent[Any, object]) -> bool:
@@ -976,19 +980,24 @@ class DynamicWorkflowToolset(AbstractToolset[AgentDepsT]):
                 raise RuntimeError(recorded['error'])
             return recorded['output']
         run = partial(self._run_sub_agent, agent_name, task, ctx)
-        if (found := _unit_durability(ctx, agent)) is None or (parent := found[1]) is None:
+        parent = BaseDurabilityCapability.from_run_context(ctx)
+        if parent is None or not parent.in_durable_context:
             return await run()
+        # A delegate without durability of its own still runs in the parent's container, where tools it calls may
+        # record steps, so it gets a unit of the parent's.
+        found = _unit_durability(ctx, agent)
+        engine = found[0] if found is not None else parent
         # Named by the parent run, in dispatch order, before the call first waits, so concurrent calls' units keep
         # their results; the delegate's name keeps different delegates' units apart. A unit shares the parent's live
         # usage, so limits see every sibling's spending, as without one.
         key = parent.next_concurrent_unit_key(ctx, f'sub-agent-{agent_name}')
         try:
-            runner = await found[0].dispatch_concurrent_unit(ctx, key)
+            runner = await engine.dispatch_concurrent_unit(ctx, key)
             return await (runner(run) if runner is not None else run())
         except Exception as exc:
             # The sub-agent's own error, as `_run_sub_agent` raised it, even unpickled from the unit's result, is safe
             # for the model; the engine's own, such as a checkpoint mismatch naming internal steps, stays on the host.
-            if isinstance(exc, RuntimeError) and str(exc).startswith(f'sub-agent {agent_name!r} '):
+            if isinstance(exc, _SubAgentError):
                 raise
             raise _model_safe_error(agent_name, exc) from exc
 
@@ -1031,7 +1040,7 @@ class DynamicWorkflowToolset(AbstractToolset[AgentDepsT]):
             await cancel_pending_output(result.output, serving_model)
         except Exception as exc:
             raise _model_safe_error(agent_name, exc) from exc
-        raise RuntimeError(
+        raise _SubAgentError(
             f'sub-agent {agent_name!r} {reason}; a workflow script cannot resume it, '
             'so do the task another way, or without this sub-agent'
         )
