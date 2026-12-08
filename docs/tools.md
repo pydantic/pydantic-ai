@@ -538,7 +538,8 @@ The limit applies across function and output tools, including tools routed throu
 [`ConcurrencyLimit`][pydantic_ai.ConcurrencyLimit] creates an independent limiter for every run;
 pass an [`AbstractConcurrencyLimiter`][pydantic_ai.AbstractConcurrencyLimiter] to deliberately
 share a limit across runs or agents. A tool that calls other tools, such as [code mode](harness/code-mode.md)'s `run_code`, holds
-one slot for all of the calls it makes. Don't share one limiter between an agent and an agent it runs from inside a
+one slot for all of the calls it makes. A call that [background tools](harness/background-tools.md) moves into the
+background gives its slot back once it has started, so its body runs outside the limit. Don't share one limiter between an agent and an agent it runs from inside a
 tool: with every slot held by delegating calls, the inner run's tool calls wait for a slot that never frees up.
 
 [`Agent.parallel_tool_call_execution_mode()`][pydantic_ai.agent.AbstractAgent.parallel_tool_call_execution_mode]
