@@ -447,7 +447,7 @@ The tool's result is recorded as the child's output, along with the usage the ch
 
 #### Usage and usage limits
 
-The usage a child records is added to the parent run's usage when its result arrives, on recovery too, including with a `ModelRetry` or another control-flow exception. The parent's [token and cost limits](../agent.md#usage-limits) are checked right then, and its request and tool call limits before its next request or tool call.
+The usage a child records is added to the parent run's usage when its result arrives, on recovery too, including with a `ModelRetry` or another control-flow exception. The parent's [token and cost limits](../agent.md#usage-limits) are checked right then, its request limit before its next request, and its tool call limit before the next batch of tool calls the model requests.
 
 - The child gets a copy of the parent's usage as it was when the child started. Parallel children don't see each other's usage, so together they can exceed a limit before the parent raises [`UsageLimitExceeded`][pydantic_ai.exceptions.UsageLimitExceeded].
 - A child workflow that fails returns no usage.

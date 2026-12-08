@@ -1249,7 +1249,8 @@ example below. What nested runs inherit from their parent is discussed in
 Usage the child adds to `ctx.usage`, for example through a nested run given `usage=ctx.usage`, is added
 to the parent run's usage when the child's result arrives, including a `ModelRetry` or another
 control-flow exception. The parent's [token and cost limits](../agent.md#usage-limits) are checked right
-then, and its request and tool call limits before its next request or tool call.
+then, its request limit before its next request, and its tool call limit before the next batch of tool
+calls the model requests.
 
 - Inside the child, usage starts from the parent's usage when the child started. Parallel children don't
   see each other's usage, so together they can exceed a limit before the parent raises
