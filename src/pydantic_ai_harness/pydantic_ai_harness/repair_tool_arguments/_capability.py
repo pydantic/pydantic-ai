@@ -189,10 +189,11 @@ def _load_kind(value: str, kind: type[dict[str, Any]] | type[list[Any]]) -> Any:
 
 def _decode_properties(value: dict[str, Any], properties: dict[str, Any], schemas: _Schemas) -> dict[str, Any]:
     """Decode the fields of an object *value* that *properties* describes."""
+    # Looking up the keys the *value* has keeps the work linear in the arguments, however large the schema is.
     changes = {
         key: new
-        for key, sub in properties.items()
-        if key in value and (new := _decode(value[key], sub, schemas)) is not value[key]
+        for key, item in value.items()
+        if (sub := properties.get(key)) is not None and (new := _decode(item, sub, schemas)) is not item
     }
     return {**value, **changes} if changes else value
 

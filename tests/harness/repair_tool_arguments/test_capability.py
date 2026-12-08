@@ -2,7 +2,7 @@ import copy
 import importlib
 import json
 import sys
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, ItemsView
 from pathlib import Path
 from typing import Annotated
 
@@ -26,6 +26,7 @@ from pydantic_ai.workspaces import LocalWorkspaceBackend
 from pydantic_ai_harness.coder import Coder
 from pydantic_ai_harness.file_system import FileSystem
 from pydantic_ai_harness.repair_tool_arguments import RepairToolArguments
+from pydantic_ai_harness.repair_tool_arguments._capability import _decode, _Schemas  # pyright: ignore[reportPrivateUsage]
 from tests.conftest import IsStr
 
 
@@ -725,6 +726,25 @@ class TestRepairToolArguments:
             if isinstance(part, ToolReturnPart) and part.outcome == 'retried'
         ] == ['retried']
         json.dumps([call.args_as_dict() for call in calls], allow_nan=False)
+
+    def test_decoding_does_not_scan_the_schema_properties_for_each_object(self) -> None:
+        """The work follows the arguments, not schema size times object count, as a client-supplied schema may be huge."""
+        scanned: list[str] = []
+
+        class CountingProperties(dict[str, object]):
+            def items(self) -> ItemsView[str, object]:
+                scanned.extend(self)
+                return super().items()
+
+        properties = CountingProperties({f'p{i}': {'type': 'string'} for i in range(1000)})
+        properties['group'] = {'type': 'object', 'properties': {'name': {'type': 'string'}}}
+        schema = {'type': 'array', 'items': {'type': 'object', 'properties': properties}}
+        value = [{'group': '{"name": "x"}'} for _ in range(100)]
+
+        decoded = _decode(value, schema, _Schemas({}))
+
+        assert decoded == [{'group': {'name': 'x'}}] * 100
+        assert scanned == []
 
     async def test_unparseable_repair_result_is_returned_as_is(self, monkeypatch: pytest.MonkeyPatch) -> None:
         def fail(json_str: str, *, skip_json_loads: bool, ensure_ascii: bool) -> str:
