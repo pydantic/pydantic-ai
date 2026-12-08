@@ -1397,6 +1397,10 @@ def is_provider_file_url(url: str) -> bool:
         return True
     if parsed.scheme.lower() not in ('http', 'https') or not host or '\\' in parsed.netloc:
         return True
+    # Each character of a DNS name takes at most 12 characters percent-encoded (4 UTF-8 bytes), so a longer host is
+    # rejected before decoding copies it.
+    if len(host) > 12 * _MAX_HOST_LENGTH:
+        return True
     host = unquote(host)
     if len(host) > _MAX_HOST_LENGTH:
         # No longer than a DNS name can be, and the IDNA codec's time grows faster than the host's length.
