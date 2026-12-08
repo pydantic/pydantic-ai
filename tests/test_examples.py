@@ -58,6 +58,7 @@ from pydantic_ai import (
     ToolCallPart,
     ToolReturnPart,
     ToolsetTool,
+    UserContent,
     UserPromptPart,
     WebCitationSource,
 )
@@ -800,7 +801,7 @@ def test_docs_examples(
     elif opt_test.startswith('ci_only') and os.getenv('GITHUB_ACTIONS', '').lower() != 'true':
         pytest.skip(opt_test[7:].lstrip(' -') or 'running code skipped in local tests')  # pragma: lax no cover
     else:
-        test_globals: dict[str, Any] = {'__name__': dunder_name}
+        test_globals: dict[str, str] = {'__name__': dunder_name}
 
         # Lint the example as written, but run it against the models its aliases stand for.
         source = example.source
@@ -834,7 +835,13 @@ def _run_agent_setting(prefix_settings: dict[str, str], module_dict: dict[str, A
 
 
 def test_run_agent_setting():
-    def user_prompts(messages: list[ModelMessage] | None) -> list[Any]:
+    """Unit-test the `run_agent` fence helper directly.
+
+    No cassette is needed: the helper always runs the agent with `TestModel`, and its error branches (a missing or
+    non-`Agent` name, a tool-name conflict) are configuration errors that no provider request can reach.
+    """
+
+    def user_prompts(messages: list[ModelMessage] | None) -> list[str | Sequence[UserContent]]:
         assert messages is not None
         return [part.content for message in messages for part in message.parts if isinstance(part, UserPromptPart)]
 
