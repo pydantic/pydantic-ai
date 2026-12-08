@@ -231,9 +231,9 @@ def _digests(messages: Sequence[ModelMessage]) -> list[bytes]:
 
 
 def _message_json(message: ModelMessage) -> bytes:
-    """`message` as ASCII JSON, which SQLite stores unchanged in any encoding."""
+    """`message` as UTF-8 JSON, or ASCII JSON if it holds lone surrogates."""
     try:
-        return _MESSAGE.dump_json(message, ensure_ascii=True)
+        return _MESSAGE.dump_json(message)
     except PydanticSerializationError:
         return json.dumps(_MESSAGE.dump_python(message, mode='json')).encode()
 
@@ -375,10 +375,10 @@ class SqliteSessionStore:
         texts: list[str] = []
         for index in range(shared, len(messages)):
             # Snapshot the message, so what is stored is what is hashed even if the caller changes it meanwhile.
-            data = _message_json(messages[index])
-            digests.append(_digest(data))
+            digest, fragment = await self._fragment(messages[index])
+            digests.append(digest)
+            fragments.append(fragment)
             texts.append(conversation_text([messages[index]]))
-            fragments.append(await self._fragment(data))
         message_ends = list(written.message_ends[:shared]) if written else []
         prefix = (message_ends[-1] if message_ends else 0, text_ends[-1] if text_ends else 0)
         message_tail: list[str] = []
@@ -407,12 +407,21 @@ class SqliteSessionStore:
             text_ends=tuple(text_ends[:clean]),
         )
 
-    async def _fragment(self, data: bytes) -> str:
-        """The stored JSON of a message whose JSON is `data`: with its large media and text in the media store."""
+    async def _fragment(self, message: ModelMessage) -> tuple[bytes, str]:
+        """The digest of `message`'s JSON, and the ASCII JSON, which SQLite keeps unchanged in any encoding, to store.
+
+        Large media and text go to the media store first, from a fresh dump that matches the digested JSON as
+        nothing awaits in between, so a large payload is never held twice.
+        """
+        data = _message_json(message)
+        digest = _digest(data)
         if not may_externalize(data, threshold_bytes=_MEDIA_THRESHOLD):
-            return data.decode()
-        payload = await externalize_media(json.loads(data), media_store=self.media, threshold_bytes=_MEDIA_THRESHOLD)
-        return json.dumps(payload)
+            return digest, data.decode() if data.isascii() else json.dumps(json.loads(data))
+        del data
+        tree = _MESSAGE.dump_python(message, mode='json')
+        return digest, json.dumps(
+            await externalize_media(tree, media_store=self.media, threshold_bytes=_MEDIA_THRESHOLD)
+        )
 
     def _save(
         self,
