@@ -38,6 +38,7 @@ from pydantic_ai.models.decision import (
 from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings
+from pydantic_ai.models.openai import OpenAIResponsesModelSettings
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.tools import DeferredToolResults, RunContext, ToolDefinition
 from pydantic_ai.usage import RunUsage, UsageLimits
@@ -632,14 +633,16 @@ class TestRunSettings:
         def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
             if not info.output_tools:
                 assert outer.function is not None
-                return outer.function(messages, info)  # pyright: ignore[reportReturnType]
+                response = outer.function(messages, info)
+                assert isinstance(response, ModelResponse)
+                return response
             seen.append(info.model_settings)
             return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, {'response': 'no'})])
 
         model = FunctionModel(respond)
         agent = _agent(_reviewer(model), outer=model, ran=ran)
 
-        await agent.run('go', model_settings={'openai_store': False, 'temperature': 0.5})  # pyright: ignore[reportArgumentType]
+        await agent.run('go', model_settings=OpenAIResponsesModelSettings(openai_store=False, temperature=0.5))
 
         assert ran == ['danger:1']
         assert seen == [{'openai_store': False}]

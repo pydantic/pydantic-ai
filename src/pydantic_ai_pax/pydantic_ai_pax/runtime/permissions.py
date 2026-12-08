@@ -14,6 +14,7 @@ from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, replace
 from typing import Any, Literal, TypeGuard
 
+import anyio
 from pydantic import BaseModel, ValidationError
 
 from pydantic_ai import capture_run_messages
@@ -115,6 +116,9 @@ def session_permissions(
     one can be asked in: see `unattended_only`.
     """
     cells: dict[tuple[str, str, str, str | None], bool] = {}
+    # One review at a time: each claims its request before the call, but not its tokens, so parallel reviews could
+    # each pass the same remaining budget.
+    one_at_a_time = anyio.Lock()
 
     async def review(ctx: RunContext[AgentDepsT], call: ToolCallPart) -> bool:
         if is_monty_cell(ctx):
@@ -122,8 +126,9 @@ def session_permissions(
         own = conversation_id()
         mine = own is not None and ctx.conversation_id == own
         typed, planning = typed_prompt(), plan_mode()
-        with capture_run_messages() as reviewed:
-            cleared = await review_call(ctx, call, typed if mine else None, cells=cells)
+        async with one_at_a_time:
+            with capture_run_messages() as reviewed:
+                cleared = await review_call(ctx, call, typed if mine else None, cells=cells)
         if reviewed and record_usage is not None:
             await record_usage(ctx.conversation_id, reviewed)
         # A steer during the review may withdraw what the user asked for in this conversation.

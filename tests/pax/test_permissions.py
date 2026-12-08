@@ -681,6 +681,34 @@ async def test_a_steer_during_the_review_sends_the_command_to_the_user(
     assert await permissions.review(ctx, call) is cleared
 
 
+async def test_parallel_commands_are_reviewed_one_at_a_time() -> None:
+    """Each review claims its request but not its tokens, so reviews don't overlap against the same budget."""
+    running: list[int] = [0, 0]
+
+    async def clear(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        running[0] += 1
+        running[1] = max(running)
+        await anyio.sleep(0.01)
+        running[0] -= 1
+        return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, {'response': 'no'})])
+
+    calls = [ToolCallPart('run_command', {'command': f'ls {n}'}, tool_call_id=f'x{n}') for n in range(2)]
+    [permissions, _, _] = session_permissions(lambda: 'auto')
+    ctx = RunContext[None](
+        deps=None, model=FunctionModel(clear), usage=RunUsage(), messages=[ModelResponse(parts=calls)]
+    )
+    review = permissions.review
+    assert review is not None
+
+    async def run(call: ToolCallPart) -> None:
+        assert await review(ctx, call)
+
+    async with anyio.create_task_group() as group:
+        for call in calls:
+            group.start_soon(run, call)
+    assert running == [0, 1]
+
+
 async def test_plan_mode_turned_on_during_the_review_sends_the_command_to_the_user() -> None:
     planning = [False]
 
