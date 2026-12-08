@@ -142,8 +142,8 @@ def _render_transcript(messages: Sequence[ModelMessage]) -> str:
                 text = user_prompt_text(part)
                 if text:
                     lines.append(_render_entry(f'user: {text}'))
-            elif (line := _render_part(part)) is not None:
-                lines.append(line)
+            elif (line := _part_line(part)) is not None:
+                lines.append(_render_entry(line))
     return '\n'.join(lines)
 
 
@@ -156,12 +156,8 @@ def _render_entry(entry: str) -> str:
     return _LINE_BREAK.sub('\n  ', entry)
 
 
-def _render_part(part: ModelRequestPart | ModelResponsePart) -> str | None:
-    """Render a part other than a user prompt as one transcript entry, or `None` for a part the judge doesn't see."""
-    return None if (line := _part_line(part)) is None else _render_entry(line)
-
-
 def _part_line(part: ModelRequestPart | ModelResponsePart) -> str | None:
+    """The role-prefixed line of a part other than a user prompt, or `None` for a part the judge doesn't see."""
     if isinstance(part, ToolReturnPart):
         if part.outcome == 'retried':
             return f'retry ({part.tool_name}): {part.model_response_str(wrap_if_error=False)}'
