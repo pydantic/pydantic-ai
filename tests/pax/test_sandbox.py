@@ -6,6 +6,7 @@ proxy would send it to GitHub.
 """
 
 import base64
+import contextlib
 import io
 import itertools
 import json
@@ -107,8 +108,8 @@ from pydantic_ai_pax.plugins import (
     LoadedPlugin,
     PluginHost,
     SessionEnd,
+    SessionStart,
     Transcript,
-    TurnStart,
     collect,
     load_plugin,
 )
@@ -3281,10 +3282,14 @@ async def test_rewinding_past_a_run_never_raises_the_trust_the_sandbox_ran_with(
 
 
 @pytest.mark.moves_cache_prefix(reason='the test rewinds a conversation past a run')
+@pytest.mark.parametrize('cancelled', [False, True])
 async def test_a_restart_after_rewinding_past_a_run_never_raises_the_trust_the_sandbox_ran_with(
-    checkout: Path, provider: FakeProvider, tmp_path: Path
+    checkout: Path, provider: FakeProvider, tmp_path: Path, cancelled: bool
 ) -> None:
-    """The lowest trust is saved beside the history, so a rewind and then a restart of Pax can't raise it."""
+    """The lowest trust is saved beside the history when a run starts, so a rewind and a restart can't raise it.
+
+    A run that fails before the model responds records nothing in the history, but its trust is saved all the same.
+    """
     seen: list[Authority] = []
 
     class Probe(AbstractCapability[None]):
@@ -3294,33 +3299,32 @@ async def test_a_restart_after_rewinding_past_a_run_never_raises_the_trust_the_s
     async def respond(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
         yield 'done'
 
+    async def fail(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        raise RuntimeError('cancelled')
+        yield  # pragma: no cover
+
     database = tmp_path / 'settings.db'
     first = load(checkout, database=database)
     first_session = Session(
-        Agent(FunctionModel(stream_function=respond), deps_type=type(None)),
+        Agent(FunctionModel(stream_function=fail if cancelled else respond), deps_type=type(None)),
         deps=None,
         plugins=first.capabilities,
         workspace=checkout,
     )
     first_session.trust = WorkspaceTrust(scope=trust_scope(checkout), trusted=False)
     first.host.conversation = first_session
-    await plugin_of(first).on_turn_start(TurnStart(text='hi'))
     await plugin_of(first).command(['fake'])
     started = len(first_session.messages)
-    await plugin_of(first).on_turn_start(TurnStart(text='go'))
-    await first_session.prompt('go')
+    with contextlib.suppress(RuntimeError):
+        await first_session.prompt('go')
 
     restarted = load(checkout, database=database)
-    session = Session(
-        Agent(FunctionModel(stream_function=respond), deps_type=type(None)),
-        deps=None,
-        plugins=[*restarted.capabilities, Probe()],
-        workspace=checkout,
-    )
+    agent = Agent(FunctionModel(stream_function=respond), deps_type=type(None))
+    session = Session(agent, deps=None, plugins=[*restarted.capabilities, Probe()], workspace=checkout)
     session.trust = WorkspaceTrust(scope=trust_scope(checkout), trusted=True)
     session.replace_messages(first_session.messages[:started])
     restarted.host.conversation = session
-    await plugin_of(restarted).on_turn_start(TurnStart(text='again'))
+    await plugin_of(restarted).on_session_start(SessionStart(agent=agent))
     await session.prompt('again')
 
     assert seen == ['none']

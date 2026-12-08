@@ -87,6 +87,7 @@ from pydantic_ai_pax.plugins import (
     Plugin,
     PluginHost,
     SessionEnd,
+    SessionStart,
     TurnStart,
 )
 from pydantic_ai_pax.plugins.keys import choose_key
@@ -161,11 +162,11 @@ def _recorded_authority(messages: Sequence[ModelMessage]) -> list[Authority]:
     ]
 
 
-def _saved_trust(settings_database: Path, ref: WorkspaceRef, held: Authority | None = None) -> Authority | None:
-    """The lowest trust saved for the sandbox `ref` names, after lowering it to `held`; `None` when none is.
+def _saved_trust(settings_database: Path, held: Mapping[WorkspaceRef, Authority]) -> dict[WorkspaceRef, Authority]:
+    """Lower the saved trust of each sandbox in `held` to its level, and return every sandbox's saved trust.
 
     It is saved in `sessions.db`, beside the history but not in it, so rewinding past the run that recorded it can't
-    remove it.
+    remove it, and it only ever goes down.
     """
     database = settings_database.with_name('sessions.db')
     # Owner-only, as Pax creates it: it holds the conversations.
@@ -175,15 +176,14 @@ def _saved_trust(settings_database: Path, ref: WorkspaceRef, held: Authority | N
             'CREATE TABLE IF NOT EXISTS pax_sandbox_trust '
             '(provider TEXT NOT NULL, id TEXT NOT NULL, level INTEGER NOT NULL, PRIMARY KEY (provider, id))'
         )
-        if held is not None:
-            connection.execute(
-                'INSERT INTO pax_sandbox_trust VALUES (?, ?, ?) ON CONFLICT DO UPDATE SET level = min(level, excluded.level)',
-                (ref.provider, ref.id, _TRUST_ORDER.index(held)),
-            )
-        row: tuple[int] | None = connection.execute(
-            'SELECT level FROM pax_sandbox_trust WHERE provider = ? AND id = ?', (ref.provider, ref.id)
-        ).fetchone()
-    return None if row is None else _TRUST_ORDER[row[0]]
+        connection.executemany(
+            'INSERT INTO pax_sandbox_trust VALUES (?, ?, ?) ON CONFLICT DO UPDATE SET level = min(level, excluded.level)',
+            [(ref.provider, ref.id, _TRUST_ORDER.index(level)) for ref, level in held.items()],
+        )
+        rows: list[tuple[str, str, int]] = connection.execute(
+            'SELECT provider, id, level FROM pax_sandbox_trust'
+        ).fetchall()
+    return {WorkspaceRef(provider=provider, id=id_): _TRUST_ORDER[level] for provider, id_, level in rows}
 
 
 MINT_AHEAD = 10 * 60
@@ -210,8 +210,6 @@ class _Sandbox:
     """Backends `add_desktop` replaced, which `close` closes."""
     _authority: Authority = 'operator'
     """The lowest trust any run of this sandbox had while this session held it, which rewinding the history can't remove."""
-    saved: Authority = 'operator'
-    """The trust `_saved_trust` last saved or read for it."""
 
     def hold(self, *levels: Authority) -> Authority:
         """Lower the trust this sandbox is held to by `levels`, and return it; it never rises."""
@@ -341,6 +339,11 @@ class _ConversationSandbox(ConversationWorkspace[None]):
             ref = history_sandbox(messages)
         return None if (ref := _owned(ref)) is None else self._workspace(ref, messages)
 
+    async def before_run(self, ctx: RunContext[None]) -> None:
+        """Save the trust the run's sandbox is held to before the model sees anything, so a cancelled run saves it too."""
+        if (ref := _owned(ctx.workspace.ref)) is not None:
+            await self.plugin.save_trust(ref)
+
     async def after_model_request(
         self, ctx: RunContext[None], *, request_context: ModelRequestContext, response: ModelResponse
     ) -> ModelResponse:
@@ -353,10 +356,10 @@ class _ConversationSandbox(ConversationWorkspace[None]):
         if (ref := _owned(ctx.workspace.ref)) is None:
             return response
         sandbox = self.plugin.sandbox(ref, ctx.messages)
-        level = sandbox.hold(run_folder_authority(), *_recorded_authority(ctx.messages))
-        if level != sandbox.saved and (database := self.plugin.host.settings_database) is not None:
-            sandbox.saved = await to_thread.run_sync(_saved_trust, database, ref, level) or level
-        metadata = {**(response.metadata or {}), SANDBOX_AUTHORITY: sandbox.hold(sandbox.saved)}
+        metadata = {
+            **(response.metadata or {}),
+            SANDBOX_AUTHORITY: sandbox.hold(run_folder_authority(), *_recorded_authority(ctx.messages)),
+        }
         if (state := computer_use_state(ctx.messages)) is not None:
             metadata[COMPUTER_USE] = state
         return replace(response, metadata=metadata)
@@ -430,6 +433,8 @@ class SandboxPlugin(Plugin[SandboxSettings]):
         super().__init__(host, settings)
         self._sandboxes: dict[WorkspaceRef, _Sandbox] = {}
         """Each sandbox this session made or opened."""
+        self._saved: dict[WorkspaceRef, Authority] = {}
+        """Each sandbox's trust saved in `sessions.db`, as last read: what a rewind and a restart can't raise."""
         self._bubblewrap_on = settings.bubblewrap
         """The saved `bubblewrap`, read again at each turn start, so a session follows `/sandbox bubblewrap` in another."""
         self._armed_for: str | None = None
@@ -528,15 +533,24 @@ class SandboxPlugin(Plugin[SandboxSettings]):
     async def on_turn_start(self, event: TurnStart) -> None:
         del event
         await self._refresh_bubblewrap()
-        await self._read_saved_trust()
+        await self.save_trust()
         self._mint_in_background(reached_only=False)
 
-    async def _read_saved_trust(self) -> None:
-        """Hold the conversation's sandbox to the trust saved for it, which neither a rewind nor a restart removes."""
-        if (database := self.host.settings_database) is None or (sandbox := self.current()) is None:
+    async def on_session_start(self, event: SessionStart) -> None:
+        del event
+        await self.save_trust()
+
+    async def save_trust(self, ref: WorkspaceRef | None = None) -> None:
+        """Save the trust the sandbox `ref` names is held to, if lower, and hold every sandbox to what is saved."""
+        if (database := self.host.settings_database) is None:
             return
-        if (saved := await to_thread.run_sync(_saved_trust, database, sandbox.ref)) is not None:
-            sandbox.saved = sandbox.hold(saved)
+        held: dict[WorkspaceRef, Authority] = {}
+        if ref is not None and (level := self.sandbox(ref).hold()) != self._saved.get(ref):
+            held[ref] = level
+        self._saved = await to_thread.run_sync(_saved_trust, database, held)
+        for saved_ref, saved in self._saved.items():
+            if (sandbox := self._sandboxes.get(saved_ref)) is not None:
+                sandbox.hold(saved)
 
     async def _refresh_bubblewrap(self) -> None:
         """Read the saved `bubblewrap` again, which another session may have changed."""
@@ -554,6 +568,7 @@ class SandboxPlugin(Plugin[SandboxSettings]):
             provider = _owner(ref)
             assert provider is not None
             sandbox = self._sandboxes[ref] = _Sandbox(provider=provider, ref=ref)
+            sandbox.hold(self._saved.get(ref, 'operator'))
         if computer_use_state(messages) is not None:
             sandbox.add_desktop()
         return sandbox
