@@ -781,10 +781,6 @@ _SKILLS_ID = (
 _NO_DEFAULT_ID = f'it declares no default id, but its toolset has a fixed one: {_ISSUES}9233'
 _USERS_TOOLSET = 'its toolset is one the user built, which keeps the id the user gave it'
 _WRAPPED_TOOLSET = "it wraps another capability, whose toolset keeps that capability's id"
-_NO_DURABLE_TOOLSET_ID = (
-    'it declares a default id, but its toolset has none; it refuses durable agents, so no durable unit is '
-    f'named after it: {_ISSUES}13968'
-)
 
 UNSET_ID = Contract(
     'unset_id',
@@ -816,7 +812,6 @@ UNSET_ID = Contract(
         'FileSystem': Exempt(_NO_DEFAULT_ID),
         'Shell': Exempt(_NO_DEFAULT_ID),
         'BrowserUse': Exempt(_NO_DEFAULT_ID),
-        'Peers': Exempt(_NO_DURABLE_TOOLSET_ID),
         'Skills': Exempt(_SKILLS_ID),
     },
 )
@@ -833,7 +828,6 @@ CUSTOM_ID = Contract(
         'ConversationSearch': Exempt(_SEPARATE_TOOLSET_ID),
         'PlaywrightBrowser': Exempt(_SEPARATE_TOOLSET_ID),
         'Planning': Exempt(f'its toolset hardcodes the id `planning`: {_ISSUES}13968'),
-        'Peers': Exempt(_NO_DURABLE_TOOLSET_ID),
         'MCP': Exempt(_USERS_TOOLSET),
         'Toolset': Exempt(_USERS_TOOLSET),
         'PrefixTools': Exempt(_WRAPPED_TOOLSET),
@@ -842,6 +836,29 @@ CUSTOM_ID = Contract(
 )
 """A capability built with a custom `id` gives it to every toolset it builds, so two with distinct ids never
 share a toolset id, which a durable engine names its units after."""
+
+TOOLSET_ID = Contract(
+    'toolset_id',
+    applies=_buildable,
+    exempt={
+        'MCP': Exempt(_USERS_TOOLSET),
+        'Toolset': Exempt(_USERS_TOOLSET),
+        'PrefixTools': Exempt(_WRAPPED_TOOLSET),
+        'Capability': Exempt(
+            "a bundle of the toolsets and tools the user passes it, which take the id the user gives it; it's "
+            'anonymous, since several per agent is the usual shape'
+        ),
+        'DynamicCapability': Exempt(
+            'the capability its function returns builds the toolset, and is a case of its own; one per capability '
+            'function, so it has no id of its own to give its toolset'
+        ),
+    },
+)
+"""Built with its defaults, every leaf toolset a capability builds has an `id` of its own, the capability's by
+default, since a durable engine names its units after it and Temporal refuses an agent with an id-less leaf.
+
+A hostname-derived MCP id doesn't count: Temporal only names activities after an id that was chosen.
+"""
 
 COMBINE_FIXED_POINT = Contract(
     'combine_fixed_point',
@@ -928,6 +945,9 @@ DURABLE_DBOS = Contract(
     'durable_dbos',
     applies=lambda _, case: case.calls is not None,
     exempt={
+        'BrowserUse': Exempt(
+            f"its browser agent's model requests don't run in DBOS steps, so recovery sends them again: {_ISSUES}14885"
+        ),
         'Timers': Exempt(
             'in-process timers cannot survive replay or worker restart; `Timers.durable_unsupported_reason` refuses every durable engine'
         ),
@@ -945,7 +965,7 @@ DURABLE_TEMPORAL = Contract(
     applies=lambda _, case: case.calls is not None,
     exempt={
         'BrowserUse': Exempt(
-            'it needs `browser_use`, which only the browser-use CI job installs, and that job runs no durable suite'
+            "without `llm`, `BrowserUse.durable_unsupported_reason` refuses Temporal: an activity has no run's model"
         ),
         'CompactOnRequest': Exempt(
             f'its `for_run` copy builds a new toolset, which Temporal refuses as one added at run time: {_ISSUES}14403'
@@ -974,6 +994,7 @@ CONTRACTS = (
     RENAMED,
     UNSET_ID,
     CUSTOM_ID,
+    TOOLSET_ID,
     COMBINE_FIXED_POINT,
     FORWARDS_USAGE,
     WORKSPACE_FROM_FUNCTION,

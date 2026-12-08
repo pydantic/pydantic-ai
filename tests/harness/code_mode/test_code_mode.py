@@ -18,11 +18,12 @@ from dataclasses import replace as dc_replace
 from datetime import datetime
 from decimal import Decimal
 from pathlib import Path
-from typing import Any, Literal, Never, TypeVar
+from typing import Any, Literal, Never, ParamSpec, TypeVar
 from unittest.mock import MagicMock
 from uuid import UUID
 
 import anyio
+import pydantic_core
 import pytest
 from inline_snapshot import snapshot
 from pydantic import BaseModel, create_model
@@ -45,6 +46,7 @@ from pydantic_ai import (
     ExternalToolset,
     RunContext,
     Tool,
+    ToolAnnotations,
     ToolDefinition,
     capture_run_messages,
 )
@@ -91,6 +93,7 @@ from pydantic_ai.usage import RequestUsage, RunUsage, UsageLimits
 from pydantic_ai_harness import CodeMode, HarnessDeprecationWarning, ToolOutputLimits
 from pydantic_ai_harness._code_tools import sanitize_tool_name
 from pydantic_ai_harness._monty_exec import MontyExecutor
+from pydantic_ai_harness._plan_mode_kinds import EXIT_PLAN_MODE_KIND
 from pydantic_ai_harness.code_mode import (
     FOLD_INTO_CODE_MODE,
     CodeModeResourceLimits,
@@ -120,6 +123,8 @@ async def _close_direct_toolsets(anyio_backend: str) -> AsyncIterator[None]:
 
 
 T = TypeVar('T')
+_P = ParamSpec('_P')
+_R = TypeVar('_R')
 
 
 def build_run_context(deps: T, run_step: int = 0) -> RunContext[T]:
@@ -499,6 +504,49 @@ class TestCodeMode:
         code = "labels = await get_labels()\n[labels['1'], list(labels.keys())]"
         result = await wrapper.call_tool('run_code', {'code': code}, ctx, tools['run_code'])
         assert result.return_value == ['one', ['1']]
+
+    async def test_result_key_checks_do_not_grow_with_mapping_width(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """ASCII `str` keys skip the per-key serialization when a result crosses into and out of the sandbox.
+
+        A per-key check made converting a large result several times slower than needed, and the
+        conversion runs on the event loop, blocking every other task on it.
+        This is not a VCR test: it calls the sandbox toolset directly and counts internal serialization calls,
+        which a recorded provider response cannot observe.
+        """
+        calls = 0
+
+        def counting(original: Callable[_P, _R]) -> Callable[_P, _R]:
+            def count(*args: _P.args, **kwargs: _P.kwargs) -> _R:
+                nonlocal calls
+                calls += 1
+                return original(*args, **kwargs)
+
+            return count
+
+        monkeypatch.setattr(
+            'pydantic_ai_harness.code_mode._toolset.to_jsonable_python', counting(pydantic_core.to_jsonable_python)
+        )
+        monkeypatch.setattr('pydantic_ai_harness._monty_turns.to_json', counting(pydantic_core.to_json))
+
+        async def count_calls(width: int) -> int:
+            def get_rows() -> list[dict[str, int]]:
+                """Get rows."""
+                # A non-ASCII key still gets its own check, once per row.
+                return [{'é': 0, **{f'k{i}': i for i in range(width)}} for _ in range(3)]
+
+            wrapper = CodeMode[object]().get_wrapper_toolset(_build_function_toolset(get_rows))
+            assert isinstance(wrapper, CodeModeToolset)
+            ctx = await build_ctx(None, wrapper)
+            tools = await wrapper.get_tools(ctx)
+            nonlocal calls
+            calls = 0
+            result = await wrapper.call_tool('run_code', {'code': 'await get_rows()'}, ctx, tools['run_code'])
+            assert result.return_value == get_rows()
+            return calls
+
+        narrow = await count_calls(1)
+        assert narrow > 0
+        assert await count_calls(8) == narrow
 
     async def test_binary_survives_inside_a_set(self) -> None:
         """A `set` recurses like the other array containers, so its binary leaves stay `bytes`.
@@ -2018,7 +2066,9 @@ class TestCodeMode:
             return_schema={'type': 'string'},
             tool_kind='capability-load',
         )
-        static = _StaticToolset([_make_address_tool_def('get_user', 'Get a user.', 'street'), td_loader])
+        # Neither definition sets `model_facing`, so both stay native through the fallback on the framework's kinds.
+        td_search = dc_replace(_search_tool_def(), annotations=None)
+        static = _StaticToolset([_make_address_tool_def('get_user', 'Get a user.', 'street'), td_loader, td_search])
         wrapper = CodeMode[object](dynamic_catalog=False).get_wrapper_toolset(static)
         assert isinstance(wrapper, CodeModeToolset)
 
@@ -2030,9 +2080,79 @@ class TestCodeMode:
         assert 'load_capability' not in description
         assert 'load_capability' in tools
         assert tools['load_capability'].tool_def.tool_kind == 'capability-load'
+        assert f'async def {_SEARCH_TOOLS_NAME}' not in description
+        assert _SEARCH_TOOLS_NAME in tools
+
+    async def test_model_facing_tool_not_sandboxed(self) -> None:
+        """A tool annotated `model_facing=True` stays native under `tools='all'`: the model has to see its result."""
+
+        def show_chart() -> str:
+            """Show the model a chart."""
+            return 'chart'  # pragma: no cover
+
+        toolset = FunctionToolset[object](
+            tools=[Tool(add), Tool(show_chart, annotations=ToolAnnotations(model_facing=True))]
+        )
+        wrapper = CodeMode[object](tools='all', dynamic_catalog=False).get_wrapper_toolset(toolset)
+        assert isinstance(wrapper, CodeModeToolset)
+
+        tools = await wrapper.get_tools(build_run_context(None))
+
+        description = tools['run_code'].tool_def.description
+        assert description is not None
+        assert 'async def add' in description
+        assert 'show_chart' not in description
+        assert 'show_chart' in tools
+        assert 'add' not in tools
+
+    @pytest.mark.parametrize(
+        'tool_def',
+        [
+            pytest.param(ToolDefinition(name='get_chart', return_schema={'type': 'string'}), id='unannotated'),
+            pytest.param(
+                ToolDefinition(
+                    name='get_chart', return_schema={'type': 'string'}, annotations=ToolAnnotations(read_only=True)
+                ),
+                id='model_facing_unset',
+            ),
+            pytest.param(
+                ToolDefinition(
+                    name='get_chart', return_schema={'type': 'string'}, annotations=ToolAnnotations(model_facing=False)
+                ),
+                id='model_facing_false',
+            ),
+            pytest.param(
+                ToolDefinition(
+                    name='computer',
+                    return_schema={'type': 'string'},
+                    tool_kind=COMPUTER_KIND,
+                    annotations=ToolAnnotations(model_facing=False),
+                ),
+                id='framework_kind_model_facing_false',
+            ),
+        ],
+    )
+    async def test_tool_not_model_facing_is_sandboxed(self, tool_def: ToolDefinition) -> None:
+        """A tool that isn't annotated `model_facing=True` is sandboxed under `tools='all'`.
+
+        An explicit `model_facing=False` also overrides the fallback that keeps the framework's tool kinds native.
+        """
+        static = _StaticToolset([tool_def])
+        wrapper = CodeMode[object](tools='all', dynamic_catalog=False).get_wrapper_toolset(static)
+        assert isinstance(wrapper, CodeModeToolset)
+
+        tools = await wrapper.get_tools(build_run_context(None))
+
+        description = tools['run_code'].tool_def.description
+        assert description is not None
+        assert f'async def {tool_def.name}' in description
+        assert tool_def.name not in tools
 
     async def test_computer_tool_not_sandboxed(self) -> None:
-        """`ComputerUse`'s `computer` tool stays native: the model itself has to see the screenshot it returns."""
+        """`ComputerUse`'s `computer` tool stays native: the model itself has to see the screenshot it returns.
+
+        The definition here leaves `model_facing` unset, so this covers the fallback on the framework's tool kinds.
+        """
         td_computer = ToolDefinition(name='computer', description='Run actions on the screen.', tool_kind=COMPUTER_KIND)
         static = _StaticToolset([_make_address_tool_def('get_user', 'Get a user.', 'street'), td_computer])
         wrapper = CodeMode[object](dynamic_catalog=False).get_wrapper_toolset(static)
@@ -2045,6 +2165,19 @@ class TestCodeMode:
         assert 'async def get_user' in description
         assert 'async def computer' not in description
         assert tools['computer'].tool_def.tool_kind == COMPUTER_KIND.id
+
+    async def test_exit_plan_mode_not_sandboxed_even_if_not_model_facing(self) -> None:
+        """`PlanMode`'s `exit_plan_mode` stays native whatever `model_facing` says, so plan approval stays a direct call."""
+        td_exit = ToolDefinition(
+            name='exit_plan_mode', tool_kind=EXIT_PLAN_MODE_KIND, annotations=ToolAnnotations(model_facing=False)
+        )
+        wrapper = CodeMode[object](tools='all', dynamic_catalog=False).get_wrapper_toolset(_StaticToolset([td_exit]))
+        assert isinstance(wrapper, CodeModeToolset)
+
+        tools = await wrapper.get_tools(build_run_context(None))
+
+        assert 'exit_plan_mode' in tools
+        assert 'exit_plan_mode' not in (tools['run_code'].tool_def.description or '')
 
     async def test_code_execution_tool_not_sandboxed(self) -> None:
         """A tool that is itself a code sandbox (carries `code_arg_name` metadata) stays native.
@@ -2632,6 +2765,7 @@ class TestCodeMode:
 
         # The bootstrap tool is a native call alongside `run_code`, not buried in the sandbox.
         assert 'load_capability' in by_name
+        assert by_name['load_capability'].annotations == ToolAnnotations(model_facing=True)
         assert 'run_code' in by_name
 
         # The deferred member tool stays hidden until loaded: not folded into `run_code`
@@ -4204,7 +4338,8 @@ class TestToolSearchIntegration:
         tools = await ToolSearchToolset(wrapped=base).get_tools(build_run_context(None))
 
         real, fixture = tools[_SEARCH_TOOLS_NAME].tool_def, _search_tool_def()
-        assert (real.name, real.tool_kind) == (fixture.name, fixture.tool_kind)
+        assert (real.name, real.tool_kind, real.annotations) == (fixture.name, fixture.tool_kind, fixture.annotations)
+        assert real.annotations == ToolAnnotations(model_facing=True)
 
     def test_code_mode_ordering(self) -> None:
         """CodeMode declares ordering: outermost position, wraps ToolSearch."""
@@ -5785,8 +5920,8 @@ class TestCodeModeOSAccess:
 def _search_tool_def(description: str = 'Search for tools.', name: str = _SEARCH_TOOLS_NAME) -> ToolDefinition:
     """Create a ToolDefinition mimicking the search_tools tool from ToolSearchToolset.
 
-    Carries `tool_kind='tool-search'`, matching what pydantic-ai emits (since 1.95.0);
-    CodeMode routes it native off `tool_kind`, not its name.
+    Carries `tool_kind='tool-search'` and `model_facing=True`, matching what pydantic-ai emits;
+    CodeMode routes it native off the annotation, not its name.
     `test_search_tool_def_fixture_matches_tool_search_toolset` fails if the real tool drifts from it.
     """
 
@@ -5795,6 +5930,7 @@ def _search_tool_def(description: str = 'Search for tools.', name: str = _SEARCH
         description=description,
         parameters_json_schema={'type': 'object', 'properties': {'keywords': {'type': 'string'}}},
         tool_kind='tool-search',
+        annotations=ToolAnnotations(model_facing=True),
     )
 
 

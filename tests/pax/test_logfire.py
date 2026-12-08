@@ -676,7 +676,7 @@ async def test_turn_failures_outside_the_run_are_recorded_with_their_traceback(
     failed, reused = [span for span in spans if (span.attributes or {}).get('logfire.msg') == 'Turn failed']
     assert failed.parent == root.context
     assert failed.status.status_code is trace.StatusCode.ERROR
-    assert failed.instrumentation_scope is not None and failed.instrumentation_scope.name == 'clai2'
+    assert failed.instrumentation_scope is not None and failed.instrumentation_scope.name == 'pax'
     if not content:
         # Like core's agent spans, the event keeps only the type: the message and traceback can quote the prompt.
         assert [dict(event.attributes or {}) for span in (failed, reused) for event in span.events] == [

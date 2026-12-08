@@ -429,12 +429,14 @@ class CompactionPlugin(Plugin[CompactionSettings]):
                 description='Compact the conversation so far; add words to say what the summary must keep',
                 handler=self._compact,
                 raw=True,
+                ahead=True,
                 live=True,
             ),
             Command(
                 name='auto-compact',
                 description='Choose when compaction runs, or set it: a share of the window (70%) or tokens (150k)',
                 handler=self._auto_compact,
+                ahead=True,
                 complete=lambda args: ('150k', '70%', 'reset') if len(args) <= 1 else (),
             ),
         )
