@@ -111,7 +111,7 @@ You can use Logfire while you develop, whatever your company runs in production.
 
 Pydantic AI's instrumentation is plain OpenTelemetry, so the same spans can go to your company's backend in production and to Logfire on your laptop. Tell Logfire to send only when it has a token:
 
-```python {test="skip"}
+```python {test="skip - sends to Logfire whenever the environment has a Logfire token"}
 import logfire
 
 logfire.configure(send_to_logfire='if-token-present')
@@ -187,7 +187,7 @@ docker run --rm -it -p 4318:4318 --name otel-tui ymtdzzz/otel-tui:latest
 
 then run,
 
-```python {title="otel_tui.py" hl_lines="7 8" test="skip"}
+```python {title="otel_tui.py" hl_lines="7 8" test="skip - exports spans to an OTLP collector on localhost and sets process-wide instrumentation"}
 import os
 
 import logfire
@@ -233,7 +233,7 @@ uv run \
   raw_otel.py
 ```
 
-```python {title="raw_otel.py" test="skip"}
+```python {title="raw_otel.py" test="skip - exports spans to an OTLP collector on localhost and sets process-wide instrumentation"}
 import os
 
 from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
@@ -329,6 +329,8 @@ Each metric point carries the `gen_ai.provider.name` (and legacy `gen_ai.system`
 By default, model request spans use the standard `gen_ai.usage.input_tokens` and `gen_ai.usage.output_tokens` attributes, while agent run spans use `gen_ai.aggregated_usage.input_tokens`, `gen_ai.aggregated_usage.output_tokens`, and `gen_ai.aggregated_usage.details.*`.
 
 This avoids double-counting in observability backends that aggregate usage attributes across parent and child spans, since an agent run span reports the sum of its own model request spans' usage.
+
+The token counts under `gen_ai.usage.details.*` and `gen_ai.aggregated_usage.details.*`, such as `cache_read_tokens`, `reasoning_tokens`, or a provider's per-modality counts, break the input and output totals down and are already included in them. Some also overlap each other: `cache_audio_read_tokens` is part of both `cache_read_tokens` and `input_audio_tokens`. Don't add them to the totals or to each other. Providers can also report counts that aren't tokens there, such as `web_search_requests`.
 
 An agent run span reports what that run spent. A run that [delegates to another agent](multi-agent-applications.md#agent-delegation) does not include the delegate's tokens, whether or not the delegate is instrumented: if it is, its own run span reports them. So the agent run spans in a trace can be added up as they are — the total matches the sum of the `gen_ai.usage.*` attributes on the model request spans underneath them.
 

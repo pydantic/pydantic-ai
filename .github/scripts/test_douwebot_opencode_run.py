@@ -862,6 +862,45 @@ def test_zen_free_tier_refusal_hands_the_run_on(review_env: Path, monkeypatch: p
     assert_runs_on(invoked[1], replace(ZAI, declares_model=True))
 
 
+def test_zen_free_auth_refusal_hands_the_run_on(
+    review_env: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Zen answers 403 `RegionError` for a model it does not serve here, which OpenCode types `provider.auth`.
+
+    The free link sends no key of its own, so the refusal is about the model, not a key, and the next link serves.
+    """
+    region = [REFUSED[0], {'type': 'error', 'error': {'type': 'provider.auth', 'status': 403}}]
+    invoked = fake_opencode(monkeypatch, (region, subprocess.CalledProcessError(1, 'opencode')), (FINISHED, None))
+    chain = [{'model': 'opencode/hy4-flash-free', 'secret': None}, {'model': GLM, 'secret': 'ZAI_API_KEY'}]
+    assert review_on(review_env, json.dumps(chain)) == replace(ZAI, declares_model=True)
+    assert_runs_on(invoked[0], ZEN_HY4)
+    assert_runs_on(invoked[1], replace(ZAI, declares_model=True))
+    assert 'opencode/hy4-flash-free refused the run before its first step; retrying' in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    ('model', 'secret', 'events'),
+    [
+        pytest.param(GO_DEEPSEEK.model, 'OPENCODE_API_KEY', [REFUSED[0]], id='keyed-link'),
+        pytest.param('opencode/hy4-flash-free', None, FINISHED, id='zen-after-a-step'),
+    ],
+)
+def test_auth_error_stays_on_its_link(
+    review_env: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    model: str,
+    secret: str | None,
+    events: list[dict[str, object]],
+) -> None:
+    """A keyed link's auth error means a wrong or missing key, and a Zen auth error after a step is not a refusal."""
+    failed = [*events, {'type': 'error', 'error': {'type': 'provider.auth', 'status': 401}}]
+    invoked = fake_opencode(monkeypatch, (failed, subprocess.CalledProcessError(1, 'opencode')), (FINISHED, None))
+    chain = [{'model': model, 'secret': secret}, {'model': GLM, 'secret': 'ZAI_API_KEY'}]
+    with pytest.raises(subprocess.CalledProcessError):
+        review_on(review_env, json.dumps(chain))
+    assert len(invoked) == 1
+
+
 def test_retired_model_hands_the_run_on(
     review_env: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
