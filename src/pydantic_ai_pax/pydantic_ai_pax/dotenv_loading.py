@@ -14,7 +14,7 @@ Import-light, as the entry point cannot wait for the agent and UI dependencies.
 import os
 import re
 import sys
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
@@ -47,7 +47,7 @@ _AFTER_TRUST: ContextVar[bool] = ContextVar('pax_dotenv_after_trust', default=Fa
 
 
 @contextmanager
-def loading_after_trust() -> Iterator[None]:
+def loading_after_trust() -> Generator[None]:
     """Let the terminal session load the folder's `.env` after you answer Yes, and say so when it doesn't.
 
     The `pax` command runs its launch inside this. `chat()` called from code never touches a `.env` without it.
