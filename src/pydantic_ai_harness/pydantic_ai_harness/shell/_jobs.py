@@ -193,6 +193,19 @@ _REQUIRED_TOOLS = ('mv', 'base64')
 _MISSING_TOOLS = 122
 """The launcher's exit status when a tool in `_REQUIRED_TOOLS` is not on the workspace's `PATH`."""
 
+_CLAIM_READS = 6
+"""Reads of a claimed job directory's `handle` before the claim counts as one no launch will complete."""
+
+
+class JobClaimedError(RuntimeError):
+    """A tool call's job directory is claimed, but no launch recorded the handle to attach to.
+
+    Not a `WorkspaceError` or `ModelRetry`, which reach the model and lead it to make a new call, which launches the
+    command again. It fails the call as any other tool error does: Temporal retries the activity under its retry
+    policy, and a retry attaches once the handle is there; elsewhere, or once the policy gives up, the run fails.
+    """
+
+
 _CLAIMED = 'claimed'
 """What the launcher prints when an exclusive job directory exists already: a launch in flight, or one whose reply
 was lost. A word rather than an exit status, as a shell that cannot start the launcher exits 126 itself, such as
@@ -291,11 +304,9 @@ class Job:
             lacking = ' and '.join(f'`{tool}`' for tool in result.stdout.split())
             raise WorkspaceError(f'Shell needs {needed} on PATH in the workspace; this image lacks {lacking}.')
         if job_id is not None and result.stdout.split() == [_CLAIMED]:
-            # An existing claim can be an in-flight launch or a lost reply. Never
-            # spawn a second process in either case; a later retry can attach.
-            if existing := await cls.attach(workspace, directory, combined=combined):
-                return existing
-            raise ModelRetry('Background command launch is pending; retry with the same tool call ID.')
+            # An existing claim can be an in-flight launch, a lost reply, or a cleanup that failed partway. Never
+            # spawn a second process in any case.
+            return await cls._attach_claimed(workspace, directory, combined=combined)
         fields = result.stdout.split()
         if result.exit_code != 0 or len(fields) != 2 or not fields[0].isdigit():
             detail = result.stderr.strip() or f'launcher output {result.stdout.strip()!r}'
@@ -352,6 +363,26 @@ class Job:
             )
         )
         return f'cd {shlex.quote(cwd)} || exit\n{assignments} cmd=$1\n{_LAUNCHER}'
+
+    @classmethod
+    async def _attach_claimed(cls, workspace: Workspace, directory: str, *, combined: bool) -> Job:
+        """The job an earlier launch of this call claimed `directory` for, once that launch has recorded its handle.
+
+        A launch still in flight records it within moments, so the handle is read `_CLAIM_READS` times with a backoff,
+        counted rather than timed so a durable engine replays the reads. Without one, the call fails with
+        `JobClaimedError`: a model can't make the same tool call again, and a new call would start a second process.
+        """
+        delay = POLL_MIN
+        for read in range(_CLAIM_READS):
+            if read:
+                await anyio.sleep(delay)
+                delay = min(delay * 2, POLL_MAX)
+            if existing := await cls.attach(workspace, directory, combined=combined):
+                return existing
+        raise JobClaimedError(
+            f'Shell job directory {directory!r} is claimed by an earlier launch of this tool call that recorded no '
+            'handle, so the command is not started again. Once that launch has stopped, remove the directory.'
+        )
 
     @classmethod
     async def attach(cls, workspace: Workspace, directory: str, *, combined: bool) -> Job | None:

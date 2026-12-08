@@ -14,6 +14,7 @@ from termflow.tui.textinput import TextInputResult
 from typing_extensions import TypeIs
 
 from pydantic_ai import Agent, RunContext
+from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.usage import RunUsage
@@ -22,7 +23,7 @@ from pydantic_ai_pax import DEFAULT_PLUGINS
 from pydantic_ai_pax.builtin_plugins import google_workspace
 from pydantic_ai_pax.builtin_plugins.google_workspace import GoogleWorkspaceSettings
 from pydantic_ai_pax.commands import Commands
-from pydantic_ai_pax.config import PluginSettings, Settings, api_keys
+from pydantic_ai_pax.config import PluginSettings, api_keys
 from pydantic_ai_pax.config.api_keys import KeyReference
 from pydantic_ai_pax.config.credential_store import load_codex_credentials, save_codex_credentials
 from pydantic_ai_pax.config.settings_store import SettingsStore
@@ -33,7 +34,6 @@ from pydantic_ai_pax.ui.menus import dialogs
 from pydantic_ai_pax.ui.menus.plugin_menu import Configure, PluginMenu
 from tests.pax.dialog_script import Asked, Back, Confirm, Pick, ScriptedDialogs, Type
 from tests.pax.menu_script import Script, pick, typed
-from tests.pax.test_workspace_defaults import per_run
 
 
 class Redraw:
@@ -51,7 +51,8 @@ def context() -> RunContext[None]:
 
 def loaded(plugin: PluginHost[None]) -> GoogleWorkspace[None]:
     [factory] = load_plugin(google_workspace.GoogleWorkspacePlugin, plugin).capabilities
-    capability = per_run(factory)(context())
+    assert not isinstance(factory, AbstractCapability)
+    capability = factory(context())
     assert is_workspace(capability)
     assert capability.defer_loading
     assert capability.id == 'google_workspace', 'stable whatever the products, so a load survives an edit'
@@ -131,7 +132,7 @@ async def activate_quietly(plugin: PluginHost[None]) -> str:
     output = io.StringIO()
     plugin.console = Console(file=output)
     loaded = load_plugin(google_workspace.GoogleWorkspacePlugin, plugin)
-    await loaded.dispatch(SessionStart(agent=Agent(TestModel()), settings=Settings()))
+    await loaded.dispatch(SessionStart(agent=Agent(TestModel())))
     return output.getvalue()
 
 
@@ -366,7 +367,7 @@ def loader(store: SettingsStore, builtin: Sequence[PluginSettings] = DEFAULT_PLU
         store=store,
         console=Console(file=io.StringIO()),
         commands=Commands(),
-        session_start=lambda: SessionStart(agent=Agent(TestModel()), settings=store.load()),
+        session_start=lambda: SessionStart(agent=Agent(TestModel())),
         builtin=builtin,
     )
 
@@ -391,7 +392,8 @@ def test_declared_as_a_disabled_builtin_that_enables_from_the_menu(tmp_path: Pat
     assert menu.notice is None
     assert 'on' in menu.items()[0].description and 'press c to configure' in menu.details(item)
     [factory] = plugins.capabilities()
-    assert isinstance(per_run(factory)(context()), GoogleWorkspace)
+    assert not isinstance(factory, AbstractCapability)
+    assert isinstance(factory(context()), GoogleWorkspace)
     redraw = Redraw()
     assert menu.toggle(redraw, item) is None
     assert redraw.items[0].label.startswith('○ google_workspace')
@@ -411,7 +413,7 @@ async def test_plugins_configure_opens_the_google_workspace_menu(
         store=store,
         console=Console(file=io.StringIO(), force_terminal=True),
         commands=Commands(),
-        session_start=lambda: SessionStart(agent=Agent(TestModel()), settings=store.load()),
+        session_start=lambda: SessionStart(agent=Agent(TestModel())),
         builtin=(declaration.model_copy(update={'enabled': True}),),
     )
     await plugins.load_all()
