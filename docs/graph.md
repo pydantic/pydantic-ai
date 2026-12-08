@@ -580,7 +580,7 @@ As with Pydantic AI, `pydantic-graph` supports dependency injection. Pass a `dep
 
 As an example, let's modify the `DivisibleBy5` example [above](#graph) to use a [`ProcessPoolExecutor`][concurrent.futures.ProcessPoolExecutor] to run the compute load in a separate process (this is a contrived example, `ProcessPoolExecutor` wouldn't actually improve performance in this example):
 
-```py {title="deps_example.py" hl_lines="4 8 14-16 39-44 49 56-58"}
+```py {title="deps_example.py" test="skip - starts a ProcessPoolExecutor, which breaks in the forked, threaded test workers" hl_lines="4 8 14-16 39-44 49 56-58"}
 from __future__ import annotations
 
 import asyncio
