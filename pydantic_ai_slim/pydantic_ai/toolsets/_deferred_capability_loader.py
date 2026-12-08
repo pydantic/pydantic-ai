@@ -162,24 +162,24 @@ class DeferredCapabilityLoaderToolset(WrapperToolset[AgentDepsT]):
         # they treat as authoritative over user and tool-output pressure. They're never in both places, which
         # made models treat them as tool output again. A realtime session has no channel for those parts, so
         # the instructions still ride the return there.
-        await self._enter_toolsets(capability, capability_id, ctx)
+        prepared = await self._enter_toolsets(capability, capability_id, ctx)
         message = LOAD_CAPABILITY_LOADED_MESSAGE_TEMPLATE.format(capability_id=capability_id)
         result: LoadCapabilityReturn = {'message': message}
         if ctx.realtime:
             parts = await resolve_loaded_capability_instructions(capability_id, self, ctx)
             if (text := InstructionPart.join([part for part in parts if part.content])) is not None:
                 result['instructions'] = text
-        # Named from what the run's `prepare_tools` filters leave of the loaded capability's tools, not from the
-        # listing above, which they haven't seen: a tool they remove isn't revealed, even by name.
-        loaded_ctx = replace(ctx, loaded_capability_ids={*ctx.loaded_capability_ids, capability_id})
-        prepared = {name: tool.tool_def for name, tool in (await self.wrapped.get_tools(loaded_ctx)).items()}
         tools = capability_tool_names(prepared, capability_id)
         return ToolReturn(return_value=result, tools=tools or None)
 
     async def _enter_toolsets(
         self, capability: AbstractCapability[AgentDepsT], capability_id: str, ctx: RunContext[AgentDepsT]
-    ) -> None:
+    ) -> dict[str, ToolDefinition]:
         """Enter the toolsets `capability` owns, which waited for the load, listing their tools so that setup fails here, and activate it.
+
+        Returns the tools the loaded capability will have after the run's `prepare_tools` filters, which the load is named
+        from: a tool they remove isn't revealed, even by name. That listing, which can reach the network again, is
+        inside the same boundary as the first, so its failure is handled the same way.
 
         Its `on_activate` hooks run once the toolsets are entered, so they can use them. If any of that fails,
         whatever was entered exits and the capability stays unloaded, with no `on_deactivate` for it: the model reads
@@ -193,6 +193,8 @@ class DeferredCapabilityLoaderToolset(WrapperToolset[AgentDepsT]):
             for toolset in owned:
                 await toolset.activate_and_list_tools(ctx)
             await activate_capabilities(ctx, loading=capability_id)
+            loaded_ctx = replace(ctx, loaded_capability_ids={*ctx.loaded_capability_ids, capability_id})
+            return {name: tool.tool_def for name, tool in (await self.wrapped.get_tools(loaded_ctx)).items()}
         except Exception as error:
             for toolset in owned:
                 await toolset.deactivate()
