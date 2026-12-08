@@ -267,7 +267,7 @@ A network-specific NAT64 prefix that a network operator chooses from its own glo
 
 [`safe_download`][pydantic_ai.models.safe_download] is the function Pydantic AI downloads file URLs with. Use it when your own code fetches a URL your application doesn't control, such as one a user entered or a model passed to a tool. It accepts `http://` and `https://` URLs, applies the checks under [Blocked addresses](#blocked-addresses) to the URL and to every redirect, and returns an `httpx2.Response` with the body already read.
 
-```py {title="safe_download.py" test="skip"}
+```py {title="safe_download.py"}
 from pydantic_ai.models import safe_download
 
 
