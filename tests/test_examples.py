@@ -1287,6 +1287,7 @@ text_responses: dict[str, str | ToolCallPart | Sequence[ToolCallPart]] = {
     'First question': 'The documentation answers it in its first section.',
     'Question': 'The answer draws on the three most recent contexts.',
     # docs/models/google.md
+    'Hello!': 'Hello! How can I help you today?',
     'What is this video about?': 'It is the music video for "Never Gonna Give You Up" by Rick Astley.',
     'Summarize the important moments with timestamps.': '0:00 intro, 0:43 first chorus, 1:50 second verse.',
     'Write the complete specification.': 'The complete specification follows, section by section.',

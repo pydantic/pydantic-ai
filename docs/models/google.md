@@ -113,7 +113,7 @@ The full [`google_cloud_service_tier`][pydantic_ai.models.google.GoogleModelSett
 
 **Example**
 
-```python {test="skip - needs Google Cloud application default credentials"}
+```python {test="ci_only"}
 from pydantic_ai import Agent
 from pydantic_ai.models.google import GoogleModel, GoogleModelSettings
 from pydantic_ai.providers.google_cloud import GoogleCloudProvider
@@ -655,7 +655,7 @@ You can return logprobs from the model in your response by setting `google_logpr
 
 This feature is only supported for non-streaming requests and Google Cloud.
 
-```python {test="skip - needs Google Cloud application default credentials"}
+```python {test="ci_only"}
 from pydantic_ai import Agent
 from pydantic_ai.models.google import GoogleModel, GoogleModelSettings
 from pydantic_ai.providers.google_cloud import GoogleCloudProvider
@@ -685,7 +685,7 @@ See the [Google Dev Blog](https://developers.googleblog.com/unlock-gemini-reason
 
 You can configure it via `google_model_armor_config` in [`GoogleModelSettings`][pydantic_ai.models.google.GoogleModelSettings]:
 
-```python {test="skip - needs Google Cloud application default credentials"}
+```python {test="ci_only"}
 from pydantic_ai import Agent
 from pydantic_ai.models.google import GoogleModel, GoogleModelSettings
 from pydantic_ai.providers.google_cloud import GoogleCloudProvider
