@@ -39,7 +39,7 @@ from pydantic_ai_harness.file_system._tool_kinds import (
     WRITE_TOOL_KINDS,
     written_paths,
 )
-from pydantic_ai_harness.file_system._toolset import FileSystemToolset
+from pydantic_ai_harness.file_system._toolset import FileSystemToolset, parents_to_create
 from pydantic_ai_harness.permissions._rules import PermissionRule, PermissionRuleSpec, PermissionVerdict, decide
 
 PermissionMode = Literal['full', 'auto', 'read-only']
@@ -379,7 +379,7 @@ class Permissions(AbstractCapability[AgentDepsT]):
         if not rules:
             return None
         # Only the parents `FileSystem` would create: none without `create_parents`, or for a path it refuses.
-        parents = await file_system._parents_to_create(ctx.workspace, path)  # pyright: ignore[reportPrivateUsage]
+        parents = await parents_to_create(file_system, ctx.workspace, path)
         rule = _strictest_parent_rule(rules, parents, posix=posix)
         return None if rule is None else (rule, parents)
 

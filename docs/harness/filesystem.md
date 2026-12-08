@@ -156,8 +156,9 @@ FileSystem(tools=[*DEFAULT_TOOL_NAMES, *FILE_MANAGEMENT_TOOL_NAMES])
 They go through the same path checks as `write_file`. A source that is read-only or denied can't be deleted or
 moved, and the destination of a move or copy is checked as a write. A copy only reads its source, so a
 read-only file can be copied somewhere writable, but not a denied one. They work on files, not directories, so a
-file in a directory can't be moved past the patterns with the directory. A file at the destination is replaced, as
-`write_file` replaces one, and a move or copy onto its own source is refused. So is a source that is
+file in a directory can't be moved past the patterns with the directory. A file at the destination is replaced
+unconditionally: a move's `expected_hash` guards its source, not the file it replaces, and `copy_file` takes no
+hash. A move or copy onto its own source is refused. So is a source that is
 itself a symlink: the workspace would move or copy the link, which can lead somewhere else from its new
 place. A move or copy that a listener approves is refused as a conflict if its source or destination
 changed while the listener decided. They call the workspace's
@@ -171,7 +172,10 @@ By default `write_file` refuses a file whose parent directory doesn't exist, and
 `create_directory` first. `create_parents=True` creates the missing directories instead, for `write_file` and
 for the destination of `move_file` and `copy_file`. Every missing directory passes the same path checks as
 `create_directory`, all of them before any is created, and each is announced to listeners as a
-`create_directory` change before the file's own change, so a listener can still refuse it.
+`create_directory` change before the file's own change, so a listener can still refuse it. Each directory is
+created as soon as its own change is approved, before the file's change is announced, so a listener that approves
+the directory and then refuses the file leaves an empty directory behind. `Permissions` asks about the file and the
+directories it creates as one request, so it doesn't.
 
 ### Content hashes
 

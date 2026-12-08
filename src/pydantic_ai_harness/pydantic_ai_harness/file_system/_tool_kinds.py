@@ -155,7 +155,7 @@ class MoveFileArgs(TypedDict):
     source: str
     """Path of the file to move, relative to the working directory."""
     destination: str
-    """Its new path, relative to the working directory."""
+    """Its new path, relative to the working directory; a file already there is replaced unconditionally."""
     expected_hash: NotRequired[str | None]
     """The hash the source must have for the move to go ahead; only offered with `content_hashes=True`."""
 
@@ -166,7 +166,7 @@ class CopyFileArgs(TypedDict):
     source: str
     """Path of the file to copy, relative to the working directory."""
     destination: str
-    """The copy's path, relative to the working directory."""
+    """The copy's path, relative to the working directory; a file already there is replaced unconditionally."""
 
 
 # `read_file` declares no content shape: its result is `str | list[str | BinaryContent]`, which

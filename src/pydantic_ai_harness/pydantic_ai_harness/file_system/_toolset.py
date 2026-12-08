@@ -16,7 +16,7 @@ from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path, PureWindowsPath
-from typing import Concatenate, Literal, ParamSpec, TypeVar
+from typing import Any, Concatenate, Literal, ParamSpec, TypeVar
 
 import anyio
 import anyio.to_thread
@@ -552,6 +552,23 @@ def _with_walk_notice(lines: list[str], walk_cut: bool, hidden_count: int = 0) -
     if walk_cut:
         return '\n'.join([*(lines or ['No matches found.']), _WALK_CUT_NOTICE])
     return '\n'.join(lines) if lines else 'No matches found.'
+
+
+async def missing_parents(scope: _Scope, resolved: str) -> tuple[FileEntry, list[str]]:
+    """The nearest existing ancestor of `resolved`, and the missing directories below it, innermost first.
+
+    The one walk deciding which directories `create_parents` makes, both for creating them and for what
+    `Permissions` asks about.
+    """
+    missing: list[str] = []
+    current = scope.paths.dirname(resolved)
+    # The filesystem root always exists, so the walk ends.
+    while True:
+        try:
+            return await scope.workspace.stat(current), missing
+        except (FileNotFoundError, NotADirectoryError):
+            missing.append(current)
+            current = scope.paths.dirname(current)
 
 
 def root_spelling(root_dir: Path | None) -> str | None:
@@ -1233,12 +1250,7 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
         like a `create_directory`. Returns a listener's refusal, or `None`.
         """
         parent = scope.paths.dirname(resolved)
-        missing: list[str] = []
-        current = parent
-        # The filesystem root always exists, so the walk ends.
-        while (entry := await self._stat(scope, current)) is None:
-            missing.append(current)
-            current = scope.paths.dirname(current)
+        entry, missing = await missing_parents(scope, resolved)
         if not entry.is_dir:
             raise ModelRetry(f'Path {path!r} has a parent that is not a directory.')
         if not missing:
@@ -1268,13 +1280,8 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
             resolved = await self._safe_resolve(scope, path, write=True)
         except PermissionError:
             return []
-        missing: list[str] = []
-        current = scope.paths.dirname(resolved)
-        # The root exists, so the walk ends inside it.
-        while (await self._stat(scope, current)) is None:
-            missing.append(scope.relative(current, scope.bounds.root))
-            current = scope.paths.dirname(current)
-        return missing[::-1]
+        _, missing = await missing_parents(scope, resolved)
+        return [scope.relative(directory, scope.bounds.root) for directory in reversed(missing)]
 
     async def _create_parent(
         self, scope: _Scope, ctx: RunContext[AgentDepsT] | None, directory: str, path: str
@@ -2454,9 +2461,11 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
         Args:
             ctx: The current agent run context.
             source: Path of the file to move, relative to the working directory.
-            destination: Its new path, relative to the working directory.
+            destination: Its new path, relative to the working directory. A file
+                already there is replaced unconditionally.
             expected_hash: If provided, the move is rejected when the source's
-                current hash doesn't match (optimistic concurrency).
+                current hash doesn't match (optimistic concurrency). It guards
+                only the source, not a file the move replaces.
         """
         return await self._move_file(
             await self._scope(ctx.workspace),
@@ -2472,7 +2481,8 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
         Args:
             ctx: The current agent run context.
             source: Path of the file to move, relative to the working directory.
-            destination: Its new path, relative to the working directory.
+            destination: Its new path, relative to the working directory. A file
+                already there is replaced unconditionally.
         """
         return await self._move_file(
             await self._scope(ctx.workspace), event_ctx(ctx, 'FileSystem', asks=True), source, destination
@@ -2504,7 +2514,8 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
         Args:
             ctx: The current agent run context.
             source: Path of the file to copy, relative to the working directory.
-            destination: The copy's path, relative to the working directory.
+            destination: The copy's path, relative to the working directory. A file
+                already there is replaced unconditionally.
         """
         return await self._copy_file(
             await self._scope(ctx.workspace), event_ctx(ctx, 'FileSystem', asks=True), source, destination
@@ -2761,3 +2772,11 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
         if result.exit_code != 0:
             return None
         return result.stdout.removesuffix('\n')
+
+
+async def parents_to_create(file_system: FileSystemToolset[Any], workspace: WorkspaceBackend, path: str) -> list[str]:
+    """The missing parents a write to `path` through `file_system` would create, relative to its root, outermost first.
+
+    For `Permissions`, which asks about them with the write; see `FileSystemToolset._parents_to_create`.
+    """
+    return await file_system._parents_to_create(workspace, path)  # pyright: ignore[reportPrivateUsage]
