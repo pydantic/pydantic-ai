@@ -149,8 +149,8 @@ def test_a_cell_says_what_its_level_needs(make: Callable[[], Support], error: st
         make()
 
 
-def test_an_exempt_cell_links_its_issue() -> None:
-    """A refused or broken cell's exemption names its issue's URL.
+def test_an_exempt_cell_links_its_issue_when_it_has_one() -> None:
+    """A cell's exemption reason ends with its issue's URL when it has an `issue`, and is the bare reason when not.
 
     It checks a test-only type, with no provider exchange to record, so it isn't a VCR test.
     """
