@@ -1252,6 +1252,22 @@ class TestConfigValidation:
         with pytest.raises(ValueError, match='max_matches must be non-negative'):
             await _search(SnapshotHistorySource(store), 'needle', max_matches=-1)
 
+    def test_unknown_scope_is_rejected(self) -> None:
+        source = SnapshotHistorySource(InMemoryStepStore())
+        message = re.escape("`scope` must be 'all' or 'conversation', got 'conversaton'.")
+        with pytest.raises(ValueError, match=message):
+            ConversationSearch(source, scope='conversaton')  # pyright: ignore[reportArgumentType]
+        with pytest.raises(ValueError, match=message):
+            ConversationSearchToolset[None](
+                source,
+                tool_id='t',
+                max_matches=10,
+                context_lines=5,
+                bm25_k1=1.5,
+                bm25_b=0.75,
+                scope='conversaton',  # pyright: ignore[reportArgumentType]
+            )
+
 
 def _tool_returns(messages: list[ModelMessage]) -> list[str]:
     return [
