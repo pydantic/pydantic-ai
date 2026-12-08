@@ -364,6 +364,9 @@ def test_all_extras_shards_match_the_partition(event_name: str, route: str):
     versions: set[str] = {'3.11', '3.13', '3.14'}
     if event_name != 'pull_request':
         versions |= {'3.12', '3.15'}
+    elif route == 'harness_only':
+        # The `test` job runs no 3.15 cell for this route, so this leg is its only 3.15 run of `tests/harness`.
+        versions.add('3.15')
     expected: set[tuple[str, int]] = {
         (version, shard) for version in versions for shard in range(1, _all_extras_splits(version, route) + 1)
     }
