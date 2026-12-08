@@ -1519,12 +1519,18 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
         """`CodeMode`'s `monty_turn` operation for this run, or `None` when it isn't bound.
 
         It is bound only for a `CodeMode` with an `id` that was on the agent when it was built, so one a
-        `DynamicCapability` returns has none.
+        `DynamicCapability` returns has none. It also needs one of the run's durability capabilities to be
+        executing this code: another engine's dispatcher, such as an inner agent's `TemporalDurability` in an
+        Azure Durable Task orchestration, runs the turn inline outside its own durable container.
         """
         from pydantic_ai_harness.code_mode._capability import CodeMode  # imports this module
 
         capability = self.capability
-        if not isinstance(capability, CodeMode) or durable_operation_dispatch(ctx, capability, 'monty_turn') is None:
+        if (
+            not isinstance(capability, CodeMode)
+            or not in_durable_execution(ctx)
+            or durable_operation_dispatch(ctx, capability, 'monty_turn') is None
+        ):
             return None
         return partial(capability._monty_turn, ctx)  # pyright: ignore[reportPrivateUsage]
 
@@ -1573,7 +1579,11 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
             return None
         blockers = self._turn_config_blockers()
         if self._turn_operation(ctx) is None:
-            blockers.append('give `CodeMode` an `id` and add it to the agent directly, not from a `DynamicCapability`')
+            blockers.append(
+                'give `CodeMode` an `id` and add it to the agent directly, not from a `DynamicCapability`'
+                if in_durable_execution(ctx)
+                else f'add {spec.engine_name} durability to the agent that runs `CodeMode`'
+            )
         if blockers:
             raise UserError(
                 f"`CodeMode` can't run snippets in this {spec.engine_name} {spec.durable_container_noun}: "
