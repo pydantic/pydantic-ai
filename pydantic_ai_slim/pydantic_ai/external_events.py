@@ -12,8 +12,9 @@ By default the wait happens in the current process: the token is a random ID, an
 [`fail_external_event`][pydantic_ai.external_events.fail_external_event], called from anywhere in the
 same process (such as your approval endpoint), ends it. The wait only lives as long as the process.
 
-Inside a durable run, the durable engine supplies the wait instead, so it survives restarts and
-holds no compute while it lasts. Engines whose API hands out tokens map onto it directly: AWS Lambda
+Inside a durable run, the durable engine supplies the wait instead, so it survives restarts. On the
+engines that suspend the run while it waits, it holds no compute while it lasts; on Prefect, the flow's
+process keeps running and polls for the answer. Engines whose API hands out tokens map onto it directly: AWS Lambda
 durable functions call it a callback, Restate an awakeable, Trigger.dev a waitpoint token, Vercel
 Workflow a hook. An engine installs an [`ExternalEventWaiter`][pydantic_ai.external_events.ExternalEventWaiter]
 for each durable agent run with [`external_event_scope`][pydantic_ai.external_events.external_event_scope].
