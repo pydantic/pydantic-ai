@@ -605,8 +605,9 @@ _ENCODINGS_MAP = {
 
 
 def _build_guesser() -> MimeTypes:
-    # `MimeTypes()` loads the running Python's own defaults, so every map is replaced with the fixed data.
-    guesser = MimeTypes()
+    # `MimeTypes()` reads the host's MIME files and the Python version's defaults, so `__init__` is skipped and every
+    # map is set from the fixed data.
+    guesser = MimeTypes.__new__(MimeTypes)
     guesser.types_map = ({}, {})
     guesser.types_map_inv = ({}, {})
     guesser.suffix_map = dict(_SUFFIX_MAP)
