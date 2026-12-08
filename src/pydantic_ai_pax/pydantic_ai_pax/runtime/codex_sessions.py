@@ -43,6 +43,7 @@ from pydantic_ai_pax.runtime.imported_history import (
     JsonObject,
     final_answer,
     framed,
+    imported_context,
     imported_kind,
     imported_summary,
     is_typed_prompt,
@@ -488,9 +489,14 @@ def _retained_context(history: HistoryBuilder, retained: list[JsonObject], *, at
         content = _retained(item)
         body = '\n\n'.join(entry for entry in content if isinstance(entry, str))
         files = [entry for entry in content if not isinstance(entry, str)]
-        if body or files:
-            kind = _retained_kind(item)
-            history.request(codex_part(body, files, kind=kind, role='', at=at), at=at)
+        if not (body or files):
+            continue
+        kind = _retained_kind(item)
+        if kind == _RETAINED_USER:
+            # A prompt the user typed stays theirs; the model may see only this copy, past an encrypted summary.
+            history.request(imported_context(body, source=SOURCE, kind=kind, files=files, at=at), at=at)
+        else:
+            history.request(codex_part(body, files, kind=kind, role=text(item.get('role')), at=at), at=at)
 
 
 def _retained_kind(item: JsonObject) -> str:

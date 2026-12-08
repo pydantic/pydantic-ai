@@ -152,8 +152,9 @@ def imported_context(
 ) -> UserPromptPart:
     """Context `source` added on the user's channel, as a prompt tagged with metadata the model never sees.
 
-    Pax's own use, such as `/sandbox` recording that the user ran it. What another harness added to a session
-    Pax imports is a part from `imported_parts`, which has an `ImportedSource` and so no authority.
+    Pax's own use, such as `/sandbox` recording that the user ran it, and a prompt the user typed that Codex's
+    compaction kept, which stays the user's. What another harness added to a session Pax imports is a part from
+    `imported_parts`, which has an `ImportedSource` and so no authority.
     """
     metadata = {'origin': IMPORTED_CONTEXT_ORIGIN, 'source': source, 'kind': kind}
     return UserPromptPart([TextContent(content, metadata=metadata), *files], timestamp=at)

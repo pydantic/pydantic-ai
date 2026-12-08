@@ -1074,10 +1074,14 @@ def test_codex_import_keeps_the_history_compaction_replaced(tmp_path: Path) -> N
         ('ModelResponse', ['TextPart']),
         ('ModelRequest', ['CodexContextPart']),
         ('ModelResponse', ['CompactionPart']),
-        ('ModelRequest', ['CodexContextPart'] * 6 + ['UserPromptPart']),
+        # A prompt the user typed that compaction kept stays theirs; Codex's own context stays data.
+        (
+            'ModelRequest',
+            ['UserPromptPart', 'CodexDeveloperPart', 'UserPromptPart'] + ['CodexContextPart'] * 3 + ['UserPromptPart'],
+        ),
         ('ModelResponse', ['TextPart']),
         # The summary comes ahead of the messages Codex kept, which every model continues from.
-        ('ModelRequest', ['CodexContextPart', 'CompactionPart', 'CodexContextPart', 'CodexContextPart']),
+        ('ModelRequest', ['CodexContextPart', 'CompactionPart', 'CodexContextPart', 'UserPromptPart']),
         ('ModelResponse', ['ToolCallPart']),
         ('ModelRequest', ['ToolReturnPart', 'ImportNotePart']),
     ]
@@ -1100,6 +1104,9 @@ def test_codex_import_keeps_the_history_compaction_replaced(tmp_path: Path) -> N
         'compaction_retained:user',
         'import_end',
     ]
+    # The typed prompts compaction kept reach the model as the user's, though they aren't counted as typed again.
+    retained = [p for p in requests if imported_kind(p) == 'compaction_retained:user']
+    assert len(retained) == 3 and all(isinstance(p, UserPromptPart) for p in retained)
     encrypted, local = [body for kind, body in contexts if kind == 'compaction']
     assert 'only OpenAI can read' in encrypted and 'the summary that follows, and' in local
     # The readable summaries, of older versions and of compactions Codex ran itself.
@@ -1112,9 +1119,11 @@ def test_codex_import_keeps_the_history_compaction_replaced(tmp_path: Path) -> N
     saved = UserPromptPart([TextContent('Summary so far', metadata=metadata)])
     assert imported_kind(saved) == 'compaction_summary' and not is_typed_prompt(saved)
     # Images compaction kept come along.
-    for body, image in (('See', 'https://example.com/d.png'), ('out', 'https://example.com/c.png')):
-        [kept] = [p for p in requests if is_imported_context(p) and context(p)[1] == body]
-        assert isinstance(kept, CodexContextPart) and kept.model_content() == [body, ImageUrl(image)]
+    [typed] = [p for p in requests if is_imported_context(p) and context(p)[1] == 'See']
+    assert isinstance(typed, UserPromptPart) and typed.content[1:] == [ImageUrl('https://example.com/d.png')]
+    [output] = [p for p in requests if is_imported_context(p) and context(p)[1] == 'out']
+    assert isinstance(output, CodexContextPart)
+    assert output.model_content() == ['out', ImageUrl('https://example.com/c.png')]
     # An image kept without text is still context.
     only_image = [ImageUrl('https://example.com/e.png')]
     assert len([p for p in requests if isinstance(p, CodexContextPart) and p.model_content() == only_image]) == 1
