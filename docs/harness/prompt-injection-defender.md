@@ -167,7 +167,8 @@ A replay reuses the recorded verdict. `on_detection` and the span run from the
 hook, so a replay repeats them.
 With distributed workers, as on Temporal, the `warmup` activity may load the
 model on a different worker from the one that later runs `classify`, which then
-loads it before classifying. To load it ahead of the first tool call, supply a
+loads it before classifying when the defense blocks, and on first use otherwise. To
+load it ahead of the first tool call, supply a
 `defense` and call `defense.warmup_tier2()` at worker startup.
 
 A durable operation is addressed by the capability's `id`, and
@@ -198,22 +199,21 @@ defense = create_prompt_defense(
 capability = PromptInjectionDefender(defense)
 ```
 
-A supplied defense owns its blocking and detection configuration. If it enables the
-local ML classifier and ONNX Runtime is installed, the capability loads the model
-before classifying, and a load failure raises `UserError`. Without ONNX Runtime, the
-classifier is skipped and pattern detection decides. To pay the load time before the first tool
-result, call `defense.warmup_tier2()` during application startup (on the worker,
-under durable execution).
+A supplied defense owns its blocking and detection configuration. When it blocks,
+enables the local ML classifier, and ONNX Runtime is installed, the capability loads
+the model before classifying, and a load failure raises `UserError`. Without ONNX
+Runtime, the classifier is skipped and pattern detection decides. To pay the load time
+before the first tool result, call `defense.warmup_tier2()` during application startup
+(on the worker, under durable execution).
 
 ## Classifier failures
 
-With `block_high_risk=True` or a supplied `defense`, the run fails with a
-`RuntimeError` when ONNX Runtime is installed and the semantic classifier cannot
-classify a result, unless the defense already blocks that result. A supplied defense is
-treated this way whether or not it blocks. A result with no text to classify is not
-a failure. Report-only mode with `semantic_detection=True` continues the run after
-an inference failure. Tier 3 provider failures follow StackOne Defender's own
-handling.
+When the defense blocks (`block_high_risk=True` on the capability or on a supplied
+`defense`), the run fails with a `RuntimeError` if ONNX Runtime is installed and the
+semantic classifier cannot classify a result, unless the defense already blocks that
+result. A result with no text to classify is not a failure. A report-only defense
+continues the run after an inference failure. Tier 3 provider failures follow StackOne
+Defender's own handling.
 Under durable execution, a model load failure in `classify` raises `UserError`, which
 durable engines do not retry. For the `RuntimeError` above, the engine's retry policy applies to
 the `classify` operation, so the run fails once the attempts are exhausted. Temporal's

@@ -147,9 +147,9 @@ class PromptInjectionDefender(AbstractCapability[AgentDepsT]):
     Provider-native tools (for example hosted web search) run server-side and never transit
     the client, so they are not classified here.
 
-    When ONNX Runtime is installed, a supplied defense's classifier is loaded before it classifies,
-    and a load failure raises `UserError`. With `block_high_risk=True` or a supplied `defense`, a
-    classifier failure on a result the defense doesn't already block fails the run too.
+    When the defense blocks (`block_high_risk=True` on the capability or on a supplied `defense`) and
+    ONNX Runtime is installed, `classify` loads the classifier first and raises `UserError` if it can't.
+    A classifier failure on a result the defense doesn't already block fails the run too.
 
     Inside a durable workflow or flow, semantic warmup and, with `semantic_detection` or a supplied
     `defense`, classification are durable operations addressed by the capability's `id`. It has no
@@ -327,7 +327,7 @@ class PromptInjectionDefender(AbstractCapability[AgentDepsT]):
         """Classify as a durable operation, since the semantic classifier can't load in workflow code."""
         # Here rather than in `before_run`, so the worker that classifies is the one that loads, and existing
         # durable histories gain no operation. A no-op once loaded or without Tier 2.
-        if _has_onnx_runtime():
+        if self._defense.get_config().block_high_risk and _has_onnx_runtime():
             try:
                 await anyio.to_thread.run_sync(self._defense.warmup_tier2)
             except Exception as error:
@@ -337,9 +337,8 @@ class PromptInjectionDefender(AbstractCapability[AgentDepsT]):
 
     async def _defend(self, payloads: list[object], tool_name: str) -> list[DefenseResult]:
         verdicts = [await self._defense.defend_tool_result_async(payload, tool_name) for payload in payloads]
-        # Report-only mode has nothing to withhold. A supplied defense doesn't expose its blocking setting, so it
-        # counts as blocking. Without ONNX Runtime it runs pattern detection only.
-        if self.block_high_risk or self.defense is not None:
+        # Report-only mode has nothing to withhold. Without ONNX Runtime a defense runs pattern detection only.
+        if self._defense.get_config().block_high_risk:
             # `tier2_skip_reason` parts that mean there was no text to classify; any other part is a failure.
             nothing_to_classify = {
                 'No strings found in tier2_fields',

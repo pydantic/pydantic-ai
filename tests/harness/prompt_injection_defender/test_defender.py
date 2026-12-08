@@ -165,7 +165,7 @@ async def test_supplied_defense_load_failure_fails_the_run() -> None:
 async def test_inference_failure_fails_the_run(monkeypatch: pytest.MonkeyPatch, supplied: bool) -> None:
     monkeypatch.setattr(Tier2Classifier, 'classify_chunks_batch', _broken_inference)
     cap: PromptInjectionDefender[object] = (
-        PromptInjectionDefender(PromptDefense(block_high_risk=True))
+        PromptInjectionDefender(PromptDefense(config={'block_high_risk': True}))
         if supplied
         else PromptInjectionDefender(block_high_risk=True, semantic_detection=True)
     )
@@ -179,15 +179,29 @@ async def test_multihead_mismatch_fails_the_run(monkeypatch: pytest.MonkeyPatch)
         return [(0.1, None)]
 
     monkeypatch.setattr(Tier2Classifier, 'classify_chunks_batch_pair', single_head)
-    defense = PromptDefense(tier2_config={'multihead': MultiheadConfig(main_threshold=0.5, aux_threshold=0.5)})
+    defense = PromptDefense(
+        block_high_risk=True, tier2_config={'multihead': MultiheadConfig(main_threshold=0.5, aux_threshold=0.5)}
+    )
     with pytest.raises(RuntimeError, match='multihead configured'):
         await _run(PromptInjectionDefender(defense), PLAIN)
 
 
 @requires_onnx
-async def test_inference_failure_in_report_only_mode_passes_through(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize('supplied', [False, True])
+async def test_inference_failure_in_report_only_mode_passes_through(
+    monkeypatch: pytest.MonkeyPatch, supplied: bool
+) -> None:
     monkeypatch.setattr(Tier2Classifier, 'classify_chunks_batch', _broken_inference)
-    assert await _run(PromptInjectionDefender(semantic_detection=True), PLAIN) == PLAIN
+    cap: PromptInjectionDefender[object] = (
+        PromptInjectionDefender(PromptDefense()) if supplied else PromptInjectionDefender(semantic_detection=True)
+    )
+    assert await _run(cap, PLAIN) == PLAIN
+
+
+@requires_onnx
+async def test_load_failure_in_report_only_mode_passes_through() -> None:
+    defense = PromptDefense(tier2_config={'onnx_model_path': '/nonexistent'})
+    assert await _run(PromptInjectionDefender(defense), PLAIN) == PLAIN
 
 
 @requires_onnx
