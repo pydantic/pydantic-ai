@@ -241,11 +241,12 @@ def _framework_field_names(cls: 'type[DataclassInstance]') -> frozenset[str]:
     """
     if _is_framework_class(cls):
         return frozenset(f.name for f in fields(cls))
+    cls_fields = fields(cls)
     framework_names: set[str] = set()
     for base in cls.__mro__:
         if base.__module__ == 'pydantic_ai.messages':
             base_fields = base.__dict__.get('__dataclass_fields__', {})
-            framework_names.update(f.name for f in fields(cls) if base_fields.get(f.name) is f)
+            framework_names.update(f.name for f in cls_fields if base_fields.get(f.name) is f)
     return frozenset(framework_names)
 
 
