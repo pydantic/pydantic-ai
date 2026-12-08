@@ -120,8 +120,9 @@ Two fields tell capabilities that run their own code in the durable container, s
 sandbox, how that code must behave there:
 
 - [`replays_orchestrator_code`][pydantic_ai.durable_exec.DurabilityEngineSpec.replays_orchestrator_code]: whether the engine replays container code and each replay must take
-  the recorded path. It's `True` by default, the safe assumption; set it to `False` when the engine runs container code once. Such code then can't use an elapsed-time limit, because a limit that
-  fires on one execution but not the other would make them diverge. Temporal, Azure Durable Task,
+  the recorded path. Such code can't use an elapsed-time limit, because a limit that fires on one
+  execution but not the other would make them diverge. It's `True` by default, the safe assumption;
+  set it to `False` when the engine runs container code once. Temporal, Azure Durable Task,
   DBOS, Hatchet, AWS Lambda, Absurd, and pgtask replay: each re-runs container code on recovery and
   matches its durable units to the recorded ones by position, or for Absurd by name and occurrence
   count.

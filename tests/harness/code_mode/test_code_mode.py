@@ -109,6 +109,8 @@ from pydantic_ai_harness.code_mode._toolset import (
 )
 from pydantic_ai_harness.tool_output_limits import LocalFileOverflowStore
 
+from .._recording_durability import RecordingDurability
+
 _entered_toolsets: list[CodeModeToolset[Never]] = []
 
 
@@ -1195,41 +1197,40 @@ class TestCodeMode:
         assert '(50 items total)' in message  # long list cut to its first few
         assert '(10000 items total)' in message  # mapping items are cut before rendering
 
-    async def test_durable_execution_disables_elapsed_time_limits_but_keeps_memory_limit(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """Engines that replay `run_code` drop its elapsed timer, so it cannot decide workflow control flow."""
+    async def test_durable_execution_disables_elapsed_time_limits_but_keeps_memory_limit(self) -> None:
+        """Engines that replay `run_code` drop its elapsed timer, so it cannot decide workflow control flow.
 
-        def in_durable_execution(ctx: object) -> bool:
-            return True
+        `RecordingDurability` doesn't declare `replays_orchestrator_code`, so it counts as replaying.
+        """
+        snippets = [
+            'total = 0\nfor item in range(100_000):\n    total += item\ntotal',
+            'values = [0] * 50_000_000\nlen(values)',
+        ]
 
-        monkeypatch.setattr('pydantic_ai_harness.code_mode._toolset.in_durable_execution', in_durable_execution)
-        monkeypatch.setattr('pydantic_ai_harness.code_mode._toolset._in_replayed_durable_code', in_durable_execution)
+        def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            step = sum(isinstance(message, ModelResponse) for message in messages)
+            if step < len(snippets):
+                return ModelResponse(parts=[ToolCallPart('run_code', {'code': snippets[step]})])
+            return ModelResponse(parts=[TextPart('done')])
+
         options: tuple[CodeModeResourceLimits | None, ...] = (
             None,
             {'max_duration_seconds': 0.001, 'max_memory': 8 * 1024 * 1024},
         )
         for limits in options:
-            wrapper = CodeMode[object](resource_limits=limits).get_wrapper_toolset(_build_function_toolset(add))
-            assert isinstance(wrapper, CodeModeToolset)
-            ctx = await build_ctx(None, wrapper)
-            tools = await wrapper.get_tools(ctx)
-
-            result = await wrapper.call_tool(
-                'run_code',
-                {'code': 'total = 0\nfor item in range(100_000):\n    total += item\ntotal'},
-                ctx,
-                tools['run_code'],
+            agent = Agent(
+                FunctionModel(model),
+                name='replayed_limits',
+                deps_type=type(None),
+                capabilities=[CodeMode[None](resource_limits=limits), RecordingDurability()],
             )
 
-            assert result.return_value == 4_999_950_000
-            with pytest.raises(ModelRetry, match='memory limit exceeded'):
-                await wrapper.call_tool(
-                    'run_code',
-                    {'code': 'values = [0] * 50_000_000\nlen(values)'},
-                    ctx,
-                    tools['run_code'],
-                )
+            messages = (await agent.run('go')).all_messages()
+
+            busy, large = [part for message in messages for part in message.parts if isinstance(part, ToolReturnPart)]
+            assert (busy.outcome, busy.content) == ('success', 4_999_950_000)
+            assert large.outcome == 'retried'
+            assert 'memory limit exceeded' in large.model_response_str()
 
     async def test_ordinary_runtime_error_does_not_mention_restart(self) -> None:
         """A plain exception keeps the message it always had; the hint is not bolted onto everything."""
