@@ -817,7 +817,7 @@ class RepoContext(AbstractCapability[AgentDepsT]):
         operator_text = None if lowered else _inline_text(context_file, source, label)
         content = raw if operator_text is None else operator_text
         # A note an earlier version, or the other kind, left holds the file's text as it was sent then.
-        if in_history.get(key) in (raw, content):
+        if self._already_noted(key, in_history, (raw, content)):
             return
         self._pending_dirs.add(key)
         # The model just wrote the instruction file itself, so a note would repeat what it wrote. The directory counts
@@ -834,6 +834,10 @@ class RepoContext(AbstractCapability[AgentDepsT]):
         ctx.enqueue(
             _note(source, key, label=label, content=content if inline else None, operator=operator_text is not None)
         )
+
+    def _already_noted(self, key: str, in_history: dict[str, str | None], texts: tuple[str, str]) -> bool:
+        """Whether `key` holds a note with one of `texts`, or a parallel traversal enqueued one during the awaits."""
+        return in_history.get(key) in texts or key in self._pending_dirs
 
     def _surfaced(self, key: str, in_history: dict[str, str | None]) -> bool:
         if key in self._loaded_dirs or key in self._pending_dirs:
