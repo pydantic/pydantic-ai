@@ -3619,7 +3619,6 @@ def test_posix_double_slash_roots_are_not_read_as_windows_drives(roots: tuple[st
         _combined_file_system(*(FileSystem[None](root_dir=root) for root in roots))
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize('order', ['wide_first', 'wide_last'])
 async def test_a_wider_root_does_not_lift_the_read_only_protection_of_a_git_directory(
     tmp_path: Path, order: str
@@ -3637,9 +3636,8 @@ async def test_a_wider_root_does_not_lift_the_read_only_protection_of_a_git_dire
     assert 'protected' in str(result)
 
 
-@pytest.mark.anyio
-async def test_a_wider_root_still_hides_denied_paths_from_listings(tmp_path: Path) -> None:
-    """A wider root's protection also gates walks and reads, not only writes."""
+async def test_a_wider_root_read_only_protection_still_permits_reads_and_listings(tmp_path: Path) -> None:
+    """The wider root's default `**/.git` protection is read-only: it blocks writes (see above), not reads or walks."""
     git = tmp_path / '.git'
     git.mkdir()
     (git / 'config').write_text('[core]\n')
@@ -3653,7 +3651,6 @@ async def test_a_wider_root_still_hides_denied_paths_from_listings(tmp_path: Pat
     assert 'inner.txt' in str(found)
 
 
-@pytest.mark.anyio
 async def test_a_protection_matching_under_both_roots_applies(tmp_path: Path) -> None:
     (tmp_path / '.env').write_text('SECRET=1\n')
     combined = _combined_file_system(FileSystem[None](root_dir='..'), FileSystem[None]())
@@ -3664,7 +3661,6 @@ async def test_a_protection_matching_under_both_roots_applies(tmp_path: Path) ->
     assert 'protected' in str(result)
 
 
-@pytest.mark.anyio
 async def test_the_innermost_root_alone_still_writes_ordinary_files(tmp_path: Path) -> None:
     sub = tmp_path / 'sub'
     sub.mkdir()
@@ -3673,7 +3669,6 @@ async def test_the_innermost_root_alone_still_writes_ordinary_files(tmp_path: Pa
     assert (sub / 'a.txt').read_text() == 'x'
 
 
-@pytest.mark.anyio
 async def test_a_combined_filesystem_that_was_itself_combined_keeps_every_original(tmp_path: Path) -> None:
     git = tmp_path / '.git'
     git.mkdir()
@@ -3694,6 +3689,14 @@ def test_unc_roots_that_posix_and_windows_normalize_differently_raise(order: int
         _combined_file_system(*(FileSystem[None](root_dir=root) for root in roots))
 
 
+@pytest.mark.parametrize('order', [1, -1])
+def test_drive_letter_roots_that_a_posix_workspace_resolves_differently_raise(order: int) -> None:
+    """`C:/..` and `C:/../..` are one directory for Windows but the working directory and its parent for POSIX."""
+    roots = ['C:/..', 'C:/../..'][::order]
+    with pytest.raises(UserError, match='only be compared'):
+        _combined_file_system(*(FileSystem[None](root_dir=root) for root in roots))
+
+
 def test_plainly_equal_posix_roots_still_merge() -> None:
     combined = _combined_file_system(FileSystem[None](root_dir='/srv/repo'), FileSystem[None](root_dir='/srv/repo/'))
     assert combined.root_dir in ('/srv/repo', '/srv/repo/')
@@ -3702,13 +3705,14 @@ def test_plainly_equal_posix_roots_still_merge() -> None:
 class _SymlinkedWorkingDirBackend(LocalWorkspaceBackend):
     """A backend that reports its working directory through a symlink, against the protocol's contract."""
 
+    def __init__(self, working_dir: Path, spelling: Path) -> None:
+        super().__init__(working_dir)
+        self._spelling = spelling
+
     async def working_dir(self) -> str:
-        return str(self._working_dir_spelling)
-
-    _working_dir_spelling: Path
+        return str(self._spelling)
 
 
-@pytest.mark.anyio
 async def test_a_wider_root_that_does_not_contain_the_real_working_directory_still_rejects_it(tmp_path: Path) -> None:
     """The wider `root_dir='..'` alone rejects a working directory that is a symlink out of it, so combining must too."""
     elsewhere = tmp_path / 'elsewhere'
@@ -3717,15 +3721,13 @@ async def test_a_wider_root_that_does_not_contain_the_real_working_directory_sti
     (tmp_path / 'project').mkdir()
     link = tmp_path / 'project' / 'link'
     link.symlink_to(elsewhere)
-    backend = _SymlinkedWorkingDirBackend(elsewhere)
-    backend._working_dir_spelling = link
+    backend = _SymlinkedWorkingDirBackend(elsewhere, link)
     wide = FileSystem[None](root_dir='..')
     for capabilities in ([wide], [wide, FileSystem[None]()]):
         with pytest.raises(UserError, match='outside root_dir'):
             await call_tool(capabilities, 'read_file', {'path': 'a.txt'}, workspace=backend)
 
 
-@pytest.mark.anyio
 async def test_copying_a_combined_filesystem_keeps_the_wider_roots_protections(tmp_path: Path) -> None:
     git = tmp_path / '.git'
     git.mkdir()

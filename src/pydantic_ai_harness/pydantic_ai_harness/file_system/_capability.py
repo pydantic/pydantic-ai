@@ -374,6 +374,11 @@ def _nt_spelling(root: str | Path | None) -> str:
     return ntpath.normpath(workspace_path(Path(root))).replace('\\', '/')
 
 
+def _posix_spelling(root: str | Path | None) -> str:
+    """`root` as a POSIX workspace normalizes it, where `C:/..` is a relative path that is the working directory."""
+    return '.' if root is None else posixpath.normpath(workspace_path(Path(root)))
+
+
 _ROOTS_NOT_COMPARABLE = (
     'These `FileSystem` capabilities share an id, so every `root_dir` applies, but '
     '{roots} can only be compared once the workspace resolves them. '
@@ -389,7 +394,12 @@ def _innermost_root(roots: Sequence[str | Path | None]) -> str | Path | None:
     absolute root can only be compared once the workspace has resolved it, symlinks included, so a different
     root beside it is refused rather than guessed at.
     """
-    if any((_spelling(a) == _spelling(b)) != (_nt_spelling(a) == _nt_spelling(b)) for a in roots for b in roots):
+    if any(
+        (_spelling(a) == _spelling(b)) != (_nt_spelling(a) == _nt_spelling(b))
+        or (_posix_spelling(a) == _posix_spelling(b)) != (_nt_spelling(a) == _nt_spelling(b))
+        for a in roots
+        for b in roots
+    ):
         # A POSIX and a Windows workspace disagree on whether two of these are one directory.
         raise UserError(_ROOTS_NOT_COMPARABLE.format(roots=', '.join(map(repr, roots))))
     distinct = {_spelling(root): root for root in reversed(roots) if _spelling(root) != '/'}
