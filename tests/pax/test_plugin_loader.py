@@ -1281,6 +1281,7 @@ async def test_a_process_plugin_lets_go_of_the_session_that_loaded_it_once_that_
     [in_b] = b.loader.entries()
     assert in_b.loaded is not None
     host = in_b.loaded.plugin.host
+    full_screen = host.full_screen
     closed = weakref.ref(a.loader)
     await a.loader.close('exit')
     del a
@@ -1288,6 +1289,7 @@ async def test_a_process_plugin_lets_go_of_the_session_that_loaded_it_once_that_
     assert closed() is None, 'a closed session is not kept by a process plugin it loaded'
     await b.loader.fire(TurnEnd(text='hi', outcome='completed'))
     assert host.session_id == 'conversation-b' and b.text == 'turn in b for conversation-b\n'
+    assert host.full_screen is full_screen, 'full_screen still follows the session being handled'
     await b.loader.close('eof')
     assert b.text.count('shared stopped') == 1 and b.text.endswith('shared stopped eof\n')
 

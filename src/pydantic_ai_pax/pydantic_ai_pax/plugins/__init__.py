@@ -1219,11 +1219,11 @@ class PluginHost(Generic[DepsT]):
         """
 
     def rebind(self, to: 'PluginHost[None]', /) -> None:
-        """Take `console`, `full_screen`, `conversation`, `status`, `sessions` and the commands from `to`.
+        """Take `console`, `conversation`, `status`, `sessions` and the commands from `to`.
 
         Pax calls it on a process-scoped plugin's host when the session it was bound to closes.
         """
-        self.console, self.full_screen, self.conversation = to.console, to.full_screen, to.conversation
+        self.console, self.conversation = to.console, to.conversation
         self.status, self.sessions, self._commands = to.status, to.sessions, to._commands
 
     def warn(self, message: str) -> None:
