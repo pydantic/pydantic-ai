@@ -30,13 +30,13 @@ from pydantic_ai.messages import (
     ToolSearchReturnPart,
     UserPromptPart,
 )
-from pydantic_ai.models import AbstractModel
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.models.system_one import SystemOneModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.providers.system_one import SystemOneProvider
+from pydantic_ai.realtime import RealtimeModel
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import RunContext
 from pydantic_ai.usage import RequestUsage, RunUsage, UsageLimits
@@ -997,7 +997,7 @@ Say more.
         assert not any(span['name'] == 'agent run' and 'relevance_compaction' in str(span) for span in spans)
 
 
-class _FakeRealtimeModel(AbstractModel):
+class _FakeRealtimeModel(RealtimeModel):
     """A realtime model, which has no token window to compact toward."""
 
     # Required by the ABC, never read here.
@@ -1009,6 +1009,9 @@ class _FakeRealtimeModel(AbstractModel):
     @property
     def system(self) -> str:  # pragma: no cover
         return 'openai'
+
+    def connect(self, **kwargs: Any) -> Any:
+        raise NotImplementedError  # pragma: no cover
 
 
 async def test_does_not_compact_a_realtime_run() -> None:

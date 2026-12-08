@@ -2993,6 +2993,8 @@ class TestIncrementalSummarization:
         assert 'Previous context here.' in prompt_text
 
     async def test_incremental_instruction_is_appended(self):
+        """Not a VCR test: it asserts on the internal summary prompt, which only a mocked inner agent exposes."""
+
         comp = SummarizingCompaction(
             model='test:m',
             max_messages=4,

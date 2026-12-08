@@ -33,11 +33,12 @@ from pydantic_ai.messages import (
     ToolReturnPart,
     UserPromptPart,
 )
-from pydantic_ai.models import AbstractModel, Model, ModelRequestContext, ModelRequestParameters
+from pydantic_ai.models import Model, ModelRequestContext, ModelRequestParameters
 from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentedModel
 from pydantic_ai.models.test import TestModel
+from pydantic_ai.realtime import RealtimeModel
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.usage import RequestUsage, RunUsage, UsageLimits
@@ -82,12 +83,8 @@ class _FakeModel:
     context_window: int | None = None
 
 
-class _FakeRealtimeModel(AbstractModel):
-    """A realtime model: an `AbstractModel` that is deliberately not a request-response `Model`.
-
-    A realtime model has no context-window/token semantics, so the token triggers must skip it
-    (see `resolve_token_trigger`). Only `system`/`model_name` are needed to satisfy the ABC.
-    """
+class _FakeRealtimeModel(RealtimeModel):
+    """A realtime model has no context-window/token semantics, so the token triggers must skip it."""
 
     @property
     def model_name(self) -> str:
@@ -96,6 +93,9 @@ class _FakeRealtimeModel(AbstractModel):
     @property
     def system(self) -> str:
         return 'openai'
+
+    def connect(self, **kwargs: Any) -> Any:
+        raise NotImplementedError  # pragma: no cover
 
 
 def _ctx(model: Any = None, *, messages: list[ModelMessage] | None = None) -> Any:

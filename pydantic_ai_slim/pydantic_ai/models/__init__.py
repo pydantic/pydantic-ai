@@ -46,6 +46,7 @@ from typing import (
     ParamSpec,
     Self,
     TypeAlias,
+    TypeGuard,
     TypeVar,
     assert_never,
     cast,
@@ -233,6 +234,7 @@ if TYPE_CHECKING:
     from httpx import AsyncClient
 
     from ..agent.abstract import AbstractAgent
+    from ..realtime import RealtimeModel
     from ..usage import RunUsage, UsageLimits
     from .batch import Batch, BatchRequest, BatchResult, BatchResultStatus, EncodedBatchRequest
 else:
@@ -4196,13 +4198,14 @@ def _decisions_model(
             assert_never(model_kind)
 
 
-def is_realtime_model(model: AbstractModel | str) -> bool:
-    """Whether `model` is a realtime model rather than a request-response [`Model`][pydantic_ai.models.Model] or a model name.
+def is_realtime_model(model: AbstractModel | str) -> TypeGuard[RealtimeModel]:
+    """Whether `model` is a [`RealtimeModel`][pydantic_ai.realtime.RealtimeModel].
 
-    A realtime model, such as a [`RealtimeModel`][pydantic_ai.realtime.RealtimeModel], has no
-    request-response context window or token counts.
+    A model name is never considered realtime, since it is not resolved.
     """
-    return isinstance(model, AbstractModel) and not isinstance(model, Model)
+    from ..realtime import RealtimeModel
+
+    return isinstance(model, RealtimeModel)
 
 
 def infer_model(  # noqa: C901

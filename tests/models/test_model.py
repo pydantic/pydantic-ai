@@ -4,6 +4,7 @@ import warnings
 from copy import deepcopy
 from dataclasses import dataclass
 from importlib import import_module
+from typing import Any
 from unittest.mock import patch
 
 import pytest
@@ -37,6 +38,7 @@ from pydantic_ai.models import (
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.models.wrapper import WrapperModel
 from pydantic_ai.profiles import ModelProfile
+from pydantic_ai.realtime import RealtimeModel
 from pydantic_ai.settings import ModelSettings
 
 from .._inline_snapshot import snapshot
@@ -1022,7 +1024,7 @@ def test_a_self_referencing_model_repr_does_not_recurse():
 def test_is_realtime_model():
     """Not a VCR test: the check only reads a model's type and makes no request."""
 
-    class _Realtime(AbstractModel):
+    class _Realtime(RealtimeModel):
         @property
         def model_name(self) -> str:
             return 'realtime'
@@ -1030,6 +1032,9 @@ def test_is_realtime_model():
         @property
         def system(self) -> str:
             return 'fake'
+
+        def connect(self, **kwargs: Any) -> Any:
+            raise NotImplementedError  # pragma: no cover
 
     assert is_realtime_model(_Realtime())
     assert not is_realtime_model(TestModel())
