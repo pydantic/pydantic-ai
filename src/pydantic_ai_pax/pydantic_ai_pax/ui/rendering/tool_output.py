@@ -26,6 +26,7 @@ from pydantic_ai_pax.ui.prompt.prompt_surface import PromptSurface
 from pydantic_ai_pax.ui.prompt.prompt_transcript import MarkdownBlock
 from pydantic_ai_pax.ui.rendering import theme
 from pydantic_ai_pax.ui.rendering.command_syntax import highlight_command
+from pydantic_ai_pax.ui.rendering.native_tool_calls import NativeToolResultEvent
 
 ColorSystemName = Literal['standard', '256', 'truecolor', 'windows']
 
@@ -376,18 +377,8 @@ class ToolOutput:
         self._labels[tool_call_id] = label
 
     def render_result(self, event: FunctionToolResultEvent) -> None:
-        """Mark a call that failed, was refused, was interrupted, or has to be retried; a success shows nothing more."""
-        if event.part.outcome != 'success':
-            lines = event.part.model_response_str(wrap_if_error=False).strip().splitlines()
-            reason = lines[0] if lines else event.part.outcome
-            if event.part.retry is not None and event.part.retry.cause == 'validation_error':
-                # Its reason is a dump of validation errors, not a sentence.
-                reason = 'invalid arguments'
-        else:
-            # A refused file change still succeeds, telling the model why nothing changed.
-            request = self._changes.get(event.part.tool_call_id)
-            refusal = (request.cancel_reason or '').strip().split('\n', 1)[0] if request else ''
-            reason = f'refused: {refusal or "not approved"}' if request and request.cancelled else ''
+        """Mark a call that failed, was refused, was interrupted, or has to be retried; a success shows only a native call's summary."""
+        reason = self._failure_reason(event)
         pending = self._outputs.pop(event.part.tool_call_id, None)
         if pending is not None and isinstance(event.part.content, str):
             block, pid = pending
@@ -396,6 +387,24 @@ class ToolOutput:
         if reason:
             self._row(event.part.tool_call_id, reason, role=theme.ERROR, name=event.part.tool_name)
             self.console.print()
+        elif isinstance(event, NativeToolResultEvent):
+            summary = event.part.model_response_str().strip().split('\n', 1)[0]
+            self._row(event.part.tool_call_id, summary, role=theme.MUTED, name=event.part.tool_name)
+            self.console.print()
+
+    def _failure_reason(self, event: FunctionToolResultEvent) -> str:
+        if event.part.outcome != 'success':
+            if event.part.retry is not None and event.part.retry.cause == 'validation_error':
+                # Its reason is a dump of validation errors, not a sentence.
+                return 'invalid arguments'
+            lines = event.part.model_response_str(wrap_if_error=False).strip().splitlines()
+            return lines[0] if lines else event.part.outcome
+        # A refused file change still succeeds, telling the model why nothing changed.
+        request = self._changes.get(event.part.tool_call_id)
+        if not (request and request.cancelled):
+            return ''
+        refusal = (request.cancel_reason or '').strip().split('\n', 1)[0]
+        return f'refused: {refusal or "not approved"}'
 
     def _shell_chunk(self, event: CommandOutputEvent) -> None:
         preview = self._shells.setdefault(event.tool_call_id, ShellPreview())

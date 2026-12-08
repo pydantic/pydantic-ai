@@ -137,6 +137,7 @@ _tokens: list[str] = []
 _asked: list[anyio.Event] = []
 _investigate_may_finish: list[anyio.Event] = []
 _investigate_finished: list[anyio.Event] = []
+_investigate_returned: list[anyio.Event] = []
 
 
 @DBOS.step(name='investigate')
@@ -150,11 +151,16 @@ async def _investigate_step() -> str:
 
 async def investigate() -> str:
     """Investigate the topic."""
-    return await _investigate_step()
+    result = await _investigate_step()
+    _investigate_returned[-1].set()
+    return result
 
 
-def gated() -> str:
+async def gated() -> str:
     """Do something that needs approval."""
+    # A replay gets the approval from its recorded steps, so without this it can send the next model request
+    # before the replayed background call returns: the model then asks again, for an approval nobody resolves.
+    await _investigate_returned[-1].wait()
     _gated_calls.append('gated')
     return 'approved'
 
@@ -314,6 +320,7 @@ async def test_a_background_step_runs_through_an_approval_wait_and_recovery_does
     _asked.append(anyio.Event())
     _investigate_may_finish.append(anyio.Event())
     _investigate_finished.append(anyio.Event())
+    _investigate_returned.append(anyio.Event())
     workflow_id = f'background-{uuid.uuid4()}'
     with SetWorkflowID(workflow_id):
         handle = await DBOS.start_workflow_async(_approval_workflow, 'go')
@@ -326,6 +333,8 @@ async def test_a_background_step_runs_through_an_approval_wait_and_recovery_does
 
     # The execution stops while it waits, as if its process died, and a new one takes over.
     await _stop_while_waiting(dbos, handle)
+    # The background call's result replays from its step, reserved before the wait, without running its body again,
+    # so it's back before the approval resolves: the event from the first execution stays set.
     resumed = await DBOS.resume_workflow_async(workflow_id)
     await resolve_external_event(token, {'approvals': {'gated-call': True}})
     # The model only answers `'done'` once it has the background result, which comes with the approved call's.

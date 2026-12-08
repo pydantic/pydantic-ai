@@ -407,7 +407,7 @@ errors. On such an engine, a nested agent run without a durability capability of
 in a tool, waits with a plain sleep too: its model requests aren't recorded, so a container woken
 from the suspension would make them again.
 
-```python {title="durable_sleep.py" test="skip" lint="skip"}
+```python {title="durable_sleep.py" test="skip - fragment: my_engine stands for your durable execution engine" lint="skip"}
 class MyEngineDurability(BaseDurabilityCapability):
     engine_spec = DurabilityEngineSpec(
         engine_name='My engine',

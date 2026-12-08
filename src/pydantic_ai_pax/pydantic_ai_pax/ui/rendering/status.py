@@ -86,6 +86,8 @@ class Status:
     """Whether you trust the session's directory, painted after it; hidden for `None`, as for a host that decides."""
     permissions: Callable[[], PermissionMode | None] = lambda: None
     """The session's `/permissions` mode, read on each paint; hidden for `None`, as for a host without one."""
+    unwrapped: Callable[[], bool] = lambda: False
+    """Whether commands run straight in the session's directory, with no sandbox around them; `auto` says so."""
     plan_mode: Callable[[], bool] = lambda: False
     """Whether plan mode is active, painted in the permissions slot while on."""
     context_tokens: int | None = None
@@ -270,7 +272,9 @@ class Status:
             'live': [(theme.MUTED, self.live())],
             'queued': [(theme.MUTED, self._queued_text())],
             'assistant_age': [(theme.MUTED, age)],
-            'permissions': _permission_fragments(self.permissions(), plan_mode=self.plan_mode()),
+            'permissions': _permission_fragments(
+                self.permissions(), plan_mode=self.plan_mode(), unwrapped=self.unwrapped
+            ),
         }, shorter
 
     def _queued_text(self) -> str:
@@ -423,12 +427,20 @@ class StatusLine:
 _PERMISSION_LABELS: dict[PermissionMode, str] = {'full': 'full access', 'auto': 'auto mode', 'read-only': 'read-only'}
 
 
-def _permission_fragments(mode: PermissionMode | None, *, plan_mode: bool = False) -> list[tuple[str, str]]:
-    """The mode's label; `plan mode` takes the slot in accent colour while active, and `full access` uses warning."""
+def _permission_fragments(
+    mode: PermissionMode | None, *, unwrapped: Callable[[], bool], plan_mode: bool = False
+) -> list[tuple[str, str]]:
+    """The mode's label; `plan mode` takes the slot in accent colour while active, and `full access` uses warning.
+
+    `auto` adds `(no sandbox)` while commands run straight in the session's directory: the commands it runs
+    without asking then reach the whole machine.
+    """
     if plan_mode:
         return [(theme.ACCENT, 'plan mode')]
     if mode is None:
         return []
+    if mode == 'auto' and unwrapped():
+        return [(theme.MUTED, f'{_PERMISSION_LABELS[mode]} (no sandbox)')]
     return [(theme.WARNING if mode == 'full' else theme.MUTED, _PERMISSION_LABELS[mode])]
 
 
