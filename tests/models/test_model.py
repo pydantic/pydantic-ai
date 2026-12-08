@@ -31,6 +31,7 @@ from pydantic_ai.models import (
     ModelRequestParameters,
     infer_model,
     infer_model_profile,
+    is_realtime_model,
     parse_model_id,
 )
 from pydantic_ai.models.test import TestModel
@@ -1016,3 +1017,18 @@ def test_a_self_referencing_model_repr_does_not_recurse():
     model.itself = model
 
     assert repr(model).endswith('itself=...)')
+
+
+def test_is_realtime_model():
+    class _Realtime(AbstractModel):
+        @property
+        def model_name(self) -> str:
+            return 'realtime'
+
+        @property
+        def system(self) -> str:
+            return 'fake'
+
+    assert is_realtime_model(_Realtime())
+    assert not is_realtime_model(TestModel())
+    assert not is_realtime_model('openai:gpt-realtime')

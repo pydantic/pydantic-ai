@@ -4196,6 +4196,15 @@ def _decisions_model(
             assert_never(model_kind)
 
 
+def is_realtime_model(model: AbstractModel | str) -> bool:
+    """Whether `model` is a realtime model rather than a request-response [`Model`][pydantic_ai.models.Model] or a model name.
+
+    A realtime model, such as a [`RealtimeModel`][pydantic_ai.realtime.RealtimeModel], has no
+    request-response context window or token counts.
+    """
+    return isinstance(model, AbstractModel) and not isinstance(model, Model)
+
+
 def infer_model(  # noqa: C901
     model: Model | KnownModelName | str, provider_factory: Callable[[str], Provider[Any]] = infer_provider
 ) -> Model:

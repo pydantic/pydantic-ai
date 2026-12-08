@@ -973,6 +973,8 @@ not a default. The handler receives the summary run's own `RunContext` and event
 
 `incremental=True` (the default) updates the newest existing summary as an anchor rather than
 regenerating it (see [below](#anchored-incremental-summarization-and-the-cross-model-bridge)).
+`incremental_instruction` replaces the instruction that asks for that update, leaving `summary_prompt`
+and `instructions` as they are.
 `preserve_first_user_message`, `keep_tokens`, and `keep_messages=0` work as on
 `SlidingWindowCompaction` above.
 

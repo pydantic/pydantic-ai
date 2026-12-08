@@ -48,7 +48,7 @@ from pydantic_ai.messages import (
     ToolReturnPart,
     UserPromptPart,
 )
-from pydantic_ai.models import KnownModelName, Model
+from pydantic_ai.models import KnownModelName, Model, is_realtime_model
 from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.models.wrapper import WrapperModel
 from pydantic_ai.output import TextOutput
@@ -88,7 +88,6 @@ from pydantic_ai_harness.compaction._shared import (
     find_token_cutoff,
     harness_data_origin,
     is_harness_data,
-    is_realtime_model,
     record_compaction_reclaim,
     record_span_attributes,
     require_trigger,
@@ -806,6 +805,13 @@ class SummarizingCompaction(AbstractCapability[AgentDepsT]):
     summary-of-summary decay.
     """
 
+    incremental_instruction: str = field(default=_INCREMENTAL_UPDATE_INSTRUCTION, kw_only=True)
+    """The instruction added to the summary request when `incremental` updates an earlier summary.
+
+    It goes between the prompt and the `<previous-summary>` block, so it changes how the summary
+    is updated without replacing `summary_prompt` or `instructions`.
+    """
+
     bridge_prefix: bool = False
     """When `True` and the summarizer's model family differs from the family that produced
     the history, prepend a neutral one-line note marking the summary as a cross-model handoff.
@@ -1470,7 +1476,7 @@ class _SummaryRequests(Generic[AgentDepsT]):
             prompt = f'{prompt}\n\n{_HARNESS_DATA_INSTRUCTION}'
         if summary is not None:
             prompt = (
-                f'{prompt}\n\n{_INCREMENTAL_UPDATE_INSTRUCTION}\n\n'
+                f'{prompt}\n\n{self.summarizer.incremental_instruction}\n\n'
                 f'<previous-summary>\n{_neutralize_transcript_tags(summary)}\n</previous-summary>'
             )
         return prompt

@@ -2992,6 +2992,35 @@ class TestIncrementalSummarization:
         assert '<previous-summary>' in prompt_text
         assert 'Previous context here.' in prompt_text
 
+    async def test_incremental_instruction_replaces_the_default(self):
+        comp = SummarizingCompaction(
+            model='test:m',
+            max_messages=4,
+            keep_messages=3,
+            preserve_first_user_message=False,
+            incremental_instruction='Rewrite the summary below.',
+        )
+        messages: list[ModelMessage] = [
+            ModelRequest(parts=[SystemPromptPart(content=f'{SUMMARY_PREFIX}Previous context here.')]),
+            _user('new input 1'),
+            _assistant('response 1'),
+            _user('new input 2'),
+            _assistant('response 2'),
+        ]
+        mock_result = AsyncMock()
+        mock_result.output = 'Extended summary.'
+
+        with patch('pydantic_ai.Agent') as MockAgent:
+            mock_agent_instance = AsyncMock()
+            mock_agent_instance.run.return_value = mock_result
+            MockAgent.return_value = mock_agent_instance
+
+            await comp.before_model_request(_make_ctx(messages), _make_request_context(messages))
+
+        prompt_text = mock_agent_instance.run.call_args[0][0]
+        assert 'Rewrite the summary below.\n\n<previous-summary>' in prompt_text
+        assert 'anchored summary from earlier compaction' not in prompt_text
+
     async def test_incremental_no_previous_summary(self):
         """When incremental=True but no prior summary exists, prompt should be plain."""
         comp = SummarizingCompaction(
