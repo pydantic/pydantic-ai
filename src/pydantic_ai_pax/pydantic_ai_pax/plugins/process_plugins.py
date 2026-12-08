@@ -694,8 +694,9 @@ class ProcessPlugins(Generic[DepsT]):
         if loaded is None:
             binding.session = self._sessions[0]
             return
-        binding.session = next((joined for joined in self._sessions if joined.holds(name, loaded)), self._sessions[0])
-        binding.session.adopt(loaded)
+        holder = next((joined for joined in self._sessions if joined.holds(name, loaded)), None)
+        binding.session = holder or self._sessions[0]
+        binding.session.adopt(loaded, holding=holder is not None)
 
     def loading(self, name: str) -> Lock:
         """Held while a session loads `name`, so sessions load it one at a time and build a process plugin once."""

@@ -34,6 +34,7 @@ from pydantic_ai_pax.plugins import (
     PluginHost,
     SessionEnd,
     SessionStart,
+    Transcript,
     TurnEnd,
     TurnStart,
     load_plugin,
@@ -1312,6 +1313,7 @@ async def test_a_process_plugin_host_goes_to_the_oldest_session_holding_it(tmp_p
     await d.loader.close('exit')
     host.console.print('fallback')
     assert (off.text, off2.text) == ('fallback\n', ''), 'no holder left: the oldest live session'
+    assert isinstance(host.conversation, Transcript), 'a session not holding the plugin lends no conversation'
     closed = weakref.ref(c.loader), weakref.ref(d.loader), weakref.ref(off2.loader), weakref.ref(off.loader)
     await off2.loader.close('eof')
     await off.loader.close('eof')
