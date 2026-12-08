@@ -243,7 +243,7 @@ def test_agent_with_another_engines_durability_in_an_orchestration_is_refused(du
     temporal = pytest.importorskip('pydantic_ai.durable_exec.temporal')
     calls: list[tuple[int, int]] = []
 
-    def add(a: int, b: int) -> int:
+    def add(a: int, b: int) -> int:  # pragma: no cover - the run is refused before any tool runs
         """Add two numbers."""
         calls.append((a, b))
         return a + b
