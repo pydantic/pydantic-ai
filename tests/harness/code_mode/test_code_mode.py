@@ -53,6 +53,7 @@ from pydantic_ai import (
 from pydantic_ai.agent.spec import AgentSpec
 from pydantic_ai.capabilities import AbstractCapability, Capability, Instrumentation, ToolSearch, Toolset
 from pydantic_ai.computer_use import COMPUTER_KIND
+from pydantic_ai.durable_exec import DurabilityEngineSpec
 from pydantic_ai.exceptions import ApprovalRequired as _ApprovalRequired, ModelRetry, UsageLimitExceeded, UserError
 from pydantic_ai.messages import (
     BinaryContent,
@@ -1209,7 +1210,11 @@ class TestCodeMode:
             RecordingDurability.engine_spec, engine_name='orchestrator', replays_orchestrator_code=True
         )
         monkeypatch.setattr('pydantic_ai_harness.code_mode._toolset.in_durable_execution', in_durable_execution)
-        monkeypatch.setattr('pydantic_ai_harness.code_mode._toolset._replaying_engine', lambda ctx: orchestrator)
+
+        def replaying_engine(ctx: RunContext[object]) -> DurabilityEngineSpec | None:
+            return orchestrator
+
+        monkeypatch.setattr('pydantic_ai_harness.code_mode._toolset._replaying_engine', replaying_engine)
         options: tuple[CodeModeResourceLimits | None, ...] = (
             None,
             {'max_duration_seconds': 0.001, 'max_memory': 8 * 1024 * 1024},
