@@ -736,7 +736,11 @@ RENAMED = Contract(
         ),
     },
 )
-"""A capability's tools behave the same under `prefix_tools()`: a tool, hook or event found by name breaks it."""
+"""A capability's tools behave the same under `prefix_tools()`: a tool, hook or event found by name breaks it.
+
+A tool return that quotes a tool by the name the model sees, such as `BackgroundTools`' acknowledgement, is the same
+reply under a prefix: the comparison reads `'<prefix>_<tool>'` in it as `'<tool>'`, for every case.
+"""
 
 
 def _buildable(_: str, case: CapabilityCase) -> bool:
