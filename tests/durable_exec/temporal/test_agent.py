@@ -2428,6 +2428,10 @@ def test_temporal_agent_overrides_run_in_a_replay_scope():
 
     Core uses it to skip `RequestLimitApproachingWarning` on a replayed request and to drop an error filter
     on it, which would otherwise fail the workflow task on every retry.
+
+    `_temporal_overrides(force=True)` is what a workflow run enters around the agent's run, and replay
+    only happens inside a real Temporal workflow, which no public call can reach without a Temporal test
+    server and a replayer. This drives it directly (no model request, so no VCR run) to pin the scope itself.
     """
     agent = TemporalAgent(Agent(model, name='agent_in_replay_scope'), activity_config=BASE_ACTIVITY_CONFIG)  # pyright: ignore[reportDeprecated]
     assert not in_replay_scope()
