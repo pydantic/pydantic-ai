@@ -53,6 +53,7 @@ async def test_elapsed_time_limit_applies_only_where_durable_code_is_not_replaye
     agent = Agent(
         FunctionModel(_model),
         name='replayed_time_limit',
+        deps_type=type(None),
         capabilities=[
             CodeMode[None](resource_limits={'max_duration_seconds': 1e-6}),
             _durability(engine, replays=replays),
