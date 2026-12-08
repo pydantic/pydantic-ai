@@ -186,7 +186,8 @@ These are on from the start:
 - `observability`: traces to [Logfire](https://pydantic.dev/logfire), when you set a token
 
 Turn on more when you need them, such as `planning` (a todo list the model keeps for the
-conversation), `github`, `linear`, `notion`, `slack`, `google_workspace`, and `logfire_mcp`.
+conversation), `github`, `linear`, `notion`, `slack`, `google_workspace`, `logfire_mcp`, and
+`web_search` (keyless web search; your queries go to [Keenable](https://keenable.ai)).
 `pax --minimal` starts with only `coder`, `ask_user`, and `persistence`, for one launch. At
 startup, Pax names each plugin it doesn't ship and the tools it adds.
 

@@ -171,9 +171,8 @@ are passed on the `SubAgents` instance instead when supplying one), `caching=Tru
 - Your own `CompactionThreshold` / `WarnNearLimits` next to `Coder` run as well (no id clash), each at its
   own threshold. Compaction handlers are asked in capability order and the first to compact wins, so
   `Coder`'s `ClearToolResults` goes first; list a `TieredCompaction` or `SummarizingCompaction` of your own to
-  take over when it declines. When binding a capability that spends from the run's usage before a request (such
-  as `SummarizingCompaction`) after `Coder`, list `WrapUpAtLimits()` after it (with `Coder(wrap_up_at_limits=False)` or
-  combined) so it decides after that request is counted. List your
+  take over when it declines. `WrapUpAtLimits` runs inside compactions that make model requests (such as
+  `SummarizingCompaction`) wherever they are listed, so it counts what they spent. List your
   `ToolOutputLimits` **after** `Coder` so it sees raw returns; listed before, it sees Coder's 64,000-char
   result. For `shell`, bands must sit under ~16,000 chars.
 
