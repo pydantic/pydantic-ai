@@ -537,13 +537,16 @@ def test_a_surface_replaced_by_a_reload_is_not_kept_by_its_markdown_parts() -> N
     def render(*, source: str, width: int) -> str:
         return source
 
-    old.markdown(render=render, width=40).write('kept\n')
+    part = old.markdown(render=render, width=40)
+    part.extend('kept')
+    part.write('kept\n')
     PromptSurface(output=io.StringIO(), size=lambda: (40, 10), transcript=transcript)
     TranscriptBuffer.rebind(transcript)
     released = weakref.ref(old)
     del old
     gc.collect()
     assert released() is None
+    assert transcript.frame(width=20, height=10).rows[0] == 'kept'
 
 
 def test_transcript_scrolls_rows_within_one_wrapped_item_and_skips_empty_parts() -> None:
