@@ -260,6 +260,7 @@ async def test_supplied_defense_without_onnx_runtime_uses_patterns(monkeypatch: 
     monkeypatch.setattr(PromptDefense, 'warmup_tier2', unavailable)
     cap: PromptInjectionDefender[object] = PromptInjectionDefender(PromptDefense(block_high_risk=True))
     assert await _run(cap, PLAIN) == PLAIN
+    assert 'withheld' in (await _run(cap, {'body': INJECTION})).return_value
 
 
 # --- Classify / block / observe ------------------------------------------
