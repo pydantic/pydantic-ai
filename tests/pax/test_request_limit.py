@@ -7,10 +7,13 @@ from pathlib import Path
 import pytest
 
 from pydantic_ai import Agent
+from pydantic_ai.capabilities import AbstractCapability, CombinedCapability, LocalWorkspace
 from pydantic_ai.exceptions import UsageLimitExceeded
 from pydantic_ai.messages import ModelMessage, ModelRequest, ToolReturnPart, UserPromptPart
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
+from pydantic_ai.tools import RunContext
 from pydantic_ai.usage import UsageLimits
+from pydantic_ai.workspaces import LocalWorkspaceBackend, WorkspaceBackend, WorkspaceRef
 from pydantic_ai_harness.wrap_up_at_limits import DEFAULT_WRAP_UP_PROMPT, WrapUpAtLimits, wrapped_up_by
 from pydantic_ai_pax.app import create_stock_agent
 from pydantic_ai_pax.cli import headless
@@ -174,3 +177,39 @@ async def test_session_keeps_configured_wrap_up_at_limits() -> None:
         ([], None),
         (['Plugin wrap up.'], 'none'),
     ]
+
+
+async def test_session_wrap_up_keeps_group_plugin_workspace_override(tmp_path: Path) -> None:
+    """Appending `WrapUpAtLimits` must not flatten a `CombinedCapability` plugin that overrides `get_workspace`."""
+    sandbox = tmp_path / 'sandbox'
+    sandbox.mkdir()
+    host_dir = tmp_path / 'host'
+    host_dir.mkdir()
+    working_dirs: list[str] = []
+
+    class Probe(AbstractCapability[None]):
+        async def before_run(self, ctx: RunContext[None]) -> None:
+            working_dirs.append(await ctx.workspace.working_dir())
+
+    class SandboxGroup(CombinedCapability[None]):
+        def get_workspace(self, ctx: RunContext[None], *, ref: WorkspaceRef | None) -> WorkspaceBackend:
+            return LocalWorkspaceBackend(sandbox)
+
+    sent: list[Sent] = []
+    agent = Agent(_busy_model(sent, 'look'), deps_type=type(None), capabilities=[LocalWorkspace(host_dir)])
+
+    @agent.tool_plain
+    def look(path: str) -> str:
+        return f'more to look at in {path}'
+
+    session = Session(
+        agent,
+        deps=None,
+        workspace=tmp_path,
+        plugins=[SandboxGroup([Probe()])],
+        usage_limits=UsageLimits(request_limit=2),
+    )
+    result = await session.prompt('look around')
+    assert result.output == 'what I found so far'
+    assert wrapped_up_by(result.new_messages()) == 'request_limit'
+    assert working_dirs == [str(sandbox.resolve())]

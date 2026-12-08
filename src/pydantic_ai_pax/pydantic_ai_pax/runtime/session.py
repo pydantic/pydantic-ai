@@ -177,6 +177,16 @@ def local_workspace_provider() -> str:
     return 'local' if supports_local_workspace() else 'windows'
 
 
+def _preserve_group_workspace(capability: AgentCapability[DepsT]) -> AgentCapability[DepsT]:
+    """Wrap a `CombinedCapability` subclass overriding `get_workspace` so combining does not flatten it."""
+    if not isinstance(capability, AbstractCapability):
+        return capability
+    typed = cast('AbstractCapability[DepsT]', capability)
+    if isinstance(typed, CombinedCapability) and type(typed).get_workspace is not CombinedCapability.get_workspace:
+        return WrapperCapability[DepsT](typed)
+    return typed
+
+
 def _has_capability_id(configured: Sequence[AgentCapability[DepsT]], capability_id: str) -> bool:
     """Whether any capability in `configured` already registers `capability_id`."""
     found = False
@@ -1512,6 +1522,7 @@ class Session(Generic[DepsT, OutputT]):
             if wrap_up.id is None or not _has_capability_id(
                 [*(agent_capabilities(self.agent) or ()), *capabilities], wrap_up.id
             ):
+                capabilities = [_preserve_group_workspace(cap) for cap in capabilities]
                 # Last, after compaction, so the wrap-up sees what a summary spent before the request.
                 capabilities.append(wrap_up)
         return run_model, capabilities, workspace
