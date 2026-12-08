@@ -343,6 +343,12 @@ def test_coder_loads_from_agent_spec() -> None:
     assert not capabilities_of_type(capabilities, SubAgents) and not capabilities_of_type(capabilities, DetectLoops)
 
 
+def test_spec_refuses_a_non_bool_unrestricted_filesystem() -> None:
+    spec: dict[str, Any] = {'unrestricted_filesystem': 'false'}
+    with pytest.raises(TypeError, match="`unrestricted_filesystem` must be a bool, got 'false'"):
+        Coder[None].from_spec(**spec)
+
+
 def test_a_coder_subclass_loads_from_a_spec_with_its_own_defaults() -> None:
     class Quiet(Coder[object]):
         def __init__(self, *, sub_agents: bool = False, label: str = 'quiet') -> None:

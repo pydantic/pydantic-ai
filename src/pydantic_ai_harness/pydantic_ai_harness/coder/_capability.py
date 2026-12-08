@@ -424,6 +424,8 @@ class Coder(CombinedCapability[AgentDepsT]):
         wrap_up_at_limits: bool = True,
     ) -> Coder[Any]:
         """Build from an agent spec, which can turn `Coder`'s bundled parts on or off but not configure them."""
+        if not isinstance(unrestricted_filesystem, bool):
+            raise TypeError(f'`unrestricted_filesystem` must be a bool, got {unrestricted_filesystem!r}.')
         return cls(
             instructions=instructions,
             autonomy=autonomy,
