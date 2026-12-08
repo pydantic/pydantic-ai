@@ -906,7 +906,7 @@ The user wants you to delete X.\
         """Where `ctx.in_flight` is unavailable, as in some durable runs, a tool keeps running inline, with one warning."""
         instructions: list[str | None] = []
 
-        def unavailable(self: RunContext[Any]) -> InFlightRegistry:
+        def unavailable(self: RunContext[object]) -> InFlightRegistry:
             raise UserError('`ctx.in_flight` is not supported here.')
 
         monkeypatch.setattr(RunContext, 'in_flight', property(unavailable))
@@ -2197,7 +2197,7 @@ The user wants you to delete X.\
 
     async def test_call_the_model_did_not_make_still_runs_in_the_background(self) -> None:
         """A call a capability builds and runs itself isn't in the response, and still runs in the background."""
-        replies: list[Any] = []
+        replies: list[str] = []
 
         @dataclass
         class Delegate(AbstractCapability[object]):

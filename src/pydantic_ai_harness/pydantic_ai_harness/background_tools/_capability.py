@@ -14,6 +14,7 @@ import anyio.lowlevel
 import pydantic_core
 from pydantic import ValidationError
 
+from pydantic_ai._utils import cancel_and_drain
 from pydantic_ai.capabilities import (
     AbstractCapability,
     AgentNode,
@@ -655,14 +656,15 @@ class BackgroundTools(AbstractCapability[AgentDepsT]):
         """
         # Only the calls this capability started: other work can share their kind.
         works: list[InFlightWork[None]] = [*self._works.values()]
-        waiters = [asyncio.ensure_future(work.wait()) for work in works]
+        waiters = [asyncio.create_task(work.wait()) for work in works]
         try:
             while not self._done_waiting(ctx, works, until):
-                await asyncio.wait(waiters, return_when=asyncio.FIRST_COMPLETED)
-                waiters = [waiter for waiter in waiters if not waiter.done()]
+                await asyncio.wait(
+                    [waiter for waiter in waiters if not waiter.done()], return_when=asyncio.FIRST_COMPLETED
+                )
         finally:
-            for waiter in waiters:
-                waiter.cancel()
+            # The waiters don't outlive this wait, however it ends.
+            await cancel_and_drain(*waiters)
         return not self._failed
 
     def _done_waiting(
