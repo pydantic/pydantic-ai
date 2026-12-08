@@ -268,15 +268,6 @@ def _format_background_result(tool_name: str, task_id: str, result: Any) -> Back
     return make_background_result(tool_name, task_id, body, metadata=metadata)
 
 
-def _in_temporal_workflow() -> bool:
-    """Whether this runs in Temporal workflow code."""
-    try:
-        from temporalio import workflow
-    except ImportError:  # pragma: lax no cover -- `temporalio` is an optional dependency
-        return False
-    return workflow.in_workflow()
-
-
 async def _propagate_requested_cancellation() -> None:
     """Raise the `CancelledError` being handled if the task was cancelled from outside.
 
@@ -299,12 +290,25 @@ async def _collect_failure(call: Callable[[], Awaitable[None]], errors: list[Bas
         errors.append(exc)
 
 
-async def _run_call(call: Callable[[], Awaitable[None]]) -> None:
+def _runs_on_unthreaded_loop(ctx: RunContext[Any]) -> bool:
+    """Whether this runs in a durable container whose event loop no other thread can wake, as Temporal's can't.
+
+    Code there runs no worker threads: its tools run in the engine's durable units.
+    """
+    return any(
+        isinstance(capability, BaseDurabilityCapability)
+        and capability.in_durable_context
+        and not capability.engine_spec.thread_wakeable_loop
+        for capability in ctx.capabilities.values()
+    )
+
+
+async def _run_call(ctx: RunContext[Any], call: Callable[[], Awaitable[None]]) -> None:
     """Run a background call in the registry's task."""
-    if _in_temporal_workflow():
-        # Workflow code runs no worker threads, as its tools run in activities, so a group has nothing to wait for.
-        # Its extra event-loop step would schedule the call's activity later than earlier versions did, and an
-        # activity of the same type as a sibling's would then replay with the sibling's recorded result.
+    if _runs_on_unthreaded_loop(ctx):
+        # A group has no worker thread to wait for here. Its extra event-loop step would schedule the call's durable
+        # unit later than earlier versions did, and a unit of the same type as a sibling's, such as a Temporal
+        # activity, would then replay with the sibling's recorded result.
         await call()
         return
     # The registry cancels the task natively, which the group turns into an `anyio` cancellation. That is what makes
@@ -629,7 +633,7 @@ class BackgroundTools(AbstractCapability[AgentDepsT]):
             errors: list[BaseException] = []
 
             try:
-                await _run_call(partial(_collect_failure, _call, errors))
+                await _run_call(ctx, partial(_collect_failure, _call, errors))
                 if errors:
                     self._failed = True
                     _raise_failure(tool_name, errors[0])
