@@ -3985,6 +3985,38 @@ def test_dump_messages_text_content() -> None:
 # region multimodal and coverage tests
 
 
+@pytest.mark.parametrize('preserve_file_data', [False, True])
+def test_user_document_url_naming_a_provider_file_follows_preserve_file_data(preserve_file_data: bool) -> None:
+    """A user message URL source naming a file the model provider resolves with the application's credentials is
+    dropped unless `preserve_file_data` is set; a public URL next to it is kept either way."""
+    provider_file_url = 'https://generativelanguage.googleapis.com/v1/files/abc123'
+    public = 'https://example.com/report.pdf'
+    user = UserMessage(
+        id='m1',
+        content=[
+            DocumentInputContent(
+                source=InputContentUrlSource(type='url', value=provider_file_url, mime_type='application/pdf')
+            ),
+            DocumentInputContent(source=InputContentUrlSource(type='url', value=public, mime_type='application/pdf')),
+        ],
+    )
+    adapter = AGUIAdapter(agent=Agent(TestModel()), run_input=create_input(user), preserve_file_data=preserve_file_data)
+
+    if preserve_file_data:
+        with warnings.catch_warnings():
+            warnings.simplefilter('error')
+            sanitized = adapter.sanitize_messages(adapter.messages)
+    else:
+        with pytest.warns(UserWarning, match=r'1 client-submitted file URL\(s\) naming a file the model provider'):
+            sanitized = adapter.sanitize_messages(adapter.messages)
+
+    part = sanitized[0].parts[0]
+    assert isinstance(part, UserPromptPart)
+    assert isinstance(part.content, list)
+    urls = [item.url for item in part.content if isinstance(item, DocumentUrl)]
+    assert urls == ([provider_file_url, public] if preserve_file_data else [public])
+
+
 @pytest.mark.parametrize(
     'input_content,expected_type',
     [

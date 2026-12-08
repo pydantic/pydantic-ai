@@ -4704,6 +4704,52 @@ async def test_uploaded_file_vertex_requires_gs_uri(mocker: MockerFixture):
         )
 
 
+@pytest.mark.parametrize(
+    'vertex,url',
+    [
+        pytest.param(False, 'https://generativelanguage.googleapis.com/v1beta/files/abc123', id='gemini-files'),
+        pytest.param(True, 'https://generativelanguage.googleapis.com/v1/files/abc123', id='vertex-files'),
+        pytest.param(True, 'files/abc123', id='vertex-bare-files-name'),
+        pytest.param(True, 'https://storage.googleapis.com/bucket/uploads/u1/report.pdf', id='vertex-storage'),
+    ],
+)
+async def test_client_file_url_naming_a_provider_file_maps_to_file_uri(mocker: MockerFixture, vertex: bool, url: str):
+    """The model maps these file URLs to `file_uri` for Google to resolve with the application's credentials, so a UI
+    adapter's `sanitize_messages` drops them from client history."""
+    pytest.importorskip('starlette')
+    from pydantic_ai.models.test import TestModel
+    from pydantic_ai.ui.vercel_ai import VercelAIAdapter
+    from pydantic_ai.ui.vercel_ai.request_types import FileUIPart, SubmitMessage, TextUIPart, UIMessage
+
+    model = GoogleModel('gemini-1.5-flash', provider=GoogleProvider(api_key='test-key'))
+    if vertex:
+        mocker.patch.object(GoogleModel, 'system', new_callable=mocker.PropertyMock, return_value='google-vertex')
+    part = UserPromptPart(content=['Quote this.', DocumentUrl(url, media_type='application/pdf')])
+
+    content = await model._map_user_prompt(part)  # pyright: ignore[reportPrivateUsage]
+    assert content[1] == {'file_data': {'file_uri': url, 'mime_type': 'application/pdf'}}
+
+    run_input = SubmitMessage(
+        trigger='submit-message',
+        id='req_1',
+        messages=[
+            UIMessage(
+                id='msg1',
+                role='user',
+                parts=[TextUIPart(text='Quote this.'), FileUIPart(media_type='application/pdf', url=url)],
+            )
+        ],
+    )
+    adapter = VercelAIAdapter(agent=Agent(TestModel()), run_input=run_input)
+    with pytest.warns(UserWarning, match='naming a file the model provider'):
+        sanitized = adapter.sanitize_messages(adapter.messages)
+    sanitized_part = sanitized[0].parts[0]
+    assert isinstance(sanitized_part, UserPromptPart)
+    assert await model._map_user_prompt(sanitized_part) == [  # pyright: ignore[reportPrivateUsage]
+        {'text': 'Quote this.'}
+    ]
+
+
 async def test_uploaded_file_with_vendor_metadata():
     """Test that UploadedFile with vendor_metadata includes video_metadata."""
     model = GoogleModel('gemini-1.5-flash', provider=GoogleProvider(api_key='test-key'))

@@ -5717,6 +5717,54 @@ async def test_adapter_drops_uploaded_file_from_provider_metadata():
     assert any(isinstance(item, UploadedFile) for item in preserved_part.content)
 
 
+@pytest.mark.parametrize(
+    'url',
+    [
+        'https://generativelanguage.googleapis.com/v1beta/files/abc123',
+        'https://GENERATIVELANGUAGE.googleapis.com/v1/files/abc123',
+        'files/abc123',
+        'https://storage.googleapis.com/bucket/uploads/u1/report.pdf',
+    ],
+)
+@pytest.mark.parametrize('preserve_file_data', [False, True])
+def test_provider_file_url_parts_follow_preserve_file_data(url: str, preserve_file_data: bool):
+    """A file part naming a file the model provider resolves with the application's credentials is dropped unless
+    `preserve_file_data` is set; a public file URL next to it is kept either way."""
+    run_input = SubmitMessage(
+        trigger='submit-message',
+        id='req_1',
+        messages=[
+            UIMessage(
+                id='msg1',
+                role='user',
+                parts=[
+                    FileUIPart(media_type='application/pdf', url=url),
+                    FileUIPart(media_type='application/pdf', url='https://example.com/report.pdf'),
+                    TextUIPart(text='Quote the documents exactly.'),
+                ],
+            )
+        ],
+    )
+    adapter = VercelAIAdapter(
+        agent=Agent(model=TestModel()), run_input=run_input, preserve_file_data=preserve_file_data
+    )
+
+    if preserve_file_data:
+        with warnings.catch_warnings():
+            warnings.simplefilter('error')
+            sanitized = adapter.sanitize_messages(adapter.messages)
+    else:
+        with pytest.warns(UserWarning, match=r'1 client-submitted file URL\(s\) naming a file the model provider'):
+            sanitized = adapter.sanitize_messages(adapter.messages)
+
+    part = sanitized[0].parts[0]
+    assert isinstance(part, UserPromptPart)
+    assert isinstance(part.content, list)
+    urls = [item.url for item in part.content if isinstance(item, DocumentUrl)]
+    expected = [url, 'https://example.com/report.pdf'] if preserve_file_data else ['https://example.com/report.pdf']
+    assert urls == expected
+
+
 @pytest.mark.skipif(not starlette_import_successful, reason='Starlette is not installed')
 @pytest.mark.parametrize('preserve_file_data', [True, False])
 async def test_from_request_threads_preserve_file_data(preserve_file_data: bool):
