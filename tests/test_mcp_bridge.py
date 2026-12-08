@@ -844,7 +844,8 @@ async def test_a_prebuilt_toolset_without_an_id_is_gated_under_the_capabilitys_i
         received.tools.append(info.function_tools)
         return ModelResponse(parts=[TextPart('Done.')])
 
-    await Agent(FunctionModel(model_fn, profile=INLINE), capabilities=[capability]).run('Hi')
+    capabilities: list[AbstractCapability[None]] = [capability]
+    await Agent(FunctionModel(model_fn, profile=INLINE), deps_type=type(None), capabilities=capabilities).run('Hi')
 
     assert [[tool.name for tool in tools] for tools in received.tools] == [['call_server_tool']]
 
