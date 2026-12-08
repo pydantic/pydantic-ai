@@ -32,7 +32,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import KW_ONLY, dataclass, field, replace
-from typing import TYPE_CHECKING, Any, TypeAlias, assert_never
+from typing import TYPE_CHECKING, Any, TypeAlias, assert_never, cast
 
 import anyio
 
@@ -144,6 +144,8 @@ def _find_prompt_part(
     latest = _latest_prompt_parts(ctx.messages, skip_harness_data=skip_harness_data)
     if not latest:
         return _latest_prompt_parts(messages, skip_harness_data=skip_harness_data), None
+    if _all_delegated(latest):
+        return _sent_copies(messages, latest) or latest, None
     prompt = latest[0]
     if any(part is prompt for request in messages for part in request.parts):
         return [prompt], None
@@ -217,11 +219,29 @@ def _latest_prompt_parts(messages: Sequence[ModelMessage], *, skip_harness_data:
                 skip_harness_data and (is_task_report(part) or is_peer_message(part))
             ):
                 return [part]
-            # A sub-agent's task is stored as the delegating agent's message, not as user text, so a run resuming
-            # from its history without a prompt screens that, as it screened the task as a prompt before.
+            # A sub-agent's task and the messages sent to it are stored as the delegating agent's messages, not as user
+            # text, so a run resuming from its history without a prompt screens each of them, as it screened the task
+            # as a prompt before. They're all the user's authority on entering a request, so none is left out for
+            # another being the latest.
             if skip_harness_data and isinstance(part, _parent_message_type()):
-                return [part]
+                return _delegated_messages(messages)
     return []
+
+
+def _delegated_messages(messages: Sequence[ModelMessage]) -> list[_PromptPart]:
+    """Every message a delegating agent sent, in history order."""
+    delegated = _parent_message_type()
+    return [part for message in messages for part in message.parts if isinstance(part, delegated)]
+
+
+def _sent_copies(messages: Sequence[ModelMessage], held: Sequence[_PromptPart]) -> list[_PromptPart]:
+    """The parts of `held` that are in `messages`, the request's own copies of them: delegated messages are screened as sent."""
+    held_ids = {id(part) for part in held}
+    return [cast('_PromptPart', part) for request in messages for part in request.parts if id(part) in held_ids]
+
+
+def _all_delegated(parts: Sequence[object]) -> bool:
+    return len(parts) > 1 and all(isinstance(part, _parent_message_type()) for part in parts)
 
 
 def _prompt_text(content: str | Sequence[UserContent]) -> str:
@@ -473,6 +493,11 @@ class InputGuardrail(AbstractCapability[AgentDepsT]):
             # `ctx.prompt`; the guard screens all of them, not just the last.
             content = ctx.prompt
         if content is None:
+            return await handler(request_context)
+        if _all_delegated(parts):
+            # Messages a delegating agent sent: each is screened, and redacted, on its own.
+            for part in parts:
+                await self._run_guard(ctx, [part], None, _prompt_text(part.content), prompt_parts=1)
             return await handler(request_context)
         prompt = _prompt_text(content)
         if not self.parallel:

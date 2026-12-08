@@ -745,6 +745,30 @@ class TestInputGuardrailRedaction:
         assert seen_prompts == ['the secret task']
         assert task.content == '[redacted]'
 
+    async def test_a_sub_agent_resumed_from_history_screens_its_task_and_each_message_sent_to_it_once(self):
+        """A steering message after the task is the delegating agent's too, so the guard screens both, once each."""
+        seen_prompts: list[str] = []
+
+        def guard(prompt: str) -> GuardrailResult:
+            seen_prompts.append(prompt)
+            return GuardrailResult.replace('[redacted]') if 'secret' in prompt else GuardrailResult.allow()
+
+        _, model = _recording_model()
+        agent = Agent(model, capabilities=[InputGuardrail(guard=guard)])
+        source = ModelSource('agent that delegated your task to you')
+        task = ParentMessagePart(content='the task', source=source)
+        steering = ParentMessagePart(content='also the secret', source=source)
+        history: list[ModelMessage] = [
+            ModelRequest(parts=[task]),
+            ModelResponse(parts=[TextPart('working')]),
+            ModelRequest(parts=[steering]),
+        ]
+
+        await agent.run(None, message_history=history)
+
+        assert seen_prompts == ['the task', 'also the secret']
+        assert (task.content, steering.content) == ('the task', '[redacted]')
+
     async def test_replace_on_a_prompt_of_several_parts_is_a_usage_error(self):
         """One replacement cannot be split back over the parts the guard saw as one text."""
         seen, model = _recording_model()
