@@ -59,18 +59,10 @@ Dialer = Callable[[str, int], Awaitable[Connection | None]]
 """Opens a connection to a host and port, or returns `None` when the destination is refused."""
 
 
-def proxied_chromium_args(http_socks_port: int, ws_socks_port: int | None = None) -> list[str]:
-    """The Chrome flags that send a launched browser's traffic through the listener on `http_socks_port`.
-
-    With `ws_socks_port` (`CDPBrowser` and `PlaywrightBrowser`, whose WebSocket listeners apply the full egress policy),
-    `http` and `https` go to `http_socks_port` and `ws` and `wss` to `ws_socks_port`. Without it, every scheme goes to
-    `http_socks_port`.
-    """
-    if ws_socks_port is None:
-        proxy_server = f'socks5://127.0.0.1:{http_socks_port}'
-    else:
-        http_socks = f'socks5://127.0.0.1:{http_socks_port}'
-        proxy_server = f'http={http_socks};https={http_socks};socks=socks5://127.0.0.1:{ws_socks_port}'
+def proxied_chromium_args(http_socks_port: int, ws_socks_port: int) -> list[str]:
+    """The Chrome flags that send a launched browser's HTTP traffic to `http_socks_port` and WebSockets to `ws_socks_port`."""
+    http_socks = f'socks5://127.0.0.1:{http_socks_port}'
+    proxy_server = f'http={http_socks};https={http_socks};socks=socks5://127.0.0.1:{ws_socks_port}'
     return [
         f'--proxy-server={proxy_server}',
         # Chrome exempts loopback and link-local destinations from a proxy by default, and a page's script can
@@ -87,7 +79,7 @@ def proxied_chromium_args(http_socks_port: int, ws_socks_port: int | None = None
 @asynccontextmanager
 async def egress_proxy_tunnel(
     egress_proxy: EgressProxy,
-    policy: EgressPolicy | None = None,
+    policy: EgressPolicy,
     *,
     enforce_policy_on_all: bool = False,
 ) -> AsyncGenerator[int]:
@@ -157,10 +149,8 @@ def proxied_egress_policy(policy: EgressPolicy) -> EgressPolicy:
     return _ProxiedEgressPolicy(policy)
 
 
-def _tunnel_policy(policy: EgressPolicy | None, *, enforce_policy_on_all: bool) -> EgressPolicy | None:
-    """Return the policy enforced at the tunnel's socket layer, or `None` when none is."""
-    if policy is None:
-        return None
+def _tunnel_policy(policy: EgressPolicy, *, enforce_policy_on_all: bool) -> EgressPolicy:
+    """Return the policy enforced at the tunnel's socket layer."""
     if enforce_policy_on_all:
         return proxied_egress_policy(policy)
     full_reach = _FULL_ALLOWLIST_REACH <= set(policy.allowlist_reach)
@@ -176,12 +166,10 @@ def _tunnel_policy(policy: EgressPolicy | None, *, enforce_policy_on_all: bool) 
     )
 
 
-def _allows_tunnel_destination(checked_policy: EgressPolicy | None, host: str, port: int) -> bool:
-    """Whether `host`:`port` clears the unconditional metadata check and any socket-layer `checked_policy`."""
+def _allows_tunnel_destination(checked_policy: EgressPolicy, host: str, port: int) -> bool:
+    """Whether `host`:`port` clears the unconditional metadata check and the socket-layer `checked_policy`."""
     if is_cloud_metadata_ip(_decode_zone_id(host.rstrip('.'))):
         return False
-    if checked_policy is None:
-        return True
     request = EgressRequest(url=_websocket_url(host, port), kind='data', resource_type='websocket', top_level=False)
     host_name = url_host(request.url)
     return host_name is not None and host_name == host.lower() and checked_policy.refuse(request) is None
@@ -325,14 +313,14 @@ def _proxy_parts(url: str) -> tuple[str, str, int, tuple[str, str] | None]:
     """Split a proxy URL into its scheme, ASCII wire host, port and percent-decoded credentials."""
     try:
         parsed = httpx2.URL(url)
-    except httpx2.InvalidURL:
+    except httpx2.InvalidURL:  # pragma: no cover - callers validate `EgressProxy` at construction
         raise OSError('proxy URL is not a valid URL') from None
     scheme = parsed.scheme
     default_port = {'http': 80, 'https': 443, 'socks5': 1080, 'socks5h': 1080}.get(scheme)
-    if default_port is None:
+    if default_port is None:  # pragma: no cover - callers validate `EgressProxy` at construction
         raise OSError('proxy URL has an unsupported scheme')
     raw_host = parsed.raw_host
-    if not raw_host:
+    if not raw_host:  # pragma: no cover - callers validate `EgressProxy` at construction
         raise OSError('proxy URL names no host')
     host = raw_host.decode('ascii').strip('[]')
     port = parsed.port if parsed.port is not None else default_port
@@ -366,7 +354,7 @@ def _proxy_header_lines(headers: dict[str, str], credentials: tuple[str, str] | 
             not name
             or any(ord(c) <= 0x20 or ord(c) >= 0x7F or c == ':' for c in name)
             or any(c in '\r\n\0' or ord(c) > 0xFF for c in value)
-        ):
+        ):  # pragma: no cover - callers validate `EgressProxy.headers` at construction
             raise OSError('proxy header contains an invalid HTTP/1.1 header character')
         lines.append(f'{name}: {value}')
     return lines
@@ -420,15 +408,16 @@ async def _socks5_handshake(
     credentials: tuple[str, str] | None,
 ) -> None:
     """`CONNECT` through a `socks5://` or `socks5h://` proxy, raising `OSError` unless it opens the tunnel."""
-    writer.write(b'\x05\x02\x00\x02' if credentials is not None else b'\x05\x01\x00')
+    expected_method = 2 if credentials is not None else 0
+    writer.write(bytes((5, 1, expected_method)))
     await writer.drain()
     version, method = await reader.readexactly(2)
     if version != 5:
         raise OSError('upstream proxy is not a SOCKS5 server')
-    if method == 2:
-        await _socks5_authenticate(reader, writer, credentials)
-    elif method != 0:
+    if method != expected_method:
         raise OSError('upstream proxy offered no acceptable SOCKS5 authentication method')
+    if credentials is not None:
+        await _socks5_authenticate(reader, writer, credentials)
     writer.write(b'\x05\x01\x00' + _socks5_address(host) + port.to_bytes(2, 'big'))
     await writer.drain()
     version, reply, _, address_type = await reader.readexactly(4)
@@ -438,11 +427,9 @@ async def _socks5_handshake(
 
 
 async def _socks5_authenticate(
-    reader: asyncio.StreamReader, writer: asyncio.StreamWriter, credentials: tuple[str, str] | None
+    reader: asyncio.StreamReader, writer: asyncio.StreamWriter, credentials: tuple[str, str]
 ) -> None:
-    """Answer the SOCKS5 username/password exchange the proxy asked for, raising `OSError` unless it is accepted."""
-    if credentials is None:
-        raise OSError('upstream proxy asked for credentials that were not configured')
+    """Answer the SOCKS5 username/password exchange, raising `OSError` unless it is accepted."""
     user, password = credentials
     user_bytes = user.encode()
     password_bytes = password.encode()
@@ -480,6 +467,6 @@ def _socks5_address(host: str) -> bytes:
     if isinstance(literal, ipaddress.IPv6Address):
         return b'\x04' + literal.packed
     name = host.encode('ascii')
-    if len(name) >= 256:
+    if len(name) >= 256:  # pragma: no cover - SOCKS5 `read_destination` length field is one byte (`<= 255`)
         raise OSError(f'destination host {host!r} is not a valid name')
     return b'\x03' + bytes((len(name),)) + name

@@ -112,7 +112,8 @@ def create_async_httpx2_client(
         proxy: An [`EgressProxy`][pydantic_ai.capabilities.EgressProxy] or proxy URL every request goes through, with
             `limits` applied to its connection pool. Proxy mode fails closed: the environment's proxy
             variables, `NO_PROXY` and `.netrc` are not consulted, and a proxy that refuses or cannot be
-            reached is an error rather than a direct connection. Not used together with `transport`.
+            reached is an error rather than a direct connection. Cannot be combined with `transport`; passing both
+            raises `UserError`.
 
     A request timeout whose phases are all equal, such as a number of seconds, can shorten the
     client's connect and pool timeouts but never lengthen them; see

@@ -82,6 +82,19 @@ class EgressProxy:
         if self.headers is not None:
             object.__setattr__(self, 'headers', dict(self.headers))
 
+    def __repr__(self) -> str:
+        from urllib.parse import urlsplit, urlunsplit
+
+        parts = urlsplit(self.url)
+        if parts.password is not None:
+            userinfo, _, host_port = parts.netloc.rpartition('@')
+            user, _, _ = userinfo.partition(':')
+            redacted_url = urlunsplit(parts._replace(netloc=f'{user}:***@{host_port}'))
+        else:
+            redacted_url = self.url
+        redacted_headers = dict.fromkeys(self.headers, '***') if self.headers is not None else None
+        return f'EgressProxy(url={redacted_url!r}, headers={redacted_headers!r}, verify={self.verify!r})'
+
 
 EgressProxyParam: TypeAlias = EgressProxy | str | Literal[False] | None
 """A proxy argument of a surface that honors egress: an [`EgressProxy`][pydantic_ai.capabilities.EgressProxy], a proxy URL,

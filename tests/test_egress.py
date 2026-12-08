@@ -973,3 +973,12 @@ class TestEgressConstruction:
         assert 'egress_proxy' in proj_a
         assert 'secret' not in proj_a['egress_proxy']
         assert proj_a['egress_proxy'] != proj_b['egress_proxy']
+        assert repr(EgressProxy('http://proxy.internal:3128')) == (
+            "EgressProxy(url='http://proxy.internal:3128', headers=None, verify=True)"
+        )
+        redacted_repr = repr(
+            EgressProxy('http://user:s3cr3t@proxy.internal:3128', headers={'X-Proxy-Token': 'h-s3cr3t'})
+        )
+        assert 's3cr3t' not in redacted_repr
+        assert "url='http://user:***@proxy.internal:3128'" in redacted_repr
+        assert "headers={'X-Proxy-Token': '***'}" in redacted_repr
