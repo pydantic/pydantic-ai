@@ -1198,12 +1198,13 @@ class TestCodeMode:
     async def test_durable_execution_disables_elapsed_time_limits_but_keeps_memory_limit(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Durable engines replay `run_code`, so its elapsed timer cannot decide workflow control flow."""
+        """Engines that replay `run_code` drop its elapsed timer, so it cannot decide workflow control flow."""
 
         def in_durable_execution(ctx: object) -> bool:
             return True
 
         monkeypatch.setattr('pydantic_ai_harness.code_mode._toolset.in_durable_execution', in_durable_execution)
+        monkeypatch.setattr('pydantic_ai_harness.code_mode._toolset._in_replayed_durable_code', in_durable_execution)
         options: tuple[CodeModeResourceLimits | None, ...] = (
             None,
             {'max_duration_seconds': 0.001, 'max_memory': 8 * 1024 * 1024},
