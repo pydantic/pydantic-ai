@@ -219,7 +219,7 @@ export const Composer = forwardRef<ComposerHandle, Props>(function Composer(
     if (empty) {
       // As in the terminal: Alt+Enter with nothing typed steers the oldest queued follow-up, which stays if it cannot.
       const head = steer ? queue?.[0] : undefined
-      if (head?.kind === 'prompt') await session.steerQueued(head.id).catch(report)
+      if (head?.kind === 'prompt' && head.source === null) await session.steerQueued(head.id).catch(report)
       return
     }
     const images = attachments

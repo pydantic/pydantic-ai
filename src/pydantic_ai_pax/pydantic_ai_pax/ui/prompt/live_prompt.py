@@ -37,6 +37,8 @@ from pydantic_ai_pax.ui.prompt.prompt_keys import PromptKeys, ctrl_enter_steers
 from pydantic_ai_pax.ui.prompt.prompt_questions import PromptQuestions
 from pydantic_ai_pax.ui.prompt.prompt_queue import (
     PromptWakeup,
+    QueuedAgentMessage,
+    QueuedEntry,
     QueuedPrompt,
     can_steer,
     input_kind,
@@ -69,7 +71,9 @@ class PromptRewind(Exception):
     """Open the rewind picker without submitting or clearing the draft."""
 
 
-_Submission = QueuedPrompt | KeyboardInterrupt | EOFError | PromptRewind
+_Submission = QueuedEntry | KeyboardInterrupt | EOFError | PromptRewind
+
+_AGENT_MESSAGE_FIXED = 'Another agent wrote this message: it runs unchanged in its turn, or d removes it.'
 
 SendRoute = Literal['save', 'choose-save', 'question', 'choose', 'send', 'after-turn', 'next-checkpoint']
 """What Send does with the draft now; each caller words it for its own surface."""
@@ -171,7 +175,7 @@ class LivePrompt:
         self._queue_open = False
         self._delivery_choice = False
         self._queue_armed = False
-        self._queue_selected: QueuedPrompt | None = None
+        self._queue_selected: QueuedEntry | None = None
         self._action_draft: PromptBuffer | None = None
         self._recall_queue: list[QueuedPrompt] = []
         self._recall_target: QueuedPrompt | None = None
@@ -216,16 +220,16 @@ class LivePrompt:
         action_draft = (self._action_draft.text,) if self._action_draft is not None else ()
         return (self.buffer.text, *shelved, *walked, *searched, *action_draft, *self.queued_messages)
 
-    def queued_prompts(self) -> list[QueuedPrompt]:
-        """The queued prompts, oldest first, without control signals.
+    def queued_prompts(self) -> list[QueuedEntry]:
+        """The queued entries, the user's prompts and other agents' messages, oldest first, without control signals.
 
         The one being edited is out of the queue so it cannot run, but is listed at the place it returns to.
         """
-        return [item for item in self._held_queue() if isinstance(item, QueuedPrompt)]
+        return [item for item in self._held_queue() if isinstance(item, QueuedEntry)]
 
-    def runnable_prompts(self) -> list[QueuedPrompt]:
+    def runnable_prompts(self) -> list[QueuedEntry]:
         """The queued prompts that can run, without the one being edited, which the pending count leaves out."""
-        return [item for item in self._submissions if isinstance(item, QueuedPrompt)]
+        return [item for item in self._submissions if isinstance(item, QueuedEntry)]
 
     def _held_queue(self) -> list[_Submission]:
         """The queue with the entry held for editing at the place it returns to, so changes order around it too."""
@@ -314,7 +318,7 @@ class LivePrompt:
                 self.buffer.history.append(shelved)
         self._drop_editing()
 
-    def take_queued(self) -> list[QueuedPrompt]:
+    def take_queued(self) -> list[QueuedEntry]:
         """Remove pending entries without changing their IDs, as another session reads this editor next."""
         self._edit(None)
         queued = self.queued_prompts()
@@ -322,7 +326,7 @@ class LivePrompt:
             self._discard(entry)
         return queued
 
-    def submit(self, value: str | QueuedPrompt | KeyboardInterrupt | EOFError | PromptRewind) -> None:
+    def submit(self, value: str | QueuedEntry | KeyboardInterrupt | EOFError | PromptRewind) -> None:
         """Publish a submission without ending or replacing the editor."""
         self._enqueue(QueuedPrompt(value) if isinstance(value, str) else value)
 
@@ -336,7 +340,7 @@ class LivePrompt:
         self.queue_changed()
         self.paint()
 
-    def discard(self, entry: QueuedPrompt) -> None:
+    def discard(self, entry: QueuedEntry) -> None:
         """Drop a queued prompt, as clearing a recalled one before Enter does.
 
         Dropping the one being edited ends the edit: the draft stays, and Enter queues it as a new prompt.
@@ -349,7 +353,7 @@ class LivePrompt:
         self.paint()
 
     def _enqueue(self, value: _Submission) -> None:
-        if not isinstance(value, QueuedPrompt):
+        if not isinstance(value, QueuedEntry):
             self._submissions.append(value)
         else:
             items = self._held_queue()
@@ -364,7 +368,7 @@ class LivePrompt:
         self._wake_pending = True
         self._submitted.set()
 
-    def _discard(self, entry: QueuedPrompt) -> None:
+    def _discard(self, entry: QueuedEntry) -> None:
         # Removing the anchor does not consume the earlier work ahead of a held edit.
         if entry is self._editing_after:
             index = self._submissions.index(entry)
@@ -375,6 +379,10 @@ class LivePrompt:
         self.queue_changed()
 
     async def read(self) -> str:
+        """The text of `read_prompt`, for a reader that doesn't care who wrote it."""
+        return (await self.read_prompt()).text
+
+    async def read_prompt(self) -> QueuedEntry:
         """Consume queued submissions in order, first showing the status the shell set up for this read.
 
         With nothing else queued the shell is idle, so a queued prompt being edited is just the draft now, unless an
@@ -400,7 +408,7 @@ class LivePrompt:
         self.paint()
         if isinstance(value, BaseException):
             raise value
-        return value.text
+        return value
 
     def paste(self, text: str | None) -> None:
         """Attach clipboard/path images, or insert a literal bracketed paste.
@@ -556,13 +564,20 @@ class LivePrompt:
             case 'up' | 'down':
                 self._queue_selected = entries[(entries.index(entry) + (-1 if key == 'up' else 1)) % len(entries)]
             case 'e':
-                self.edit_queue_entry(entry)
+                if isinstance(entry, QueuedPrompt):
+                    self.edit_queue_entry(entry)
+                else:
+                    # Edited, another agent's message would become the user's draft.
+                    self.notice = _AGENT_MESSAGE_FIXED
                 self._queue_open = False
             case 'd':
                 self.discard(entry)
                 self._queue_open = False
             case 's':
-                if self._steered(entry.text):
+                if isinstance(entry, QueuedAgentMessage):
+                    # Steered, it would join the run as the user's words.
+                    self.notice = _AGENT_MESSAGE_FIXED
+                elif self._steered(entry.text):
                     self.discard(entry)
                 else:
                     self.notice = 'Cannot steer this input now. Commands and shell lines never steer.'
@@ -971,14 +986,15 @@ class LivePrompt:
         return route
 
     def recall(self, *, backwards: bool) -> None:
-        """Walk queued prompts, newest first, before command history.
+        """Walk the user's queued prompts, newest first, before command history.
 
         The queue holds the most recent input, so Up reaches it before older history, as in
         shell history. A recalled queued prompt leaves the queue while it is edited, and keeps its
         place: Enter puts it back rewritten, Esc unchanged, and clearing the draft removes it.
         """
         if self.buffer.history_index is None:
-            self._recall_queue = self.queued_prompts()
+            # Only the user's prompts: another agent's message never becomes the user's draft.
+            self._recall_queue = [entry for entry in self.queued_prompts() if isinstance(entry, QueuedPrompt)]
             self._recall_target = self._editing
             if self._editing is None:
                 self._shelved_draft = self.buffer.text
@@ -1036,7 +1052,7 @@ class LivePrompt:
         telemetry.record('prompt steer', steered=True, source='draft')
 
     def steer_queued(self) -> None:
-        """Promote the oldest follow-up without bypassing commands, shell lines, or control signals."""
+        """Promote the oldest follow-up without bypassing commands, shell lines, another agent's message, or control signals."""
         if not self._submissions or self.steer is None:
             return
         head = self._submissions[0]

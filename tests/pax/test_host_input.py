@@ -1,7 +1,7 @@
 """`PluginHost.send_input`, `setting`, `interrupt`, `complete`, `sessions`, and the `on_command_end` moment."""
 
 import io
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncIterator, Callable, Sequence
 from pathlib import Path
 from typing import ClassVar
 
@@ -11,21 +11,49 @@ from prompt_toolkit.application import create_app_session
 from prompt_toolkit.history import InMemoryHistory
 from prompt_toolkit.input import create_pipe_input
 from prompt_toolkit.output import DummyOutput
+from pydantic import JsonValue
 from rich.console import Console
+from termflow.tui.completion import Completion
 
 from pydantic_ai import Agent
-from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, TextPart, ToolCallPart, UserPromptPart
+from pydantic_ai.messages import (
+    BinaryContent,
+    ModelMessage,
+    ModelRequest,
+    ModelResponse,
+    TextPart,
+    ToolCallPart,
+    UserPromptPart,
+)
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai_harness.step_persistence.conversations import ConversationSummary, conversation_text
 from pydantic_ai_pax import chat
+from pydantic_ai_pax.builtin_plugins.web.channel import SessionChannel
+from pydantic_ai_pax.builtin_plugins.web.host_session import HostSession
+from pydantic_ai_pax.builtin_plugins.web.service import WebService
 from pydantic_ai_pax.commands import Command
 from pydantic_ai_pax.config import PluginSettings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
-from pydantic_ai_pax.plugins import CommandEnd, Plugin, PluginHost, SessionStart, TurnEnd
+from pydantic_ai_pax.plugins import (
+    AgentMessageSession,
+    CommandEnd,
+    Conversation,
+    ForkInfo,
+    LiveSession,
+    Plugin,
+    PluginHost,
+    QueuedInput,
+    SessionCatalog,
+    SessionStart,
+    TaskCatalog,
+    TurnEnd,
+)
+from pydantic_ai_pax.plugins.menus import SettingsMenu
 from pydantic_ai_pax.runtime.session_runtime import create_shell
 from pydantic_ai_pax.ui.prompt.live_prompt import LivePrompt
+from pydantic_ai_pax.ui.rendering.status import Status
 from tests.pax.surface_terminal import SurfaceTerminal
 from tests.pax.test_tasks import task
 
@@ -361,3 +389,176 @@ async def test_fork_closes_open_calls_of_an_interrupted_conversation(tmp_path: P
     copy = await shell.sessions.fork(saved.id)
     [_, last] = (await shell.sessions.saved(copy.id)).messages
     assert isinstance(last, ModelResponse) and last.state == 'interrupted'
+
+
+def test_a_host_enters_an_agents_message_only_where_its_shell_reads_one() -> None:
+    host = PluginHost[None](name='alone', console=Console(file=io.StringIO()), settings={})
+    with pytest.raises(RuntimeError, match='has no prompt to enter input at'):
+        host.send_agent_message('hello', source='orchestrating agent')
+    sent: list[tuple[str, str]] = []
+    host = PluginHost[None](
+        name='alone',
+        console=Console(file=io.StringIO()),
+        settings={},
+        send_agent_message=lambda text, source: sent.append((text, source)),
+    )
+    host.send_agent_message('hello', source='orchestrating agent')
+    assert sent == [('hello', 'orchestrating agent')]
+    HostSession(host).send_agent_message('again', source='orchestrating agent')
+    assert sent[-1] == ('again', 'orchestrating agent')
+
+
+class OlderSession(LiveSession):
+    """A `LiveSession` written before `send_agent_message` existed: it takes input only through `send_input`.
+
+    It is a `HostSession` without that method, so every other member is the host session's.
+    """
+
+    def __init__(self, host: PluginHost[None]) -> None:
+        self._inner = HostSession(host)
+        self.entered: list[str] = []
+
+    @property
+    def id(self) -> str:
+        return self._inner.id
+
+    @property
+    def session_id(self) -> str | None:
+        return self._inner.session_id
+
+    @property
+    def workspace(self) -> Path:
+        return self._inner.workspace
+
+    @property
+    def conversation(self) -> Conversation:
+        return self._inner.conversation
+
+    @property
+    def status(self) -> Status:
+        return self._inner.status
+
+    @property
+    def sessions(self) -> SessionCatalog | None:
+        return self._inner.sessions
+
+    @property
+    def tasks(self) -> TaskCatalog | None:
+        return self._inner.tasks
+
+    @property
+    def forks(self) -> tuple[ForkInfo, ...]:
+        return self._inner.forks
+
+    @property
+    def running(self) -> bool:
+        return self._inner.running
+
+    @property
+    def busy(self) -> bool:
+        return self._inner.busy
+
+    @property
+    def waiting_for(self) -> str | None:
+        return self._inner.waiting_for
+
+    def wait_for_user(self, reason: str, /) -> Callable[[], None]:
+        return self._inner.wait_for_user(reason)
+
+    def setting(self, key: str, /) -> JsonValue:
+        return self._inner.setting(key)
+
+    def command_menu(self, name: str, /) -> SettingsMenu | None:
+        return self._inner.command_menu(name)
+
+    @property
+    def queued(self) -> int:
+        return self._inner.queued
+
+    @property
+    def queue(self) -> list[QueuedInput]:
+        return self._inner.queue
+
+    def edit_queued(self, input_id: str, text: str, /) -> None:
+        self._inner.edit_queued(input_id, text)
+
+    def remove_queued(self, input_id: str, /) -> None:
+        self._inner.remove_queued(input_id)
+
+    def steer(self, text: str, /) -> bool:
+        return self._inner.steer(text)
+
+    @property
+    def watchers(self) -> int:
+        return self._inner.watchers
+
+    def watch(self) -> Callable[[], None]:
+        return self._inner.watch()
+
+    def send_input(self, text: str, /, *, images: Sequence[BinaryContent] = ()) -> None:
+        self.entered.append(text)
+
+    def interrupt(self) -> bool:
+        return self._inner.interrupt()
+
+    async def complete(self, text: str, /) -> list[Completion]:
+        return await self._inner.complete(text)
+
+
+def older_channel() -> tuple[SessionChannel, OlderSession]:
+    host = PluginHost[None](name='alone', console=Console(file=io.StringIO()), settings={})
+    session = OlderSession(host)
+    assert not isinstance(session, AgentMessageSession)
+    return SessionChannel(session=session, service=WebService(host=host)), session
+
+
+async def test_the_older_session_answers_everything_but_input_as_the_host_session_does() -> None:
+    host = PluginHost[None](name='alone', console=Console(file=io.StringIO()), settings={})
+    older, plain = OlderSession(host), HostSession(host)
+
+    def members(session: LiveSession) -> tuple[object, ...]:
+        release = session.wait_for_user('why')
+        waiting = session.waiting_for
+        release()
+        unwatch = session.watch()
+        unwatch()
+        return (
+            session.id,
+            session.session_id,
+            session.workspace,
+            session.conversation,
+            session.status,
+            session.sessions,
+            session.tasks,
+            session.forks,
+            session.running,
+            session.busy,
+            waiting,
+            session.command_menu('nope'),
+            session.queued,
+            session.queue,
+            session.steer('x'),
+            session.watchers,
+            session.interrupt(),
+        )
+
+    assert members(older) == members(plain)
+    for session in (older, plain):
+        with pytest.raises(LookupError):
+            session.edit_queued('id', 'text')
+        with pytest.raises(LookupError):
+            session.remove_queued('id')
+        with pytest.raises(KeyError):
+            session.setting('k')
+    assert await older.complete('/') == await plain.complete('/')
+
+
+@pytest.mark.parametrize('text', ['say hi', '/clear', 'clear', '!rm -rf build'])
+def test_a_live_session_without_agent_messages_refuses_an_agents_text(text: str) -> None:
+    """Entered with `send_input`, an agent's text would be the user's own words, so the session refuses all of it."""
+    channel, session = older_channel()
+    with pytest.raises(ValueError, match='must implement `send_agent_message`'):
+        channel.send_agent_message(text, source='orchestrating agent')
+    assert session.entered == []
+    channel.send('say hi')
+    assert session.entered == ['say hi']

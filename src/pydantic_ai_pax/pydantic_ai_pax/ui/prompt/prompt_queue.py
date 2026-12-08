@@ -31,7 +31,7 @@ def can_steer(text: str) -> bool:
 
 @dataclass(eq=False)
 class QueuedPrompt:
-    """A queued prompt compared by identity, so an edit finds it even after the queue shifts.
+    """A prompt or `/command` the user entered, compared by identity, so an edit finds it even after the queue shifts.
 
     Its `id` names it to a browser, stable while it waits, also when it moves between the editor and the inbox.
     The terminal's editor serves whichever session it shows, so IDs are unique everywhere rather than counted.
@@ -46,7 +46,27 @@ class QueuedPrompt:
     """When it was entered, which places a rewritten command that no longer runs ahead among the prompts."""
 
 
-def find_queued(entries: list[QueuedPrompt], input_id: str) -> QueuedPrompt:
+@dataclass(eq=False, frozen=True)
+class QueuedAgentMessage:
+    """A message another agent wrote, such as `'orchestrating agent'`, waiting to run as that agent's message.
+
+    It is not a `QueuedPrompt`, so nothing that edits, recalls, steers or drafts the user's prompts takes it: it runs
+    unchanged, never as a `/command`, `!` line or the user's prompt, or is removed.
+    """
+
+    text: str
+    source: str
+    """The agent that wrote it, as the model reads it."""
+    id: str = field(default_factory=lambda: uuid4().hex)
+    queued_at: float = field(default_factory=time.time)
+    order: int = field(default_factory=time.perf_counter_ns)
+
+
+QueuedEntry = QueuedPrompt | QueuedAgentMessage
+"""Input waiting to run: the user's prompt or `/command`, or another agent's message."""
+
+
+def find_queued(entries: list[QueuedEntry], input_id: str) -> QueuedEntry:
     """The entry named `input_id`; `LookupError` once it ran or was removed."""
     found = next((entry for entry in entries if entry.id == input_id), None)
     if found is None:
@@ -65,8 +85,10 @@ def queue_index(entries: Sequence[object], *, text: str, runs_ahead: Callable[[s
     return index
 
 
-def _is_prompt(item: object) -> TypeGuard[QueuedPrompt]:
-    return isinstance(item, QueuedPrompt) and input_kind(item.text) == 'prompt'
+def _is_prompt(item: object) -> TypeGuard[QueuedEntry]:
+    return isinstance(item, QueuedAgentMessage) or (
+        isinstance(item, QueuedPrompt) and input_kind(item.text) == 'prompt'
+    )
 
 
 def requeue_index(
@@ -92,16 +114,16 @@ class PromptInbox:
     """Input entered while no editor reads the session's keys, as in `pax --web`, read in order."""
 
     def __init__(self) -> None:
-        self._entries: deque[QueuedPrompt] = deque()
+        self._entries: deque[QueuedEntry] = deque()
         self._ready = asyncio.Event()
         self._wake_pending = False
 
     @property
-    def entries(self) -> list[QueuedPrompt]:
+    def entries(self) -> list[QueuedEntry]:
         """What waits, oldest first."""
         return list(self._entries)
 
-    def put(self, entry: QueuedPrompt, *, runs_ahead: Callable[[str], bool] = lambda _: False) -> None:
+    def put(self, entry: QueuedEntry, *, runs_ahead: Callable[[str], bool] = lambda _: False) -> None:
         self._entries.insert(queue_index(self._entries, text=entry.text, runs_ahead=runs_ahead), entry)
         self._ready.set()
 
@@ -113,7 +135,7 @@ class PromptInbox:
             del self._entries[index]
             self._entries.insert(requeue_index(self._entries, index, entry, runs_ahead=runs_ahead), entry)
 
-    def remove(self, entry: QueuedPrompt) -> None:
+    def remove(self, entry: QueuedEntry) -> None:
         self._entries.remove(entry)
 
     def wake(self) -> None:
@@ -127,14 +149,14 @@ class PromptInbox:
         self._wake_pending = False
         return pending
 
-    def take(self) -> list[QueuedPrompt]:
+    def take(self) -> list[QueuedEntry]:
         """Remove and return everything waiting, as when an editor starts reading for the session."""
         taken = list(self._entries)
         self._entries.clear()
         return taken
 
-    async def get(self) -> str:
-        """The oldest entry's text, once there is one; raises `PromptWakeup` when woken with no queued input."""
+    async def get(self) -> QueuedEntry:
+        """The oldest entry, once there is one; raises `PromptWakeup` when woken with no queued input."""
         while not self._entries:
             if self._wake_pending:
                 self._wake_pending = False
@@ -142,4 +164,4 @@ class PromptInbox:
                 raise PromptWakeup
             self._ready.clear()
             await self._ready.wait()
-        return self._entries.popleft().text
+        return self._entries.popleft()

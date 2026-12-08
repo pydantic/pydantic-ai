@@ -170,6 +170,14 @@ can identify the record without matching visible text.
 The user-content origin keeps notes classified as user turns during compaction.
 Without notes, the result is the answer dictionary or decline text.
 
+### Answers from another agent
+
+When something other than the user answers, such as an orchestrating agent that drives the session, set
+`AskUserResponse.answered_by` to who it was, for example `'the orchestrating agent'`. The default `None` means
+the user answered, and nothing changes. With it set, the result is a string that frames the answer, or the decline,
+in an `<agent_answer answered_by="...">` tag with a note that it comes from an agent, not the user, so the model
+can't read it as its user's consent or approval. Such an answer carries no notes, which are the user's words.
+
 Annotate results with [`AskUserResult`][pydantic_ai_harness.ask_user.AskUserResult]. To inspect
 wrapped answers, narrow with `isinstance(result, ToolReturn)` and read `result.return_value`.
 Deferred hosts can pass the result directly to `DeferredToolResults.calls`.

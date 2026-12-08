@@ -27,6 +27,7 @@ from pydantic_ai_pax.plugins import PluginHost, QueuedInput
 from pydantic_ai_pax.plugins.process_plugins import LiveRuntime
 from pydantic_ai_pax.runtime.image_codec import decode_images
 from pydantic_ai_pax.runtime.session_runtime import Inbox, SessionRuntime, create_shell
+from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.pax.test_compaction import make_plugin
 from tests.pax.test_live_prompt import editor
 from tests.pax.test_web import HEADER, TOKEN, WIRE, MakeWeb, encoded, make_web, png, receive_until
@@ -154,6 +155,38 @@ def test_steer_queue_edit_and_remove_during_a_turn(make_web: MakeWeb) -> None:
         web_.portal.call(started.wait)
         web_.post('/api/input', {'text': '/exit'})
         assert running.result(timeout=10) == 'exit'
+
+
+def test_the_page_lists_an_agents_queued_message_as_the_agents_and_only_removes_it(make_web: MakeWeb) -> None:
+    """An agent's message is a prompt whatever it says, listed with who wrote it; the page can't edit it, only remove it."""
+    agent, started, release = waiting_agent()
+    web_ = make_web(agent)
+    with web_.client.websocket_connect(f'/ws?token={TOKEN}&protocol={PROTOCOL}', headers=ORIGIN) as socket:
+        receive_until(socket, Snapshot)
+        running = web_.run()
+        web_.post('/api/input', {'text': 'go'})
+        web_.portal.call(started.wait)
+        web_.portal.call(lambda: web_.shell.send_agent_message('/looks like a command', source='orchestrating agent'))
+        _, changed = receive_until(socket, QueueChanged)
+        while not changed.queue or changed.queue[-1].source is None:
+            _, changed = receive_until(socket, QueueChanged)
+        [item] = changed.queue
+        assert (item.text, item.kind, item.source) == ('/looks like a command', 'prompt', 'orchestrating agent')
+        [listed] = web_.get('/api/state').json()['queue']
+        assert (listed['kind'], listed['source']) == ('prompt', 'orchestrating agent')
+        refused = web_.client.put(f'/api/queue/{item.id}', json={'text': 'mine now'}, headers={HEADER: TOKEN})
+        assert (refused.status_code, refused.json()) == (
+            400,
+            {'detail': "Another agent wrote this message, so it can't be edited; remove it instead."},
+        )
+        assert web_.post(f'/api/queue/{item.id}/steer').json() == {'steered': False}
+        assert web_.client.delete(f'/api/queue/{item.id}', headers={HEADER: TOKEN}).status_code == 204
+        _, changed = receive_until(socket, QueueChanged)
+        assert changed.queue == []
+        web_.portal.call(release.set)
+        receive_until(socket, TurnEnded)
+        web_.post('/api/input', {'text': '/exit'})
+        assert running.result(timeout=READINESS_WAIT_TIMEOUT) == 'exit'
 
 
 @pytest.mark.parametrize('command', ['/cost', '/usage'])

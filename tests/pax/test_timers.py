@@ -144,7 +144,7 @@ async def test_prompt_inbox_wake_and_take_wake() -> None:
         await inbox.get()
 
     inbox.put(QueuedPrompt('hello'))
-    assert await inbox.get() == 'hello'
+    assert (await inbox.get()).text == 'hello'
 
 
 async def test_timers_plugin_lifecycle_commands_and_status() -> None:

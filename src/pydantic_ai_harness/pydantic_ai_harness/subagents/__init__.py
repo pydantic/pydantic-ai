@@ -72,6 +72,7 @@ from pydantic_ai_harness.sub_agents import (
     delegated_results,
     deserialize_message,
     is_task_report,
+    parent_message,
     serialize_message,
 )
 
@@ -146,6 +147,7 @@ __all__ = [
     'delegated_results',
     'deserialize_message',
     'is_task_report',
+    'parent_message',
     'serialize_message',
 ]
 

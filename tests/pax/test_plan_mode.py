@@ -294,6 +294,12 @@ async def test_plan_approval_question_and_decisions() -> None:
         AskUserResponse(answers=(AskUserAnswer(header='Approve plan?', selected=(APPROVE,)),))
     ) == PlanApprovalDecision(approved=True)
     assert plan_approval_decision(
+        AskUserResponse(
+            answers=(AskUserAnswer(header='Approve plan?', selected=(APPROVE,)),),
+            answered_by='the orchestrating agent',
+        )
+    ) == PlanApprovalDecision(approved=False)
+    assert plan_approval_decision(
         AskUserResponse(answers=(AskUserAnswer(header='Approve plan?', selected=(REVISE,)),))
     ) == PlanApprovalDecision(approved=False)
     assert plan_approval_decision(

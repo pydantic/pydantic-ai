@@ -6,6 +6,9 @@ import { BoltIcon, CloseIcon, PencilIcon } from './icons'
 
 const LABELS = { prompt: 'Follow-up', command: 'Command', shell: 'Shell' } as const
 
+/** An agent's message is labelled as theirs; the user's input by its kind. */
+const label = (item: QueuedItem) => (item.source === null ? LABELS[item.kind] : 'Agent')
+
 interface Props {
   queue: QueuedItem[]
   /** Whether a turn runs to steer; a queued prompt can steer only then. */
@@ -95,16 +98,19 @@ export function QueuePanel({ queue, running, onError }: Props) {
       {queue.map((item) =>
         editing?.id === item.id ? (
           <div key={item.id} role="listitem">
-            {editor(LABELS[item.kind])}
+            {editor(label(item))}
           </div>
         ) : (
           <div key={item.id} className="queued" role="listitem">
-            <span className="queued-label">{LABELS[item.kind]}</span>
+            <span className="queued-label" title={item.source === null ? undefined : `From the ${item.source}`}>
+              {label(item)}
+            </span>
             <span className="queued-text" title={item.text}>
               {item.text.split(/\s+/).join(' ')}
             </span>
             <span className="queued-actions">
-              {item.kind !== 'shell' && (
+              {/* Edited or steered, another agent's message would reach the run as the user's: it can only be removed. */}
+              {item.kind !== 'shell' && item.source === null && (
                 <button
                   className="icon-button"
                   title="Edit"
@@ -114,7 +120,7 @@ export function QueuePanel({ queue, running, onError }: Props) {
                   <PencilIcon size={13} />
                 </button>
               )}
-              {running && item.kind === 'prompt' && (
+              {running && item.kind === 'prompt' && item.source === null && (
                 <button
                   className="icon-button"
                   title="Steer now: send it to the running turn"

@@ -299,6 +299,11 @@ export interface QueuedItem {
   id: string
   text: string
   kind: InputKind
+  /**
+   * The agent that wrote it, such as `orchestrating agent`; `null` for the user's. An agent's message runs unchanged as
+   * that agent's, so it can only be removed, never edited or steered.
+   */
+  source: string | null
 }
 
 /** A message about one live session, sent only to the connections watching it. */
