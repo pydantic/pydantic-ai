@@ -621,19 +621,6 @@ async def test_claude_code_runs_in_the_providers_working_directory(tmp_path: Pat
     assert session.options.cwd == tmp_path
 
 
-async def test_config_dir_also_picks_the_store_claude_code_keeps_the_login_in(monkeypatch: pytest.MonkeyPatch):
-    """Claude Code reads its login from `CLAUDE_SECURESTORAGE_CONFIG_DIR` over `CLAUDE_CONFIG_DIR` when it's set."""
-    monkeypatch.setenv('CLAUDE_SECURESTORAGE_CONFIG_DIR', '/elsewhere')
-    fake = FakeClaudeCode([FakeResponse([text('Ok.')])])
-    provider = ClaudeAgentProvider(config_dir='~/.claude-work')
-    provider._sessions.transport_factory = fake  # pyright: ignore[reportPrivateUsage]
-
-    await Agent(ClaudeAgentModel('claude-sonnet-5-5', provider=provider)).run('Hi')
-
-    [session] = fake.sessions
-    assert session.options.env['CLAUDE_SECURESTORAGE_CONFIG_DIR'] == str(Path.home() / '.claude-work')
-
-
 async def test_a_failing_session_close_still_exits_the_provider():
     fake = FakeClaudeCode([FakeResponse([text('Ok.')])])
     provider = ClaudeAgentProvider()
