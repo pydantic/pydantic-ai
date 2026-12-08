@@ -53,6 +53,30 @@ _traced: ContextVar[bool] = ContextVar('pydantic_ai_harness.compaction.traced', 
 _measured_by_caller: ContextVar[bool] = ContextVar('pydantic_ai_harness.compaction.measured_by_caller', default=False)
 """Whether the caller of a handler measures its result itself, so `is_smaller` leaves that to it."""
 
+_spent_earlier: ContextVar[RequestUsage | None] = ContextVar(
+    'pydantic_ai_harness.compaction.spent_earlier', default=None
+)
+"""What earlier steps of the running compaction spent that the run's usage doesn't count yet, such as earlier tiers'."""
+
+
+@contextmanager
+def spent_earlier(usages: Sequence[RequestUsage]) -> Iterator[None]:
+    """Check the nested runs of the handlers run within it against the run's limits with *usages* counted too.
+
+    For a compaction that runs handlers one after another, such as `TieredCompaction`: what the earlier ones spent
+    only counts in the run's usage once the whole compaction returns its `CompactionResult.usage`, so a later one
+    would otherwise be checked, and its tokens pre-counted, as if it hadn't been spent.
+    """
+    if not usages:
+        yield
+        return
+    earlier = _spent_earlier.get()
+    token = _spent_earlier.set(sum_usage([*([] if earlier is None else [earlier]), *usages]))
+    try:
+        yield
+    finally:
+        _spent_earlier.reset(token)
+
 
 @contextmanager
 def untraced() -> Iterator[None]:
@@ -427,8 +451,9 @@ def nested_usage(ctx: RunContext[Any], *, uncounted: RequestUsage | None = None)
     Settle it with `settle_nested_usage` once the nested run is done, or `count_failed_nested_usage` when it failed.
     """
     usage = copy.deepcopy(ctx.usage)
-    if uncounted is not None:
-        usage.incr(uncounted)
+    for spent in (_spent_earlier.get(), uncounted):
+        if spent is not None:
+            usage.incr(spent)
     return NestedUsage(usage, copy.deepcopy(usage))
 
 
@@ -442,6 +467,7 @@ def check_uncounted_usage(ctx: RunContext[Any], uncounted: RequestUsage) -> None
     if (limits := ctx.usage_limits) is None:
         return
     projected = copy.deepcopy(ctx.usage)
+    projected.incr(_spent_earlier.get() or RequestUsage())
     projected.incr(uncounted)
     try:
         limits.check_tokens(projected)

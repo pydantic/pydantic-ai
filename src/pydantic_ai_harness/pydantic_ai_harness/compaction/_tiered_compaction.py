@@ -9,11 +9,13 @@ from dataclasses import KW_ONLY, dataclass, field, replace
 
 from pydantic_ai.capabilities import AbstractCapability, CompactionRequest, CompactionResult
 from pydantic_ai.tools import AgentDepsT, RunContext
+from pydantic_ai.usage import RequestUsage
 from pydantic_ai_harness._warn import positional_args_deprecated
 from pydantic_ai_harness.compaction._context_window import DEFAULT_CONTEXT_WINDOW, target_window
 from pydantic_ai_harness.compaction._handler import (
     kept_tail_start,
     reject_trigger_fields,
+    spent_earlier,
     sum_usage,
     traced_compaction,
 )
@@ -174,7 +176,7 @@ class TieredCompaction(AbstractCapability[AgentDepsT]):
             for tier in self.tiers:
                 if estimate <= target and not (forced and not results):
                     break
-                result = await tier.compact_history(ctx, current)
+                result = await _run_tier(ctx, tier, current, [result.usage for result in results])
                 if result is None:
                     continue
                 results.append(result)
@@ -216,3 +218,21 @@ class TieredCompaction(AbstractCapability[AgentDepsT]):
             usage=sum_usage([result.usage for result in results]),
             metadata={'tiers': [result.handler for result in results]},
         )
+
+
+async def _run_tier(
+    ctx: RunContext[AgentDepsT],
+    tier: AbstractCapability[AgentDepsT],
+    request: CompactionRequest,
+    spent: Sequence[RequestUsage],
+) -> CompactionResult | None:
+    """Run *tier*, checked against the run's limits with what the earlier tiers *spent*.
+
+    When it raises, no result carries what the earlier tiers spent, so the run's usage counts it.
+    """
+    with spent_earlier(spent):
+        try:
+            return await tier.compact_history(ctx, request)
+        except Exception:
+            ctx.usage.incr(sum_usage(spent))
+            raise

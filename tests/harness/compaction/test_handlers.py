@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import importlib
 import warnings
+from collections.abc import Callable
 from typing import Any
 
 import pytest
@@ -31,7 +32,8 @@ from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.openai import OpenAIChatModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.providers.openai import OpenAIProvider
-from pydantic_ai.usage import UsageLimits
+from pydantic_ai.settings import ModelSettings
+from pydantic_ai.usage import RequestUsage, UsageLimits
 from pydantic_ai.workspaces import WorkspaceRef
 from pydantic_ai_harness import HarnessDeprecationWarning
 from pydantic_ai_harness.compaction import (
@@ -433,6 +435,52 @@ class TestSummaryUsage:
         assert summaries == []
         assert result.compactions == []
         assert result.usage.requests == 2
+
+    async def test_a_later_tier_counts_what_earlier_tiers_spent_before_its_request(self) -> None:
+        """Each tier's summary is checked against the run's limits with the earlier tiers' tokens, ahead of its request.
+
+        The tiers' tokens only count in the run's usage once the tiered compaction returns, so without them a later
+        tier's token pre-count would let a request through that the limit, with them, refuses.
+        """
+        sent: list[str] = []
+
+        def summarize(name: str) -> Callable[[list[ModelMessage], AgentInfo], ModelResponse]:
+            def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+                sent.append(name)
+                return ModelResponse(parts=[TextPart(f'{name} summary')], usage=RequestUsage(input_tokens=10))
+
+            return respond
+
+        tiered = TieredCompaction(
+            tiers=[
+                SummarizingCompaction(_Counted(summarize('first')), keep_messages=4),
+                SummarizingCompaction(_Counted(summarize('second')), keep_messages=1),
+            ],
+            target_tokens=1,
+        )
+        agent = Agent(
+            _Counted(lambda messages, info: _reply('done')), capabilities=[CompactionThreshold(tokens=1), tiered]
+        )
+
+        with pytest.raises(UsageLimitExceeded, match='input_tokens_limit of 15'):
+            await agent.run(
+                'next',
+                message_history=_tool_turns(4),
+                usage_limits=UsageLimits(input_tokens_limit=15, count_tokens_before_request=True),
+            )
+        assert sent == ['first']
+
+
+class _Counted(FunctionModel):
+    """A function model that counts 10 input tokens for every request ahead of it."""
+
+    async def count_tokens(
+        self,
+        messages: list[ModelMessage],
+        model_settings: ModelSettings | None,
+        model_request_parameters: ModelRequestParameters,
+    ) -> RequestUsage:
+        return RequestUsage(input_tokens=10)
 
 
 class TestIncrementalInstruction:
