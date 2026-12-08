@@ -172,7 +172,7 @@ class FallbackCompaction(AbstractCapability[AgentDepsT]):
         taken, outcome = await self._take_background(messages, resolved, conversation_id)
         if taken is None:
             return None
-        held, _ = taken
+        held, result = taken
         ctx = RunContext[None](
             deps=None,
             model=resolved,
@@ -182,6 +182,7 @@ class FallbackCompaction(AbstractCapability[AgentDepsT]):
         )
 
         async def applied() -> list[ModelMessage]:
+            record_span_attributes({'compaction.handler': result.handler})
             return held
 
         return await compact_with_span(

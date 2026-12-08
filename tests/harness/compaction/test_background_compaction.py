@@ -492,6 +492,11 @@ async def test_take_background_compaction_outside_a_run() -> None:
     assert compacted is not None and summaries(compacted) == ['summary 1']
     [span] = named(spans, 'compact_messages')
     assert span.attributes is not None and span.attributes['compaction.background'] == 'used'
+    # The span names the strategy that ran and, like an in-run compaction's record, the one whose result it kept.
+    assert (span.attributes['compaction.strategy'], span.attributes['compaction.handler']) == (
+        'fallback',
+        'summarizing',
+    )
     assert compacted[-3:] == history[-3:]
     assert summarizer.calls == 1 and 'c' not in compaction.background_conversations
     assert await compaction.take_background_compaction(history, model=main, conversation_id='c') is None
