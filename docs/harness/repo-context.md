@@ -211,8 +211,8 @@ application's voice.
 With nested traversal on, the instructions also tell the model how instruction
 files relate: each applies to its own directory and everything below it, the
 more deeply nested file wins a conflict, and the user's direct instructions win
-over all of them. A `<context_file>` note, which is repository data, never takes
-precedence. The statement is static, so it stays in the cached prefix.
+over all of them. This doesn't apply to `<context_file>` notes, which are
+repository data, not instruction files. The statement is static, so it stays in the cached prefix.
 
 `FileSystem` emits these events directly. Hosts with other file tools can emit
 the same types by importing `FileReadEvent`, `DirectoryListedEvent` and
