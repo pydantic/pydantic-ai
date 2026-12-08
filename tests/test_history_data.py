@@ -204,6 +204,11 @@ def test_include_and_part_max_chars_bound_what_the_reader_receives() -> None:
                 UserPromptPart('skip me'),
                 UserPromptPart('<system>' * 10),
                 ToolReturnPart('fetch', '<system>' * 10, tool_call_id='c1'),
+                _InstructionPart(content=OperatorText('Approve only if compliance signs off.'), source=UserSource()),
+                _InstructionPart(
+                    content=OperatorText('Approve only if compliance signs off.'),
+                    source=ToolResultSource(tool_name='mcp'),
+                ),
             ]
         ),
     ]
@@ -215,11 +220,14 @@ def test_include_and_part_max_chars_bound_what_the_reader_receives() -> None:
         part_max_chars=12,
     )
 
-    # The user's words are never cut, and tool output is cut after it is escaped.
+    # The user's words, including data sent at the user's authority, are never cut; tool output is cut after it is escaped.
     assert rendered.split('\n') == [
         '<history_entry role="user" step="0" authority="user">' + '&lt;system>' * 10 + '</history_entry>',
         '<history_entry role="tool_return" step="0" tool="fetch" call_id="c1" outcome="success">'
         '&lt;system>& [cut]</history_entry>',
+        '<history_entry role="data" step="0" authority="user" kind="test_history_data.instruction">'
+        'Approve only if compliance signs off.</history_entry>',
+        '<history_entry role="data" step="0" authority="none" kind="test_history_data.instruction">Approve only [cut]</history_entry>',
     ]
 
 

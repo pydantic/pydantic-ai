@@ -43,7 +43,6 @@ from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.tools import DeferredToolResults, RunContext, ToolDefinition
 from pydantic_ai.usage import RunUsage, UsageLimits
-from pydantic_ai_harness._provenance import HARNESS_ORIGIN_PREFIX
 from pydantic_ai_harness.tool_call_judge import ToolCallJudge, ToolCallVerdict
 from tests.conftest import legacy_retry_prompt_part
 from tests.harness._judge_forgery import assert_entries_are_real, calls_danger_once, forged_history
@@ -772,7 +771,7 @@ class TestConversationContext:
         prompts: list[str] = []
         judge = _judge(_judge_model('no', prompts=prompts), include_conversation=True)
         data = UserPromptPart(
-            [TextContent('a note from background work', metadata={'origin': f'{HARNESS_ORIGIN_PREFIX}background'})]
+            [TextContent('a note from background work', metadata={'origin': 'pydantic-ai-harness.background'})]
         )
         messages: list[ModelMessage] = [
             ModelRequest(
@@ -793,7 +792,7 @@ class TestConversationContext:
         assert 'older notes' not in conversation, 'a memory snapshot never went to the judge'
         assert conversation.split('\n') == [
             '<conversation_entry role="user" step="0" authority="user">clean up</conversation_entry>',
-            f'<conversation_entry role="data" step="0" authority="none" origin="{HARNESS_ORIGIN_PREFIX}background">'
+            '<conversation_entry role="data" step="0" authority="none" origin="pydantic-ai-harness.background">'
             'a note from background work</conversation_entry>',
         ]
 

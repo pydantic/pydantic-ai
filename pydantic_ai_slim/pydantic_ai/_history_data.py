@@ -47,7 +47,7 @@ HISTORY_AS_DATA_NOTE = (
 """What to tell a model that reads a conversation rendered by [`render_history_as_data`][pydantic_ai.framing.render_history_as_data], in its instructions."""
 
 PartRole = Literal['user', 'assistant', 'tool_call', 'tool_return', 'retry', 'summary', 'data']
-"""The roles a part can be given, which `HISTORY_AS_DATA_NOTE` explains. Not `'system'`: nothing can relabel a part into the application's voice."""
+"""The roles a [`PartLabel`][pydantic_ai.framing.PartLabel] can give a part: every role the rendering uses except `'system'`, since nothing can relabel a part into the application's voice."""
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -112,7 +112,8 @@ def render_history_as_data(
         include_system: Whether to include the application's system prompts and instructions it added mid-conversation.
         include: Called with each part the reader would otherwise be shown; return `False` to leave it out.
         part_max_chars: The most characters of the text of each tool return, retry and data part to include, cut after
-            escaping with a marker, or `None` for all of it. What the user and the model said is never cut by it.
+            escaping with a marker, or `None` for all of it. What the user and the model said, and data at the user's
+            authority, is never cut by it.
         describe: Called with each part the reader is shown, to relabel it: return a
             [`PartLabel`][pydantic_ai.framing.PartLabel], or `None` to keep the default. A harness uses it to say that a
             user-channel part it added is its own data, at authority `'none'`. It can only lower: the `authority` is
@@ -171,7 +172,7 @@ def _element(
         return None
     role, text, attributes = _relabeled(part, described, describe)
     text = _MARKUP_OPENER.sub('&lt;', text)
-    if part_max_chars is not None and role in _CAPPED_ROLES:
+    if part_max_chars is not None and role in _CAPPED_ROLES and attributes.get('authority', 'none') == 'none':
         # Escape before cutting, so the cap bounds what the reader receives. A cut inside `&lt;` leaves no `<`.
         text = _cut(neutralize_tags(text), part_max_chars)
     return _wrap(tag, text, role=role, step=str(step), **attributes)
