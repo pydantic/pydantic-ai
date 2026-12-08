@@ -273,6 +273,20 @@ jobs:
           # Extracts into `path` itself, never into a folder named after the artifact.
           merge-multiple: true
           path: ${{ runner.temp }}/merge-verification
+      # The artifact service can list a finished upload a few seconds late, and the download step lists only once
+      # (https://github.com/actions/download-artifact/issues/505).
+      - name: Wait for an artifact the list may have missed
+        if: steps.download.outcome == 'failure' && needs.merge-group-verify.result == 'success'
+        run: sleep 30
+      - name: Download the merge verification again
+        id: download-again
+        if: steps.download.outcome == 'failure' && needs.merge-group-verify.result == 'success'
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.merge-group-verify.outputs.artifact-id || 'none' }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/merge-verification
       - name: Reevaluate live size and review requirements
         if: steps.pending.outputs.active == 'true'
         env:
@@ -285,5 +299,5 @@ jobs:
           MERGE_VERIFICATION: ${{ runner.temp }}/merge-verification/merge-verification.json
           VERIFY_RESULT: ${{ needs.merge-group-verify.result }}
           # A file can stay behind a failed download: the action checks the digest after it extracts.
-          DOWNLOAD_OUTCOME: ${{ steps.download.outcome }}
+          DOWNLOAD_OUTCOME: ${{ steps.download.outcome == 'success' && 'success' || steps.download-again.outcome }}
         run: python3 .github/scripts/review_gates.py

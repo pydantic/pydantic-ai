@@ -342,7 +342,9 @@ secret and only read permissions. It fetches objects into a bare repository with
 merge driver or attributes from fetched content, and passes git no token. It writes, for each carried pull request
 that changes a protected path, the revisions it merged and the merged protected files to a JSON file. The file goes to
 `review-statuses` as an artifact, because it outgrows the 128 KB Linux allows one environment variable. The job's only
-output is the artifact's id, and `review-statuses` downloads that artifact of its own run and no other.
+output is the artifact's id, and `review-statuses` downloads that artifact of its own run and no other. The artifact
+service can list a finished upload late, so after a failed download of a successful verification, the job waits 30 s
+and downloads once more; the last download's outcome counts.
 `review-statuses` runs no git on those objects. It decides which carried pull requests need a merge from its own read
 of their files, recomputes the base, head and merge base through the API, and uses the file's entry only when all three
 match. A missing entry, a mismatch, a merge that conflicts or fails, a verification job that failed or was skipped, a

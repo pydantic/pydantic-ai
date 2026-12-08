@@ -279,10 +279,19 @@ def test_review_workflow_uses_only_trusted_code_and_pinned_status_targets():
     status_token = f'${{{{ steps.{token.id}.outputs.token }}}}'
     assert pending.id == 'pending'
     assert pending.settings['github-token'] == status_token
-    *setup, download, evaluate = rest
+    *setup, download, wait, again, evaluate = rest
     assert all(step.condition == "steps.pending.outputs.active == 'true'" for step in [*setup, evaluate])
     # Only a merge group has a verification to download.
     assert download.condition == "steps.pending.outputs.active == 'true' && needs.review-target.outputs.group != ''"
+    # One retry, only after the download ran and failed on a verification that succeeded.
+    retry = "steps.download.outcome == 'failure' && needs.merge-group-verify.result == 'success'"
+    assert (wait.condition, again.condition) == (retry, retry)
+    assert wait.run == 'sleep 30'
+    assert (again.uses, again.settings, again.continue_on_error) == (
+        download.uses,
+        download.settings,
+        download.continue_on_error,
+    )
     assert evaluate.env['GATE_STATUS_TOKEN'] == status_token
     for step in (pending, evaluate):
         assert step.env['GH_TOKEN'] == '${{ github.token }}'
@@ -322,7 +331,7 @@ def test_the_merge_verification_job_has_no_environment_no_secret_and_only_read_p
     assert publisher.needs == ['review-target', 'merge-group-verify']
     assert publisher.condition == "${{ !cancelled() && needs.review-target.result == 'success' }}"
     evaluate = publisher.steps[-1].model_dump()['env']
-    (produce, upload), download = verify.steps[-2:], publisher.steps[-2]
+    (produce, upload), (download, _, again) = verify.steps[-2:], publisher.steps[-4:-1]
     assert upload.uses.startswith('actions/upload-artifact@')
     assert upload.settings['path'] == produce.model_dump()['env']['MERGE_VERIFICATION']
     assert upload.settings['if-no-files-found'] == 'error'
@@ -336,7 +345,10 @@ def test_the_merge_verification_job_has_no_environment_no_secret_and_only_read_p
     filename = upload.settings['path'].rsplit('/', 1)[1]
     assert evaluate['MERGE_VERIFICATION'] == f'{download.settings["path"]}/{filename}'
     assert evaluate['VERIFY_RESULT'] == '${{ needs.merge-group-verify.result }}'
-    assert evaluate['DOWNLOAD_OUTCOME'] == f'${{{{ steps.{download.id}.outcome }}}}'
+    # The outcome of whichever download ran last.
+    assert evaluate['DOWNLOAD_OUTCOME'] == (
+        f"${{{{ steps.{download.id}.outcome == 'success' && 'success' || steps.{again.id}.outcome }}}}"
+    )
 
 
 def test_the_review_gates_environment_has_one_user():
