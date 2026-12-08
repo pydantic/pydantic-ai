@@ -14,6 +14,7 @@ from termflow.tui.keys import Key
 from termflow.tui.menu import Menu, MenuResult
 
 from pydantic_ai_pax.cli.command_context import CommandContext
+from pydantic_ai_pax.config import Settings
 from pydantic_ai_pax.config.api_keys import load_keys
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.models import github_copilot, openrouter, vllm
@@ -241,6 +242,11 @@ class ModelMenu:
         """Where models, their settings, and accounts are saved."""
         return self._context.store
 
+    @property
+    def settings(self) -> Settings:
+        """The session's settings, such as the accounts `accounts.list` sets."""
+        return self._context.settings
+
     def items(self) -> list[MenuItem]:
         """One row per model, marking the current one."""
         return [
@@ -362,7 +368,7 @@ def _run_provider(menu: ModelMenu, runners: Runners, messages: list[str], *, foc
         if isinstance(value, str):
             from pydantic_ai_pax.ui.menus.accounts_menu import choose_account
 
-            name = choose_account(menu.store, value, runners)
+            name = choose_account(menu.store, value, runners, menu.settings.accounts)
             if name is None:
                 continue
             messages.append(menu.choose(name))
@@ -491,7 +497,7 @@ async def add_model(context: CommandContext, dialogs: Dialogs) -> list[str]:
         )
         if name is None:
             continue
-        accounts = await to_thread.run_sync(account_options, context.store, name)
+        accounts = await to_thread.run_sync(account_options, context.store, name, context.settings.accounts)
         if accounts:
             name = await dialogs.choose(title=f'Which {provider} account?', options=accounts)
             if name is None:
@@ -529,7 +535,7 @@ def model_settings_menu(store: SettingsStore, model: str, *, settings_as: str | 
 
 def configurable_models(context: CommandContext) -> list[str]:
     """The saved models, and the decision model, which is never a chat model and so is configured without being added."""
-    names = context.store.models()
+    names = context.models()
     decision = context.settings.decision_model
     return names if decision is None or decision in names else [*names, decision]
 

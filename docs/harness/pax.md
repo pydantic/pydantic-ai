@@ -123,7 +123,7 @@ A few keys to know:
 | <kbd>Ctrl</kbd>+<kbd>V</kbd> | Paste an image from the clipboard. |
 | <kbd>Ctrl</kbd>+<kbd>O</kbd> | Show or hide the full output of commands. Output already in the terminal's scrollback is shown on the alternate screen, which stays for the session. |
 | <kbd>@</kbd> then <kbd>Tab</kbd> | Complete a file path. |
-| <kbd>Ctrl</kbd>+<kbd>D</kbd> or `/exit` | Quit. |
+| <kbd>Ctrl</kbd>+<kbd>D</kbd> or `/exit` | Quit, and print the command that resumes the session. |
 
 Run `/input` to configure send, steer, and newline keys and choose Mac, PC, or neutral
 labels. `/input test` safely shows the keys your connection actually reports; Ctrl+G
@@ -186,7 +186,8 @@ These are on from the start:
 - `observability`: traces to [Logfire](https://pydantic.dev/logfire), when you set a token
 
 Turn on more when you need them, such as `planning` (a todo list the model keeps for the
-conversation), `github`, `linear`, `notion`, `slack`, `google_workspace`, and `logfire_mcp`.
+conversation), `github`, `linear`, `notion`, `slack`, `google_workspace`, `logfire_mcp`, and
+`web_search` (keyless web search; your queries go to [Keenable](https://keenable.ai)).
 `pax --minimal` starts with only `coder`, `ask_user`, and `persistence`, for one launch. At
 startup, Pax names each plugin it doesn't ship and the tools it adds.
 
@@ -323,6 +324,13 @@ restores the most recent session in the current directory. `/resume claude` and
 `/resume codex` continue a session you started in Claude Code or Codex, in the folder
 it ran in.
 
+When you quit, Pax prints the command that reopens the session you were in:
+
+```text
+Resume this session with:
+pax --resume SESSION-ID
+```
+
 With `/web` running, the browser can open other sessions while this one runs. `/resume`
 of one of them shows it here, even mid-turn, instead of copying it; the session you
 left keeps running in the browser.
@@ -405,7 +413,8 @@ signs in with GitHub Copilot. Neither needs an API key.
 
 `/accounts` shows every account you are signed in to, grouped by provider, with usage
 limits where the provider reports them. Press `a` to add an account, `r` to rename one,
-`[` and `]` to change the order, and `d` to sign out.
+`[` and `]` to change the order, and `d` to sign out. To share the accounts, their order,
+and fallback chains with a team or CI, set `accounts.list` and `models.chains` instead.
 
 ![/accounts listing signed-in accounts by provider](https://raw.githubusercontent.com/pydantic/pydantic-ai/main/src/pydantic_ai_pax/docs/images/accounts.png)
 
@@ -609,6 +618,24 @@ in the reference for the details.
 
 ## Legacy CLI
 
-Pydantic AI also ships [`clai`](../cli.md), the legacy CLI that came before Pax. It still
-works, and it is still what serves the [Web Chat UI](../web.md) with `clai web` and what
-`agent.to_cli_sync()` opens from your own code. New work in the terminal belongs in Pax.
+Pydantic AI also ships `clai`, pronounced "clay", the command line interface that came before Pax.
+**New work in the terminal belongs in Pax**, but `clai` still works and is still the right answer for
+two things: it serves the [Web Chat UI](../web.md) with `clai web`, and it is what
+`agent.to_cli_sync()` opens from your own code. For a single question, use `pax "..."` or `pax -p ...`,
+which runs one prompt and prints only the answer.
+
+Run it without installing anything:
+
+```bash
+uvx clai
+```
+
+It starts an interactive session, or answers a single prompt if you pass one. Its slash commands,
+streaming behaviour and flags are on the reference page below.
+
+Where Pax differs: Pax is a coding agent with a workspace, permissions, sub-agents and sessions,
+and it runs any agent you write with `pax --agent`. `clai` is a chat prompt with tools. If you are
+choosing between them for something new, choose Pax.
+
+**[The Legacy CLI page](../cli.md) is the reference**: every flag, choosing a model, loading MCP
+servers from a configuration file, running a custom agent, and reusing message history.

@@ -394,7 +394,7 @@ def create_shell(
         workspace=lambda: Path(session.workspace),
     )
     session.project_instructions = lambda: ProjectInstructions[DepsT].pending(context.project)
-    models.pool_accounts = lambda: context.settings.pool_accounts
+    models.settings = lambda: context.settings
     models.select_default = partial(_select_default, context)
 
     def effort_menu() -> SettingsMenu:
@@ -684,11 +684,11 @@ def create_shell(
     updates.capture = lambda: web_serving(loader) is not None
     updates.serving = lambda: web_serving(loader)
     # Deliberately no `--session-id` for an unsaved conversation, unlike `relaunch`: it has nothing to resume yet.
-    updates.resume = lambda: _saved_id(shell.session)
+    updates.resume = lambda: saved_id(shell.session)
     models.plugins = loader.model_providers
     models.logins = loader.logins
     context.plugin_models = loader.model_names
-    context.settings_model = lambda model: loader.settings_model(chain_settings_model(store, model))
+    context.settings_model = lambda model: loader.settings_model(chain_settings_model(context.chains(), model))
     session.global_instruction_files = lambda: active_global_file_paths(loader.loaded_plugins())
     spinners = Spinners(selected=lambda: context.settings.spinner, registered=loader.spinners)
     commands.register(
@@ -848,7 +848,7 @@ def _show_in_terminal(
         TranscriptBuffer.rebind(transcript)
 
 
-def _saved_id(session: Session[DepsT, OutputT]) -> str | None:
+def saved_id(session: Session[DepsT, OutputT]) -> str | None:
     """The conversation's ID once it is saved: only then can `--resume` open it, as `relaunch` resumes it."""
     return session.summary.id if session.summary.revision else None
 
@@ -1105,7 +1105,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         summary = self.session.summary
         return Relaunch(
             executable=executable,
-            session_id=_saved_id(self.session),
+            session_id=saved_id(self.session),
             # A conversation named with `--session-id` keeps its ID until its first prompt saves it.
             new_session_id=summary.id if not summary.revision and self.sessions.chosen else None,
             web=web,
@@ -1701,7 +1701,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             # A request left the window unresolved, as for a fallback model: the selected one's would be a guess.
             self.status.model_window = None
         elif (profiled := self._window_model()) is not None:
-            saved = saved_context_window(self.context.store, chain_settings_model(self.context.store, model))
+            saved = saved_context_window(self.context.store, chain_settings_model(self.context.chains(), model))
             self.status.model_window = saved or infer_model_profile(profiled).get('context_window')
         else:
             assert isinstance(agent_model, Model), "only the agent's own `Model` gives no model to profile"

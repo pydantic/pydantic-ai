@@ -64,7 +64,7 @@ everything it does, in detail. For an overview with screenshots, start with the
 | `/pr [confirm\|TITLE]` | Show a pull request the model drafts; `confirm`, or a `TITLE` of your own, pushes the branch and opens it with `gh` |
 | `/update [now]` | Show whether a newer Pax is out on `updates.channel`, with **Update…** to install it; `/update now` installs at once and restarts |
 | `/reload` | Reload Pax's own code without restarting |
-| `/exit` | Quit |
+| `/exit` | Quit; see [Saved sessions](#saved-sessions-and-resume) for the resume command it prints |
 | `/SKILL-NAME [ARGS]` | Send an Agent Skill as your next prompt |
 | `!COMMAND` | Run a shell command, in the sandbox in a `/sandbox` conversation; the command and output are saved for the next prompt |
 | `!!COMMAND` | Give an interactive program the whole terminal, on this machine only; only its exit status is saved |
@@ -130,6 +130,8 @@ Change these with `/set KEY VALUE`, or open `/set` to browse them. See
 | `run.permissions` | `"auto"` | What runs without asking: full runs everything; auto asks before commands that delete, push, install, or reach the network; read-only asks before every file write and command. /permissions sets it. |
 | `run.instructions` | `""` | Your own instructions, sent after Pax's built-in, AGENTS.md, and plugin instructions. /system_prompt edits them. |
 | `accounts.pool` | `false` | A model without @PROFILE runs on every signed-in account of its provider, in /accounts order, as @* does, instead of on the default account. PROVIDER@default:MODEL runs the default account alone. |
+| `accounts.list` | `[]` | JSON list of accounts, each `{"account": "PROVIDER[@PROFILE]"}` with an optional `label` and `settings`. See [Accounts and chains in settings](#accounts-and-chains-in-settings). |
+| `models.chains` | `{}` | JSON object of fallback chains, each `NAME` to its models in order, run as `chain:NAME`. See [Accounts and chains in settings](#accounts-and-chains-in-settings). |
 | `sessions.naming` | `true` | Name saved sessions in the background using a model, at extra cost. By default only sessions held with the current model are named; once saved, even as true, every session from any workspace is. |
 | `sessions.naming_model` | `null` | Naming model override; null uses the current model. |
 | `sessions.import_external` | `true` | List Claude Code and Codex sessions in the /resume browser next to saved ones. Off, /resume claude and /resume codex still import them. |
@@ -599,7 +601,7 @@ Display settings (the `display.*` keys: `thinking`, `task_models`, `theme`, `spi
 `footer_fields`, `splash`, `full_screen`, `tool_calls`, `tool_output`, `shell_lines`, `grep_lines`, `tool_arg_chars`,
 `smooth_seconds`) apply as soon as Pax finds the file. Every other key asks you
 first, as project plugins do: `model`, `request_limit`, `tool_retries`, `code_mode`,
-`speculative_code_mode`, `permissions`, `instructions`, `pool_accounts`,
+`speculative_code_mode`, `permissions`, `instructions`, `pool_accounts`, `accounts`, `chains`,
 `session_namer`, and `session_namer_model`. The exception is a `permissions` value
 no wider than your own, which applies at once: the modes run from `full` through
 `auto` to `read-only`, so a repository can ask for more confirmation without
@@ -1325,6 +1327,39 @@ for its own family, such as the reasoning defaults for a GPT model. A chain cann
 instead of falling back, so a missing login is not hidden. Older Pax builds keep
 the rest of your settings, but cannot run a profile, `@*`, `@default`, or chain
 model, and run a model without an account on the default account only.
+
+#### Accounts and chains in settings
+
+The menus save accounts and chains for you alone. To share them, as a team checking in its setup or a CI
+machine, set `accounts.list` and `models.chains`, with `/set` or in [project settings](#project-settings)
+(which wait for `/project approve`):
+
+```json
+{
+  "accounts": [
+    {"account": "openai-codex@work", "label": "Work"},
+    {"account": "openai-codex", "settings": {"max_tokens": 32000}},
+    {"account": "openai@team"}
+  ],
+  "chains": {"review": ["openai-codex@*:gpt-6-astra", "openai@team:gpt-5"]}
+}
+```
+
+- Each account is `PROVIDER` (its default account) or `PROVIDER@PROFILE`. Listed accounts come first in
+  `/accounts`, in this order, even before you sign in to them; Enter there signs in. A provider's
+  default account counts as signed in once you sign in, or for providers that take an API key, while
+  its API key environment variable (such as `OPENAI_API_KEY`) is set. `[` and `]` move only
+  the accounts the list leaves out.
+- Once a provider has listed accounts, `@*` and `accounts.pool` try those alone, in this order, even when
+  only one is signed in. Its other accounts still run when a model names them.
+- `settings` takes the `/model settings` fields, for every model run on that account, including each one
+  a chain or pool runs there. A model's own `/model settings` win over them. `base_url`, `api_key`, and
+  `custom_params` stay in `/model settings` and `/login`, which keep where requests go in your hands.
+- A chain here runs as `chain:NAME`, is listed in `/model`, and replaces a saved chain of the same name.
+  Change or delete it in the setting, not the picker. Its models name accounts as any model does, so
+  `openai-codex@work:gpt-6-astra` and `openai-codex@*:gpt-6-astra` pick one account or the pool.
+- A sub-agent picks its account the same way: a **Delegate models** entry names a model on an account, a
+  pool, or a chain from either place ([Delegate models](#delegate-models-and-review-directory)).
 
 ### Long subscription retry waits
 
@@ -2592,14 +2627,16 @@ instead: F2 focuses it before an option can authorize the call, and a call held 
 does not show waits until the terminal shows it, or the web UI answers it. Generic send, steering, queued
 text and the remembered question preference never approve a tool. A custom text answer always denies it. **Approve** runs it once, **Approve for this session** also runs the
 same tool on the same command (or the same file) without asking for the rest of the conversation, and **Deny** tells
-the model the call did not run, with the reason you type, if any. The web UI shows the mode as a chip by the
+the model the call did not run, with the reason you type, if any. The web UI's orchestrator reports a workspace
+session's approvals, of tool calls and plans, to you as waiting for your answer, and its `session_answer` returns
+a message saying only you can give them. The web UI shows the mode as a chip by the
 prompt box and changes it there too. A change applies from the next tool call, also during a turn, except
 that code mode's sandbox keeps the folder as the turn mounted it until the next prompt.
 
 The mode is the `run.permissions` setting: `/permissions MODE` saves it as the default for new sessions too,
 and Settings, General edits it. It is harness [`Permissions`](../../../docs/harness/permissions.md), which checks
 the coding tools' file writes and commands, plus the built-in `cdp_browser` plugin holding each `browser_cdp` call
-for approval outside `full` mode and while plan mode is on; other tools, such as MCP servers', run as before. File tools
+for approval outside `full` mode and while plan mode is on; other tools, such as MCP servers' and the `web_search` plugin's, run as before. File tools
 only reach files inside the session's folder, so `auto` lets them write. In `full` and `auto`, where code mode's
 sandbox mounts the folder read-write, `pathlib` there can also delete and rename files in it without asking; in
 `read-only`, the sandbox gets the folder read-only for the run. The command patterns are a convenience, not a sandbox. A session no one
@@ -2943,7 +2980,7 @@ in `/plugins configure coder`. A configured mapping replaces the `/model` list. 
 }
 ```
 
-Choose your own menu keys and models. Create any referenced chain in `/model chains` first.
+Choose your own menu keys and models. Create any referenced chain in `/model chains` or the `models.chains` setting first.
 Account selection, pooling, and fallback follow the
 same rules as `/model`; saved settings for the selected model or chain apply, followed by the
 entry's explicit settings. The parent's per-run model settings are not copied to a different model.
@@ -3261,6 +3298,32 @@ archived ones are skipped. When this directory has none, Pax says so and starts
 a new session; `--session-id` then names it. `--continue` works with `-p` and
 `--web`, and takes `--fork-session` like `--resume SESSION-ID`. Only one of
 `--continue` and the `--resume` flags can be given.
+
+When a terminal session ends, with `/exit`, Ctrl+D, a second Ctrl+C, or an error, Pax prints the
+command that resumes the session the terminal showed:
+
+```text
+Resume this session with:
+pax --resume SESSION-ID
+```
+
+The command repeats `--database`, when it is not the default, and `--agent`. It leaves out `-m`,
+`--minimal`, `-x`, and `--request-limit`; add them again if you want them. An argument made of
+anything but ASCII letters, digits, `_ . / : -` (and `\` on Windows), or starting with a single `-`,
+is wrapped in single quotes, or double quotes on Windows. No command prints when an argument holds a
+non-printable character; off Windows, an apostrophe, a backslash, `!`, or a curly single quote
+(U+2018 to U+201B), or is `--%`; on Windows, `"`, `%`, `$`, `!`, a backtick, or a curly double quote
+(U+201C to U+201E), or ends in a backslash. It prints nothing for a session in another folder when
+`--agent MODULE:ATTR` names a module only the launch folder provides. `--resume SESSION-ID` works
+only from the session's folder, so Pax names that folder when it is not the one you launched from.
+When the folder was removed, for example with its worktree, Pax says so and prints `pax --resume`,
+whose browser can continue the session where you are. The line above the command quotes the folder
+and session ID it names as it would an argument, since pasting both lines runs that line too, and
+nothing prints when one of them cannot be quoted. Nothing prints for a session no prompt was saved
+in, or when `/update` restarts Pax. `-p`, `--web`, and `acp` print no command, and a process that is
+killed, such as by closing the terminal, cannot print one.
+
+From Python, `chat(on_resumable_exit=...)` receives that session's ID and folder.
 
 Inside Pax, `/resume` opens the same browser and `/resume SESSION-ID` restores a
 session directly. Opening or restoring a session does not call the coding model
@@ -4093,6 +4156,13 @@ default, and opens its settings menu (`/plugins configure linear` reopens it). T
 key is picked from `/keys` by name (a new one is saved there as `LINEAR_API_KEY`),
 or choose browser sign-in. See [PLUGINS.md](../PLUGINS.md#linear-issues-and-projects).
 
+`/plugins enable web_search` gives the agent web search and page reading through
+[Keenable](https://keenable.ai), with no key or install. It is off by default
+because every search query and every page address the model reads is sent to
+Keenable's API. Every model gets these tools, including one with its own native
+search, since Pax turns on no provider search. See
+[PLUGINS.md](../PLUGINS.md#web_search-keyless-web-search-through-keenable).
+
 ### Plugins for one launch
 
 ```sh
@@ -4164,7 +4234,7 @@ Logfire, tools, and a key picked from `/keys`, never stored in plugin settings;
 otherwise browser sign-in, which also signs new users up and works over SSH:
 `/logfire login`). Reopen it with `/plugins configure logfire_mcp`; see
 [Logfire](../PLUGINS.md#logfire-query-your-telemetry).
-Hosted integrations such as `github`, `slack`, `linear`, and `logfire_mcp` load on
+Hosted integrations such as `github`, `slack`, `linear`, `logfire_mcp`, and `web_search` load on
 demand: the model sees one catalog line for each enabled one and loads its tools
 with `load_capability` when a task needs them; see
 [the built-in plugins](../PLUGINS.md#the-built-in-plugins).
@@ -4350,7 +4420,7 @@ is only queried with this choice; a missing email leaves the tag out), and
 `false` turns the tag off. Choose **User tag** in
 `/plugins configure observability`, or set `user_tag` in the plugin settings.
 Everything Pax records itself (session roots, UI records, and plugin load
-failures) uses the `pax` instrumentation scope.
+failures) uses the `pax` instrumentation scope (`clai2` before this release).
 
 Prompts, responses, tool arguments/results, and binary content such as image
 attachments are left out by default, so a Logfire token, even one set up for
@@ -4399,7 +4469,7 @@ variables), which the plugin's Logfire instance then reads
 with instead of `LOGFIRE_API_KEY`. Nothing reads them unless a capability asks the
 instance for one, so the key is only used then. A missing key is reported, and
 the SDK falls back to `LOGFIRE_API_KEY` as if none were chosen. Pax's own agent
-is named `pax`, so its runs are `invoke_agent clai2` spans and Logfire Agent
+is named `pax` (`clai2` before this release), so its runs are `invoke_agent pax` spans and Logfire Agent
 Control can address it by that name. `ui_events` (default `true`; set `false` to opt out) adds spans and logs in the
 `pax` scope for UI interactions: menus, slash commands, `/set`, plugin actions,
 `/keys`, prompt submissions, steering, interrupts, completions, and session start,
