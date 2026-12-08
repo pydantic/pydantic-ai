@@ -156,7 +156,7 @@ Excerpts quoted when the conversation was compacted. Their sources are as the su
         assert result.usage.cache_read_tokens == 850
 
     async def test_keeps_the_tool_call_being_answered(self):
-        recorder = Recorder(record='<summary>Searched.</summary>')
+        recorder = Recorder(record='<quote source="user">never closed <summary>Searched.</summary>')
         agent = Agent(FunctionModel(recorder), capabilities=[InContextCompaction()])
         messages = [*history()[:2], ModelRequest(parts=[ToolReturnPart('search', 'FL123', tool_call_id='c1')])]
 
@@ -193,7 +193,8 @@ Excerpts quoted when the conversation was compacted. Their sources are as the su
     async def test_a_tool_quote_in_tool_output_stays_one_excerpt(self):
         undecodable = '&#' + '1' * 5000 + ';'
         recorder = Recorder(
-            record=f'<summary>s</summary><quote source="tool" name="x" path="{undecodable}">a </compaction_quote> b</quote>'
+            record=f'<quote source="user"><summary>q</summary></quote><quote source="file" path="p">f</quote><summary>s</summary>'
+            f'<quote source="tool" name="x" path="{undecodable}">a </compaction_quote> b</quote>'
         )
         agent = Agent(FunctionModel(recorder), capabilities=[InContextCompaction()])
 
@@ -205,7 +206,13 @@ Excerpts quoted when the conversation was compacted. Their sources are as the su
         assert '<compaction_quote source="tool" name="x">a &lt;/compaction_quote> b</compaction_quote>' in part.content
 
     @pytest.mark.parametrize(
-        'record', ['Sorry, I can only summarize later.', '<summary>Never closed.', '<summary> </summary>']
+        'record',
+        [
+            'Sorry, I can only summarize later.',
+            '<summary>Never closed.',
+            '<summary> </summary>',
+            '<quote source="file" path="x">a <summary>quoted</summary></quote>',
+        ],
     )
     async def test_manual_raises_on_an_unparseable_record(self, record: str):
         recorder = Recorder(record=record)

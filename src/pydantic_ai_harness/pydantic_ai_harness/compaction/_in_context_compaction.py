@@ -103,7 +103,7 @@ def _parse_record(
     the well-formed quotes: the first `max_quotes` are kept, each cut to `max_quote_chars` with a `[...]` marker.
     Framing tags in the summary are neutralized, as in the quotes.
     """
-    start = text.find('<summary>')
+    start = _top_level_summary(text)
     end = text.find('</summary>', start)
     if start < 0 or end < 0 or not (summary := text[start + len('<summary>') : end].strip()):
         return None
@@ -111,6 +111,17 @@ def _parse_record(
     quotes = (quote for attributes, body in _quote_elements(outside) if (quote := _quote(attributes, body, tool_names)))
     capped = tuple(_capped(quote, max_quote_chars) for quote in islice(quotes, max_quotes))
     return _Record(neutralize_tags(summary), capped)
+
+
+def _top_level_summary(text: str) -> int:
+    """Where the first `<summary>` outside every `<quote>...</quote>` in *text* starts, or -1."""
+    position = 0
+    while (start := text.find('<summary>', position)) >= 0:
+        opened = text.rfind('<quote', position, start)
+        if opened < 0 or (closed := text.find('</quote>', opened)) < 0 or closed < start:
+            return start
+        position = closed + len('</quote>')
+    return -1
 
 
 def _quote_elements(text: str) -> Iterator[tuple[str, str]]:
@@ -267,7 +278,8 @@ class InContextCompaction(AbstractCapability[AgentDepsT]):
                 with suppress(LookupError):
                     response.usage.cost = response.cost().total_price
             ctx.usage.incr(response.usage)
-            if ctx.usage_limits is not None:  # pragma: no branch (an agent run always has limits)
+            # An agent run always has usage limits.
+            if ctx.usage_limits is not None:  # pragma: no branch
                 ctx.usage_limits.check_tokens(ctx.usage)
                 ctx.usage_limits.check_cost(ctx.usage, warn_if_cost_unavailable=False)
             error = UnexpectedModelBehavior(f'{model.model_name!r} returned no compaction record with a `<summary>`.')
