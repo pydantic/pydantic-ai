@@ -673,18 +673,22 @@ def _drop_tool_removals(messages: Sequence[ModelMessage]) -> list[ModelMessage]:
     return result
 
 
-def _drop_revoked_capability_loads(messages: Sequence[ModelMessage], revoked: set[str]) -> list[ModelMessage]:
+def _drop_revoked_capability_loads(
+    messages: Sequence[ModelMessage], revoked: set[str], trusted_history: Sequence[ModelMessage] = ()
+) -> list[ModelMessage]:
     """Drop the loads of the `revoked` capabilities from client-supplied messages: `CapabilityLoadDeltaPart`s and `load_capability` exchanges.
 
     A capability the application unloaded for good can't be loaded again by the model, so a client-supplied record
-    of a load, which would end the unload, mustn't either. A part left with no loads and no unloads is dropped, and
-    so is a message left with no parts.
+    of a load, which would end the unload, mustn't either. The exchanges dropped are those of the calls that name a
+    revoked capability, whether the client supplied the call or `trusted_history` holds it, so a client can't answer a
+    trusted load call with a return of its own. A part left with no loads and no unloads is dropped, and so is a
+    message left with no parts.
     """
     if not revoked:
         return list(messages)
     dropped_calls = {
         part.tool_call_id
-        for message in messages
+        for message in (*trusted_history, *messages)
         for part in message.parts
         if isinstance(part, LoadCapabilityCallPart) and part.capability_id in revoked
     }
@@ -1514,8 +1518,6 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
                 # included. Its loads stay, except those of a capability the application unloaded for good: a
                 # client can already load a capability it was offered.
                 frontend_messages = _drop_capability_unloads(frontend_messages)
-                # A tool removal is the server's record of an unload, so a client-supplied one is forged.
-                frontend_messages = _drop_tool_removals(frontend_messages)
                 # And a client-supplied load must not end an unload the application made for good, which the model
                 # can't undo either.
                 frontend_messages = _drop_revoked_capability_loads(
@@ -1525,7 +1527,11 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
                         for id_, reloadable in code_unloaded_capability_ids(message_history).items()
                         if not reloadable
                     },
+                    message_history,
                 )
+            # A tool removal is the server's record of an unload, so a client-supplied one is forged, with or without
+            # trusted history, as it renders to the model as a system-role notice.
+            frontend_messages = _drop_tool_removals(frontend_messages)
         # `sanitize_messages` must be the last step that drops or merges client messages. Its final step
         # strips unresolved tool calls from the end of the history, and a run without a new prompt
         # executes the tool calls of whatever response ends up last. Dropping or merging a message after

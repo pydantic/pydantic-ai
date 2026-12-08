@@ -7052,7 +7052,14 @@ def _with_hook_changes(resolved: dict[str, Any], final: dict[str, Any], new_reso
 
 
 def _with_entry_changes(was: dict[str, Any], entries: dict[str, Any], now: dict[str, Any]) -> dict[str, Any]:
-    """`now` with the entries a hook set or removed in `was`, which it left as `entries`, applied on top."""
+    """`now` with the entries a hook set in `was`, which it left as `entries`, applied on top.
+
+    A hook that dropped an entry of `was` replaced the map rather than edited it, as one that switches providers and
+    sends only an allowlist of headers does. Its map stands as it is, so an entry of `now` that `was` masked, a
+    credential of the agent's own settings included, isn't added back to what the hook chose to send.
+    """
+    if any(key not in entries for key in was):
+        return dict(entries)
     return {
         **{k: v for k, v in now.items() if k in entries or k not in was},
         **{k: v for k, v in entries.items() if k not in was or was[k] != v},

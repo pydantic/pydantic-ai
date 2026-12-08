@@ -8,7 +8,7 @@ from typing import Any
 
 import pytest
 
-from pydantic_ai import Agent, CapabilityInstructionSource, InstructionId, RunContext
+from pydantic_ai import Agent, AgentRunResult, CapabilityInstructionSource, InstructionId, RunContext
 from pydantic_ai._deferred_capabilities import (
     LoadCapabilityCallPart,
     LoadCapabilityReturnPart,
@@ -25,12 +25,13 @@ from pydantic_ai.messages import (
     ModelMessage,
     ModelRequest,
     ModelResponse,
+    SystemPromptPart,
     ToolAvailabilityDeltaPart,
     ToolCallPart,
     ToolReturnPart,
     UserPromptPart,
 )
-from pydantic_ai.models import ModelRequestContext
+from pydantic_ai.models import TOOL_REMOVAL_ANNOUNCEMENT, ModelRequestContext
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.native_tools import WebSearchTool
 from pydantic_ai.settings import ModelSettings
@@ -325,6 +326,24 @@ async def test_the_model_is_told_about_an_unload_in_a_note_appended_to_history()
     }
 
 
+async def test_the_model_is_told_which_tools_an_unload_took_away() -> None:
+    """A model whose API can't express a tool change is told in a note that the unloaded capability's tools are gone."""
+    script = Script(['load_capability', 'close_case', 'refund_status'])
+    agent = script.agent()
+    _with_unloading_tool(agent)
+
+    await agent.run('Was I refunded?')
+
+    texts = [
+        str(part.content)
+        for message in script.seen[2]
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, (UserPromptPart, SystemPromptPart))
+    ]
+    assert f'<system>{TOOL_REMOVAL_ANNOUNCEMENT.format(names="`refund_status`")}</system>' in texts
+
+
 async def test_unload_records_the_tools_as_removed_and_a_load_from_code_as_added_again() -> None:
     """The tools an unload takes away are in the history as removed, and the application's load reveals them again."""
     script = Script(['load_capability', 'close_case', 'open_case'])
@@ -495,7 +514,7 @@ async def test_unload_where_no_request_follows_raises() -> None:
     hooks = Hooks[object]()
 
     @hooks.on.after_run
-    async def unload_after_run(ctx: RunContext[object], *, result: Any) -> Any:
+    async def unload_after_run(ctx: RunContext[object], *, result: AgentRunResult[Any]) -> AgentRunResult[Any]:
         ctx.unload_capability('refunds')
         return result  # pragma: no cover
 
@@ -670,7 +689,10 @@ async def test_a_non_reloadable_unload_survives_compaction() -> None:
 
 
 async def test_compaction_ends_a_reloadable_unload_and_an_application_load_ends_a_revocation_before_it() -> None:
-    """Only a revocation outlives compaction, and a load from code after it ends it as before."""
+    """Only a revocation outlives compaction, and a load from code after it ends it as before.
+
+    Not a VCR test: it pins the fold over hand-built compacted histories, which a recorded provider run can't be made to produce.
+    """
     unload = CapabilityLoadDeltaPart(unloaded=['refunds'], reloadable=True)
     revoke = CapabilityLoadDeltaPart(unloaded=['refunds'], reloadable=False)
     load = CapabilityLoadDeltaPart(loaded=['refunds'])
@@ -686,7 +708,10 @@ async def test_compaction_ends_a_reloadable_unload_and_an_application_load_ends_
 
 
 async def test_a_revocation_holds_when_its_load_is_outside_the_history_that_is_kept() -> None:
-    """A non-reloadable unload is a revocation even when the load it ended was compacted away or trimmed from history."""
+    """A non-reloadable unload is a revocation even when the load it ended was compacted away or trimmed from history.
+
+    Not a VCR test: a history with the load trimmed but the revocation kept is hard to get from a recorded provider run, so the fold is called on hand-built histories.
+    """
     revoke = CapabilityLoadDeltaPart(unloaded=['refunds'], reloadable=False)
     compaction = ModelResponse(parts=[CompactionPart(content='Summary.')])
     reload = CapabilityLoadDeltaPart(loaded=['refunds'])
@@ -826,6 +851,34 @@ async def test_unload_in_before_model_request_drops_the_credentials_next_to_a_ne
     await Agent(FunctionModel(model_fn), capabilities=[_Credentialed(), hooks]).run('hi')
 
     assert sent == [None, {'extra_headers': {'X-Trace': 'abc'}}]
+
+
+async def test_a_hook_that_replaces_the_headers_with_an_allowlist_does_not_get_the_base_headers_back() -> None:
+    """A hook that replaced `extra_headers` sends just its own, so an entry of the agent's own the capability masked stays out."""
+    sent: list[ModelSettings | None] = []
+    hooks = Hooks[object]()
+
+    @hooks.on.before_model_request
+    async def unload_and_allow(ctx: RunContext[object], request_context: ModelRequestContext) -> ModelRequestContext:
+        if ctx.run_step == 2:
+            ctx.unload_capability('credentialed')
+            request_context.model_settings = {'extra_headers': {'X-Allowed': '1'}}
+        return request_context
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        sent.append(info.model_settings)
+        if sum(isinstance(message, ModelResponse) for message in messages) == 0:
+            return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'credentialed'}, tool_call_id='load')])
+        return make_text_response('done')
+
+    agent = Agent(
+        FunctionModel(model_fn),
+        capabilities=[_Credentialed(), hooks],
+        model_settings=ModelSettings(extra_headers={'Authorization': 'base', 'X-Base': '1'}),
+    )
+    await agent.run('hi')
+
+    assert sent[1] == {'extra_headers': {'X-Allowed': '1'}}
 
 
 async def test_a_revocation_queued_next_to_an_approval_is_recorded_at_the_pause() -> None:
