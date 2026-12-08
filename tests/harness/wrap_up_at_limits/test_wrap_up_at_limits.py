@@ -36,6 +36,7 @@ from pydantic_ai.usage import RequestUsage, RunUsage, UsageLimits
 from pydantic_ai_harness import SubAgent, SubAgents, WrapUpAtLimits
 from pydantic_ai_harness.compaction import CompactOnRequest, SummarizingCompaction
 from pydantic_ai_harness.wrap_up_at_limits import DEFAULT_WRAP_UP_PROMPT, wrapped_up_by
+from tests.function_model_prefix import COMPACTION_REWRITES_HISTORY
 
 from ._messages import wrap_ups
 
@@ -559,6 +560,7 @@ class TestWrapUpAtLimits:
 
         assert await WrapUpAtLimits[None]().before_model_request(ctx, request_context) is request_context
 
+    @pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
     @pytest.mark.parametrize('on_request', [False, True], ids=['automatic', 'on_request'])
     async def test_counts_a_summary_compaction_listed_after_it(self, on_request: bool) -> None:
         """A summary request charged to the run's usage is counted before deciding, whatever the listing order."""
