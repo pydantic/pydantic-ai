@@ -69,7 +69,6 @@ from .. import (
     _download_item,  # pyright: ignore[reportPrivateUsage]
     _google_common,
     _sendable_request_parts,  # pyright: ignore[reportPrivateUsage]
-    _unconverted_speech_part_error,  # pyright: ignore[reportPrivateUsage]
     _unprepared_part_error,  # pyright: ignore[reportPrivateUsage]
     _UnpreparedPart,  # pyright: ignore[reportPrivateUsage]
     check_allow_model_requests,
@@ -865,7 +864,7 @@ class GoogleInteractionsModel(Model[Client]):
             case NativeToolCallPart() | NativeToolReturnPart():
                 steps.extend(self._map_native_part(message, part))
             case SpeechPart():
-                raise _unconverted_speech_part_error()
+                raise _unprepared_part_error(part)
             case _:
                 assert_never(part)
         return steps
