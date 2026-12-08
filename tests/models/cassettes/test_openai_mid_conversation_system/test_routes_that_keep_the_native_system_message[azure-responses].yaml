@@ -7,11 +7,11 @@ interactions:
       accept:
       - application/json
       accept-encoding:
-      - gzip, deflate, br, zstd
+      - gzip, deflate, br
       connection:
       - keep-alive
       content-length:
-      - "714"
+      - "713"
       content-type:
       - application/json
       host:
@@ -19,7 +19,7 @@ interactions:
     body:
       type: json
       content:
-        model: gpt-6.1-sol
+        model: gpt-6-luna
         stream: false
         include:
         - reasoning.encrypted_content
@@ -56,21 +56,21 @@ interactions:
       alt-svc:
       - h3=":443"; ma=2592000
       apim-request-id:
-      - e72be4fa-8556-43ee-b88e-efba3b9c1a26
+      - 2204eacd-a919-419b-842f-a021198a7222
       azureai-fe-is-streaming:
       - "False"
       azureai-fe-offer-type:
       - paygo
       content-length:
-      - "2998"
+      - "4820"
       content-type:
       - application/json
       logfire-ai-gateway-cost:
-      - 0.000272USD
+      - 0.0000261USD
       pydantic-ai-gateway-active-provider:
       - azure
       pydantic-ai-gateway-price-estimate:
-      - 0.0003USD
+      - 0.0000USD
       skip-error-remapping:
       - "true"
       strict-transport-security:
@@ -80,13 +80,13 @@ interactions:
     body:
       type: json
       content:
-        id: resp_054206fc473c8f9b006b05fa14c2ec819090ee9b56df398d0c
+        id: resp_0ac4134a42c5af28016b184bee2c8c87d18bc02159c94c4b4f
         object: response
-        created_at: 1795553812
+        created_at: 1796754414
         status: completed
         access_programs: null
         background: false
-        completed_at: 1795553814
+        completed_at: 1796754415
         content_filters:
         - blocked: false
           source_type: prompt
@@ -135,7 +135,7 @@ interactions:
               severity: safe
           content_filter_offsets:
             start_offset: 0
-            end_offset: 6
+            end_offset: 96
             check_offset: 0
         error: null
         frequency_penalty: 0
@@ -143,10 +143,16 @@ interactions:
         instructions: You are a test agent.
         max_output_tokens: null
         max_tool_calls: null
-        model: gpt-6.1-sol
+        model: gpt-6-luna
         moderation: null
         output:
-        - id: msg_054206fc473c8f9b006b05fa15c05c8190a4c7c999d10855f2
+        - id: rs_0ac4134a42c5af28016b184beea94c87d1ad42daa35ddb4d29
+          type: reasoning
+          content: []
+          encrypted_content: >-
+            gAAAAABrGEvv-b_B5_i7M7ivPhoJY5lKgaY3ZYHUNrD30itIe8e2lV9hF1-C1IGaGOqrmFWnhNRSp9OsSaQYByMVss-FAlHCFFQQGpkhs0o3PoFqzrWMyslA-m7ohD_26HhedKrRLYFy0UQEZiVCRfVr9y6uqJeXqBCocjBQURCnCSSNjk5XuWa0IXroUDzRUIfN4Q0Z8fIJBp2J6xIR_aF1olaVPSaGy0LpdX4G5hD0VkYZNBnh3X6N5dPB85t_eUpMlHArhLducUlzGHB_-Ac207qjnNqICcNvchrGzw8JP3FCX05l9U6nerZ8vgNpDhIvSTaV31jsH-JHR9lFVDNSxzRWAkqADQW2wC40n9QJ-TBduCUFm5s_4sZV4883-FTMv3UAF_DqxAgXQ0N7IizU94eb_SDuCTIqvZXfk-d3hOJEMyyj68zXjwfevPD20Snye1L8lR7bSCyfy58OlT_9rWQQNr3YQecCQXvD7TSgNX-NxURer_idr8XSBgieW9mVsyFtgJQruhIUq6nSnqwIkK9Vp2WI2CWJ9BfA3ngzYEeb1yzIUL6_vOaNvKRbmcbGvFQSpWmCfolqDUU-dcK1ApWcCS8b0k9rnF7dYaUlEfMCeUk3ZlpOv_W1zPTgVSO5JVVxp0jpPyQgptUrKORLuzVyGL7_b1LWBqjJFZzpGhCrxJGA8XADjJqkn3a5BRp10I288rkQIcpewRcu5pxX9Bd0OJoRLohoZxZa41Tpzsh7JlRV7Phg-XsEtAe3hM5Z9GIWQ2vCryEa1qoJY76EjiuPJtf1TOOECPlUwMQ1PWEauVl8IG9HNmu9vmCgJxBV8AyNE8hIdnwa0qz1kmKycRv9biuyidVWIiRIIlKnwKisgNzok-Pcb4qp_jRBxEJsQS0WwcRT-yKxnruRXkrJ0rz7gPYPKCArwrwDhISU5M_VfCsfeOKCpKBQxBKyIYYQAFXeUv8_ufrxq8PEuuwgao7oFKHAY_O9G5hUi6LZPUtpYWSVjgg6UJdfr0zaayc30l-uXNoTIhxnIVYPfk9-9EuA1gYV2v7PLMgF-oY2PWGS06S5MHfd_AjhSJiAb9q_ptdJYBL-9UF1ukRK87lqUudXlaPI97eWI88h21DYq8a-9xUAHEwtlRg5zQ2EQ98cD9jz1PXFxkrsqz3cwEgFdlq7rV6yuHcos2thRhHqbvuvNJv0W-tvivUXJtJZ6V8q8GXXQ6pdODwb92EpG4yEpmgCavAaSqNBfcSssm7rS4d2-vKdghVOV9ehJxrainmJuARJP7fL-xQrzcsUWLEtpI6IbaqCdjLenhIm_ODzm4JNWJcfSxL8uRVzn3CvBQZZnx_m-1jOvagLkyoZJODCqOlAFLj8NnY7WqD_AEROMR-4tzWs2b5qy0TxN_za2d2-4WNcr2tdo0ftZwVA6yaXaaeLnB6f1gICe5sakgqGsovUGQXvRdz1rdFFte7S1a-80WdVTBXUd_eKb5tI2FdVAmImr6NQip5wNKWENROnxIlnL0XbIy2wrVUbsLVQ5S0qYwvfpnLK8XR_f9tlD7qDUcoMBTz0dvN_JrguCmAmjL8LFFu4NtmbVlMpodiBTM0duKGlHjlqagb3qOGcNJvhmSwr7wU4jJWBoBTbbZT5OfHHoR8kvcFf2oFG4IxszCwbbAe8OFwr
+          summary: []
+        - id: msg_0ac4134a42c5af28016b184beeebf087d19173aee8202c86ef
           type: message
           status: completed
           content:
@@ -168,7 +174,7 @@ interactions:
           summary: null
         safety_identifier: scrubbed
         service_tier: default
-        store: true
+        store: false
         temperature: 1
         text:
           format:
@@ -208,14 +214,14 @@ interactions:
           input_tokens_details:
             cache_write_tokens: 0
             cached_tokens: 0
-          output_tokens: 6
+          output_tokens: 31
           output_tokens_details:
-            reasoning_tokens: 0
-          total_tokens: 112
+            reasoning_tokens: 23
+          total_tokens: 137
           logfire_ai_gateway:
-            cost: "0.000272"
+            cost: "0.0000261"
           pydantic_ai_gateway:
-            cost_estimate: "0.000272"
+            cost_estimate: "0.0000261"
         user: null
         metadata: {}
-  recorded_at: 2026-11-24T20:56:54.136446+00:00
+  recorded_at: 2026-12-08T18:26:55.232200+00:00

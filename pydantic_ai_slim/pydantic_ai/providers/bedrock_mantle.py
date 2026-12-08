@@ -83,10 +83,12 @@ def bedrock_mantle_model_profile(model_name: str) -> ModelProfile:
         if interface == 'openai-responses' and is_openai_computer_use_model(base_model_name)
         else frozenset(),
     )
-    if interface == 'openai-responses' and not base_model_name.startswith('gpt-6.1-sol'):
+    openai_profile = openai_model_profile(base_model_name)
+    if interface == 'openai-responses' and openai_profile.get('supports_inline_system_prompts') is not False:
         # GPT-5.x on `/openai/v1` accepts a `system` message after a tool result, keeps it in place (the prompt-cache
         # hit reaches past it) and follows it, on Responses and Chat Completions (checked live with `gpt-5.6-luna`,
         # 2026-11-24). GPT-OSS on `/v1/responses` stays off: `gpt-oss-120b` answers as if the message weren't there.
+        # A model whose own profile turns the role off for `<system>` blocks, such as GPT-6.1 Sol, keeps that.
         mantle_profile['supports_inline_system_prompts'] = True
     if interface == 'responses':
         # Mantle's `/v1/responses` endpoint rejects `tool_choice='required'` for GPT-OSS ("Supported options:
@@ -97,7 +99,7 @@ def bedrock_mantle_model_profile(model_name: str) -> ModelProfile:
         # input item, dropping the other when there are two (verified live), so the system prompts, the framing
         # announcement and the instructions go out as that one item. See #14451.
         mantle_profile['honors_only_first_system_message'] = True
-    return merge_profile(openai_model_profile(base_model_name), mantle_profile)
+    return merge_profile(openai_profile, mantle_profile)
 
 
 def _mantle_origin(base_url: str) -> str:
