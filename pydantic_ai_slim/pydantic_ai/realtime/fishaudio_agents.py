@@ -156,6 +156,7 @@ _SESSION_END_REST_TIMEOUT = 5.0
 """Bound in seconds on best-effort `POST /v1/agent/sessions/{id}/end` teardown so slow networks cannot stall cancel."""
 
 _CLEAN_END_REASONS = frozenset({'user_hangup', 'agent_hangup', 'escalated'})
+_LIVEKIT_RUNTIME_ERRORS = (rtc.StreamError, RuntimeError, OSError)
 """`session.ended` reasons representing a clean end of conversation rather than an error or timeout."""
 
 
@@ -682,12 +683,12 @@ class _LiveKitRoomTransport:
                     self._enqueue(_AudioChunkEvent(data=pcm))
         except asyncio.CancelledError:
             raise
-        except (rtc.StreamError, RuntimeError, OSError) as e:
+        except _LIVEKIT_RUNTIME_ERRORS as e:
             self._enqueue(_DisconnectEvent(reason=f'audio stream error: {e}'))
         finally:
             self._active_track_keys.discard(track_key)
             self._audio_streams.discard(stream)
-            with contextlib.suppress(Exception):
+            with contextlib.suppress(*_LIVEKIT_RUNTIME_ERRORS):
                 await stream.aclose()
 
     def _on_transcription_stream(self, reader: rtc.TextStreamReader, participant_identity: str) -> None:
@@ -821,7 +822,7 @@ class _LiveKitRoomTransport:
         )
         try:
             await source.capture_frame(frame)
-        except Exception as e:
+        except _LIVEKIT_RUNTIME_ERRORS as e:
             raise _LiveKitTransportError(f'Failed to capture audio frame: {e}') from e
 
     async def next_event(self) -> _TransportEvent:
@@ -838,21 +839,21 @@ class _LiveKitRoomTransport:
         self._reconnecting = False
         self._active_track_keys.clear()
         self._events_send.close()
-        with contextlib.suppress(Exception):
+        with contextlib.suppress(ValueError, *_LIVEKIT_RUNTIME_ERRORS):
             self._room.unregister_text_stream_handler(_TRANSCRIPTION_TOPIC)
         with anyio.CancelScope(shield=True):
             for stream in list(self._audio_streams):
-                with contextlib.suppress(Exception):
+                with contextlib.suppress(*_LIVEKIT_RUNTIME_ERRORS):
                     await stream.aclose()
             self._audio_streams.clear()
             if self._tasks:
                 await _utils.cancel_and_drain(*list(self._tasks))
                 self._tasks.clear()
             if self._audio_source is not None:
-                with contextlib.suppress(Exception):
+                with contextlib.suppress(*_LIVEKIT_RUNTIME_ERRORS):
                     await self._audio_source.aclose()
                 self._audio_source = None
-            with contextlib.suppress(Exception):
+            with contextlib.suppress(*_LIVEKIT_RUNTIME_ERRORS):
                 await self._room.disconnect()
             self._events_receive.close()
 
@@ -1621,7 +1622,7 @@ class FishAudioAgentsRealtimeConnection(RealtimeConnection):
         self,
         transport: _LiveKitTransport,
         *,
-        session_id: str | None = None,
+        session_id: str,
         text_output: bool = False,
     ) -> None:
         self._transport = transport
@@ -1650,7 +1651,7 @@ class FishAudioAgentsRealtimeConnection(RealtimeConnection):
         return None
 
     @property
-    def session_id(self) -> str | None:
+    def session_id(self) -> str:
         """The server-assigned Fish Audio session id, for post-hoc lookup via `GET /v1/agent/sessions/{session_id}`."""
         return self._session_id
 
@@ -2014,7 +2015,6 @@ class FishAudioAgentsRealtimeConnection(RealtimeConnection):
             self._interrupted_segments.update(self._active_agent_segments)
             self._active_agent_segments.clear()
             self._suppress_interrupted_audio = True
-            self._calls_open = False
             ended.append(RealtimeResponseInterruptedEvent())
             ended.extend(self._finalize_response(interrupted=True))
         transcript = InputTranscript(
@@ -2143,8 +2143,6 @@ class FishAudioAgentsRealtimeConnection(RealtimeConnection):
         """Close the active spoken turn, ending it with `SessionUsage` if it also made client tool calls."""
         if self._calls_open and not interrupted:
             return self._end_calls()
-        self._calls_open = False
-        self._calls_batch_deadline = None
         return self._finalize_response(interrupted=interrupted, provider_details=provider_details)
 
     def _end_calls(self) -> list[RealtimeCodecEvent]:
@@ -2154,11 +2152,13 @@ class FishAudioAgentsRealtimeConnection(RealtimeConnection):
         self._turn_interrupted = False
         self._transcript_tail_deadline = None
         self._native_part_index = 0
-        return [SessionUsage(usage=RequestUsage(), response_scoped=True)]
+        return [SessionUsage(usage=RequestUsage(unmeasured_requests=1), response_scoped=True)]
 
     def _finalize_response(
         self, *, interrupted: bool, provider_details: dict[str, Any] | None = None
     ) -> list[RealtimeCodecEvent]:
+        had_calls = self._calls_open
+        self._calls_open = False
         self._turn_interrupted = False
         self._calls_batch_deadline = None
         self._transcript_tail_deadline = None
@@ -2166,10 +2166,13 @@ class FishAudioAgentsRealtimeConnection(RealtimeConnection):
             return []
         self._response_open = False
         self._native_part_index = 0
-        details = dict(provider_details or {})
-        if self._session_id is not None:
-            details.setdefault('session_id', self._session_id)
-        return [ResponseDone(interrupted=interrupted, provider_details=details or None)]
+        done = ResponseDone(interrupted=interrupted, provider_details=provider_details)
+        if had_calls:
+            # `InferredLifecycle._calls_usage` treats a response-scoped `SessionUsage` while
+            # `_calls_awaiting_usage` is set as a normal tool-call completion; close the
+            # interrupted turn with `ResponseDone` first and record the unmeasured request after.
+            return [done, SessionUsage(usage=RequestUsage(unmeasured_requests=1), response_scoped=False)]
+        return [SessionUsage(usage=RequestUsage(unmeasured_requests=1), response_scoped=True), done]
 
     def _reset_turn_state(self) -> None:
         self._response_open = False
@@ -2187,8 +2190,6 @@ class FishAudioAgentsRealtimeConnection(RealtimeConnection):
         return self._name_session(self._lifecycle.frame_for(events))
 
     def _name_session(self, frame: RealtimeFrame) -> RealtimeFrame:
-        if self._session_id is None:
-            return frame
         return [
             replace(event, provider_details={'session_id': self._session_id, **(event.provider_details or {})})
             if isinstance(event, ResponseEnded)

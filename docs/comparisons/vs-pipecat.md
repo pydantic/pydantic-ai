@@ -23,12 +23,12 @@ Pydantic AI is one part of a stack: the [Harness SDK](https://pydantic.dev/docs/
 
 ## Realtime, side by side
 
-Our realtime support means speech-to-speech models: one persistent connection, audio in and audio out, on the six providers below. Pipecat also runs a cascaded pipeline you compose from services, its primary path; we don't build one in, though [ElevenLabs Agents](../realtime/elevenlabs.md#elevenlabs-agents), [Fish Audio](../realtime/fishaudio.md), and [Azure AI Voice Live](../realtime/azure.md#azure-ai-voice-live)'s cascade models run hosted ones. If you are choosing a voice stack, these are the rows that decide it:
+Our realtime support means speech-to-speech models: one persistent connection, audio in and audio out, on the six providers below. Pipecat also runs a cascaded pipeline you compose from services, its primary path; we don't build one in, though [ElevenLabs Agents](../realtime/elevenlabs.md#elevenlabs-agents), [Fish Audio](../realtime/fishaudio.md) (cascaded or Live 3), and [Azure AI Voice Live](../realtime/azure.md#azure-ai-voice-live)'s cascade models run hosted ones. If you are choosing a voice stack, these are the rows that decide it:
 
 | | Pipecat | Pydantic AI |
 |---|---|---|
 | Speech-to-speech providers | Services for several providers | [Six](../realtime/overview.md#provider-support) behind one API: OpenAI, Azure OpenAI, Gemini Live, xAI, ElevenLabs, Fish Audio |
-| Cascaded STT + LLM + TTS | Yes, the primary path; dozens of STT, LLM and TTS services | Hosted only, via [ElevenLabs Agents](../realtime/elevenlabs.md#elevenlabs-agents), [Fish Audio](../realtime/fishaudio.md), or [Azure AI Voice Live](../realtime/azure.md#azure-ai-voice-live); otherwise [compose it yourself](../realtime/overview.md#other-ways-to-build-voice) around a text agent |
+| Cascaded STT + LLM + TTS | Yes, the primary path; dozens of STT, LLM and TTS services | Hosted only, via [ElevenLabs Agents](../realtime/elevenlabs.md#elevenlabs-agents), [Fish Audio](../realtime/fishaudio.md) (also supports Live 3), or [Azure AI Voice Live](../realtime/azure.md#azure-ai-voice-live); otherwise [compose it yourself](../realtime/overview.md#other-ways-to-build-voice) around a text agent |
 | Audio transport | First-party WebRTC and WebSocket transports, Daily and LiveKit among them | Yours: [browser WebRTC sideband or WebSocket relay](../realtime/deployment.md) |
 | Telephony | PSTN and SIP in and out, DTMF, transfers | [Bridge Twilio Media Streams](../realtime/deployment.md#twilio-media-streams) to a session |
 | Turn detection | Silero VAD, own Smart Turn model, interruptions | [Provider turn detection, barge-in, push-to-talk](../realtime/turns.md) |

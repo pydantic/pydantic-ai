@@ -1,14 +1,15 @@
-"""Offline unit and mock-room integration tests for `FishAudioAgentsRealtimeModel`.
+"""Offline unit, mock-room, and recorded live-trace replay tests for `FishAudioAgentsRealtimeModel`.
 
-Real Fish Audio REST preflight, tool sync, publish, and session-creation interactions are recorded
-with `cassetter` in `test_fishaudio_agents_http.py`. This module covers the remaining REST edge cases,
-LiveKit room transport, and wire codec deterministically offline: REST calls run against an in-process
-`httpx2.MockTransport` (`FakeFishRest`), and LiveKit room traffic runs against an injectable
-`_LiveKitTransport` double (`FakeLiveKitTransport`) plus a patched SDK fake room (`_FakeRoom`) that
-exercises `_LiveKitRoomTransport` without sockets. Direct assertions on internal helpers
-(`_schemas_match`, `_recorded_model_settings`, `_map_rest_errors`) isolate edge cases (nested
-`const: null` / `anyOf` normalization, dataclass span scrubbing, header-error redaction) that are
-awkward to trigger unambiguously through the public session API alone.
+Real Fish Audio REST preflight, tool sync, publish, session-creation, and session-end interactions
+are recorded with `cassetter` in `test_fishaudio_agents_http.py`. Because Fish Audio's media/data
+transport is LiveKit WebRTC rather than raw WebSockets, it cannot use the `websockets` cassette
+infrastructure in `test_parity_ws.py`; instead, `test_fishaudio_agents_live_webrtc_trace_replay_parity`
+replays a committed transport-level trace captured from a live Fish Audio WebRTC session
+(`tests/realtime/fixtures/fishaudio_agents_live_trace.json`) through `_LiveKitRoomTransport` and
+`Agent.realtime` and checks the same history, tool-round, barge-in, and usage invariants as the
+cross-provider matrix. The remaining tests cover REST edge cases, LiveKit room transport lifecycle,
+and wire codec behavior deterministically offline via `FakeFishRest`, `FakeLiveKitTransport`, and
+`_FakeRoom`.
 """
 
 from __future__ import annotations as _annotations
@@ -18,6 +19,8 @@ import json
 from collections.abc import AsyncGenerator, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
+from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import anyio
@@ -33,6 +36,7 @@ from pydantic_ai.messages import (
     BinaryAudio,
     CachePoint,
     FunctionToolResultEvent,
+    ModelMessagesTypeAdapter,
     ModelResponse,
     NativeToolCallPart,
     NativeToolReturnPart,
@@ -1975,7 +1979,7 @@ async def test_livekit_room_transport_stream_errors_and_lazy_audio(monkeypatch: 
 async def test_connection_remaining_state_and_error_branches() -> None:
     """Cover remaining `FishAudioAgentsRealtimeConnection` branches directly."""
     transport = FakeLiveKitTransport()
-    conn = FishAudioAgentsRealtimeConnection(transport, session_id=None, text_output=True)
+    conn = FishAudioAgentsRealtimeConnection(transport, session_id='sess_text', text_output=True)
 
     await conn.send(rt_fish.CancelResponse())
     transport.push_agent_event(
@@ -2374,9 +2378,40 @@ async def test_barge_in_suppresses_trailing_audio_and_stragglers_during_client_t
     assert sum(isinstance(ev, RealtimeResponseInterruptedEvent) for ev in flat) == 1
     done_events = [ev for ev in flat if isinstance(ev, rt_fish.ResponseDone)]
     assert len(done_events) == 1 and done_events[0].interrupted is True
-    tool_usages = [ev for ev in flat if isinstance(ev, rt_fish.SessionUsage)]
-    assert len(tool_usages) == 1
+    usages = [ev for ev in flat if isinstance(ev, rt_fish.SessionUsage)]
+    assert [ev.usage.unmeasured_requests for ev in usages] == [1, 1]
+    assert [ev.finish_reason for ev in flat if isinstance(ev, rt_fish.ResponseEnded)] == [None, 'tool_call']
     assert [ev.tool_call_id for ev in flat if isinstance(ev, rt_fish.ToolCall)] == ['c1', 'c2']
+
+
+async def test_barge_in_during_mid_filler_tool_call_cancels_response_and_counts_unmeasured() -> None:
+    """Barge-in while a mid-filler tool call is open cancels the turn instead of completing it as `tool_call`."""
+    transport = FakeLiveKitTransport()
+    conn = FishAudioAgentsRealtimeConnection(transport, session_id='sess_barge_tool')
+    transport.push(_AgentStateEvent(state='speaking'))
+    transport.push(_AudioChunkEvent(data=PCM_CHUNK))
+    transport.push_agent_event(
+        {'type': 'client_tool.call', 'callId': 'c_mid', 'toolName': 'lookup', 'params': {}, 'expectsResponse': True}
+    )
+    transport.push(
+        _TranscriptionEvent(
+            participant_identity='user_local',
+            segment_id='u_cut',
+            text='Never mind',
+            is_final=True,
+            is_delta=False,
+            stream_closed=True,
+        )
+    )
+    transport.push(_AgentStateEvent(state='listening'))
+    transport.push_agent_event({'type': 'session.ended', 'reason': 'user_hangup'})
+
+    flat = [ev for frame in [f async for f in conn.frames()] for ev in frame]
+    ended = [ev for ev in flat if isinstance(ev, rt_fish.ResponseEnded)]
+    assert len(ended) == 1
+    assert ended[0].status == 'cancelled'
+    usages = [ev for ev in flat if isinstance(ev, rt_fish.SessionUsage)]
+    assert usages == [rt_fish.SessionUsage(usage=rt_fish.RequestUsage(unmeasured_requests=1), response_scoped=False)]
 
 
 async def test_transcript_tail_deadline_does_not_reset_on_unrelated_events(
@@ -2420,9 +2455,10 @@ async def test_transcript_tail_deadline_does_not_reset_on_unrelated_events(
 
     flat = [ev for frame in [f async for f in conn_deadline.frames()] for ev in frame]
     done_events = [ev for ev in flat if isinstance(ev, rt_fish.ResponseDone)]
+    ended_events = [ev for ev in flat if isinstance(ev, rt_fish.ResponseEnded)]
     assert len(done_events) == 1
     assert done_events[0].interrupted is False
-    assert done_events[0].provider_details == {'session_id': 'sess_deadline'}
+    assert [ev.provider_details for ev in ended_events] == [{'session_id': 'sess_deadline'}]
     err_idx = next(i for i, ev in enumerate(flat) if isinstance(ev, RealtimeSessionErrorEvent))
     done_idx = next(i for i, ev in enumerate(flat) if isinstance(ev, rt_fish.ResponseDone))
     assert done_idx < err_idx
@@ -2484,13 +2520,10 @@ async def test_transcript_tail_deadline_closes_turn_on_new_reply_and_text_mode_r
     flat_reenter = [ev for frame in [f async for f in conn_reenter.frames()] for ev in frame]
     reenter_done_indices = [i for i, ev in enumerate(flat_reenter) if isinstance(ev, rt_fish.ResponseDone)]
     reenter_dones = [flat_reenter[i] for i in reenter_done_indices]
+    reenter_ended = [ev for ev in flat_reenter if isinstance(ev, rt_fish.ResponseEnded)]
     assert len(reenter_dones) == 2
-    assert all(
-        isinstance(d, rt_fish.ResponseDone)
-        and not d.interrupted
-        and d.provider_details == {'session_id': 'sess_reenter'}
-        for d in reenter_dones
-    )
+    assert all(isinstance(d, rt_fish.ResponseDone) and not d.interrupted for d in reenter_dones)
+    assert [ev.provider_details for ev in reenter_ended] == [{'session_id': 'sess_reenter'}] * 2
     t2_transcript_idx = next(
         i for i, ev in enumerate(flat_reenter) if isinstance(ev, rt_fish.OutputTranscript) and ev.text == 'Turn 2'
     )
@@ -3122,3 +3155,231 @@ async def test_hanging_session_end_rest_bounded_on_cancelled_connect(monkeypatch
         async with agent.realtime(model).session():
             pass  # pragma: no cover
     assert end_started.is_set()
+
+
+class _QueuedLiveKitAudioStream:
+    """Queue-backed `rtc.AudioStream` double for replaying recorded LiveKit audio frames."""
+
+    def __init__(self) -> None:
+        self._queue: asyncio.Queue[bytes] = asyncio.Queue()
+
+    def push(self, pcm: bytes) -> None:
+        self._queue.put_nowait(pcm)
+
+    def __aiter__(self) -> _QueuedLiveKitAudioStream:
+        return self
+
+    async def __anext__(self) -> _FakeFrameEvent:
+        return _FakeFrameEvent(await self._queue.get())
+
+    async def aclose(self) -> None:
+        pass
+
+
+class _QueuedLiveKitTextReader:
+    """Queue-backed `rtc.TextStreamReader` double preserving verbatim opening `lk.transcription` attributes."""
+
+    def __init__(self, attributes: dict[str, str]) -> None:
+        self.info = SimpleNamespace(attributes=dict(attributes))
+        self._queue: asyncio.Queue[str | None] = asyncio.Queue()
+
+    def push(self, chunk: str) -> None:
+        self._queue.put_nowait(chunk)
+
+    def close(self) -> None:
+        self._queue.put_nowait(None)
+
+    def __aiter__(self) -> _QueuedLiveKitTextReader:
+        return self
+
+    async def __anext__(self) -> str:
+        item = await self._queue.get()
+        if item is None:
+            raise StopAsyncIteration
+        return item
+
+
+class _LiveTraceReplayer:
+    """Replays recorded LiveKit transport phases onto `_FakeRoom` in response to outbound `client-event` frames."""
+
+    _PCM_BY_TAG = {'idle_silence': b'\x00' * 480, 'speech': b'\x01\x02' * 240}
+
+    def __init__(
+        self,
+        trace: dict[str, Any],
+        fake_room: _FakeRoom,
+        agent_participant: _FakeParticipant,
+        audio_stream: _QueuedLiveKitAudioStream,
+    ) -> None:
+        self._agent_identity: str = trace['agent_identity']
+        self._phases: dict[str, list[dict[str, Any]]] = trace['phases']
+        self._room = fake_room
+        self._agent = agent_participant
+        self._audio_stream = audio_stream
+        self._open_streams: dict[str, _QueuedLiveKitTextReader] = {}
+        self.sent_client_events: list[dict[str, Any]] = []
+        self._saw_interrupt = False
+
+    async def replay_phase(self, name: str) -> None:
+        for step in self._phases[name]:
+            self._apply_step(step)
+            await anyio.lowlevel.checkpoint()
+
+    def _apply_step(self, step: dict[str, Any]) -> None:
+        kind = step['kind']
+        if kind == 'agent_state':
+            self._room.handlers['participant_attributes_changed']({'lk.agent.state': step['state']}, self._agent)
+        elif kind == 'audio':
+            self._audio_stream.push(self._PCM_BY_TAG[step['pcm']])
+        elif kind == 'transcription_open':
+            reader = _QueuedLiveKitTextReader(step['attributes'])
+            self._open_streams[step['stream_id']] = reader
+            self._room.text_handlers['lk.transcription'](reader, self._agent_identity)
+        elif kind == 'transcription_chunk':
+            self._open_streams[step['stream_id']].push(step['text'])
+        elif kind == 'transcription_close':
+            self._open_streams.pop(step['stream_id']).close()
+        elif kind == 'data':
+            payload = json.dumps(step['payload']).encode('utf-8')
+            self._room.handlers['data_received'](SimpleNamespace(topic=step['topic'], data=payload))
+        else:
+            assert kind == 'disconnect'
+            self._room.handlers['disconnected'](step['reason'])
+
+    async def handle_client_frame(self, frame: dict[str, Any]) -> None:
+        self.sent_client_events.append(frame)
+        msg_type = frame['type']
+        if msg_type == 'user.message':
+            text = frame['text']
+            if 'weather' in text:
+                await self.replay_phase('on_weather_prompt')
+            elif 'Count' in text:
+                await self.replay_phase('on_counting_prompt')
+            else:
+                assert self._saw_interrupt
+                await self.replay_phase('on_interrupt_and_followup')
+        elif msg_type == 'client_tool.result':
+            await self.replay_phase('on_tool_result')
+        elif msg_type == 'user.interrupt':
+            self._saw_interrupt = True
+        else:
+            assert msg_type == 'user.hangup'
+            await self.replay_phase('on_hangup')
+
+
+async def test_fishaudio_agents_live_webrtc_trace_replay_parity(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Replay the committed live Fish Audio WebRTC trace through `_LiveKitRoomTransport` and verify parity invariants."""
+    fixture_path = Path(__file__).parent / 'fixtures' / 'fishaudio_agents_live_trace.json'
+    trace: dict[str, Any] = json.loads(fixture_path.read_text(encoding='utf-8'))
+    session_id: str = trace['session_id']
+    agent_identity: str = trace['agent_identity']
+
+    agent_participant = _FakeParticipant(agent_identity, tracks=[_FakeTrack(rtc.TrackKind.KIND_AUDIO, sid='TR_live')])
+    audio_stream = _QueuedLiveKitAudioStream()
+    fake_room = _FakeRoom(remote_participants={agent_identity: agent_participant})
+    fake_room.local_participant = _FakeParticipant(trace['local_identity'])
+
+    def _from_track(**_kwargs: Any) -> _QueuedLiveKitAudioStream:
+        return audio_stream
+
+    _patch_livekit_sdk(monkeypatch, fake_room, _from_track)
+
+    replayer = _LiveTraceReplayer(trace, fake_room, agent_participant, audio_stream)
+    orig_publish = fake_room.local_participant.publish_data
+
+    async def _on_publish(payload: bytes, *, reliable: bool = True, topic: str = '') -> None:
+        await orig_publish(payload, reliable=reliable, topic=topic)
+        await replayer.handle_client_frame(json.loads(payload.decode('utf-8')))
+
+    monkeypatch.setattr(fake_room.local_participant, 'publish_data', _on_publish)
+
+    rest = FakeFishRest(
+        session_response={
+            'session_id': session_id,
+            'expires_at': '2026-12-07T18:00:00Z',
+            'max_duration_seconds': 1800,
+            'transport': 'livekit',
+            'livekit_url': 'wss://fish-agent-dn1z7qaf.livekit.cloud',
+            'token': 'jwt_replay',
+        }
+    )
+    model = FishAudioAgentsRealtimeModel(
+        AGENT_ID,
+        provider=FishAudioProvider(api_key='fish_test_key', http_client=rest.make_client()),
+        settings=FishAudioAgentsRealtimeModelSettings(fishaudio_agents_tool_sync='off'),
+    )
+    agent = Agent()
+
+    @agent.tool_plain
+    def get_weather(city: str) -> str:
+        """Look up the current weather for a city."""
+        return f'Sunny and 22C in {city}.'
+
+    turns = 0
+    counting_sent = False
+    interrupted_sent = False
+    async with agent.realtime(model).session(audio_retention='output_audio') as session:
+        await replayer.replay_phase('on_connect')
+        await session.send('What is the weather in Tokyo?')
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            async for event in session:  # pragma: no branch
+                if (
+                    isinstance(event, PartDeltaEvent)
+                    and isinstance(event.delta, SpeechPartDelta)
+                    and counting_sent
+                    and not interrupted_sent
+                    and event.delta.transcript_delta == 'One,'
+                ):
+                    interrupted_sent = True
+                    await session.interrupt()
+                    await session.send('Stop counting and just say done.')
+                elif isinstance(event, RealtimeTurnCompleteEvent):
+                    turns += 1
+                    if turns == 1:
+                        counting_sent = True
+                        await session.send('Count slowly out loud from 1 to 20, saying each number as a full word.')
+                    else:
+                        break
+        messages = session.all_messages()
+        usage = session.usage
+
+    # Parity-matrix history invariants: strictly alternating request/response, tool calls paired, JSON round-trip.
+    assert turns == 2
+    assert [m.kind for m in messages] == ['request', 'response'] * (len(messages) // 2)
+    assert len(messages) == 8
+    tool_pairs = [
+        (
+            sorted(p.tool_call_id for p in msg.parts if isinstance(p, ToolCallPart)),
+            sorted(p.tool_call_id for p in messages[idx + 1].parts if isinstance(p, ToolReturnPart)),
+        )
+        for idx, msg in enumerate(messages)
+        if any(isinstance(p, ToolCallPart) for p in msg.parts)
+    ]
+    assert tool_pairs == [(['4c2af938-30c5-4f1f-87db-037f6b0a3c1a'], ['4c2af938-30c5-4f1f-87db-037f6b0a3c1a'])]
+    assert ModelMessagesTypeAdapter.validate_json(ModelMessagesTypeAdapter.dump_json(messages)) == messages
+
+    responses = [m for m in messages if isinstance(m, ModelResponse)]
+    assert usage.requests == len(responses)
+    assert usage.unmeasured_requests == len(responses)
+    assert all(r.usage.unmeasured_requests == 1 for r in responses)
+    assert all(r.provider_details == {'session_id': session_id} for r in responses)
+
+    # Exact content preserved from the recorded live trace: filler + tool call, weather reply, interrupted count, done.
+    assert responses[0].finish_reason == 'tool_call'
+    assert [p.transcript for p in responses[0].parts if isinstance(p, SpeechPart)] == [
+        'Let me check the weather for you.'
+    ]
+    assert [p.tool_name for p in responses[0].parts if isinstance(p, ToolCallPart)] == ['get_weather']
+    assert [p.transcript for p in responses[1].parts if isinstance(p, SpeechPart)] == [
+        "It's sunny and twenty two degrees Celsius in Tokyo."
+    ]
+    assert [p.transcript for p in responses[2].parts if isinstance(p, SpeechPart)] == ['One, two,']
+    assert [p.transcript for p in responses[3].parts if isinstance(p, SpeechPart)] == ['Done.']
+    assert [ev['type'] for ev in replayer.sent_client_events] == [
+        'user.message',
+        'client_tool.result',
+        'user.message',
+        'user.interrupt',
+        'user.message',
+        'user.hangup',
+    ]

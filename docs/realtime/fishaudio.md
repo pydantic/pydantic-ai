@@ -10,11 +10,11 @@ model-level configuration, to connect an agent to [Fish Audio](https://fish.audi
 [Hosted Voice Agents](https://docs.fish.audio/agents/overview) platform. Start with the
 [realtime quickstart](overview.md#quickstart).
 
-Fish Audio Hosted Voice Agents runs a cascaded pipeline (ASR, an LLM, Fish Audio TTS, and server-side
-turn-taking) behind a pre-provisioned, published agent. Connecting creates an authenticated session over
-REST (`POST /v1/agent/sessions`) and joins a LiveKit WebRTC room where audio streams over PCM tracks,
-transcripts stream over `lk.transcription` text streams, and client/server events flow over reliable
-data channels (`client-event` and `agent-event`).
+Fish Audio Hosted Voice Agents runs either a cascaded pipeline (ASR, an LLM, Fish Audio TTS, and
+server-side turn-taking) or Fish's Live 3 full-duplex speech engine behind a pre-provisioned, published
+agent. Connecting creates an authenticated session over REST (`POST /v1/agent/sessions`) and joins a
+LiveKit WebRTC room where audio streams over PCM tracks, transcripts stream over `lk.transcription` text
+streams, and client/server events flow over reliable data channels (`client-event` and `agent-event`).
 
 ## Setup
 
