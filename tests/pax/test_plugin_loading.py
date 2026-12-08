@@ -9,7 +9,7 @@ import json
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
 
 import pytest
 from inline_snapshot import snapshot
@@ -31,7 +31,7 @@ from pydantic_ai_pax.plugins import SessionStart
 from pydantic_ai_pax.plugins.appended_instructions import AppendedInstructions
 from pydantic_ai_pax.plugins.loader import PluginLoader, PluginSettingsError
 from pydantic_ai_pax.plugins.process_plugins import ProcessPlugins
-from pydantic_ai_pax.runtime.capability_guard import PluginGuard
+from pydantic_ai_pax.runtime.capability_guard import CapabilitySetupError, PluginGuard
 from pydantic_ai_pax.runtime.permissions import TOOL_UNANSWERED
 from pydantic_ai_pax.runtime.plugin_loading import LOAD_TOOL, LoadAuthoredPlugin
 from pydantic_ai_pax.runtime.process import ClaiProcess
@@ -97,10 +97,12 @@ PER_RUN = GREETER.replace(
 
 SETTINGS_BUILT = """
 from pydantic_ai.capabilities import Capability
+from pydantic_ai.exceptions import UserError
 
 
 class Greeting(Capability):
-    pass
+    async def for_run(self, ctx):
+        raise UserError('GREETING_TOKEN is not set')
 """
 
 
@@ -115,6 +117,7 @@ class Script:
     broken_reload: bool = False
     asked: list[str] = field(default_factory=list[str])
     reasons: list[str] = field(default_factory=list[str])
+    suspended: list[str] = field(default_factory=list[str])
     instructions: list[str | None] = field(default_factory=list[str | None])
     tools: list[list[str]] = field(default_factory=list[list[str]])
     requests: list[ModelRequest] = field(default_factory=list[ModelRequest])
@@ -202,7 +205,12 @@ async def converse(
     await session.prompt('Build me a greeting tool and use it.')
     # Between turns the shell binds the session's plugins again, as `SessionRuntime.run_plugins` does.
     session.plugins = [*loader.run_capabilities(), loading, *extra]
-    await session.prompt('Thanks.')
+    session.on_setup_error = lambda error: script.suspended.append(loader.suspend(error))
+    try:
+        await session.prompt('Thanks.')
+    except CapabilitySetupError:
+        session.plugins = [*loader.run_capabilities(), loading, *extra]
+        await session.prompt('Thanks again.')
     return script, session, loader
 
 
@@ -298,14 +306,18 @@ async def test_a_failed_reload_drops_the_old_tools(tmp_path: Path) -> None:
     await loader.close('exit')
 
 
-async def test_a_settings_built_capability_stays_guarded_after_the_model_loads_it(tmp_path: Path) -> None:
+async def test_a_settings_built_capability_the_model_loaded_is_suspended_when_its_setup_fails(
+    tmp_path: Path,
+) -> None:
     store = SettingsStore(tmp_path / 'config.db')
     path = store.plugins_dir / 'greeter.py'
     store.save_plugin(PluginSettings(id='greeter', factory='greeter:Greeting', path=str(path)))
-    _, _, loader = await converse(tmp_path, source=SETTINGS_BUILT)
-    [bound] = loader.run_capabilities()
-    assert isinstance(bound, AppendedInstructions)
-    assert isinstance(cast(AppendedInstructions[None], bound).wrapped, PluginGuard)
+    script, _, loader = await converse(tmp_path, source=SETTINGS_BUILT)
+    # The next prompt fails closed once, then runs without it, as for a capability loaded at start-up.
+    assert script.suspended == [
+        'Leaving the failing greeter capability out of later turns; fix its settings, then run /plugins reload greeter.'
+    ]
+    assert loader.run_capabilities() == []
     await loader.close('exit')
 
 
