@@ -639,6 +639,10 @@ async def test_output_schema_is_shown_only_for_agents_that_allow_it() -> None:
     desc = (await ts.get_tools(_ctx()))['run_workflow'].tool_def.description
     assert desc is not None
     assert 'A sub-agent with an `output_schema` overload can return a result in a shape you choose' in desc
+    assert (
+        'Keep it within 1,000 values, 64,000 bytes, 16 `anyOf`/`allOf`/`oneOf` options in total,\n'
+        'and 64 entries per `enum`.'
+    ) in desc
     assert desc.split('Available sub-agents:\n\n')[1] == snapshot("""\
 ```python
 @overload
@@ -786,23 +790,50 @@ await sub(task='x', output_schema=s)"""
 
 
 @pytest.mark.parametrize(
-    'code',
+    ('code', 'match'),
     [
-        """\
+        (
+            """\
 options = [{'type': 'object'} for _ in range(9)]
 await sub(task='x', output_schema={'type': 'object', 'anyOf': options, 'properties': {'a': {'oneOf': options}}})""",
-        "await sub(task='x', output_schema={'type': 'object', 'properties': {'a': {'enum': list(range(17))}}})",
+            'output_schema is not usable: it has more than 16 anyOf, allOf and oneOf options',
+        ),
+        (
+            "await sub(task='x', output_schema={'type': 'object', 'properties': {'a': {'enum': list(range(65))}}})",
+            'output_schema is not usable: an enum has more than 64 values',
+        ),
     ],
     ids=['combinators', 'enum'],
 )
 @requires_jsonschema
-async def test_output_schema_with_too_many_options_is_rejected(code: str) -> None:
-    # Every option is checked against the same output value, so their total bounds the work per value.
+async def test_output_schema_with_too_many_options_is_rejected(code: str, match: str) -> None:
+    # Every option is checked against the same output value, so their caps bound the work per value.
     ts = DynamicWorkflowToolset[object](agents=[WorkflowAgent(_sub_agent(), allow_output_schema=True)])
-    with pytest.raises(
-        ModelRetry, match='output_schema is not usable: it has more than 16 anyOf, allOf, oneOf and enum options'
-    ):
+    with pytest.raises(ModelRetry, match=match):
         await _run_script(ts, code)
+
+
+@requires_jsonschema
+async def test_output_schema_allows_multiple_small_enums() -> None:
+    result = {'status': 'open', 'severity': 'high', 'category': 'bug'}
+
+    def researcher_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        (output_tool,) = info.output_tools
+        return ModelResponse(parts=[ToolCallPart(output_tool.name, result)])
+
+    researcher: Agent[object, str] = Agent(FunctionModel(researcher_fn), name='researcher')
+    ts = DynamicWorkflowToolset[object](agents=[WorkflowAgent(researcher, allow_output_schema=True)])
+    code = """\
+await researcher(task='x', output_schema={
+    'type': 'object',
+    'properties': {
+        'status': {'enum': ['open', 'triaged', 'in_progress', 'blocked', 'closed']},
+        'severity': {'enum': ['low', 'medium', 'high', 'critical', 'urgent']},
+        'category': {'enum': ['bug', 'feat', 'docs', 'perf', 'sec', 'ci', 'test', 'chore']},
+    },
+    'required': ['status', 'severity', 'category'],
+})"""
+    assert await _run_script(ts, code) == result
 
 
 @pytest.mark.parametrize(

@@ -14,8 +14,9 @@ from pydantic_ai.exceptions import UserError
 _MAX_ERRORS = 10
 _MAX_SCHEMA_VALUES = 1_000
 _MAX_SCHEMA_OPTIONS = 16
+_MAX_ENUM_VALUES = 64
 _MAX_SCHEMA_BYTES = 64_000
-_OPTION_KEYWORDS = ('anyOf', 'allOf', 'oneOf', 'enum')
+_COMBINATORS = ('anyOf', 'allOf', 'oneOf')
 
 _JsonType = Literal['object', 'array', 'string', 'integer', 'number', 'boolean', 'null']
 
@@ -77,8 +78,13 @@ def _scalar_bytes(value: object, remaining: int) -> int:
     return 0
 
 
-def _option_count(node: dict[object, object]) -> int:
-    return sum(len(value) for key in _OPTION_KEYWORDS if _is_list(value := node.get(key)))
+def _check_dict_limits(node: dict[object, object], options: int) -> int:
+    if _is_list(enum := node.get('enum')) and len(enum) > _MAX_ENUM_VALUES:
+        raise ValueError(f'an enum has more than {_MAX_ENUM_VALUES} values')
+    options += sum(len(value) for key in _COMBINATORS if _is_list(value := node.get(key)))
+    if options > _MAX_SCHEMA_OPTIONS:
+        raise ValueError(f'it has more than {_MAX_SCHEMA_OPTIONS} anyOf, allOf and oneOf options')
+    return options
 
 
 def _add_bytes(total: int, value: object) -> int:
@@ -98,8 +104,9 @@ def _check_size(schema: object) -> None:
     """Raise `ValueError` if `schema` is too big to process and validate against on the host, counting each reuse.
 
     A script can reuse one dict at many places, so a schema that is small in the sandbox can expand into
-    exponentially many values once copied on the host. Every `anyOf`, `allOf`, `oneOf` and `enum` option is
-    checked against the same output value, so their total bounds the validation work per value.
+    exponentially many values once copied on the host. Every `anyOf`, `allOf` and `oneOf` option is checked
+    against the same output value, and each `enum` scans its entries per value, so their caps bound the
+    validation work per value.
     """
     stack = [schema]
     count = options = total_bytes = 0
@@ -109,9 +116,7 @@ def _check_size(schema: object) -> None:
             raise ValueError(f'it has more than {_MAX_SCHEMA_VALUES} values')
         node = stack.pop()
         if _is_dict(node):
-            options += _option_count(node)
-            if options > _MAX_SCHEMA_OPTIONS:
-                raise ValueError(f'it has more than {_MAX_SCHEMA_OPTIONS} anyOf, allOf, oneOf and enum options')
+            options = _check_dict_limits(node, options)
             total_bytes = _add_keys_bytes(total_bytes, node)
             stack.extend(node.values())
         elif _is_list(node):
