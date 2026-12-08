@@ -7,6 +7,7 @@ from collections.abc import Sequence
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import cast
 
 import pytest
 from rich.console import Console
@@ -754,14 +755,14 @@ async def test_caches_idle_and_finished_runs_invalidates_on_update_and_refreshes
     )
 
     # First search populates caches for `run-idle`, `conv-idle` saved history, and finished `run-current-1`.
-    await source.list_runs()
+    await _search(source)
     assert step_calls == ['run-idle', 'run-running', 'run-current-1', 'run-current-2']
     assert 'conv-idle' in catalog.saved_calls
 
     # Second search hits cache for `run-idle`, `conv-idle`, and `run-current-1`; only active runs refresh.
     step_calls.clear()
     catalog.saved_calls.clear()
-    await source.list_runs()
+    await _search(source)
     assert step_calls == ['run-running', 'run-current-2']
     assert 'conv-idle' not in catalog.saved_calls
     assert 'v1-idle-note' in str(await source.run_history(run_id='run-idle'))
@@ -775,18 +776,80 @@ async def test_caches_idle_and_finished_runs_invalidates_on_update_and_refreshes
     )
     step_calls.clear()
     catalog.saved_calls.clear()
-    await source.list_runs()
+    await _search(source)
     assert step_calls == ['run-idle', 'run-running', 'run-current-2']
     assert 'conv-idle' in catalog.saved_calls
     assert 'v2-idle-note' in str(await source.run_history(run_id='run-idle'))
 
     # Deleting `conv-idle` removes it from scope and prunes both stale cache entries.
     await store.delete(source=updated_summary)
-    await source.list_runs()
+    await _search(source)
     assert await source.run_history(run_id='run-idle') == []
     assert 'run-idle' not in source._step_cache  # pyright: ignore[reportPrivateUsage]
     assert 'conv-idle' not in source._saved_cache  # pyright: ignore[reportPrivateUsage]
     assert 'run-current-1' in source._step_cache  # pyright: ignore[reportPrivateUsage]
+
+
+async def _search(source: RepoHistorySource) -> list[list[ModelMessage]]:
+    """Read every run `source` lists, as `ConversationSearch` does."""
+    return [await source.run_history(run_id=run.run_id) for run in await source.list_runs()]
+
+
+def _retained_messages(source: RepoHistorySource) -> int:
+    """Messages reachable from `source` through its attribute containers."""
+    stack: list[object] = [vars(source)]
+    seen: set[int] = set()
+    count = 0
+    while stack:
+        obj = stack.pop()
+        if id(obj) in seen:
+            continue
+        seen.add(id(obj))
+        if isinstance(obj, ModelRequest | ModelResponse):
+            count += 1
+        elif isinstance(obj, dict):
+            stack.extend(cast(dict[object, object], obj).values())
+        elif isinstance(obj, list | tuple):
+            stack.extend(cast(Sequence[object], obj))
+    return count
+
+
+async def test_step_cache_stays_bounded_across_uncompacted_turns_and_new_conversation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Cumulative per-run histories don't pile up in the source across searches and `/new`."""
+    monkeypatch.setattr(coder_recall, '_STEP_CACHE_MAX_MESSAGES', 50, raising=False)
+    store = SqliteSessionStore(database=tmp_path / 'sessions.db')
+    steps = step_store(store)
+    repo = _init_repo(tmp_path / 'repo')
+    current = 'conv-long'
+    source = RepoHistorySource(
+        step_store=steps, sessions=_StoreCatalog(store), workspace=lambda: repo, conversation_id=lambda: current
+    )
+    t0 = datetime(2026, 6, 1, 12, 0, tzinfo=UTC)
+    history: list[ModelMessage] = []
+    for turn in range(30):
+        history = [*history, *_exchange(f'turn-{turn}', 'ok')]
+        await _record_step_run(
+            steps,
+            run_id=f'run-{turn}',
+            conversation_id=current,
+            messages=history,
+            started_at=t0 + timedelta(minutes=turn),
+        )
+    await store.save(summary=ConversationSummary(id=current, workspace=str(repo)), messages=history)
+
+    for _ in range(2):
+        loaded = await _search(source)
+        assert sum(map(len, loaded)) > 900
+        assert 'turn-0' in str(loaded[0]) and 'turn-29' in str(loaded[-2])
+        assert _retained_messages(source) <= 50 + len(history)
+
+    current = 'conv-new'
+    await store.save(summary=ConversationSummary(id=current, workspace=str(repo)), messages=_exchange('fresh', 'ok'))
+    loaded = await _search(source)
+    assert 'turn-29' in str(loaded) and 'fresh' in str(loaded[-1])
+    assert _retained_messages(source) <= 50 + len(history) + 2
 
 
 @pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
