@@ -18,11 +18,12 @@ call is held for approval (`ApprovalRequired`): the TUI asks, and a headless run
 
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import cast
 
 from anyio import to_thread
 
 from pydantic_ai import AgentRunResult, RunContext
-from pydantic_ai.capabilities import AbstractCapability, WrapperCapability
+from pydantic_ai.capabilities import AbstractCapability, AgentCapability, CombinedCapability, WrapperCapability
 from pydantic_ai.capabilities.abstract import WrapRunHandler
 from pydantic_ai.exceptions import ApprovalRequired
 from pydantic_ai.messages import InstructionPart
@@ -39,19 +40,27 @@ HOOKS = frozenset(
     name
     for name in dir(AbstractCapability)
     if name.startswith(('before_', 'after_', 'wrap_', 'on_', 'prepare_', 'handle_', 'get_wrapper_'))
-    or name in ('process_history', 'compact_history')
+    or name in ('for_run', 'process_history', 'compact_history')
 )
-"""The `AbstractCapability` methods that see or change a run as it goes: requests, tool calls, output, events."""
+"""The `AbstractCapability` methods that see or change a run as it goes, or build what it binds (`for_run`)."""
 
 
-def hooks_run(capability: AbstractCapability[DepsT]) -> bool:
-    """Whether any part of `capability` overrides a `HOOKS` method; a wrapper counts only for what it changes."""
-    return any(
-        getattr(type(part), hook)
-        is not getattr(WrapperCapability if isinstance(part, WrapperCapability) else AbstractCapability, hook)
-        for part in parts(capability)
-        for hook in HOOKS
-    )
+def plain(capability: AgentCapability[DepsT]) -> AbstractCapability[DepsT] | None:
+    """`capability` if it only contributes tools and instructions: no `HOOKS` override in any part, else `None`.
+
+    A capability function builds its real capability per run, so it isn't plain. A core container counts only for
+    what a subclass changes.
+    """
+    if not isinstance(capability, AbstractCapability):
+        return None
+    own = cast('AbstractCapability[DepsT]', capability)
+    for part in parts(own):
+        base = next(
+            (kind for kind in (WrapperCapability, CombinedCapability) if isinstance(part, kind)), AbstractCapability
+        )
+        if any(getattr(type(part), hook) is not getattr(base, hook) for hook in HOOKS):
+            return None
+    return own
 
 
 @dataclass
@@ -107,7 +116,7 @@ class LoadAuthoredPlugin(AbstractCapability[DepsT]):
         path = None if entry is None else entry.path
         if path is None or not await to_thread.run_sync(_drop_in, path, self.plugins.plugins_dir):
             return f'No drop-in plugin named {name!r} in {self.plugins.plugins_dir}.'
-        if any(hooks_run(capability) for capability in self.plugins.loaded_capabilities(name)):
+        if any(plain(capability) is None for capability in self.plugins.loaded_capabilities(name)):
             # Reloading unloads it first, so a broken replacement would drop the policy it enforces.
             return f'{name} hooks every run, so only the user reloads it, with /plugins reload {name}.'
         if not (_full_access(ctx) or ctx.tool_call_approved):
@@ -136,9 +145,9 @@ class LoadAuthoredPlugin(AbstractCapability[DepsT]):
     def _toolsets(self, name: str) -> list[AbstractToolset[DepsT]]:
         return [
             toolset if isinstance(toolset, AbstractToolset) else DynamicToolset[DepsT](toolset)
-            for capability in self.plugins.loaded_capabilities(name)
+            for contributed in self.plugins.loaded_capabilities(name)
             # One that hooks the run, limits its authority or loads on demand keeps its tools for the next prompt.
-            if not hooks_run(capability)
+            if (capability := plain(contributed)) is not None
             and capability.authority == 'operator'
             and not any(part.defer_loading for part in parts(capability))
             and (toolset := capability.get_toolset()) is not None

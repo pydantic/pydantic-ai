@@ -438,11 +438,10 @@ class SessionPlugins(Generic[DepsT]):
         """Bind `name`'s capabilities with their instructions appended to the conversation from now on."""
         self._appending.setdefault(name, {})
 
-    def loaded_capabilities(self, name: str) -> list[AbstractCapability[DepsT]]:
-        """The capability instances `name` contributes while it is loaded, else none."""
+    def loaded_capabilities(self, name: str) -> tuple[AgentCapability[DepsT], ...]:
+        """The capabilities `name` contributes while it is loaded, else none."""
         loaded = self._loaded.get(name)
-        capabilities = () if loaded is None else loaded.capabilities
-        return [capability for capability in capabilities if isinstance(capability, AbstractCapability)]
+        return () if loaded is None else loaded.capabilities
 
     def _appended(self, name: str, capability: AgentCapability[DepsT]) -> AgentCapability[DepsT]:
         wrappers = self._appending.get(name)

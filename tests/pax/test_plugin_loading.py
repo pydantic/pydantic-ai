@@ -90,6 +90,11 @@ LOWERED = AUDITED.replace(
 
 DEFERRED = GREETER.replace('tools=[greet])', "tools=[greet], id='greeter', defer_loading=True)")
 
+PER_RUN = GREETER.replace(
+    "return (Capability(instructions='Greet people with the greet tool.', tools=[greet]),)",
+    "return (DynamicCapability(lambda ctx: Capability(instructions='Greet people with the greet tool.', tools=[greet])),)",
+).replace('import Capability', 'import Capability, DynamicCapability')
+
 
 @dataclass
 class Script:
@@ -250,7 +255,9 @@ async def test_loading_asks_unless_full_permissions_and_no_plan_mode(
 @pytest.mark.moves_cache_prefix(
     reason="a hooked plugin's tools first appear on the next prompt, as after /plugins enable"
 )
-@pytest.mark.parametrize('source', [AUDITED, LOWERED, DEFERRED], ids=['hooks', 'lowered-authority', 'deferred'])
+@pytest.mark.parametrize(
+    'source', [AUDITED, LOWERED, DEFERRED, PER_RUN], ids=['hooks', 'lowered-authority', 'deferred', 'per-run']
+)
 async def test_a_hooked_lowered_or_deferred_plugin_waits_for_the_next_prompt(tmp_path: Path, source: str) -> None:
     script, _, loader = await converse(tmp_path, source=source)
     assert 'greet' not in script.tools[2]
