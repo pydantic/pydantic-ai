@@ -43,6 +43,11 @@ class _Nowhere(io.StringIO):
 NOWHERE = _Nowhere()
 
 
+def is_hidden(console: Console) -> bool:
+    """Whether `console` belongs to a session the terminal does not show."""
+    return console.file is NOWHERE
+
+
 class Terminal(Generic[DepsT, OutputT]):
     """The terminal Pax runs in, showing one live session of its process at a time.
 
@@ -105,8 +110,10 @@ class Terminal(Generic[DepsT, OutputT]):
 
     async def show(self, runtime: 'SessionRuntime[DepsT, OutputT]') -> None:
         """Show `runtime`, live in this process, as `/resume` would: on a clear screen, with its history."""
+        previous = self._shown()
         with runtime.redrawn():
-            self.attach(runtime)
+            async with previous.screen.releasing():
+                self.attach(runtime)
             await runtime.sessions.show_resumed()
             runtime.console.print(
                 f'Showing session {runtime.session.conversation_id}, which is live in this Pax.', markup=False
