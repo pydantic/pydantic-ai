@@ -860,7 +860,7 @@ Fix the errors and try again.</conversation_entry>
 legacy bad output
 
 Fix the errors and try again.</conversation_entry>
-<conversation_entry role="tool_return" step="1" tool="web_search" call_id="t2" native="true">hits</conversation_entry>
+<conversation_entry role="tool_return" step="1" tool="web_search" call_id="t2" native="true" outcome="success">hits</conversation_entry>
 <conversation_entry role="assistant" step="1">on it</conversation_entry>
 <conversation_entry role="tool_call" step="1" tool="reader" call_id="t5">{"path":"a"}</conversation_entry>
 <conversation_entry role="tool_call" step="1" tool="web_search" call_id="t6" native="true">{"q":"b"}</conversation_entry>

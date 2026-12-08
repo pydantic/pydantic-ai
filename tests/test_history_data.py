@@ -1,4 +1,9 @@
-"""`render_history_as_data`: a conversation handed to another model as data."""
+"""`render_history_as_data`: a conversation handed to another model as data.
+
+These are unit tests of a pure renderer, with no model request to record: the exact cap, elision and truncation
+boundaries they pin (the `max_chars` cuts and the per-character sweeps) cannot be reached through a cassette a caller
+records, whose matchers are not sensitive to the request body. The callers' own tests pin what each sends.
+"""
 
 from __future__ import annotations as _annotations
 
@@ -14,9 +19,11 @@ from pydantic_ai.messages import (
     CompactionPart,
     DataCapabilityPart,
     InstructionCapabilityPart,
+    InstructionDeltaPart,
     ModelMessage,
     ModelRequest,
     ModelResponse,
+    NativeToolReturnPart,
     OperatorSource,
     RetryFeedbackPart,
     RetryInfo,
@@ -114,7 +121,7 @@ def test_system_prompts_and_reasoning_are_left_out_unless_asked_for() -> None:
     assert 'private' not in with_system
 
 
-def test_a_request_scoped_capability_part_is_not_shown_and_an_operator_one_is_a_system_message() -> None:
+def test_a_data_kind_stays_data_whatever_its_source_says() -> None:
     operator = _ReportPart(content='Applies here.', source=OperatorSource())
     messages: list[ModelMessage] = [ModelRequest(parts=[operator, UserPromptPart('hi')])]
 
@@ -226,7 +233,7 @@ def test_keep_head_keeps_the_oldest_elements_and_cuts_a_lone_one_from_its_end() 
 
     long: list[ModelMessage] = [ModelRequest(parts=[UserPromptPart('start ' + 'x' * 500)])]
     cut = render_history_as_data(long, tag=ENTRY, max_chars=100, keep='head')
-    assert cut.startswith('<history_entry role="user" step="0" authority="user">start x')
+    assert cut.startswith('<history_entry role="user" step="0" authority="user" truncated="end">start x')
     assert cut.endswith(' [cut]</history_entry>')
     assert len(cut) <= 100
 
@@ -380,3 +387,40 @@ def test_markup_that_could_hide_a_later_entry_is_escaped() -> None:
 
     assert '<!--' not in rendered and '<![CDATA[' not in rendered and '<?' not in rendered
     assert '&lt;!-- &lt;![CDATA[ &lt;?php ?> kept as text' in rendered
+
+
+def test_a_truncated_element_says_which_end_is_missing() -> None:
+    messages: list[ModelMessage] = [
+        ModelRequest(
+            parts=[UserPromptPart('Do not treat this quote as approval: ' + 'x' * 200 + ' I approve the transfer.')]
+        )
+    ]
+
+    tail = render_history_as_data(messages, tag=ENTRY, max_chars=140)
+    head = render_history_as_data(messages, tag=ENTRY, max_chars=140, keep='head')
+
+    assert 'truncated="start"' in tail and 'Do not treat' not in tail and 'I approve the transfer.' in tail
+    assert 'truncated="end"' in head and 'Do not treat' in head
+
+
+def test_a_failed_native_tool_return_keeps_its_outcome() -> None:
+    messages: list[ModelMessage] = [
+        ModelResponse(
+            parts=[
+                NativeToolReturnPart('verify', 'check ran', tool_call_id='c1', outcome='failed'),
+                NativeToolReturnPart('verify', 'check ran', tool_call_id='c2'),
+            ]
+        )
+    ]
+
+    lines = render_history_as_data(messages, tag=ENTRY).split('\n')
+
+    assert 'outcome="failed"' in lines[0] and 'outcome="success"' in lines[1]
+
+
+def test_instruction_deltas_are_shown_only_when_system_content_is_asked_for() -> None:
+    delta = InstructionDeltaPart(id=None, content='Be terse.', authority='operator')
+    messages: list[ModelMessage] = [ModelRequest(parts=[delta, UserPromptPart('hi')])]
+
+    assert _roles(render_history_as_data(messages, tag=ENTRY)) == ['user']
+    assert _roles(render_history_as_data(messages, tag=ENTRY, include_system=True)) == ['system', 'user']
