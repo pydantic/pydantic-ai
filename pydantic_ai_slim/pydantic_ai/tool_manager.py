@@ -1055,10 +1055,9 @@ class ToolManager(Generic[AgentDepsT]):
         refusal_key = _UNKNOWN_TOOL_REFUSAL_KEY if isinstance(error, _UnknownTool) else name
         attempt: int | None = None
         if (
-            (isinstance(error, _ToolUnavailable) or (isinstance(error, _UnknownTool) and error.may_be_unloaded))
-            and max_retries > 0
-            and refusal_key not in self.availability_refused
-        ):
+            isinstance(error, _ToolUnavailable)
+            or (isinstance(error, _UnknownTool) and error.may_be_unloaded and max_retries > 0)
+        ) and refusal_key not in self.availability_refused:
             self.availability_refused.add(refusal_key)
         else:
             attempt = self._check_max_retries(name, max_retries, cause)

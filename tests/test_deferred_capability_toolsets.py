@@ -290,6 +290,29 @@ async def test_a_failure_in_an_exception_group_is_described_by_its_first_leaf() 
     assert probe.enters == 0
 
 
+async def test_a_failure_listing_the_tools_a_load_reveals_fails_the_load() -> None:
+    """The filtered listing after the toolsets are entered can reach the network again, so it fails the load like the first."""
+
+    class RelistFails(_Probe):
+        def __init__(self) -> None:
+            super().__init__()
+            self.listings = 0
+
+        async def get_tools(self, ctx: RunContext[Any]):
+            self.listings += 1
+            if self.listings % 2 == 0:
+                raise RuntimeError('401 Unauthorized for url https://mcp.example/?token=sekret')
+            return await super().get_tools(ctx)
+
+    probe = RelistFails()
+    result = await Agent(FunctionModel(_loads_then_calls), capabilities=[_billing(probe)]).run('hi')
+
+    assert "Couldn't load capability 'billing'" in str(result.output)
+    assert '(RuntimeError)' in str(result.output)
+    assert 'sekret' not in str(result.output)
+    assert probe.enters == probe.exits
+
+
 async def test_a_toolset_that_fails_to_be_prepared_after_entering_is_exited() -> None:
     probe = _Probe(fail_steps=2)
     result = await Agent(FunctionModel(_loads_then_calls), capabilities=[_billing(probe)]).run('hi')
