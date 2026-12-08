@@ -1086,6 +1086,7 @@ async def test_read_only_and_quick_control_commands_run_mid_turn(
             for cmd in (
                 '/help',
                 '/config get display.thinking',
+                '/config set display.thinking false',
                 '/forks',
                 '/workspace',
                 '/trust',
@@ -1095,8 +1096,12 @@ async def test_read_only_and_quick_control_commands_run_mid_turn(
             ):
                 pipe.send_text(f'{cmd}\r')
             await cancelled_timer.wait()
-            mid_turn_text = ' '.join(''.join(written).split())
+            raw_mid_turn = ''.join(written)
+            mid_turn_text = ' '.join(raw_mid_turn.split())
             assert '/help: Show commands' in mid_turn_text
+            assert '\ntrue\n' in raw_mid_turn
+            assert 'Saved. Applies when you restart Pax or run /reload.' in mid_turn_text
+            assert store.overrides().get('display.thinking') is False
             assert 'No forks yet.' in mid_turn_text
             assert f'This session works in {tmp_path}.' in mid_turn_text
             assert 'This folder is ' in mid_turn_text
