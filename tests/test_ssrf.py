@@ -1293,14 +1293,16 @@ class TestSafeDownload:
             await safe_download('https://example.com/file.txt', max_bytes=max_bytes)
 
     async def test_default_max_bytes_rejects_oversized_body(
-        self, serve_requests: Callable[[RequestHandler], None]
+        self, serve_requests: Callable[[RequestHandler], None], monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Without `max_bytes`, a body over the 50 MiB file URL limit is refused."""
+        """Without `max_bytes`, a body over the default 50 MiB limit is refused."""
         assert DEFAULT_MAX_DOWNLOAD_BYTES == models._MAX_FILE_URL_DOWNLOAD_BYTES == 50 * 1024 * 1024  # pyright: ignore[reportPrivateUsage]
-        # One zero-filled chunk is refused on its length, before any of it is copied.
-        serve_requests(stream_response(bytes(DEFAULT_MAX_DOWNLOAD_BYTES + 1)))
+        assert inspect.signature(safe_download).parameters['max_bytes'].default is DEFAULT_MAX_DOWNLOAD_BYTES
+        assert safe_download.__kwdefaults__ is not None
+        monkeypatch.setitem(safe_download.__kwdefaults__, 'max_bytes', 1024)
+        serve_requests(stream_response(bytes(1025)))
 
-        with pytest.raises(DownloadTooLargeError, match=f'maximum size of {DEFAULT_MAX_DOWNLOAD_BYTES} bytes'):
+        with pytest.raises(DownloadTooLargeError, match='maximum size of 1024 bytes'):
             await safe_download('https://example.com/file.txt')
 
     @pytest.mark.parametrize('max_bytes', [None, 64])
