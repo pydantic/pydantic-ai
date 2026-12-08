@@ -65,7 +65,7 @@ _MAX_PATH_CHARS = 512
 """Per-entry cap on file paths retained separately from the expanded payload budget for file identity."""
 
 _MARKDOWN_PREFIX = re.compile(r'^(?:#+\s*|[-*+]\s+|>\s+)+')
-_PROVIDER_SUFFIX = re.compile(r'\s+\([^()]+\)$')
+_PROVIDER_SUFFIX = re.compile(r'(?<!\s)\s+\([^()]+\)$')
 
 _FOLD_EXPLORE_NOUNS: dict[str, tuple[str, str]] = {
     'read_file': ('read', 'reads'),
@@ -188,7 +188,7 @@ def _parent_and_name(path: str) -> str:
 
 
 def _strip_provider_suffix(name: str) -> str:
-    return _PROVIDER_SUFFIX.sub('', name)
+    return _PROVIDER_SUFFIX.sub('', name).strip()
 
 
 def _explore_preview(part: ToolCallPart, argument: str) -> str:
@@ -214,14 +214,24 @@ def _display_arg(part: ToolCallPart, *, field_name: Literal['command', 'path'], 
     return value if value is not None else tool_arguments_text(part.args_as_dict(), max_chars=arg_chars).plain
 
 
+def _classify_explore(part: ToolCallPart, *, arg_chars: int) -> tuple[ActionKind, str, str]:
+    argument = grep_argument(part) or inspection_argument(part)
+    if argument is not None:
+        return 'explore', _explore_preview(part, argument), argument
+    argument = tool_arguments_text(part.args_as_dict(), max_chars=arg_chars).plain
+    if not argument:
+        return 'explore', '', ''
+    preview = _explore_preview(part, argument)
+    if len(preview) > arg_chars:
+        preview = preview[: arg_chars - 1] + '…'
+    return 'explore', preview, argument
+
+
 def _classify_tool(part: ToolCallPart, *, arg_chars: int) -> tuple[ActionKind, str, str]:
     """Return `(kind, preview, argument)` for `part`."""
     name = part.tool_name
     if name in GATHERING_TOOLS:
-        argument = grep_argument(part) or inspection_argument(part)
-        if argument is None:
-            argument = tool_arguments_text(part.args_as_dict(), max_chars=arg_chars).plain
-        return 'explore', _explore_preview(part, argument), argument
+        return _classify_explore(part, arg_chars=arg_chars)
     if name == 'shell':
         command = _display_arg(part, field_name='command', arg_chars=arg_chars)
         return 'shell', _first_line(command), command
@@ -512,6 +522,11 @@ class CompactTranscript:
         self._failed_children: set[str] = set()
 
     @property
+    def max_expanded_chars(self) -> int:
+        """Per-block cap on retained expanded payloads."""
+        return self._max_expanded_chars
+
+    @property
     def has_entries(self) -> bool:
         """Whether the open turn has any visible collapsed rows."""
         return bool(self._state.entries)
@@ -759,9 +774,9 @@ class CompactTranscript:
             self._by_id[call_id].entry.shell_pid = event.pid
 
     def _shell_finished(self, event: CommandFinishedEvent) -> None:
-        tracked = self._by_id.get(event.tool_call_id) if event.tool_call_id is not None else None
-        if tracked is None:
-            tracked = self._latest_tool('shell')
+        tracked = (
+            self._by_id.get(event.tool_call_id) if event.tool_call_id is not None else self._latest_shell(pid=event.pid)
+        )
         if tracked is None:
             return
         entry = tracked.entry
@@ -806,9 +821,9 @@ class CompactTranscript:
         )
         return self._track(entry)
 
-    def _latest_tool(self, tool_name: str) -> _TrackedCall | None:
+    def _latest_shell(self, *, pid: int) -> _TrackedCall | None:
         for entry in reversed(self._state.entries):
-            if isinstance(entry, _ToolEntry) and entry.tool_name == tool_name:
+            if isinstance(entry, _ToolEntry) and entry.tool_name == 'shell' and entry.shell_pid == pid:
                 return _TrackedCall(entry=entry, state=self._state)
         return None
 

@@ -1,5 +1,6 @@
 """AGY-style compact transcript mode (`display.transcript = compact`): bounded turn process and Ctrl+O expansion."""
 
+import gc
 import io
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -1261,3 +1262,137 @@ async def test_security_escaping_arg_hiding_file_identity_and_transcript_evictio
     block.extend('ok\n')
     block.invalidate()
     assert block.chars == 3
+
+
+async def test_regex_safety_explore_arg_hiding_shell_attribution_and_provisional_bounds() -> None:
+    # 1. Long whitespace run in a model-supplied tool name stays linear (no quadratic backtracking),
+    #    while provider suffixes like `tool (anthropic)` still strip cleanly.
+    surf_ws, rend_ws = _live(width=100)
+    await rend_ws.on_stream_event(_call('tool' + ' ' * 20_000, 'ws1'))
+    await rend_ws.on_stream_event(_result('tool' + ' ' * 20_000, 'ws1'))
+    await rend_ws.on_stream_event(_call('search (anthropic)', 'ws2'))
+    await rend_ws.on_stream_event(_result('search (anthropic)', 'ws2'))
+    await rend_ws.finish()
+    rows_ws = _rows(surf_ws, width=100)
+    assert len(rows_ws) == 1 and 'search' in rows_ws[0]
+
+    # 2. `display.tool_arg_chars = 0` hides `search_files` patterns and `file_info` paths; small positive limits clip.
+    surf_zero = PromptSurface(output=io.StringIO(), size=lambda: (100, 30))
+    rend_zero = StreamRenderer(
+        Console(file=surf_zero, force_terminal=True, color_system=None, width=100),
+        stop_loading=lambda: None,
+        tool_arg_chars=0,
+        transcript='compact',
+        smooth=False,
+    )
+    await rend_zero.on_stream_event(_call('file_info', 'fi0', path='secret/creds.json'))
+    await rend_zero.on_stream_event(_result('file_info', 'fi0'))
+    await rend_zero.on_stream_event(_call('search_files', 'sf0', pattern='PRIVATE_KEY'))
+    await rend_zero.on_stream_event(_result('search_files', 'sf0'))
+    await rend_zero.finish()
+    assert _rows(surf_zero, width=100) == ['● Explored 1 file, 1 search · ctrl+o to expand']
+
+    surf_clip = PromptSurface(output=io.StringIO(), size=lambda: (100, 30))
+    rend_clip = StreamRenderer(
+        Console(file=surf_clip, force_terminal=True, color_system=None, width=100),
+        stop_loading=lambda: None,
+        tool_arg_chars=6,
+        transcript='compact',
+        smooth=False,
+    )
+    await rend_clip.on_stream_event(_call('search_files', 'sf1', pattern='very_long_pattern'))
+    await rend_clip.on_stream_event(_result('search_files', 'sf1'))
+    await rend_clip.finish()
+    assert _rows(surf_clip, width=100) == ["● Explored 1 search ('very…) · ctrl+o to expand"]
+
+    # 3. Unknown shell `tool_call_id` never overwrites an earlier shell command, and `tool_call_id=None` matches by PID.
+    surf_sh = PromptSurface(output=io.StringIO(), size=lambda: (100, 30))
+    con_sh = Console(file=surf_sh, force_terminal=True, color_system=None, width=100)
+    compact_sh = CompactTranscript(con_sh, render_markdown=render_markdown, max_entries=1)
+    compact_sh.add_tool_call(_call('shell', 'sh-1', command='echo first'))
+    compact_sh.handle_capability(CommandStartedEvent(tool_call_id='sh-1', command='echo first', pid=101))
+    compact_sh.handle_capability(
+        CommandFinishedEvent(
+            tool_call_id='sh-1',
+            exit_code=0,
+            pid=101,
+            output_path='/tmp/first.log',
+            status_path='/tmp/first.status',
+            line_count=1,
+            truncated=False,
+        )
+    )
+    # Overflow command with distinct call ID fails -> must NOT overwrite `sh-1`.
+    compact_sh.add_tool_call(_call('shell', 'sh-2', command='false'))
+    compact_sh.handle_capability(
+        CommandFinishedEvent(
+            tool_call_id='sh-2',
+            exit_code=9,
+            pid=202,
+            output_path='/tmp/second.log',
+            status_path='/tmp/second.status',
+            line_count=1,
+            truncated=True,
+        )
+    )
+    # Event without call ID and non-matching PID does not overwrite `sh-1`; matching PID updates it.
+    compact_sh.handle_capability(
+        CommandFinishedEvent(
+            tool_call_id=None,
+            exit_code=7,
+            pid=999,
+            output_path='/tmp/other.log',
+            status_path='/tmp/other.status',
+            line_count=1,
+            truncated=False,
+        )
+    )
+    compact_sh.close(trailing_blank=True)
+    surf_sh.transcript.toggle_details()
+    expanded_sh = '\n'.join(_rows(surf_sh, width=100))
+    assert 'exit 0' in expanded_sh
+    assert 'exit 9' not in expanded_sh
+    assert 'exit 7' not in expanded_sh
+
+    # PID match when `tool_call_id` is None finds the right command.
+    surf_pid, rend_pid = _live(width=100)
+    await rend_pid.on_stream_event(CommandStartedEvent(tool_call_id=None, command='echo one', pid=301))
+    await rend_pid.on_stream_event(CommandStartedEvent(tool_call_id=None, command='echo two', pid=302))
+    await rend_pid.on_stream_event(
+        CommandFinishedEvent(
+            tool_call_id=None,
+            exit_code=2,
+            pid=301,
+            output_path='/tmp/301.log',
+            status_path='/tmp/301.status',
+            line_count=1,
+            truncated=False,
+        )
+    )
+    await rend_pid.finish()
+    surf_pid.transcript.toggle_details()
+    expanded_pid = '\n'.join(_rows(surf_pid, width=100))
+    assert 'exit 2' in expanded_pid and 'echo one' in expanded_pid
+
+    # 4. Evicted provisional live blocks are not kept alive by weakrefs, and excessive part counts merge cleanly.
+    surf_prov, rend_prov = _live(width=100)
+    await rend_prov.on_stream_event(PartStartEvent(index=0, part=TextPart('')))
+    await rend_prov.on_stream_event(PartEndEvent(index=0, part=TextPart('')))
+    surf_prov.transcript.clear()
+    gc.collect()
+    await rend_prov.finish()
+    assert _rows(surf_prov, width=100) == []
+
+    # Streaming >256 consecutive TextParts merges past the staging part cap without losing ordering.
+    out_many = io.StringIO()
+    rend_many = StreamRenderer(
+        Console(file=out_many, width=100, color_system=None),
+        stop_loading=lambda: None,
+        transcript='compact',
+        smooth=False,
+    )
+    for idx in range(260):
+        await rend_many.on_stream_event(PartStartEvent(index=idx, part=TextPart(f'p{idx} ')))
+        await rend_many.on_stream_event(PartEndEvent(index=idx, part=TextPart(f'p{idx} ')))
+    await rend_many.finish()
+    assert 'p0' in out_many.getvalue() and 'p259' in out_many.getvalue()

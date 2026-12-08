@@ -3,6 +3,7 @@
 import io
 import re
 import time
+import weakref
 from collections.abc import Callable, Sequence
 from copy import deepcopy
 from dataclasses import dataclass
@@ -439,12 +440,19 @@ def render_markdown(
     return output.getvalue()
 
 
+_MAX_PROVISIONAL_CHARS = 4_000_000
+"""Per-segment cap on non-live buffered compact reply text, matching `TranscriptBuffer.max_chars`."""
+_MAX_PROVISIONAL_PARTS = 256
+"""Per-segment cap on staged provisional text parts before merging into the latest slot."""
+
+
 @dataclass
 class _ProvisionalText:
     """Assistant text streamed or buffered before we know whether another tool call will fold it."""
 
     text: str = ''
-    block: MarkdownBlock | None = None
+    has_text: bool = False
+    block_ref: weakref.ref[MarkdownBlock] | None = None
 
 
 class StreamRenderer:
@@ -487,6 +495,7 @@ class StreamRenderer:
         )
         self._compact_thinking_index: int | None = None
         self._provisional_texts: list[_ProvisionalText] = []
+        self._provisional_chars = 0
         self._tool_output = ToolOutput(
             console, shell_lines=shell_lines, show_output=show_tool_output, tool_calls=tool_calls
         )
@@ -509,7 +518,7 @@ class StreamRenderer:
         self._block: MarkdownBlock | None = None
         self._output: IO[str] | None = None
         """Where the console printed when the open part started."""
-        self._buffer = ''
+        self._buffer: str = ''
         self._index: int | None = None
         self.rendered_text = False
 
@@ -564,9 +573,9 @@ class StreamRenderer:
             self._index = event.index
             if self._can_stream_compact_text():
                 self._start_part()
-                self._provisional_texts.append(_ProvisionalText(text='', block=self._block))
+                self._append_provisional('', block=self._block)
             else:
-                self._provisional_texts.append(_ProvisionalText(text=''))
+                self._append_provisional('')
             self.rendered_text = True
             return
         self._thinking = isinstance(event.part, ThinkingPart)
@@ -624,11 +633,38 @@ class StreamRenderer:
             self._compact.end_thinking()
             self._compact_thinking_index = None
 
+    def _clear_provisional(self) -> None:
+        self._provisional_texts.clear()
+        self._provisional_chars = 0
+
+    def _bound_provisional(self, text: str, *, live: bool) -> str:
+        assert self._compact is not None
+        limit = self._compact.max_expanded_chars if live else _MAX_PROVISIONAL_CHARS
+        remaining = max(0, limit - self._provisional_chars)
+        kept = text[:remaining]
+        self._provisional_chars += len(kept)
+        return kept
+
+    def _append_provisional(self, text: str, *, block: MarkdownBlock | None = None) -> None:
+        kept = self._bound_provisional(text, live=block is not None)
+        if len(self._provisional_texts) >= _MAX_PROVISIONAL_PARTS:
+            self._provisional_texts[-1].text += kept
+            self._provisional_texts[-1].has_text |= bool(text)
+            return
+        self._provisional_texts.append(
+            _ProvisionalText(
+                text=kept,
+                has_text=bool(text),
+                block_ref=weakref.ref(block) if block is not None else None,
+            )
+        )
+
     def _can_stream_compact_text(self) -> bool:
         return (
             self.console.is_terminal
             and isinstance(self.console.file, PromptSurface)
-            and not any(item.block is None for item in self._provisional_texts)
+            and len(self._provisional_texts) < _MAX_PROVISIONAL_PARTS
+            and not any(item.block_ref is None for item in self._provisional_texts)
         )
 
     async def _start_compact_text(self, index: int, part: TextPart) -> None:
@@ -642,16 +678,18 @@ class StreamRenderer:
             if part.content and self._compact.has_entries:
                 self._compact.set_trailing_blank(True)
             self._start_part()
-            self._provisional_texts.append(_ProvisionalText(text=part.content, block=self._block))
+            self._append_provisional(part.content, block=self._block)
             self._feed(part.content)
         else:
-            self._provisional_texts.append(_ProvisionalText(text=part.content))
+            self._append_provisional(part.content)
         if part.content:
             self.rendered_text = True
 
     def _feed_compact_text(self, delta: str) -> None:
-        self._provisional_texts[-1].text += delta
         if delta:
+            item = self._provisional_texts[-1]
+            item.has_text = True
+            item.text += self._bound_provisional(delta, live=item.block_ref is not None)
             self.rendered_text = True
             if self._markdown is not None:
                 if self._compact is not None and self._compact.has_entries:
@@ -667,11 +705,11 @@ class StreamRenderer:
             writer.abort()
             await anyio.sleep(0)
         for item in self._provisional_texts:
-            if item.block is not None:
-                item.block.clear()
+            if item.block_ref is not None and (block := item.block_ref()) is not None:
+                block.clear()
             if item.text.strip():
                 self._compact.add_note(item.text)
-        self._provisional_texts.clear()
+        self._clear_provisional()
         self.rendered_text = False
         self._compact.set_trailing_blank(False)
 
@@ -796,14 +834,15 @@ class StreamRenderer:
             self._index, self._thinking = index, thinking
             if buffer and self._provisional_texts and self._provisional_texts[-1].text.endswith(buffer):
                 self._provisional_texts[-1].text = self._provisional_texts[-1].text.removesuffix(buffer)
+                self._provisional_chars = max(0, self._provisional_chars - len(buffer))
             if self._can_stream_compact_text():
                 self._start_part(continuation)
-                self._provisional_texts.append(_ProvisionalText(text=buffer, block=self._block))
+                self._append_provisional(buffer, block=self._block)
                 self._buffer = buffer
                 assert self._block is not None
                 self._block.extend(buffer)
             else:
-                self._provisional_texts.append(_ProvisionalText(text=buffer))
+                self._append_provisional(buffer)
             return
         await self.finish()
         self._index, self._thinking = index, thinking
@@ -891,9 +930,9 @@ class StreamRenderer:
                 self._index, self._thinking = index, False
                 if self.console.is_terminal and isinstance(self.console.file, PromptSurface):
                     self._start_part(continuation)
-                    self._provisional_texts.append(_ProvisionalText(text='', block=self._block))
+                    self._append_provisional('', block=self._block)
                 else:
-                    self._provisional_texts.append(_ProvisionalText(text=''))
+                    self._append_provisional('')
             return
         await self.finish()
         print_prompt(self.console, text)
@@ -919,17 +958,17 @@ class StreamRenderer:
             self._compact.close(trailing_blank=True)
         live_shown = False
         for item in self._provisional_texts:
-            if item.block is not None:
-                if item.text:
+            if item.block_ref is not None:
+                if item.has_text:
                     live_shown = True
-                else:
-                    item.block.clear()
+                elif (block := item.block_ref()) is not None:
+                    block.clear()
             elif item.text:
                 self._write_compact_text(item.text)
                 live_shown = False
         if live_shown:
             self.console.print()
-        self._provisional_texts.clear()
+        self._clear_provisional()
         self.console.file.flush()
 
     def _write_compact_text(self, text: str) -> None:
@@ -982,7 +1021,7 @@ class StreamRenderer:
             writer.abort()
         if self._compact is not None:
             self._compact.close(trailing_blank=True)
-            self._provisional_texts.clear()
+            self._clear_provisional()
         else:
             self._close_group()
         await anyio.sleep(0)
