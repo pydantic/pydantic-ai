@@ -1215,8 +1215,6 @@ requires-dist = [
     { name = "pydantic-ai-slim", extras = ["anthropic"], marker = "extra == 'anthropic'", editable = "../../pydantic_ai_slim" },
     { name = "pydantic-ai-slim", extras = ["cli"], marker = "extra == 'cli'", editable = "../../pydantic_ai_slim" },
     { name = "pydantic-ai-slim", extras = ["dbos"], marker = "extra == 'dbos'", editable = "../../pydantic_ai_slim" },
-    { name = "pydantic-ai-slim", extras = ["duckduckgo"], marker = "extra == 'code-mode'", editable = "../../pydantic_ai_slim" },
-    { name = "pydantic-ai-slim", extras = ["duckduckgo"], marker = "extra == 'codemode'", editable = "../../pydantic_ai_slim" },
     { name = "pydantic-ai-slim", extras = ["duckduckgo", "web-fetch"], marker = "extra == 'researcher'", editable = "../../pydantic_ai_slim" },
     { name = "pydantic-ai-slim", extras = ["jsonschema"], marker = "extra == 'dynamic-output'", editable = "../../pydantic_ai_slim" },
     { name = "pydantic-ai-slim", extras = ["mcp"], marker = "extra == 'day-ai'", editable = "../../pydantic_ai_slim" },

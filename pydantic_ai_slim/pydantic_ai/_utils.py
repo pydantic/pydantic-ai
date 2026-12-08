@@ -956,6 +956,17 @@ def dataclasses_no_defaults_repr(self: Any) -> str:
     return f'{self.__class__.__qualname__}({", ".join(kv_pairs)})'
 
 
+def dataclass_setstate(self: Any, state: dict[str, Any]) -> None:
+    """Unpickle a dataclass, filling `default_factory` fields missing from `state`, as in a pickle from before they existed.
+
+    A field with a plain `default` needs nothing: the class attribute stands in for it.
+    """
+    self.__dict__.update(state)
+    for f in fields(self):
+        if f.name not in self.__dict__ and f.default_factory is not MISSING:
+            self.__dict__[f.name] = f.default_factory()
+
+
 def own_annotations(cls: type) -> dict[str, Any]:
     """The annotations written on `cls` itself, without forcing lazy (PEP 649) evaluation.
 

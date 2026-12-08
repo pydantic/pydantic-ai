@@ -16,7 +16,7 @@ Alongside text, agents can accept image, audio, video, and document input.
 
 If you have a direct URL for the image, you can use [`ImageUrl`][pydantic_ai.ImageUrl]:
 
-```py {title="image_input.py" test="skip" lint="skip"}
+```py {title="image_input.py" lint="skip"}
 from pydantic_ai import Agent, ImageUrl
 
 agent = Agent(model='{{ openai:medium }}')
@@ -27,12 +27,14 @@ result = agent.run_sync(
     ]
 )
 print(result.output)
-#> This is the logo for Pydantic, a data validation and settings management library in Python.
+"""
+This is the logo for Pydantic, a data validation and settings management library in Python.
+"""
 ```
 
 If you have the image locally, you can also use [`BinaryContent`][pydantic_ai.BinaryContent]:
 
-```py {title="local_image_input.py" test="skip" lint="skip"}
+```py {title="local_image_input.py" test="skip - downloads an image over the network" lint="skip"}
 import httpx
 
 from pydantic_ai import Agent, BinaryContent
@@ -75,7 +77,7 @@ For documents, use [`DocumentUrl`][pydantic_ai.DocumentUrl] or [`BinaryContent`]
 
 If you have a direct URL for the document, you can use [`DocumentUrl`][pydantic_ai.DocumentUrl]:
 
-```py {title="document_input.py" test="skip" lint="skip"}
+```py {title="document_input.py" lint="skip"}
 from pydantic_ai import Agent, DocumentUrl
 
 agent = Agent(model='{{ anthropic:medium }}')
@@ -86,14 +88,16 @@ result = agent.run_sync(
     ]
 )
 print(result.output)
-#> This document is the technical report introducing Gemini 1.5, Google's latest large language model...
+"""
+This document is the technical report introducing Gemini 1.5, Google's latest large language model...
+"""
 ```
 
 Which document formats are supported varies by model. Pydantic AI sends a document of any media type that Python's `mimetypes` knows a file extension for, carrying the media type and, where the API wants one, the extension (such as `pdf` or `pptx`), and a model that can't read a format rejects it. Text-like content such as JSON or XML is inlined as text instead where the API has no file part.
 
 You can also use [`BinaryContent`][pydantic_ai.BinaryContent] to pass document data directly:
 
-```py {title="binary_content_input.py" test="skip" lint="skip"}
+```py {title="binary_content_input.py" test="skip - reads a local document.pdf" lint="skip"}
 from pathlib import Path
 from pydantic_ai import Agent, BinaryContent
 
@@ -119,7 +123,7 @@ print(result.output)
 
 You can use [`TextContent`][pydantic_ai.TextContent] to provide text input with additional metadata:
 
-```py {title="text_content_input.py" test="skip" lint="skip"}
+```py {title="text_content_input.py" lint="skip"}
 from pydantic_ai import Agent, TextContent
 
 agent = Agent(model='{{ openai:medium }}')
@@ -146,7 +150,7 @@ programmatically in your agent logic.
 
 Use [`StructuredContent`][pydantic_ai.StructuredContent] to pass a structured value as part of the user prompt, such as the state of the app the user is looking at, or the data a [decision model](models/decision.md#structured-input) should judge. The value stays structured in the message history, so a [history processor](message-history.md#processing-message-history) or an evaluator can read it back, while the model is sent it as text:
 
-```py {title="structured_content_input.py" test="skip"}
+```py {title="structured_content_input.py"}
 from pydantic import BaseModel
 
 from pydantic_ai import Agent, StructuredContent
@@ -228,7 +232,7 @@ A model API may be unable to download a file (e.g., because of crawling or acces
 
 In such cases, you can instruct Pydantic AI to download the file content locally and send that instead of the URL by setting `force_download` on the URL object:
 
-```py {title="force_download.py" test="skip" lint="skip"}
+```py {title="force_download.py" lint="skip"}
 from pydantic_ai import ImageUrl, AudioUrl, VideoUrl, DocumentUrl
 
 ImageUrl(url='https://example.com/image.png', force_download=True)
@@ -239,7 +243,7 @@ DocumentUrl(url='https://example.com/doc.pdf', force_download=True)
 
 When Pydantic AI downloads a file, it sends the `media_type` you passed if it differs from the one the URL's extension implies. Otherwise it uses the server's `Content-Type`, falling back to the URL's extension when the header is missing or generic (`application/octet-stream` or `binary/octet-stream`). Pass `media_type` explicitly for URLs without an extension, or for servers that report the wrong type:
 
-```py {title="explicit_media_type.py" test="skip" lint="skip"}
+```py {title="explicit_media_type.py" lint="skip"}
 from pydantic_ai import ImageUrl
 
 ImageUrl(url='https://example.com/receipt-123', media_type='image/png', force_download=True)
@@ -308,7 +312,7 @@ Follow the [Anthropic Files API docs](https://docs.anthropic.com/en/docs/build-w
 !!! note "Beta Feature"
     The Anthropic Files API is currently in beta. `AnthropicModel` automatically adds the required `anthropic-beta: files-api-2025-04-14` header when a request contains an Anthropic [`UploadedFile`][pydantic_ai.messages.UploadedFile], so you don't need to set it yourself.
 
-```py {title="uploaded_file_anthropic.py" test="skip" typecheck="skip - Model.system is typed as str rather than UploadedFileProviderName"}
+```py {title="uploaded_file_anthropic.py" test="skip - reads a local document.pdf and uploads it to the Anthropic Files API" typecheck="skip - Model.system is typed as str rather than UploadedFileProviderName"}
 import asyncio
 
 from pydantic_ai import Agent, UploadedFile
@@ -343,7 +347,7 @@ asyncio.run(main())
 
 Follow the [OpenAI Files API docs](https://platform.openai.com/docs/api-reference/files/create) to upload files. You can access the underlying OpenAI client via `provider.client`.
 
-```py {title="uploaded_file_openai.py" test="skip" typecheck="skip - Model.system is typed as str rather than UploadedFileProviderName"}
+```py {title="uploaded_file_openai.py" test="skip - reads a local document.pdf and uploads it to the OpenAI Files API" typecheck="skip - Model.system is typed as str rather than UploadedFileProviderName"}
 import asyncio
 
 from pydantic_ai import Agent, UploadedFile
@@ -384,7 +388,7 @@ asyncio.run(main())
 
 Follow the [Google Files API docs](https://ai.google.dev/gemini-api/docs/files) to upload files. You can access the underlying Google GenAI client via `provider.client`.
 
-```py {title="uploaded_file_google.py" test="skip" typecheck="skip - Model.system is typed as str rather than UploadedFileProviderName"}
+```py {title="uploaded_file_google.py" test="skip - reads a local document.pdf and uploads it to the Gemini Files API" typecheck="skip - Model.system is typed as str rather than UploadedFileProviderName"}
 import asyncio
 
 from pydantic_ai import Agent, UploadedFile
@@ -423,9 +427,7 @@ For Bedrock, files must be uploaded to S3 separately (e.g., using [boto3](https:
 !!! note "`media_type` may be required"
     Bedrock requires `media_type` when the file extension is ambiguous or missing. For S3 URLs with clear extensions like `.pdf`, `.png`, etc., it can be inferred automatically.
 
-```py {title="uploaded_file_bedrock.py" test="skip" typecheck="skip - Model.system is typed as str rather than UploadedFileProviderName"}
-import asyncio
-
+```py {title="uploaded_file_bedrock.py" typecheck="skip - Model.system is typed as str rather than UploadedFileProviderName"}
 from pydantic_ai import Agent, UploadedFile
 from pydantic_ai.models.bedrock import BedrockConverseModel
 
@@ -443,11 +445,10 @@ async def main():
         ),
     ])
     print(result.output)
-    #> The document discusses the main topics and key findings...
-
-
-asyncio.run(main())
+    #> This document outlines the PDF specification version 1.4.
 ```
+
+_(This example is complete, it can be run "as is" — you'll need to add `asyncio.run(main())` to run `main`.)_
 
 !!! note
     You can optionally specify a `bucketOwner` query parameter if the bucket is not owned by the account making the request: `s3://my-bucket/document.pdf?bucketOwner=123456789012`
@@ -456,7 +457,7 @@ asyncio.run(main())
 
 Follow the [xAI Files API docs](https://docs.x.ai/docs/guides/files) to upload files. You can access the underlying xAI client via `provider.client`.
 
-```py {title="uploaded_file_xai.py" test="skip" typecheck="skip - Model.system is typed as str rather than UploadedFileProviderName"}
+```py {title="uploaded_file_xai.py" test="skip - reads a local document.pdf and uploads it to the xAI Files API" typecheck="skip - Model.system is typed as str rather than UploadedFileProviderName"}
 import asyncio
 
 from pydantic_ai import Agent, UploadedFile
