@@ -114,6 +114,7 @@ def test_is_google_files_api_url(url: str, expected: bool):
     ],
 )
 def test_is_provider_file_url(url: str, expected: bool):
+    """Pin classification directly: the URL forms here (IDNA hosts, encoded dots, over-long hosts, URLs that fail to parse) reach no recorded request."""
     assert is_provider_file_url(url) is expected
 
 
