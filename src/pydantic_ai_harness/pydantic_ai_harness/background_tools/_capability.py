@@ -660,12 +660,14 @@ class BackgroundTools(AbstractCapability[AgentDepsT]):
 
             try:
                 await _run_call(ctx, partial(_collect_failure, _call, errors))
-                if errors:
-                    self._failed = True
-                    _raise_failure(tool_name, errors[0])
             finally:
                 # Core counts a successful call when the tool body returns, replacing this reservation.
                 self._release(ctx, work_id)
+                # Checked here, so a failure the call raised still ends the run if the task is cancelled before the
+                # group exits, as a pending model response cancels the calls still live.
+                if errors:
+                    self._failed = True
+                    _raise_failure(tool_name, errors[0])
 
         return _run
 
