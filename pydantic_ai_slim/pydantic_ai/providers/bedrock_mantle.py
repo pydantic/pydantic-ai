@@ -83,7 +83,7 @@ def bedrock_mantle_model_profile(model_name: str) -> ModelProfile:
         if interface == 'openai-responses' and is_openai_computer_use_model(base_model_name)
         else frozenset(),
     )
-    if interface == 'openai-responses':
+    if interface == 'openai-responses' and not base_model_name.startswith('gpt-6.1-sol'):
         # GPT-5.x on `/openai/v1` accepts a `system` message after a tool result, keeps it in place (the prompt-cache
         # hit reaches past it) and follows it, on Responses and Chat Completions (checked live with `gpt-5.6-luna`,
         # 2026-11-24). GPT-OSS on `/v1/responses` stays off: `gpt-oss-120b` answers as if the message weren't there.
