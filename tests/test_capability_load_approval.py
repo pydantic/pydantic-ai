@@ -220,6 +220,10 @@ async def test_resume_from_history_keeps_an_approved_load() -> None:
 
 
 def test_require_approval_validation_matches_true() -> None:
+    """`'require-approval'` is rejected wherever `True` is.
+
+    Not a VCR test: the errors are raised at construction, before any model request.
+    """
     for value in (True, 'require-approval'):
         with pytest.raises(UserError, match='stable explicit `id` values'):
             Agent(FunctionModel(_model_requests_load), capabilities=[Capability[object](defer_loading=value)])
@@ -239,7 +243,8 @@ def test_require_approval_validation_matches_true() -> None:
 def test_misspelled_require_approval_is_rejected() -> None:
     """A typo like `'require_approval'`, with an underscore, would leave the capability always on, so it's an error.
 
-    The server is native only, so no local MCP toolset is built, which would need the `mcp` package.
+    The server is native only, so no local MCP toolset is built, which would need the `mcp` package. Not a VCR test:
+    the error is raised while the spec is turned into an agent, before any model request.
     """
     mcp = {
         'url': 'https://mcp.example.com/sse',
@@ -254,6 +259,7 @@ def test_misspelled_require_approval_is_rejected() -> None:
 
 
 def test_require_approval_round_trips_through_a_spec() -> None:
+    """`'require-approval'` survives `Agent.from_spec`. Not a VCR test: the spec is built before any model request."""
     pytest.importorskip('mcp', reason='mcp package not installed')
     agent = Agent.from_spec(
         {
