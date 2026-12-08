@@ -282,6 +282,8 @@ class ModalSandboxBackend(WorkspaceBackend, SupportsCommands, SupportsFilesystem
         # Checked here, as `ModalSandbox` does, so a bad value fails before any app lookup or image build.
         if idle_timeout is not None and (type(idle_timeout) is not int or idle_timeout < 1):
             raise ValueError('idle_timeout must be a positive integer or None')
+        if type(allow_internet_access) is not bool:
+            raise ValueError('allow_internet_access must be a bool')
         _check_image(image)
         check_env_types(env)
         self._ref = ref if sandbox is None else WorkspaceRef(provider='modal', id=sandbox.object_id)

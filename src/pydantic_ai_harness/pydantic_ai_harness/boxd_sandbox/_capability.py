@@ -85,9 +85,6 @@ class BoxdSandbox(AbstractCapability[AgentDepsT]):
     """Idle network seconds before boxd suspends a newly created machine; `0` disables it, and
     `None` keeps the organization's default. A command wakes a suspended machine."""
 
-    auto_suspend_timeout: int | None = None
-    """Deprecated: renamed to `idle_timeout`."""
-
     working_dir: str | None = None
     """Absolute directory commands start in and relative paths resolve against; `None` uses the
     machine's own (`/home/boxd`). Created on a new machine; an attached machine must already have it."""
@@ -116,6 +113,9 @@ class BoxdSandbox(AbstractCapability[AgentDepsT]):
     """Give the agent the machine's desktop for [`ComputerUse`][pydantic_ai_harness.computer_use.ComputerUse]:
     `True` for 1280x800, or a `(width, height)`."""
 
+    auto_suspend_timeout: int | None = None
+    """Deprecated: renamed to `idle_timeout`."""
+
     def __post_init__(self) -> None:
         reject_defer_loading('BoxdSandbox', self.defer_loading)
         # Checked here rather than at the first workspace operation, so a bad value fails where it is written.
@@ -124,6 +124,7 @@ class BoxdSandbox(AbstractCapability[AgentDepsT]):
         if self.auto_suspend_timeout is not None:
             if self.idle_timeout is not None:
                 raise TypeError('Pass `idle_timeout` only: `auto_suspend_timeout` is its deprecated name.')
+            check_integer('auto_suspend_timeout', self.auto_suspend_timeout, minimum=0)
             warn_argument_renamed('BoxdSandbox', 'auto_suspend_timeout', 'idle_timeout', stacklevel=4)
             self.idle_timeout, self.auto_suspend_timeout = self.auto_suspend_timeout, None
         check_integer('idle_timeout', self.idle_timeout, minimum=0, optional=True)

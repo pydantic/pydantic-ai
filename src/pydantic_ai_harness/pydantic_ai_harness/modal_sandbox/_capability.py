@@ -280,6 +280,8 @@ class ModalSandbox(AbstractCapability[AgentDepsT]):
                 f'seconds, got {sandbox_timeout!r}.'
             )
         check_integer('idle_timeout', idle_timeout, optional=True)
+        if type(allow_internet_access) is not bool:
+            raise UserError(f'allow_internet_access must be a bool, got {allow_internet_access!r}.')
         check_working_dir(working_dir)
         check_path_authority(path_authority)
         checked_desktop_size(desktop)

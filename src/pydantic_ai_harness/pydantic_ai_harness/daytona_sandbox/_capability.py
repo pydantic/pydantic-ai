@@ -70,9 +70,6 @@ class DaytonaSandbox(AbstractCapability[AgentDepsT]):
     `None` keeps Daytona's default (15 minutes for a container; a VM pauses after 60 instead). Attaching
     starts a stopped or paused sandbox again."""
 
-    auto_stop_interval: int | None = None
-    """Deprecated: pass `idle_timeout`, in seconds."""
-
     allow_internet_access: bool = True
     """Whether a newly created sandbox may reach the internet. When `False`, Daytona's Tier 3 and 4
     block everything; lower tiers keep package registries, GitHub, and AI APIs reachable."""
@@ -105,6 +102,9 @@ class DaytonaSandbox(AbstractCapability[AgentDepsT]):
     for 1280x800, or its `(width, height)`. The size applies to a new sandbox. A sandbox the run attaches to keeps its
     own size."""
 
+    auto_stop_interval: int | None = None
+    """Deprecated: pass `idle_timeout`, in seconds."""
+
     def __post_init__(self) -> None:
         reject_defer_loading('DaytonaSandbox', self.defer_loading)
         # Checked here rather than at the first workspace operation, so a bad value fails where it is written.
@@ -132,7 +132,6 @@ class DaytonaSandbox(AbstractCapability[AgentDepsT]):
         defer_loading: bool = False,
         snapshot: str | None = None,
         idle_timeout: int | None = None,
-        auto_stop_interval: int | None = None,
         allow_internet_access: bool = True,
         working_dir: str | None = None,
         env: Mapping[str, str] | None = None,
@@ -140,6 +139,7 @@ class DaytonaSandbox(AbstractCapability[AgentDepsT]):
         path_authority: Mapping[str, Authority] | None = None,
         secrets: Mapping[str, str] | None = None,
         desktop: bool | tuple[int, int] = False,
+        auto_stop_interval: int | None = None,
     ) -> DaytonaSandbox[Any]:
         """Build from an agent spec, naming the fields a spec can express.
 
@@ -153,7 +153,6 @@ class DaytonaSandbox(AbstractCapability[AgentDepsT]):
             defer_loading=defer_loading,
             snapshot=snapshot,
             idle_timeout=idle_timeout,
-            auto_stop_interval=auto_stop_interval,
             allow_internet_access=allow_internet_access,
             working_dir=working_dir,
             env=env,
@@ -161,6 +160,7 @@ class DaytonaSandbox(AbstractCapability[AgentDepsT]):
             path_authority=path_authority,
             secrets=secrets,
             desktop=desktop,
+            auto_stop_interval=auto_stop_interval,
         )
 
     def backend(self, ref: WorkspaceRef) -> DaytonaSandboxBackend:

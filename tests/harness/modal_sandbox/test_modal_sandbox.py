@@ -566,6 +566,13 @@ def test_idle_timeout_must_be_a_positive_integer_or_none(value: Any) -> None:
         ModalSandbox(idle_timeout=value)
 
 
+def test_allow_internet_access_must_be_a_bool() -> None:
+    with pytest.raises(UserError, match="allow_internet_access must be a bool, got 'false'"):
+        ModalSandbox(allow_internet_access='false')  # pyright: ignore[reportArgumentType]
+    with pytest.raises(ValueError, match='allow_internet_access must be a bool'):
+        ModalSandboxBackend(allow_internet_access='false')  # pyright: ignore[reportArgumentType]
+
+
 @pytest.mark.parametrize('working_dir', ['relative/dir', '', 'C:\\work'])
 def test_working_dir_must_be_an_absolute_posix_path(working_dir: str) -> None:
     with pytest.raises(UserError, match='working_dir must be an absolute POSIX path or None'):
