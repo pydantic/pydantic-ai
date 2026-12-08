@@ -609,8 +609,8 @@ class ToolOutputLimits(AbstractCapability[AgentDepsT]):
 
         if isinstance(action, Spill):
             if ctx.ephemeral_turn is not None:
-                # A side turn writes nothing durable, so it takes the fallback instead of spilling.
-                return await self._fallback(ctx, call, action.then, unit)
+                # A side turn writes nothing durable, so it truncates (or takes the fallback) instead of spilling.
+                return await self._apply(ctx, call, action.then or Truncate(), unit)
             return await self._spill(ctx, call, action, unit)
 
         return await self._summarize_action(ctx, call, action, unit)

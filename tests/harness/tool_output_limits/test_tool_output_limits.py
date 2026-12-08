@@ -123,6 +123,7 @@ def _make_ctx(
         # The hook reads the step the run is on, so a fake context needs one; nothing here may read
         # the history, which the integration tests cover by compacting it away mid-run.
         run_step: int = 0
+        ephemeral_turn: None = None
 
         def tool_name_for_kind(self, kind: object) -> str | None:
             return None
@@ -2130,10 +2131,10 @@ class TestAgentIntegration:
         assert [handle.count('/') for handle in handles] == [1, 1]
 
 
-async def test_side_turn_takes_the_fallback_instead_of_spilling(tmp_path: Path):
+@pytest.mark.parametrize('spill', [Spill(then=Truncate(max_chars=50)), Spill()])
+async def test_side_turn_takes_the_fallback_instead_of_spilling(tmp_path: Path, spill: Spill):
     cap: ToolOutputLimits[object] = ToolOutputLimits(
-        bands=[Band(over=100, action=Spill(then=Truncate(max_chars=50)))],
-        store=LocalFileOverflowStore(base_dir=tmp_path),
+        bands=[Band(over=100, action=spill)], store=LocalFileOverflowStore(base_dir=tmp_path)
     )
     agent = Agent(TestModel(call_tools=['big_tool']), capabilities=[cap])
 
@@ -2143,5 +2144,5 @@ async def test_side_turn_takes_the_fallback_instead_of_spilling(tmp_path: Path):
 
     side = await agent.run_ephemeral('Look', tools=['big_tool'])
     returned = _big_tool_return(side.ephemeral_messages())
-    assert len(str(returned.content)) < 500
+    assert len(str(returned.content)) < len('data line\n' * 500)
     assert not any(tmp_path.rglob('*.*'))
