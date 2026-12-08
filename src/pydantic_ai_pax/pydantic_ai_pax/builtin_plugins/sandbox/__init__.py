@@ -42,7 +42,6 @@ from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.toolsets import FunctionToolset
 from pydantic_ai.workspaces import (
-    AuthorityWorkspace,
     CommandResult,
     Workspace,
     WorkspaceBackend,
@@ -87,12 +86,7 @@ from pydantic_ai_pax.plugins import (
 )
 from pydantic_ai_pax.plugins.keys import choose_key
 from pydantic_ai_pax.runtime.imported_history import imported_context
-from pydantic_ai_pax.runtime.session import (
-    ConversationWorkspace,
-    LocalWrapper,
-    ShellLineWorkspace,
-    session_folder_authority,
-)
+from pydantic_ai_pax.runtime.session import ConversationWorkspace, LocalWrapper, ShellLineWorkspace
 from pydantic_ai_pax.ui.menus.dialogs import RUNNERS, TerminalDialogs
 from pydantic_ai_pax.ui.rendering import theme
 from pydantic_ai_pax.ui.rendering.status import StatusLink, StatusSegment
@@ -276,11 +270,7 @@ class _ConversationSandbox(ConversationWorkspace[None]):
             # A run of the conversation on screen without its history, such as a Monty cell or a task prompt.
             messages = conversation.messages
             ref = history_sandbox(messages)
-        if (ref := _owned(ref)) is None:
-            return None
-        workspace = self._workspace(ref, messages)
-        authority = session_folder_authority()
-        return workspace if authority == 'operator' else AuthorityWorkspace(workspace, authority=authority)
+        return None if (ref := _owned(ref)) is None else self._workspace(ref, messages)
 
     async def after_model_request(
         self, ctx: RunContext[None], *, request_context: ModelRequestContext, response: ModelResponse
@@ -299,7 +289,7 @@ class _ConversationSandbox(ConversationWorkspace[None]):
             name=f'the {self.plugin.sandbox(ref, messages).provider.title} sandbox',
         )
 
-    def _workspace(self, ref: WorkspaceRef, messages: Sequence[ModelMessage]) -> Workspace:
+    def _workspace(self, ref: WorkspaceRef, messages: Sequence[ModelMessage]) -> WorkspaceBackend:
         """The sandbox `ref` names, with the variables `request_env` gave it; agent runs and `!` lines both use it."""
         sandbox = self.plugin.sandbox(ref, messages)
         # The provider's backend stays unwrapped on `_Sandbox`, as `provider.close` keys its clients by it.

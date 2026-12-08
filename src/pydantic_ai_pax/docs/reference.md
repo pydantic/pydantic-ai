@@ -293,8 +293,10 @@ sent with its own request only, at its end, so the history before it stays in th
 prompt cache. Files the agent read with `shell`, or with `pathlib` inside `run_code`,
 are not recorded. In a [sandbox](#sandboxes-sandbox), the files checked are the
 sandbox's, and each check reads every recorded file there, a few round trips per
-file. In an untrusted folder, the notice reaches the model as the folder's data,
-not as your instructions. Records are kept in memory while Pax runs, so restarting
+file. In an untrusted local folder, the notice reaches the model as the folder's data,
+not as your instructions; a `/sandbox` conversation does not take the folder trust
+decision yet (see [Folder trust](#folder-trust)), so notices there carry operator
+authority. Records are kept in memory while Pax runs, so restarting
 Pax or reloading `coder` starts without them. The setting is tagged
 `coder-report-stale-files`, so an older Pax build ignores a saved value.
 
