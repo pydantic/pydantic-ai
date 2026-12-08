@@ -125,6 +125,16 @@ def test_ordering_is_innermost() -> None:
 
 
 @requires_onnx
+async def test_before_run_load_failure_is_a_user_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    def broken(self: PromptDefense) -> None:
+        raise OSError('simulated load')
+
+    monkeypatch.setattr(PromptDefense, 'warmup_tier2', broken)
+    with pytest.raises(UserError, match='could not load the semantic classifier: simulated load'):
+        await PromptInjectionDefender(semantic_detection=True).before_run(_make_ctx())
+
+
+@requires_onnx
 async def test_before_run_warms_semantic(monkeypatch: pytest.MonkeyPatch) -> None:
     warmups: list[bool] = []
 
@@ -156,7 +166,7 @@ def _broken_inference(*args: object) -> list[float]:
 @requires_onnx
 async def test_supplied_defense_load_failure_fails_the_run() -> None:
     defense = PromptDefense(block_high_risk=True, tier2_config={'onnx_model_path': '/nonexistent'})
-    with pytest.raises(Exception, match='No such file'):
+    with pytest.raises(UserError, match='could not load the semantic classifier: No such file'):
         await _run(PromptInjectionDefender(defense), PLAIN)
 
 
@@ -462,6 +472,18 @@ async def test_inference_failure_fails_the_run_through_the_classify_operation(
     )
     agent = _durable_agent(defender, PLAIN['note'])
     with pytest.raises(RuntimeError, match='Inference error'):
+        await agent.run('go')
+    bound = RecordingDurability.from_agent(agent)
+    assert bound is not None
+    assert bound.calls[-1][0].endswith('__capability__defender.classify')
+
+
+@requires_onnx
+async def test_load_failure_is_a_user_error_in_the_classify_operation() -> None:
+    """Durable engines don't retry a `UserError`."""
+    defense = PromptDefense(block_high_risk=True, tier2_config={'onnx_model_path': '/nonexistent'})
+    agent = _durable_agent(PromptInjectionDefender(defense, id='defender'), PLAIN['note'])
+    with pytest.raises(UserError, match='could not load the semantic classifier'):
         await agent.run('go')
     bound = RecordingDurability.from_agent(agent)
     assert bound is not None

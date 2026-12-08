@@ -212,7 +212,7 @@ capability = PromptInjectionDefender(defense)
 
 A supplied defense owns its blocking and detection configuration. If it enables the
 local ML classifier and ONNX Runtime is installed, the capability loads the model
-before classifying, and a load failure fails the run. Without ONNX Runtime, the
+before classifying, and a load failure raises `UserError`. Without ONNX Runtime, the
 classifier is skipped and pattern detection decides. To pay the load time before the first tool
 result, call `defense.warmup_tier2()` during application startup (on the worker,
 under durable execution).
@@ -220,15 +220,16 @@ under durable execution).
 ## Classifier failures
 
 With `block_high_risk=True` or a supplied `defense`, the run fails with a
-`RuntimeError` when ONNX Runtime is installed, the semantic classifier cannot
-classify a result, and the defense would otherwise allow it. A supplied defense is
+`RuntimeError` when ONNX Runtime is installed and the semantic classifier cannot
+classify a result, unless the defense already blocks that result. A supplied defense is
 treated this way whether or not it blocks. A result with no text to classify is not
 a failure. Report-only mode with `semantic_detection=True` continues the run after
 an inference failure. Tier 3 provider failures follow StackOne Defender's own
 handling.
-Under durable execution, the engine's retry policy applies to the failing `classify`
-operation, so the run fails once the attempts are exhausted. Temporal's default policy
-has no attempt limit. Set `maximum_attempts` on the `retry_policy` in
+Under durable execution, a model load failure raises `UserError`, which durable
+engines do not retry. For the `RuntimeError` above, the engine's retry policy applies to
+the `classify` operation, so the run fails once the attempts are exhausted. Temporal's
+default policy has no attempt limit. Set `maximum_attempts` on the `retry_policy` in
 `TemporalDurability(activity_config=...)`, and keep a `start_to_close_timeout` there.
 
 ## Further reading

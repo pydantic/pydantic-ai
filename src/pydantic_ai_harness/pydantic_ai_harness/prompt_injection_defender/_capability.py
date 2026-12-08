@@ -148,8 +148,8 @@ class PromptInjectionDefender(AbstractCapability[AgentDepsT]):
     the client, so they are not classified here.
 
     When ONNX Runtime is installed, a supplied defense's classifier is loaded before it classifies,
-    and a load failure fails the run. With `block_high_risk=True` or a supplied `defense`, a
-    classifier failure on a result the defense would otherwise allow fails the run too.
+    and a load failure raises `UserError`. With `block_high_risk=True` or a supplied `defense`, a
+    classifier failure on a result the defense doesn't already block fails the run too.
 
     Inside a durable workflow or flow, semantic warmup and, with `semantic_detection` or a supplied
     `defense`, classification are durable operations addressed by the capability's `id`. It has no
@@ -290,7 +290,14 @@ class PromptInjectionDefender(AbstractCapability[AgentDepsT]):
 
     @durable_operation('warmup')
     async def _warmup(self, ctx: RunContext[AgentDepsT]) -> None:
-        await anyio.to_thread.run_sync(self._defense.warmup_tier2)
+        await self._load_classifier()
+
+    async def _load_classifier(self) -> None:
+        try:
+            await anyio.to_thread.run_sync(self._defense.warmup_tier2)
+        except Exception as error:
+            # Durable engines don't retry a `UserError`: a bad model path or runtime fails the same way every time.
+            raise UserError(f'PromptInjectionDefender could not load the semantic classifier: {error}') from error
 
     async def after_tool_execute(
         self,
@@ -328,7 +335,7 @@ class PromptInjectionDefender(AbstractCapability[AgentDepsT]):
         # Here rather than in `before_run`, so the worker that classifies is the one that loads, and existing
         # durable histories gain no operation. A no-op once loaded or without Tier 2.
         if _has_onnx_runtime():
-            await anyio.to_thread.run_sync(self._defense.warmup_tier2)
+            await self._load_classifier()
         return await self._defend(payloads, tool_name)
 
     async def _defend(self, payloads: list[object], tool_name: str) -> list[DefenseResult]:
