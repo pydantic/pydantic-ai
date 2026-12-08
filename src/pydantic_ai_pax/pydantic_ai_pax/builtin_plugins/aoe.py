@@ -443,11 +443,11 @@ class _Reporter:
                 except asyncio.CancelledError:
                     pass
             if self.hooks is not None:
-                try:
-                    for name in ('status', 'idle'):
+                for name in ('status', 'idle'):
+                    try:
                         await run_sync(self.hooks.remove, name)
-                except OSError:
-                    _LOGGER.debug('aoe: could not remove the status files', exc_info=True)
+                    except OSError:
+                        _LOGGER.debug('aoe: could not remove %s', name, exc_info=True)
 
 
 @dataclass

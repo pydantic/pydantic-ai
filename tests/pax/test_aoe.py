@@ -800,6 +800,24 @@ async def test_a_failed_mapping_write_is_tried_again(
     await loaded.dispatch(SessionEnd(reason='exit'))
 
 
+async def test_a_failed_status_removal_still_removes_idle(
+    env: Fixture, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    remove = aoe.HookFiles.remove
+
+    def stuck(self: aoe.HookFiles, name: str) -> None:
+        if name == 'status':
+            raise PermissionError(name)
+        remove(self, name)
+
+    monkeypatch.setattr(aoe.HookFiles, 'remove', stuck)
+    loaded = await load(make_session(tmp_path), idle=lambda: True)
+    await env.write('idle', 'true')
+    await env.status('idle')
+    await loaded.dispatch(SessionEnd(reason='exit'))
+    assert (env.directory / 'status').exists() and not (env.directory / 'idle').exists()
+
+
 def test_the_module_imports_without_posix_open_flags(monkeypatch: pytest.MonkeyPatch) -> None:
     # Windows has neither, and the plugin must load there to stay inert.
     monkeypatch.delattr(os, 'O_NOFOLLOW')
