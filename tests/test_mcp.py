@@ -870,7 +870,9 @@ class TestMCPToolsetIntegration:
         """
         tasks_before = asyncio.all_tasks()
         toolset = MCPToolset(
-            StdioTransport(command='python', args=['-m', 'tests.mcp_server']), sampling_model=TestModel()
+            StdioTransport(command='python', args=['-m', 'tests.mcp_server']),
+            sampling_model=TestModel(),
+            init_timeout=READINESS_WAIT_TIMEOUT,
         )
         # A name skips the agent's name inference, which reads this frame's `f_locals`. Before Python 3.13, that
         # read leaves a snapshot of the locals on the frame, which would still hold `toolset` after the `del` below.
@@ -950,7 +952,7 @@ class TestMCPToolsetIntegration:
             seen.append(None if run_context is None else run_context.run_id)
 
         transport = make_transport()
-        toolset = MCPToolset(transport, log_handler=log_handler)
+        toolset = MCPToolset(transport, log_handler=log_handler, init_timeout=READINESS_WAIT_TIMEOUT)
         result = await Agent(TestModel(call_tools=[tool_name]), name='stdio_agent', toolsets=[toolset]).run('Hello')
         await transport.close()
         assert seen == [result.run_id if sees_the_run else None]
@@ -1256,7 +1258,7 @@ class TestMCPToolsetIntegration:
         """Connecting a kept-alive stdio transport without the run context gives the caller's back afterwards."""
         transport = StdioTransport(command='python', args=['-m', 'tests.mcp_server'])
         with set_current_run_context(run_context):
-            async with MCPToolset(transport):
+            async with MCPToolset(transport, init_timeout=READINESS_WAIT_TIMEOUT):
                 assert get_current_run_context() is run_context
         await transport.close()
 
@@ -4323,8 +4325,9 @@ class TestMCPToolAnnotations:
         assert annotations == snapshot(
             PaiToolAnnotations(read_only=True, destructive=False, idempotent=True, open_world=False)
         )
-        # MCP has no long-running hint, so an MCP tool never sets it.
+        # MCP has no long-running or model-facing hint, so an MCP tool never sets them.
         assert annotations is not None and annotations.long_running is None
+        assert annotations.model_facing is None
 
     async def test_unannotated_tool_has_no_annotations(
         self, annotations_server: FastMCP[None], run_context: RunContext[None]
