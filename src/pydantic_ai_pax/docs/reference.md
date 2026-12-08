@@ -2957,7 +2957,7 @@ Pax for a new tool it can write a plugin file into the plugins folder and use it
 restart or `/plugins reload`.
 
 - Only plugin files in the plugins folder qualify, not symlinks. Plugins from elsewhere (a project's, a package's),
-  process-scoped plugins, and a plugin the turn started with that may enforce a policy (its capabilities hook the
+  process-scoped plugins, and a plugin loaded other than by this turn's own `load_plugin` that may enforce a policy (its capabilities hook the
   run or build themselves per run, or it handles `turn_start`, which can rewrite or refuse a prompt) are left to
   you, with `/plugins reload NAME`. A new drop-in's scope is only known once its file is imported, so a
   process-scoped one has run its module-level code before it is refused.

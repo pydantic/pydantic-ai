@@ -1,5 +1,5 @@
 {
   "against": "v2.79.0",
-  "reason": "Pax 0.x: adds the built-in `cdp_browser` plugin off by default (#16457, `/plugins enable cdp_browser` opts in), and two built-ins enabled by default: `diffs` (#16103) only registers the `/diffs` command, and `plugin_loading` (#15546) gives the model `load_plugin`, which asks for approval outside `/permissions full` and while plan mode is on, and is denied headless; `/plugins disable NAME` opts out of each. Also adds one disabled `web_search` declaration (#15041); nothing loads or runs until a user enables it. Every other declaration is unchanged.",
+  "reason": "Pax 0.x: adds the built-in `cdp_browser` plugin off by default (#16457, `/plugins enable cdp_browser` opts in), and two built-ins enabled by default: `diffs` (#16103) only registers the `/diffs` command, and `plugin_loading` (#15546) gives the model `load_plugin`, which asks for approval outside `/permissions full` and while plan mode is on, and is denied headless unless `/permissions full`; `/plugins disable NAME` opts out of each. Also adds one disabled `web_search` declaration (#15041); nothing loads or runs until a user enables it. Every other declaration is unchanged.",
   "pull_request": "https://github.com/pydantic/pydantic-ai/pull/15546"
 }

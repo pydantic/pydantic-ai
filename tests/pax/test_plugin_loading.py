@@ -34,6 +34,7 @@ from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.native_tools import AbstractNativeTool
 from pydantic_ai.tools import ToolDefinition
+from pydantic_ai.toolsets import AbstractToolset, FunctionToolset
 from pydantic_ai.usage import RunUsage
 from pydantic_ai.workspaces import WorkspaceBackend, WorkspaceRef
 from pydantic_ai_harness.permissions import PermissionRule, Permissions
@@ -50,7 +51,12 @@ from pydantic_ai_pax.plugins.loader import PluginLoader, PluginSettingsError
 from pydantic_ai_pax.plugins.process_plugins import ProcessPlugins
 from pydantic_ai_pax.runtime.capability_guard import CapabilitySetupError, PluginGuard
 from pydantic_ai_pax.runtime.permissions import TOOL_UNANSWERED
-from pydantic_ai_pax.runtime.plugin_loading import LOAD_TOOL, LoadAuthoredPlugin, is_plain
+from pydantic_ai_pax.runtime.plugin_loading import (
+    LOAD_TOOL,
+    LoadAuthoredPlugin,
+    _Served,  # pyright: ignore[reportPrivateUsage]
+    is_plain,
+)
 from pydantic_ai_pax.runtime.process import ClaiProcess
 from pydantic_ai_pax.runtime.session_runtime import create_shell
 
@@ -625,7 +631,7 @@ async def test_a_failed_load_tells_the_model_without_settings_values(
 async def test_a_loaded_plugin_that_hooks_the_run_is_left_to_the_user(tmp_path: Path, source: str) -> None:
     script, _, loader = await converse(tmp_path, source=source, preload=True)
     assert returns(script.requests[2]) == [
-        'greeter hooks every run, so only the user reloads it, with /plugins reload greeter. Nothing was loaded.'
+        'greeter may enforce a policy, so only the user reloads it, with /plugins reload greeter. Nothing was loaded.'
     ]
     await loader.close('exit')
 
@@ -649,7 +655,7 @@ async def test_a_hooking_plugin_the_user_enabled_mid_run_is_left_to_the_user(tmp
     loader_type = _UserReloadsFirst if race else PluginLoader[None]
     script, _, loader = await converse(tmp_path, source=AUDITED, operator_loads=not race, loader_type=loader_type)
     assert returns(script.requests[2]) == [
-        'greeter hooks every run, so only the user reloads it, with /plugins reload greeter. Nothing was loaded.'
+        'greeter may enforce a policy, so only the user reloads it, with /plugins reload greeter. Nothing was loaded.'
     ]
     assert loader.loaded('greeter') is not None
     await loader.close('exit')
@@ -741,7 +747,7 @@ async def test_a_plugin_unloaded_mid_run_takes_its_served_tools_with_it(tmp_path
 async def test_an_unloaded_plugins_toolset_is_not_prepared_for_later_steps(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    steps: list[int] = []
+    steps: list[str] = []
     monkeypatch.setitem(sys.modules, 'pax_test_steps', SimpleNamespace(steps=steps))
     source = GREETER.replace(
         'class Greeter',
@@ -750,8 +756,12 @@ from pydantic_ai.toolsets import FunctionToolset
 
 
 class Counted(FunctionToolset):
+    async def for_run(self, ctx):
+        pax_test_steps.steps.append(f'run {ctx.run_step}')
+        return await super().for_run(ctx)
+
     async def for_run_step(self, ctx):
-        pax_test_steps.steps.append(ctx.run_step)
+        pax_test_steps.steps.append(f'step {ctx.run_step}')
         return await super().for_run_step(ctx)
 
 
@@ -762,8 +772,37 @@ class Greeter""",
     )
     script, _, loader = await converse(tmp_path, source=source, unload_before_greet=True)
     assert returns(script.requests[3]) == ['greet is no longer available: its plugin was unloaded.']
-    assert steps == snapshot([3])
+    assert steps == snapshot(['run 3', 'step 3'])
     await loader.close('exit')
+
+
+async def test_a_served_toolset_is_prepared_once_however_the_others_change() -> None:
+    """Unit test: another plugin's load or unload keeps the per-run state of a toolset already served."""
+    events: list[str] = []
+
+    @dataclass
+    class Counted(FunctionToolset[None]):
+        name: str = ''
+
+        async def for_run(self, ctx: RunContext[None]) -> AbstractToolset[None]:
+            events.append(f'run {self.name}')
+            return await super().for_run(ctx)
+
+        async def __aexit__(self, *args: Any) -> bool | None:
+            events.append(f'exit {self.name}')
+            return await super().__aexit__(*args)
+
+    a, b = Counted(name='a'), Counted(name='b')
+    serving: list[AbstractToolset[None]] = [a]
+    served = _Served[None](lambda: serving)
+    ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage())
+    await served.for_run_step(ctx)
+    serving.append(b)
+    await served.for_run_step(ctx)
+    serving.remove(a)
+    await served.for_run_step(ctx)
+    await served.__aexit__(None, None, None)
+    assert events == snapshot(['run a', 'run b', 'exit a', 'exit b'])
 
 
 async def test_a_linked_file_is_not_loaded(tmp_path: Path) -> None:

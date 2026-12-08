@@ -43,14 +43,88 @@ LOAD_TOOL = 'load_plugin'
 
 
 @dataclass
+class _Served(AbstractToolset[DepsT]):
+    """A run's served toolsets: each prepared and entered when it's first served, and exited once withdrawn."""
+
+    serving: Callable[[], list[AbstractToolset[DepsT]]]
+    # Each served toolset, the instance entered for it, and the one prepared for this step.
+    _active: list[tuple[AbstractToolset[DepsT], AbstractToolset[DepsT], AbstractToolset[DepsT]]] = field(
+        default_factory=list[tuple[AbstractToolset[DepsT], AbstractToolset[DepsT], AbstractToolset[DepsT]]],
+        init=False,
+        repr=False,
+    )
+
+    @property
+    def id(self) -> str | None:
+        return None
+
+    async def for_run(self, ctx: RunContext[DepsT]) -> AbstractToolset[DepsT]:
+        return self
+
+    async def for_run_step(self, ctx: RunContext[DepsT]) -> AbstractToolset[DepsT]:
+        serving = self.serving()
+        active: list[tuple[AbstractToolset[DepsT], AbstractToolset[DepsT], AbstractToolset[DepsT]]] = []
+        for kept in self._active:
+            if any(kept[0] is toolset for toolset in serving):
+                active.append(kept)
+            else:
+                await kept[1].__aexit__(None, None, None)
+        self._active = active
+        for toolset in serving:
+            if not any(toolset is kept[0] for kept in active):
+                entered = await toolset.for_run(ctx)
+                await entered.__aenter__()
+                active.append((toolset, entered, entered))
+        self._active = [(toolset, entered, await step.for_run_step(ctx)) for toolset, entered, step in active]
+        return self
+
+    async def __aexit__(self, *args: Any) -> bool | None:
+        active, self._active = self._active, []
+        for _, entered, _ in reversed(active):
+            await entered.__aexit__(None, None, None)
+        return None
+
+    def _combined(self) -> CombinedToolset[DepsT]:
+        return CombinedToolset[DepsT]([step for _, _, step in self._active])
+
+    async def get_tools(self, ctx: RunContext[DepsT]) -> dict[str, ToolsetTool[DepsT]]:
+        return await self._combined().get_tools(ctx)
+
+    async def call_tool(
+        self, name: str, tool_args: dict[str, Any], ctx: RunContext[DepsT], tool: ToolsetTool[DepsT]
+    ) -> Any:
+        return await self._combined().call_tool(name, tool_args, ctx, tool)
+
+
+@dataclass
+class _ToolsOnly(WrapperToolset[DepsT]):
+    """The tools alone, while their plugin stays loaded: instructions arrive with its binding on the next prompt."""
+
+    loaded: Callable[[], bool]
+
+    async def get_instructions(self, ctx: RunContext[DepsT]) -> None:
+        return None
+
+    async def get_tools(self, ctx: RunContext[DepsT]) -> dict[str, ToolsetTool[DepsT]]:
+        return await super().get_tools(ctx) if self.loaded() else {}
+
+    async def call_tool(
+        self, name: str, tool_args: dict[str, Any], ctx: RunContext[DepsT], tool: ToolsetTool[DepsT]
+    ) -> Any:
+        if not self.loaded():
+            raise ModelRetry(f'{name} is no longer available: its plugin was unloaded.')
+        return await super().call_tool(name, tool_args, ctx, tool)
+
+
+@dataclass
 class LoadAuthoredPlugin(AbstractCapability[DepsT]):
     """`load_plugin(name)` over `plugins`' drop-in folder, with the loaded plugin's tools callable in the same run."""
 
     plugins: SessionPlugins[DepsT]
 
-    # Per run, each plugin it loaded: the `LoadedPlugin` its toolsets came from, and those toolsets.
-    _loaded_in_run: dict[str, dict[str, tuple[LoadedPlugin[DepsT] | None, list[AbstractToolset[DepsT]]]]] = field(
-        default_factory=dict[str, dict[str, tuple[LoadedPlugin[DepsT] | None, list[AbstractToolset[DepsT]]]]],
+    # Per run, each plugin it loaded: the `LoadedPlugin` its toolsets came from, and the tools served for it.
+    _loaded_in_run: dict[str, dict[str, tuple[LoadedPlugin[DepsT] | None, _ToolsOnly[DepsT]]]] = field(
+        default_factory=dict[str, dict[str, tuple[LoadedPlugin[DepsT] | None, _ToolsOnly[DepsT]]]],
         init=False,
         repr=False,
     )
@@ -59,10 +133,7 @@ class LoadAuthoredPlugin(AbstractCapability[DepsT]):
     )
     # Per run, the `load_plugin` calls held for the host-code question, by call id, with the file each was held for.
     _held: dict[str, dict[str, Path]] = field(default_factory=dict[str, dict[str, Path]], init=False, repr=False)
-    # Built once per load, so a toolset keeps its state across the run's steps.
-    _served: dict[str, CombinedToolset[DepsT]] = field(
-        default_factory=dict[str, CombinedToolset[DepsT]], init=False, repr=False
-    )
+    _served: dict[str, _Served[DepsT]] = field(default_factory=dict[str, _Served[DepsT]], init=False, repr=False)
 
     def __post_init__(self) -> None:
         # An id addresses the append-mode block below, which anchors the instruction window from the first request:
@@ -154,7 +225,6 @@ class LoadAuthoredPlugin(AbstractCapability[DepsT]):
         # Reloading unloads it first, so the tools this run served for it go now, whether or not the new file loads.
         loaded = self._loaded_in_run.setdefault(run, {})
         loaded.pop(name, None)
-        self._serve(run)
         try:
             await self.plugins.reload_here(name, by=self, refuse=refuse, path=path)
         except PluginSettingsError:
@@ -169,8 +239,11 @@ class LoadAuthoredPlugin(AbstractCapability[DepsT]):
         if name in self._bound_at_start.get(run, ()):
             return f'Reloaded {name}. Its new version applies from the next prompt; this one keeps the old.'
         toolsets = self._toolsets(name)
-        loaded[name] = (self.plugins.loaded(name), toolsets)
-        self._serve(run)
+        plugin = self.plugins.loaded(name)
+        loaded[name] = (
+            plugin,
+            _ToolsOnly[DepsT](CombinedToolset[DepsT](toolsets), partial(self._still_loaded, name, plugin)),
+        )
         if not toolsets:
             return f'Loaded {name}. Its tools, instructions and hooks apply from the next prompt.'
         return f'Loaded {name}. Its tools are callable from your next step; its instructions and hooks from the next prompt.'
@@ -185,7 +258,7 @@ class LoadAuthoredPlugin(AbstractCapability[DepsT]):
 
     def _mine(self, run: str, name: str) -> LoadedPlugin[DepsT] | None:
         """The `LoadedPlugin` run `run` loaded as `name`: it enforces nothing yet, so the run may load it again."""
-        return self._loaded_in_run.get(run, {}).get(name, (None, []))[0]
+        return self._loaded_in_run.get(run, {}).get(name, (None,))[0]
 
     def _held_policy(self, name: str, mine: LoadedPlugin[DepsT] | None) -> str | None:
         """Why `name` is left to the user, if loaded (not as `mine`) with a policy: run hooks or a `turn_start` handler.
@@ -197,17 +270,8 @@ class LoadAuthoredPlugin(AbstractCapability[DepsT]):
         if loaded is None or loaded is mine:
             return None
         if loaded.handles(TurnStart) or not all(is_plain(capability) for capability in loaded.capabilities):
-            return f'{name} hooks every run, so only the user reloads it, with /plugins reload {name}.'
+            return f'{name} may enforce a policy, so only the user reloads it, with /plugins reload {name}.'
         return None
-
-    def _serve(self, run: str) -> None:
-        self._served[run] = CombinedToolset[DepsT](
-            [
-                _ToolsOnly[DepsT](CombinedToolset[DepsT](toolsets), partial(self._still_loaded, name, loaded))
-                for name, (loaded, toolsets) in self._loaded_in_run[run].items()
-                if self._still_loaded(name, loaded)
-            ]
-        )
 
     def _still_loaded(self, name: str, loaded: LoadedPlugin[DepsT] | None) -> bool:
         return self.plugins.loaded(name) is loaded
@@ -233,32 +297,13 @@ class LoadAuthoredPlugin(AbstractCapability[DepsT]):
 
     async def _loaded_this_run(self, ctx: RunContext[DepsT]) -> AbstractToolset[DepsT] | None:
         run = ctx.run_id or ''
-        # Rebuilt without an unloaded plugin's tools, so core stops preparing them for new steps.
-        if run in self._served and not all(
-            not isinstance(toolset, _ToolsOnly) or toolset.loaded() for toolset in self._served[run].toolsets
-        ):
-            self._serve(run)
-        return self._served.get(run)
+        if run not in self._loaded_in_run:
+            return None
+        # One per run, so the factory result stays the same and each served toolset is prepared only once.
+        return self._served.setdefault(run, _Served[DepsT](partial(self._serving, run)))
 
-
-@dataclass
-class _ToolsOnly(WrapperToolset[DepsT]):
-    """The tools alone, while their plugin stays loaded: instructions arrive with its binding on the next prompt."""
-
-    loaded: Callable[[], bool]
-
-    async def get_instructions(self, ctx: RunContext[DepsT]) -> None:
-        return None
-
-    async def get_tools(self, ctx: RunContext[DepsT]) -> dict[str, ToolsetTool[DepsT]]:
-        return await super().get_tools(ctx) if self.loaded() else {}
-
-    async def call_tool(
-        self, name: str, tool_args: dict[str, Any], ctx: RunContext[DepsT], tool: ToolsetTool[DepsT]
-    ) -> Any:
-        if not self.loaded():
-            raise ModelRetry(f'{name} is no longer available: its plugin was unloaded.')
-        return await super().call_tool(name, tool_args, ctx, tool)
+    def _serving(self, run: str) -> list[AbstractToolset[DepsT]]:
+        return [tools for _, tools in self._loaded_in_run.get(run, {}).values() if tools.loaded()]
 
 
 def _full_access(ctx: RunContext[DepsT]) -> bool:
