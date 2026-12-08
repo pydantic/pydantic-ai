@@ -32,6 +32,7 @@ HOOKS = frozenset(
         'for_run',
         'get_model',
         'get_model_settings',
+        'get_native_tools',
         'get_workspace',
         'resolve_model_id',
         'process_history',

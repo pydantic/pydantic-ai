@@ -20,6 +20,7 @@ from pydantic_ai.agent import AbstractAgent
 from pydantic_ai.capabilities import AbstractCapability, Capability, HandleDeferredToolCalls, on_event
 from pydantic_ai.messages import ModelMessage, ModelRequest, PartStartEvent, ToolReturnPart, UserPromptPart
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
+from pydantic_ai.native_tools import AbstractNativeTool
 from pydantic_ai.workspaces import WorkspaceBackend, WorkspaceRef
 from pydantic_ai_harness.permissions import Permissions
 from pydantic_ai_harness.plan_mode import PlanModeGuard
@@ -378,6 +379,12 @@ def test_a_workspace_or_per_agent_capability_is_not_plain() -> None:
             return None  # pragma: no cover
 
     assert not is_plain(Tuning())
+
+    class Searching(Capability[None]):
+        def get_native_tools(self) -> list[AbstractNativeTool]:
+            return []  # pragma: no cover
+
+    assert not is_plain(Searching())
     assert is_plain(Capability[None]())
 
 
