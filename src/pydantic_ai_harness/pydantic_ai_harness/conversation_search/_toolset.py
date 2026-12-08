@@ -260,7 +260,9 @@ def _format_message(message: ModelMessage, *, terms: frozenset[str] | None) -> s
 
 
 DEFAULT_BM25_K1 = 1.5
+"""Mirrors `ConversationSearch.bm25_k1`, which stays a literal so the public API check reads an unchanged default."""
 DEFAULT_BM25_B = 0.75
+"""Mirrors `ConversationSearch.bm25_b`. If either pair diverges, a default searchable source is rejected."""
 
 
 def _section_label(run_id: str | None, conversation_id: str | None) -> str:
