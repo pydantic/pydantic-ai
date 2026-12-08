@@ -121,6 +121,8 @@ class Greeter""",
     .replace('import Capability', 'import Capability, CapabilityOrdering, Hooks')
 )
 
+OWNED = GREETER.replace('tools=[greet])', "tools=[greet], id='greeter')")
+
 
 @dataclass
 class Script:
@@ -303,8 +305,8 @@ async def test_loading_asks_unless_full_permissions_and_no_plan_mode(
 )
 @pytest.mark.parametrize(
     'source',
-    [AUDITED, LOWERED, DEFERRED, PER_RUN, REQUIRING],
-    ids=['hooks', 'lowered-authority', 'deferred', 'per-run', 'requires'],
+    [AUDITED, LOWERED, DEFERRED, PER_RUN, REQUIRING, OWNED],
+    ids=['hooks', 'lowered-authority', 'deferred', 'per-run', 'requires', 'owned'],
 )
 async def test_a_hooked_lowered_or_deferred_plugin_waits_for_the_next_prompt(tmp_path: Path, source: str) -> None:
     script, _, loader = await converse(tmp_path, source=source)

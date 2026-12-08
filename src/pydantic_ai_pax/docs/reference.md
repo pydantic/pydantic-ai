@@ -2843,7 +2843,7 @@ runs included, without a restart or `/plugins reload`.
 - Its tools are callable from the model's next step; a new version of a plugin the turn started with applies from
   the next prompt. Its instructions and hooks apply from the next prompt, appended
   to the conversation so the cached prompt stays as it was. A capability that hooks the run, builds itself per
-  run, lowers its authority or loads on demand keeps its tools for the next prompt too, bound as its own.
+  run, lowers its authority, has an `id` or loads on demand keeps its tools for the next prompt too, bound as its own.
 - Plugin code runs as you, so the call asks for approval unless `/permissions` is `full` and plan mode is off. A
   headless run, which nobody can ask, denies it.
 
