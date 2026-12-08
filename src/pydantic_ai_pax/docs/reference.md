@@ -1347,7 +1347,7 @@ machine, set `accounts.list` and `models.chains`, with `/set` or in [project set
 - Each account is `PROVIDER` (its default account) or `PROVIDER@PROFILE`. Listed accounts come first in
   `/accounts`, in this order, even before you sign in to them; Enter there signs in. A provider's
   default account counts as signed in once you sign in, or for providers that take an API key, while
-  `PROVIDER_API_KEY` (such as `OPENAI_API_KEY`) is set. `[` and `]` move only
+  its API key environment variable (such as `OPENAI_API_KEY`) is set. `[` and `]` move only
   the accounts the list leaves out.
 - Once a provider has listed accounts, `@*` and `accounts.pool` try those alone, in this order, even when
   only one is signed in. Its other accounts still run when a model names them.

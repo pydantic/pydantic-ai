@@ -63,7 +63,7 @@ def accounts(store: SettingsStore, listed: Sequence[AccountSettings] = ()) -> li
 
     Logins found in the credential store are saved first, so they keep their place. A listed account
     Pax has no record of is signed out, as nothing is looked up under a name a settings file chose,
-    unless it is a core provider's default account whose `PROVIDER_API_KEY` is set.
+    unless it is a core provider's default account whose API key environment variable is set.
     """
     for provider, profile in _found():
         store.add_account(StoredAccount(provider=provider, profile=profile))
@@ -97,13 +97,13 @@ def _signed_in(row: StoredAccount) -> bool:
 
 
 def _environment(row: StoredAccount) -> bool:
-    """Whether `row` is a core provider's default account with `PROVIDER_API_KEY` set; no SDK is built to check."""
+    """Whether `row` is a core provider's default account with its API key variable set; no SDK is built to check."""
+    from pydantic_ai_pax.models.key_profiles import key_variables
     from pydantic_ai_pax.models.model_catalog import runnable_providers
 
     if row.profile is not None or row.provider in (*SUBSCRIPTIONS, *CONNECTIONS):
         return False
-    variable = f'{row.provider.upper().replace("-", "_")}_API_KEY'
-    return row.provider in runnable_providers() and bool(os.environ.get(variable))
+    return row.provider in runnable_providers() and any(os.environ.get(name) for name in key_variables(row.provider))
 
 
 def _found() -> list[tuple[str, str | None]]:

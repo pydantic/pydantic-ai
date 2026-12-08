@@ -819,6 +819,10 @@ async def test_a_listed_keyed_default_account_uses_the_environment(
     monkeypatch.setattr('pydantic_ai.providers.infer_provider', None)
     others = Settings.model_validate({'accounts': [{'account': 'bedrock'}, {'account': 'not-a-provider'}]}).accounts
     assert [item.signed_in for item in accounts(store, others) if item.listed] == [False, False]
+    # Each provider's own variable counts, such as Cohere's `CO_API_KEY`.
+    monkeypatch.setenv('CO_API_KEY', 'co')
+    cohere = Settings.model_validate({'accounts': [{'account': 'cohere'}]}).accounts
+    assert [item.signed_in for item in accounts(store, cohere) if item.listed] == [True]
     # A login alias names the account it signs in to, so it is never a second one.
     alias = Settings.model_validate({'accounts': [{'account': 'codex@work'}]}).accounts
     assert alias[0].account == 'openai-codex@work'
