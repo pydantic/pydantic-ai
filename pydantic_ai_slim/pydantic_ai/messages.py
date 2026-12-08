@@ -7594,9 +7594,10 @@ def _sanitize_request_parts(
 ) -> tuple[list[ModelRequestPart], bool, bool]:
     """Sanitize the parts of an untrusted [`ModelRequest`][pydantic_ai.messages.ModelRequest].
 
-    `disallowed_schemes`, `reset_force_download_values`, and `dropped_uploaded_file_providers` are
+    `disallowed_schemes`, `reset_force_download_values`, `dropped_uploaded_file_providers`, and
+    `dropped_provider_file_urls` are
     updated in place with any non-allowlisted file URL schemes, `force_download` values, and dropped
-    uploaded file providers encountered, and `stripped_text_metadata` with the user prompt
+    uploaded file providers and provider file URLs encountered, and `stripped_text_metadata` with the user prompt
     [`TextContent`][pydantic_ai.messages.TextContent] items whose metadata was dropped and the tool
     return ones whose reserved `__pydantic_ai__` metadata key was dropped.
     Returns the kept parts, whether any part carrying the system voice
@@ -7664,11 +7665,12 @@ def _filter_user_content(
 
     Drops file URLs whose scheme isn't in the allowlist, and resets `force_download` values that
     aren't `False` and aren't in `allowed_file_url_force_download` on kept items to `False`. Drops
-    uploaded files unless `allow_uploaded_files` is set.
+    uploaded files and provider file URLs unless `allow_uploaded_files` is set.
 
-    `disallowed_schemes`, `reset_force_download_values`, and `dropped_uploaded_file_providers` are
+    `disallowed_schemes`, `reset_force_download_values`, `dropped_uploaded_file_providers`, and
+    `dropped_provider_file_urls` are
     updated in place with any disallowed schemes, reset `force_download` values, and dropped uploaded
-    file providers encountered.
+    file providers and provider file URLs encountered.
     """
     filtered: list[UserContent] = []
     for item in content:
@@ -7807,16 +7809,17 @@ def _sanitize_tool_return_content(
     Tool return content is an arbitrarily nested structure of files, sequences, and mappings,
     so any `FileUrl` or `UploadedFile` it contains — including those introduced by multimodal tool
     returns — is walked and sanitized the same way file references in user content are: file URL
-    schemes and `force_download` are checked, and uploaded files are dropped unless `allow_uploaded_files`
+    schemes and `force_download` are checked, and uploaded files and provider file URLs are dropped unless `allow_uploaded_files`
     is set.
 
     The reserved `__pydantic_ai__` key of any [`TextContent`][pydantic_ai.messages.TextContent]'s metadata
     is dropped too, keeping the application's own keys: the framework keeps state there, such as the mark an earlier
     version put on a frame a capability wrote, which a client must not be able to claim.
 
-    `disallowed_schemes`, `reset_force_download_values`, and `dropped_uploaded_file_providers` are
+    `disallowed_schemes`, `reset_force_download_values`, `dropped_uploaded_file_providers`, and
+    `dropped_provider_file_urls` are
     updated in place with any disallowed schemes, reset `force_download` values, and dropped uploaded
-    file providers encountered, and `stripped_text_metadata` with the `TextContent` items whose
+    file providers and provider file URLs encountered, and `stripped_text_metadata` with the `TextContent` items whose
     reserved `__pydantic_ai__` metadata key was dropped.
     """
     if isinstance(content, FileUrl | UploadedFile | TextContent):
@@ -7923,9 +7926,10 @@ def _sanitize_response_parts(
     `allow_uploaded_files` is set. Unresolved (dangling) tool calls are stripped separately, from
     the surviving tail, by `sanitize_messages`.
 
-    `disallowed_schemes`, `reset_force_download_values`, and `dropped_uploaded_file_providers` are
+    `disallowed_schemes`, `reset_force_download_values`, `dropped_uploaded_file_providers`, and
+    `dropped_provider_file_urls` are
     updated in place with any disallowed schemes, reset `force_download` values, and dropped uploaded
-    file providers encountered, and `stripped_text_metadata` with the tool return
+    file providers and provider file URLs encountered, and `stripped_text_metadata` with the tool return
     [`TextContent`][pydantic_ai.messages.TextContent] items whose reserved `__pydantic_ai__` metadata
     key was dropped.
     """
