@@ -222,6 +222,31 @@ async def test_a_grouped_capability_is_registered_under_its_own_id(tmp_path: Pat
     await session.loader.close('exit')
 
 
+LOWERED = """
+from pydantic_ai.capabilities import Capability
+from pydantic_ai_pax.plugins import NoSettings, Plugin
+
+
+class Greeter(Plugin[NoSettings, None]):
+    def get_capabilities(self):
+        return (Capability(instructions='Use greet to greet.').with_authority('none'),)
+"""
+
+
+async def test_a_grouped_capability_keeps_its_lowered_authority(tmp_path: Path) -> None:
+    model, [session] = live(tmp_path)
+    await session.loader.load_all()
+    await session.prompt('Hi')
+    write(session, LOWERED)
+    await session.loader.enable('greeter')
+    await session.prompt('Again')
+    assert len(set(model.instructions)) == 1
+    [_, framing, body] = model.appended(1)
+    assert 'has no authority' in framing
+    assert '<capability_instructions>' in body and 'Use greet to greet.' in body
+    await session.loader.close('exit')
+
+
 async def test_a_resumed_conversation_keeps_a_plugin_loaded_mid_conversation_appended(tmp_path: Path) -> None:
     model, [first] = live(tmp_path)
     await first.loader.load_all()
