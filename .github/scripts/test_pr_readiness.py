@@ -136,10 +136,6 @@ def test_a_queued_pull_request_is_terminal():
         ({'contexts': [check('check', app=99), *CONTEXTS[1:]]}, 'required_checks'),
         ({'contexts': [CONTEXTS[0], status('Gate: clean douwebot approval', creator=bot('other')), *CONTEXTS[2:]]}, 'required_checks'),
         ({'contexts': [*CONTEXTS[:2], status(pr_readiness.DISPOSITIONS, creator=user('someone')), CONTEXTS[3]]}, 'dispositions'),
-        # PR Review Checks is not required, but an unfinished run may still post findings.
-        ({'contexts': CONTEXTS[:3]}, 'review_checks'),
-        ({'contexts': [*CONTEXTS[:3], review_checks('PENDING')]}, 'review_checks'),
-        ({'contexts': [*CONTEXTS[:3], review_checks('FAILURE', 'Incomplete: general timed out')]}, 'review_checks'),
         # Only the bot account's receipt for a verified PR Bots run is douwebot's.
         ({'reviews': [review(1, user('mallory'), 'APPROVED', MARKER)]}, 'douwebot'),
         ({'verified_runs': []}, 'douwebot'),
@@ -189,9 +185,22 @@ def test_another_publisher_cannot_shadow_a_pinned_failure():
     assert "ignored 'check' results from another publisher than the one the ruleset names" in result['notes']
 
 
-def test_an_accepted_label_waives_an_unfinished_review_checks_run():
-    labels = {'nodes': [{'name': 'size: M'}, {'name': 'pr-review-checks:accepted'}]}
-    assert pr_readiness.evaluate(snap(contexts=CONTEXTS[:3], pull={'labels': labels}), set())['verdict'] == 'READY'
+def test_an_unfinished_review_checks_run_is_a_note_not_a_blocker():
+    # It isn't required and can be down for days; its findings block through threads and the dispositions gate.
+    for contexts, note in [
+        (CONTEXTS[:3], "'PR Review Checks' is missing (not required)"),
+        (
+            [*CONTEXTS[:3], review_checks('PENDING', 'Reviewing this head.')],
+            "'PR Review Checks' is PENDING (not required)",
+        ),
+        (
+            [*CONTEXTS[:3], review_checks('FAILURE', 'Incomplete: general')],
+            "'PR Review Checks' did not finish (not required)",
+        ),
+    ]:
+        result = pr_readiness.evaluate(snap(contexts=contexts), set())
+        assert result['verdict'] == 'READY'
+        assert any(item.startswith(note) for item in result['notes'])
 
 
 def test_a_red_check_the_ruleset_does_not_require_is_a_note():

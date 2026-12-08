@@ -16,7 +16,6 @@ Run `main`'s copy, not one from a PR's checkout:
 The verdict follows the merge bar in `SKILL.md`:
 - every status check the base branch's ruleset requires passes on the head, published by the app it is pinned to;
 - `Gate: review findings dispositioned` passes, published by the review-gates app;
-- `PR Review Checks` has finished, unless `pr-review-checks:accepted` is on;
 - douwebot has approved the current head, with a receipt from a successful PR Bots run for that head,
   and is not running;
 - exactly one size label, no `needs-*` label, no unresolved thread, no human CHANGES_REQUESTED;
@@ -52,7 +51,6 @@ MAX_BODY = 65_536
 DOUWEBOT_ACCOUNT = 'github-actions'
 DOUWEBOT_WORKFLOW = '.github/workflows/bots.yml'
 REVIEW_CHECKS = 'PR Review Checks'
-REVIEW_CHECKS_ACCEPTED = 'pr-review-checks:accepted'
 # The apps a ruleset pins required checks to, by id. GitHub reports a commit status's creator by login only, and
 # an app that isn't public can't be looked up by login, so a pinned status context is matched through this table.
 STATUS_APPS: dict[int, str] = {6050624: 'pydantic-ai-review-gates', 15368: 'github-actions'}
@@ -352,20 +350,16 @@ def evaluate(snap: dict[str, Any], acked: set[int]) -> dict[str, Any]:
         state = gate['state'] if gate else 'missing'
         block('dispositions', f'{DISPOSITIONS!r} is {state}: reply to each bot thread', gate['url'] if gate else '')
     labels = {label['name'] for label in pull['labels']['nodes']}
+    # Not required, so it never blocks: its findings block through threads and the dispositions gate. A run that
+    # hasn't finished may still post some, which is worth knowing, not waiting for: it can be down for days.
     review_checks = contexts.get(REVIEW_CHECKS)
-    if REVIEW_CHECKS_ACCEPTED not in labels:
-        # Not required, but its findings are: a review that hasn't finished may still post some.
-        if review_checks is None or review_checks['state'] in ('PENDING', 'EXPECTED'):
-            state = review_checks['state'] if review_checks else 'missing'
-            block(
-                'review_checks',
-                f'{REVIEW_CHECKS!r} is {state}: wait for its findings',
-                (review_checks or {}).get('url', ''),
-            )
-        elif re.search(r'Incomplete|No result', review_checks['description']):
-            block(
-                'review_checks', f'{REVIEW_CHECKS!r} did not finish: rerun it once, then escalate', review_checks['url']
-            )
+    if review_checks is None or review_checks['state'] in ('PENDING', 'EXPECTED'):
+        state = review_checks['state'] if review_checks else 'missing'
+        result['notes'].append(
+            f'{REVIEW_CHECKS!r} is {state} (not required): any findings it posts later still need answers'
+        )
+    elif re.search(r'Incomplete|No result', review_checks['description']):
+        result['notes'].append(f'{REVIEW_CHECKS!r} did not finish (not required): {review_checks["description"]}')
     for name, context in sorted(contexts.items()):
         if name not in snap['required'] and name != DISPOSITIONS and context['state'] in RED:
             result['notes'].append(f'non-required check {name!r} is {context["state"]}: triage it (infra or real)')

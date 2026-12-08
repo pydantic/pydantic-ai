@@ -541,7 +541,7 @@ if the head changes, capture the new SHA and restart the loop.
    Run `ack` the same way.
    It reads the PR once (every list paginated) and prints one line: `READY`, `NOT READY` with what blocks, or `STALE`.
    It applies the `main` ruleset's required checks, from the app each is pinned to, `Gate: review findings dispositioned`,
-   a finished `PR Review Checks` run, douwebot on the head (a receipt from a successful PR Bots run),
+   douwebot on the head (a receipt from a successful PR Bots run),
    the size label, `needs-*` labels, unresolved threads and human requests for changes.
    It lists every review body and top-level comment with content, APPROVED reviews included, until you
    acknowledge each one after handling it: `pr-readiness ack <pr> <id>...`. Acknowledgements are local, not GitHub replies.
