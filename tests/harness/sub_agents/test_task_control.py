@@ -2405,7 +2405,7 @@ class TestInFlight:
     async def test_a_task_whose_id_is_taken_in_the_registry_is_stopped(self) -> None:
         calls: list[str] = []
 
-        def respond(messages: list[ModelMessage]) -> ModelResponse:
+        def respond(messages: list[ModelMessage]) -> ModelResponse:  # pragma: no cover
             calls.append('researcher')
             return text('unreachable')
 
