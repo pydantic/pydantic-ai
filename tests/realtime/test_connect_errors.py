@@ -45,13 +45,15 @@ with try_import() as imports_successful:
     from pydantic_ai.realtime.azure import AzureRealtimeModel
     from pydantic_ai.realtime.elevenlabs import ElevenLabsRealtimeModel
     from pydantic_ai.realtime.elevenlabs_agents import ElevenLabsAgentsRealtimeModel
-    from pydantic_ai.realtime.fishaudio_agents import FishAudioAgentsRealtimeModel
     from pydantic_ai.realtime.google import GoogleRealtimeModel
     from pydantic_ai.realtime.openai import OpenAIRealtimeModel
     from pydantic_ai.realtime.openai_live import OpenAILiveModel
     from pydantic_ai.realtime.xai import XaiRealtimeModel
 
     from .test_elevenlabs_agents import AGENT_ID, RestRecorder, agent_json
+
+with try_import() as fishaudio_imports_successful:
+    from pydantic_ai.realtime.fishaudio_agents import FishAudioAgentsRealtimeModel
 
 pytestmark = pytest.mark.skipif(not imports_successful(), reason='realtime provider dependencies not installed')
 
@@ -651,7 +653,21 @@ def platform_cached() -> None:
     platform.platform()
 
 
-@pytest.mark.parametrize('case', [pytest.param(case, id=case.id) for case in SIGNALING_CASES])
+@pytest.mark.parametrize(
+    'case',
+    [
+        pytest.param(
+            case,
+            id=case.id,
+            marks=(
+                pytest.mark.skipif(not fishaudio_imports_successful(), reason='livekit not installed')
+                if case.call == 'fishaudio_agents_preflight'
+                else ()
+            ),
+        )
+        for case in SIGNALING_CASES
+    ],
+)
 async def test_rejected_signaling_request(case: SignalingCase, platform_cached: None) -> None:
     rejection = case.rejection
     transport = httpx2.MockTransport(

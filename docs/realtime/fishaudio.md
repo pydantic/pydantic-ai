@@ -219,6 +219,11 @@ tools at connect time:
   tool-definition lookups on connect. Calls to client tools registered with `expects_response: false` are
   executed locally without sending a `client_tool.result` back.
 
+Fish Audio's `timeout_seconds` limits how long the hosted agent waits for a result; it does not stop
+the local Python tool. Configure a shorter [local tool timeout](../tools-advanced.md#tool-timeout)
+for tools that return results, and make state-changing tools idempotent so retries do not repeat
+writes.
+
 Server-side webhook, MCP, and system tools are owned and executed by Fish Audio. When `tool_events` is
 enabled, their calls and outcomes are recorded in history as
 [`NativeToolCallPart`][pydantic_ai.messages.NativeToolCallPart] and
