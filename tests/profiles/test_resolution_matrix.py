@@ -128,6 +128,7 @@ with try_import() as openai_imports:
     from pydantic_ai.providers.nebius import NebiusProvider
     from pydantic_ai.providers.ollama import OllamaProvider
     from pydantic_ai.providers.openai import OpenAIProvider
+    from pydantic_ai.providers.openai_chatgpt import OpenAIChatGPTProvider
     from pydantic_ai.providers.openai_codex import OpenAICodexProvider
     from pydantic_ai.providers.openai_compatible import OpenAICompatibleProvider
     from pydantic_ai.providers.openrouter import (
@@ -700,10 +701,60 @@ def test_openrouter_gpt_6_sol_luna(model_name: str):
 @pytest.mark.skipif(not openai_imports(), reason='openai not installed')
 @pytest.mark.parametrize('model_name', ['gpt-6.1-sol', 'gpt-6.1-sol-2026-09-29'])
 def test_openai_gpt_6_1_sol(model_name: str):
-    """GPT-6.1 Sol resolves GPT-6 Astra's capabilities, not GPT-6 Sol's: it rejects `effort='none'`."""
+    """GPT-6.1 Sol resolves GPT-6 Astra's capabilities, not GPT-6 Sol's: it rejects `effort='none'`.
+
+    It differs from GPT-6 Astra only in its mid-conversation system prompts: sealed `<system>` blocks, not the native role.
+    """
 
     profile = OpenAIProvider.model_profile(model_name)
-    assert _normalize(profile) == _normalize(OpenAIProvider.model_profile('gpt-6-astra'))
+    astra = _normalize(OpenAIProvider.model_profile('gpt-6-astra'))
+    del astra['supports_inline_system_prompts']
+    assert _normalize(profile) == {**astra, 'needs_sealed_system_blocks': True}
+
+
+@pytest.mark.skipif(not openai_imports() or not bedrock_imports(), reason='openai or bedrock not installed')
+def test_gpt_6_1_sol_sealed_system_blocks_on_every_route():
+    """Every route to GPT-6.1 Sol sends sealed `<system>` blocks instead of a native mid-conversation system role."""
+
+    routes = {
+        'openai': OpenAIProvider.model_profile('gpt-6.1-sol'),
+        'openai pro': OpenAIProvider.model_profile('gpt-6.1-sol-pro'),
+        'azure': AzureProvider.model_profile('gpt-6.1-sol'),
+        'openai-codex': OpenAICodexProvider.model_profile('gpt-6.1-sol'),
+        'chatgpt': OpenAIChatGPTProvider.model_profile('gpt-6.1-sol'),
+        'openrouter': OpenRouterProvider.model_profile('openai/gpt-6.1-sol'),
+        'vercel': VercelProvider.model_profile('openai/gpt-6.1-sol'),
+        'litellm': LiteLLMProvider.model_profile('openai/gpt-6.1-sol'),
+        'github-copilot': GitHubCopilotProvider.model_profile('gpt-6.1-sol'),
+        'bedrock-mantle': BedrockMantleProvider.model_profile('openai.gpt-6.1-sol'),
+        'bedrock converse': BedrockProvider.model_profile('openai.gpt-6.1-sol'),
+    }
+    assert {
+        route: (
+            profile.get('supports_inline_system_prompts', False) if profile else None,
+            profile.get('needs_sealed_system_blocks', False) if profile else None,
+        )
+        for route, profile in routes.items()
+    } == snapshot(
+        {
+            'openai': (False, True),
+            'openai pro': (False, True),
+            'azure': (False, True),
+            'openai-codex': (False, True),
+            'chatgpt': (False, True),
+            'openrouter': (False, True),
+            'vercel': (False, True),
+            'litellm': (False, True),
+            'github-copilot': (False, True),
+            'bedrock-mantle': (False, True),
+            'bedrock converse': (False, True),
+        }
+    )
+    # The rest of the family keeps the native role.
+    terra_profile = OpenAIProvider.model_profile('gpt-6.1-terra')
+    assert terra_profile is not None and terra_profile.get('supports_inline_system_prompts') is True
+    openrouter_sol_profile = OpenRouterProvider.model_profile('openai/gpt-6-sol')
+    assert openrouter_sol_profile is not None and openrouter_sol_profile.get('supports_inline_system_prompts') is True
 
 
 @pytest.mark.skipif(not openai_imports(), reason='openai not installed')
