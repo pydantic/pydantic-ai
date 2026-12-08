@@ -110,6 +110,7 @@ Finding and reading things on the open web.
 | [Exa Agent](https://pydantic.dev/docs/ai/harness/exa-search/) | Harness | Delegate open-ended research to the Exa Agent API |
 | [You.com Search](https://pydantic.dev/docs/ai/harness/youdotcom/) | Harness | Web search and page reads via [You.com](https://you.com): query-relevant excerpts or full-page markdown |
 | [You.com Research](https://pydantic.dev/docs/ai/harness/youdotcom/) | Harness | Cited answers and multi-step research via the You.com Answer, Research, and Finance Research APIs |
+| [Firecrawl Search](../harness/firecrawl-search.md) | Harness | Web research via [Firecrawl](https://www.firecrawl.dev): search with query-relevant highlights or full-page markdown, and page scraping |
 | [Keenable Search](../harness/keenable-search.md) | Harness | Web research via [Keenable](https://keenable.ai): excerpted search and full-page reads, keyless and with no extra to install |
 | [Browser Use](https://pydantic.dev/docs/ai/harness/browser-use/) | Harness | Hand web tasks to an autonomous [browser-use](https://github.com/browser-use/browser-use) agent driving a real browser |
 | [CDP Browser](https://pydantic.dev/docs/ai/harness/cdp-browser/) | Harness | Drive a throwaway Chrome tab with raw DevTools Protocol commands, best from Code Mode |
@@ -123,6 +124,7 @@ How the agent thinks and divides the work.
 | Capability | Package | What it does |
 |---|---|---|
 | [Thinking](thinking.md) | Core | Provider-adaptive extended thinking at configurable effort |
+| [Adaptive Reasoning](https://pydantic.dev/docs/ai/harness/adaptive-reasoning/) | Harness | Raise or lower thinking effort per model request, from what the request answers |
 | [Planning](https://pydantic.dev/docs/ai/harness/planning/) | Harness | Model-owned task plans with a cache-safe live reminder |
 | [Subagents](https://pydantic.dev/docs/ai/harness/subagents/) | Harness | Delegate self-contained tasks to named child agents |
 | [Dynamic Workflow](https://pydantic.dev/docs/ai/harness/dynamic-workflow/) | Harness | The model orchestrates sub-agents from one Python script: fan-out, chain, vote in a single tool call, with hard `max_agent_calls` budgets |
@@ -474,7 +476,7 @@ Configure each side via the `native=` and `local=` kwargs. `native=` accepts `Tr
 !!! note "`None` on a capability with a `fallback_subagent_model`"
     [`XSearch`][pydantic_ai.capabilities.XSearch] and [`ImageGeneration`][pydantic_ai.capabilities.ImageGeneration] route unsupported models to a subagent instead of a local tool. Once a `fallback_subagent_model` is set, a factory returning `None` no longer omits anything: the subagent tool stays offered to the model, even one that supports the native tool, and calling it raises [`UserError`][pydantic_ai.exceptions.UserError] — see [X Search](x-search.md) and [Image Generation](image-generation.md).
 
-```python {title="provider_adaptive_tools.py" test="skip" lint="skip"}
+```python {title="provider_adaptive_tools.py" lint="skip"}
 from pydantic_ai import Agent
 from pydantic_ai.capabilities import MCP, ImageGeneration, WebFetch, WebSearch, XSearch
 
@@ -504,7 +506,9 @@ agent = Agent(
 
 Some constraint fields require the native tool (the bundled local fallback can't enforce them) — passing them locks the capability to the native path. If the model doesn't support the native tool, or its native tool can't apply the constraint (see [restricting parameters](../native-tools.md#restricting-parameters)), the capability raises a [`UserError`][pydantic_ai.exceptions.UserError].
 
-```python {title="constraints.py" test="skip" lint="skip"}
+```python {title="constraints.py" lint="skip"}
+from pydantic_ai.capabilities import WebFetch, WebSearch
+
 # Limit to 5 searches per run — requires native (the local fallback can't track call count)
 WebSearch(max_uses=5)
 
@@ -532,7 +536,7 @@ WebFetch(
 
 All five capabilities are subclasses of [`NativeOrLocalTool`][pydantic_ai.capabilities.NativeOrLocalTool], which you can use directly or subclass to build your own provider-adaptive tools. For example, to pair [`CodeExecutionTool`][pydantic_ai.native_tools.CodeExecutionTool] with a local fallback:
 
-```python {title="custom_native_or_local.py" test="skip" lint="skip"}
+```python {title="custom_native_or_local.py" test="skip - fragment: my_local_executor is a placeholder" lint="skip"}
 from pydantic_ai.native_tools import CodeExecutionTool
 from pydantic_ai.capabilities import NativeOrLocalTool
 

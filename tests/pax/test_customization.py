@@ -67,7 +67,7 @@ async def test_workspace_defaults_follow_platform_support(supported: bool, monke
         assert loaded.capabilities == ()
         return
     # A plain capability function: core asks the workspace it might supply before any `for_run`.
-    [factory] = loaded.capabilities
+    factory, _sentences = loaded.capabilities
     assert not isinstance(factory, AbstractCapability)
     capability = factory(RunContext(deps=None, model=TestModel(), usage=RunUsage()))
     assert inspect.isawaitable(capability)

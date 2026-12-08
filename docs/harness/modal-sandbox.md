@@ -202,7 +202,7 @@ Then terminate it: `await ModalSandbox().destroy(WorkspaceRef(provider='modal', 
 
 `ModalSandbox(client=modal.Client.from_credentials(token_id, token_secret))` sets one client for the capability. When each user has their own Modal account, supply the workspace from a capability of your own that takes the client from the run's `deps`:
 
-```python {test="skip"}
+```python {test="skip - needs a Modal account"}
 from dataclasses import dataclass
 
 import modal
