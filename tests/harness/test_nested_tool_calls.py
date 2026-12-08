@@ -9,6 +9,7 @@ import anyio
 from pydantic_ai import Agent
 from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
+from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.harness._recording_durability import RecordingDurability
 
 
@@ -38,7 +39,7 @@ async def test_an_agent_run_inside_a_tool_runs_its_tools_concurrently() -> None:
     @inner.tool_plain
     async def second() -> str:
         # Only returns if `first` runs while this one is still running.
-        with anyio.fail_after(5):
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
             await first_started.wait()
         return 'two'
 

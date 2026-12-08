@@ -20,7 +20,7 @@ from contextvars import Context, copy_context
 from typing import Any, TypeVar
 
 import anyio
-from dbos import DBOS, DBOSContextSetAuth, SetWorkflowID, StepReservation, WorkflowHandleAsync, error as dbos_error
+from dbos import DBOS, DBOSContextSetAuth, SetWorkflowID, StepReservation, WorkflowHandleAsync
 
 T = TypeVar('T')
 
@@ -64,18 +64,13 @@ async def units_patched() -> bool:
     """
     workflow_id = DBOS.workflow_id
     assert workflow_id is not None
-    if workflow_id in _running_units:
-        return True
     if (probe := _units_patched.get(workflow_id)) is not None:
         # Shielded, so a waiter that's cancelled doesn't cancel the probe other runs share.
         return await asyncio.shield(probe)
     probe = _units_patched[workflow_id] = asyncio.get_running_loop().create_future()
     try:
+        # Nothing else in the workflow starts a step during the probe: it runs before concurrent work is dispatched.
         patched = await DBOS.patch_async(CONCURRENT_UNITS_PATCH)
-    except dbos_error.DBOSPatchNondeterminismError:
-        # Other work in the workflow started a step during the probe, which recorded nothing; recovery's probe finds
-        # that step at this position, so it takes the same branch.
-        patched = False
     except BaseException as error:
         # The probe didn't happen, so the next caller probes again.
         del _units_patched[workflow_id]
@@ -84,15 +79,6 @@ async def units_patched() -> bool:
         raise
     probe.set_result(patched)
     return patched
-
-
-def units_enabled() -> bool:
-    """Whether the workflow running here was probed to run concurrent work in units, or is a unit's own workflow."""
-    workflow_id = DBOS.workflow_id
-    if workflow_id in _running_units:
-        return True
-    probe = _units_patched.get(workflow_id or '')
-    return probe is not None and probe.done() and probe.result()
 
 
 def _unit_body(unit_id: str) -> asyncio.Future[Callable[[], Awaitable[Any]]]:

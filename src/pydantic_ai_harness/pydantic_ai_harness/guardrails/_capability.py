@@ -472,8 +472,7 @@ class InputGuardrail(AbstractCapability[AgentDepsT]):
             return await handler(request_context)
         prompt = _prompt_text(content)
         durability = BaseDurabilityCapability.from_run_context(ctx)
-        if durability is not None and not durability.in_durable_context:
-            durability = None
+        durability = durability if durability is not None and durability.in_durable_context else None
         # An engine that can't scope the guard's recorded steps apart from the model's runs the guard first.
         if not self.parallel or (durability is not None and not await durability.can_scope_concurrent_units()):
             await self._run_guard(ctx, parts, original, prompt, prompt_parts=prompt_parts)

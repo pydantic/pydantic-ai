@@ -60,6 +60,7 @@ from pydantic_ai_harness.absurd._operation_backend import (
     _RAW_RESULT_KINDS,  # pyright: ignore[reportPrivateUsage]
     _UNCHECKPOINTED_KINDS,  # pyright: ignore[reportPrivateUsage]
 )
+from pydantic_ai_harness.guardrails import GuardrailResult, InputGuardrail
 from tests.harness._rate_limited_model import rate_limited_once
 
 from .._background_job import BackgroundJobModel
@@ -1311,3 +1312,19 @@ IN_FLIGHT_REFUSALS = {
     'sequential': '`ctx.in_flight` is not supported in Absurd runs yet: Absurd identifies each recorded step by the order it starts in, so on recovery work running alongside the run could start its steps in a different order and read the recorded result of another step (https://github.com/pydantic/pydantic-ai/issues/16537). Run the work in the tool call itself instead.',
     'parallel_ordered_events': '`ctx.in_flight` is not supported in Absurd runs yet: Absurd identifies each recorded step by the order it starts in, so on recovery work running alongside the run could start its steps in a different order and read the recorded result of another step (https://github.com/pydantic/pydantic-ai/issues/16537). Run the work in the tool call itself instead.',
 }
+
+
+async def test_a_parallel_input_guard_runs_in_a_unit_of_its_own(absurd: AsyncAbsurd) -> None:
+    """A parallel input guard's steps are named after its unit, so they're numbered apart from the model request's."""
+
+    async def allow(prompt: str) -> GuardrailResult:
+        return GuardrailResult.allow()
+
+    agent = Agent(
+        _make_model(text='done'),
+        name='guarded',
+        capabilities=[InputGuardrail(guard=allow, parallel=True, id='guard'), AbsurdDurability()],
+    )
+    async with running_task_context(absurd) as ctx:
+        assert (await agent.run('go')).output == 'done'
+    assert any('.unit-' in name for name in await checkpoints(absurd, ctx.task_id))

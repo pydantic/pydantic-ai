@@ -61,7 +61,6 @@ from ._concurrent_units import (
     run_handed_over_unit,
     run_unit,
     unit_workflow_id,
-    units_enabled,
     units_patched,
     workflow_run_scope,
 )
@@ -558,15 +557,11 @@ class DBOSDurability(BaseDurabilityCapability[AgentDepsT]):
             return None
         workflow = self._concurrent_unit_workflow
         assert workflow is not None
-        return partial(
-            run_unit, workflow, unit_workflow_id(key), DBOS.reserve_step(), f'{self.name}__concurrent_unit'
-        )
+        return partial(run_unit, workflow, unit_workflow_id(key), DBOS.reserve_step(), f'{self.name}__concurrent_unit')
 
     async def _run_dispatched_tool_call(
         self, ctx: RunContext[AgentDepsT], run: UnitRunner, body: Callable[[], Awaitable[Any]]
     ) -> Any:
-        if not units_enabled():
-            return await run(body)
         ran: list[bool] = []
 
         async def record() -> CallToolResult:

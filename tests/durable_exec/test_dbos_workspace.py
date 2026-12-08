@@ -32,6 +32,7 @@ from pydantic_ai.messages import (
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.tools import ToolDefinition
+from pydantic_ai_harness import BackgroundTools
 
 from ..workspace_fakes import InMemoryProvider
 from .workspace_scenarios import SCENARIOS, Check, ScenarioFailed, cases, scenario_agents
@@ -39,7 +40,11 @@ from .workspace_scenarios import SCENARIOS, Check, ScenarioFailed, cases, scenar
 try:
     from dbos import DBOS, DBOSConfig, SetWorkflowID
 
-    from pydantic_ai.durable_exec.dbos import DBOSDurability
+    from pydantic_ai.durable_exec.dbos import (
+        DBOSDurability,
+        _concurrent_units as concurrent_units,
+        _durability as dbos_durability,  # pyright: ignore[reportPrivateUsage]
+    )
 except ImportError:  # pragma: lax no cover
     pytest.skip('DBOS is not installed', allow_module_level=True)
 
@@ -432,3 +437,73 @@ async def test_dbos_unit_keeps_a_capabilitys_authority_on_replay(dbos: DBOS) -> 
     assert await handle.get_result() == 'done'
     # Lowered below a system prompt each time.
     assert system_prompts_seen == [[], []]
+
+
+async def test_dbos_workflow_recorded_before_units_runs_tools_as_it_did(
+    dbos: DBOS, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A workflow whose probe finds no units patch runs tools in its own workflow, as before units existed."""
+    global right_done, crash_left
+
+    async def unpatched() -> bool:
+        return False
+
+    monkeypatch.setattr(dbos_durability, 'units_patched', unpatched)
+    body_runs.clear()
+    seen_by_model.clear()
+    provider.reset()
+    workflow_id = str(uuid.uuid4())
+    with SetWorkflowID(workflow_id):
+        assert await unit_workflow() == 'done'
+    assert sorted(body_runs) == ['a', 'b', 'c']
+
+    right_done, crash_left = anyio.Event(), False
+    provider.reset()
+    parallel_id = str(uuid.uuid4())
+    with SetWorkflowID(parallel_id):
+        await parallel_workflow()
+    units = [
+        w
+        for w in await DBOS.list_workflows_async()
+        if w.workflow_id.startswith((f'{workflow_id}-unit-', f'{parallel_id}-unit-'))
+    ]
+    assert units == []
+
+
+async def test_dbos_failed_units_probe_is_probed_again(dbos: DBOS, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A probe that fails isn't remembered, so the workflow's next run probes again."""
+
+    async def failing_patch(name: str) -> bool:
+        raise RuntimeError('probe failed')
+
+    monkeypatch.setattr(DBOS, 'patch_async', failing_patch)
+    provider.reset()
+    with SetWorkflowID(str(uuid.uuid4())), pytest.raises(RuntimeError, match='probe failed'):
+        await unit_workflow()
+    assert concurrent_units._units_patched == {}  # pyright: ignore[reportPrivateUsage]
+
+
+background_agent = Agent(
+    FunctionModel(_unit_model),
+    name='dbos_background_units',
+    tools=[Tool(noter, metadata={'background': True})],
+    capabilities=[provider.capability(), BackgroundTools(), DBOSDurability()],
+)
+
+
+@DBOS.workflow()
+async def background_unit_workflow() -> str:
+    return (await background_agent.run('go')).output
+
+
+async def test_dbos_background_calls_in_a_workspace_run_get_one_unit_each(dbos: DBOS) -> None:
+    """A call `BackgroundTools` dispatched isn't dispatched again with the response's other calls."""
+    body_runs.clear()
+    seen_by_model.clear()
+    provider.reset()
+    workflow_id = str(uuid.uuid4())
+    with SetWorkflowID(workflow_id):
+        assert await background_unit_workflow() == 'done'
+    assert sorted(body_runs) == ['a', 'b', 'c']
+    units = [w for w in await DBOS.list_workflows_async() if w.workflow_id.startswith(f'{workflow_id}-unit-')]
+    assert len(units) == 3

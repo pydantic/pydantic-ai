@@ -1028,6 +1028,26 @@ async def test_durable_sub_agents_charge_usage_against_parent_limits(durability:
     assert (usages[0] is ctx.usage) is (durability is RecordingDurability)
 
 
+class _CancellingDurability(RecordingDurability):
+    """Runs concurrent work as units, and is cancelled as a unit's work finishes, as when the run is cancelled."""
+
+    async def dispatch_concurrent_unit(self, ctx: RunContext[object], key: str) -> UnitRunner | None:
+        async def run(body: Callable[[], Awaitable[Any]]) -> Any:
+            await body()
+            raise asyncio.CancelledError
+
+        return run
+
+
+async def test_a_cancelled_durable_sub_agent_charges_what_it_added() -> None:
+    sub: Agent[object, str] = Agent(TestModel(), name='sub', capabilities=[_CancellingDurability()])
+    ts = DynamicWorkflowToolset[object](agents=[WorkflowAgent(agent=sub)])
+    ctx = _ctx()
+    with pytest.raises(asyncio.CancelledError):
+        await _run_script(ts, "await sub(task='x')", ctx)
+    assert ctx.usage.requests == 1
+
+
 async def test_sub_agent_usage_limits_replace_parent_usage_limits() -> None:
     # An explicit `sub_agent_usage_limits` replaces the parent's limits rather than intersecting them:
     # a shared counter that already spent the parent's limit doesn't trip a sub-agent under its own cap.

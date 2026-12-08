@@ -44,6 +44,7 @@ from pydantic_ai.run import AgentRunResult, AgentRunResultEvent
 from pydantic_ai.tools import RunContext, ToolDefinition
 from pydantic_ai.toolsets import AbstractToolset, DynamicToolset, ExternalToolset, FunctionToolset
 from pydantic_ai_harness import BackgroundTools
+from pydantic_ai_harness.guardrails import GuardrailResult, InputGuardrail
 from pydantic_ai_harness.pgtask import CheckpointDecodeError, PGTaskDurability
 from pydantic_ai_harness.pgtask._context import _occurrences  # pyright: ignore[reportPrivateUsage]
 from tests.durable_exec.counting_mcp import counting_mcp_server
@@ -1226,3 +1227,24 @@ IN_FLIGHT_REFUSALS = {
     'sequential': '`ctx.in_flight` is not supported in pgtask runs yet: pgtask identifies each recorded step by the order it starts in, so on recovery work running alongside the run could start its steps in a different order and read the recorded result of another step (https://github.com/pydantic/pydantic-ai/issues/16537). Run the work in the tool call itself instead.',
     'parallel_ordered_events': '`ctx.in_flight` is not supported in pgtask runs yet: pgtask identifies each recorded step by the order it starts in, so on recovery work running alongside the run could start its steps in a different order and read the recorded result of another step (https://github.com/pydantic/pydantic-ai/issues/16537). Run the work in the tool call itself instead.',
 }
+
+
+async def test_a_parallel_input_guard_runs_in_a_unit_of_its_own(pgtask_db: PGTaskDatabase) -> None:
+    """A parallel input guard's steps are named after its unit, so they're numbered apart from the model request's."""
+
+    async def allow(prompt: str) -> GuardrailResult:
+        return GuardrailResult.allow()
+
+    agent = Agent(
+        FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart('done')])),
+        name='guarded',
+        capabilities=[InputGuardrail(guard=allow, parallel=True, id='guard'), PGTaskDurability()],
+    )
+    outputs: list[str] = []
+
+    async def body(attempt: int) -> None:
+        outputs.append((await agent.run('go')).output)
+
+    task_id = await run_in_task(pgtask_db, body)
+    assert outputs == ['done']
+    assert any('.unit-' in name for name, _ in await checkpoints(pgtask_db, task_id))

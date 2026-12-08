@@ -399,3 +399,79 @@ async def test_background_tools_outside_a_workflow_leave_nothing_behind(dbos: DB
     assert durability is not None
     assert durability._dispatched_tool_calls == {}  # pyright: ignore[reportPrivateUsage]
     assert durability._tool_call_executions == {}  # pyright: ignore[reportPrivateUsage]
+
+
+class _Interrupt:
+    """Holds a background call until the process dies, then lets it finish on recovery."""
+
+    def __init__(self, *, crash: bool) -> None:
+        self.crash = crash
+        self.started = asyncio.Event()
+        self.runs = 0
+
+
+_interrupt = _Interrupt(crash=True)
+
+
+@DBOS.step()
+async def _slow_step() -> str:
+    _interrupt.runs += 1
+    _interrupt.started.set()
+    if _interrupt.crash:
+        await asyncio.Event().wait()  # never set: the process dies first
+    return 'slow'
+
+
+async def slow() -> str:
+    """Look into it slowly."""
+    return await _slow_step()
+
+
+async def interrupt() -> str:
+    """Interrupt."""
+    if _interrupt.crash:
+        await _interrupt.started.wait()
+        raise _ProcessCrash
+    return 'interrupted'
+
+
+def _interrupt_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    if len(messages) > 1:
+        return ModelResponse(parts=[TextPart('done')])
+    return ModelResponse(
+        parts=[ToolCallPart('slow', {}, tool_call_id='slow'), ToolCallPart('interrupt', {}, tool_call_id='interrupt')]
+    )
+
+
+_INTERRUPTED_AGENT = Agent(
+    FunctionModel(_interrupt_model),
+    name='background_tools_dbos_interrupted',
+    deps_type=type(None),
+    toolsets=[
+        FunctionToolset[None](tools=[slow], id='background', metadata={'background': True}),
+        FunctionToolset[None](tools=[interrupt], id='interrupt'),
+    ],
+    capabilities=[BackgroundTools[None](), DBOSDurability[None]()],
+)
+
+
+@DBOS.workflow(name='background_tools_dbos_interrupted_workflow')
+async def _interrupted_workflow() -> str:
+    return (await _INTERRUPTED_AGENT.run('go')).output
+
+
+async def test_recovery_attaches_to_a_unit_dbos_recovered_first(dbos: DBOS, dbos_config: DBOSConfig) -> None:
+    """A unit left running by a crash is recovered by DBOS alongside the run, which hands it its work again."""
+    global _interrupt
+    _interrupt = _Interrupt(crash=True)
+    workflow_id = str(uuid.uuid4())
+    with SetWorkflowID(workflow_id), pytest.raises(_ProcessCrash):
+        await _interrupted_workflow()
+
+    _interrupt = _Interrupt(crash=False)
+    DBOS.destroy(destroy_registry=False)
+    DBOS(config=dbos_config)
+    DBOS.launch()
+    handle: WorkflowHandleAsync[str] = await DBOS.retrieve_workflow_async(workflow_id)
+    assert await handle.get_result(polling_interval_sec=0.01) == 'done'
+    assert _interrupt.runs == 1
