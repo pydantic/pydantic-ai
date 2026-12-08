@@ -143,7 +143,7 @@ class TestReportToolErrors:
         ('tool_name', 'error'),
         [('misconfigured', UserError), ('delegate', UsageLimitExceeded), ('remote_command', WorkspaceUnavailableError)],
     )
-    def test_setup_errors_and_exhausted_budgets_still_end_the_run(self, tool_name: str, error: type[Exception]) -> None:
+    def test_errors_a_retry_cannot_fix_still_end_the_run(self, tool_name: str, error: type[Exception]) -> None:
         agent = _agent(_scripted([ToolCallPart(tool_name, {}, tool_call_id='c1')]), ReportToolErrors())
         with pytest.raises(error):
             agent.run_sync('go')
