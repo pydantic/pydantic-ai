@@ -12,7 +12,7 @@ import threading
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import timedelta
-from typing import Literal
+from typing import Any, Literal
 
 import anyio
 import pytest
@@ -292,8 +292,9 @@ async def test_an_output_while_work_runs_is_refused_and_waits_for_the_work(
 ):
     """An output tool call made while `'drain'` work runs doesn't end the run, under every end strategy (#16679).
 
-    The model gets a free `'unavailable_tool'` retry naming the work, and its next request waits for the work's result,
-    so the model doesn't spend turns on the same refusal.
+    The model gets a free `'unavailable_tool'` retry naming the work at once, so it can do something else meanwhile.
+    When it calls the output tool again while the same work runs, its next request waits for the work's result,
+    so it doesn't spend more turns on the same refusal.
     """
     seen: list[list[str]] = []
 
@@ -317,9 +318,10 @@ async def test_an_output_while_work_runs_is_refused_and_waits_for_the_work(
 
     result = await agent.run('go')
 
-    assert result.output == 'answer 3'
-    assert seen == [['go'], ['go'], ['go', 'result']]
-    refused, accepted = _output_returns(result.all_messages())
+    assert result.output == 'answer 4'
+    # The first refusal goes back at once; the second, for the same work, waits for its result.
+    assert seen == [['go'], ['go'], ['go'], ['go', 'result']]
+    refused, _, accepted = _output_returns(result.all_messages())
     assert (refused.outcome, refused.retry and refused.retry.cause, refused.retry and refused.retry.attempt) == (
         'retried',
         'unavailable_tool',
@@ -359,8 +361,8 @@ async def test_an_output_alongside_a_tool_that_starts_work_is_refused(emitted: _
 
     result = await agent.run('go')
 
-    assert result.output == 'answer 2'
-    assert seen == [['go'], ['go', 'result']]
+    assert result.output == 'answer 3'
+    assert seen == [['go'], ['go'], ['go', 'result']]
 
 
 async def test_early_skips_a_sibling_that_would_start_work_so_the_output_stands(emitted: _Emitted):
@@ -437,8 +439,8 @@ async def test_work_the_run_doesnt_wait_for_doesnt_block_the_output(on_end: Lite
 async def test_a_capability_that_recorded_the_run_before_the_refusal_keeps_the_output():
     """A durability capability can keep an output its engine recorded as accepted, even behind a wrapper."""
 
-    class RecordedBefore(AbstractCapability[None]):
-        async def _refuses_output_while_pending(self, ctx: RunContext[None]) -> bool:
+    class RecordedBefore(AbstractCapability[Any]):
+        async def _refuses_output_while_pending(self, ctx: RunContext[Any]) -> bool:
             return False
 
     calls = 0
@@ -490,7 +492,7 @@ async def test_run_stream_doesnt_commit_an_output_while_work_runs(emitted: _Emit
         return 'started'
 
     async with agent.run_stream('go') as result:
-        assert await result.get_output() == 'answer 3'
+        assert await result.get_output() == 'answer 4'
 
     assert 'result' in _user_texts(result.all_messages())
 

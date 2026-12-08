@@ -74,7 +74,7 @@ InFlightWorkPhase: TypeAlias = Literal['started', 'settled', 'draining', 'draine
 - `'started'`: a piece of work was started or registered.
 - `'settled'`: a piece of work finished, failed or was cancelled.
 - `'draining'`: the run is waiting for its `'drain'` work: as it's about to end, or before the request after an
-    output tool call it refused while that work ran.
+    output tool call it refused a second time in a row while that work ran.
 - `'drained'`: the run stopped waiting.
 """
 
@@ -339,11 +339,13 @@ class InFlightRegistry:
         self._waited: dict[InFlightWork[Any], None] | None = None
         """While the run waits, the draining work it waited for, including work started during the wait."""
         self._hold_next_request = False
-        """Whether the step refused an output while work ran and nothing was queued yet.
+        """Whether the step refused an output a second time in a row for the same work, with nothing queued yet.
 
         The request after it then waits as the run's end does, so the model's next turn brings what arrived rather
         than another chance at the same refusal.
         """
+        self._refused_for: frozenset[str] | None = None
+        """The work the last step's output was refused for, with nothing queued, if it was."""
 
     def start(
         self,
@@ -585,6 +587,16 @@ class InFlightRegistry:
     def _draining(self) -> list[InFlightWork[Any]]:
         return [work for work in self._live.values() if work.on_end == 'drain']
 
+    def _record_refusal(self, work_ids: frozenset[str] | None) -> None:
+        """Record what a step that processed tool calls refused an output for, `None` if it refused none.
+
+        A refusal for the same work as the step before holds the next request until the work queues a result or
+        finishes: the model already had a turn to do something else, and refusals are free, so another would be
+        an unbounded retry loop.
+        """
+        self._hold_next_request = work_ids is not None and work_ids == self._refused_for
+        self._refused_for = work_ids
+
     async def _after_step(
         self,
         ctx: RunContext[Any],
@@ -594,8 +606,8 @@ class InFlightRegistry:
 
         Runs after every capability hook of the step and before the pending messages are drained, so the drain
         handles content the work queued while the run waited, as it does any content queued when a run ends.
-        The request after an output refused while work ran waits the same way, so the model's next turn brings the
-        work's result instead of the same refusal.
+        The request after a second refusal in a row of an output while the same work ran waits the same way, so the
+        model's next turn brings the work's result instead of the same refusal.
         """
         self._raise_failure()
         hold, self._hold_next_request = self._hold_next_request, False

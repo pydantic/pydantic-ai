@@ -551,25 +551,29 @@ class TestSubAgentsTaskControl:
     async def test_an_output_while_a_task_runs_is_refused_until_its_report_arrives(self) -> None:
         """The parent can't finish while a background task it started is running (#16679).
 
-        Its output tool call is refused, the next request waits for the task's report, and the parent then gives its
-        output once, having read the report.
+        Its output tool call is refused while the task runs, and the parent gives its output once it has read the
+        task's report. The first refusal goes back at once; a second one waits for the report.
         """
         gate = Gate()
         slow = Agent(scripted(call('pause'), text('child done')), tools=[gate.pause])
+        attempts = 0
 
-        async def finish_while_running(messages: list[ModelMessage]) -> ModelResponse:
+        async def finish(messages: list[ModelMessage]) -> ModelResponse:
+            nonlocal attempts
+            attempts += 1
             await gate.entered.wait()
-            # The child finishes once the run waits for it.
-            gate.opened.set()
-            return call('final_result', response='early')
-
-        def finish(messages: list[ModelMessage]) -> ModelResponse:
-            return call('final_result', response=f'done after: {task_texts(messages)[-1]}')
+            if attempts == 2:
+                # Released on the second attempt: refused again for the same task, or for its report if that
+                # already arrived, so the next request carries the report either way.
+                gate.opened.set()
+            reports = task_texts(messages)
+            return call('final_result', response=f'done after: {reports[-1]}' if reports else 'early')
 
         parent = Agent(
             scripted(
                 call('delegate_task', agent_name='researcher', task='Slow.', background=True),
-                finish_while_running,
+                finish,
+                finish,
                 finish,
             ),
             output_type=ToolOutput(str),
@@ -579,7 +583,7 @@ class TestSubAgentsTaskControl:
             result = await parent.run('Go.')
 
         assert result.output.startswith('done after: ') and 'child done' in result.output
-        refusal = tool_returns(result.all_messages())[-2]
+        refusal = tool_returns(result.all_messages())[1]
         assert 'Output not used as the final result - work this run started is still running (researcher).' in refusal
 
     async def test_cancel_task_stops_a_running_task(self) -> None:

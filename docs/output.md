@@ -533,7 +533,7 @@ The output was produced without that work's result or that content, so, like an 
 - This applies under every end strategy. Under `'graceful'` and `'exhaustive'`, work that a function tool in the same response starts counts. Under `'early'` those tools don't run, so only work or content from earlier steps does.
 - The model gets a retry for the call, with [`cause='unavailable_tool'`][pydantic_ai.messages.ToolRetryCause], naming what's pending. It doesn't use up the output tool's retries.
 - Queued content goes into the next model request, whatever its priority.
-- With only work pending, the next request waits until the work queues its result or finishes. The model gets that result before it gives its output again, rather than another turn in which nothing has changed.
+- With only work pending, the refusal goes back at once, so the model can do something else meanwhile. If it calls the output tool again while the same work runs, the next request waits until the work queues its result or finishes, so it doesn't spend more turns on the same refusal.
 
 A plain text output already works this way: a model that ends its turn with text while `'drain'` work runs gets another turn once the work's result is queued. [`run_stream()`][pydantic_ai.agent.AbstractAgent.run_stream] checks before it commits a streamed output tool call, so it refuses one the same way.
 

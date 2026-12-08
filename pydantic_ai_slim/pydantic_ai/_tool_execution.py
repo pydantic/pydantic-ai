@@ -690,7 +690,7 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
             if self.final_result is not None and not isinstance(self.final_result.output, DeferredToolRequests):
                 self._apply_retry_wins()
             self._raise_if_submission_exhausted()
-            await self._refuse_output_while_pending()
+            self.ctx.deps.in_flight._record_refusal(await self._refuse_output_while_pending())  # pyright: ignore[reportPrivateUsage]
         finally:
             # Each submission is taken by the call that made it. Drop any a call made without settling
             # (it raised, or a sibling did), so a later step can't mistake them for its own. Not done
@@ -1363,16 +1363,18 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
         self.output_parts[idx] = dataclasses.replace(self.winning_output_part, content=RETRY_WINS)
         self.final_result = None
 
-    async def _refuse_output_while_pending(self) -> None:
+    async def _refuse_output_while_pending(self) -> frozenset[str] | None:
         """Refuse the winning output while work the run waits for is running or content is queued for the model.
 
         The output was made without that work's result or that content, so it's not used, under every `end_strategy`,
         as a sibling's retry isn't (retry-wins): work a sibling in this response started counts, and so does work from
         an earlier step. The model gets a free `'unavailable_tool'` retry naming what's pending, and the queued content
         reaches it with the next request: `'when_idle'` content too, since the run would otherwise have ended here.
-        With nothing queued yet, the model gets that request once something has been or the work has finished
-        (`InFlightRegistry._after_step`), rather than another turn it could spend on the same refusal: refusals are
-        free, so that would be an unbounded retry loop.
+
+        Returns the IDs of the work it was refused for when nothing was queued, so the registry can hold the request
+        after a second refusal in a row for the same work (`InFlightRegistry._record_refusal`): the first goes back at
+        once, so the model can do something else meanwhile, but refusals are free, so repeating it would be an
+        unbounded retry loop.
         Doesn't apply to an output `run_stream()` already committed, which checks before committing.
         """
         if (
@@ -1380,16 +1382,17 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
             or self.final_result_was_set_externally
             or isinstance(self.final_result.output, DeferredToolRequests)
         ):
-            return
+            return None
         run_context = self.tool_manager.ctx
+        assert run_context is not None  # A step's tool manager is always bound to the run.
         in_flight = self.ctx.deps.in_flight
         draining = in_flight._draining()  # pyright: ignore[reportPrivateUsage]
         queue = run_queue(run_context)
         if not draining and not queue:
-            return
+            return None
         # A durable engine that recorded this run accepting the output replays it that way.
         if not await self.ctx.deps.root_capability._refuses_output_while_pending(run_context):  # pyright: ignore[reportPrivateUsage]
-            return
+            return None
         assert self.winning_output_part is not None
         message = pending_output_refusal(
             [work.name for work in draining], queued=bool(queue), tool_name=self.winning_output_part.tool_name
@@ -1406,8 +1409,7 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
         self.winning_output_part = refusal
         self.final_result = None
         queue.release_when_idle()
-        if not queue:
-            in_flight._hold_next_request = True  # pyright: ignore[reportPrivateUsage]
+        return None if queue else frozenset(work.id for work in draining)
 
     async def _finalize_deferred(self) -> AsyncGenerator[_messages.AgentStreamEvent, None]:
         """Stub, collect, or inline-resolve deferred (`external`/`unapproved`) tool calls."""
