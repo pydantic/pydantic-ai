@@ -874,6 +874,7 @@ def test_validate_empty_kwargs_preserves_order():
         pytest.param('https://storage.googleapis.com\u3002/bucket/key.pdf', True, id='storage-ideographic-full-stop'),
         pytest.param('https://a..b/report.pdf', True, id='no-idna-form'),
         pytest.param('https://' + '.'.join(['a' * 60] * 5) + '/report.pdf', True, id='host-longer-than-a-dns-name'),
+        pytest.param('https://' + '%61' * 2000 + '.example/report.pdf', True, id='encoded-host-longer-than-a-dns-name'),
         pytest.param('https://b\u00fccher.example/report.pdf', False, id='public-idn'),
         pytest.param('https://example.com/report.pdf', False, id='public'),
         pytest.param('http://example.com/report.pdf', False, id='public-http'),
