@@ -204,9 +204,35 @@ def _ctx() -> Any:
     return ctx
 
 
-async def _end_run(ctx: Any) -> None:
+async def _end_run(ctx: MagicMock) -> None:
     """Settle the in-flight work as a run does when it ends: these direct-hook tests have no run to do it."""
     await ctx.in_flight._aclose(raise_callback_errors=True)
+
+
+def _failing_judge_agent(*capabilities: AbstractCapability[object]) -> tuple[Agent[object, str], list[str]]:
+    """An agent whose judge fails, with a tool that waits for the failure; and the prompts of its model requests."""
+    main_requests: list[str] = []
+
+    async def judge_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        raise RuntimeError('judge exploded')
+
+    def main_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        main_requests.append(_all_user_text(messages))
+        return ModelResponse(parts=[ToolCallPart('work', {})])
+
+    agent = Agent(
+        FunctionModel(main_fn),
+        deps_type=object,
+        capabilities=[TrajectoryJudge(model=FunctionModel(judge_fn), every=1), *capabilities],
+    )
+
+    @agent.tool
+    async def work(ctx: RunContext[object]) -> str:
+        [judge_work] = ctx.in_flight.live(kind='trajectory_judge')
+        await asyncio.wait_for(judge_work.wait(), timeout=READINESS_WAIT_TIMEOUT)
+        return 'worked'
+
+    return agent, main_requests
 
 
 def _request_context(ctx: MagicMock, messages: list[ModelMessage]) -> ModelRequestContext:
@@ -1127,54 +1153,21 @@ class TestCadence:
 class TestFailureHandling:
     async def test_judge_failure_surfaces_on_the_run(self) -> None:
         """An evaluation that fails is raised on the run once the step it failed during has finished."""
-        failed = asyncio.Event()
-
-        async def judge_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-            failed.set()
-            raise RuntimeError('judge exploded')
-
-        def main_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-            return ModelResponse(parts=[ToolCallPart('work', {})])
-
-        agent = Agent(FunctionModel(main_fn), capabilities=[TrajectoryJudge(model=FunctionModel(judge_fn), every=1)])
-
-        @agent.tool_plain
-        async def work() -> str:
-            await asyncio.wait_for(failed.wait(), timeout=READINESS_WAIT_TIMEOUT)
-            await asyncio.sleep(0)
-            return 'worked'
-
+        agent, main_requests = _failing_judge_agent()
         with pytest.raises(RuntimeError, match='judge exploded'):
             await agent.run('go')
+        assert main_requests == ['go']  # raised as the tool step ended, before a second request
 
     async def test_a_recovered_judge_failure_stays_recovered(self) -> None:
         """A judge failure the run raised and a capability's `on_run_error` recovered from isn't raised again."""
-        failed = asyncio.Event()
-
-        async def judge_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-            failed.set()
-            raise RuntimeError('judge exploded')
-
-        def main_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-            return ModelResponse(parts=[ToolCallPart('work', {})])
 
         @dataclass
-        class Recover(AbstractCapability[Any]):
-            async def on_run_error(self, ctx: RunContext[Any], *, error: BaseException) -> AgentRunResult[Any]:
+        class Recover(AbstractCapability[object]):
+            async def on_run_error(self, ctx: RunContext[object], *, error: BaseException) -> AgentRunResult[Any]:
                 assert str(error) == 'judge exploded'
                 return AgentRunResult(output='recovered')
 
-        agent = Agent(
-            FunctionModel(main_fn),
-            capabilities=[TrajectoryJudge(model=FunctionModel(judge_fn), every=1), Recover()],
-        )
-
-        @agent.tool_plain
-        async def work() -> str:
-            await asyncio.wait_for(failed.wait(), timeout=READINESS_WAIT_TIMEOUT)
-            await asyncio.sleep(0)
-            return 'worked'
-
+        agent, _ = _failing_judge_agent(Recover())
         assert (await agent.run('go')).output == 'recovered'
 
     async def test_run_end_cancels_an_in_flight_evaluation(self) -> None:
@@ -1231,29 +1224,30 @@ class TestFailureHandling:
         ]
         await _end_run(ctx)
 
-    async def test_run_failure_discards_the_in_flight_evaluation(self) -> None:
+    async def test_run_failure_cancels_the_in_flight_evaluation(self) -> None:
         """The run's own error propagates; the pending evaluation is cancelled, not consulted."""
         gate = asyncio.Event()
+        works: list[InFlightWork] = []
 
-        # The gate never opens: the failing run cancels the evaluation, possibly before the
-        # body even starts, so the whole function is excluded from coverage.
-        async def judge_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:  # pragma: no cover
+        # The gate never opens: the failing run cancels the evaluation.
+        async def judge_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:  # pragma: lax no cover
             await gate.wait()
             return _all_good_response()
 
-        cap = TrajectoryJudge(model=FunctionModel(judge_fn), every=1)
-        ctx = _ctx()
-        run_cap = await cap.for_run(ctx)
+        def main_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            return ModelResponse(parts=[ToolCallPart('work', {})])
 
-        async def handler() -> Any:
-            await run_cap.after_model_request(
-                ctx, request_context=_request_context(ctx, _hi_request()), response=_text_response()
-            )
-            await _end_run(ctx)
+        agent = Agent(FunctionModel(main_fn), capabilities=[TrajectoryJudge(model=FunctionModel(judge_fn), every=1)])
+
+        @agent.tool
+        async def work(ctx: RunContext[object]) -> str:
+            works.extend(ctx.in_flight.live(kind='trajectory_judge'))
             raise RuntimeError('run exploded')
 
         with pytest.raises(RuntimeError, match='run exploded'):
-            await run_cap.wrap_run(ctx, handler=handler)
+            await agent.run('go')
+        [judge_work] = works
+        assert judge_work.state == 'cancelled'
 
     async def test_run_failure_without_an_evaluation(self) -> None:
         cap = TrajectoryJudge(model=_steer_model(), every=1)
