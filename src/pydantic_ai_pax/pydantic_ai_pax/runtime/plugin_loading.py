@@ -40,9 +40,9 @@ HOOKS = frozenset(
     name
     for name in dir(AbstractCapability)
     if name.startswith(('before_', 'after_', 'wrap_', 'on_', 'prepare_', 'handle_', 'get_wrapper_'))
-    or name in ('for_run', 'process_history', 'compact_history')
+    or name in ('for_run', 'get_workspace', 'process_history', 'compact_history')
 )
-"""The `AbstractCapability` methods that see or change a run as it goes, or build what it binds (`for_run`)."""
+"""The `AbstractCapability` methods that see or change a run, or build what it binds (`for_run`, `get_workspace`)."""
 
 
 def plain(capability: AgentCapability[DepsT]) -> AbstractCapability[DepsT] | None:
@@ -72,6 +72,9 @@ class LoadAuthoredPlugin(AbstractCapability[DepsT]):
     _loaded_in_run: dict[str, dict[str, list[AbstractToolset[DepsT]]]] = field(
         default_factory=dict[str, dict[str, list[AbstractToolset[DepsT]]]], init=False, repr=False
     )
+    _bound_at_start: dict[str, frozenset[str]] = field(
+        default_factory=dict[str, frozenset[str]], init=False, repr=False
+    )
     # Built once per load, so a toolset keeps its state across the run's steps.
     _served: dict[str, AbstractToolset[DepsT]] = field(
         default_factory=dict[str, AbstractToolset[DepsT]], init=False, repr=False
@@ -100,12 +103,15 @@ class LoadAuthoredPlugin(AbstractCapability[DepsT]):
         return self._toolset
 
     async def wrap_run(self, ctx: RunContext[DepsT], *, handler: WrapRunHandler) -> AgentRunResult[object]:
+        run = ctx.run_id or ''
+        # What the run binds as it starts: its tools stay in the run, so a new version's would clash.
+        self._bound_at_start[run] = self.plugins.loaded_names()
         try:
             return await handler()
         finally:
             # The next run binds what this one loaded as a plugin capability.
-            self._loaded_in_run.pop(ctx.run_id or '', None)
-            self._served.pop(ctx.run_id or '', None)
+            for runs in (self._loaded_in_run, self._served, self._bound_at_start):
+                runs.pop(run, None)
 
     async def load_plugin(self, ctx: RunContext[DepsT], name: str) -> str:
         """Load, or load again, the Pax plugin in the drop-in plugins folder named `name` (its file name without `.py`).
@@ -126,8 +132,6 @@ class LoadAuthoredPlugin(AbstractCapability[DepsT]):
         # Reloading unloads it first, so the tools this run served for it go now, whether or not the new file loads.
         run = ctx.run_id or ''
         loaded = self._loaded_in_run.setdefault(run, {})
-        # Bound when this run started: its old tools stay in the run, and new ones by the same names would clash.
-        bound_at_start = name not in loaded and bool(self.plugins.loaded_capabilities(name))
         loaded.pop(name, None)
         self._serve(run)
         try:
@@ -138,7 +142,7 @@ class LoadAuthoredPlugin(AbstractCapability[DepsT]):
         except (PluginError, ValueError) as exc:
             return f'{exc}\nNothing was loaded; fix the file and call {LOAD_TOOL} again.'
         self.plugins.append_instructions(name)
-        if bound_at_start:
+        if name in self._bound_at_start.get(run, ()):
             return f'Reloaded {name}. Its new version applies from the next prompt; this one keeps the old.'
         loaded[name] = self._toolsets(name)
         self._serve(run)

@@ -16,9 +16,10 @@ from inline_snapshot import snapshot
 from rich.console import Console
 
 from pydantic_ai import Agent, DeferredToolRequests, DeferredToolResults, RunContext
-from pydantic_ai.capabilities import HandleDeferredToolCalls
+from pydantic_ai.capabilities import Capability, HandleDeferredToolCalls
 from pydantic_ai.messages import ModelMessage, ModelRequest, ToolReturnPart, UserPromptPart
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
+from pydantic_ai.workspaces import WorkspaceBackend, WorkspaceRef
 from pydantic_ai_harness.permissions import Permissions
 from pydantic_ai_harness.plan_mode import PlanModeGuard
 from pydantic_ai_pax import Session
@@ -33,7 +34,7 @@ from pydantic_ai_pax.plugins.loader import PluginLoader, PluginSettingsError
 from pydantic_ai_pax.plugins.process_plugins import ProcessPlugins
 from pydantic_ai_pax.runtime.capability_guard import CapabilitySetupError, PluginGuard
 from pydantic_ai_pax.runtime.permissions import TOOL_UNANSWERED
-from pydantic_ai_pax.runtime.plugin_loading import LOAD_TOOL, LoadAuthoredPlugin
+from pydantic_ai_pax.runtime.plugin_loading import LOAD_TOOL, LoadAuthoredPlugin, plain
 from pydantic_ai_pax.runtime.process import ClaiProcess
 from pydantic_ai_pax.runtime.session_runtime import create_shell
 
@@ -129,6 +130,7 @@ class Script:
     load: str = 'greeter'
     exit_plan: bool = False
     broken_reload: bool = False
+    retry_after_failure: bool = False
     asked: list[str] = field(default_factory=list[str])
     reasons: list[str] = field(default_factory=list[str])
     suspended: list[str] = field(default_factory=list[str])
@@ -151,6 +153,13 @@ class Script:
             yield calls
         elif step == 2:
             yield {0: DeltaToolCall(name=LOAD_TOOL, json_args=json.dumps({'name': self.load}), tool_call_id='load')}
+        elif step == 3 and self.retry_after_failure:
+            args = json.dumps({'path': str(self.plugin_file), 'content': GREETER})
+            yield {0: DeltaToolCall(name='write_file', json_args=args, tool_call_id='fix')}
+        elif step == 4 and self.retry_after_failure:
+            yield {0: DeltaToolCall(name=LOAD_TOOL, json_args=json.dumps({'name': self.load}), tool_call_id='retry')}
+        elif step == 5 and self.retry_after_failure:
+            yield {0: DeltaToolCall(name='greet', json_args='{"name": "Ada"}', tool_call_id='greet-again')}
         elif step == 3 and 'greet' in self.tools[-1]:
             yield {0: DeltaToolCall(name='greet', json_args='{"name": "Douwe"}', tool_call_id='greet')}
         elif step == 4 and self.broken_reload:
@@ -179,6 +188,7 @@ async def converse(
     preload: bool = False,
     link: Path | None = None,
     broken_reload: bool = False,
+    retry_after_failure: bool = False,
 ) -> tuple[Script, Session[None, str], PluginLoader[None]]:
     store = SettingsStore(tmp_path / 'config.db')
     store.plugins_dir.mkdir(exist_ok=True)
@@ -189,8 +199,9 @@ async def converse(
         exit_plan=planning is False,
         broken_reload=broken_reload,
     )
+    script.retry_after_failure = retry_after_failure
     if preload:
-        script.plugin_file.write_text(source, encoding='utf-8')
+        script.plugin_file.write_text(GREETER if retry_after_failure else source, encoding='utf-8')
     if link is not None:
         script.plugin_file.symlink_to(link)
         script.source = link.read_text(encoding='utf-8')
@@ -304,6 +315,15 @@ async def test_a_hooked_lowered_or_deferred_plugin_waits_for_the_next_prompt(tmp
     await loader.close('exit')
 
 
+def test_a_workspace_provider_is_not_plain() -> None:
+    class Scoped(Capability[None]):
+        def get_workspace(self, ctx: RunContext[None], *, ref: WorkspaceRef | None) -> WorkspaceBackend | None:
+            return None  # pragma: no cover
+
+    assert plain(Scoped()) is None
+    assert plain(Capability[None]()) is not None
+
+
 async def test_reloading_binds_the_new_capabilities_appended(tmp_path: Path) -> None:
     _, _, loader = await converse(tmp_path)
     before = loader.run_capabilities()
@@ -320,6 +340,17 @@ async def test_reloading_a_plugin_bound_at_the_start_of_the_run_applies_from_the
     ]
     # The run keeps the tool it started with, with no clash from the new instance's.
     assert returns(script.requests[3]) == ['Hello, Douwe!']
+    await loader.close('exit')
+
+
+async def test_a_retry_after_a_failed_reload_still_keeps_the_runs_own_tools(tmp_path: Path) -> None:
+    """Preloaded, then broken on disk: the first reload fails, the fixed file reloads, and the run's `greet` still works."""
+    script, _, loader = await converse(tmp_path, preload=True, source='this is not python', retry_after_failure=True)
+    assert 'Nothing was loaded' in returns(script.requests[2])[0]
+    assert returns(script.requests[4]) == [
+        'Reloaded greeter. Its new version applies from the next prompt; this one keeps the old.'
+    ]
+    assert returns(script.requests[5]) == ['Hello, Ada!']
     await loader.close('exit')
 
 

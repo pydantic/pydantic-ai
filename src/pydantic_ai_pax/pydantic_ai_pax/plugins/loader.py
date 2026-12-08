@@ -438,6 +438,10 @@ class SessionPlugins(Generic[DepsT]):
         """Bind `name`'s capabilities with their instructions appended to the conversation from now on."""
         self._appending.setdefault(name, {})
 
+    def loaded_names(self) -> frozenset[str]:
+        """The plugins loaded now."""
+        return frozenset(self._loaded)
+
     def loaded_capabilities(self, name: str) -> tuple[AgentCapability[DepsT], ...]:
         """The capabilities `name` contributes while it is loaded, else none."""
         loaded = self._loaded.get(name)
