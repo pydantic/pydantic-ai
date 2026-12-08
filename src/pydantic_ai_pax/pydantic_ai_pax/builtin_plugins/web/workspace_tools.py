@@ -10,7 +10,7 @@ import asyncio
 import functools
 from collections import defaultdict
 from collections.abc import Awaitable, Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, ParamSpec
 
 import anyio
@@ -35,6 +35,7 @@ CONNECT_TIMEOUT = 15.0
 MAX_WAIT = 3600.0
 ITEM_CHARS = 600
 ANSWER_CHARS = 4000
+APPROVAL_WAITS = 'A tool call or a plan waits for the user to approve it.'
 
 
 class SessionAnswer(BaseModel):
@@ -52,6 +53,8 @@ class _Link:
     view: SessionView
     task: asyncio.Task[None]
     live_id: str
+    reported: set[str] = field(default_factory=set[str])
+    """The open approvals `session_wait` has reported, which it no longer returns for."""
 
 
 def _cut(text: str, chars: int) -> str:
@@ -79,7 +82,7 @@ def _asked(view: SessionView) -> str:
             for question in request.questions
         ]
     if any(request.needs_user_approval for request in view.questions.values()):
-        lines.append('A tool call or a plan waits for the user to approve it.')
+        lines.append(APPROVAL_WAITS)
     return '\n'.join(lines)
 
 
@@ -284,29 +287,39 @@ class WorkspaceTools:
     async def session_wait(self, workspace: str, timeout: float = 300) -> str:
         """Wait up to `timeout` seconds until the turn ends or the session asks something; then its final answer.
 
-        It also returns when a tool call or a plan waits for the user's approval.
+        It also returns when a tool call or a plan first waits for the user's approval.
         """
         view = await self.view(workspace)
-        outcome = await view.wait(timeout=min(max(timeout, 0), MAX_WAIT))
+        link = self.links[workspace]
+        link.reported.intersection_update(view.questions)
+        outcome = await view.wait(timeout=min(max(timeout, 0), MAX_WAIT), ignoring=link.reported)
+        approvals = [request.id for request in view.questions.values() if request.needs_user_approval]
+        still_waits = f'\n{APPROVAL_WAITS}' if approvals else ''
         if outcome == 'asking':
+            link.reported.update(approvals)
             if view.questions and all(request.needs_user_approval for request in view.questions.values()):
                 return (
                     f'Workspace {workspace} waits for the user to approve a tool call or a plan, which only they can do, in its '
-                    'session. Tell them, and wait again once they have.'
+                    'session. Tell them; `session_wait` then keeps waiting until they have answered and the session moves on.'
                 )
             return f'Workspace {workspace} asks:\n{_asked(view)}\nAnswer with `session_answer`.'
         if outcome == 'timeout':
-            return f'Workspace {workspace} is still running. Wait again, `session_read` it, or `session_interrupt` it.'
+            return (
+                f'Workspace {workspace} is still running. Wait again, `session_read` it, or `session_interrupt` it.'
+                f'{still_waits}'
+            )
         if outcome == 'closed':
-            link = self.links.get(workspace)
             await self.disconnect(workspace)
             # Following also ends when it falls too far behind, while the session goes on.
-            if link is None or live_session(self.service, link.live_id) is None:
+            if live_session(self.service, link.live_id) is None:
                 return f'The session of workspace {workspace} closed.'
             return f'Lost track of the session of workspace {workspace}, which is still open. Wait again to follow it.'
         answer = next((item.text for item in reversed(view.items) if item.kind == 'assistant'), '')
         ended = view.last_turn.outcome if view.last_turn is not None else 'no turn ran'
-        return f'Workspace {workspace} is idle; last turn: {ended}. Its final answer:\n{_cut(answer, ANSWER_CHARS)}'
+        return (
+            f'Workspace {workspace} is idle; last turn: {ended}. Its final answer:\n{_cut(answer, ANSWER_CHARS)}'
+            f'{still_waits}'
+        )
 
     async def session_interrupt(self, workspace: str) -> str:
         """Stop the workspace's running turn, as Esc does."""
