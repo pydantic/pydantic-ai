@@ -7,6 +7,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path, PurePath
 
 from pydantic_ai_harness.step_persistence.conversations import ConversationSummary, GitCheckout
+from pydantic_ai_pax.runtime.processes import git_executable
 
 MISSING = '\0missing'
 """The project key gathering removed folders no known repository claims; a NUL byte cannot occur in a real path."""
@@ -39,7 +40,7 @@ def project_identity(workspace: str) -> ProjectIdentity:
         common = _git_path(workspace=workspace, option='--git-common-dir')
         common_path = Path(common).resolve()
         branch = subprocess.run(
-            ['git', '-C', workspace, 'symbolic-ref', '--quiet', '--short', 'HEAD'],
+            [git_executable(), '-C', workspace, 'symbolic-ref', '--quiet', '--short', 'HEAD'],
             capture_output=True,
             text=True,
             # Git for Windows emits UTF-8; POSIX Git preserves ref bytes for Python's locale decoder.
@@ -75,7 +76,7 @@ def worktree_roots(identity: ProjectIdentity) -> list[str]:
     try:
         listing = subprocess.run(
             # `-z` ends each field with NUL: Git's line delimiter is also legal inside a directory name.
-            ['git', '-C', identity.root, 'worktree', 'list', '--porcelain', '-z'],
+            [git_executable(), '-C', identity.root, 'worktree', 'list', '--porcelain', '-z'],
             check=True,
             capture_output=True,
             text=True,
@@ -167,7 +168,7 @@ def _holder(folder: PurePath, roots: Mapping[PurePath, ProjectIdentity]) -> Proj
 def _git_path(*, workspace: str, option: str) -> str:
     # Read paths separately: Git's line delimiter is also legal inside a directory name.
     return subprocess.run(
-        ['git', '-C', workspace, 'rev-parse', '--path-format=absolute', option],
+        [git_executable(), '-C', workspace, 'rev-parse', '--path-format=absolute', option],
         check=True,
         capture_output=True,
         text=True,

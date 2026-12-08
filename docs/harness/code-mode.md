@@ -123,7 +123,7 @@ CodeMode(tools={'code_mode': True})
 
 These tools stay regular tool calls:
 
-- Framework control tools and native fallbacks.
+- Tools annotated [`model_facing=True`](../tools.md#behavior-annotations) (such as `search_tools`, `load_capability`, and `ComputerUse`'s `computer`, whose results the model has to see itself) and native fallbacks.
 - Deferred tools the model hasn't discovered yet.
 - `requires_approval=True` and external tools, under the default `tools='all'`.
 - Other code-execution tools, such as `Shell`'s `run_command` and `start_command` (so the model never quotes shell inside Python) and `CapabilityCreation`'s `author_capability` (its argument is a whole module). Their other tools, such as `read_file`, are folded in.
@@ -281,7 +281,7 @@ print(result.output)
 
 The sandbox gets one function per output type, named and typed like the outputs in [`RunContext.output_tools`][pydantic_ai.tools.RunContext.output_tools], whatever the [output mode](../output.md#output-modes). Here that's `final_result`, so the model can write:
 
-```python {test="skip" lint="skip"}
+```python {test="skip - code the model writes in Code Mode, not a Python script" lint="skip"}
 order = await get_order(order_id='ord_8Kq2Zp')
 final_result(order_id=order['id'], customer_id=order['customer'], total_cents=sum(order['lines']))
 ```
@@ -446,7 +446,7 @@ At execution, Code Mode also launches eligible literal calls not yet in flight (
 
 Lookahead stops at a known tool call that isn't eligible, including a `sequential` tool. If `update_record` isn't eligible and `search` is:
 
-```python {test="skip"}
+```python {test="skip - code the model writes in Code Mode, not a Python script"}
 await update_record(key='status', value='ready')
 await search(query='status')  # Runs after the update, not speculatively ahead of it.
 ```
@@ -523,7 +523,7 @@ Each worker is a gRPC stream calling a fixed method at the server root, so a URL
 
 A URL connects without a key. To send metadata such as an `authorization` header, or set other pool options, pass a sync or async function returning a `pydantic_monty.AsyncMontyRemote`; Code Mode builds a pool from it each run. Put credentials there, not in the model's instructions or tool arguments:
 
-```python {test="skip"}
+```python
 from pydantic_monty import AsyncMontyRemote
 
 from pydantic_ai import Agent
@@ -833,7 +833,7 @@ Code runs inside [Monty](https://github.com/pydantic/monty), a sandboxed Python 
 - No clock or randomness by default: `datetime.datetime.now()`, `datetime.date.today()`, `time.time()`, and unseeded `random` fail unless an `os_access` handler implements them (the built-in `OSAccess` does), or, for the clock, `os_policy` sets one. `time.sleep` and `asyncio.sleep` really wait, up to the sleep allowance in [Resource limits](#resource-limits); in a Temporal workflow a sleep is a durable timer.
 - No `import *`.
 - Filesystem I/O needs an `os_access` handler or a `mount`; `os.getenv` / `os.environ` need an `os_access` handler.
-- Approval-required (`requires_approval=True`) and external (`kind='external'`) tools stay native under `tools='all'`, so their deferred calls pause the run as usual; an explicit selector can still sandbox them. A sandboxed call that needs approval or is deferred, including one from a toolset wrapped with `.approval_required()` or a tool that raises `ApprovalRequired` or `CallDeferred` from its body (both keep `kind='function'`), needs a `HandleDeferredToolCalls` (or equivalent) capability to resolve it inline; without one, it raises an error the model sees as a retry.
+- Approval-required (`requires_approval=True`) and external (`kind='external'`) tools stay native under `tools='all'`, so their deferred calls pause the run as usual; an explicit selector can still sandbox them. A sandboxed call that needs approval or is deferred, including one from a toolset wrapped with `.approval_required()` or a tool that raises `ApprovalRequired` or `CallDeferred` from its body (both keep `kind='function'`), needs a `HandleDeferredToolCalls` (or equivalent) capability to resolve it inline; without one, it raises an error the model sees as a retry. In a durable run, such as a DBOS workflow, a `UserError` from a sandboxed call fails the run instead of reaching the model, as it does for a direct tool call. This covers the error for a call no handler resolved and an engine's refusal to wait for a handler's answer.
 - Tool results arrive in the JSON shape of their generated stub, which comes from the tool's JSON schema: `Decimal`, `UUID`, and `datetime` arrive as strings, and mapping keys are stringified (`{1: 'a'}` arrives as `{'1': 'a'}`). `bytes` and `bytearray` cross unchanged, since Monty carries binary natively, though the stub declares `str`.
 - A sandboxed tool can't be named after a Python builtin such as `list`, `open`, or `print`, since code would call the builtin; `CodeMode` raises `UserError`. Rename the tool, or prefix a toolset whose names you don't control with `toolset.prefixed(...)`.
 - A tool without a return schema is callable, but its signature shows `-> Any`, so the model must guess the result's shape; `CodeMode` lists such tools in one `CodeModeReturnSchemaWarning` (a `UserWarning` subclass) per run. Add a return annotation or an MCP `outputSchema`, or for a server that isn't yours, use `warnings.filterwarnings('ignore', category=CodeModeReturnSchemaWarning)`.

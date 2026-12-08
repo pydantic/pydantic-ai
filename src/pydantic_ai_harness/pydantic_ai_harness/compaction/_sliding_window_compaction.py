@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass, field, replace
+from dataclasses import KW_ONLY, dataclass, field, replace
 from typing import TYPE_CHECKING
 
 from pydantic_ai._capability_loads import deferred_capability_ids, keep_loaded_state
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.messages import ModelMessage, ModelRequest
 from pydantic_ai.tools import AgentDepsT, RunContext
+from pydantic_ai_harness._warn import positional_args_deprecated
 from pydantic_ai_harness.compaction._context_window import DEFAULT_CONTEXT_WINDOW
 from pydantic_ai_harness.compaction._pinning import reinject_pinned
 from pydantic_ai_harness.compaction._receipts import (
@@ -28,6 +29,7 @@ from pydantic_ai_harness.compaction._shared import (
     exceeds,
     find_safe_cutoff,
     find_token_cutoff,
+    keep_standing_system_prompt,
     prepend_first_user_message,
     record_compaction_reclaim,
     require_trigger,
@@ -39,6 +41,9 @@ if TYPE_CHECKING:
     from pydantic_ai.models import ModelRequestContext
 
 
+@positional_args_deprecated(
+    'max_messages', 'max_tokens', 'keep_messages', 'keep_tokens', 'tokenizer', 'preserve_first_user_message', 'receipts'
+)
 @dataclass
 class SlidingWindowCompaction(AbstractCapability[AgentDepsT]):
     """Zero-cost sliding-window trimmer.
@@ -62,6 +67,9 @@ class SlidingWindowCompaction(AbstractCapability[AgentDepsT]):
         ```
     """
 
+    strategy_id = 'sliding_window'
+
+    _: KW_ONLY
     max_messages: int | None = None
     """Trigger trimming when message count exceeds this value. `None` disables."""
 
@@ -164,6 +172,7 @@ class SlidingWindowCompaction(AbstractCapability[AgentDepsT]):
         if self.receipts:
             trimmed = self._prepend_receipt(messages, trimmed, protected_tail, ctx)
         kept = messages[cutoff:]
+        trimmed = keep_standing_system_prompt(messages, kept, trimmed)
         kept_from = next(
             (index for index, message in enumerate(trimmed) if any(message is k for k in kept)), len(trimmed) - 1
         )
@@ -228,7 +237,7 @@ class SlidingWindowCompaction(AbstractCapability[AgentDepsT]):
         handle = discover_transcript_handle(ctx)
         record_receipt(
             ReceiptInfo(
-                strategy='SlidingWindowCompaction',
+                strategy=self.strategy_id,
                 dropped_messages=len(dropped),
                 dropped_tokens=dropped_tokens,
                 by='the harness',
@@ -269,7 +278,7 @@ class SlidingWindowCompaction(AbstractCapability[AgentDepsT]):
             return request_context
         compacted = await compact_with_span(
             request_ctx,
-            strategy='SlidingWindowCompaction',
+            strategy=self.strategy_id,
             messages=messages,
             compact=lambda: self.compact(messages, request_ctx),
             tokenizer=self.tokenizer,

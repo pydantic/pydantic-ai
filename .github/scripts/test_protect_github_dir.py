@@ -104,6 +104,8 @@ class Case:
 UNRELATED = [{'filename': 'docs/agents.md'}, {'filename': 'pydantic_ai_slim/pydantic_ai/agent.py'}]
 PROTECTED = [{'filename': 'docs/agents.md'}, {'filename': '.github/workflows/ci.yml'}]
 RENAMED_OUT = [{'filename': 'tools/ci.yml', 'previous_filename': '.github/workflows/ci.yml'}]
+SECURITY_DOCS = [{'filename': 'THREAT_MODEL.md'}, {'filename': 'SECURITY.md'}]
+NESTED_NAMESAKE = [{'filename': 'docs/THREAT_MODEL.md'}]
 
 CASES: list[Case] = [
     Case(id='external-pr-touching-nothing-protected', files=UNRELATED, blocked=False, comments=False),
@@ -111,6 +113,16 @@ CASES: list[Case] = [
     # A rename *out of* `.github/` changes the directory as surely as an edit in place, and
     # the file only appears under its new path unless `previous_filename` is read.
     Case(id='external-pr-renaming-a-file-out-of-dot-github', files=RENAMED_OUT, blocked=True, comments=True),
+    # The security policy and threat model define the security boundary; only the root files count.
+    Case(id='external-pr-touching-the-security-docs', files=SECURITY_DOCS, blocked=True, comments=True),
+    Case(
+        id='maintainer-touching-the-security-docs',
+        files=SECURITY_DOCS,
+        blocked=False,
+        comments=False,
+        permission='write',
+    ),
+    Case(id='external-pr-touching-a-nested-namesake', files=NESTED_NAMESAKE, blocked=False, comments=False),
     # Dependabot owns the action-pin bumps in `.github/workflows/`; blocking it would freeze
     # them. It holds no repo permission, so the allowlist is what lets it through.
     Case(
@@ -271,7 +283,7 @@ def test_a_jq_failure_fails_the_guard(jq: str, tmp_path: Path):
     result, comment = _run_guard(case, tmp_path, jq=jq)
 
     assert result.returncode != 0, f'stdout:\n{result.stdout}\nstderr:\n{result.stderr}'
-    assert 'No files under .github/ changed.' not in result.stdout
+    assert 'No protected file' not in result.stdout
     assert not comment.exists()
 
 

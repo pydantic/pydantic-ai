@@ -510,6 +510,8 @@ class DaytonaSandboxBackend(
                 DaytonaDisplayDriver(self._computer_use_api), self._start_display, operation=self._display_operation
             )
         )
+        # Whether this backend has seen the desktop running, so a later start of a stopped one is a restart.
+        self._desktop_seen = False
         self._secrets = dict(secrets) if secrets is not None else None
         self._working_dir = absolute_path('working_dir', working_dir)
         # `working_dir()` must return a canonical absolute path, resolved once with `pwd -P`.
@@ -909,12 +911,14 @@ class DaytonaSandboxBackend(
         assert self._sandbox is not None
         return self._sandbox.computer_use
 
-    async def _start_display(self) -> None:
+    async def _start_display(self) -> bool:
+        """Start the desktop unless it runs. Return whether it restarted after this backend saw it running."""
         sandbox = await self.get_sandbox()
         computer_use = sandbox.computer_use
         try:
             status = await computer_use.get_status(request_timeout=_REQUEST_TIMEOUT)
-            if status.status != 'active':
+            stopped = status.status != 'active'
+            if stopped:
                 await computer_use.start(request_timeout=_REQUEST_TIMEOUT)
         except daytona.DaytonaServiceUnavailableError as error:
             if not _is_desktop_broken(error):
@@ -924,6 +928,9 @@ class DaytonaSandboxBackend(
                 f'to bring it back. ({error})'
             ) from error
         await sandbox.process.exec(ADD_CHROMIUM_NO_SANDBOX_FLAG, timeout=_REQUEST_TIMEOUT)
+        # Daytona doesn't say whether the desktop ran before, so only a restart this backend saw is reported.
+        restarted, self._desktop_seen = stopped and self._desktop_seen, True
+        return restarted
 
 
 def _is_desktop_broken(error: daytona.DaytonaServiceUnavailableError) -> bool:
