@@ -1,11 +1,13 @@
-"""Cassette-backed HTTP tests for Fish Audio Agents REST preflight, tool sync, and session setup.
+"""Cassette-backed HTTP and LiveKit WebRTC tests for Fish Audio Agents.
 
 These complement the network-free `test_fishaudio_agents.py` unit tests and LiveKit simulator:
 every REST call against `api.fish.audio` (`GET /v1/agent/agents/{id}`, versions, config, tools,
 `POST`/`PATCH /v1/agent/tools`, atomic `POST .../publish` with `expected_config_hash`,
 `POST /v1/agent/sessions`, and `POST /v1/agent/sessions/{id}/end`) is recorded against the real
-Fish Audio API through `cassetter` and replayed offline in CI. LiveKit room joins are stubbed
-at `_open_transport` so cassettes stay self-contained without a WebRTC signaling server.
+Fish Audio API through `cassetter` and replayed offline in CI. The three REST-focused tests stub
+LiveKit room joins at `_open_transport`; `test_fishaudio_agents_live_webrtc_session` records both
+the REST calls and the real LiveKit WebRTC transport stream (via `tests/realtime/livekit_cassettes.py`)
+into `cassettes/test_fishaudio_agents_http_and_http/` and replays both offline.
 
 To re-record from a clean agent with no attached tools (`overrides_allowed` including
 `system_prompt`, published at v1+):
@@ -14,7 +16,8 @@ To re-record from a clean agent with no attached tools (`overrides_allowed` incl
 FISHAUDIO_TEST_AGENT_ID=<agent_id> uv run pytest --record-mode=rewrite \
     tests/realtime/test_fishaudio_agents_http.py::test_fishaudio_agents_sync_create_and_publish \
     tests/realtime/test_fishaudio_agents_http.py::test_fishaudio_agents_error_preflight_and_session \
-    tests/realtime/test_fishaudio_agents_http.py::test_fishaudio_agents_sync_update_in_place_and_end_on_join_failure
+    tests/realtime/test_fishaudio_agents_http.py::test_fishaudio_agents_sync_update_in_place_and_end_on_join_failure \
+    tests/realtime/test_fishaudio_agents_http.py::test_fishaudio_agents_live_webrtc_session
 ```
 """
 
@@ -26,15 +29,27 @@ import os
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
+import anyio
 import httpx2
 import pytest
 from inline_snapshot import snapshot
 
 from pydantic_ai import Agent
-from pydantic_ai.messages import BinaryContent
-from pydantic_ai.realtime import RealtimeError
+from pydantic_ai.messages import (
+    BinaryContent,
+    ModelMessagesTypeAdapter,
+    ModelResponse,
+    PartDeltaEvent,
+    SpeechPart,
+    SpeechPartDelta,
+    ToolCallPart,
+    ToolReturnPart,
+)
+from pydantic_ai.realtime import RealtimeError, RealtimeTurnCompleteEvent
+from tests._timeouts import READINESS_WAIT_TIMEOUT
 
 from ..conftest import RequestCapture, try_import
 
@@ -49,6 +64,8 @@ with try_import() as imports_successful:
         _TransportEvent,  # pyright: ignore[reportPrivateUsage]
     )
 
+    from .livekit_cassettes import attach_livekit_cassette
+
 pytestmark = [
     pytest.mark.vcr,
     pytest.mark.skipif(not imports_successful(), reason='livekit not installed'),
@@ -57,6 +74,8 @@ pytestmark = [
 # Purpose-built test agent id used when recording the HTTP cassettes; not a secret, and pins
 # the recorded REST paths for offline replay.
 AGENT_ID = os.environ.get('FISHAUDIO_TEST_AGENT_ID', 'ebeb52dd22d34ea3b046ced8017a2975')
+LIVE_WEBRTC_AGENT_ID = os.environ.get('FISHAUDIO_TEST_AGENT_ID', '99f72e42e64c46d9a058230bbd1f5b95')
+LIVEKIT_CASSETTES_DIR = Path(__file__).parent / 'cassettes' / 'test_fishaudio_agents_http_and_http'
 
 
 @dataclass
@@ -340,3 +359,101 @@ async def test_fishaudio_agents_sync_update_in_place_and_end_on_join_failure(
             'record_audio': False,
         }
     )
+
+
+async def test_fishaudio_agents_live_webrtc_session(
+    fishaudio_api_key: str,
+    request: pytest.FixtureRequest,
+) -> None:
+    """Record and replay an end-to-end Fish Audio LiveKit WebRTC session (tool call, interrupt, follow-up)."""
+    record_mode = request.config.getoption('record_mode')
+    cassette_path = LIVEKIT_CASSETTES_DIR / 'test_fishaudio_agents_live_webrtc_session.yaml'
+
+    model = FishAudioAgentsRealtimeModel(
+        LIVE_WEBRTC_AGENT_ID,
+        provider=FishAudioProvider(api_key=fishaudio_api_key),
+        settings=FishAudioAgentsRealtimeModelSettings(
+            fishaudio_agents_tool_sync='error',
+            fishaudio_agents_record_audio=False,
+        ),
+    )
+    attach_livekit_cassette(model, cassette_path, record_mode=record_mode)
+    agent = Agent(
+        instructions=(
+            'You are a helpful voice assistant. Always call get_weather when asked about weather. Keep answers concise.'
+        )
+    )
+
+    @agent.tool_plain
+    def get_weather(city: str) -> str:
+        """Look up the current weather for a city."""
+        return f'Sunny and 22C in {city}.'
+
+    turns = 0
+    counting_sent = False
+    interrupted_sent = False
+
+    async with agent.realtime(model).session(audio_retention='output_audio') as session:
+        connection = session._connection  # pyright: ignore[reportPrivateUsage]
+        assert isinstance(connection, FishAudioAgentsRealtimeConnection)
+        session_id = connection.session_id
+        assert session_id.startswith('sess_')
+
+        await session.send('What is the weather in Tokyo?')
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            async for event in session:  # pragma: no branch
+                if (
+                    isinstance(event, PartDeltaEvent)
+                    and isinstance(event.delta, SpeechPartDelta)
+                    and counting_sent
+                    and not interrupted_sent
+                    and event.delta.transcript_delta
+                ):
+                    interrupted_sent = True
+                    await session.interrupt()
+                    await session.send('Stop counting and just say done.')
+                elif isinstance(event, RealtimeTurnCompleteEvent):
+                    turns += 1
+                    if turns == 1:
+                        counting_sent = True
+                        await session.send('Count slowly out loud from 1 to 20, saying each number as a full word.')
+                    else:
+                        break
+
+        messages = session.all_messages()
+        usage = session.usage
+
+    # Parity-matrix history invariants: strictly alternating request/response, tool calls paired, JSON round-trip.
+    assert turns == 2
+    assert interrupted_sent is True
+    assert [m.kind for m in messages] == ['request', 'response'] * (len(messages) // 2)
+    tool_pairs = [
+        (
+            sorted(p.tool_call_id for p in msg.parts if isinstance(p, ToolCallPart)),
+            sorted(p.tool_call_id for p in messages[idx + 1].parts if isinstance(p, ToolReturnPart)),
+        )
+        for idx, msg in enumerate(messages)
+        if any(isinstance(p, ToolCallPart) for p in msg.parts)
+    ]
+    assert len(tool_pairs) == 1
+    assert tool_pairs[0][0] == tool_pairs[0][1]
+    assert any(
+        p.tool_name == 'get_weather'
+        for msg in messages
+        if isinstance(msg, ModelResponse)
+        for p in msg.parts
+        if isinstance(p, ToolCallPart)
+    )
+    assert ModelMessagesTypeAdapter.validate_json(ModelMessagesTypeAdapter.dump_json(messages)) == messages
+
+    responses = [m for m in messages if isinstance(m, ModelResponse)]
+    assert usage.requests == len(responses)
+    assert usage.unmeasured_requests == len(responses)
+    assert all(r.usage.unmeasured_requests == 1 for r in responses)
+    assert all(r.provider_details == {'session_id': session_id} for r in responses)
+    assert any(r.state == 'interrupted' for r in responses)
+    assistant_speech = [p for r in responses for p in r.parts if isinstance(p, SpeechPart)]
+    assert assistant_speech
+    assert any(p.audio is not None for p in assistant_speech)
+    final_transcript = ' '.join(p.transcript or '' for p in responses[-1].parts if isinstance(p, SpeechPart)).lower()
+    assert 'done' in final_transcript

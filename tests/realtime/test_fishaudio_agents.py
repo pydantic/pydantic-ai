@@ -1,15 +1,10 @@
-"""Offline unit, mock-room, and recorded live-trace replay tests for `FishAudioAgentsRealtimeModel`.
+"""Offline unit, mock-room, and transport cassette tests for `FishAudioAgentsRealtimeModel`.
 
-Real Fish Audio REST preflight, tool sync, publish, session-creation, and session-end interactions
-are recorded with `cassetter` in `test_fishaudio_agents_http.py`. Because Fish Audio's media/data
-transport is LiveKit WebRTC rather than raw WebSockets, it cannot use the `websockets` cassette
-infrastructure in `test_parity_ws.py`; instead, `test_fishaudio_agents_live_webrtc_trace_replay_parity`
-replays a committed transport-level trace captured from a live Fish Audio WebRTC session
-(`tests/realtime/fixtures/fishaudio_agents_live_trace.json`) through `_LiveKitRoomTransport` and
-`Agent.realtime` and checks the same history, tool-round, barge-in, and usage invariants as the
-cross-provider matrix. The remaining tests cover REST edge cases, LiveKit room transport lifecycle,
-and wire codec behavior deterministically offline via `FakeFishRest`, `FakeLiveKitTransport`, and
-`_FakeRoom`.
+Real Fish Audio REST preflight, tool sync, publish, session-creation, session-end, and live
+LiveKit WebRTC interactions are recorded with `cassetter` and `livekit_cassettes.py` in
+`test_fishaudio_agents_http.py` and replayed offline in CI. This module covers REST edge cases,
+LiveKit room transport lifecycle, wire codec behavior, and the LiveKit cassette recorder/replayer
+deterministically offline via `FakeFishRest`, `FakeLiveKitTransport`, and `_FakeRoom`.
 """
 
 from __future__ import annotations as _annotations
@@ -20,7 +15,6 @@ from collections.abc import AsyncGenerator, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any, Literal
 
 import anyio
@@ -36,7 +30,6 @@ from pydantic_ai.messages import (
     BinaryAudio,
     CachePoint,
     FunctionToolResultEvent,
-    ModelMessagesTypeAdapter,
     ModelResponse,
     NativeToolCallPart,
     NativeToolReturnPart,
@@ -3289,229 +3282,173 @@ async def test_hanging_session_end_rest_bounded_on_cancelled_connect(monkeypatch
     assert end_started.is_set()
 
 
-class _QueuedLiveKitAudioStream:
-    """Queue-backed `rtc.AudioStream` double for replaying recorded LiveKit audio frames."""
-
-    def __init__(self) -> None:
-        self._queue: asyncio.Queue[bytes] = asyncio.Queue()
-
-    def push(self, pcm: bytes) -> None:
-        self._queue.put_nowait(pcm)
-
-    def __aiter__(self) -> _QueuedLiveKitAudioStream:
-        return self
-
-    async def __anext__(self) -> _FakeFrameEvent:
-        return _FakeFrameEvent(await self._queue.get())
-
-    async def aclose(self) -> None:
-        pass
-
-
-class _QueuedLiveKitTextReader:
-    """Queue-backed `rtc.TextStreamReader` double preserving verbatim opening `lk.transcription` attributes."""
-
-    def __init__(self, attributes: dict[str, str]) -> None:
-        self.info = SimpleNamespace(attributes=dict(attributes))
-        self._queue: asyncio.Queue[str | None] = asyncio.Queue()
-
-    def push(self, chunk: str) -> None:
-        self._queue.put_nowait(chunk)
-
-    def close(self) -> None:
-        self._queue.put_nowait(None)
-
-    def __aiter__(self) -> _QueuedLiveKitTextReader:
-        return self
-
-    async def __anext__(self) -> str:
-        item = await self._queue.get()
-        if item is None:
-            raise StopAsyncIteration
-        return item
-
-
-class _LiveTraceReplayer:
-    """Replays recorded LiveKit transport phases onto `_FakeRoom` in response to outbound `client-event` frames."""
-
-    _PCM_BY_TAG = {'idle_silence': b'\x00' * 480, 'speech': b'\x01\x02' * 240}
-
-    def __init__(
-        self,
-        trace: dict[str, Any],
-        fake_room: _FakeRoom,
-        agent_participant: _FakeParticipant,
-        audio_stream: _QueuedLiveKitAudioStream,
-    ) -> None:
-        self._agent_identity: str = trace['agent_identity']
-        self._phases: dict[str, list[dict[str, Any]]] = trace['phases']
-        self._room = fake_room
-        self._agent = agent_participant
-        self._audio_stream = audio_stream
-        self._open_streams: dict[str, _QueuedLiveKitTextReader] = {}
-        self.sent_client_events: list[dict[str, Any]] = []
-        self._saw_interrupt = False
-
-    async def replay_phase(self, name: str) -> None:
-        for step in self._phases[name]:
-            self._apply_step(step)
-            await anyio.lowlevel.checkpoint()
-
-    def _apply_step(self, step: dict[str, Any]) -> None:
-        kind = step['kind']
-        if kind == 'agent_state':
-            self._room.handlers['participant_attributes_changed']({'lk.agent.state': step['state']}, self._agent)
-        elif kind == 'audio':
-            self._audio_stream.push(self._PCM_BY_TAG[step['pcm']])
-        elif kind == 'transcription_open':
-            reader = _QueuedLiveKitTextReader(step['attributes'])
-            self._open_streams[step['stream_id']] = reader
-            self._room.text_handlers['lk.transcription'](reader, self._agent_identity)
-        elif kind == 'transcription_chunk':
-            self._open_streams[step['stream_id']].push(step['text'])
-        elif kind == 'transcription_close':
-            self._open_streams.pop(step['stream_id']).close()
-        elif kind == 'data':
-            payload = json.dumps(step['payload']).encode('utf-8')
-            self._room.handlers['data_received'](SimpleNamespace(topic=step['topic'], data=payload))
-        else:
-            assert kind == 'disconnect'
-            self._room.handlers['disconnected'](step['reason'])
-
-    async def handle_client_frame(self, frame: dict[str, Any]) -> None:
-        self.sent_client_events.append(frame)
-        msg_type = frame['type']
-        if msg_type == 'user.message':
-            text = frame['text']
-            if 'weather' in text:
-                await self.replay_phase('on_weather_prompt')
-            elif 'Count' in text:
-                await self.replay_phase('on_counting_prompt')
-            else:
-                assert self._saw_interrupt
-                await self.replay_phase('on_interrupt_and_followup')
-        elif msg_type == 'client_tool.result':
-            await self.replay_phase('on_tool_result')
-        elif msg_type == 'user.interrupt':
-            self._saw_interrupt = True
-        else:
-            assert msg_type == 'user.hangup'
-            await self.replay_phase('on_hangup')
-
-
-async def test_fishaudio_agents_live_webrtc_trace_replay_parity(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Replay the committed live Fish Audio WebRTC trace through `_LiveKitRoomTransport` and verify parity invariants."""
-    fixture_path = Path(__file__).parent / 'fixtures' / 'fishaudio_agents_live_trace.json'
-    trace: dict[str, Any] = json.loads(fixture_path.read_text(encoding='utf-8'))
-    session_id: str = trace['session_id']
-    agent_identity: str = trace['agent_identity']
-
-    agent_participant = _FakeParticipant(agent_identity, tracks=[_FakeTrack(rtc.TrackKind.KIND_AUDIO, sid='TR_live')])
-    audio_stream = _QueuedLiveKitAudioStream()
-    fake_room = _FakeRoom(remote_participants={agent_identity: agent_participant})
-    fake_room.local_participant = _FakeParticipant(trace['local_identity'])
-
-    def _from_track(**_kwargs: Any) -> _QueuedLiveKitAudioStream:
-        return audio_stream
-
-    _patch_livekit_sdk(monkeypatch, fake_room, _from_track)
-
-    replayer = _LiveTraceReplayer(trace, fake_room, agent_participant, audio_stream)
-    orig_publish = fake_room.local_participant.publish_data
-
-    async def _on_publish(payload: bytes, *, reliable: bool = True, topic: str = '') -> None:
-        await orig_publish(payload, reliable=reliable, topic=topic)
-        await replayer.handle_client_frame(json.loads(payload.decode('utf-8')))
-
-    monkeypatch.setattr(fake_room.local_participant, 'publish_data', _on_publish)
-
-    rest = FakeFishRest(
-        session_response={
-            'session_id': session_id,
-            'expires_at': '2026-12-07T18:00:00Z',
-            'max_duration_seconds': 1800,
-            'transport': 'livekit',
-            'livekit_url': 'wss://livekit.example',
-            'token': 'jwt_replay',
-        }
+async def test_livekit_cassette_record_and_replay_roundtrip(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """`_LiveKitRecordingTransport`, `_LiveKitReplayTransport`, and `attach_livekit_cassette` round-trip all event kinds."""
+    from .livekit_cassettes import (
+        _LiveKitRecordingTransport,  # pyright: ignore[reportPrivateUsage]
+        _LiveKitReplayTransport,  # pyright: ignore[reportPrivateUsage]
+        attach_livekit_cassette,
     )
-    model = FishAudioAgentsRealtimeModel(
+
+    secret_val = 'fish_secret_key_1234567890'
+    monkeypatch.setenv('FISH_API_KEY', secret_val)
+    cassette_path = tmp_path / 'nested' / 'roundtrip.yaml'
+
+    # Missing cassette under default `record_mode='none'` raises a clear error.
+    rest = FakeFishRest()
+    missing_model = FishAudioAgentsRealtimeModel(
         AGENT_ID,
         provider=FishAudioProvider(api_key='fish_test_key', http_client=rest.make_client()),
-        settings=FishAudioAgentsRealtimeModelSettings(fishaudio_agents_tool_sync='off'),
     )
-    agent = Agent()
+    with pytest.raises(RuntimeError, match='Missing LiveKit cassette'):
+        attach_livekit_cassette(missing_model, cassette_path, record_mode=None)
 
-    @agent.tool_plain
-    def get_weather(city: str) -> str:
-        """Look up the current weather for a city."""
-        return f'Sunny and 22C in {city}.'
+    inner = FakeLiveKitTransport(local_identity='user_prod_real_id')
+    for ev in (
+        _AgentStateEvent('listening'),
+        _AudioChunkEvent(b'\x01\x02' * 20),
+        _AudioChunkEvent(b'\x03\x04' * 20),
+        _TranscriptionEvent('user_prod_real_id', 'seg-u', f'key {secret_val}', True, False, True, True),
+        _TranscriptionEvent('agent_1', 'seg-a', 'Hello', True, False, True, True),
+        _DataEvent('agent-event', json.dumps({'type': 'ping', 'items': ['Bearer tok_secret', 1]}).encode('utf-8')),
+        _DataEvent('raw-topic', b'\xff\xfe\xfd'),
+        _ReconnectEvent('reconnecting'),
+        _ReconnectEvent('reconnected'),
+        _AgentStateEvent('idle'),
+        _DisconnectEvent('SERVER_SHUTDOWN'),
+    ):
+        inner.push(ev)
 
-    turns = 0
-    counting_sent = False
-    interrupted_sent = False
-    async with agent.realtime(model).session(audio_retention='output_audio') as session:
-        await replayer.replay_phase('on_connect')
-        await session.send('What is the weather in Tokyo?')
-        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
-            async for event in session:  # pragma: no branch
-                if (
-                    isinstance(event, PartDeltaEvent)
-                    and isinstance(event.delta, SpeechPartDelta)
-                    and counting_sent
-                    and not interrupted_sent
-                    and event.delta.transcript_delta == 'One,'
-                ):
-                    interrupted_sent = True
-                    await session.interrupt()
-                    await session.send('Stop counting and just say done.')
-                elif isinstance(event, RealtimeTurnCompleteEvent):
-                    turns += 1
-                    if turns == 1:
-                        counting_sent = True
-                        await session.send('Count slowly out loud from 1 to 20, saying each number as a full word.')
-                    else:
-                        break
-        messages = session.all_messages()
-        usage = session.usage
+    recorder = _LiveKitRecordingTransport(inner, cassette_path)
+    assert recorder.local_identity == 'user_prod_real_id'
+    assert recorder.is_connected is True
+    assert recorder.is_reconnecting is False
 
-    # Parity-matrix history invariants: strictly alternating request/response, tool calls paired, JSON round-trip.
-    assert turns == 2
-    assert [m.kind for m in messages] == ['request', 'response'] * (len(messages) // 2)
-    assert len(messages) == 8
-    tool_pairs = [
-        (
-            sorted(p.tool_call_id for p in msg.parts if isinstance(p, ToolCallPart)),
-            sorted(p.tool_call_id for p in messages[idx + 1].parts if isinstance(p, ToolReturnPart)),
+    # Drive recording with interleaved sends, coalesced audio sends, and session-ending hangup.
+    assert isinstance(await recorder.next_event(), _AgentStateEvent)
+    await recorder.publish_data(
+        json.dumps({'type': 'user.message', 'text': 'hi'}).encode('utf-8'), topic='client-event'
+    )
+    await recorder.send_audio(b'\x00' * 40)
+    await recorder.send_audio(b'\x00' * 40)
+    await recorder.send_audio(b'\x11' * 40)
+    for _ in range(9):
+        await recorder.next_event()
+    # Record a trailing unread received event ahead of `user.hangup`, plus a non-hangup send check on replay.
+    await recorder.publish_data(json.dumps({'type': 'user.hangup'}).encode('utf-8'), topic='client-event')
+    assert isinstance(await recorder.next_event(), _DisconnectEvent)
+    await recorder.close()
+    await recorder.save()  # idempotent second save
+
+    raw_yaml = await anyio.Path(cassette_path).read_text(encoding='utf-8')
+    assert secret_val not in raw_yaml
+    assert 'user_prod_real_id' not in raw_yaml
+    assert 'tok_secret' not in raw_yaml
+
+    # Replay the recorded cassette and verify every event, state flag, and outbound send assertion.
+    replay = await _LiveKitReplayTransport.from_path(cassette_path)
+    assert replay.local_identity == 'user_local'
+    assert replay.is_connected is True
+    assert replay.is_reconnecting is False
+
+    assert await replay.next_event() == _AgentStateEvent('listening')
+
+    # Outbound publish_data + coalesced send_audio validate against the recorded sends.
+    await replay.publish_data(json.dumps({'type': 'user.message', 'text': 'hi'}).encode('utf-8'), topic='client-event')
+    await replay.send_audio(b'\x00' * 40)
+    await replay.send_audio(b'\x00' * 40)
+    await replay.send_audio(b'\x11' * 40)
+
+    # Coalesced inbound audio yields exact recorded frame count (2 frames with first truncated 32-byte prefix).
+    audio_1 = await replay.next_event()
+    audio_2 = await replay.next_event()
+    assert audio_1 == _AudioChunkEvent((b'\x01\x02' * 20)[:32])
+    assert audio_2 == _AudioChunkEvent((b'\x01\x02' * 20)[:32])
+
+    u_tx = await replay.next_event()
+    assert u_tx == _TranscriptionEvent('user_local', 'seg-u', 'key <scrubbed>', True, False, True, True)
+    assert await replay.next_event() == _TranscriptionEvent('agent_1', 'seg-a', 'Hello', True, False, True, True)
+    data_ev = await replay.next_event()
+    assert isinstance(data_ev, _DataEvent) and data_ev.topic == 'agent-event'
+    assert json.loads(data_ev.payload.decode('utf-8')) == {'type': 'ping', 'items': ['<scrubbed>', 1]}
+    assert await replay.next_event() == _DataEvent('raw-topic', b'\xff\xfe\xfd')
+
+    assert await replay.next_event() == _ReconnectEvent('reconnecting')
+    assert replay.is_reconnecting is True
+    assert await replay.next_event() == _ReconnectEvent('reconnected')
+    assert replay.is_reconnecting is False
+
+    # Sending `user.hangup` skips past the unread `_AgentStateEvent('idle')` sitting before it.
+    await replay.publish_data(json.dumps({'type': 'user.hangup'}).encode('utf-8'), topic='client-event')
+    assert await replay.next_event() == _DisconnectEvent('SERVER_SHUTDOWN')
+    assert replay.is_connected is False
+    # Past end of cassette returns a clean client-initiated disconnect.
+    assert await replay.next_event() == _DisconnectEvent('CLIENT_INITIATED')
+    await replay.close()
+    assert await replay.next_event() == _DisconnectEvent('CLIENT_INITIATED')
+
+    # Also cover concurrent `publish_data`/`send_audio` waiting while `next_event()` drains preceding received frames,
+    # plus `attach_livekit_cassette` in record mode.
+    cassette_path_2 = tmp_path / 'interleaved.yaml'
+    inner_2 = FakeLiveKitTransport(local_identity='u2')
+    inner_2.push(_AgentStateEvent('listening'))
+    inner_2.push(_AgentStateEvent('thinking'))
+
+    @asynccontextmanager
+    async def _fake_open(*_args: Any, **_kwargs: Any) -> AsyncGenerator[_LiveKitTransport]:
+        yield inner_2
+
+    rec_model = FishAudioAgentsRealtimeModel(
+        AGENT_ID,
+        provider=FishAudioProvider(api_key='fish_test_key', http_client=rest.make_client()),
+    )
+    rec_model._open_transport = _fake_open  # pyright: ignore[reportPrivateUsage]
+    attach_livekit_cassette(rec_model, cassette_path_2, record_mode='rewrite')
+    async with rec_model._open_transport(  # pyright: ignore[reportPrivateUsage]
+        'wss://livekit.example',
+        'tok',
+        input_sample_rate=24000,
+        output_sample_rate=24000,
+        connect_timeout=5.0,
+        publish_audio=False,
+    ) as rec_t:
+        await rec_t.next_event()
+        await rec_t.publish_data(
+            json.dumps({'type': 'user.message', 'text': 'go'}).encode('utf-8'), topic='client-event'
         )
-        for idx, msg in enumerate(messages)
-        if any(isinstance(p, ToolCallPart) for p in msg.parts)
-    ]
-    assert tool_pairs == [(['4c2af938-30c5-4f1f-87db-037f6b0a3c1a'], ['4c2af938-30c5-4f1f-87db-037f6b0a3c1a'])]
-    assert ModelMessagesTypeAdapter.validate_json(ModelMessagesTypeAdapter.dump_json(messages)) == messages
+        await rec_t.next_event()
+        await rec_t.send_audio(b'\x22' * 32)
+    assert cassette_path_2.exists()
 
-    responses = [m for m in messages if isinstance(m, ModelResponse)]
-    assert usage.requests == len(responses)
-    assert usage.unmeasured_requests == len(responses)
-    assert all(r.usage.unmeasured_requests == 1 for r in responses)
-    assert all(r.provider_details == {'session_id': session_id} for r in responses)
+    replay_2 = await _LiveKitReplayTransport.from_path(cassette_path_2)
+    received_2: list[_TransportEvent] = []
 
-    # Exact content preserved from the recorded live trace: filler + tool call, weather reply, interrupted count, done.
-    assert responses[0].finish_reason == 'tool_call'
-    assert [p.transcript for p in responses[0].parts if isinstance(p, SpeechPart)] == [
-        'Let me check the weather for you.'
-    ]
-    assert [p.tool_name for p in responses[0].parts if isinstance(p, ToolCallPart)] == ['get_weather']
-    assert [p.transcript for p in responses[1].parts if isinstance(p, SpeechPart)] == [
-        "It's sunny and twenty two degrees Celsius in Tokyo."
-    ]
-    assert [p.transcript for p in responses[2].parts if isinstance(p, SpeechPart)] == ['One, two,']
-    assert [p.transcript for p in responses[3].parts if isinstance(p, SpeechPart)] == ['Done.']
-    assert [ev['type'] for ev in replayer.sent_client_events] == [
-        'user.message',
-        'client_tool.result',
-        'user.message',
-        'user.interrupt',
-        'user.message',
-        'user.hangup',
-    ]
+    async def _drain() -> None:
+        received_2.append(await replay_2.next_event())
+        received_2.append(await replay_2.next_event())
+
+    async def _send() -> None:
+        await replay_2.publish_data(
+            json.dumps({'type': 'user.message', 'text': 'go'}).encode('utf-8'), topic='client-event'
+        )
+        await replay_2.send_audio(b'\x22' * 32)
+
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(_send)
+        tg.start_soon(_drain)
+    assert received_2 == [_AgentStateEvent('listening'), _AgentStateEvent('thinking')]
+    # Sending `user.hangup` with no remaining recorded send raises cleanly.
+    with pytest.raises(AssertionError, match='no matching recorded send'):
+        await replay_2.publish_data(json.dumps({'type': 'user.hangup'}).encode('utf-8'), topic='client-event')
+    await replay_2.close()
+
+    # Sending `user.hangup` when the next recorded send is a non-hangup frame does not skip past it.
+    replay_3 = _LiveKitReplayTransport(
+        local_identity='user_local',
+        interactions=[
+            {'direction': 'sent', 'kind': 'data', 'topic': 'client-event', 'payload': {'type': 'user.message'}}
+        ],
+    )
+    with pytest.raises(AssertionError, match='data frame mismatch'):
+        await replay_3.publish_data(json.dumps({'type': 'user.hangup'}).encode('utf-8'), topic='client-event')
+    await replay_3.close()
