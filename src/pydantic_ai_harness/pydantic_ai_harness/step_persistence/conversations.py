@@ -8,16 +8,19 @@ import os
 import sqlite3
 import subprocess
 import sys
+from collections import OrderedDict
 from collections.abc import Generator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
+from hashlib import blake2b
 from pathlib import Path, PureWindowsPath
 from typing import TYPE_CHECKING, Literal
 from uuid import uuid4
 
 from anyio.to_thread import run_sync
-from pydantic import TypeAdapter
+from pydantic import ConfigDict, TypeAdapter
+from pydantic_core import PydanticSerializationError
 
 from pydantic_ai.messages import (
     ModelMessage,
@@ -30,6 +33,7 @@ from pydantic_ai_harness._history import STORED_HISTORY_CONTEXT
 from pydantic_ai_harness._message_text import user_prompt_texts
 from pydantic_ai_harness._warn import warn_class_renamed
 from pydantic_ai_harness.media import SqliteMediaStore, externalize_media, restore_media
+from pydantic_ai_harness.media._walker import may_externalize
 from pydantic_ai_harness.step_persistence._helpers import ensure_private_file
 from pydantic_ai_harness.step_persistence._store import _BUSY_TIMEOUT_SECONDS  # pyright: ignore[reportPrivateUsage]
 
@@ -212,6 +216,31 @@ def conversation_text(messages: Sequence[ModelMessage]) -> str:
     return '\n'.join(lines)
 
 
+_MEDIA_THRESHOLD = 64 * 1024
+_MESSAGE = TypeAdapter(ModelMessage, config=ConfigDict(ser_json_bytes='base64'))
+_WRITTEN_CONVERSATIONS = 64
+"""How many conversations' last writes a store remembers, so a long-lived store doesn't grow with them."""
+
+
+def _message_json(message: ModelMessage) -> bytes:
+    """`message` as JSON, escaping what UTF-8 can't encode, such as a lone surrogate."""
+    try:
+        return _MESSAGE.dump_json(message)
+    except PydanticSerializationError:
+        return json.dumps(_MESSAGE.dump_python(message, mode='json')).encode()
+
+
+@dataclass(frozen=True)
+class _Written:
+    """A conversation as a store last wrote it: per message, a digest of its JSON and where it ends in each column."""
+
+    revision: int
+    updated_at: datetime
+    digests: tuple[bytes, ...]
+    message_ends: tuple[int, ...]
+    text_ends: tuple[int, ...]
+
+
 class SqliteSessionStore:
     """Local conversation heads with atomic compare-and-swap writes.
 
@@ -224,6 +253,7 @@ class SqliteSessionStore:
         self.database = database
         self.media = SqliteMediaStore(database=database)
         self._summary = TypeAdapter(ConversationSummary)
+        self._written: OrderedDict[str, _Written] = OrderedDict()
 
     @contextmanager
     def _connection(self) -> Generator[sqlite3.Connection, None, None]:
@@ -252,7 +282,10 @@ class SqliteSessionStore:
             pass
 
     async def save(self, *, summary: ConversationSummary, messages: Sequence[ModelMessage]) -> ConversationSummary:
-        """Commit content only if its expected revision is still current."""
+        """Commit content only if its expected revision is still current.
+
+        Messages unchanged since this store's last write of the conversation are kept as stored, not rewritten.
+        """
         updated = replace(
             summary,
             revision=summary.revision + 1,
@@ -261,14 +294,88 @@ class SqliteSessionStore:
             total_tokens=sum(m.usage.total_tokens for m in messages if isinstance(m, ModelResponse)),
         )
         await run_sync(self._initialize)
-        payload = await externalize_media(
-            ModelMessagesTypeAdapter.dump_python(list(messages), mode='json'),
-            media_store=self.media,
-            threshold_bytes=64 * 1024,
-        )
-        return await run_sync(self._save, summary.revision, updated, json.dumps(payload), conversation_text(messages))
+        written = self._written.pop(summary.id, None)
+        if written is not None and written.revision != summary.revision:
+            written = None
+        result = await self._write(summary.revision, updated, messages, written)
+        if result is None:
+            # The row changed since this store wrote it, so its stored prefix can't be kept.
+            result = await self._write(summary.revision, updated, messages, None)
+            assert result is not None
+        saved, self._written[summary.id] = result
+        while len(self._written) > _WRITTEN_CONVERSATIONS:
+            self._written.popitem(last=False)
+        return saved
 
-    def _save(self, expected: int, summary: ConversationSummary, messages: str, text: str) -> ConversationSummary:
+    async def _write(
+        self, expected: int, summary: ConversationSummary, messages: Sequence[ModelMessage], written: _Written | None
+    ) -> tuple[ConversationSummary, _Written] | None:
+        """Write `messages`, keeping the stored JSON and search text of the prefix unchanged since `written`.
+
+        Returns `None` when the row is no longer the one `written` describes.
+        """
+        digests: list[bytes] = []
+        tail: list[tuple[str, str]] = []
+        for index, message in enumerate(messages):
+            data = _message_json(message)
+            digests.append(blake2b(data, digest_size=16).digest())
+            if not tail and written and index < len(written.digests) and written.digests[index] == digests[-1]:
+                continue
+            tail.append((await self._fragment(message, data), conversation_text([message])))
+        shared = len(messages) - len(tail)
+        message_ends = list(written.message_ends[:shared]) if written else []
+        text_ends = list(written.text_ends[:shared]) if written else []
+        message_end = message_ends[-1] if message_ends else 0
+        text_end = text_ends[-1] if text_ends else 0
+        message_tail: list[str] = []
+        text_tail: list[str] = []
+        for index, (fragment, text) in enumerate(tail, shared):
+            message_tail.append(('[' if index == 0 else ',') + fragment)
+            message_ends.append((message_ends[-1] if message_ends else 0) + len(message_tail[-1]))
+            end = text_ends[-1] if text_ends else 0
+            if text:
+                text_tail.append(('\n' if end else '') + text)
+                end += len(text_tail[-1])
+            text_ends.append(end)
+        saved = await run_sync(
+            self._save,
+            expected,
+            summary,
+            message_end,
+            ''.join(message_tail) + ('' if messages else '[') + ']',
+            text_end,
+            ''.join(text_tail),
+            written.updated_at if written and shared else None,
+        )
+        if saved is None:
+            return None
+        return saved, _Written(
+            revision=saved.revision,
+            updated_at=saved.updated_at,
+            digests=tuple(digests),
+            message_ends=tuple(message_ends),
+            text_ends=tuple(text_ends),
+        )
+
+    async def _fragment(self, message: ModelMessage, data: bytes) -> str:
+        """The stored JSON of `message`, whose JSON is `data`: with its large media and text in the media store."""
+        if not may_externalize(data, threshold_bytes=_MEDIA_THRESHOLD):
+            return data.decode()
+        payload = await externalize_media(
+            _MESSAGE.dump_python(message, mode='json'), media_store=self.media, threshold_bytes=_MEDIA_THRESHOLD
+        )
+        return json.dumps(payload)
+
+    def _save(
+        self,
+        expected: int,
+        summary: ConversationSummary,
+        message_end: int,
+        messages: str,
+        text_end: int,
+        text: str,
+        written_at: datetime | None,
+    ) -> ConversationSummary | None:
         with self._connection() as conn:
             conn.execute('BEGIN IMMEDIATE')
             row = conn.execute('SELECT metadata FROM conversations WHERE id = ?', (summary.id,)).fetchone()
@@ -291,6 +398,8 @@ class SqliteSessionStore:
             prior = self._summary.validate_json(row[0])
             if prior.revision != expected:
                 raise SessionConflict('Session changed in another process. Resume it again before continuing.')
+            if written_at is not None and prior.updated_at != written_at:
+                return None
             # Preserve a background naming commit which raced with this content save. New content is activity,
             # so it lists an archived conversation again.
             summary = replace(
@@ -306,11 +415,14 @@ class SqliteSessionStore:
                 created_at=prior.created_at or prior.updated_at,
             )
             conn.execute(
-                'UPDATE conversations SET revision=?, metadata=?, messages=?, search_text=?, updated_at=? WHERE id=?',
+                'UPDATE conversations SET revision=?, metadata=?, messages=substr(messages, 1, ?) || ?, '
+                'search_text=substr(search_text, 1, ?) || ?, updated_at=? WHERE id=?',
                 (
                     summary.revision,
                     self._summary.dump_json(summary).decode(),
+                    message_end,
                     messages,
+                    text_end,
                     text,
                     summary.updated_at.isoformat(),
                     summary.id,

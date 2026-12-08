@@ -4,6 +4,7 @@ import os
 import sqlite3
 import subprocess
 import sys
+import tracemalloc
 from contextlib import closing
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -378,3 +379,77 @@ def test_the_old_session_store_names_are_deprecated_aliases() -> None:
     assert conflict is SessionConflict
     with pytest.raises(AttributeError, match='no attribute'):
         conversations_module.Unknown
+
+
+async def test_saving_more_messages_does_not_reserialize_the_saved_ones(tmp_path: Path) -> None:
+    store = SqliteSessionStore(database=tmp_path / 'sessions.db')
+    history: list[ModelMessage] = [ModelResponse(parts=[TextPart(f'{i} ' + 'x' * 10_000)]) for i in range(100)]
+    summary = await store.save(summary=ConversationSummary(workspace='/w'), messages=history)
+    history.append(ModelRequest(parts=[UserPromptPart('next')]))
+    tracemalloc.start()
+    try:
+        summary = await store.save(summary=summary, messages=history)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    # The history is about 1 MB; writing it again would allocate at least that much.
+    assert peak < 200_000
+    loaded = await SqliteSessionStore(database=store.database).get(conversation_id=summary.id)
+    assert ModelMessagesTypeAdapter.dump_json(loaded.messages) == ModelMessagesTypeAdapter.dump_json(history)
+
+
+async def test_kept_prefix_matches_a_full_write(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(conversations_module, '_WRITTEN_CONVERSATIONS', 1)
+    store = SqliteSessionStore(database=tmp_path / 'sessions.db')
+    other = SqliteSessionStore(database=store.database)
+
+    def row(conversation_id: str) -> tuple[str, str]:
+        with closing(sqlite3.connect(store.database)) as conn:
+            return conn.execute(
+                'SELECT messages, search_text FROM conversations WHERE id=?', (conversation_id,)
+            ).fetchone()
+
+    async def check(saver: SqliteSessionStore, summary: ConversationSummary) -> ConversationSummary:
+        summary = await saver.save(summary=summary, messages=history)
+        fresh = await SqliteSessionStore(database=store.database).save(
+            summary=ConversationSummary(workspace='/w'), messages=history
+        )
+        assert row(summary.id) == row(fresh.id)
+        loaded = await saver.get(conversation_id=summary.id)
+        dump = ModelMessagesTypeAdapter.dump_python
+        assert dump(loaded.messages, mode='json') == dump(history, mode='json')
+        return summary
+
+    history: list[ModelMessage] = []
+    summary = await check(store, ConversationSummary(workspace='/w'))
+    history += [
+        ModelRequest(
+            parts=[UserPromptPart(['caf\u00e9', BinaryContent(data=b'\xff' * 70000, media_type='image/png')])]
+        ),
+        ModelResponse(parts=[TextPart('first')]),
+        ModelRequest(parts=[ToolReturnPart('tool', {'__harness_external_media__': True}, tool_call_id='c')]),
+    ]
+    summary = await check(store, summary)
+    history += [
+        ModelRequest(parts=[ToolReturnPart('tool', 'lone \ud800', tool_call_id='d')]),
+        ModelRequest(parts=[UserPromptPart('more')]),
+    ]
+    summary = await check(store, summary)
+    part = history[1].parts[0]
+    assert isinstance(part, TextPart)
+    part.content = 'changed in place'
+    summary = await check(store, summary)
+    del history[3:]
+    summary = await check(store, summary)
+    summary = await check(other, summary)
+    history.append(ModelResponse(parts=[TextPart('after another store')]))
+    summary = await check(store, summary)
+    history.clear()
+    await check(store, summary)
+    # Recreated under the same ID and revision, so the row is not the one `store` last wrote.
+    history.append(ModelResponse(parts=[TextPart('kept')]))
+    first = await store.save(summary=ConversationSummary(workspace='/w'), messages=history)
+    await other.delete(source=first)
+    await other.save(summary=replace(first, revision=0), messages=[ModelResponse(parts=[TextPart('recreated')])])
+    history.append(ModelRequest(parts=[UserPromptPart('after recreation')]))
+    await check(store, first)
