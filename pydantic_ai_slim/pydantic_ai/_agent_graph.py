@@ -2416,7 +2416,8 @@ def _may_add_deferred_tools(capability: AbstractCapability[Any]) -> bool:
     capability.apply(visit_capability)
     toolset = capability.get_toolset()
     if isinstance(toolset, AbstractToolset):
-        toolset.apply(visit_toolset)
+        own_toolset: AbstractToolset[Any] = toolset
+        own_toolset.apply(visit_toolset)
     elif toolset is not None:
         may_add = True  # A toolset function: its tools are known only once it runs.
     return may_add

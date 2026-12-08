@@ -234,7 +234,7 @@ class _WrapperToolsetCapability(AbstractCapability[None]):
 
 @pytest.mark.parametrize('capability_type', [_ToolsetFunctionCapability, _WrapperToolsetCapability])
 async def test_anthropic_deferred_capability_that_may_add_tools_declares_the_placeholder(
-    allow_model_requests: None, capability_type: type[AbstractCapability[None]]
+    allow_model_requests: None, capability_type: type[_ToolsetFunctionCapability] | type[_WrapperToolsetCapability]
 ):
     """A deferred capability whose tools are only known once it runs counts as one that may add tools.
 
