@@ -1244,7 +1244,10 @@ async def test_a_queued_agent_message_waits_its_turn_and_never_steers(
         [entry] = session.queue
         assert (entry.text, entry.source) == (text, 'orchestrating agent')
         assert channel.steer_queued(entry.id) is False
-        assert [queued.id for queued in session.queue] == [entry.id], 'still waiting'
+        # The page's queue edit would make it the user's text, so it runs unchanged or is removed.
+        with pytest.raises(ValueError, match="Another agent wrote this message, so it can't be edited"):
+            channel.edit_queued(entry.id, 'edited by the user')
+        assert [(queued.id, queued.text) for queued in session.queue] == [(entry.id, text)], 'still waiting'
         with pytest.raises(ValueError, match='Type a prompt'):
             channel.send_agent_message('  ', source='orchestrating agent')
         await made.tools.session_interrupt(workspace)

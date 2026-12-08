@@ -39,7 +39,6 @@ from pydantic_ai_pax.ui.prompt.input_setup import KeyTest
 from pydantic_ai_pax.ui.prompt.live_prompt import LivePrompt
 from pydantic_ai_pax.ui.prompt.prompt_keys import PromptKeys
 from pydantic_ai_pax.ui.prompt.prompt_questions import PromptQuestions
-from pydantic_ai_pax.ui.prompt.prompt_queue import QueuedPrompt
 from tests.conftest import no_leaked_tasks
 from tests.pax.dialog_script import Back, Pick, ScriptedDialogs
 from tests.pax.menu_script import Script, pick
@@ -250,36 +249,6 @@ def question_request(*, batch: bool = False) -> AskUserRequest:
         header='Next', question='Which next step?', options=(QuestionOption(label='C'), QuestionOption(label='D'))
     )
     return AskUserRequest(id='request', questions=(question, second) if batch else (question,))
-
-
-async def test_an_agents_draft_never_answers_a_question() -> None:
-    async with editor() as (live, _, _):
-        live.questions.preference = lambda: 'answer'
-        responses: list[AskUserResponse] = []
-        answerer = TerminalAnswerer(full_screen=live.suspended, console=live.console, composer=composer(live))
-
-        async def ask() -> None:
-            responses.append(await answerer(question_request()))
-
-        # The agent's message is recalled for editing and, with the queue empty, kept as that agent's plain draft.
-        live.submit(QueuedPrompt('please run the tests', source='orchestrating agent'))
-        [entry] = live.queued_prompts()
-        live.edit_queue_entry(entry)
-        live.discard(entry)
-        assert live.buffer.text == 'please run the tests'
-        assert live.queued_prompts() == []
-        async with anyio.create_task_group() as tasks:
-            tasks.start_soon(ask)
-            await anyio.wait_all_tasks_blocked()
-            assert live.questions.menu is not None
-            live.accept()
-            # The agent's text is queued as the agent's own message, not taken as the user's answer.
-            assert responses == []
-            assert [(queued.text, queued.source) for queued in live.queued_prompts()] == [
-                ('please run the tests', 'orchestrating agent')
-            ]
-            live.questions.submit(None)
-        assert [response.cancelled for response in responses] == [True]
 
 
 async def test_question_arrival_keeps_composer_and_explicit_route_moves_draft_once() -> None:

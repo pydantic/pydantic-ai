@@ -157,7 +157,15 @@ from pydantic_ai_pax.ui.prompt.input_setup import KeyTest
 from pydantic_ai_pax.ui.prompt.interrupts import Interrupts
 from pydantic_ai_pax.ui.prompt.live_prompt import LivePrompt, PromptRewind, PromptWakeup
 from pydantic_ai_pax.ui.prompt.prompt_questions import PromptQuestions
-from pydantic_ai_pax.ui.prompt.prompt_queue import PromptInbox, QueuedPrompt, can_steer, find_queued, input_kind
+from pydantic_ai_pax.ui.prompt.prompt_queue import (
+    PromptInbox,
+    QueuedAgentMessage,
+    QueuedEntry,
+    QueuedPrompt,
+    can_steer,
+    find_queued,
+    input_kind,
+)
 from pydantic_ai_pax.ui.prompt.prompt_transcript import TranscriptBuffer
 from pydantic_ai_pax.ui.prompt.screen import Screen
 from pydantic_ai_pax.ui.prompt.terminal import Terminal
@@ -998,24 +1006,27 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         """How many inputs wait for the running turn or command to end."""
         return len(self._queued_prompts())
 
-    def _queued_prompts(self) -> list[QueuedPrompt]:
+    def _queued_prompts(self) -> list[QueuedEntry]:
         """What waits where input comes from now: the terminal's editor while it shows this session, else the inbox."""
         return self.editor.queued_prompts() if self.editor is not None else self._inbox.entries
 
     @property
     def queue(self) -> list[QueuedInput]:
         """The inputs waiting for the running turn or command to end, oldest first, as `host.live` lists them."""
-        return [QueuedInput(id=entry.id, text=entry.text, source=entry.source) for entry in self._queued_prompts()]
+        return [QueuedInput(id=entry.id, text=entry.text, source=_source(entry)) for entry in self._queued_prompts()]
 
     def edit_queued(self, input_id: str, text: str) -> None:
         """Rewrite a waiting input, as Enter on a recalled queued prompt does; blank text is refused.
 
-        It keeps its place, unless the rewrite changes whether it runs ahead (see `requeue_index`).
+        It keeps its place, unless the rewrite changes whether it runs ahead (see `requeue_index`). Another agent's
+        message is refused: it runs unchanged or is removed, as edited it would be the user's.
         """
         text = expand_bare_command(text.strip())
         if not text:
             raise ValueError('Type a prompt or a /command.')
         entry = find_queued(self._queued_prompts(), input_id)
+        if not isinstance(entry, QueuedPrompt):
+            raise ValueError("Another agent wrote this message, so it can't be edited; remove it instead.")
         if self.editor is not None:
             self.editor.rewrite(entry, text)  # which tells `host.live` through its `queue_changed`
         else:
@@ -1157,7 +1168,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         self.status.subagent = self.tasks.focused
 
         # The footer counts what can run: a prompt the terminal edits stays in the queue plugins see, not in the count.
-        def runnable() -> list[QueuedPrompt]:
+        def runnable() -> list[QueuedEntry]:
             return self.editor.runnable_prompts() if self.editor is not None else self._queued_prompts()
 
         self.status.queued = lambda: len(runnable())
@@ -1427,7 +1438,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             raise RuntimeError('This Pax reads its prompts line by line, as its output is not a terminal.')
         if not (text := text.strip()):
             return
-        entry = QueuedPrompt(text, source=source)
+        entry = QueuedAgentMessage(text, source=source)
         if self.editor is not None:
             self.editor.submit(entry)
         else:
@@ -1615,7 +1626,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         await self.terminal.show(cast('SessionRuntime[DepsT, OutputT]', other))
         return ''
 
-    async def _next_input(self) -> QueuedPrompt:
+    async def _next_input(self) -> QueuedEntry:
         """The next input from where it comes now, which moves when the terminal starts or stops showing this session."""
         while True:
             with CancelScope() as self._reading:
@@ -1775,7 +1786,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             except EOFError:
                 return 'eof'
             else:
-                reason = await self._handle_submission(entry.text, entry.source)
+                reason = await self._handle_submission(entry.text, _source(entry))
             if reason is not None:
                 return reason
 
@@ -2081,6 +2092,11 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         if ended.outcome == 'completed':
             self._measured_model = model
         return ended
+
+
+def _source(entry: QueuedEntry) -> str | None:
+    """The agent that wrote a queued entry; `None` for the user's own input."""
+    return entry.source if isinstance(entry, QueuedAgentMessage) else None
 
 
 def _last_context_tokens(messages: Sequence[ModelMessage]) -> int | None:

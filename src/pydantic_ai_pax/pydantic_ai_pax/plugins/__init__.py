@@ -553,7 +553,8 @@ class LiveSession(Protocol):
     def edit_queued(self, input_id: str, text: str, /) -> None:
         """Replace a waiting input's text, keeping its place, as editing a recalled one at the prompt does.
 
-        Raises `LookupError` once it has run or was removed, and `ValueError` for blank text.
+        Raises `LookupError` once it has run or was removed, and `ValueError` for blank text or another agent's
+        message, which runs unchanged or is removed.
         """
         ...
 
