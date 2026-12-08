@@ -412,6 +412,10 @@ class TestFirecrawlSearchToolset:
         [
             ({'include_domains': ['A.dev']}, ['https://a.dev/1', 'https://docs.a.dev/2']),
             ({'exclude_domains': ['a.dev']}, ['https://b.dev/3']),
+            (
+                {'exclude_domains': ['xn--bcher-kva.example']},
+                ['https://a.dev/1', 'https://docs.a.dev/2', 'https://b.dev/3'],
+            ),
         ],
     )
     async def test_web_search_enforces_the_domain_lists_on_results(
@@ -424,6 +428,8 @@ class TestFirecrawlSearchToolset:
             'https://docs.a.dev/2',
             'https://b.dev/3',
             'https://nota.dev/4',
+            'https://xn--bcher-kva.example/5',
+            'https://bücher.example/6',
             'http://[::1',
             'https:///path',
         ]
@@ -432,9 +438,16 @@ class TestFirecrawlSearchToolset:
 
         returned = await toolset.web_search('cats')
 
-        assert [source['url'] for source in returned.metadata['sources']] == (
-            kept if 'include_domains' in domains else [*kept, 'https://nota.dev/4']
+        expected = (
+            kept
+            if 'include_domains' in domains
+            else (
+                [*kept, 'https://nota.dev/4', 'https://xn--bcher-kva.example/5', 'https://bücher.example/6']
+                if domains == {'exclude_domains': ['a.dev']}
+                else [*kept, 'https://nota.dev/4']
+            )
         )
+        assert [source['url'] for source in returned.metadata['sources']] == expected
 
     @pytest.mark.parametrize(
         'domains',
@@ -516,6 +529,8 @@ class TestFirecrawlSearchToolset:
             'http://168.63.129.16/',
             # Shorthand IPv4 forms that URL parsers, including the scraper's, rewrite to loopback or metadata.
             'http://127.1/',
+            'http://127.0x.0.1/',
+            'http://0x7f.0x.0x.1/',
             'http://2130706433/',
             'http://0x7f000001/',
             'http://0177.0.0.1/',
@@ -540,7 +555,19 @@ class TestFirecrawlSearchToolset:
             await FirecrawlSearch[None](client=client).get_toolset().get_page(url)
         assert client.urls == []
 
-    @pytest.mark.parametrize('url', ['http://93.184.215.14/', 'http://1572395022/', 'https://deadbeef.cafe/'])
+    @pytest.mark.parametrize(
+        'url',
+        [
+            'http://93.184.215.14/',
+            'http://1572395022/',
+            'https://deadbeef.cafe/',
+            'https://1.2.3.4.5/',
+            'https://0x100.0.0.1/',
+            'https://08.example.com/',
+            'https://0xzz.example.com/',
+            'https://127..0.1/',
+        ],
+    )
     async def test_get_page_reads_public_addresses_and_hex_like_hostnames(self, url: str):
         client = FakeClient(page={'markdown': '# Page'})
 
@@ -738,7 +765,7 @@ class TestHttpFirecrawlClient:
         'body',
         [
             b'{"success": false, "code": "UNSUPPORTED_SITE", "error": "Blocked"}',
-            b'{"success": false, "error": "This website is no longer supported"}',
+            b'{"success": false, "error": "We apologize for the inconvenience but we do not support this site."}',
         ],
     )
     async def test_unsupported_site_403_becomes_a_retry(self, monkeypatch: pytest.MonkeyPatch, body: bytes):
@@ -752,7 +779,14 @@ class TestHttpFirecrawlClient:
         with pytest.raises(ModelRetry, match='does not support scraping this site'):
             await toolset.get_page('https://a.dev/')
 
-    @pytest.mark.parametrize('body', [b'{"success": false, "error": "Invalid API key"}', b'Forbidden'])
+    @pytest.mark.parametrize(
+        'body',
+        [
+            b'{"success": false, "error": "Invalid API key"}',
+            b'{"success": false, "error": "Your plan does not support this feature"}',
+            b'Forbidden',
+        ],
+    )
     async def test_account_403_propagates(self, monkeypatch: pytest.MonkeyPatch, body: bytes):
         _capture_requests(monkeypatch, lambda _request: httpx2.Response(403, content=body))
         toolset = FirecrawlSearch[None]().get_toolset()

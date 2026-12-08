@@ -5,8 +5,6 @@ from __future__ import annotations
 import ipaddress
 import json
 import os
-import re
-import socket
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Literal, Protocol
@@ -85,8 +83,12 @@ class HttpFirecrawlClient(JsonApiClient):
     # scrapes every result fails there first, with a status the model sees.
     _TIMEOUT_SECONDS = 90.0
     _DIRECT_ON_LOOPBACK = True
+    # Firecrawl documents HTTP 403 for blocklisted websites with `code == 'UNSUPPORTED_SITE'`
+    # and/or "We apologize for the inconvenience but we do not support this site...":
+    # https://docs.firecrawl.dev/api-reference/errors
     _INSPECT_ERROR_STATUSES = frozenset({403})
-    _UNSUPPORTED_SITE_CODES = frozenset({'UNSUPPORTED_SITE', 'SCRAPE_SITE_ERROR'})
+    _UNSUPPORTED_SITE_CODE = 'UNSUPPORTED_SITE'
+    _UNSUPPORTED_SITE_MESSAGE = 'we do not support this site'
 
     def __init__(
         self,
@@ -121,14 +123,14 @@ class HttpFirecrawlClient(JsonApiClient):
         )
 
     def _on_error_status(self, response: httpx2.Response, body: bytes) -> None:
-        """Map Firecrawl's site-blocklist 403 to `ModelRetry`, keeping account-level 403 fatal."""
+        """Map Firecrawl's documented unsupported-site 403 to `ModelRetry`, keeping account-level 403 fatal."""
         try:
             decoded = self._string_keyed(json.loads(body))
         except (ValueError, RecursionError):
             return
         code = _text(decoded.get('code')).upper()
         message = _text(decoded.get('error')).lower()
-        if code in self._UNSUPPORTED_SITE_CODES or 'not support' in message or 'no longer supported' in message:
+        if code == self._UNSUPPORTED_SITE_CODE or self._UNSUPPORTED_SITE_MESSAGE in message:
             raise ModelRetry('Firecrawl does not support scraping this site. Try another source.')
 
     async def _data(self, path: str, payload: Mapping[str, object]) -> dict[str, object]:
@@ -223,11 +225,17 @@ def _format_result(title: str | None, url: str, body: str) -> str:
     return '\n'.join(lines)
 
 
-_IPV4_SHORTHAND = re.compile(r'[0-9a-fx.]+')
+_HEX_DIGITS = frozenset('0123456789abcdef')
+_OCT_DIGITS = frozenset('01234567')
 
 
 def _domain(domain: str) -> str:
-    return domain.strip().lower().strip('.')
+    """Normalize a domain or host to lowercase ASCII IDNA so Punycode and Unicode spellings match."""
+    cleaned = domain.strip().lower().strip('.')
+    try:
+        return cleaned.encode('idna').decode('ascii') if cleaned else ''
+    except UnicodeError:
+        return cleaned
 
 
 def _host(url: str) -> str | None:
@@ -275,18 +283,41 @@ def _check_page_url(url: str) -> None:
         raise ModelRetry(f'{url!r} names a private, local, or cloud metadata address, which `get_page` does not read.')
 
 
+def _parse_ipv4_part(part: str) -> int | None:
+    """Parse one WHATWG IPv4 number part (decimal, octal, or `0x` hex where bare `0x` is 0)."""
+    if not part:
+        return None
+    if part.startswith('0x'):
+        body = part[2:]
+        if not body:
+            return 0
+        return int(body, 16) if set(body) <= _HEX_DIGITS else None
+    if len(part) > 1 and part.startswith('0'):
+        return int(part, 8) if set(part) <= _OCT_DIGITS else None
+    return int(part, 10) if part.isascii() and part.isdigit() else None
+
+
 def _ip_address(host: str) -> str | None:
-    """The IP address `host` spells, including the shorthand IPv4 forms (`127.1`, `0x7f000001`) URL parsers accept."""
+    """The IP address `host` spells, including WHATWG shorthand IPv4 forms (`127.1`, `127.0x.0.1`, `0x7f000001`)."""
     try:
         return str(ipaddress.ip_address(host))
     except ValueError:
         pass
-    if not _IPV4_SHORTHAND.fullmatch(host):
+    parts = host.split('.')
+    if len(parts) > 4:
         return None
-    try:
-        return socket.inet_ntoa(socket.inet_aton(host))
-    except OSError:
+    nums: list[int] = []
+    for part in parts:
+        val = _parse_ipv4_part(part)
+        if val is None:
+            return None
+        nums.append(val)
+    if any(n > 255 for n in nums[:-1]) or nums[-1] >= 256 ** (5 - len(nums)):
         return None
+    addr = nums[-1]
+    for i, n in enumerate(nums[:-1]):
+        addr += n * (256 ** (3 - i))
+    return str(ipaddress.IPv4Address(addr))
 
 
 def _source_list(sources: Mapping[str, str | None]) -> list[FirecrawlSource]:

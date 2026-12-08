@@ -17,7 +17,7 @@ into a specific URL.
 ```mermaid
 flowchart TB
     accTitle: Firecrawl Search: search and page reads
-    accDescr: In your agent, instructions tell the model to search wide, read pages in full and cite URLs. The model calls web_search and get_page of FirecrawlSearch and gets each return_value. Both call the Firecrawl API, keyless or with FIRECRAWL_API_KEY, and pass metadata['sources'] to your app, and a 401, 402 or 403 from the API stops the run.
+    accDescr: In your agent, instructions tell the model to search wide, read pages in full and cite URLs. The model calls web_search and get_page of FirecrawlSearch and gets each return_value. Both call the Firecrawl API, keyless or with FIRECRAWL_API_KEY, and pass metadata['sources'] to your app, and a 401, 402 or account-level 403 from the API stops the run.
     subgraph agent["Your agent"]
         guide["instructions<br/>search wide, read pages<br/>in full, cite URLs"]:::capability
         model(["model"])
@@ -30,7 +30,7 @@ flowchart TB
     model <-->|"tool call, return_value"| search
     search <--> api
     search -.->|"metadata['sources']"| app
-    api -.-x|"401, 402, 403"| stopped
+    api -.-x|"401, 402, account 403"| stopped
     classDef capability stroke:#E520E9,stroke-width:2px
     classDef external stroke:#0E9C86,stroke-width:2px
     classDef blocked stroke:#E5533D,stroke-width:2px,stroke-dasharray:4 3
@@ -161,11 +161,12 @@ response's `data` object; the toolset reads its `markdown` and the `title`,
 ## Errors
 
 Any HTTP error status other than `401`, `402`, and `403` becomes [`ModelRetry`][pydantic_ai.exceptions.ModelRetry], as do
-network failures, a request past its deadline, and a `2xx` whose body is too
-large, not JSON, or not `success: true` with a `data` object, so the model can
-wait, rephrase, or try another URL rather than abort the run. A `get_page` call
-for a URL it refuses, or whose page reports an error status, such as a `404`,
-or has no content is a `ModelRetry` too. A `401`, `402`, or `403` propagates as
+Firecrawl's unsupported-site `403` (`UNSUPPORTED_SITE`), network failures, a
+request past its deadline, and a `2xx` whose body is too large, not JSON, or
+not `success: true` with a `data` object, so the model can wait, rephrase, or
+try another URL rather than abort the run. A `get_page` call for a URL it
+refuses, or whose page reports an error status, such as a `404`, or has no
+content is a `ModelRetry` too. A `401`, `402`, or any other `403` propagates as
 `httpx2.HTTPStatusError`: a rejected key or an exhausted account is
 configuration the model cannot fix.
 

@@ -280,9 +280,9 @@ Gotchas:
   capability is built.
 - `FIRECRAWL_API_URL` points at a self-hosted Firecrawl and must be `https://` (plain `http` only on
   loopback), or `UserError` is raised.
-- Rate limits, 5xx, a non-JSON or `success: false` body, a page whose site answered 4xx/5xx, and an
-  empty page become `ModelRetry`; 401/402/403 stop the run. For tests, pass `client=` a fake
-  satisfying the exported `FirecrawlClient` protocol.
+- Rate limits, 5xx, unsupported-site 403 (`UNSUPPORTED_SITE`), a non-JSON or `success: false` body, a
+  page whose site answered 4xx/5xx, and an empty page become `ModelRetry`; 401/402 and other 403s stop
+  the run. For tests, pass `client=` a fake satisfying the exported `FirecrawlClient` protocol.
 - Results outside `include_domains`/`exclude_domains` are dropped client-side too. `get_page` refuses
   overlong (>2048 chars) or non-`http(s)` URLs, `localhost`, and private, loopback, link-local, and cloud metadata IP literals (shorthand IPv4 forms included) but resolves no hostnames, so a self-hosted
   scraper still needs its own egress rules.
