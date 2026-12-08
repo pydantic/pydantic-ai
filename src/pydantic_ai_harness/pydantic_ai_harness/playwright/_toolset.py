@@ -1484,11 +1484,11 @@ class PlaywrightBrowserSession:
         return self._cdp_context
 
     @property
-    def policy_enforced(self) -> bool:
+    def _policy_enforced(self) -> bool:
         """Whether the session enforces an egress policy on browser requests."""
         return self.policy.enforced()
 
-    def is_admitted_document(self, url: str) -> bool:
+    def _is_admitted_document(self, url: str) -> bool:
         """Whether `url` was already admitted as a top-level document in this default-context session."""
         return self._cdp_context == 'default' and (url, True) in self._admitted_documents
 
@@ -2511,29 +2511,26 @@ class PlaywrightBrowserToolset(FunctionToolset[AgentDepsT]):
 
     async def _enforce_before_read(self, page: _Page, action: str, timeout: int) -> str | None:
         """`_enforce_navigation_policy` for a tool that only reads, when there is a policy to enforce."""
-        if not self._session.policy_enforced:
+        if not self._session._policy_enforced:  # pyright: ignore[reportPrivateUsage]
             return None
         return await self._enforce_navigation_policy(page, action, timeout)
 
     async def _capture_checked(
-        self, page: _Page, action: str, deadlines: _Deadlines, capture: Callable[[], Awaitable[_T]]
+        self,
+        page: _Page,
+        action: str,
+        deadlines: _Deadlines,
+        capture: Callable[[], Awaitable[_T]],
+        *,
+        precheck: bool = True,
     ) -> _T | _Blocked:
-        """Check the page URL before and after `capture` so a concurrent navigation cannot leak disallowed content."""
-        if (blocked := await self._enforce_before_read(page, action, deadlines.navigation)) is not None:
+        """Run `capture` and re-check the page URL afterwards (and beforehand when `precheck` is true)."""
+        if precheck and (blocked := await self._enforce_before_read(page, action, deadlines.navigation)) is not None:
             return _Blocked(blocked)
         captured = await capture()
         if (blocked := await self._enforce_before_read(page, action, deadlines.navigation)) is not None:
             return _Blocked(blocked)
         return captured
-
-    async def _post_capture_page_text(
-        self, page: _Page, action: str, deadlines: _Deadlines, *, timeout: int
-    ) -> str | _Blocked:
-        """Read page text and re-check the policy afterwards in case the page navigated during capture."""
-        text = await self._page_text(page, timeout)
-        if (blocked := await self._enforce_before_read(page, action, deadlines.navigation)) is not None:
-            return _Blocked(blocked)
-        return text
 
     async def _in_operation(
         self,
@@ -2664,15 +2661,19 @@ class PlaywrightBrowserToolset(FunctionToolset[AgentDepsT]):
             # Everything past the load runs on the navigation budget: the action one
             # is already spent by any page that took more than a moment to arrive.
             title = await self._await_with_timeout(page.title(), deadlines.navigation)
-            text = await self._post_capture_page_text(page, 'navigate', deadlines, timeout=deadlines.navigation)
+            text = await self._capture_checked(
+                page, 'navigate', deadlines, lambda: self._page_text(page, deadlines.navigation), precheck=False
+            )
             if isinstance(text, _Blocked):
                 return text.error
             result = self._truncate_output(f'URL: {_without_credentials(page.url)}\nTitle: {title}\n\n{text}')
             if not self._screenshot_on_navigate:
                 return result
-            png = await page.screenshot(timeout=deadlines.navigation)
-            if (blocked := await self._enforce_before_read(page, 'navigate', deadlines.navigation)) is not None:
-                return blocked
+            png = await self._capture_checked(
+                page, 'navigate', deadlines, lambda: page.screenshot(timeout=deadlines.navigation), precheck=False
+            )
+            if isinstance(png, _Blocked):
+                return png.error
             if (oversized := self._oversized_screenshot_error(png)) is not None:
                 return self._truncate_output_keeping(result, oversized)
             return ToolReturn(result, content=[BinaryContent(data=png, media_type='image/png')])
@@ -2714,7 +2715,9 @@ class PlaywrightBrowserToolset(FunctionToolset[AgentDepsT]):
                 return blocked
             # The read follows a navigation the click may have triggered, so it takes
             # the budget that allowed for it rather than what is left of the action's.
-            text = await self._post_capture_page_text(page, 'click', deadlines, timeout=deadlines.navigation)
+            text = await self._capture_checked(
+                page, 'click', deadlines, lambda: self._page_text(page, deadlines.navigation), precheck=False
+            )
             if isinstance(text, _Blocked):
                 return text.error
             return self._truncate_output(f"Clicked '{selector}'. URL: {_without_credentials(page.url)}\n\n{text}")
@@ -2791,7 +2794,9 @@ class PlaywrightBrowserToolset(FunctionToolset[AgentDepsT]):
             # box), so the result is settled and re-checked like a click.
             if (blocked := await self._settle(page, 'press_key', deadlines)) is not None:
                 return blocked
-            text = await self._post_capture_page_text(page, 'press_key', deadlines, timeout=deadlines.navigation)
+            text = await self._capture_checked(
+                page, 'press_key', deadlines, lambda: self._page_text(page, deadlines.navigation), precheck=False
+            )
             if isinstance(text, _Blocked):
                 return text.error
             return self._truncate_output(f"Pressed '{key}'.\n\n{text}")
@@ -2822,7 +2827,9 @@ class PlaywrightBrowserToolset(FunctionToolset[AgentDepsT]):
             selected = await page.select_option(selector, values, timeout=deadlines.action)
             if (blocked := await self._settle(page, 'select_option', deadlines)) is not None:
                 return blocked
-            text = await self._post_capture_page_text(page, 'select_option', deadlines, timeout=deadlines.navigation)
+            text = await self._capture_checked(
+                page, 'select_option', deadlines, lambda: self._page_text(page, deadlines.navigation), precheck=False
+            )
             if isinstance(text, _Blocked):
                 return text.error
             return self._truncate_output(f"Selected {selected} in '{selector}'.\n\n{text}")
@@ -3003,7 +3010,9 @@ class PlaywrightBrowserToolset(FunctionToolset[AgentDepsT]):
                 return self._truncate_output('No previous page in browser history.')
             if (blocked := await self._settle(page, 'go_back', deadlines)) is not None:
                 return blocked
-            text = await self._post_capture_page_text(page, 'go_back', deadlines, timeout=deadlines.navigation)
+            text = await self._capture_checked(
+                page, 'go_back', deadlines, lambda: self._page_text(page, deadlines.navigation), precheck=False
+            )
             if isinstance(text, _Blocked):
                 return text.error
             return self._truncate_output(f'Went back. URL: {_without_credentials(page.url)}\n\n{text}')
@@ -3027,7 +3036,9 @@ class PlaywrightBrowserToolset(FunctionToolset[AgentDepsT]):
                 return self._truncate_output('No next page in browser history.')
             if (blocked := await self._settle(page, 'go_forward', deadlines)) is not None:
                 return blocked
-            text = await self._post_capture_page_text(page, 'go_forward', deadlines, timeout=deadlines.navigation)
+            text = await self._capture_checked(
+                page, 'go_forward', deadlines, lambda: self._page_text(page, deadlines.navigation), precheck=False
+            )
             if isinstance(text, _Blocked):
                 return text.error
             return self._truncate_output(f'Went forward. URL: {_without_credentials(page.url)}\n\n{text}')
@@ -3303,7 +3314,9 @@ class PlaywrightBrowserToolset(FunctionToolset[AgentDepsT]):
         selected = await self._await_with_timeout(session.activate(session.pages[target]), deadlines.action)
         if (blocked := await self._enforce_navigation_policy(selected, 'tabs', deadlines.navigation)) is not None:
             return blocked
-        text = await self._post_capture_page_text(selected, 'tabs', deadlines, timeout=deadlines.action)
+        text = await self._capture_checked(
+            selected, 'tabs', deadlines, lambda: self._page_text(selected, deadlines.action), precheck=False
+        )
         if isinstance(text, _Blocked):
             return text.error
         url = _without_credentials(selected.url)
@@ -3316,23 +3329,17 @@ class PlaywrightBrowserToolset(FunctionToolset[AgentDepsT]):
         tabs is often that one of them is misbehaving. Under an enforced policy,
         each tab's URL is checked before and after reading its title so a
         background tab that moved to a disallowed URL does not expose its title
-        or full URL.
+        or full URL; listing stays read-only and leaves bouncing to `tabs('select')`
+        and the other tools.
         """
         if not pages:
             return 'No tabs open.'
-        enforced = self._session.policy_enforced
+        enforced = self._session._policy_enforced  # pyright: ignore[reportPrivateUsage]
         lines: list[str] = []
         for position, page in enumerate(pages):
             marker = ' (active)' if page is active else ''
             checked_url = page.url
-            # Under `cdp_context='default'`, skip redundant lookups only for URLs already in
-            # `_admitted_documents`, so a tab that navigated while another tab was being read
-            # is still checked before its title is read.
-            if (
-                enforced
-                and not self._session.is_admitted_document(checked_url)
-                and (blocked := await self._tab_list_block(page, checked_url, deadlines)) is not None
-            ):
+            if enforced and (blocked := await self._tab_list_block(checked_url)) is not None:
                 lines.append(f'{position}{marker}: {blocked}')
                 continue
             try:
@@ -3340,12 +3347,7 @@ class PlaywrightBrowserToolset(FunctionToolset[AgentDepsT]):
             except PlaywrightError:
                 title = '<title unavailable>'
             after_url = page.url
-            if (
-                enforced
-                and after_url != checked_url
-                and not self._session.is_admitted_document(after_url)
-                and (blocked := await self._tab_list_block(page, after_url, deadlines)) is not None
-            ):
+            if enforced and after_url != checked_url and (blocked := await self._tab_list_block(after_url)) is not None:
                 lines.append(f'{position}{marker}: {blocked}')
                 continue
             lines.append(
@@ -3353,17 +3355,17 @@ class PlaywrightBrowserToolset(FunctionToolset[AgentDepsT]):
             )
         return '\n'.join(lines)
 
-    async def _tab_list_block(self, page: _Page, url: str, deadlines: _Deadlines) -> str | None:
-        """Return a redacted tab-list entry if `url` is refused by the policy, bouncing owned tabs."""
-        if url.startswith(_ERROR_PAGE_SCHEME):
+    async def _tab_list_block(self, url: str) -> str | None:
+        """Return a redacted tab-list entry if `url` is refused by the policy."""
+        # Under `cdp_context='default'`, skip redundant lookups only for URLs already in
+        # `_admitted_documents`, so a tab that navigated while another tab was being read
+        # is still checked before its title is read.
+        if url.startswith(_ERROR_PAGE_SCHEME) or self._session._is_admitted_document(url):  # pyright: ignore[reportPrivateUsage]
             return None
         reason = await self._session.decide(EgressRequest(url=url, kind='navigation'))
         if reason is None:
             return None
-        origin = _url_origin(url)
-        if self._session.cdp_context != 'default':
-            await page.goto(_BLANK_PAGE, timeout=deadlines.navigation)
-        return f'<blocked ({_without_credentials(reason)})> -- {origin}'
+        return f'<blocked ({_without_credentials(reason)})> -- {_url_origin(url)}'
 
     async def handle_next_dialog(self, accept: bool, prompt_text: str | None = None) -> str:
         """Decide how the next `alert`, `confirm` or `prompt` dialog is answered.

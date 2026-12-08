@@ -591,9 +591,7 @@ These paths stay outside the policy:
   DevTools `Fetch` interception.
 - **Browser-generated reports and payment manifests.** `Reporting API` reports,
   Network Error Logging (NEL) reports, and `PaymentRequest` method-manifest
-  requests bypass DevTools `Fetch` interception in browsers where those features
-  are enabled (such as over `cdp_url` or full Chromium with `headless=False`,
-  since Playwright owns `--disable-features`).
+  requests bypass DevTools `Fetch` interception wherever Chromium sends them.
 
 Where these paths matter, enforce egress outside the browser with a firewall or a
 filtering proxy that also covers UDP.

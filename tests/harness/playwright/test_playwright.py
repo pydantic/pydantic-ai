@@ -5477,7 +5477,7 @@ class TestTabs:
         page = _FakePage(title_error=PlaywrightError('page crashed'))
         assert await _toolset(page).tabs() == '0 (active): <title unavailable> -- https://example.com/'
 
-    async def test_list_bounces_and_redacts_disallowed_background_tab(self) -> None:
+    async def test_list_redacts_disallowed_background_tab_without_bouncing(self) -> None:
         active = _FakePage(url='https://example.com/', title='Example')
         blocked = _FakePage(url='http://127.0.0.1:8080/secret?k=1', title='Secret Admin')
         session = self._session(active)
@@ -5489,7 +5489,7 @@ class TestTabs:
         )
         assert 'Secret Admin' not in listing
         assert '/secret' not in listing
-        assert blocked.goto_calls == ['about:blank']
+        assert blocked.goto_calls == []
 
     async def test_list_redacts_tab_that_navigates_during_title_read(self) -> None:
         active = _FakePage(url='https://example.com/', title='Example')
@@ -5506,7 +5506,7 @@ class TestTabs:
             '1: <blocked (blocked private or link-local address)> -- http://127.0.0.1:8080'
         )
         assert 'Secret Admin' not in listing
-        assert raced.goto_calls == ['about:blank']
+        assert raced.goto_calls == []
 
     async def test_list_default_context_redacts_without_bouncing_raced_tab(
         self, monkeypatch: pytest.MonkeyPatch
@@ -5570,7 +5570,7 @@ class TestTabs:
         listing = await _toolset(page, session=session).tabs()
         assert listing == '0 (active): <blocked (blocked private or link-local address)> -- http://127.0.0.1:8080'
         assert 'Secret Admin' not in listing
-        assert page.goto_calls == ['about:blank']
+        assert page.goto_calls == []
 
     async def test_list_scrubs_credentials_from_custom_refusal_reason(self) -> None:
         class QuotingPolicy(EgressPolicy):
@@ -5586,7 +5586,7 @@ class TestTabs:
         assert 'secret-oauth' not in listing
         assert 'code=REDACTED' in listing
         assert 'OAuth Callback' not in listing
-        assert blocked.goto_calls == ['about:blank']
+        assert blocked.goto_calls == []
 
     async def test_list_allows_tab_that_navigates_to_allowed_url_during_title_read(self) -> None:
         page = _FakePage(
