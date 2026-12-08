@@ -388,7 +388,10 @@ async def test_a_per_path_grant_cannot_exceed_the_answer_inside_the_untrusted_fo
 
 
 def test_a_workspace_link_retargeted_into_the_launch_folder_is_still_under_the_answer(tmp_path: Path) -> None:
-    """A link that led to the launch directory and now leads to a folder in it is still Pax's pick; a root elsewhere isn't."""
+    """A link that led to the launch directory and now leads to a folder in it is still Pax's pick; a root elsewhere isn't.
+
+    Not a VCR test: pure path and decision logic, with no model request.
+    """
     launch, elsewhere = tmp_path / 'launch', tmp_path / 'elsewhere'
     (launch / 'sub').mkdir(parents=True)
     elsewhere.mkdir()
@@ -403,6 +406,43 @@ def test_a_workspace_link_retargeted_into_the_launch_folder_is_still_under_the_a
     )
     [lowered] = lowered_folder_workspaces([LocalWorkspace(inside)], launch, 'none', lambda capability: False)
     assert isinstance(lowered, LocalWorkspace) and lowered.authority == 'none'
+
+
+def test_a_pinned_workspace_is_left_alone_when_the_launch_directory_has_one_too(tmp_path: Path) -> None:
+    """Only Pax's pick is lowered: the workspace the agent pinned elsewhere keeps what it declared.
+
+    Not a VCR test: pure path and decision logic, with no model request.
+    """
+    launch, pinned = tmp_path / 'launch', tmp_path / 'pinned'
+    launch.mkdir()
+    pinned.mkdir()
+
+    lowered = lowered_folder_workspaces(
+        [LocalWorkspace(pinned, id='a'), LocalWorkspace(launch, id='b')], launch, 'none', lambda capability: False
+    )
+
+    assert [(w.working_dir, w.authority) for w in lowered if isinstance(w, LocalWorkspace)] == [
+        (str(launch.resolve()), 'none')
+    ]
+
+
+def test_a_relative_grant_resolves_against_the_workspace_and_not_the_process_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A grant for a file in the untrusted folder is dropped, even after `--worktree` moved the process elsewhere.
+
+    Not a VCR test: pure path and decision logic, with no model request.
+    """
+    launch, elsewhere = tmp_path / 'launch', tmp_path / 'elsewhere'
+    launch.mkdir()
+    elsewhere.mkdir()
+    workspace = LocalWorkspace(launch, path_authority={'AGENTS.md': 'operator', str(elsewhere / 'x.md'): 'user'})
+    monkeypatch.chdir(elsewhere)
+
+    [lowered] = lowered_folder_workspaces([workspace], launch, 'none', lambda capability: False)
+
+    assert isinstance(lowered, LocalWorkspace)
+    assert lowered.path_authority == {str(elsewhere / 'x.md'): 'user'}
 
 
 async def test_a_wrapped_launch_directory_workspace_takes_the_answer_too(
@@ -483,7 +523,10 @@ async def test_an_agent_without_a_workspace_is_asked_about(tmp_path: Path, termi
 
 
 def test_a_deferred_local_workspace_is_not_the_agents_own(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Pax ignores a `LocalWorkspace` that loads on demand when it decides whether the agent brings one."""
+    """Pax ignores a `LocalWorkspace` that loads on demand when it decides whether the agent brings one.
+
+    Not a VCR test: pure path and decision logic, with no model request.
+    """
     launch, other = tmp_path / 'launch', tmp_path / 'other'
     launch.mkdir()
     other.mkdir()
@@ -493,6 +536,7 @@ def test_a_deferred_local_workspace_is_not_the_agents_own(tmp_path: Path, monkey
 
 
 def test_needs_folder_trust_decides_from_the_workspace_roots(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Not a VCR test: pure path and decision logic, with no model request."""
     launch, pinned = tmp_path / 'launch', tmp_path / 'pinned'
     launch.mkdir()
     pinned.mkdir()

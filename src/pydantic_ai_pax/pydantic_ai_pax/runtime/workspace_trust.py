@@ -184,25 +184,26 @@ def _lowered_copy(
         for capability in before
         if supplies_workspace(capability) and not _same_workspace(capability, workspace)
     )
-    grants = _grants_outside(workspace.path_authority, launch_directory)
+    grants = _grants_outside(workspace.path_authority, launch_directory, Path(workspace.working_dir))
     copy = _rebuilt(original, workspace, replace(workspace, authority=authority, path_authority=grants))
     return _YieldsToEarlier(copy, earlier=earlier) if earlier else copy
 
 
 def _grants_outside(
-    path_authority: Mapping[str, Authority] | None, launch_directory: Path
+    path_authority: Mapping[str, Authority] | None, launch_directory: Path, working_dir: Path
 ) -> dict[str, Authority] | None:
     """The per-path grants that leave the untrusted folder alone: the answer is a ceiling no grant can exceed inside it.
 
     A grant on the folder, a folder above it (`'~'`) or a path in it is dropped, as it would give its files back the
-    authority "No" took away; one for a file elsewhere stays.
+    authority "No" took away; one for a file elsewhere stays. A relative grant resolves against the workspace's own
+    `working_dir`, as the workspace resolves it, not against the process's directory, which `--worktree` moves.
     """
     if not path_authority:
         return None
     launch = launch_directory.resolve()
     kept: dict[str, Authority] = {}
     for path, level in path_authority.items():
-        granted = Path(path).expanduser().resolve()
+        granted = (working_dir / Path(path).expanduser()).resolve()
         if not (launch.is_relative_to(granted) or granted.is_relative_to(launch)):
             kept[path] = level
     return kept or None
