@@ -79,10 +79,12 @@ class PendingMessageDrainCapability(AbstractCapability[Any]):
         return deliver_asap_messages(ctx, request_context)
 
 
-def _record_at_pause(ctx: RunContext[Any], recorded: list[PendingMessage]) -> None:
-    """Append what was queued to the history of a run pausing for deferred tools, marked as part of the pause.
+def _record_at_pause(ctx: RunContext[Any], recorded: list[PendingMessage], *, pause: bool = True) -> None:
+    """Append what was queued to the history of a run that pauses or ends with its output, undelivered.
 
-    Resuming the history then pauses again rather than sending the recorded content to the model.
+    At a deferred-tool pause the content is marked as part of the pause, so resuming the history pauses again
+    rather than sending it to the model. After a final output it's left unmarked: the next run continuing the
+    history sends it to the model with that run's first request.
     """
     for pending in recorded:
         pending_messages = stamped_messages(
@@ -90,7 +92,8 @@ def _record_at_pause(ctx: RunContext[Any], recorded: list[PendingMessage]) -> No
         )
         for message in pending_messages:
             assert isinstance(message, ModelRequest)  # `drain_at_pause` leaves a queued response queued.
-            mark_deferred_pause(message)
+            if pause:
+                mark_deferred_pause(message)
         append_to_history(ctx, *pending_messages)
         ctx._emit_event(  # pyright: ignore[reportPrivateUsage]
             EnqueuedMessagesEvent(enqueue_id=pending.enqueue_id, messages=tuple(pending_messages))
@@ -138,14 +141,16 @@ def drain_pending_messages_at_end(
         _record_at_pause(ctx, run_queue(ctx).drain_at_pause() or [])
         return result
 
-    # Pi-mono parity: drain `'asap'` first so anything that arrived during the
-    # final step (e.g. a background task completing while the model produced
-    # its final response) gets delivered before `'when_idle'` messages, and the
-    # agent gets another turn rather than terminating with the message lost.
-    leftover_asap, when_idle = run_queue(ctx).drain_at_end()
-    if not leftover_asap and not when_idle:
+    # PROTOTYPE (#16679, decision 932): a validated final output wins over `'asap'` content that arrived
+    # during the final step: it's recorded after the final step, undelivered, the way a deferred-tool pause
+    # records it, so the next run continuing this history delivers it. `'when_idle'` content still continues
+    # the run, since being delivered when the agent would otherwise end is what that priority asks for; any
+    # `'asap'` content goes with it, as today.
+    queue = run_queue(ctx)
+    if not any(pending.priority == 'when_idle' for pending in queue):
+        _record_at_pause(ctx, queue.drain_at_pause() or [], pause=False)
         return result
-
+    leftover_asap, when_idle = queue.drain_at_end()
     return _redirect_with(ctx, [*leftover_asap, *when_idle])
 
 
