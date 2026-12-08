@@ -406,7 +406,8 @@ class TrajectoryJudge(AbstractCapability[AgentDepsT]):
         finally:
             self._release_claim(ctx)
         if isinstance(verdict, Steer):
-            ctx.enqueue(*_steering_parts(self._judge_name(), verdict.message, ref))
+            lowered = self._effective_authority != 'operator'  # pyright: ignore[reportPrivateUsage]
+            ctx.enqueue(*_steering_parts(self._judge_name(), verdict.message, ref, lowered=lowered))
         if self.on_verdict is not None:
             self.on_verdict(verdict)
 
@@ -470,7 +471,9 @@ class TrajectoryJudge(AbstractCapability[AgentDepsT]):
         return None
 
 
-def _steering_parts(judge: str, message: str, ref: str) -> tuple[JudgeSteeringPart, JudgeFeedbackPart]:
+def _steering_parts(
+    judge: str, message: str, ref: str, *, lowered: bool = False
+) -> tuple[JudgeSteeringPart | JudgeFeedbackPart, ...]:
     """The application's note that the judge steered, followed by the judge's message as data.
 
     The note is fixed wording the operator's configuration of a judge implies, so it speaks in the application's voice.
@@ -481,10 +484,17 @@ def _steering_parts(judge: str, message: str, ref: str) -> tuple[JudgeSteeringPa
 
     The random `ref` ties the note to its frame. Both parts store it, so every later request sends them byte for
     byte and the prompt cache holds.
+
+    A judge `lowered` below `'operator'` (`with_authority`) can't speak in the application's voice, so it sends no
+    steering note telling the model to follow its feedback: the feedback goes alone, with the data note every kind
+    without a note of its own gets, saying the trajectory judge wrote it and that it has no authority.
     """
+    feedback = JudgeFeedbackPart(content=message, source=_JUDGE_SOURCE, judge=judge, ref=ref)
+    if lowered:
+        return (replace(feedback, rendering=replace(feedback.rendering, note=None)),)
     return (
         JudgeSteeringPart(content=OperatorText(_steering_note(ref)), source=OperatorSource(), judge=judge, ref=ref),
-        JudgeFeedbackPart(content=message, source=_JUDGE_SOURCE, judge=judge, ref=ref),
+        feedback,
     )
 
 
