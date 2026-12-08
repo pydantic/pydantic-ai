@@ -361,10 +361,15 @@ class QueuedItem:
     text: str
     kind: InputKind
     """A prompt can steer the running turn; a `/command` or a `!` shell line, queued from the terminal, cannot."""
+    source: str | None = None
+    """The agent that wrote it, such as `'orchestrating agent'`; `None` for the user's. An agent's message is always a
+    prompt, runs unchanged as that agent's, and can only be removed: the page offers no edit or steer for it."""
 
 
 def queued_item(entry: QueuedInput) -> QueuedItem:
-    """A waiting input as the page lists it, with whether it can steer."""
+    """A waiting input as the page lists it, with whether it can steer and who wrote it when an agent did."""
+    if entry.source is not None:
+        return QueuedItem(id=entry.id, text=entry.text, kind='prompt', source=entry.source)
     return QueuedItem(id=entry.id, text=entry.text, kind=input_kind(entry.text))
 
 
