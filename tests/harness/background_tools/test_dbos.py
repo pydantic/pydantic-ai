@@ -368,3 +368,32 @@ async def test_a_unit_whose_run_has_ended_fails_instead_of_waiting(dbos: DBOS) -
         handle = await DBOS.start_workflow_async(unit_workflow, run_id)
     with pytest.raises(RuntimeError, match='that started this unit has ended'):
         await handle.get_result(polling_interval_sec=0.01)
+
+
+async def lookup() -> str:
+    """Look something up."""
+    return 'found'
+
+
+def _lookup_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    if len(messages) > 1:
+        return ModelResponse(parts=[TextPart('done')])
+    return ModelResponse(parts=[ToolCallPart('lookup', {}, tool_call_id=f'lookup-{i}') for i in range(2)])
+
+
+_PLAIN_AGENT = Agent(
+    FunctionModel(_lookup_model),
+    name='background_tools_dbos_plain',
+    deps_type=type(None),
+    toolsets=[FunctionToolset[None](tools=[lookup], id='background', metadata={'background': True})],
+    capabilities=[BackgroundTools[None](), DBOSDurability[None]()],
+)
+
+
+async def test_background_tools_outside_a_workflow_leave_nothing_behind(dbos: DBOS) -> None:
+    """Outside a DBOS workflow, a background call isn't dispatched as a unit, so the durability keeps no state for it."""
+    assert (await _PLAIN_AGENT.run('go')).output == 'done'
+    durability = DBOSDurability.from_agent(_PLAIN_AGENT)
+    assert durability is not None
+    assert durability._dispatched_tool_calls == {}  # pyright: ignore[reportPrivateUsage]
+    assert durability._tool_call_executions == {}  # pyright: ignore[reportPrivateUsage]

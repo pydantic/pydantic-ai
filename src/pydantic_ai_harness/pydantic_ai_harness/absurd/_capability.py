@@ -131,13 +131,9 @@ class AbsurdDurability(BaseDurabilityCapability[AgentDepsT]):
     async def can_scope_concurrent_units(self) -> bool:
         return True
 
-    async def dispatch_concurrent_unit(self, ctx: RunContext[AgentDepsT], key: str) -> UnitRunner:
+    async def dispatch_concurrent_unit(self, ctx: RunContext[AgentDepsT], key: str) -> UnitRunner | None:
         """Scope the steps the unit uses under `key`, so they're numbered apart from other concurrent work's."""
-        return (
-            partial(run_in_unit_scope, key)
-            if self.in_durable_context
-            else await super().dispatch_concurrent_unit(ctx, key)
-        )
+        return partial(run_in_unit_scope, key) if self.in_durable_context else None
 
     def get_default_run_id(self) -> str | None:
         task = current_async_task_context()

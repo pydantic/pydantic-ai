@@ -25,7 +25,7 @@ from typing_extensions import TypedDict
 from pydantic_ai import AbstractToolset, RunContext, ToolDefinition
 from pydantic_ai.agent.abstract import AbstractAgent
 from pydantic_ai.capabilities import AbstractCapability, WrapperCapability
-from pydantic_ai.durable_exec import BaseDurabilityCapability
+from pydantic_ai.durable_exec import BaseDurabilityCapability, UnitRunner
 from pydantic_ai.exceptions import ModelRetry, UsageLimitExceeded, UserError
 from pydantic_ai.function_signature import FunctionSignature, _is_python_identifier  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai.messages import (
@@ -949,8 +949,17 @@ class DynamicWorkflowToolset(AbstractToolset[AgentDepsT]):
             if 'error' in recorded:
                 raise RuntimeError(recorded['error'])
             return recorded['output']
-        if (durability := BaseDurabilityCapability.from_agent(agent)) is None:
+        durability = BaseDurabilityCapability.from_agent(agent)
+        # Dispatched in dispatch order, before the call first waits, so concurrent calls' units keep their results.
+        runner = await durability.dispatch_concurrent_unit(ctx, dispatch_key) if durability is not None else None
+        if runner is None:
             return await self._run_sub_agent(agent_name, task, ctx)
+        return await self._run_sub_agent_unit(runner, agent_name, task, ctx)
+
+    async def _run_sub_agent_unit(
+        self, runner: UnitRunner, agent_name: str, task: str, ctx: RunContext[AgentDepsT]
+    ) -> Any:
+        """Run one sub-agent in a durable unit, charging the usage it adds to the parent, live or replayed."""
 
         async def run() -> tuple[Any, RunUsage | None, Exception | None]:
             # The sub-agent checks limits against the parent's usage so far, and the usage it adds is recorded with the
@@ -964,8 +973,7 @@ class DynamicWorkflowToolset(AbstractToolset[AgentDepsT]):
                 error = e
             return output, usage - start if usage is not None and start is not None else None, error
 
-        # Dispatched in dispatch order, before the call first waits, so concurrent calls' units keep their results.
-        output, added, error = await (await durability.dispatch_concurrent_unit(ctx, dispatch_key))(run)
+        output, added, error = await runner(run)
         if added is not None:
             ctx.usage.incr(added)
         if error is not None:

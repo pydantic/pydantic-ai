@@ -542,13 +542,13 @@ class DBOSDurability(BaseDurabilityCapability[AgentDepsT]):
         """Whether this workflow runs concurrent work in units: not one recorded before them, nor a legacy one."""
         return not self._in_legacy_workflow.get() and await units_patched()
 
-    async def dispatch_concurrent_unit(self, ctx: RunContext[AgentDepsT], key: str) -> UnitRunner:
+    async def dispatch_concurrent_unit(self, ctx: RunContext[AgentDepsT], key: str) -> UnitRunner | None:
         """Reserve the unit's step and run it in a workflow of its own, whose ID is derived from the run's and `key`.
 
         See `run_unit`. In a workflow recorded before units, the unit runs in the run's workflow, as it did then.
         """
         if not self.in_durable_context or not await self._units_patched():
-            return await super().dispatch_concurrent_unit(ctx, key)
+            return None
         workflow = self._concurrent_unit_workflow
         assert workflow is not None
         return partial(

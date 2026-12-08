@@ -84,6 +84,7 @@ from pydantic_ai.models._request_timeout import open_durable_unit_stream
 from pydantic_ai.models.wrapper import WrapperModel
 from pydantic_ai.output import StructuredOutputMode
 from pydantic_ai.run import AgentRunResult
+from pydantic_ai.tool_manager import ToolManager
 from pydantic_ai.tools import AgentDepsT, RunContext, Tool, ToolDefinition
 from pydantic_ai.toolsets import AbstractToolset, WrapperToolset
 from pydantic_ai.toolsets._capability_owned import CapabilityOwnedToolset
@@ -199,10 +200,6 @@ _T = TypeVar('_T')
 
 UnitRunner = Callable[[Callable[[], Awaitable[Any]]], Awaitable[Any]]
 """Runs the body of a unit `BaseDurabilityCapability.dispatch_concurrent_unit` dispatched, returning its result."""
-
-
-async def _run_body(body: Callable[[], Awaitable[_T]]) -> _T:
-    return await body()
 
 
 def construction_toolsets(agent: AbstractAgent[AgentDepsT, Any]) -> Sequence[AbstractToolset[AgentDepsT]]:
@@ -1596,7 +1593,7 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
             self._unit_counts.pop(ctx.run_id, None)
             self._undispatched_runs.discard(ctx.run_id)
 
-    async def dispatch_concurrent_unit(self, ctx: RunContext[AgentDepsT], key: str) -> UnitRunner:
+    async def dispatch_concurrent_unit(self, ctx: RunContext[AgentDepsT], key: str) -> UnitRunner | None:
         """Name the durable units of work that will run alongside other work of the run, at the point it's dispatched.
 
         On an engine that identifies each recorded unit by the order units start in, concurrent work could start its
@@ -1604,9 +1601,9 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
         (https://github.com/pydantic/pydantic-ai/issues/14500). Such an engine scopes the units under `key`, which must
         name the work the same way on every execution of the run, and overrides `can_scope_concurrent_units`. Call
         this from the run's own code in the order the work is dispatched, before it starts, and run the work with the
-        runner it returns. Here, the runner just runs it.
+        runner it returns, or as usual when it returns `None`, as it does here: where nothing needs a unit.
         """
-        return _run_body
+        return None
 
     async def can_scope_concurrent_units(self) -> bool:
         """Whether work run through `dispatch_concurrent_unit` keeps its own recorded results on recovery.
@@ -1645,17 +1642,26 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
             and tool_def.kind == 'function'
             and not tool_def.sequential
         ]
-        if len(concurrent) < 2:
-            return node
+        if len(concurrent) > 1:
+            await self._dispatch_response_calls(ctx, concurrent)
+        return node
+
+    async def _dispatch_response_calls(
+        self, ctx: RunContext[AgentDepsT], concurrent: list[tuple[ToolCallPart, ToolDefinition]]
+    ) -> None:
+        """Dispatch the calls of a response that run alongside each other, in call order.
+
+        A tool that already has units of its own runs as it is. Each occurrence of a call ID gets a runner of its own,
+        counting one `BackgroundTools` already dispatched.
+        """
         occurrences: Counter[str] = Counter()
         for call, tool_def in concurrent:
             occurrences[call.tool_call_id] += 1
-            # A tool that already has units of its own runs as it is. Each occurrence of a call ID gets a runner of
-            # its own, counting one `BackgroundTools` already dispatched.
             dispatched = self._dispatched(ctx, call)
-            if not self._has_own_units(tool_def) and len(dispatched) < occurrences[call.tool_call_id]:
-                dispatched.append(await self.dispatch_concurrent_unit(ctx, self._tool_call_key(ctx, call)))
-        return node
+            if self._has_own_units(tool_def) or len(dispatched) >= occurrences[call.tool_call_id]:
+                continue
+            if (runner := await self.dispatch_concurrent_unit(ctx, self._tool_call_key(ctx, call))) is not None:
+                dispatched.append(runner)
 
     async def prepare_tools(self, ctx: RunContext[AgentDepsT], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
         """Run tools that can't be dispatched as units one at a time where tool calls are isolated.
@@ -1689,8 +1695,10 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
         Called by a capability that runs a call alongside the run, such as `BackgroundTools`, from the run's own code
         before the call starts.
         """
-        if not (dispatched := self._dispatched(ctx, call)):
-            dispatched.append(await self.dispatch_concurrent_unit(ctx, self._tool_call_key(ctx, call)))
+        if not self.in_durable_context or (dispatched := self._dispatched(ctx, call)):
+            return
+        if (runner := await self.dispatch_concurrent_unit(ctx, self._tool_call_key(ctx, call))) is not None:
+            dispatched.append(runner)
 
     async def wrap_tool_execute(
         self,
@@ -1703,9 +1711,14 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
     ) -> Any:
         """Run a dispatched tool call with the runner it got."""
         dispatched = self._dispatched_tool_calls.get(ctx.run_id, {}).get((ctx.run_step, call.tool_call_id))
-        if not dispatched:
-            return await handler(args)
-        return await self._run_dispatched_tool_call(ctx, dispatched.popleft(), lambda: handler(args))
+        # Calls a tool makes itself, such as `CodeMode`'s, aren't dispatched as units, so they run one at a time.
+        with ToolManager.parallel_execution_mode('sequential') if self._isolates_nested_calls(ctx) else nullcontext():
+            if not dispatched:
+                return await handler(args)
+            return await self._run_dispatched_tool_call(ctx, dispatched.popleft(), lambda: handler(args))
+
+    def _isolates_nested_calls(self, ctx: RunContext[AgentDepsT]) -> bool:
+        return self.in_durable_context and self._isolates_tool_calls(ctx)
 
     async def _run_dispatched_tool_call(
         self, ctx: RunContext[AgentDepsT], run: UnitRunner, body: Callable[[], Awaitable[Any]]

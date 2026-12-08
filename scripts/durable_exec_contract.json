@@ -8071,12 +8071,14 @@
     },
     "ToolManager": {
       "engines": [
+        "durable_exec",
         "hatchet"
       ],
       "kinds": [
         "import"
       ],
       "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::<module>",
         "pydantic_ai_slim/pydantic_ai/durable_exec/hatchet/_durability.py::<module>"
       ]
     },
@@ -8104,12 +8106,14 @@
     },
     "ToolManager.parallel_execution_mode": {
       "engines": [
+        "durable_exec",
         "hatchet"
       ],
       "kinds": [
         "attribute_read"
       ],
       "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::BaseDurabilityCapability.wrap_tool_execute",
         "pydantic_ai_slim/pydantic_ai/durable_exec/hatchet/_durability.py::HatchetDurability.wrap_run"
       ]
     },

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import functools
 import re
+from collections.abc import Awaitable, Callable
 from typing import Any
 
 import pytest
@@ -22,6 +23,7 @@ from pydantic_ai import (
     capture_run_messages,
 )
 from pydantic_ai.capabilities import AbstractCapability, HandleDeferredToolCalls, PrefixTools
+from pydantic_ai.durable_exec import UnitRunner
 from pydantic_ai.exceptions import ModelRetry, UnexpectedModelBehavior, UserError
 from pydantic_ai.messages import (
     CompactionPart,
@@ -994,13 +996,26 @@ async def test_sub_agents_hit_parent_usage_limits() -> None:
         await _run_script(ts, "await researcher(task='x')", ctx)
 
 
-async def test_durable_sub_agents_charge_usage_against_parent_limits() -> None:
-    # A sub-agent with durability runs as a unit of its own: it's still checked against the parent's usage so far, and
-    # the usage it adds is charged to the parent, even when it fails.
-    failing: Agent[object, str] = Agent(TestModel(), name='failing', capabilities=[RecordingDurability()])
+class _UnitDurability(RecordingDurability):
+    """Runs concurrent work as units of its own, as an engine that identifies units by start order does."""
 
-    @failing.tool_plain
-    def step() -> str:
+    async def dispatch_concurrent_unit(self, ctx: RunContext[object], key: str) -> UnitRunner | None:
+        async def run(body: Callable[[], Awaitable[Any]]) -> Any:
+            return await body()
+
+        return run
+
+
+@pytest.mark.parametrize('durability', [RecordingDurability, _UnitDurability])
+async def test_durable_sub_agents_charge_usage_against_parent_limits(durability: type[RecordingDurability]) -> None:
+    # In a unit of its own, a sub-agent is still checked against the parent's usage so far, and the usage it adds is
+    # charged to the parent, even when it fails. Without a unit, it shares the parent's usage live.
+    failing: Agent[object, str] = Agent(TestModel(), name='failing', capabilities=[durability()])
+    usages: list[RunUsage] = []
+
+    @failing.tool
+    def step(ctx: RunContext[object]) -> str:
+        usages.append(ctx.usage)
         return 'next'
 
     ts = DynamicWorkflowToolset[object](agents=[WorkflowAgent(agent=failing)])
@@ -1010,13 +1025,7 @@ async def test_durable_sub_agents_charge_usage_against_parent_limits() -> None:
     with pytest.raises(ModelRetry, match='The next request would exceed the request_limit of 2'):
         await _run_script(ts, "await failing(task='x')", ctx)
     assert ctx.usage.requests == 2
-
-    ts = DynamicWorkflowToolset[object](
-        agents=[WorkflowAgent(agent=Agent(TestModel(), name='sub', capabilities=[RecordingDurability()]))]
-    )
-    ctx = _ctx()
-    await _run_script(ts, "await sub(task='x')", ctx)
-    assert ctx.usage.requests == 1
+    assert (usages[0] is ctx.usage) is (durability is RecordingDurability)
 
 
 async def test_sub_agent_usage_limits_replace_parent_usage_limits() -> None:

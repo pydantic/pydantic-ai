@@ -482,14 +482,14 @@ class InputGuardrail(AbstractCapability[AgentDepsT]):
         async def run_handler() -> ModelResponse:
             return await handler(request_context)
 
-        evaluate = None
-        if durability is not None:
-            # Named before the model request starts, so recovery keeps the guard's recorded steps apart from it. The
-            # unit records the verdict, as data, and the run acts on it.
-            run_unit = await durability.dispatch_concurrent_unit(
-                ctx, durability.concurrent_unit_key(ctx, 'input-guard')
-            )
-            evaluate = partial(run_unit, partial(self._evaluate, ctx, prompt))
+        # Named before the model request starts, so recovery keeps the guard's recorded steps apart from it. The unit
+        # records the verdict, as data, and the run acts on it.
+        run_unit = (
+            await durability.dispatch_concurrent_unit(ctx, durability.concurrent_unit_key(ctx, 'input-guard'))
+            if durability is not None
+            else None
+        )
+        evaluate = partial(run_unit, partial(self._evaluate, ctx, prompt)) if run_unit is not None else None
         guard_task: asyncio.Task[None] = asyncio.create_task(
             self._run_guard(ctx, parts, original, prompt, prompt_parts=prompt_parts, evaluate=evaluate)
         )
