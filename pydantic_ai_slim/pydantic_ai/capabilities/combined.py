@@ -6,6 +6,7 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, Self, cast
 
+import anyio
 from pydantic import ValidationError
 from typing_extensions import TypeIs
 
@@ -661,8 +662,12 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
                 await capability.on_activate(cap_ctx)
                 activated[id(capability)] = capability
                 newly_activated.append(capability)
-        except Exception as error:
-            if rollback_errors := await _deactivate_in_order(reversed(newly_activated), ctx):
+        except BaseException as error:
+            # Also a cancellation: what this call activated is deactivated either way, shielded so the cancellation
+            # can't skip it.
+            with anyio.CancelScope(shield=True):
+                rollback_errors = await _deactivate_in_order(reversed(newly_activated), ctx)
+            if rollback_errors and isinstance(error, Exception):
                 raise ExceptionGroup(
                     '`on_activate` failed, and so did rolling back what it had activated', [error, *rollback_errors]
                 ) from None

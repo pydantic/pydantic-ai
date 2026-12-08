@@ -899,6 +899,10 @@ class Ledger(AbstractCapability[None]):
     description = 'Reads and updates the ledger.'
     defer_loading = True
 
+    async def for_run(self, ctx: RunContext[None]) -> 'Ledger':
+        # A fresh instance per run, so overlapping runs don't share the session `on_activate` opens.
+        return Ledger()
+
     async def on_activate(self, ctx: RunContext[None]) -> None:
         self.session = await open_ledger_session()
 

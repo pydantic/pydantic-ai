@@ -1046,8 +1046,18 @@ class Hooks(AbstractCapability[AgentDepsT]):
             await _call_entry(entry, 'on_activate', ctx)
 
     async def on_deactivate(self, ctx: RunContext[AgentDepsT]) -> None:
+        # A failing callback doesn't stop the others, which may release resources of their own: what failed is raised
+        # once they all ran, several together as an `ExceptionGroup`.
+        errors: list[Exception] = []
         for entry in self._get('on_deactivate'):
-            await _call_entry(entry, 'on_deactivate', ctx)
+            try:
+                await _call_entry(entry, 'on_deactivate', ctx)
+            except Exception as error:
+                errors.append(error)
+        if len(errors) == 1:
+            raise errors[0]
+        if errors:
+            raise ExceptionGroup('`on_deactivate` callbacks failed', errors)
 
     async def after_run(self, ctx: RunContext[AgentDepsT], *, result: AgentRunResult[Any]) -> AgentRunResult[Any]:
         for entry in self._get('after_run'):

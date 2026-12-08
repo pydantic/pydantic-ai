@@ -6,13 +6,14 @@ fire `on_activate` once per activation, and which run teardown reads to deactiva
 
 from __future__ import annotations
 
+from collections.abc import Collection
 from dataclasses import replace
 
 import anyio
 
 from ._run_context import AgentDepsT, RunContext
 from .capabilities.abstract import AbstractCapability
-from .capabilities.combined import CombinedCapability
+from .capabilities.combined import CombinedCapability, _deactivate_in_order  # pyright: ignore[reportPrivateUsage]
 
 
 def _dispatcher(ctx: RunContext[AgentDepsT]) -> CombinedCapability[AgentDepsT]:
@@ -38,3 +39,16 @@ async def deactivate_capabilities(ctx: RunContext[AgentDepsT]) -> None:
     """Fire `on_deactivate` for every capability the run activated, in reverse order, shielded from cancellation."""
     with anyio.CancelScope(shield=True):
         await _dispatcher(ctx).on_deactivate(ctx)
+
+
+async def roll_back_activation(ctx: RunContext[AgentDepsT], *, since: Collection[int]) -> list[Exception]:
+    """Fire `on_deactivate`, shielded from cancellation, for what the run activated after `since` was recorded.
+
+    `since` holds the keys of the activation record at that point. Returns what the hooks raised rather than raising it,
+    so that none of them is skipped.
+    """
+    activated = ctx._activated_capabilities  # pyright: ignore[reportPrivateUsage]
+    with anyio.CancelScope(shield=True):
+        return await _deactivate_in_order(
+            [capability for key, capability in reversed(activated.items()) if key not in since], ctx
+        )
