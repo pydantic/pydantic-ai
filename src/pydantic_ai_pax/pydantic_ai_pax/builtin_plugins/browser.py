@@ -10,6 +10,7 @@ Chromium runs where Pax runs, also for a conversation in a `/sandbox`. Like `cdp
 browser calls for approval outside `full` mode or while plan mode is on.
 """
 
+import dataclasses
 import sys
 from collections.abc import Sequence
 from importlib.util import find_spec
@@ -107,13 +108,9 @@ def _egress_policy(settings: BrowserSettings) -> 'EgressPolicy':
         def needs_resolution(self, request: EgressRequest) -> bool:
             if self._scheme_reason(request) is not None:
                 return False
+            # Plain `EgressPolicy` skips the base class's `refuse`-override fallback so domain-refused hosts aren't resolved.
             return EgressPolicy(
-                allowed_domains=self.allowed_domains,
-                blocked_domains=self.blocked_domains,
-                block_private_addresses=self.block_private_addresses,
-                include_subdomains=self.include_subdomains,
-                allowlist_reach=self.allowlist_reach,
-                resolved_kinds=self.resolved_kinds,
+                **{f.name: getattr(self, f.name) for f in dataclasses.fields(EgressPolicy)}
             ).needs_resolution(request)
 
     return _BrowserEgressPolicy(
