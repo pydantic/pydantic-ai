@@ -14,7 +14,6 @@ import inspect
 import json
 import math
 import typing
-from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal, assert_never
 
@@ -50,7 +49,6 @@ from pydantic_ai_harness._message_text import capability_part_text, tool_return_
 from pydantic_ai_harness._warn import warn_default_changed
 from pydantic_ai_harness.conversation_search._source import (
     SUMMARY_PREFIX,
-    HistoryMatch,
     HistorySource,
     SearchableHistorySource,
     message_hash,
@@ -376,18 +374,6 @@ def _reject_scan_options(*, max_scanned_messages: int, bm25_k1: float, bm25_b: f
         raise UserError(f'{ignored} cannot be set with a `SearchableHistorySource`, which ranks its own matches.')
 
 
-def _in_scope(
-    matches: Sequence[HistoryMatch], *, conversation_id: str | None, run_id: str | None
-) -> list[HistoryMatch]:
-    """`matches` without those a source labeled with a conversation or run the search did not ask for."""
-    return [
-        match
-        for match in matches
-        if (conversation_id is None or match.conversation_id == conversation_id)
-        and (run_id is None or match.run_id is None or match.run_id == run_id)
-    ]
-
-
 class ConversationSearchToolset(FunctionToolset[AgentDepsT]):
     """A single `search_conversation_history` tool over a history source."""
 
@@ -534,8 +520,13 @@ class ConversationSearchToolset(FunctionToolset[AgentDepsT]):
             limit=self._max_matches,
             context_lines=self._context_lines,
         )
-        matches = _in_scope(matches, conversation_id=conversation_id, run_id=run_id)
-        matches = matches[: self._max_matches]
+        # Drop matches the source labeled with a conversation or run the search did not ask for.
+        matches = [
+            match
+            for match in matches
+            if (conversation_id is None or match.conversation_id == conversation_id)
+            and (run_id is None or match.run_id is None or match.run_id == run_id)
+        ][: self._max_matches]
         echoed = _echo_query(query)
         if not matches:
             return f"No matches for '{echoed}' in persisted history."
