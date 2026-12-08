@@ -197,6 +197,21 @@ Excerpts quoted when the conversation was compacted. Their sources are as the su
             CompactionPart(content='Greeted.'),
         ]
 
+    async def test_an_answered_prompt_for_one_request_isnt_put_back(self):
+        """A request-scoped prompt ends the standing prompt, as for core, so it's compacted with its request."""
+        recorder = Recorder(record='<summary>Searched.</summary>')
+        agent = Agent(FunctionModel(recorder), tools=[search], capabilities=[InContextCompaction()])
+        messages = history()
+        one_off = SystemPromptPart('Only for this request.', scope='request')
+        messages[0].parts = [messages[0].parts[0], one_off, *messages[0].parts[1:]]
+
+        result = await agent.run('Book it.', message_history=messages, compact=True)
+
+        system, part, kept = sent_parts(recorder.requests[0])
+        assert (system, part) == (messages[0].parts[0], CompactionPart(content='Searched.'))
+        assert isinstance(kept, UserPromptPart) and kept.content == 'Book it.'
+        assert all(p is not one_off for message in result.all_messages() for p in message.parts)
+
     @pytest.mark.parametrize(
         'record',
         [

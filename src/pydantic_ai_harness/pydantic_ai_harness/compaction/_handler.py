@@ -182,7 +182,9 @@ def split_standing_prompt(messages: Sequence[ModelMessage]) -> tuple[list[System
     """The standing system prompt *messages* open with, and the messages after it.
 
     The standing system prompt is the `SystemPromptPart`s the leading requests open with, which core keeps ahead of
-    a compaction's part. A request it ends inside is split: the rest of its parts start the messages after it.
+    a compaction's part. A request-scoped part ends it, as it does for core: it applied to its own request only, so
+    it isn't standing context to put back. A request it ends inside is split: the rest of its parts start the
+    messages after it.
     """
     standing: list[SystemPromptPart] = []
     for index, message in enumerate(messages):
@@ -190,7 +192,7 @@ def split_standing_prompt(messages: Sequence[ModelMessage]) -> tuple[list[System
             return standing, list(messages[index:])
         count = 0
         for part in message.parts:
-            if not isinstance(part, SystemPromptPart):
+            if not isinstance(part, SystemPromptPart) or part.scope == 'request':
                 break
             standing.append(part)
             count += 1
