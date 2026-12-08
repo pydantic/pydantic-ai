@@ -8,7 +8,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 
 from pydantic_ai.capabilities import AgentCapability
-from pydantic_ai.messages import InstructionPart, ModelMessage, ModelResponse
+from pydantic_ai.messages import InstructionPart, ModelResponse
 from pydantic_ai.tools import RunContext
 from pydantic_ai_harness.label_cross_model_history import LabelCrossModelHistory
 from pydantic_ai_pax.models.profiles import base_model
@@ -34,12 +34,13 @@ class _AnyAccountLabels(LabelCrossModelHistory[DepsT]):
                 return label(ctx)
             model = base_model(current)
 
-            def counted(message: ModelMessage) -> ModelMessage:
-                if isinstance(message, ModelResponse) and message.model_id and base_model(message.model_id) == model:
-                    return replace(message, model_id=current)
-                return message
-
-            return label(replace(ctx, messages=[counted(message) for message in ctx.messages]))
+            messages = [
+                replace(message, model_id=current)
+                if isinstance(message, ModelResponse) and message.model_id and base_model(message.model_id) == model
+                else message
+                for message in ctx.messages
+            ]
+            return label(replace(ctx, messages=messages))
 
         return _instructions
 
