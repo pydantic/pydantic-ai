@@ -351,8 +351,14 @@ async def test_a_hidden_session_lists_the_input_it_drops_in_the_terminal(tmp_pat
         b.send_input('go')
         await started['b'].wait()
         b.send_input('queued in b')
+        b.send_input('x' * 5000)
+        for n in range(25):
+            b.send_input(f'more {n}')
         conversation = b.conversation.conversation_id
-    assert f'Input that never ran in session {conversation} is dropped:\n  queued in b' in desk.shown()
+    shown = desk.shown()
+    assert f'Input that never ran in session {conversation} is dropped:\n  queued in b\n' in shown
+    assert f'  {"x" * 197}...  more 0' in shown.replace('\n', '')
+    assert 'more 17\n  ... and 7 more' in shown
     assert 'queued in b' not in desk.outputs['b'].getvalue()
     await desk.home.close('exit')
 

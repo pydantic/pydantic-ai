@@ -868,6 +868,16 @@ def _refresh_status_cost(status: Status, messages: Sequence[ModelMessage], sessi
     status.cost_is_lower_bound = bool(total.unmeasured_requests)
 
 
+_DROPPED_SHOWN = 20
+_PREVIEW_CHARS = 200
+
+
+def _preview(text: str) -> str:
+    """One line of dropped input, cut to `_PREVIEW_CHARS`."""
+    line = ' '.join(terminal_text(text[: _PREVIEW_CHARS * 4]).split())
+    return line if len(line) <= _PREVIEW_CHARS else f'{line[: _PREVIEW_CHARS - 3]}...'
+
+
 @dataclass(kw_only=True)
 class _ConversationFooter:
     """Tells plugins about a conversation change, starting the footer afresh when the ID changed."""
@@ -1082,13 +1092,14 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         out = self.console if self.terminal is not None or shown is None else shown
         where = '' if out is self.console else f' in session {self.session.conversation_id}'
         if dropped:
+            lines = [
+                f'Input that never ran{where} is dropped:',
+                *(f'  {_preview(text)}' for text in dropped[:_DROPPED_SHOWN]),
+            ]
+            if len(dropped) > _DROPPED_SHOWN:
+                lines.append(f'  ... and {len(dropped) - _DROPPED_SHOWN} more')
             out.print(
-                '\n'.join(
-                    [
-                        f'Input that never ran{where} is dropped:',
-                        *(f'  {" ".join(terminal_text(text).split())}' for text in dropped),
-                    ]
-                ),
+                '\n'.join(lines),
                 style=theme.color(theme.WARNING),
                 markup=False,
                 highlight=False,
