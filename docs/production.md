@@ -64,7 +64,7 @@ flowchart TB
     agent --> limits
     agent -->|"model requests"| prov
     agent -->|"traces"| obs
-    agent -->|"messages, after each run"| db
+    entry -->|"stores each run's<br/>Conversation"| db
     caps -->|"shell and file calls"| box
     engine -->|"replays finished steps<br/>after a crash"| agent
     classDef capability stroke:#E520E9,stroke-width:2px
@@ -80,7 +80,7 @@ Read the boundary, not the box count. Everything in the first group is your own 
 | Model access and keys | Your process | **Yours**: a key per provider, or one [Gateway](gateway.md) key for all of them | [where API keys go](#keys) |
 | Approving a risky action | Your process, plus whatever asks the person | Deferred tools are built in; the thing that asks, and the waiting, are **yours** | [how a human approves](#approval) |
 | Conversation state | Your database | **Yours entirely.** We give you the types, you own the rows | [keeping conversation state](#state) |
-| Surviving a crash mid-run | Nothing, a snapshot, or an engine you operate | [`StepPersistence`](#checkpointer) needs no engine; a durable engine is **yours** to run or buy | [when the process crashes](#crash) |
+| Surviving a crash mid-run | Nothing, a snapshot, or an engine you operate | [`StepPersistence`](harness/step-persistence.md) in the Harness needs no engine; a durable engine is **yours** to run or buy | [when the process crashes](#crash) |
 | Cost and loop bounds | Your process | `UsageLimits` is built in; [`SpendLimits`](harness/spend.md) is in the Harness | [bounding cost](#cost) |
 | A provider being down | Your process, or the Gateway | [`ModelFallback`](capabilities/model-fallback.md) is built in; the Gateway is a hosted option | [when a provider is down](#outages) |
 | Observability | Your process exports, the backend is elsewhere | Instrumentation is built in; the backend is [Logfire](logfire.md) or any OTel collector, **your choice** | [seeing what happened](#observability) |
