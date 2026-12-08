@@ -2,6 +2,7 @@
 
 import asyncio
 import base64
+import gc
 import gzip
 import hashlib
 import html
@@ -39,7 +40,7 @@ from websockets.typing import Origin
 
 from pydantic_ai import Agent
 from pydantic_ai.capabilities import Capability
-from pydantic_ai.messages import ModelMessage, ModelRequest, UserContent, UserPromptPart
+from pydantic_ai.messages import BinaryContent, ModelMessage, ModelRequest, UserContent, UserPromptPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.tools import ToolDefinition
@@ -682,6 +683,24 @@ def test_the_transcript_fetches_the_images_of_a_session(make_web: 'MakeWeb') -> 
         assert web_.get(f'/api/images/{image_id(red)}').status_code == 404
         web_.post('/api/input', {'text': '/exit'})
         running.result(timeout=10)
+
+
+def test_a_session_lets_go_of_the_images_its_history_drops(make_web: 'MakeWeb') -> None:
+    """With no browser watching, an image is held and served only while the turn or history has it."""
+    web_ = make_web(Agent(TestModel()))
+    channel = web_.plugin.service.default()
+    conversation = channel.session.conversation
+    [red] = decode_images([encoded(png('red'))])
+    prompt: list[UserContent] = ['look', BinaryContent(red.data, media_type=red.media_type)]
+    web_.portal.call(channel.run_started, prompt)
+    web_.portal.call(conversation.commit_messages, [ModelRequest(parts=[UserPromptPart(prompt)])])
+    web_.portal.call(channel.run_ended, 'completed')
+    del prompt
+    assert channel.image(image_id(red)) is not None, 'from the history'
+    # As `/compact` replaces the history.
+    web_.portal.call(conversation.commit_messages, list[ModelMessage]())
+    gc.collect()
+    assert channel.image(image_id(red)) is None
 
 
 def test_a_prompt_keeps_its_images_while_it_waits_for_the_terminal(
