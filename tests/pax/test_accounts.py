@@ -814,8 +814,11 @@ async def test_a_listed_keyed_default_account_uses_the_environment(
     monkeypatch.delenv('OPENAI_API_KEY')
     assert [item.signed_in for item in accounts(store, settings.accounts)] == [False, True]
     assert await resolver.expand('openai:gpt-5') == ['openai@team:gpt-5']
-    unknown = Settings.model_validate({'accounts': [{'account': 'not-a-provider'}]}).accounts
-    assert not accounts(store, unknown)[0].signed_in
+    # Only `PROVIDER_API_KEY` is read: an SDK credential chain, as Bedrock's, is never built to draw a row.
+    monkeypatch.setenv('AWS_ACCESS_KEY_ID', 'id')
+    monkeypatch.setattr('pydantic_ai.providers.infer_provider', None)
+    others = Settings.model_validate({'accounts': [{'account': 'bedrock'}, {'account': 'not-a-provider'}]}).accounts
+    assert [item.signed_in for item in accounts(store, others) if item.listed] == [False, False]
     # A login alias names the account it signs in to, so it is never a second one.
     alias = Settings.model_validate({'accounts': [{'account': 'codex@work'}]}).accounts
     assert alias[0].account == 'openai-codex@work'
