@@ -579,6 +579,7 @@ class _LiveKitRoomTransport:
                 options=rtc.RoomOptions(auto_subscribe=True, connect_timeout=connect_timeout),
             )
         )
+        pending_exc: BaseException | None = None
         try:
             await asyncio.wait((connect_task,))
             connect_task.result()
@@ -590,14 +591,21 @@ class _LiveKitRoomTransport:
         except (rtc.ConnectError, PublishTrackError, OSError) as e:
             await self.close()
             raise _LiveKitTransportError(f'LiveKit connect failed: {e}') from e
-        except BaseException:
+        except BaseException as exc:
+            pending_exc = exc
+        if pending_exc is not None:
+            # Settle the uncancelled SDK join and read its outcome outside any `except` block so no
+            # reference cycle forms through `pending_exc`'s traceback (see `agent_docs/concurrency.md`).
             if not connect_task.done():
                 with anyio.CancelScope(shield=True):
                     await asyncio.wait((connect_task,))
             if not connect_task.cancelled():
                 connect_task.exception()
             await self.close()
-            raise
+            try:
+                raise pending_exc
+            finally:
+                del pending_exc
 
     def _wire_handlers(self) -> None:
         # Register all handlers BEFORE connecting: Fish Audio may already be speaking on join,
@@ -1461,8 +1469,6 @@ class FishAudioAgentsRealtimeModel(RealtimeModel):
             is_client=lambda t: t.tool_type == 'client',
             tool_name=lambda t: t.name,
         )
-        live_by_id = live_resolved
-
         target_tool_ids = list(preserved_ids)
         patched_attached = False
         for tool in tools:
@@ -1471,7 +1477,7 @@ class FishAudioAgentsRealtimeModel(RealtimeModel):
             if existing_id is None:
                 target_tool_ids.append(await self._adopt_or_create_tool(tool, payload, adoptable))
                 continue
-            remote = live_by_id.get(existing_id) or await self._fetch_tool_detail(existing_id)
+            remote = live_resolved.get(existing_id) or await self._fetch_tool_detail(existing_id)
             if remote is not None and _tool_mismatches([tool], [remote]):
                 if await self._tool_used_elsewhere(existing_id):
                     # Shared across agents: create a dedicated tool rather than mutating the shared one.

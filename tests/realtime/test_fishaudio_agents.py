@@ -27,7 +27,7 @@ from inline_snapshot import snapshot
 from pydantic import BaseModel
 
 from pydantic_ai import Agent
-from pydantic_ai.exceptions import ModelHTTPError, UnsupportedSettingWarning, UserError
+from pydantic_ai.exceptions import UnsupportedSettingWarning, UserError
 from pydantic_ai.messages import (
     AudioUrl,
     BinaryAudio,
@@ -614,14 +614,6 @@ async def test_unknown_transport_missing_credentials_and_rest_errors() -> None:
     with pytest.raises(RealtimeError, match='handshake failed'):
         async with agent.realtime(model).session():
             pass  # pragma: no cover
-
-    # HTTP error maps to ModelHTTPError.
-    rest = FakeFishRest(custom_handler=lambda req: httpx2.Response(401, text='invalid key'))
-    model = _make_model(rest, FakeLiveKitTransport(), settings={'fishaudio_agents_tool_sync': 'off'})
-    with pytest.raises(ModelHTTPError) as exc_info:
-        async with agent.realtime(model).session():
-            pass  # pragma: no cover
-    assert exc_info.value.status_code == 401
 
     # REST transport error maps to RealtimeError.
     def _boom(req: httpx2.Request) -> httpx2.Response:

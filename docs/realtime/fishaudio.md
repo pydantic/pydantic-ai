@@ -46,11 +46,12 @@ version.
 3. Pick a [tool synchronization](#tool-synchronization) mode: with the default, `'error'`, any difference
    between the session's tools and the live version's client tools fails the connect.
 
-This agent keeps the Fish Audio agent's client tools in sync with its own:
+This agent connects in the default `'error'` mode (verifying that the hosted agent's client tools match
+before opening a session; see [Tool synchronization](#tool-synchronization) for a deploy-time `'sync'`
+warm-up):
 
 ```python {title="fishaudio_agents_tools.py"}
 from pydantic_ai import Agent
-from pydantic_ai.realtime.fishaudio_agents import FishAudioAgentsRealtimeModelSettings
 
 agent = Agent(instructions='You are a friendly concierge. Keep answers short.')
 
@@ -66,10 +67,7 @@ async def find_restaurant(cuisine: str, party_size: int) -> str:
     return f'Trattoria Roma has a table for {party_size} ({cuisine}).'
 
 
-realtime_agent = agent.realtime(
-    'fishaudio-agents:agent_example',
-    model_settings=FishAudioAgentsRealtimeModelSettings(fishaudio_agents_tool_sync='sync'),
-)
+realtime_agent = agent.realtime('fishaudio-agents:agent_example')
 ```
 
 ## Model names
