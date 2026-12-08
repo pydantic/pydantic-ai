@@ -105,7 +105,36 @@ In a [durable](../durable_execution/overview.md) run, `approval_ask` takes a res
 
 ## Reviewing what `'auto'` lets through
 
-`review` is an async function that decides, in `'auto'`, the commands no rule allows and no `ask_commands` pattern matches, which otherwise run. It gets the run context and the call, and returns `True` to run it, for example when [`ApprovalReviewer.review`](approval-reviewer.md) on a second model approves it, or `False` to hold it for the person like any other ask. Calls approved or remembered before aren't reviewed again. A call whose arguments validation or a hook changed goes to the person unreviewed, so the review judges exactly what runs. A cleared call still needs any approval its tool requires. `review` runs in `before_tool_execute`, which a durable run executes in workflow code: there, a model review must be a durable operation, as `ApprovalReviewer.review` is when the reviewer is one of the agent's capabilities with an `id`. Register it with `tools=[]` then, so it reviews only through `review`, and not the commands `Permissions` holds for the person. Pax's `auto` mode works this way.
+`review` is an async function that decides, in `'auto'`, the commands no rule allows and no `ask_commands` pattern matches, which otherwise run. It gets the run context and the call, and returns `True` to run the call or `False` to hold it for the person like any other ask. To have a second model decide, use [`ApprovalReviewer.review`](approval-reviewer.md):
+
+```python {test="skip"}
+from pydantic_ai import Agent, RunContext
+from pydantic_ai.capabilities import LocalWorkspace
+from pydantic_ai.messages import ToolCallPart
+from pydantic_ai_harness.approval_reviewer import ApprovalReviewer
+from pydantic_ai_harness.permissions import Permissions
+from pydantic_ai_harness.shell import Shell
+
+reviewer = ApprovalReviewer(
+    '{{ anthropic:small }}',
+    question='Could this command do something the user did not ask for?',
+    tools=[],
+)
+
+
+async def review(ctx: RunContext[object], call: ToolCallPart) -> bool:
+    return (await reviewer.review(ctx, call)).decision == 'approve'
+
+
+agent = Agent(
+    '{{ anthropic:large }}',
+    capabilities=[LocalWorkspace('.'), Shell(), Permissions('auto', review=review)],
+)
+```
+
+Calls approved or remembered before aren't reviewed again. A call whose arguments validation or a hook changed goes to the person unreviewed, so the review judges exactly what runs. A cleared call still needs any approval its tool requires. Pax's `auto` mode works this way.
+
+`review` runs in `before_tool_execute`, which a durable run executes in workflow code, so a model review there must be a durable operation. `ApprovalReviewer.review` is one when the reviewer is also one of the agent's capabilities, with an `id`: add it to `capabilities`, and keep `tools=[]` so its own approval handler doesn't approve the commands `Permissions` holds for the person.
 
 ## Rules
 

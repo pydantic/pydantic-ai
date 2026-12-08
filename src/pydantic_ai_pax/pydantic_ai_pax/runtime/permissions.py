@@ -130,16 +130,21 @@ async def review_call(
     """Whether a command `auto` leaves undecided runs: the run's model clears it, through harness `ApprovalReviewer`.
 
     The reviewer sees the call the model made, or for a command inside a `run_code` cell, that cell, when the command
-    is written in it. It also sees `prompt`, what the user typed for the turn, never tool results, so text the agent
-    read can't talk it into approving. A command the user denied before, one computed in a cell, one with no model
-    call to review, or one whose prompt has attachments the reviewer can't read goes to the user. Without a
-    request-response model, `auto` stays rule-based and the command runs.
+    is written in it. It also sees `prompt`, what the user typed for the turn and steered it with, never tool
+    results, so text the agent read can't talk it into approving. A command the user denied before, one computed in
+    a cell, one with no model call to review, or one whose prompt has attachments the reviewer can't read goes to
+    the user. Without a request-response model, `auto` stays rule-based and the command runs.
     """
     if not is_request_response_model(ctx.model):
         return True
     made = _model_call(ctx, call)
-    if made is None or _denied_before(ctx.messages, call) or not (prompt is None or isinstance(prompt, str)):
+    if not isinstance(prompt, str | None):
+        texts = [item for item in prompt if isinstance(item, str)]
         # An attachment the reviewer can't read may hold what the user asked for.
+        if len(texts) < len(prompt):
+            return False
+        prompt = '\n\n'.join(texts)
+    if made is None or _denied_before(ctx.messages, call):
         return False
     reviewer = ApprovalReviewer[AgentDepsT](
         ctx.model,

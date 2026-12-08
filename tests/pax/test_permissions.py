@@ -636,7 +636,10 @@ async def test_without_a_request_response_model_auto_stays_rule_based_and_withou
     assert await review_call(RunContext[None](deps=None, model=_RealtimeLikeModel(), usage=RunUsage()), call)
 
     def clear(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, {'response': 'no'})])
+        withdrawn = "don't run" in str(messages[0].parts[-1].content)  # pyright: ignore[reportAttributeAccessIssue,reportUnknownMemberType,reportUnknownArgumentType]
+        return ModelResponse(
+            parts=[ToolCallPart(info.output_tools[0].name, {'response': 'yes' if withdrawn else 'no'})]
+        )
 
     def ctx(*messages: ModelMessage) -> RunContext[None]:
         return RunContext[None](deps=None, model=FunctionModel(clear), usage=RunUsage(), messages=list(messages))
@@ -647,6 +650,9 @@ async def test_without_a_request_response_model_auto_stays_rule_based_and_withou
     # even when an earlier response made a call with its id.
     assert not await review_call(ctx(), call)
     assert not await review_call(ctx(made, ModelRequest(parts=[UserPromptPart('next')])), call)
+    # What the user steered with counts: here it withdraws consent, so the reviewer flags the command.
+    steered = ['clean up and list the files', "stop, don't run anything"]
+    assert not await review_call(ctx(made), call, steered)
     # A prompt with an attachment the reviewer can't read may hold what the user asked for.
     assert not await review_call(ctx(made), call, ['ls', BinaryContent(b'', media_type='image/png')])
 
