@@ -275,21 +275,17 @@ def _scrub(value: Any) -> Any:
             value = value.replace(secret, _SECRET_PLACEHOLDER)
         return scrub_vertex_project_in_text(value)
     if isinstance(value, dict):
-        return {
-            key: _SECRET_PLACEHOLDER if key in _INTERNAL_CONFIG_KEYS else _scrub_field(key, item)
-            for key, item in cast('dict[str, Any]', value).items()
-        }
+        scrubbed: dict[str, Any] = {}
+        for key, item in cast('dict[str, Any]', value).items():
+            item = _SECRET_PLACEHOLDER if key in _INTERNAL_CONFIG_KEYS else _scrub(item)
+            # A Google Cloud project id or number is often recognizable only next to its key.
+            if isinstance(item, str | int):
+                item = json.loads(scrub_vertex_project_in_text(json.dumps({key: item})))[key]
+            scrubbed[key] = item
+        return scrubbed
     if isinstance(value, list):
         return [_scrub(item) for item in cast('list[Any]', value)]
     return value
-
-
-def _scrub_field(key: str, item: Any) -> Any:
-    """Scrub a frame field. A Google Cloud project id or number is often recognizable only next to its key."""
-    item = _scrub(item)
-    if isinstance(item, str | int):
-        return json.loads(scrub_vertex_project_in_text(json.dumps({key: item})))[key]
-    return item
 
 
 def _truncate_b64_audio(payload: str) -> str:

@@ -215,6 +215,7 @@ def normalize_uri(uri: str) -> str:
     """
     uri = scrub_aws_account_id(uri)
     uri = scrub_cloudflare_account_id(uri)
+    uri = scrub_vertex_project(uri)
     uri = _BEDROCK_HOST.sub('bedrock-runtime.REGION.amazonaws.com', uri)
     uri = _VERTEX_HOST.sub('aiplatform.googleapis.com', uri)
     uri = _VERTEX_LOCATION.sub('/locations/REGION/', uri)

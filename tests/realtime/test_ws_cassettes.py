@@ -431,7 +431,7 @@ async def test_recording_records_clean_close_while_iterating() -> None:
 
 
 async def test_recording_scrubs_google_cloud_project(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Unit test: no recording names a project in a field or a close reason."""
+    """Unit test: replay never records, so only this reaches the project scrub on frames and close reasons."""
     monkeypatch.delenv('GOOGLE_PROJECT', raising=False)
     monkeypatch.setenv('GOOGLE_CLOUD_PROJECT', 'my-env-project')
     frame = {'projectId': 'my-env-project', 'projectNumber': 111122223333, 'count': 3}
@@ -444,11 +444,12 @@ async def test_recording_scrubs_google_cloud_project(monkeypatch: pytest.MonkeyP
     with pytest.raises(ConnectionClosedError):
         await recording.recv()
 
-    message, closed = cassette.interactions
-    assert isinstance(message, CassetteMessage)
-    assert message.data == {'projectId': 'pydantic-ai', 'projectNumber': 123456789012, 'count': 3}
-    assert isinstance(closed, CassetteClose)
-    assert closed.reason == 'denied on projects/pydantic-ai/locations/global'
+    assert cassette.interactions == [
+        CassetteMessage(
+            direction='received', data={'projectId': 'pydantic-ai', 'projectNumber': 123456789012, 'count': 3}
+        ),
+        CassetteClose(code=1008, reason='denied on projects/pydantic-ai/locations/global', ok=False),
+    ]
 
 
 async def test_recording_records_error_close_and_delegates_passthrough() -> None:

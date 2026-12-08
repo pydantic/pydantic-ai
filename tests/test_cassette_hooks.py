@@ -268,6 +268,7 @@ def test_aws_account_id_is_scrubbed_from_request_uri():
     ],
 )
 def test_vertex_project_is_scrubbed_from_request_uri(host: str):
+    """Unit test, like the ones below: recording hooks don't run on replay, so no VCR test reaches them."""
     uri = f'https://{host}/v1beta1/projects/my-project-123/locations/global'
     assert before_record_request(_request(uri)).uri == f'https://{host}/v1beta1/projects/pydantic-ai/locations/global'
 
@@ -288,6 +289,9 @@ def test_scrub_vertex_project_uri_forms():
         'https://api.example.com/v1/projects/my-project-123/items',
     ):
         assert scrub_vertex_project(uri) == uri
+    # A replay under another billing project matches its recording.
+    uri = 'https://storage.googleapis.com/b/o?userProject='
+    assert normalize_uri(f'{uri}my-project-123') == normalize_uri(f'{uri}pydantic-ai')
 
 
 def test_scrub_vertex_project_in_text(monkeypatch: pytest.MonkeyPatch):
