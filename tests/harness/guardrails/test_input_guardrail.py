@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import dataclasses
 import functools
 import inspect
@@ -2145,6 +2146,20 @@ class _CopyPrompt(AbstractCapability[Any]):
 
 
 @dataclasses.dataclass
+class _CopyEveryPart(AbstractCapability[Any]):
+    """Sends a copy of every part of the request, as a capability that rebuilds the request would."""
+
+    async def wrap_model_request(
+        self, ctx: RunContext[Any], *, request_context: ModelRequestContext, handler: WrapModelRequestHandler
+    ) -> ModelResponse:
+        request_context.messages = [
+            dataclasses.replace(m, parts=[copy.copy(part) for part in m.parts]) if isinstance(m, ModelRequest) else m
+            for m in request_context.messages
+        ]
+        return await handler(request_context)
+
+
+@dataclasses.dataclass
 class _CopyAndAppendRequest(AbstractCapability[Any]):
     """Sends a copy of the prompt part and appends a request-only `ModelRequest` after its message."""
 
@@ -2443,3 +2458,25 @@ class TestEveryUserPartThatEntersIsScreenedOnce:
 
         speech = result.all_messages()[0].parts[0]
         assert isinstance(speech, SpeechPart) and speech.transcript == '[redacted]'
+
+    async def test_a_redaction_reaches_the_copies_a_capability_sent_and_the_history(self) -> None:
+        sent: list[str] = []
+
+        def guard(prompt: str) -> GuardrailResult:
+            return GuardrailResult.replace('[redacted]') if 'SECRET' in prompt else GuardrailResult.allow()
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            sent.append(repr(messages))
+            return ModelResponse(parts=[TextPart('done')])
+
+        client_history: list[ModelMessage] = [
+            ModelRequest(parts=[SystemPromptPart('the SECRET value'), UserPromptPart('earlier')]),
+            ModelResponse(parts=[TextPart('earlier answer')]),
+        ]
+        with pytest.warns(UserWarning, match='lowered'):
+            history = sanitize_messages(client_history, max_authority='user')
+        agent = Agent(FunctionModel(respond), capabilities=[_CopyEveryPart(), InputGuardrail(guard=guard)])
+
+        result = await agent.run('next', message_history=history)
+
+        assert 'SECRET' not in sent[0] and 'SECRET' not in repr(result.all_messages())

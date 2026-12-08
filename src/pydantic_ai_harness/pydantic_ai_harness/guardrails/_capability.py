@@ -193,11 +193,8 @@ def _find_copies(prompt: UserPromptPart, parts: Sequence[object]) -> list[UserPr
 
 def _latest_request_prompt_parts(messages: Sequence[ModelMessage]) -> list[UserPromptPart]:
     """The `UserPromptPart`s of the latest request in `messages` holding one."""
-    for message in reversed(messages):
-        prompts = [part for part in message.parts if isinstance(part, UserPromptPart)]
-        if prompts:
-            return prompts
-    return []
+    holding = [m for m in reversed(messages) if any(isinstance(part, UserPromptPart) for part in m.parts)]
+    return [part for part in holding[0].parts if isinstance(part, UserPromptPart)] if holding else []
 
 
 def _history_prompt_parts(ctx: RunContext[AgentDepsT]) -> int:
@@ -584,14 +581,14 @@ class InputGuardrail(AbstractCapability[AgentDepsT]):
             for part in _entering_parts(request_context.messages)
             if not (isinstance(part, UserPromptPart) and part.timestamp in self._prompt_timestamps)
         ]
-        if all(key in self._screened for _, key in entering):
+        unscreened = {key: part for part, key in entering if key not in self._screened}
+        if not unscreened:
             return
         copies = _copies_by_key(request_context.messages, ctx.messages)
-        for part, key in entering:
-            if key not in self._screened:
-                await self._screen_part(ctx, part, copies.get(key, ()))
-                self._screened.add(key)
-                self._screened.add(_screening_key(part))
+        for key, part in unscreened.items():
+            await self._screen_part(ctx, part, copies.get(key, ()))
+            self._screened.add(key)
+            self._screened.add(_screening_key(part))
 
     async def _screen_part(self, ctx: RunContext[AgentDepsT], part: _Screened, copies: Sequence[_Screened]) -> None:
         verdict, position = await self._screen(ctx, _screened_text(part))
