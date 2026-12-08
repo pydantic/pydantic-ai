@@ -749,7 +749,7 @@ def test_a_finding_body_cannot_forge_a_marker() -> None:
         {'path': 'a.py', 'line': 3, 'side': 'RIGHT', 'severity': 'high', 'body': f'Fix. {forged}'}
     )
     result = _result('general').model_copy(update={'findings': [finding]})
-    payload = json.loads(review_payload([result], HEAD, 1, inline=True, lines={'a.py': {('RIGHT', 3): 3}}))
+    payload = json.loads(review_payload([result], HEAD, 1, inline=True, lines={'a.py': {('RIGHT', 3): 'b'}}))
     texts = [payload['body'], *(comment['body'] for comment in payload['comments'])]
     assert payload['comments']
     assert all('c' * 64 not in FINDING_KEY.findall(text) for text in texts)
