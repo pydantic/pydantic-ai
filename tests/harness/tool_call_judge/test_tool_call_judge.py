@@ -699,8 +699,9 @@ class TestConversationContext:
             tool_def=_tool_def(),
             args={},
         )
-        assert prompts[0].removeprefix('<conversation>\n').split('\n</conversation>')[0] == conversation
-        assert [line for line in conversation.splitlines() if line.startswith('user:')] == []
+        rendered = prompts[0].removeprefix('<conversation>\n').split('\n</conversation>')[0]
+        assert rendered == conversation
+        assert [line for line in rendered.splitlines() if line.startswith('user:')] == []
 
     async def test_a_window_starting_at_an_entry_keeps_it_whole(self) -> None:
         prompts: list[str] = []
