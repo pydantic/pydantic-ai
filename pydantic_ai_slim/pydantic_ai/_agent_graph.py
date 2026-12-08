@@ -4623,14 +4623,8 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         previous = self._step_model_settings
         final: dict[str, Any] = dict(request_context.model_settings or {})
         resolved: dict[str, Any] = dict(previous.merged or {})
-        hook_settings = {key: value for key, value in final.items() if key not in resolved or resolved[key] != value}
-        hook_removed = {key for key in resolved if key not in final}
         self._step_model_settings = ctx.deps.get_model_settings(run_context)
-        settings = {
-            key: value
-            for key, value in {**(self._step_model_settings.merged or {}), **hook_settings}.items()
-            if key not in hook_removed
-        }
+        settings = _with_hook_changes(resolved, final, dict(self._step_model_settings.merged or {}))
         request_context.model_settings = _copy_settings(cast(ModelSettings, settings)) or None
         run_context.model_settings = request_context.model_settings or ModelSettings()
 
@@ -6771,7 +6765,7 @@ def _reveal_tools_of_loads_before_run(
             index + 1 < len(records) and isinstance(records[index + 1], _messages.ToolAvailabilityDeltaPart)
         ):
             continue
-        if (reveal := _tool_change_of_load(record, tool_defs)) is not None:
+        if (reveal := _tool_change_of_load(record, tool_defs, disclosed=ctx.deps.discovered_tool_names)) is not None:
             reveals[id(record)] = reveal
             ctx.deps.discovered_tool_names.update(reveal.tools_added)
     if not reveals:
@@ -6782,15 +6776,21 @@ def _reveal_tools_of_loads_before_run(
 
 
 def _tool_change_of_load(
-    record: _messages.CapabilityLoadDeltaPart, tool_defs: Mapping[str, ToolDefinition]
+    record: _messages.CapabilityLoadDeltaPart, tool_defs: Mapping[str, ToolDefinition], *, disclosed: Collection[str]
 ) -> _messages.ToolAvailabilityDeltaPart | None:
     """The reveal of the tools `record` loads, or the removal of those it unloads, or `None` if its capabilities have none.
 
-    An unload from code removes its capabilities' tools, which a hook may not have known to name.
+    An unload from code removes its capabilities' tools, which a hook may not have known to name. Only those the model
+    was already `disclosed`: a tool the capability's `prepare_tools` kept from the model while loaded isn't named now.
     """
     capability_ids = record.unloaded or record.loaded
     names = sorted(
-        {name for capability_id in capability_ids for name in capability_tool_names(tool_defs, capability_id)}
+        {
+            name
+            for capability_id in capability_ids
+            for name in capability_tool_names(tool_defs, capability_id)
+            if not record.unloaded or name in disclosed
+        }
     )
     if not names:
         return None
@@ -7030,6 +7030,31 @@ def _record_model_settings_changes(
         request.parts = [*request.parts, delta]
     ctx.state.event_stream_buffer.append(_messages.ModelSettingsDeltaEvent(part=delta))
     return wanted
+
+
+def _with_hook_changes(resolved: dict[str, Any], final: dict[str, Any], new_resolved: dict[str, Any]) -> dict[str, Any]:
+    """`new_resolved`, the step's settings resolved again, with what the hooks changed to `resolved` that ended up as `final`.
+
+    A hook that edited a dict setting such as `extra_headers` leaves the whole dict in `final`, the entries of what
+    `resolved` has since dropped included, so for those only the entries it set or removed are applied.
+    """
+    hook_settings = {key: value for key, value in final.items() if key not in resolved or resolved[key] != value}
+    hook_removed = {key for key in resolved if key not in final}
+    settings = {key: value for key, value in {**new_resolved, **hook_settings}.items() if key not in hook_removed}
+    for key, value in hook_settings.items():
+        if isinstance(value, dict) and isinstance(resolved.get(key), dict):
+            settings[key] = _with_entry_changes(
+                cast('dict[str, Any]', resolved[key]), cast('dict[str, Any]', value), new_resolved.get(key) or {}
+            )
+    return settings
+
+
+def _with_entry_changes(was: dict[str, Any], entries: dict[str, Any], now: dict[str, Any]) -> dict[str, Any]:
+    """`now` with the entries a hook set or removed in `was`, which it left as `entries`, applied on top."""
+    return {
+        **{k: v for k, v in now.items() if k in entries or k not in was},
+        **{k: v for k, v in entries.items() if k not in was or was[k] != v},
+    }
 
 
 def _continuation_needs_prepare(messages: list[_messages.ModelMessage]) -> bool:

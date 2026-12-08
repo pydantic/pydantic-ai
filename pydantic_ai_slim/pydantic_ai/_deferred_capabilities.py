@@ -343,6 +343,10 @@ def _fold_unloads(messages: Sequence[ModelMessage], unloaded: dict[str, bool]) -
             ended = exchanges.unloads(part)
             if isinstance(part, CapabilityLoadDeltaPart) and part.reloadable is not None:
                 unloaded.update(dict.fromkeys(ended, part.reloadable))
+                # A revocation holds even if the load it ended is no longer in these messages (compacted away or
+                # trimmed by a history processor), where `exchanges` never saw the capability loaded.
+                if not part.reloadable:
+                    unloaded.update(dict.fromkeys(part.unloaded, False))
             for capability_id in exchanges.loads(part):
                 unloaded.pop(capability_id, None)
     return unloaded
