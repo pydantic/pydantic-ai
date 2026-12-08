@@ -1005,7 +1005,10 @@ async def test_child_workflow_usage_delta_round_trips_through_the_recorded_resul
 
 @pytest.mark.parametrize('error', [None, ModelRetry('Try again.')], ids=['returned', 'retry'])
 async def test_temporal_payload_converter_round_trips_child_workflow_usage(error: ModelRetry | None) -> None:
-    """Temporal serializes a child workflow's result without its type, and decodes it with the declared one."""
+    """Temporal serializes a child workflow's result without its type, and decodes it with the declared one.
+
+    Not a workflow test: the engine tests compare a few counters, so this sends every usage field through the converter.
+    """
     temporal_converter = pytest.importorskip('temporalio.converter')
     from pydantic_ai.durable_exec.temporal import PydanticAIPayloadConverter
 
