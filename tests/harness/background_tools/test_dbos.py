@@ -130,6 +130,7 @@ _asked: list[anyio.Event] = []
 _investigate_entered: list[anyio.Event] = []
 _investigate_may_finish: list[anyio.Event] = []
 _investigate_finished: list[anyio.Event] = []
+_investigate_returned: list[anyio.Event] = []
 
 
 @DBOS.step(name='investigate')
@@ -146,7 +147,9 @@ async def investigate() -> str:
     # Every execution enters here, the replays included. DBOS numbers the step as soon as the call below starts,
     # before it first yields to the event loop, so whatever waits on this event resumes after the numbering.
     _investigate_entered[-1].set()
-    return await _investigate_step()
+    result = await _investigate_step()
+    _investigate_returned[-1].set()
+    return result
 
 
 @dataclass
@@ -164,8 +167,11 @@ class _WaitForTheBackgroundStep(AbstractCapability[None]):
         return None
 
 
-def gated() -> str:
+async def gated() -> str:
     """Do something that needs approval."""
+    # A replay gets the approval from its recorded steps, so without this it can send the next model request
+    # before the replayed background call returns: the model then asks again, for an approval nobody resolves.
+    await _investigate_returned[-1].wait()
     _gated_calls.append('gated')
     return 'approved'
 
@@ -314,6 +320,7 @@ async def test_a_background_step_runs_through_an_approval_wait_and_recovery_does
     _investigate_entered.append(anyio.Event())
     _investigate_may_finish.append(anyio.Event())
     _investigate_finished.append(anyio.Event())
+    _investigate_returned.append(anyio.Event())
     workflow_id = f'background-{uuid.uuid4()}'
     with SetWorkflowID(workflow_id):
         handle = await DBOS.start_workflow_async(_approval_workflow, 'go')
@@ -329,6 +336,7 @@ async def test_a_background_step_runs_through_an_approval_wait_and_recovery_does
     # The execution stops while it waits, as if its process died, and a new one takes over.
     await _stop_while_waiting(dbos, handle)
     _investigate_entered.append(anyio.Event())
+    _investigate_returned.append(anyio.Event())
     resumed = await DBOS.resume_workflow_async(workflow_id)
     await resolve_external_event(token, {'approvals': {'gated-call': True}})
     # The model only answers `'done'` once it has the background result, which comes with the approved call's.
@@ -351,6 +359,7 @@ async def test_a_background_step_runs_through_an_approval_wait_and_recovery_does
 
     # A fork from the last step replays the whole run, the background step and the wait included.
     _investigate_entered.append(anyio.Event())
+    _investigate_returned.append(anyio.Event())
     fork = await DBOS.fork_workflow_async(workflow_id, steps[-1]['function_id'])
     assert await _result(fork, polling_interval_sec=0.01) == 'done'
     assert _tokens == [token]

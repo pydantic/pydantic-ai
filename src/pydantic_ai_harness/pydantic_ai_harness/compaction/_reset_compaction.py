@@ -36,6 +36,7 @@ from pydantic_ai_harness.compaction._shared import (
     find_safe_cutoff,
     is_user_part,
     iter_tool_pairs,
+    keep_standing_system_prompt,
     prepend_first_user_message,
     record_compaction_reclaim,
     record_span_attributes,
@@ -197,6 +198,8 @@ class ResetCompaction(AbstractCapability[AgentDepsT]):
         agent = Agent('openai:gpt-5', capabilities=[work_log, ResetCompaction(work_log, max_fraction=0.6)])
         ```
     """
+
+    strategy_id = 'reset'
 
     work_log: WorkLog[AgentDepsT]
     """The `WorkLog` registered on the same agent, whose log the notice points at."""
@@ -364,6 +367,7 @@ class ResetCompaction(AbstractCapability[AgentDepsT]):
         compacted = reinject_pinned(
             messages, [*head, ModelRequest(parts=parts), *turns, *tail], insert_at=len(head) + 1
         )
+        compacted = keep_standing_system_prompt(messages, tail, compacted)
         return keep_loaded_state(
             messages,
             compacted,
@@ -438,7 +442,7 @@ class ResetCompaction(AbstractCapability[AgentDepsT]):
             return request_context
         compacted = await compact_with_span(
             request_ctx,
-            strategy='ResetCompaction',
+            strategy=self.strategy_id,
             messages=messages,
             compact=lambda: self.compact(messages, request_ctx),
             tokenizer=self.tokenizer,

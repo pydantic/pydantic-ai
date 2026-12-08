@@ -274,9 +274,12 @@ orchestrator = Agent(
   (`SubAgent(can_ask_questions=False)` removes it; `SubAgent(resumable=False)` makes one one-shot, as
   `DelegationTasks(one_shot=...)` does by name for an owner the application binds).
 - Without a bound `DelegationTasks`, each run opens its own owner: background reports arrive as
-  `<pyai:data kind="subagents.task_output">` data and questions as `<pyai:data kind="subagents.task_question">` data, the top-level run waits for its background tasks before it ends, and
-  tasks still running when it ends are cancelled. Bind a `DelegationTasks` to keep tasks across runs;
-  its observer then gets every task event as `DelegationTaskEvent(event=...)`.
+  `<pyai:data kind="subagents.task_output">` data and questions as `<pyai:data kind="subagents.task_question">` data, and tasks still running when it ends are cancelled.
+  Bind a `DelegationTasks` to keep tasks across runs; its observer then gets every task event as
+  `DelegationTaskEvent(event=...)`.
+- Each task is `kind='delegation'` work in the delegating run's `ctx.in_flight`. Run-owned and task runs wait for
+  it before ending (a `DeferredToolRequests` pause too); a top-level run of an app-bound owner only lists it as
+  `'detach'` work. A task waiting for an answer is only listed, so an unanswered question doesn't hold the run.
 - `TaskControl` fields `auto_background_after=None`, `max_running_tasks=None`, `forward_events=False`
   are opt-in.
 - Every step is a `SubAgentMessageEvent` capability event (`TaskAssignedEvent`, `TaskQuestionAskedEvent`,
@@ -291,6 +294,8 @@ orchestrator = Agent(
   wrapper agents (`TemporalAgent`, ...). On Temporal and DBOS, `dynamic_agents` and task control run each
   delegation other than to `self` in a durable unit of its own; a durable task can't ask questions, take messages
   or be resumed, `cancel_task` stops it right away, and its report arrives when the run would otherwise end.
+  On DBOS, `background=True` runs the task in the foreground with a `UserWarning` until #14500 lands, since
+  `ctx.in_flight` is unavailable there.
   `UserError` under durability: task control with `include_self`, `remote_agents` or `forward_events`,
   `auto_background_after` or `max_running_tasks` outside Temporal, other durable engines, and a bound
   `DelegationTasks` owner.
@@ -592,12 +597,11 @@ from pydantic_ai_harness import Timers
 agent = Agent('test', capabilities=[Timers()])
 ```
 
-- Standalone (`registry=None`): timers live in the run's task group and `after_node_run` keeps the run
-  alive while timers are pending, delivering `TimerFiredPart` (`<pyai:data kind="timers.fired">`) via
-  `ctx.enqueue()`.
+- Standalone (`registry=None`): timers run as the run's `ctx.in_flight` work, which the run waits for,
+  delivering `TimerFiredPart` (`<pyai:data kind="timers.fired">`) via `ctx.enqueue()`; a pause cancels them.
 - Multi-turn hosts: pass an opened `TimerRegistry(on_wakeup=...)` with `conversation_id=...`;
-  `keep_run_alive` defaults to `False` so turns end normally and the host wakes idle sessions with
-  `agent.run(None, ...)`.
+  its timers are the run's `ctx.in_flight` work, detached by default so turns end normally and the host
+  wakes idle sessions with `agent.run(None, ...)`, or drained with `keep_run_alive=True`.
 - Does not support durable execution (`UserError` at `Agent(...)` construction).
 
 ## See also

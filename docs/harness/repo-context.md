@@ -251,7 +251,7 @@ A `'contents'` note is a `ContextFilePart` that sends the file in a `<pyai:data 
 
 An app that asks the user to accept a workspace's instruction files, skills or sub-agent definitions before trusting them can pin what was accepted. Record [`file_digest(workspace, path)`][pydantic_ai_harness.repo_context.file_digest] when the user accepts a file, and before each run pass the recorded digests to [`pin_accepted_files`][pydantic_ai_harness.repo_context.pin_accepted_files]. A file whose content no longer matches is capped at `changed` (`'none'` by default) through an [`AuthorityWorkspace`][pydantic_ai.workspaces.AuthorityWorkspace], so [`authority_of`][pydantic_ai.workspaces.Workspace.authority_of] reports the lower level until the user accepts the new content and the app records its new digest. Showing the user what changed is up to the app, which holds the accepted content.
 
-```python {test="skip"}
+```python {test="skip - fragment: awaits at the top level, on a ./project directory"}
 from pydantic_ai.workspaces import LocalWorkspaceBackend, Workspace
 from pydantic_ai_harness.repo_context import file_digest, pin_accepted_files
 
@@ -278,7 +278,7 @@ Injecting file contents into the system prompt costs prompt-cache stability: a c
 
 ## Configuration
 
-```python {test="skip"}
+```python {test="skip - signature listing with defaults, not a complete call"}
 RepoContext(
     walk_up=None,                   # None | 'repo_root' | 'all': how far above the working directory to look
     root_markers=('.git',),         # what marks the repository root for walk_up='repo_root'
