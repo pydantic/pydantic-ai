@@ -25,7 +25,7 @@ from typing_extensions import TypedDict
 from pydantic_ai import AbstractToolset, RunContext, ToolDefinition
 from pydantic_ai.agent.abstract import AbstractAgent
 from pydantic_ai.capabilities import AbstractCapability, WrapperCapability
-from pydantic_ai.durable_exec import BaseDurabilityCapability, UnitRunner
+from pydantic_ai.durable_exec import BaseDurabilityCapability, UnitRunner, unit_key
 from pydantic_ai.exceptions import ModelRetry, UsageLimitExceeded, UserError
 from pydantic_ai.function_signature import FunctionSignature, _is_python_identifier  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai.messages import (
@@ -940,7 +940,7 @@ class DynamicWorkflowToolset(AbstractToolset[AgentDepsT]):
         if self._call_count >= self.max_agent_calls:
             raise _BudgetExhaustedError(self.max_agent_calls)
         self._call_count += 1
-        dispatch_key = f'sub-agent-{ctx.run_id}-{ctx.run_step}-{ctx.tool_call_id}-{self._call_count}'
+        dispatch_key = unit_key('sub-agent', ctx.run_id, ctx.run_step, self._call_count, ctx.tool_call_id)
         agent = self._by_name[agent_name].agent
         # Also suspension-free: concurrent dispatches join the batch in dispatch order.
         branch = branches.submit(agent, partial(self._run_recorded, agent_name, task, ctx)) if branches else None

@@ -199,8 +199,17 @@ from ._workspace import (
 _T = TypeVar('_T')
 
 
-_executing_tool_call: ContextVar[bool] = ContextVar('_executing_tool_call', default=False)
-"""Whether a tool call is executing here, so a call made now is nested in it."""
+_executing_tool_call: ContextVar[str | None] = ContextVar('_executing_tool_call', default=None)
+"""The run ID of the run whose tool call is executing here, so a call that run makes now is nested in it."""
+
+
+def unit_key(kind: str, run_id: str | None, *parts: object) -> str:
+    """A `dispatch_concurrent_unit` key naming a unit of `kind` in a run, with `parts` naming it within the run.
+
+    The run ID is length-prefixed, so no two runs' keys collide; only the last part may contain `-`.
+    """
+    run = run_id or ''
+    return '-'.join([kind, f'{len(run)}:{run}', *map(str, parts)])
 
 
 class UnitRunner(Protocol):
@@ -1631,7 +1640,7 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
         counts = self._unit_counts.setdefault(ctx.run_id, Counter())
         index = counts[kind]
         counts[kind] += 1
-        return f'{kind}-{ctx.run_id}-{index}'
+        return unit_key(kind, ctx.run_id, index)
 
     async def before_node_run(
         self, ctx: RunContext[AgentDepsT], *, node: AgentNode[AgentDepsT]
@@ -1726,11 +1735,11 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
         """Run a dispatched tool call with the runner it got."""
         # Calls a tool makes itself, such as `CodeMode`'s, aren't dispatched as units, so they run one at a time and
         # don't take a runner dispatched for a call of the response that has the same ID.
-        nested = _executing_tool_call.get()
+        nested = _executing_tool_call.get() == ctx.run_id
         dispatched = (
             None if nested else self._dispatched_tool_calls.get(ctx.run_id, {}).get((ctx.run_step, call.tool_call_id))
         )
-        token = _executing_tool_call.set(True)
+        token = _executing_tool_call.set(ctx.run_id)
         try:
             with (
                 ToolManager.parallel_execution_mode('sequential') if self._isolates_nested_calls(ctx) else nullcontext()
@@ -1766,7 +1775,7 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
         executions = self._tool_call_executions.setdefault(ctx.run_id, Counter())
         execution = executions[(ctx.run_step, call.tool_call_id)]
         executions[(ctx.run_step, call.tool_call_id)] += 1
-        return f'tool-{ctx.run_id}-{ctx.run_step}-{execution}-{call.tool_call_id}'
+        return unit_key('tool', ctx.run_id, ctx.run_step, execution, call.tool_call_id)
 
     async def durable_sleep(self, seconds: float) -> None:
         """Wait `seconds` in the durable container, for a delay the agent graph makes during a run.
