@@ -4539,6 +4539,9 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         """The root capability of the agent, containing all registered capabilities."""
         return self._root_capability
 
+    def _capabilities_overridden(self) -> bool:
+        return self._override_root_capability.get() is not None
+
     @property
     def toolsets(self) -> Sequence[AbstractToolset[AgentDepsT]]:
         """All toolsets registered on the agent, including a function toolset holding tools that were registered on the agent directly.

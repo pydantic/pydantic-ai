@@ -497,6 +497,10 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
         """The root capability of the agent, containing all registered capabilities."""
         raise NotImplementedError
 
+    def _capabilities_overridden(self) -> bool:
+        """Whether `override` replaced the capabilities, which `root_capability` doesn't reflect."""
+        return False  # pragma: no cover
+
     def _get_validation_context(self) -> Any | Callable[[RunContext[AgentDepsT]], Any]:
         """Return the agent's private validation-context specification."""
         return None
@@ -2508,8 +2512,8 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
 
         With [Pax](../harness/pax.md) installed (`pydantic-ai-pax`), this opens Pax's terminal on the agent, with no Pax
         plugins, and the session follows Pax's own behaviour: its workspace trust prompt, saved sessions, `!` shell
-        lines and session naming. `prog_name`, `message_history`, `model_settings` and `model` have no Pax
-        equivalent: passing any of them, or not having Pax, opens the deprecated `clai` chat instead.
+        lines and session naming. `prog_name`, `message_history`, `model_settings`, `model` and overridden capabilities
+        have no Pax equivalent: any of them, or not having Pax, opens the deprecated `clai` chat instead.
 
         Args:
             deps: The dependencies to pass to the agent.
@@ -2529,7 +2533,13 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
             await agent.to_cli()
         ```
         """
-        if prog_name == 'pydantic-ai' and message_history is None and model_settings is None and model is None:
+        if (
+            prog_name == 'pydantic-ai'
+            and message_history is None
+            and model_settings is None
+            and model is None
+            and not self._capabilities_overridden()
+        ):
             try:
                 from pydantic_ai_pax import chat
             except ImportError:

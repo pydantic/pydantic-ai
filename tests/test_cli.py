@@ -7,7 +7,7 @@ from collections.abc import AsyncIterator, Callable, Iterator
 from dataclasses import dataclass
 from io import StringIO
 from pathlib import Path
-from typing import Any
+from typing import Any, Never
 
 import anyio
 import pytest
@@ -2019,7 +2019,7 @@ async def test_agent_to_cli_opens_pax(mocker: MockerFixture, monkeypatch: pytest
     pax_chat.assert_awaited_once_with(agent, deps=None, usage_limits=UsageLimits(request_limit=3), load_plugins=False)
 
 
-def _pax_unused(name: str) -> Any:
+def _pax_unused(name: str) -> Never:
     raise AssertionError(f'Pax was imported: {name}')  # pragma: no cover
 
 
@@ -2041,3 +2041,18 @@ async def test_agent_to_cli_keeps_clai(mocker: MockerFixture, monkeypatch: pytes
     await Agent(TestModel()).to_cli(**kwargs)
     mock_run_chat.assert_awaited_once()
     assert kwargs.items() <= mock_run_chat.call_args.kwargs.items()
+
+
+@pytest.mark.parametrize('wrap', [False, True])
+async def test_agent_to_cli_keeps_clai_with_overridden_capabilities(
+    mocker: MockerFixture, monkeypatch: pytest.MonkeyPatch, wrap: bool
+):
+    """Pax reads the agent's own capabilities, so an override (such as a sandbox) keeps the `clai` chat."""
+    pax = types.ModuleType('pydantic_ai_pax')
+    pax.__getattr__ = _pax_unused
+    monkeypatch.setitem(sys.modules, 'pydantic_ai_pax', pax)
+    mock_run_chat = mocker.patch('pydantic_ai._cli.run_chat')
+    agent = Agent(TestModel())
+    with agent.override(capabilities=[]):
+        await (WrapperAgent(agent) if wrap else agent).to_cli()
+    mock_run_chat.assert_awaited_once()
