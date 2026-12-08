@@ -68,6 +68,7 @@ from pydantic_ai._utils import (
     ScopedTask,
     aclose_if_supported,
     cancel_and_drain,
+    dataclass_setstate,
     dataclasses_no_defaults_repr,
     fill_run_metadata,
     is_str_dict,
@@ -1418,6 +1419,8 @@ class GraphAgentState:
     exposed as the private `_mcp_tool_defs_cache` field. Recreated per run and reconstructed
     identically on durable replay/recovery, which is what keeps the Temporal/DBOS MCP wrappers'
     `get_tools` scheduling replay-deterministic."""
+
+    __setstate__ = dataclass_setstate
 
     def __post_init__(self) -> None:
         # Keep the persisted shape a plain list while ensuring every live graph state uses the
@@ -4616,10 +4619,11 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
             # `message_history` *is* the request being sent, so it's prior context, not new. Track it
             # two ways so `_first_new_message_index` can exclude it however capabilities/processors
             # mutate the list: by object (identity/value, survives reordering and removal) and by
-            # position (survives an in-place rebuild that changes its fields). It's the last message the
-            # before-chain left, ahead of any `'asap'` content delivered after it.
+            # position (survives an in-place rebuild that changes its fields).
             ctx.deps.resumed_request = self.request
-            ctx.deps.resumed_request_index = persistent_messages_after_processing - 1
+            ctx.deps.resumed_request_index = _resumed_request_index(
+                ctx.state.message_history[:persistent_messages_after_processing], self.request
+            )
         elif ctx.deps.resumed_request_index is not None:
             # Later steps (e.g. a tool-call loop) may prepend/truncate/rebuild messages ahead of the
             # resumed request, shifting it. Translate the pinned index by the net count change; drop
@@ -4696,10 +4700,11 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         """On the step that resumes from history, track the resumed request as the before-chain left it.
 
         A rebuild on this step, like system-prompt reinjection's, replaces the request with a new object, which
-        later steps could otherwise only find by its position, and a position only follows changes ahead of it.
+        later steps could otherwise only find by the parts it kept or its position, and a position only follows
+        changes ahead of it.
         """
-        # On this step the pinned position is the last message the before-chain left, and only `'asap'` content is
-        # added after it, so a non-zero index is always one past the request located by identity, value or position.
+        # On this step the pinned position is in the history the before-chain left, and only `'asap'` content is
+        # added after that, so a non-zero index is always one past the request located by identity, value or position.
         index = ctx.deps.new_message_index
         if (
             self.is_resuming_without_prompt
@@ -4888,9 +4893,29 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         what the `compact_history` hooks did for this attempt, which the caller commits or discards with it, and the
         request as the `prepare_model_request` hooks left it, which a retry after a context overflow starts from. When
         compacting failed, the rest of the preparation is skipped: the attempt fails with that error.
+
+        When a `prepare_model_request` hook replaces the resumed request in history in place, the replacement becomes
+        the tracked resumed request that `_first_new_message_index` locates on later steps.
         """
         root_capability = ctx.deps.root_capability
-        processed_context = await root_capability.prepare_model_request(run_context, request_context)
+        history = ctx.state.message_history
+        resumed = ctx.deps.resumed_request
+        position = next((i for i, m in enumerate(history) if m is resumed), None) if resumed is not None else None
+        length = len(history)
+        try:
+            processed_context = await root_capability.prepare_model_request(run_context, request_context)
+        finally:
+            # A hook can put another request in the resumed request's place through `ctx.messages`, like the copy
+            # `FileUnderstanding` makes to record a description, even on an attempt a later hook retries. Track it, so
+            # identity keeps finding the request in that place on later steps, which is where the pinned position
+            # points. Only in place: with a count change, the request may no longer be there.
+            if (
+                position is not None
+                and len(history) == length
+                and not any(m is resumed for m in history)
+                and isinstance(replacement := history[position], _messages.ModelRequest)
+            ):
+                ctx.deps.resumed_request = replacement
         _raise_if_output_submitted(ctx)
         # Like the before-chain, a hook may return a copy: keep the object outer wrappers hold.
         attempt_model = processed_context.model
@@ -7567,6 +7592,41 @@ def _stamp_and_type_call_parts(
     return replace(response, parts=new_parts)
 
 
+def _resumed_request_index(messages: Sequence[_messages.ModelMessage], request: _messages.ModelRequest) -> int:
+    """The position of `request` in `messages`, the history the before-chain left on the step that resumes it.
+
+    That's the last message, unless a hook added messages after it while also rebuilding the request, like
+    system prompt reinjection, which defeats identity and value matching. A rebuild keeps the request's parts,
+    so the last request holding one of them is the rebuilt request.
+    """
+    index = _last_request_holding(messages, request.parts)
+    return len(messages) - 1 if index is None else index
+
+
+def _last_request_holding(
+    messages: Sequence[_messages.ModelMessage],
+    parts: Sequence[_messages.ModelRequestPart],
+    *,
+    run_id: str | None = None,
+) -> int | None:
+    """The position of the last `ModelRequest` in `messages` holding one of `parts` itself, not an equal part.
+
+    With `run_id`, only a request stamped with that run counts: a request built later out of parts moved from
+    another one, such as the pinned parts a compaction gathers into a request of its own, isn't stamped yet.
+    """
+    # `parts` keeps its parts alive, so their ids can't be reused by other objects during the scan.
+    part_ids = {id(part) for part in parts}
+    for index in range(len(messages) - 1, -1, -1):
+        message = messages[index]
+        if (
+            isinstance(message, _messages.ModelRequest)
+            and (run_id is None or message.run_id == run_id)
+            and any(id(part) in part_ids for part in message.parts)
+        ):
+            return index
+    return None
+
+
 def _first_run_id_index(messages: Sequence[_messages.ModelMessage], run_id: str) -> int:
     """Return the index of the first message for the current run, or len(messages) if none are found."""
     for index, message in enumerate(messages):
@@ -7649,19 +7709,29 @@ def _first_new_message_index(
     progressively looser fallbacks, each robust to a different kind of mutation:
 
     1. Object identity (`is`) — survives reordering, insertion, and removal of *other* messages.
+       It also follows a `prepare_model_request` hook's in-place replacement of the request.
     2. Value match (`_is_same_request`) — survives loss of identity (e.g. a deep-copying
        processor) as long as the request's fields are unchanged.
-    3. Position (`resumed_request_index`, pinned while preparing the request) — survives an
-       in-place rebuild that changes the request's fields (e.g. system-prompt reinjection),
-       which defeats both matches above.
+    3. Part identity — the last request holding one of the request's part objects. Survives a
+       rebuild that keeps some of its parts, alongside any change to the messages around it: system-prompt
+       reinjection's `replace(request, parts=[*system_prompt, *parts])` keeps the parts after the prompt,
+       and a processor that replaces those keeps a system prompt that renders the same. A look-alike
+       request has parts of its own, so it never matches, and neither does a request built from parts moved out
+       of the resumed request, like the pinned parts a compaction gathers: it isn't stamped with the run yet.
+    4. Position (`resumed_request_index`, pinned while preparing the request) — survives an
+       in-place rebuild that replaces all of the request's parts, which defeats the matches above,
+       as long as no messages are added or removed after the request.
 
     Falling back to the first message carrying the current `run_id` is the last resort. The resuming
     step then tracks the request it located, so a rebuild on that step leaves identity matching
-    working on later steps. Note the layers cover different *single* mutations: a rebuild on the
-    same step as messages are added or removed after the request defeats all three, and the boundary
-    lands off the request. `ReinjectSystemPrompt(replace_existing=True)` rebuilds the history's first
-    request on every step, so when that is the resumed request, a history processor that adds or
-    removes a message after it triggers this: https://github.com/pydantic/pydantic-ai/issues/15205.
+    working on later steps, and pins the position at the rebuilt request even when a hook added messages
+    after it. Two kinds of change on a later step still put the boundary off the request. One is a rebuild by a
+    history processor or `before_model_request` hook that replaces all of the request's parts, like a processor
+    rewriting its prompt while the system prompt renders differently, while messages are added or removed after it,
+    which defeats every layer. The other is a copy of the rebuilt request that shares its parts, placed after it,
+    which is taken for the request.
+    `ReinjectSystemPrompt(replace_existing=True)` only rebuilds the history's first request on a later
+    step when the prompt it renders has changed, like a dynamic system prompt that renders differently.
     """
     if resumed_request is not None:
         for index, message in enumerate(messages):
@@ -7671,6 +7741,9 @@ def _first_new_message_index(
         for index in range(len(messages) - 1, -1, -1):
             if _is_same_request(messages[index], resumed_request):
                 return index + 1
+
+        if (index := _last_request_holding(messages, resumed_request.parts, run_id=resumed_request.run_id)) is not None:
+            return index + 1
 
     if resumed_request_index is not None and 0 <= resumed_request_index < len(messages):
         return resumed_request_index + 1
