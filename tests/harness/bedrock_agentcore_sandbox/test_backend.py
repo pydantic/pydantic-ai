@@ -8,6 +8,7 @@ import os
 import re
 import uuid
 from collections.abc import Awaitable, Callable
+from typing import Any
 
 import anyio
 import anyio.to_thread
@@ -346,6 +347,27 @@ async def test_files_and_output_travel_in_chunks(
     assert fake_agentcore.calls.count('executeCode') == 4
     assert await backend.read_bytes(path) == b'0123456789'
     assert (await backend.run(['cat', path])).stdout == '0123456789'
+
+
+async def test_a_read_stops_at_the_size_the_file_had(
+    fake_agentcore: FakeAgentCore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr('pydantic_ai_harness.bedrock_agentcore_sandbox._backend._READ_CHUNK_BYTES', 4)
+    backend = BedrockAgentCoreSandboxBackend()
+    path = fake_agentcore.home / 'growing.log'
+    path.write_bytes(b'0123456789')
+    code = backend._code  # pyright: ignore[reportPrivateUsage]
+
+    def grow() -> None:
+        with path.open('ab') as file:
+            file.write(b'more')
+
+    async def growing(*args: Any, **kwargs: Any) -> Any:
+        await anyio.to_thread.run_sync(grow)
+        return await code(*args, **kwargs)
+
+    monkeypatch.setattr(backend, '_code', growing)
+    assert await backend.read_bytes(str(path)) == b'0123456789more'
 
 
 async def test_an_empty_write_creates_the_file(fake_agentcore: FakeAgentCore) -> None:

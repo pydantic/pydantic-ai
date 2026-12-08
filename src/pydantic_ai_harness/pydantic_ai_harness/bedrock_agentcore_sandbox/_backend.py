@@ -569,7 +569,8 @@ class BedrockAgentCoreSandboxBackend(WorkspaceBackend, SupportsCommands, Support
         return self._resolved_working_dir
 
     async def read_bytes(self, path: str) -> bytes:
-        return await self._read(path)
+        # The size bounds the read, so a file growing meanwhile can't make it run on.
+        return await self._read(path, (await self.stat(path)).size)
 
     async def write_bytes(self, path: str, data: bytes) -> None:
         # An empty file is still one write, which creates it.
