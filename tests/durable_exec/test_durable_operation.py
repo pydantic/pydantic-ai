@@ -122,7 +122,7 @@ from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tool_manager import ToolManager
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.toolsets._dynamic import DynamicToolset
-from pydantic_ai.toolsets.external import TOOL_SCHEMA_VALIDATOR
+from pydantic_ai.toolsets.external import TOOL_SCHEMA_VALIDATOR, ExternalToolset
 from pydantic_ai.usage import RequestUsage, RunUsage, UsageLimits
 from pydantic_ai.workspaces import Workspace
 
@@ -2735,3 +2735,21 @@ def test_journal_written_before_records_loads_completely():
     del journaled['content_file_digests']
 
     assert JSON_CODEC.load(CallToolResult, journaled) == result
+
+
+async def test_dynamic_discovery_rejects_an_external_toolset_that_validates_args() -> None:
+    """An external call never runs in a durable unit, so a schema check on it could never run: discovery refuses it."""
+    schema = {'type': 'object', 'properties': {'count': {'type': 'integer'}}, 'required': ['count']}
+    tool_def = ToolDefinition(name='set_count', parameters_json_schema=schema)
+
+    def factory(ctx: RunContext[None]) -> ExternalToolset[None]:
+        return ExternalToolset([tool_def], validate_args=True)
+
+    dynamic = DynamicToolset(factory, id='dynamic', per_run_step=False)
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
+
+    with pytest.raises(UserError, match="Tool 'set_count' in dynamic toolset 'dynamic' uses `validate_args=True`"):
+        await get_dynamic_tools(dynamic, ctx)
+
+    plain = DynamicToolset(lambda ctx: ExternalToolset([tool_def]), id='plain', per_run_step=False)
+    assert list((await get_dynamic_tools(plain, ctx)).tools) == ['set_count']

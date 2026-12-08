@@ -242,6 +242,8 @@ If a schema can't be checked, such as an invalid one, `Tool.from_schema` and `Ex
 
 An `ExternalToolset` with `validate_args=True` lets the model retry a tool call as often as the [agent's tool retry limit](#tool-retries) allows.
 
+Under [durable execution](durable_execution/overview.md), `ExternalToolset(validate_args=True)` isn't supported inside a dynamic toolset yet and raises a `UserError` when its tools are discovered, since an external call never runs in a durable unit that could check it.
+
 ## Strict Mode {#strict-mode}
 
 Some providers support a *strict* mode for tool calls that constrains the model so its tool-call arguments always conform to the tool's JSON schema. Rather than letting the model generate arguments freely and validating them after the fact, the provider restricts generation so that out-of-schema arguments aren't produced in the first place. This is controlled by the `strict` flag, available on every tool registration mechanism ([`@agent.tool`][pydantic_ai.agent.Agent.tool], [`@agent.tool_plain`][pydantic_ai.agent.Agent.tool_plain], [`Tool`][pydantic_ai.tools.Tool], [`FunctionToolset.add_function`][pydantic_ai.toolsets.function.FunctionToolset.add_function], etc.) and on [`ToolDefinition`][pydantic_ai.tools.ToolDefinition]:

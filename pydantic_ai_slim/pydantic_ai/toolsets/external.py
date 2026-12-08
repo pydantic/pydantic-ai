@@ -35,6 +35,7 @@ class ExternalToolset(AbstractToolset[AgentDepsT]):
                 `parameters_json_schema`, and send any mismatch back to the model to fix before the call is deferred.
                 By default they're only checked to be a JSON object. Needs the `jsonschema` extra, and an invalid
                 schema raises a `UserError`. See [validating raw-schema tool arguments](../tools-advanced.md#validate-args).
+                Not supported yet inside a dynamic toolset under durable execution, which raises a `UserError`.
         """
         if validate_args:
             require_jsonschema('`ExternalToolset(validate_args=True)`')
