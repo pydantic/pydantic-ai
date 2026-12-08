@@ -6,7 +6,6 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 
 import pytest
-from logfire.testing import CaptureLogfire
 from pydantic import BaseModel
 
 from pydantic_ai import Agent, NativeOutput, PromptedOutput, RunContext
@@ -35,7 +34,11 @@ from pydantic_ai.tools import AgentDepsT
 from pydantic_ai.usage import RequestUsage, UsageLimits
 from pydantic_ai_harness.compaction import InContextCompaction, pin
 from tests._inline_snapshot import snapshot
+from tests.conftest import try_import
 from tests.function_model_prefix import COMPACTION_REWRITES_HISTORY
+
+with try_import() as logfire_installed:
+    from logfire.testing import CaptureLogfire
 
 pytestmark = pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
 
@@ -316,6 +319,7 @@ Excerpts quoted when the conversation was compacted. Their sources are as the su
 
         assert result.usage.cost
 
+    @pytest.mark.skipif(not logfire_installed(), reason='logfire not installed')
     async def test_records_a_skipped_record_on_a_span(self, capfire: CaptureLogfire):
         recorder = Recorder(record='no record')
         agent = Agent(FunctionModel(recorder), capabilities=[InContextCompaction(), Summarize()])

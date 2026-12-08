@@ -564,12 +564,12 @@ With a durable-execution capability attached, the summary call runs as a contrib
 
 ```python
 from pydantic_ai import Agent
-from pydantic_ai.capabilities import CompactionThreshold
-from pydantic_ai_harness.compaction import InContextCompaction, SummarizingCompaction
+from pydantic_ai.capabilities import CompactionThreshold, NativeCompaction
+from pydantic_ai_harness.compaction import InContextCompaction
 
 agent = Agent(
     '{{ anthropic:medium }}',
-    capabilities=[CompactionThreshold(fraction=0.85), InContextCompaction(), SummarizingCompaction()],
+    capabilities=[CompactionThreshold(fraction=0.85), InContextCompaction(), NativeCompaction()],
 )
 ```
 
@@ -577,7 +577,7 @@ The record is a third-person summary and up to `max_quotes` verbatim quotes of a
 
 The model has to be able to answer in text, so the request differs from the conversation's beyond the instruction in two cases. Under tool output it no longer forces a tool call, and a `tool_choice` setting that forces one is relaxed to allow text, keeping its tools: Anthropic counts that `tool_choice` change as a cache miss on the history, so the prefix is read from the cache only up to the tools and system prompt. Native and prompted output are dropped, so their schema doesn't shape the record.
 
-When the reply has no `<summary>`, a `'manual'` compaction raises [`UnexpectedModelBehavior`][pydantic_ai.exceptions.UnexpectedModelBehavior], and any other reason leaves the request to the next capability that compacts, so list a summarizer after it. It never handles a `'context_overflow'`, since its request carries the whole history. The record request's usage is counted in the run either way, and checked against its usage limits.
+When the reply has no `<summary>`, a `'manual'` compaction raises [`UnexpectedModelBehavior`][pydantic_ai.exceptions.UnexpectedModelBehavior], and any other reason leaves the request to the next capability with a `compact_history` hook: [`NativeCompaction`][pydantic_ai.capabilities.NativeCompaction] when it's registered and the model supports it, otherwise the history is left as it was. Harness summarizers join that chain once they run as `compact_history` handlers ([#16582](https://github.com/pydantic/pydantic-ai/pull/16582)). It never handles a `'context_overflow'`, since its request carries the whole history. The record request's usage is counted in the run either way, and checked against its usage limits.
 
 It emits no span of its own when it compacts: the record request gets the model request span, and the compaction gets core's [`CompactionStartEvent`][pydantic_ai.messages.CompactionStartEvent] and [`CompactionEndEvent`][pydantic_ai.messages.CompactionEndEvent]. A record it couldn't parse and left to the next handler is recorded on a `compact_messages` span with `compaction.skipped='no_record'` and `error.type`.
 

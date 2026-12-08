@@ -508,12 +508,12 @@ record are new tokens; with a cold cache it has no cost edge.
 
 ```python
 from pydantic_ai import Agent
-from pydantic_ai.capabilities import CompactionThreshold
-from pydantic_ai_harness.compaction import InContextCompaction, SummarizingCompaction
+from pydantic_ai.capabilities import CompactionThreshold, NativeCompaction
+from pydantic_ai_harness.compaction import InContextCompaction
 
 agent = Agent(
     'anthropic:claude-sonnet-5',
-    capabilities=[CompactionThreshold(fraction=0.85), InContextCompaction(), SummarizingCompaction()],
+    capabilities=[CompactionThreshold(fraction=0.85), InContextCompaction(), NativeCompaction()],
 )
 ```
 
@@ -521,7 +521,8 @@ The summary goes in a request-side `CompactionPart`, sent as historical context,
 follow it as unverified data in `<compaction_quote>` tags. Under tool output the request no longer
 forces a tool call, which Anthropic counts as a cache miss on the history; native and prompted
 output are dropped. A reply with no `<summary>` raises on a `'manual'` compaction and otherwise
-leaves the request to the next handler, recorded on a `compact_messages` span with
+leaves the request to the next `compact_history` handler (`NativeCompaction` if registered;
+otherwise the history is left as it was), recorded on a `compact_messages` span with
 `compaction.skipped='no_record'`; a `'context_overflow'` is always left to it.
 
 ## `RelevanceCompaction`: keep what the task still needs

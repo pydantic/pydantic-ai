@@ -175,12 +175,12 @@ class InContextCompaction(AbstractCapability[AgentDepsT]):
 
     ```python
     from pydantic_ai import Agent
-    from pydantic_ai.capabilities import CompactionThreshold
+    from pydantic_ai.capabilities import CompactionThreshold, NativeCompaction
     from pydantic_ai_harness.compaction import InContextCompaction
 
     agent = Agent(
         'anthropic:claude-sonnet-5',
-        capabilities=[CompactionThreshold(fraction=0.85), InContextCompaction()],
+        capabilities=[CompactionThreshold(fraction=0.85), InContextCompaction(), NativeCompaction()],
     )
     ```
     """
