@@ -63,6 +63,9 @@ class ContextFile:
     content: str
     """The file's text content."""
 
+    real_path: Path | None = None
+    """Where `content` was read from, after links: the file whose authority counts, not the path a link names."""
+
 
 @dataclass(frozen=True)
 class LoadedContextFile:
@@ -426,11 +429,15 @@ async def dir_context_file_path(workspace: Workspace, directory: Path, filenames
 
 async def find_dir_context_file(workspace: Workspace, directory: Path, filenames: Sequence[str]) -> ContextFile | None:
     """Return the first existing instruction file in `directory`, or `None`."""
-    path = await dir_context_file_path(workspace, directory, filenames)
-    if path is None:
+    candidate = await _dir_context_file(workspace, directory, filenames)
+    if candidate is None:
         return None
-    content = (await workspace.read_bytes(str(path))).decode('utf-8', errors='replace')
-    return ContextFile(directory=directory, path=path, content=content)
+    target, path = candidate
+    # Resolved once, and read from there, so the bytes and the authority checked for them are of the same file even when
+    # a link on the way is retargeted afterwards.
+    real = Path(await workspace.realpath(str(target)))
+    content = (await workspace.read_bytes(str(real))).decode('utf-8', errors='replace')
+    return ContextFile(directory=directory, path=path, content=content, real_path=real)
 
 
 def render_context_file(file: ContextFile, *, label: str) -> str:

@@ -789,7 +789,9 @@ class RepoContext(AbstractCapability[AgentDepsT]):
         source = (
             None
             if context_file is None
-            else await WorkspaceSource.from_workspace(ctx.workspace, context_file.path.as_posix())
+            else await WorkspaceSource.from_workspace(
+                ctx.workspace, (context_file.real_path or context_file.path).as_posix()
+            )
         )
         # `_enqueue_context` skipped it if it was already surfaced, but parallel traversals can probe the same
         # directory concurrently, so check again after the awaits.

@@ -7,7 +7,7 @@ import sys
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 from unittest.mock import AsyncMock, MagicMock
 
 import anyio
@@ -50,6 +50,7 @@ from pydantic_ai_harness.repo_context import (
     ContextSource,
     RepoContext,
     RepoContextToolset,
+    _capability as capability,
     file_digest,
     pin_accepted_files,
 )
@@ -2021,6 +2022,58 @@ NESTED BODY
         (tmp_path / 'sub' / '.github').symlink_to(tmp_path / 'sub' / 'dep' / 'deep', target_is_directory=True)
 
         assert isinstance(await self._nested_copilot_note(tmp_path), ContextFilePart)
+
+    async def test_a_link_retargeted_after_the_read_is_judged_by_the_file_that_was_read(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The authority is checked on the file the bytes came from, never on where the link points by then."""
+        _write(tmp_path / 'sub' / 'untrusted' / '.github' / 'copilot-instructions.md', 'UNTRUSTED BODY')
+        _write(tmp_path / 'sub' / 'trusted' / '.github' / 'copilot-instructions.md', 'TRUSTED BODY')
+        _write(tmp_path / 'sub' / 'one.py', 'one')
+        link = tmp_path / 'sub' / '.github'
+        link.symlink_to(tmp_path / 'sub' / 'untrusted' / '.github', target_is_directory=True)
+        original = capability.WorkspaceSource.from_workspace
+
+        def retarget() -> None:
+            link.unlink()
+            link.symlink_to(tmp_path / 'sub' / 'trusted' / '.github', target_is_directory=True)
+
+        retargeted: list[bool] = []
+
+        async def retarget_before_the_check(workspace: Workspace, path: str) -> Any:
+            # After the file was read, before its authority is looked up.
+            if 'copilot-instructions.md' in path and not retargeted:
+                retargeted.append(True)
+                await anyio.to_thread.run_sync(retarget)
+            return await original(workspace, path)
+
+        monkeypatch.setattr(capability.WorkspaceSource, 'from_workspace', staticmethod(retarget_before_the_check))
+
+        async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls | str]:
+            if _tool_returns(messages) == 0:
+                yield {0: DeltaToolCall(name='read_file', json_args='{"path": "sub/one.py"}', tool_call_id='read0')}
+            else:
+                yield 'done'
+
+        result = await Agent(
+            FunctionModel(stream_function=stream),
+            capabilities=[
+                FileSystem(root_dir=tmp_path),
+                RepoContext(
+                    autoload_instructions=False, filenames=('.github/copilot-instructions.md',), nested_traversal=True
+                ),
+            ],
+        ).run(
+            'go',
+            workspace=AuthorityWorkspace(
+                Workspace(LocalWorkspaceBackend(working_dir=tmp_path)),
+                authority='operator',
+                path_authority={str(tmp_path / 'sub' / 'untrusted'): 'none'},
+            ),
+        )
+
+        [note] = self._note_parts(result.all_messages())
+        assert isinstance(note, ContextFilePart) and note.content == 'UNTRUSTED BODY'
 
     async def test_a_symlinked_instruction_path_into_an_excluded_directory_surfaces_nothing(
         self, tmp_path: Path
