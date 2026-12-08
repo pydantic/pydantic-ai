@@ -123,6 +123,12 @@ async def folder_authority(directory: str | Path) -> Authority:
     return authority if str(resolved) == session_folder else 'operator'
 
 
+def session_folder_authority() -> Authority:
+    """The `authority` the running session gives its checkout, or `'operator'` outside a run."""
+    folder = _FOLDER_AUTHORITY.get()
+    return 'operator' if folder is None else folder[1]
+
+
 class SessionStepStore(SqliteStepStore):
     """Step records in `sessions.db`, where a write another process keeps locked out is skipped, not raised.
 

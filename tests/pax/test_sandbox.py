@@ -949,6 +949,40 @@ async def test_stale_file_notices_check_the_sandbox(checkout: Path, provider: Fa
     assert notices(session.messages) == [[], [], [], [], [], [changed], []]
 
 
+@pytest.mark.moves_cache_prefix(reason=REQUEST_SCOPED_PROMPT_DROPPED)
+async def test_stale_file_notices_in_sandbox_keep_untrusted_folder_authority(
+    checkout: Path, provider: FakeProvider, tmp_path: Path
+) -> None:
+    """An untrusted checkout keeps `'none'` authority inside a sandbox so stale notices stay data."""
+    from pydantic_ai.messages import WorkspaceSource
+    from pydantic_ai_harness.report_stale_files import StaleFilesPart
+    from pydantic_ai_pax.runtime.workspace_trust import WorkspaceTrust
+    from tests.pax.test_coder_plugin import coder_capabilities, reads_then_answers
+
+    loaded = load(checkout)
+    agent = Agent(reads_then_answers(ToolCallPart('read_file', {'path': 'README.md'})), deps_type=type(None))
+    plugins = [*coder_capabilities(report_stale_files=True), *loaded.capabilities]
+    session = Session(agent, deps=None, plugins=plugins, workspace=checkout)
+    session.trust = WorkspaceTrust.saved(SettingsStore(tmp_path / 'settings.db'), checkout)
+    loaded.host.conversation = session
+    await plugin_of(loaded).command(['fake'])
+    await session.prompt('read the readme')
+    readme = anyio.Path(provider.folder(WorkspaceRef(provider='fake', id='sbx-1'))) / 'README.md'
+    await readme.write_text('edited in the sandbox\n')
+    await session.prompt('and now?')
+    parts = [
+        part
+        for message in session.messages
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, StaleFilesPart)
+    ]
+    assert len(parts) == 1
+    assert isinstance(parts[0].source, WorkspaceSource)
+    assert parts[0].source.authority == 'none'
+    assert parts[0].source.path == 'README.md'
+
+
 def sandboxed_shell(
     loaded: LoadedPlugin[None], checkout: Path, tmp_path: Path
 ) -> tuple[SessionRuntime[None, str], io.StringIO]:
