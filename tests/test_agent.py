@@ -7167,6 +7167,46 @@ def test_incomplete_response_cuts_off_each_tool_call_whose_own_block_did_not_fin
         assert recorder.calls == (['get_weather'] if finished == ['first'] else [])
 
 
+class _IncompleteFunctionModel(FunctionModel):
+    """A `FunctionModel` whose streamed responses end before the provider's terminal event."""
+
+    @asynccontextmanager
+    async def request_stream(
+        self,
+        messages: list[ModelMessage],
+        model_settings: ModelSettings | None,
+        model_request_parameters: ModelRequestParameters,
+        run_context: RunContext[Any] | None = None,
+    ) -> AsyncGenerator[StreamedResponse]:
+        async with super().request_stream(messages, model_settings, model_request_parameters, run_context) as response:
+            response.state = 'incomplete'
+            yield response
+
+
+async def test_run_stream_text_output_does_not_run_a_function_tool_call_the_stream_ended_on():
+    """`run_stream()` ends on the text, but still doesn't run a function tool call whose block didn't finish."""
+    ran: list[str] = []
+
+    async def stream(_: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls | str]:
+        yield 'The weather is'
+        yield {1: DeltaToolCall(name='get_weather', json_args='{"city": "Paris"}')}
+
+    agent = Agent(_IncompleteFunctionModel(stream_function=stream))
+
+    @agent.tool_plain
+    def get_weather(city: str) -> str:
+        ran.append(city)
+        return 'sunny'
+
+    async with agent.run_stream('Hello') as result:
+        assert await result.get_output() == 'The weather is'
+    assert ran == []
+    # As in `run()`, the call has a result so the history stays valid, and the model is told to call it again.
+    assert [
+        (part.tool_name, part.outcome) for part in result.all_messages()[-1].parts if isinstance(part, ToolReturnPart)
+    ] == [('get_weather', 'retried')]
+
+
 async def test_streamed_incomplete_output_tool_call_raises_before_validation():
     """In `run_stream()`, an output tool call that the stream ended on isn't validated or returned either."""
 
