@@ -272,6 +272,8 @@ Output validation hooks fire when structured output is parsed against the output
 !!! note
     During streaming, output **validation** hooks fire on every partial validation attempt as well as the final result. Output **processing** hooks fire only when partial validation succeeds, and on the final result. Check `ctx.partial_output` in your hooks to distinguish partial from final results and avoid expensive work on partials.
 
+The output validation hooks get their own copy of the dicts and lists in an output tool call's arguments, so an edit made in place affects only output validation and what comes after it.
+
 ### Output processing hooks
 
 | `hooks.on.` | Constructor kwarg | `AbstractCapability` method |
