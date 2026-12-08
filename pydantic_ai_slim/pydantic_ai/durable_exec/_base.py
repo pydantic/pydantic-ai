@@ -2796,7 +2796,10 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
         if (
             run_provenance is not None
             and isinstance(run_model, Model)
-            and self._still_targets(request_context.model, unwrap_model(cast('Model[Any]', run_model)))
+            and any(
+                self._still_targets(request_context.model, model)
+                for model in (cast('Model[Any]', run_model), unwrap_model(cast('Model[Any]', run_model)))
+            )
         ):
             return run_provenance
         resolved = self._resolved_request_model(request_context.model)
