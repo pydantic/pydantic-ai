@@ -376,7 +376,7 @@ def record_state_after_compaction(
     history: Sequence[ModelMessage],
     shown: Sequence[ModelMessage],
     sent: Sequence[ModelMessage],
-    committed: Sequence[ModelMessage],
+    committed: list[ModelMessage],
 ) -> None:
     """Restate the live keys a `compact_history` hook removed, on the compacted request and the history it commits.
 
@@ -395,6 +395,9 @@ def record_state_after_compaction(
     record_state(sent, shown, [sent_tail], (), ())
     committed_tail = committed[-1] if committed else None
     if isinstance(committed_tail, ModelRequest) and committed_tail is not sent_tail:
+        if any(message is committed_tail for message in sent):
+            # What's sent holds it too, before a request the hooks added, so restating from `history` goes on a copy.
+            committed[-1] = committed_tail = replace(committed_tail)
         record_state(committed, history, [committed_tail], (), ())
 
 
@@ -434,14 +437,14 @@ def _needs_statement(
     """Whether `part` has to be recorded, given the statement `previous` the model last received for its key.
 
     A withdrawal is when the model has something to forget, or history still has the key live, so it doesn't come back.
-    A key that switches to `on_change='rewrite'` is stated again even when its value didn't change, so the statements
-    before it stop being sent.
+    A key that switches to `on_change='rewrite'` is stated again even when its value, or its withdrawal, didn't change,
+    so the statements before it stop being sent.
     """
-    if part.withdrawn:
-        return live or (previous is not None and previous.text is not None)
     switched_to_rewrite = (
         part.on_change == 'rewrite' and previous_part is not None and previous_part.on_change != 'rewrite'
     )
+    if part.withdrawn:
+        return live or switched_to_rewrite or (previous is not None and previous.text is not None)
     if not switched_to_rewrite and not _state.differs(previous, part.text, effective_authority(part)):
         return False
     if effective_authority(part) == 'operator':
@@ -468,16 +471,20 @@ def _fresh(part: StatePart, *, content: str | StructuredContent | None) -> State
 def _take_enqueued(targets: Sequence[ModelRequest], *, keep: Collection[str] = ()) -> list[StatePart]:
     """Take the `StatePart`s out of `targets`, which they were enqueued onto, to be recorded again as they're judged.
 
-    Those whose `record_id` is in `keep` were recorded already, and stay. Per key, the last part of the first target
-    holding one is taken: the first target is the request being sent, which may be a hook's redacted copy of the next.
+    Those whose `record_id` is in `keep` were recorded already, and stay. Per key, the last part the first target holds
+    is taken, and the other targets' parts of that key with it: the first target is the request being sent, which may be
+    a hook's redacted copy of the next. A key only another target holds is one a hook left out of the request, so its
+    parts stay there, kept in history and not sent.
     """
     taken: dict[StateKey, StatePart] = {}
-    for target in reversed(targets):
+    for index, target in enumerate(targets):
         kept: list[ModelRequestPart] = []
         for part in target.parts:
-            if isinstance(part, StatePart) and part.record_id not in keep:
+            if not isinstance(part, StatePart) or part.record_id in keep:
+                kept.append(part)
+            elif index == 0:
                 taken[state_key(part)] = part
-            else:
+            elif state_key(part) not in taken:
                 kept.append(part)
         target.parts = kept
     return list(taken.values())
@@ -611,7 +618,7 @@ def _latest(parts: Iterable[StatePart]) -> tuple[dict[StateKey, StatePart], set[
     for part in parts:
         key = state_key(part)
         if part.on_change == 'rewrite':
-            ended.update(earlier.get(key, ()))
+            ended.update(earlier.pop(key, ()))
         earlier.setdefault(key, []).append(id(part))
         last[key] = part
     return last, ended

@@ -115,9 +115,10 @@ class ContextState(AbstractCapability[AgentDepsT]):
         """What `get_state` returns, with an async `value` awaited."""
         return self._stated(await _utils.await_maybe(self.value(ctx)))
 
-    def _stated(self, value: Any) -> Mapping[str, Any] | None:
+    def _stated(self, value: Any) -> Mapping[str, Any]:
         if value is None or (isinstance(value, str | Mapping | Sequence) and not value):
-            return None
+            # Stated with no value, rather than left out, so the withdrawal follows this capability's `on_change`.
+            return {self.key: None}
         return {self.key: value if self.render is None else self.render(value)}
 
     @property

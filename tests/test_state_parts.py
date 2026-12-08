@@ -1366,6 +1366,95 @@ async def test_a_redaction_holds_through_a_hook_compaction():
     assert [part.text for part in records(result.all_messages())] == ['the secret is 1']
 
 
+@pytest.mark.parametrize('how', ['redact', 'remove'])
+async def test_a_hook_that_redacts_an_enqueued_statement_in_the_request_has_the_last_word(
+    how: Literal['redact', 'remove'],
+):
+    """A `StatePart` a tool enqueued is drained into the request before the other hooks, so they can redact it."""
+    received = Received()
+    script = [ModelResponse(parts=[ToolCallPart('learn', {})])]
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        received.messages.append(messages)
+        return script.pop(0) if script else ModelResponse(parts=[TextPart('Done.')])
+
+    agent = Agent(FunctionModel(model_fn, profile=INLINE), capabilities=[_RedactInRequest(how)])
+
+    @agent.tool
+    def learn(ctx: RunContext[Any]) -> str:
+        ctx.enqueue(StatePart(key='doc', content='the secret is 1', source=UserSource()))
+        return 'ok'
+
+    result = await agent.run('Go')
+
+    assert len(received.messages) == 2
+    for messages in received.messages:
+        assert b'secret' not in ModelMessagesTypeAdapter.dump_json(messages)
+    sent = [text for text in received.texts(1) if text.startswith('<state')]
+    assert sent == (['<state key="doc">[redacted]</state>'] if how == 'redact' else [])
+    # The statement the request sends is the one recorded, so a redaction is kept; one left out of the request only
+    # stays in history as it was, for the hook to leave out again.
+    assert [part.text for part in records(result.all_messages())] == (
+        ['[redacted]'] if how == 'redact' else ['the secret is 1']
+    )
+
+
+@pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
+async def test_a_redaction_of_an_earlier_statement_holds_through_a_compaction_with_a_request_only_reminder():
+    from pydantic_ai.capabilities import CompactionRequest, CompactionResult
+
+    @dataclass
+    class RedactEarlierAndRemind(AbstractCapability[Any]):
+        """Redacts the statements before the request being sent, and ends the request with a reminder it alone holds."""
+
+        async def before_model_request(
+            self, ctx: RunContext[Any], request_context: ModelRequestContext
+        ) -> ModelRequestContext:
+            *earlier, tail = request_context.messages
+            reminder = ModelRequest(parts=[UserPromptPart('Reminder.')])
+            request_context.messages = [*_redacted(earlier, 'redact'), tail, reminder]
+            ctx.request_compaction()
+            return request_context
+
+        async def compact_history(self, ctx: RunContext[Any], request: CompactionRequest) -> CompactionResult:
+            part = CompactionPart(content='Summary.')
+            return CompactionResult(
+                messages=[ModelRequest(parts=[part]), *request.messages[-3:]], part=part, handler='summary'
+            )
+
+    received = Received()
+    agent = state_agent(received, RedactEarlierAndRemind(), key='doc')
+    history: list[ModelMessage] = [
+        ModelRequest(
+            parts=[UserPromptPart('One'), StatePart(key='doc', content='the secret is 0', source=UserSource())]
+        ),
+        ModelResponse(parts=[TextPart('Ok.')]),
+        ModelRequest(parts=[UserPromptPart('Two')]),
+        ModelResponse(parts=[TextPart('Ok.')]),
+    ]
+    result = await agent.run('Three', deps=Deps('the secret is 0'), message_history=history)
+
+    # The restatement from the unredacted history goes on the history the compaction commits, not on what's sent.
+    assert b'secret' not in ModelMessagesTypeAdapter.dump_json(received.messages[0])
+    assert [part.text for part in records(result.all_messages())] == ['the secret is 0']
+
+
+@pytest.mark.parametrize('withdrawn_before', [False, True])
+async def test_a_key_withdrawn_as_it_switches_to_rewrite_takes_its_earlier_values_off_the_request(
+    withdrawn_before: bool,
+):
+    first = await state_agent(Received(), key='doc').run('One', deps=Deps('the secret is 1'))
+    history = first.all_messages()
+    if withdrawn_before:
+        second = await state_agent(Received(), key='doc').run('Two', deps=Deps(None), message_history=history)
+        history = second.all_messages()
+    received = Received()
+    await state_agent(received, key='doc', on_change='rewrite').run('Three', deps=Deps(None), message_history=history)
+
+    assert b'secret' not in ModelMessagesTypeAdapter.dump_json(received.messages[0])
+    assert not any(text.startswith('<state') for text in received.texts(0))
+
+
 async def test_a_change_to_very_long_text_is_stated_in_full_rather_than_diffed():
     received = Received()
     agent = state_agent(received, authority='none')
