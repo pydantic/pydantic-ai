@@ -591,6 +591,11 @@ class SessionPlugins(Generic[DepsT]):
         def here() -> PluginHost[None]:
             return self._process.here(self)._base
 
+        @asynccontextmanager
+        async def full_screen_here() -> AsyncGenerator[None]:
+            async with here().full_screen():
+                yield
+
         async def ask_here(
             request: AskUserRequest, /, *, approval: bool, preamble: RenderableType | None
         ) -> AskUserResponse | None:
@@ -601,7 +606,7 @@ class SessionPlugins(Generic[DepsT]):
             name=entry.name,
             console=self._console,
             settings=declaration.settings,
-            full_screen=self._full_screen,
+            full_screen=full_screen_here if process else self._full_screen,
             conversation=self._conversation,
             settings_database=self._process.store.path,
             session_id=(lambda: here().session_id) if process else self._session_id,

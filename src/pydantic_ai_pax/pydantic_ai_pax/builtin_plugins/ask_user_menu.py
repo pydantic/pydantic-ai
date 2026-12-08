@@ -35,6 +35,7 @@ from pydantic_ai_pax.runtime.plan_mode import (
 from pydantic_ai_pax.ui.menus.menu_worker import run_worker
 from pydantic_ai_pax.ui.menus.question_menu import QuestionMenu
 from pydantic_ai_pax.ui.prompt.question_input import QuestionKey, question_input
+from pydantic_ai_pax.ui.prompt.terminal import NOWHERE
 from pydantic_ai_pax.ui.rendering import theme
 from pydantic_ai_pax.ui.rendering.rendering import prompt_line
 from pydantic_ai_pax.ui.rendering.tool_output import terminal_text, tool_header
@@ -47,28 +48,28 @@ class TerminalAnswerer:
         self,
         *,
         full_screen: FullScreen,
-        console: Console | None = None,
+        console: Console | Callable[[], Console] | None = None,
         runner: Callable[[QuestionMenu], tuple[str, ...] | str | None] | None = None,
         composer: ComposerAnswerer | None = None,
     ) -> None:
         """Use the shell handoff for exclusive input ownership, not an alternate screen.
 
         With `composer`, usually `host.ask_in_composer`, a request goes to the session's composer instead, and to
-        the picker only when no composer serves the session.
+        the picker only when no composer serves the session. Pass a callable `console` when one answerer serves
+        several sessions, so the picker always prints to the requesting session's console.
         """
         self._full_screen = full_screen
-        self._console = console if console is not None else Console()
+        self._console: Console | Callable[[], Console] = console if console is not None else Console()
         self._runner = runner
         self._composer = composer
         self._terminal = anyio.Lock(fast_acquire=True)
 
+    def _resolve_console(self) -> Console:
+        return self._console() if callable(self._console) else self._console
+
     async def __call__(self, request: AskUserRequest, /) -> AskUserResponse:
         """Answer every question or decline the entire request."""
-        if self._runner is None and self._composer is not None:
-            response = await self._composer(request, approval=False, preamble=None)
-            if response is not None:
-                return response
-        return await self._ask(request)
+        return await self._answer(request, approval=False)
 
     async def ask_approval(self, request: PermissionRequest) -> AskUserResponse:
         """Ask `approval_question` about a held call, first printing what it runs in full.
@@ -83,37 +84,48 @@ class TerminalAnswerer:
         )
         if held is not None:
             held.append(terminal_text(request.subject, keep='\t\n'))
-        if self._runner is None and self._composer is not None:
-            response = await self._composer(approval_question(request), approval=True, preamble=held)
-            if response is not None:
-                return response
-        return await self._ask(approval_question(request), held=held)
+        return await self._answer(approval_question(request), approval=True, held=held)
 
     async def ask_plan_approval(self, request: PlanApprovalRequest) -> AskUserResponse:
         """Ask `plan_approval_question`, first printing a long plan summary in full."""
         held = None if plan_summary_shown_in_full(request) else Text('Proposed plan:\n')
         if held is not None:
             held.append(terminal_text(request.summary, keep='\t\n'))
-        question = plan_approval_question(request)
-        if self._runner is None and self._composer is not None:
-            response = await self._composer(question, approval=True, preamble=held)
-            if response is not None:
-                return response
-        return await self._ask(question, held=held)
+        return await self._answer(plan_approval_question(request), approval=True, held=held)
 
-    async def _ask(self, request: AskUserRequest, *, held: Text | None = None) -> AskUserResponse:
+    async def _answer(self, request: AskUserRequest, *, approval: bool, held: Text | None = None) -> AskUserResponse:
+        while True:
+            if self._runner is None and self._composer is not None:
+                response = await self._composer(request, approval=approval, preamble=held)
+                if response is not None:
+                    return response
+                if self._resolve_console().file is NOWHERE:
+                    # Without a bound terminal, never open an unseen picker; let a browser racing it answer.
+                    await anyio.sleep_forever()
+            if (response := await self._ask(request, held=held)) is not None:
+                return response
+
+    async def _ask(self, request: AskUserRequest, *, held: Text | None = None) -> AskUserResponse | None:
         async with self._terminal, self._full_screen():
+            console = self._resolve_console()
+            if self._runner is None and self._composer is not None and console.file is NOWHERE:
+                return None
             child_id = DelegationTasks.child_id()
             asker = None if child_id is None else f'Task [{child_id[:8]}]'
             if asker is not None:
-                self._console.print(f'{asker} requests your input', markup=False)
+                console.print(f'{asker} requests your input', markup=False)
             if held is not None:
-                self._console.print(held)
+                console.print(held)
             with question_input() if self._runner is None else nullcontext(None) as key_source:
-                return await self.answer_questions(request=request, key_source=key_source, asker=asker)
+                return await self.answer_questions(request=request, key_source=key_source, asker=asker, console=console)
 
     async def answer_questions(
-        self, *, request: AskUserRequest, key_source: Callable[[], QuestionKey] | None, asker: str | None = None
+        self,
+        *,
+        request: AskUserRequest,
+        key_source: Callable[[], QuestionKey] | None,
+        asker: str | None = None,
+        console: Console,
     ) -> AskUserResponse:
         """Keep one decoder for the batch so pasted text cannot escape to the next question."""
         answers: list[AskUserAnswer] = []
@@ -123,7 +135,7 @@ class TerminalAnswerer:
                 operation = partial(self._runner, menu)
             else:
                 assert key_source is not None
-                operation = partial(menu.run, console=self._console, key_source=key_source)
+                operation = partial(menu.run, console=console, key_source=key_source)
             selected = await run_worker(operation, inline=True)
             if selected is None:
                 return AskUserResponse(cancelled=True)

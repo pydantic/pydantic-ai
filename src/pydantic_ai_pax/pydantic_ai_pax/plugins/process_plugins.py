@@ -196,6 +196,11 @@ class LiveRuntime:
         return self._id
 
     @property
+    def host(self) -> PluginHost[None]:
+        """The session's own host, carrying its console and screen."""
+        return self._host
+
+    @property
     def session_id(self) -> str | None:
         """The session's current saved conversation ID."""
         return self._host.session_id

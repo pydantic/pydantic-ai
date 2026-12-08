@@ -2,7 +2,8 @@
 
 import io
 import signal
-from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Sequence
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import ClassVar, cast
 
@@ -13,17 +14,18 @@ from prompt_toolkit.history import InMemoryHistory
 from prompt_toolkit.input import create_pipe_input
 from prompt_toolkit.output import DummyOutput
 from pydantic import JsonValue
-from rich.console import Console
+from rich.console import Console, RenderableType
 from termflow.tui.menu import MenuResult
 
 from pydantic_ai import Agent
 from pydantic_ai.messages import BinaryContent, ModelMessage, ToolCallPart, UserContent, UserPromptPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
-from pydantic_ai_harness.ask_user import AskUserAnswer, AskUserResponse
+from pydantic_ai_harness.ask_user import AskUserAnswer, AskUserRequest, AskUserResponse
 from pydantic_ai_harness.permissions import PermissionRequest
 from pydantic_ai_harness.step_persistence.conversations import ConversationSummary
 from pydantic_ai_pax import chat
+from pydantic_ai_pax.builtin_plugins.ask_user_menu import TerminalAnswerer
 from pydantic_ai_pax.builtin_plugins.web import WebPlugin
 from pydantic_ai_pax.config import PluginSettings, Settings
 from pydantic_ai_pax.config.input_bindings import QuestionPlacement
@@ -587,6 +589,119 @@ async def test_a_hidden_sessions_picker_waits_to_be_shown(tmp_path: Path) -> Non
         home.live_session.send_input('/exit')
 
     assert await desk.run(body) == 'exit'
+
+
+async def test_resuming_a_browser_session_with_a_held_command_opens_the_picker_on_its_terminal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Resuming a session that holds a command under the default picker suspends the editor and prints to its screen."""
+    ran: list[str] = []
+    desk = Desk(tmp_path, builtin=(RECORDER, WEB), settings=Settings(model=None, question_placement='picker'))
+    desk.agents['b'] = removing_agent(tmp_path, ran)
+    home, terminal = desk.home, desk.terminal
+
+    with create_pipe_input() as qpipe:
+        monkeypatch.setattr('pydantic_ai_pax.ui.prompt.question_input.create_input', lambda: qpipe)
+
+        async def body() -> None:
+            (web,) = [entry.loaded.plugin for entry in home.loader.entries() if entry.loaded and entry.name == 'web']
+            assert isinstance(web, WebPlugin)
+            answerer = web.service.answerer
+            b = await desk.live.new(workspace=desk.folder('b'))
+            other = desk.runtimes[b.id]
+            b.send_input('/permissions auto')
+            await until(desk.live, lambda: other.idle)
+            b.send_input('clean up')
+            await settle(lambda: bool(answerer.questions) or other.idle)
+            assert answerer.questions and ran == []
+            assert terminal.editor is not None and not terminal.editor._suspended  # pyright: ignore[reportPrivateUsage]
+            home.send_input(f'/resume {b.conversation.conversation_id}')
+            await until(desk.live, lambda: terminal.shown is other and home.idle)
+            await settle(lambda: f'run_command {HELD}:\n{COMMAND}' in desk.shown())
+            assert terminal.editor is not None and terminal.editor._suspended  # pyright: ignore[reportPrivateUsage]
+            qpipe.send_text('\r')
+            await until(desk.live, lambda: other.idle)
+            assert ran == [COMMAND]
+            assert not terminal.editor._suspended  # pyright: ignore[reportPrivateUsage]
+            b.send_input('/exit')
+
+        assert await desk.run(body) == 'exit'
+
+
+async def test_a_picker_waiting_on_an_overlay_does_not_open_after_focus_moves(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When focus moves away while a held call waited for the screen, the picker never opens unseen."""
+    desk = Desk(tmp_path, builtin=(RECORDER, WEB), settings=Settings(model=None, question_placement='picker'))
+    home, terminal = desk.home, desk.terminal
+
+    with create_pipe_input() as qpipe:
+        monkeypatch.setattr('pydantic_ai_pax.ui.prompt.question_input.create_input', lambda: qpipe)
+
+        async def body() -> None:
+            (web,) = [entry.loaded.plugin for entry in home.loader.entries() if entry.loaded and entry.name == 'web']
+            assert isinstance(web, WebPlugin)
+            answerer = web.service.answerer
+            b = await desk.live.new(workspace=desk.folder('b'))
+            other = desk.runtimes[b.id]
+            await settle(lambda: home.editor is not None)
+            decisions: list[bool] = []
+            ask_now = anyio.Event()
+
+            async def approve() -> None:
+                await ask_now.wait()
+                with handling(home.live_session):
+                    decisions.append((await answerer.approve(held(COMMAND, 'call-1'))).approved)
+
+            async with anyio.create_task_group() as group:
+                # Start outside `overlay()` so `approve` does not inherit its re-entrancy contextvar, as a turn does.
+                group.start_soon(approve)
+                async with home.screen.overlay():
+                    ask_now.set()
+                    await settle(lambda: bool(answerer.questions))
+                    await anyio.wait_all_tasks_blocked()
+                    await terminal.show(other)
+                await anyio.wait_all_tasks_blocked()
+                assert answerer.questions and decisions == [], 'the approval stays pending in the browser'
+                assert terminal.editor is not None and not terminal.editor._suspended  # pyright: ignore[reportPrivateUsage]
+                assert COMMAND not in desk.shown()
+                qpipe.send_text('\r')
+                await anyio.wait_all_tasks_blocked()
+                assert decisions == [], 'Enter in the shown session never approves the hidden session'
+                (card,) = answerer.questions
+                answerer.reply(card.id, None)
+            assert decisions == [False]
+            b.send_input('/exit')
+
+        assert await desk.run(body) == 'exit'
+
+
+async def test_a_hidden_session_whose_composer_returns_none_never_opens_an_unseen_picker() -> None:
+    """When a hidden session's composer returns `None` immediately, the picker stays parked instead of reading unseen keys."""
+    opened = False
+
+    async def no_composer(
+        request: AskUserRequest, /, *, approval: bool, preamble: RenderableType | None
+    ) -> AskUserResponse | None:
+        return None
+
+    @asynccontextmanager
+    async def screen() -> AsyncGenerator[None]:
+        nonlocal opened
+        opened = True
+        yield
+
+    answerer = TerminalAnswerer(full_screen=screen, console=Console(file=NOWHERE), composer=no_composer)
+    answers: list[AskUserResponse] = []
+
+    async def ask() -> None:
+        answers.append(await answerer(question_request()))
+
+    async with anyio.create_task_group() as group:
+        group.start_soon(ask)
+        await anyio.wait_all_tasks_blocked()
+        assert not opened and answers == []
+        group.cancel_scope.cancel()
 
 
 @pytest.mark.parametrize('answered_in', ['browser', 'terminal'])
