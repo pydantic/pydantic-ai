@@ -186,8 +186,13 @@ async def test_a_key_saved_meanwhile_by_another_session_still_needs_confirmation
 ) -> None:
     """Through the terminal menu, so its widgets are the ones the shared key helper opens."""
 
+    injected = False
+
     def keys_before_the_other_session() -> dict[str, SecretStr]:
-        save_key(name='SLACK_USER_TOKEN', value='xoxp-other-session')  # After the name was found free.
+        nonlocal injected
+        if not injected:
+            injected = True
+            save_key(name='SLACK_USER_TOKEN', value='xoxp-other-session')  # After the name was found free.
         return {}
 
     monkeypatch.setattr('pydantic_ai_pax.plugins.keys.load_keys', keys_before_the_other_session)
@@ -267,7 +272,7 @@ async def test_rows_show_the_token_state_and_validate_options() -> None:
     assert source.rows()[1].note == 'invalid; choose again'
     assert source.current(source.rows()[1]) == '(invalid)'
     assert await app.turn_token() is None
-    assert 'The saved Slack connection is invalid.' in app.output.getvalue()
+    assert 'The saved Slack key choice is invalid.' in app.output.getvalue()
     await app.plugins.close('exit')
 
 
@@ -375,7 +380,7 @@ async def test_the_token_is_resolved_off_the_event_loop(monkeypatch: pytest.Monk
         readers.append(threading.get_ident())
         return load_codex_credentials(account=account)
 
-    monkeypatch.setattr(slack_plugin, 'load_codex_credentials', recording_load)
+    monkeypatch.setattr('pydantic_ai_pax.plugins.keys.load_codex_credentials', recording_load)
     app = await shell()
     await app.turn_token()
     assert len(readers) == 2
@@ -399,7 +404,7 @@ def declarations(store: SettingsStore) -> dict[str, PluginSettings]:
         store=store,
         console=Console(file=io.StringIO()),
         commands=Commands(),
-        session_start=lambda: SessionStart(agent=Agent(TestModel()), settings=store.load()),
+        session_start=lambda: SessionStart(agent=Agent(TestModel())),
         builtin=DEFAULT_PLUGINS,
     )
     return {entry.name: entry.declaration for entry in loader.entries()}

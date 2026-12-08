@@ -64,7 +64,7 @@ async def test_google_cloud_client_in_google_provider_uses_cloud_service_tier_he
         model_request_parameters=ModelRequestParameters(),
     )
 
-    http_options = config.get('http_options')  # pyright: ignore[reportUnknownMemberType]
+    http_options = config.get('http_options')
     assert http_options is not None
     headers = http_options.get('headers')
     assert headers is not None
@@ -89,7 +89,7 @@ async def test_google_cloud_service_tier_is_dropped_on_a_gemini_api_transport(
         model_request_parameters=ModelRequestParameters(),
     )
 
-    http_options = config.get('http_options')  # pyright: ignore[reportUnknownMemberType]
+    http_options = config.get('http_options')
     assert http_options is not None
     headers = http_options.get('headers')
     assert headers is not None
@@ -364,11 +364,11 @@ def test_flash_image_thinking_levels_follow_the_client_transport(case: FlashImag
     ('make_provider', 'profile', 'expected'),
     [
         pytest.param(lambda: GoogleProvider(api_key='mock-api-key'), None, ('LOW', 'XHIGH'), id='gemini_api'),
-        pytest.param(lambda: GoogleCloudProvider(api_key='mock-api-key'), None, ('MINIMAL', 'HIGH'), id='google_cloud'),
+        pytest.param(lambda: GoogleCloudProvider(api_key='mock-api-key'), None, ('LOW', 'XHIGH'), id='google_cloud'),
         pytest.param(
             lambda: GoogleProvider(client=Client(vertexai=True, project='test-project', location='us-central1')),
             None,
-            ('MINIMAL', 'HIGH'),
+            ('LOW', 'XHIGH'),
             id='google_cloud_client_in_google_provider',
         ),
         pytest.param(
@@ -379,16 +379,15 @@ def test_flash_image_thinking_levels_follow_the_client_transport(case: FlashImag
         ),
     ],
 )
-def test_neon_thinking_levels_follow_the_client_transport(
+def test_neon_thinking_levels_on_every_transport(
     make_provider: Callable[[], Provider[Client]],
     profile: GoogleModelProfile | None,
     expected: tuple[GoogleThinkingLevel, GoogleThinkingLevel],
 ) -> None:
-    """`gemini-4-neon` takes `LOW` to `XHIGH` only when requests go to the Gemini API.
+    """`gemini-4-neon` takes `LOW` to `XHIGH` on both the Gemini API and Vertex, which both reject `MINIMAL`.
 
-    The Gemini API rejects `MINIMAL` on this model; Vertex isn't probed, so it keeps the default levels, where
-    `thinking=False` sends `MINIMAL` and `'xhigh'` snaps to `HIGH`. Not a VCR test: the level is decided before
-    the request is built. The body-matched `google-gemini-4-neon-xhigh` cassette in
+    So `thinking=False` sends `LOW` and `'xhigh'` sends `XHIGH` on every transport. Not a VCR test: the level is
+    decided before the request is built. The body-matched `google-gemini-4-neon-xhigh` cassette in
     `tests/test_thinking_wire_contract.py` pins the Gemini API side.
     """
     m = GoogleModel('gemini-4-neon', provider=make_provider(), profile=profile)
@@ -398,8 +397,9 @@ def test_neon_thinking_levels_follow_the_client_transport(
     ]
     assert sent == [{'thinking_level': expected[0]}, {'include_thoughts': True, 'thinking_level': expected[1]}]
     if profile is None:
-        # The transport branch sets the level set, so the flag derived from it must agree.
-        assert m.profile.get('google_supports_minimal_thinking_level') is (expected[0] == 'MINIMAL')
+        # The flag derives from the documented level set in `profiles/google.py`, which has no `MINIMAL` for Neon, so
+        # it is off on every transport.
+        assert m.profile.get('google_supports_minimal_thinking_level') is False
 
 
 @pytest.mark.parametrize(

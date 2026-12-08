@@ -29,11 +29,37 @@ capabilities:
       effort: high
 ```
 
+### Models with a configured provider
+
+The `model` field takes a [model name](models/overview.md) like the `model` argument to [`Agent`][pydantic_ai.Agent]. To configure the provider the model uses, such as an OpenAI-compatible service with its own base URL, `model` can instead be a [`ModelSpec`][pydantic_ai.agent.ModelSpec] with a `name` and a `provider`:
+
+```yaml {title="gateway_agent.yaml" test="skip"}
+model:
+  name: openai-chat:qwen/qwen3-coder
+  provider:
+    OpenAICompatible:
+      name: my-gateway
+      base_url: https://gateway.example.com/v1
+      api_key: {env: MY_GATEWAY_API_KEY}
+instructions: You are a helpful coding assistant.
+```
+
+The prefix of `name` picks the model class, as it does for a model name: `openai-chat` builds an [`OpenAIChatModel`][pydantic_ai.models.openai.OpenAIChatModel]. `provider` builds the provider the model uses, here an [`OpenAICompatibleProvider`][pydantic_ai.providers.openai_compatible.OpenAICompatibleProvider] as described in [Other endpoints](models/compatible-apis.md#other-endpoints). It takes the same forms as a [capability](#capability-spec-syntax), with the arguments given by name, and the provider can be named in two ways:
+
+* The class-style name of a provider class, which is the class name without its `Provider` suffix, like `OpenAICompatible` or `Azure`. It builds that class with its own defaults.
+* A provider name from a model name, like `azure`, `openai-responses`, or `gateway/openai`. It builds the provider that model name would use, with your arguments, so `gateway/openai` builds the [Pydantic AI Gateway](gateway.md) provider for OpenAI. `openai-compatible` also builds an `OpenAICompatibleProvider`.
+
+The arguments are the provider's constructor arguments that YAML and JSON can hold, and are validated against their types: client objects such as `openai_client` and `http_client` can't be set. The [schema](#saving-specs) that `to_file` generates lists the arguments of each provider whose optional dependencies are installed, without importing any provider. The provider name only picks the provider, never the model class, and a model class that can't use the provider raises a [`UserError`][pydantic_ai.exceptions.UserError]: `name: anthropic:...` with an `OpenAICompatible` provider fails, for example.
+
+Secret arguments, like `api_key`, can only reference an environment variable, as `{env: VAR_NAME}`, so a spec never contains a secret, and a value written in the spec raises a `UserError`. The spec chooses the variable, so it can send the value of any environment variable of the process to the provider's endpoint. These are the arguments a provider types as [`SecretStr`][pydantic.SecretStr]. The environment variables are read when the model is built, and a missing one raises a `UserError`. `Agent.from_spec` and `Agent.from_file` build the model when the agent is constructed, even with `defer_model_check=True`. A spec passed to a run method or to [`override`][pydantic_ai.agent.Agent.override] builds it when the run starts or the override is entered. An explicit `model` argument replaces the spec's model without building it, and so does an active `override(model=...)` around a run that passes the spec.
+
+A provider without a secret argument in the spec still uses its usual environment variable: an `OpenAI` provider with a `base_url` sends `OPENAI_API_KEY` to that URL. Like everything else in a spec, the provider is trusted configuration; see [Where specs come from](#where-specs-come-from).
+
 ## Loading specs
 
 [`Agent.from_file`][pydantic_ai.agent.Agent.from_file] loads a spec from a YAML or JSON file and constructs an agent:
 
-```python {title="from_file_example.py" test="skip"}
+```python {title="from_file_example.py" test="skip - loads agent.yaml from disk"}
 from pydantic_ai import Agent
 
 agent = Agent.from_file('agent.yaml')
@@ -80,7 +106,7 @@ For more control over spec loading, use [`AgentSpec.from_file`][pydantic_ai.agen
 
 A spec has the same authority as the code that builds the agent. It chooses the model and provider, the instructions, and every capability with its arguments, including the endpoints the agent connects to. For example, an [`MCP`](capabilities/mcp.md) capability connects to the server URL the spec names, `localhost` and private addresses included, with the network access of the machine the agent runs on.
 
-Load specs only from sources you trust. If your application accepts specs from its users, load each one with [`AgentSpec.from_file`][pydantic_ai.agent.AgentSpec.from_file] or `AgentSpec.model_validate`, and check every entry in `spec.capabilities` (its `name`, and its `kwargs` such as an `MCP` `url`) against what that user may use before passing it to `Agent.from_spec`.
+Load specs only from sources you trust. If your application accepts specs from its users, load each one with [`AgentSpec.from_file`][pydantic_ai.agent.AgentSpec.from_file] or `AgentSpec.model_validate`, and check every entry in `spec.capabilities` (its `name`, and its `kwargs` such as an `MCP` `url`), and the `provider` of a [model spec](#models-with-a-configured-provider) (such as its `base_url`, and the environment variables its `{env: ...}` arguments name), against what that user may use before passing it to `Agent.from_spec`.
 
 ## Template strings
 
@@ -128,7 +154,67 @@ These built-in capabilities can be declared in specs: [`Thinking`][pydantic_ai.c
 
 ## Custom capabilities in specs
 
+A spec names a capability by its bare class name, such as `- Planning: {}`, and never by an import path, so the code that loads the spec decides which class each name means. Beyond the built-ins above, pass the classes themselves in `custom_capability_types`, or describe where to find them with a [`CapabilityNamespace`][pydantic_ai.agent.CapabilityNamespace] in `capability_namespace`:
+
+```python {title="capability_namespace.py"}
+from pydantic_ai import Agent, CapabilityNamespace
+
+namespace = CapabilityNamespace(names={'Planning': 'pydantic_ai_harness.planning:Planning'})
+
+agent = Agent.from_spec(
+    {'model': '{{ openai:medium }}', 'capabilities': ['Planning']},
+    capability_namespace=namespace,
+)
+```
+
+A namespace has four tiers. A name resolves in the first one that has it, in this order, before the built-ins:
+
+| Field | Holds | Imported |
+|---|---|---|
+| `types` | Capability classes, as in `custom_capability_types` | Already, by you |
+| `names` | Names mapped to `module:attribute` targets | When a spec uses the name |
+| `entry_points` | An [entry point](https://packaging.python.org/en/latest/specifications/entry-points/) group whose entries map names to targets, so any installed package can add to it. Packages that publish capabilities use `pydantic_ai.capabilities` | When a spec uses the name |
+| `modules` | Modules whose capability classes are all made available | When the spec is loaded |
+
+A higher tier overrides a lower one, including a built-in of the same name, while two different classes for one name within one tier raise an error. Installed packages fill the entry point tier, not you, so it can only add capability names: an entry point named like a built-in is ignored with a warning naming its package, and to use it anyway you list it under `names` or `types`. A clash within that tier, or an entry point that fails to load (say, one whose package needs an extra you didn't install), raises only when a spec uses that name and is left out of the generated JSON schema. A `names` or `types` entry for the name settles it. A `names` or entry point target must be a capability whose own name matches the name it is listed under. Pass the same namespace to [`AgentSpec.to_file`][pydantic_ai.agent.AgentSpec.to_file] or [`model_json_schema_with_capabilities`][pydantic_ai.agent.AgentSpec.model_json_schema_with_capabilities] to include its capabilities in the generated JSON schema; that imports every class the namespace names.
+
+A namespace decides which classes a spec can name, not which arguments it can give them. [Where specs come from](#where-specs-come-from) still applies to every capability it makes available.
+
 See [Publishing capabilities](capabilities/custom.md#publishing-capabilities) for how to make custom capabilities work with agent specs.
+
+## Custom providers in specs
+
+A custom [provider](models/overview.md#models-and-providers) class can be used in a [model spec](#models-with-a-configured-provider) by passing it to `custom_provider_types` on [`Agent.from_spec`][pydantic_ai.agent.Agent.from_spec] or [`Agent.from_file`][pydantic_ai.agent.Agent.from_file], and to [`AgentSpec.to_file`][pydantic_ai.agent.AgentSpec.to_file] to include it in the schema. Its name in a spec comes from [`get_serialization_name`][pydantic_ai.providers.Provider.get_serialization_name], the class name without its `Provider` suffix by default. Its spec arguments are those of `__init__`, or of [`from_spec`][pydantic_ai.providers.Provider.from_spec] if you override it to choose what a spec can set:
+
+```python {title="custom_provider_spec.py"}
+from typing import Self
+
+from pydantic import SecretStr
+
+from pydantic_ai import Agent
+from pydantic_ai.providers.openai import OpenAIProvider
+
+
+class OpenAIProxyProvider(OpenAIProvider):
+    """A provider for a company proxy to OpenAI, with an endpoint per region."""
+
+    @classmethod
+    def from_spec(cls, *, region: str, api_key: SecretStr) -> Self:
+        return cls(base_url=f'https://openai-proxy.{region}.example.com/v1', api_key=api_key)
+
+
+agent = Agent.from_spec(
+    {
+        'model': {
+            'name': '{{ openai:medium }}',
+            'provider': {'OpenAIProxy': {'region': 'eu', 'api_key': {'env': 'OPENAI_PROXY_API_KEY'}}},
+        }
+    },
+    custom_provider_types=[OpenAIProxyProvider],
+)
+```
+
+Custom providers need class-style names, so a spec's provider names always mean the same built-in providers.
 
 ## `AgentSpec` reference
 
@@ -136,7 +222,7 @@ The [`AgentSpec`][pydantic_ai.agent.AgentSpec] model represents the full spec st
 
 | Field | Type | Description |
 |---|---|---|
-| `model` | `str \| None` | [Model](models/overview.md) name |
+| `model` | `str \| ModelSpec \| None` | [Model](models/overview.md) name, or a [model with a configured provider](#models-with-a-configured-provider) |
 | `name` | `str \| None` | Agent name |
 | `description` | `str \| None` | Agent description (supports [templates](#template-strings)) |
 | `instructions` | `str \| list[str] \| None` | [Instructions](agent.md#instructions) (supports [templates](#template-strings)) |

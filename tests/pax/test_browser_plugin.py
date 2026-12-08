@@ -80,7 +80,7 @@ def loader(tmp_path: Path, output: io.StringIO, *, builtin: PluginSettings = BUI
         store=store,
         console=Console(file=output, width=400),
         commands=Commands(),
-        session_start=lambda: SessionStart(agent=Agent(TestModel()), settings=store.load()),
+        session_start=lambda: SessionStart(agent=Agent(TestModel())),
         builtin=(builtin,),
     )
 

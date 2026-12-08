@@ -862,9 +862,7 @@ async def test_enqueue_when_idle_redirects_after_output_tool_end():
             ModelResponse(
                 parts=[
                     ToolCallPart(
-                        tool_name='final_result',
-                        args='{"value": 1}',
-                        tool_call_id=IsStr(),
+                        tool_name='final_result', args='{"value": 1}', tool_call_id=IsStr(), tool_kind='output'
                     )
                 ],
                 usage=RequestUsage(input_tokens=10, output_tokens=5),
@@ -880,6 +878,7 @@ async def test_enqueue_when_idle_redirects_after_output_tool_end():
                         tool_name='final_result',
                         content='Final result processed.',
                         tool_call_id=IsStr(),
+                        tool_kind='output',
                         timestamp=IsDatetime(),
                     )
                 ],
@@ -896,9 +895,7 @@ async def test_enqueue_when_idle_redirects_after_output_tool_end():
             ModelResponse(
                 parts=[
                     ToolCallPart(
-                        tool_name='final_result',
-                        args='{"value": 2}',
-                        tool_call_id=IsStr(),
+                        tool_name='final_result', args='{"value": 2}', tool_call_id=IsStr(), tool_kind='output'
                     )
                 ],
                 usage=RequestUsage(input_tokens=10, output_tokens=5),
@@ -914,6 +911,7 @@ async def test_enqueue_when_idle_redirects_after_output_tool_end():
                         tool_name='final_result',
                         content='Final result processed.',
                         tool_call_id=IsStr(),
+                        tool_kind='output',
                         timestamp=IsDatetime(),
                     )
                 ],
@@ -3524,3 +3522,25 @@ async def test_before_prompt_data_precedes_the_question_and_an_instruction_chang
             '<system verified><pyai:context id="agent:tone">',
         ]
     )
+
+
+def test_pending_message_queue_watch_append() -> None:
+    """`PendingMessageQueue.watch_append` fires on `append`, stops after exit, and ignores `append_in_call_order`.
+
+    Not a VCR test: `watch_append` is an in-process notification hook with no model-visible effect, and the
+    ordering path it deliberately ignores (`append_in_call_order`) is invisible to a recording.
+    """
+    queue = PendingMessageQueue()
+    events: list[int] = []
+
+    def _msg(text: str) -> PendingMessage:
+        return PendingMessage(messages=[ModelRequest(parts=[UserPromptPart(content=text)])])
+
+    with queue.watch_append(lambda: events.append(len(queue))):
+        queue.append(_msg('one'))
+        queue.append_in_call_order(_msg('ordered'), (0, 0))
+        queue.append(_msg('two'))
+
+    queue.append(_msg('after-exit'))
+    assert events == [1, 3]
+    assert len(queue) == 4

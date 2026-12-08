@@ -29,6 +29,7 @@ from pydantic_ai_harness._shell_command import shell_command, shell_command_arg
 from pydantic_ai_harness.file_system._tool_kinds import EDIT_FILE_KIND, WRITE_FILE_KIND
 from pydantic_ai_harness.require_verification._events import CompletionUnverifiedEvent
 from pydantic_ai_harness.tool_output_limits import ToolOutputLimits
+from pydantic_ai_harness.wrap_up_at_limits import WrapUpPart
 from pydantic_graph import End
 
 DEFAULT_REQUIRE_VERIFICATION_INSTRUCTIONS = (
@@ -42,7 +43,9 @@ DEFAULT_REQUIRE_VERIFICATION_INSTRUCTIONS = (
 DEFAULT_VERIFICATION_COMMANDS: tuple[str, ...] = (
     # `ruff format`, `black` and `isort` count only with `--check` or `--diff` later in the step. `_verifies` matches
     # only steps without `;`, `&`, `|` or a newline, so the first place one of them appears decides, and the atomic
-    # group commits to it.
+    # group commits to it, so the lookahead runs once per match attempt. Folded into one alternative with the other
+    # tools, the lookahead would re-read the rest of the step for each way `(?:\S*/)?` and `(?:\s+-\S+)*` can split
+    # it at a `/` or a flag, which takes quadratic time on a long step such as `black/black/.../black x`.
     r'\A(?<!\S)(?:'
     r'(?:(?:uv|poetry|pipenv|hatch|pdm)\s+run(?:\s+-\S+)*\s+)?(?:(?<!\S)(?:\S*/)?python3?\s+-m\s+)?(?<!\S)(?:\S*/)?'
     r'(?:pytest|py\.test|unittest|tox|nox|mypy|pyright|basedpyright|ty\s+check|ruff\s+check)\b'
@@ -287,7 +290,12 @@ class RequireVerification(AbstractCapability[AgentDepsT]):
         ):
             return result
         # A model that answers a redirect without calling a tool has explained a blocker: asking again repeats it.
-        if self._attempts < self.max_attempts and (not self._attempts or self._calls > self._calls_at_redirect):
+        # A response to a `WrapUpAtLimits` request cannot take another turn or call tools.
+        if (
+            self._attempts < self.max_attempts
+            and (not self._attempts or self._calls > self._calls_at_redirect)
+            and not _wrapped_up(ctx.messages)
+        ):
             self._attempts += 1
             self._calls_at_redirect = self._calls
             ctx.tracer.start_span(
@@ -330,6 +338,14 @@ class RequireVerification(AbstractCapability[AgentDepsT]):
         if any(_MASKING.search(step) for step in steps):
             return False
         return any(not _PROBE.search(step) and pattern.match(step) for step in steps for pattern in self._verification)
+
+
+def _wrapped_up(messages: Sequence[ModelMessage]) -> bool:
+    """Whether the request answered by the latest model response carried a `WrapUpPart`."""
+    responses = [index for index, message in enumerate(messages) if isinstance(message, ModelResponse)]
+    start = responses[-2] + 1 if len(responses) >= 2 else 0
+    end = responses[-1] if responses else 0
+    return any(isinstance(part, WrapUpPart) for message in messages[start:end] for part in message.parts)
 
 
 def _passed(result: object) -> bool | None:

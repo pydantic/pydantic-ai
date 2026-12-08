@@ -14,6 +14,8 @@ Two providers wrap those endpoints:
 
 Both [`gateway/google:<model>`](../gateway.md) and [`gateway/google-cloud:<model>`](../gateway.md) use [`GoogleCloudProvider`][pydantic_ai.providers.google_cloud.GoogleCloudProvider] through Pydantic AI Gateway. Gemini API-only features, such as [`FileSearchTool`][pydantic_ai.native_tools.FileSearchTool], require the direct Gemini API through [`GoogleProvider`][pydantic_ai.providers.google.GoogleProvider].
 
+To choose between Google's Gemini models, compare their prices and benchmark scores in the [Pydantic AI Model Registry](https://pydantic.dev/models/list/?family=gemini). See [Choosing a model](overview.md#choosing-a-model) for why not to let your coding agent choose.
+
 ## Install
 
 To use `GoogleModel`, you need to either install `pydantic-ai`, or install `pydantic-ai-slim` with the `google` optional group:
@@ -111,7 +113,7 @@ The full [`google_cloud_service_tier`][pydantic_ai.models.google.GoogleModelSett
 
 **Example**
 
-```python {test="skip"}
+```python {test="ci_only"}
 from pydantic_ai import Agent
 from pydantic_ai.models.google import GoogleModel, GoogleModelSettings
 from pydantic_ai.providers.google_cloud import GoogleCloudProvider
@@ -158,6 +160,20 @@ routes `gemini-2.5-pro` to it, that setting fails there.
 
 `NativeOutput` with function tools, and native tools with function tools, stay unavailable on these model names, as on
 Gemini 2.5. To use the new models' features, change the model name.
+
+## Gemini 4 {#gemini-4}
+
+!!! note "Gemini 4 notes"
+    - **Thinking can't be turned off.** `gemini-4-argon`, `gemini-4-carbon`, `gemini-4-hydrogen` and `gemini-4-neon`
+      accept no thinking level below `low`. [Configure thinking](#configure-thinking) says what `thinking=False` and
+      `thinking='minimal'` send to each.
+    - **Prompt tokens include a fixed overhead.** For the same content, Google counts about 33 more prompt tokens per
+      request and about 4 more per message on Gemini 4 than on Gemini 3 (measured on `gemini-4-neon` and
+      `gemini-4-hydrogen`, 2026-11). These tokens are billed, and
+      [`RunUsage.input_tokens`][pydantic_ai.usage.RunUsage.input_tokens] reports them as Google does.
+    - **Implicit caching needs a warm-up.** Gemini caches prompts implicitly, with nothing to configure. A long prefix
+      sent again a few seconds after its first request may not be read from the cache yet; later requests that repeat
+      it are.
 
 ## Interactions API
 
@@ -293,8 +309,8 @@ Input file URLs are resolved by Google on both transports. Set `force_download=T
 file URL to download it locally with the library's address and response-size checks instead.
 Google Cloud can reject URLs blocked by the host's `robots.txt`; local downloading also handles that case.
 
-Native tool results accept PDF, MP3 audio and MP4 video for the Gemini 3.8 Flash, Gemini 4 Argon, Gemini 4 Carbon
-and Gemini 4 Hydrogen families, as defined by [`google_interactions_model_profile`][pydantic_ai.profiles.google.google_interactions_model_profile].
+Native tool results accept PDF, MP3 audio and MP4 video for the Gemini 3.8 Flash, Gemini 4 Argon, Gemini 4 Carbon,
+Gemini 4 Hydrogen and Gemini 4 Neon families, as defined by [`google_interactions_model_profile`][pydantic_ai.profiles.google.google_interactions_model_profile].
 This support has expanded since the [initial PDF/audio probes](https://github.com/pydantic/pydantic-ai/issues/6192).
 Other models retain the conservative GenerateContent MIME profile; unsupported result files are
 sent in a framed user turn that identifies their originating tool call.
@@ -305,13 +321,10 @@ this stateless adapter's scope. URI-only output raises an error.
 ### Unsupported Interactions features
 
 Interactions has no token-counting endpoint, batch support, or explicit prompt caching. Implicit caching is
-provider-managed. With `google-genai` earlier than
-[2.34](https://github.com/googleapis/python-genai/releases/tag/v2.34.0), which doesn't continue an Interactions [long
-decode](#long-decode), a request that reaches the model's per-request output cap returns its partial output with finish
-reason `length` and `provider_details['status']` set to `requires_continuation`. From 2.34, the SDK continues it in
-further requests, and the response holds every request's steps and their summed usage. Unlike on `GoogleModel`, a
-failure after the first request raises the SDK's own error, and a non-streamed response doesn't record the first
-request's input size for context-window checks ([#13938](https://github.com/pydantic/pydantic-ai/issues/13938)).
+provider-managed. The SDK continues a [long decode](#long-decode) in further requests: the response holds every
+request's steps and their summed usage, context-window checks read the first request's input, and a later request that
+fails raises the same error the first request would. [`timeout`][pydantic_ai.settings.ModelSettings.timeout] applies to each
+of those requests.
 Sampling settings absent from this API are ignored; its settings class describes them. Finish reasons are derived from
 interaction status, which has less detail than GenerateContent's finish reasons. Raw status and usage remain available
 in `provider_details`.
@@ -407,7 +420,7 @@ Gemini reads JPEG, PNG, GIF, WebP, HEIC, HEIF, AVIF and BMP images. On Google Cl
 
 YouTube video URLs can be passed directly to Google models:
 
-```py {title="youtube_input.py" test="skip" lint="skip"}
+```py {title="youtube_input.py" lint="skip"}
 from pydantic_ai import Agent, VideoUrl
 from pydantic_ai.models.google import GoogleModel
 
@@ -419,11 +432,12 @@ result = agent.run_sync(
     ]
 )
 print(result.output)
+#> It is the music video for "Never Gonna Give You Up" by Rick Astley.
 ```
 
 Files can be uploaded via the [Files API](https://ai.google.dev/gemini-api/docs/files) and passed as URLs:
 
-```py {title="file_upload.py" test="skip"}
+```py {title="file_upload.py" test="skip - uploads a local image to the Gemini Files API"}
 from pydantic_ai import Agent, DocumentUrl
 from pydantic_ai.models.google import GoogleModel
 from pydantic_ai.providers.google import GoogleProvider
@@ -450,7 +464,7 @@ Agentic video processing lets Gemini inspect relevant video segments on demand. 
 
 For [Gemini models that support agentic video processing](https://ai.google.dev/gemini-api/docs/video-understanding#agentic-video-understanding), set `media_processing` on a video input:
 
-```py {title="agentic_video.py" test="skip"}
+```py {title="agentic_video.py"}
 from pydantic_ai import Agent, VideoUrl
 from pydantic_ai.models.google import GoogleModel
 
@@ -465,6 +479,7 @@ result = agent.run_sync(
     ]
 )
 print(result.output)
+#> 0:00 intro, 0:43 first chorus, 1:50 second verse.
 ```
 
 Video source and processing mode are independent. A YouTube [`VideoUrl`][pydantic_ai.messages.VideoUrl] uses Gemini's [direct YouTube input](https://ai.google.dev/gemini-api/docs/generate-content/video-understanding#youtube): Pydantic AI sends the URL without downloading or uploading the video, including when agentic processing is enabled. Google lists YouTube URLs among the [supported agentic video sources](https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/capabilities/video-understanding#agentic-video-processing-support).
@@ -568,19 +583,17 @@ agent = Agent(model, model_settings=model_settings)
 ```
 
 Pydantic AI resolves each model's supported levels from Google's documented thinking table and snaps a
-requested effort to the nearest supported level. `gemini-3.1-flash-image` and `gemini-4-neon` are the exceptions:
-Pydantic AI applies their levels only when the client talks to the Gemini API, and Vertex AI keeps the default
-levels. Google [documents](https://ai.google.dev/gemini-api/docs/image-generation) `minimal, high` for
-`gemini-3.1-flash-image`, but only the Gemini API enforces them, and
-[Vertex's thinking table](https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/thinking) doesn't
-list `gemini-4-neon` yet. For a model id the table doesn't cover, declare its
+requested effort to the nearest supported level. `gemini-3.1-flash-image` is the exception: Pydantic AI applies its
+levels only when the client talks to the Gemini API, and Vertex AI keeps the default levels. Google
+[documents](https://ai.google.dev/gemini-api/docs/image-generation) `minimal, high` for `gemini-3.1-flash-image`, but
+only the Gemini API enforces them. For a model id the table doesn't cover, declare its
 levels with [`GoogleModelProfile.google_thinking_levels`][pydantic_ai.profiles.google.GoogleModelProfile.google_thinking_levels]
 (default: every level but `xhigh`); unsupported efforts resolve to the nearest supported level.
 
-`gemini-4-argon`, `gemini-4-carbon` and `gemini-4-hydrogen`, and `gemini-4-neon` on the Gemini API, support the
-`low`, `medium` and `high` levels, so `thinking=False` and `'minimal'` resolve to `low`. `gemini-4-hydrogen` and, on
-the Gemini API, `gemini-4-neon` also support `xhigh`, their deepest reasoning, which `thinking='xhigh'` and `'max'`
-select; on models without it, they resolve to `high`. On Google Cloud, `gemini-4-neon` keeps the default levels. The
+`gemini-4-argon`, `gemini-4-carbon`, `gemini-4-hydrogen` and `gemini-4-neon` support the `low`, `medium` and `high`
+levels, so `thinking=False` and `'minimal'` resolve to `low`. `gemini-4-hydrogen` and `gemini-4-neon` also support
+`xhigh`, their deepest reasoning, which `thinking='xhigh'` and `'max'` select; on models without it, they resolve to
+`high`. The
 `google-genai` SDK's `ThinkingLevel` enum doesn't list `XHIGH` yet, so the SDK warns
 `XHIGH is not a valid ThinkingLevel` and sends the level anyway.
 
@@ -642,7 +655,7 @@ You can return logprobs from the model in your response by setting `google_logpr
 
 This feature is only supported for non-streaming requests and Google Cloud.
 
-```python {test="skip"}
+```python {test="ci_only"}
 from pydantic_ai import Agent
 from pydantic_ai.models.google import GoogleModel, GoogleModelSettings
 from pydantic_ai.providers.google_cloud import GoogleCloudProvider
@@ -672,7 +685,7 @@ See the [Google Dev Blog](https://developers.googleblog.com/unlock-gemini-reason
 
 You can configure it via `google_model_armor_config` in [`GoogleModelSettings`][pydantic_ai.models.google.GoogleModelSettings]:
 
-```python {test="skip"}
+```python {test="ci_only"}
 from pydantic_ai import Agent
 from pydantic_ai.models.google import GoogleModel, GoogleModelSettings
 from pydantic_ai.providers.google_cloud import GoogleCloudProvider
@@ -720,7 +733,7 @@ agent = Agent(GoogleModel('{{ google:medium.name }}'), model_settings=model_sett
 ??? example "Create a cached content resource"
     Pydantic AI doesn't wrap the cache-management API — create the resource with the underlying [google-genai](https://googleapis.github.io/python-genai/) SDK, then pass its name through `google_cached_content`:
 
-    ```python {test="skip"}
+    ```python {test="skip - creates a cache with the Gemini API"}
     from google.genai.types import Content, CreateCachedContentConfig, Part
 
     from pydantic_ai.providers.google import GoogleProvider
@@ -766,12 +779,13 @@ A job that fails or is cancelled before it writes any results doesn't report whi
 continuation token, and the `google-genai` SDK continues the response from it in another request, until the response
 is done or `max_tokens` is spent:
 
-```python {test="skip"}
+```python
 from pydantic_ai import Agent
 
 agent = Agent('google:gemini-4-argon', model_settings={'max_tokens': 100_000})
 result = agent.run_sync('Write the complete specification.')
 print(result.output)
+#> The complete specification follows, section by section.
 ```
 
 The SDK merges the requests into one [`ModelResponse`][pydantic_ai.messages.ModelResponse], so to Pydantic AI a long
@@ -789,8 +803,8 @@ decode is one model request:
   already billed. A streamed run keeps what it streamed as a response with
   [`state='interrupted'`][pydantic_ai.messages.ModelResponse.state] that carries the finished requests' usage, which
   [`capture_run_messages()`][pydantic_ai.capture_run_messages] returns.
-- With `google-genai` 2.31.0 and later, a streamed run sends a later request that fails before it streams any output
-  3 more times from the same continuation token, with no wait. If they all fail, the model request fails as above.
+- A streamed run sends a later request that fails before it streams any output 3 more times from the same
+  continuation token, with no wait. If they all fail, the model request fails as above.
   This applies to errors the HTTP client raises: a connection that can't be opened or that drops, a timeout, or the
   `HTTPStatusError` of a [retrying transport](../retries.md#transport-retries) that gave up. It doesn't apply to an
   error status the SDK reads itself. `retry_options` and
@@ -832,7 +846,7 @@ its metadata under `reason`. Resolve it with a
 [`DeferredToolRequests`][pydantic_ai.tools.DeferredToolRequests] to the agent's `output_type` to end the run and resume
 it later. Without either, the run fails at the first flagged call.
 
-```python {test="skip" lint="skip" gateway_toggle="skip"}
+```python {test="skip - fragment: my_desktop_sandbox is your own sandbox" lint="skip" gateway_toggle="skip"}
 from pydantic_ai import Agent, DeferredToolRequests, DeferredToolResults, RunContext
 from pydantic_ai.capabilities import HandleDeferredToolCalls
 from pydantic_ai_harness import ComputerUse

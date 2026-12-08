@@ -23,7 +23,7 @@ from pydantic_ai_pax.ui.rendering import theme
 DESCRIPTION = 'A real Chromium browser for JavaScript-heavy pages and multi-step flows: navigate, click, type, read.'
 """The catalog line the model reads before it loads the tools."""
 
-CHECK_TIMEOUT = 10
+CHECK_TIMEOUT = 3
 """Seconds the load-time Chromium check may take; past that it is skipped, and the tools report a miss themselves."""
 
 

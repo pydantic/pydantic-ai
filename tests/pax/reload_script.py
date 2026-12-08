@@ -76,7 +76,7 @@ async def main(root: Path, mode: str) -> None:
         'class Example(Plugin):\n'
         '    async def on_session_start(self, event):\n'
         '        assert isinstance(event, SessionStart)\n'
-        '        self.host.console.print(f"plugin start {event.settings.model} {event.settings.thinking}")\n'
+        "        self.host.console.print(f\"plugin start {self.host.setting('model')} {self.host.setting('display.thinking')}\")\n"
         '    async def on_session_end(self, event):\n'
         '        self.host.console.print("plugin end")\n'
         '    async def on_turn_start(self, event):\n'

@@ -44,6 +44,7 @@ from pydantic_ai.capabilities import (
     CompactionResult,
     Hooks,
     ModelFallback,
+    ReinjectSystemPrompt,
     WrapperCapability,
     on_event,
 )
@@ -71,7 +72,7 @@ from pydantic_ai.usage import RequestUsage, RunUsage, UsageLimits
 
 from ._inline_snapshot import snapshot
 from .batch_utils import FAST_BATCH_SETTINGS, SlowBatchTestModel
-from .conftest import IsDatetime, conversation_view
+from .conftest import IsDatetime, IsInstance, IsStr, conversation_view
 from .continuation_utils import ScriptedContinuationModel, scripted_response
 from .function_model_prefix import COMPACTION_REWRITES_HISTORY
 
@@ -229,7 +230,11 @@ async def test_tool_requests_compaction_of_the_next_request():
     assert [type(part).__name__ for message in seen[2] for part in message.parts] == snapshot(
         ['CompactionPart', 'ToolCallPart', 'ToolReturnPart', 'ToolCallPart', 'ToolReturnPart']
     )
-    assert result.all_messages()[0] == ModelRequest(parts=[CompactionPart(content='summarize for primary')])
+    # The response it kept measured the history before the compaction, which the summary's request records.
+    assert result.all_messages()[0] == ModelRequest(
+        parts=[CompactionPart(content='summarize for primary')],
+        metadata={'__pydantic_ai__': {'compaction_kept_responses': 1}},
+    )
     # The compaction is billed, but it isn't a request step.
     assert result.usage.requests == 3
     assert result.usage.input_tokens == COMPACTION_USAGE.input_tokens + responses.input_tokens
@@ -954,6 +959,152 @@ async def test_resumed_request_stays_out_of_new_messages():
     assert isinstance(resumed, ModelRequest) and resumed.parts == history[2].parts
     assert isinstance(response, ModelResponse)
     assert result.new_messages() == [result.all_messages()[-1]]
+
+
+# Keyed by the compacted step alone: the new messages don't depend on reinjection, which only changes the usage,
+# since the usage counts the reinjected system prompt.
+RESUMED_RUN_COMPACTION_NEW_MESSAGES: dict[int, list[ModelMessage]] = {
+    2: snapshot(
+        [
+            ModelRequest(
+                parts=[CompactionPart(content='summary')],
+                metadata={'__pydantic_ai__': {'compaction_kept_responses': 1}},
+            ),
+            ModelResponse(
+                parts=[ToolCallPart(tool_name='my_tool', args={}, tool_call_id='call_1')],
+                usage=IsInstance(RequestUsage),
+                model_name='function:model_function:',
+                model_id='function:function:model_function:',
+                timestamp=IsDatetime(),
+                run_id=IsStr(),
+                conversation_id=IsStr(),
+            ),
+            ModelRequest(
+                parts=[
+                    ToolReturnPart(
+                        tool_name='my_tool', content='tool result', tool_call_id='call_1', timestamp=IsDatetime()
+                    )
+                ],
+                timestamp=IsDatetime(),
+                run_id=IsStr(),
+                conversation_id=IsStr(),
+            ),
+            ModelResponse(
+                parts=[ToolCallPart(tool_name='my_tool', args={}, tool_call_id='call_2')],
+                usage=IsInstance(RequestUsage),
+                model_name='function:model_function:',
+                model_id='function:function:model_function:',
+                timestamp=IsDatetime(),
+                run_id=IsStr(),
+                conversation_id=IsStr(),
+            ),
+            ModelRequest(
+                parts=[
+                    ToolReturnPart(
+                        tool_name='my_tool', content='tool result', tool_call_id='call_2', timestamp=IsDatetime()
+                    )
+                ],
+                timestamp=IsDatetime(),
+                run_id=IsStr(),
+                conversation_id=IsStr(),
+            ),
+            ModelResponse(
+                parts=[TextPart(content='done')],
+                usage=IsInstance(RequestUsage),
+                model_name='function:model_function:',
+                model_id='function:function:model_function:',
+                timestamp=IsDatetime(),
+                run_id=IsStr(),
+                conversation_id=IsStr(),
+            ),
+        ]
+    ),
+    3: snapshot(
+        [
+            ModelRequest(
+                parts=[CompactionPart(content='summary')],
+                metadata={'__pydantic_ai__': {'compaction_kept_responses': 1}},
+            ),
+            ModelResponse(
+                parts=[ToolCallPart(tool_name='my_tool', args={}, tool_call_id='call_2')],
+                usage=IsInstance(RequestUsage),
+                model_name='function:model_function:',
+                model_id='function:function:model_function:',
+                timestamp=IsDatetime(),
+                run_id=IsStr(),
+                conversation_id=IsStr(),
+            ),
+            ModelRequest(
+                parts=[
+                    ToolReturnPart(
+                        tool_name='my_tool', content='tool result', tool_call_id='call_2', timestamp=IsDatetime()
+                    )
+                ],
+                timestamp=IsDatetime(),
+                run_id=IsStr(),
+                conversation_id=IsStr(),
+            ),
+            ModelResponse(
+                parts=[TextPart(content='done')],
+                usage=IsInstance(RequestUsage),
+                model_name='function:model_function:',
+                model_id='function:function:model_function:',
+                timestamp=IsDatetime(),
+                run_id=IsStr(),
+                conversation_id=IsStr(),
+            ),
+        ]
+    ),
+}
+
+
+@pytest.mark.parametrize('compacted_step', [2, 3])
+@pytest.mark.parametrize('reinject', [False, True])
+async def test_resumed_request_kept_by_compaction_stays_out_of_new_messages(reinject: bool, compacted_step: int):
+    """A compaction can keep the request a run resumed from history and summarize what came after it.
+
+    On step 2 the summary is inserted after the resumed request; on step 3 it also replaces the first tool call and
+    its result. System-prompt reinjection rebuilds the resumed request on the first step, so the boundary has to
+    follow the rebuilt request through the compaction. Regression test for
+    https://github.com/pydantic/pydantic-ai/issues/15039.
+    """
+    call_count = 0
+
+    def model_function(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        nonlocal call_count
+        call_count += 1
+        if call_count <= 2:
+            return ModelResponse(parts=[ToolCallPart('my_tool', {}, tool_call_id=f'call_{call_count}')])
+        return ModelResponse(parts=[TextPart('done')])
+
+    async def request_compaction(ctx: RunContext[Any], request_context: ModelRequestContext) -> ModelRequestContext:
+        if ctx.run_step == compacted_step:
+            ctx.request_compaction(reason='threshold')
+        return request_context
+
+    def keep_the_resumed_request(request: CompactionRequest) -> CompactionResult:
+        part = CompactionPart(content='summary')
+        messages = [request.messages[0], ModelRequest(parts=[part]), *request.messages[-2:]]
+        return CompactionResult(messages=messages, part=part, handler='h')
+
+    capabilities: list[AbstractCapability[Any]] = [
+        Hooks(before_model_request=request_compaction),
+        Returns(keep_the_resumed_request),
+    ]
+    if reinject:
+        capabilities.insert(0, ReinjectSystemPrompt())
+    agent = Agent(FunctionModel(model_function), system_prompt='Server prompt', capabilities=capabilities)
+
+    @agent.tool_plain
+    def my_tool() -> str:
+        return 'tool result'
+
+    result = await agent.run(message_history=[ModelRequest(parts=[UserPromptPart('Original prompt')])])
+    [record] = result.compactions
+    assert (record.messages_before, record.messages_after) == {2: (3, 4), 3: (5, 4)}[compacted_step]
+    # Everything after the resumed request is new, the summary included.
+    assert result.new_messages() == RESUMED_RUN_COMPACTION_NEW_MESSAGES[compacted_step]
+    assert result.all_messages()[0].parts[-1] == UserPromptPart('Original prompt', timestamp=IsDatetime())
 
 
 async def test_request_compaction_needs_a_run():

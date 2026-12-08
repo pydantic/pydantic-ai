@@ -836,6 +836,50 @@ async def test_submission_before_a_model_request_ends_the_run_without_sending_it
     assert (tool_return.tool_name, tool_return.content) == ('look_up', 'found')
 
 
+@pytest.mark.parametrize('mode', ['run', 'event_stream_handler', 'run_stream'])
+async def test_submission_in_before_model_request_ends_the_run_before_prepare_model_request(mode: str):
+    """The request the submission leaves unsent isn't prepared: `prepare_model_request` runs for the first step only."""
+    prepared_steps: list[int] = []
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[ToolCallPart('look_up', {}, tool_call_id='call-1')])
+
+    async def stream_model(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls]:
+        yield {0: DeltaToolCall(name='look_up', json_args='{}', tool_call_id='call-1')}
+
+    class RecordPreparedSteps(AbstractCapability[None]):
+        async def prepare_model_request(
+            self, ctx: RunContext[None], request_context: ModelRequestContext
+        ) -> ModelRequestContext:
+            prepared_steps.append(ctx.run_step)
+            return request_context
+
+    agent = Agent(
+        FunctionModel(model, stream_function=stream_model),
+        output_type=Invoice,
+        capabilities=[SubmitBeforeModelRequest(2), RecordPreparedSteps()],
+        deps_type=type(None),
+    )
+
+    @agent.tool_plain
+    def look_up() -> str:
+        return 'found'
+
+    async def handle_events(ctx: RunContext[None], events: AsyncIterable[AgentStreamEvent]) -> None:
+        async for _ in events:
+            pass
+
+    if mode == 'run_stream':
+        async with agent.run_stream('go') as stream:
+            output = await stream.get_output()
+    else:
+        result = await agent.run('go', event_stream_handler=handle_events if mode == 'event_stream_handler' else None)
+        output = result.output
+
+    assert output == Invoice(order_id='from_hook', total=1)
+    assert prepared_steps == [1]
+
+
 async def test_submission_before_the_first_request_ends_the_run_without_one():
     def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         raise AssertionError('no request should be sent')  # pragma: no cover
