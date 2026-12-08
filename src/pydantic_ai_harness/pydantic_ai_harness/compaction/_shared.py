@@ -262,7 +262,7 @@ def resolve_token_trigger(
 BackgroundOutcome: TypeAlias = Literal['used', 'stale', 'failed']
 """What became of a background compaction when the chain was due: recorded on the `compact_messages` span."""
 
-_SPAN_NAME = 'compact_messages'
+SPAN_NAME = _SPAN_NAME = 'compact_messages'
 """Static, low-cardinality span name emitted whenever a strategy compacts. The strategy name
 goes in the `compaction.strategy` attribute rather than the span name to keep cardinality low."""
 

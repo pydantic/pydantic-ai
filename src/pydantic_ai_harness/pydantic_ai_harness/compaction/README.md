@@ -523,7 +523,8 @@ forces a tool call, which Anthropic counts as a cache miss on the history; nativ
 output are dropped. A reply with no `<summary>` raises on a `'manual'` compaction and otherwise
 leaves the request to the next `compact_history` handler (`NativeCompaction` if registered;
 otherwise the history is left as it was), recorded on a `compact_messages` span with
-`compaction.skipped='no_record'`; a `'context_overflow'` is always left to it.
+`compaction.skipped='no_record'`; a `'context_overflow'` is always left to it. A compaction emits a
+`compact_messages` span with the record request's input, cache-read and output tokens.
 
 ## `RelevanceCompaction`: keep what the task still needs
 

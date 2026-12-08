@@ -320,6 +320,34 @@ Excerpts quoted when the conversation was compacted. Their sources are as the su
         assert result.usage.cost
 
     @pytest.mark.skipif(not logfire_installed(), reason='logfire not installed')
+    async def test_records_a_compaction_on_a_span(self, capfire: CaptureLogfire):
+        agent = Agent(FunctionModel(Recorder()), capabilities=[InContextCompaction()])
+        agent.instrument = InstrumentationSettings()
+
+        await agent.run('next', message_history=history(), compact=True)
+
+        [span] = [span for span in capfire.exporter.exported_spans_as_dict() if span['name'] == 'compact_messages']
+        attributes = span['attributes']
+        assert attributes['compaction.strategy'] == 'in_context'
+        assert (attributes['compaction.cache_read_tokens'], attributes['compaction.output_tokens']) == (850, 60)
+
+    async def test_leaves_out_request_scoped_parts_of_the_answered_request(self):
+        recorder = Recorder(record='<summary>s</summary>')
+        agent = Agent(FunctionModel(recorder), capabilities=[InContextCompaction()])
+        messages: list[ModelMessage] = [
+            ModelRequest(
+                parts=[UserPromptPart('Find a flight.'), SystemPromptPart('Just this once.', scope='request')]
+            ),
+            ModelResponse(parts=[ToolCallPart('search', {'query': 'x'}, tool_call_id='c1')]),
+            ModelRequest(parts=[ToolReturnPart('search', 'FL123', tool_call_id='c1')]),
+        ]
+
+        await agent.run(message_history=messages, compact=True)
+
+        [(sent, _)] = recorder.compactions
+        assert 'Just this once.' not in str(sent)
+
+    @pytest.mark.skipif(not logfire_installed(), reason='logfire not installed')
     async def test_records_a_skipped_record_on_a_span(self, capfire: CaptureLogfire):
         recorder = Recorder(record='no record')
         agent = Agent(FunctionModel(recorder), capabilities=[InContextCompaction(), Summarize()])

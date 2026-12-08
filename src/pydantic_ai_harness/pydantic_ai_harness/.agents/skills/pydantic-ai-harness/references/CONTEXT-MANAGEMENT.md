@@ -207,9 +207,9 @@ handler that asks the conversation's own model, with its settings and tools, for
 summary and verbatim quotes) appended to the cached prefix, so it is cheap while the prompt cache is warm.
 The summary becomes a request-side `CompactionPart`; quotes follow it as unverified data. Pins and the
 standing system prompt are kept. A reply with no `<summary>` raises on a `'manual'` compaction and otherwise
-falls through to the next `compact_history` handler (`compaction.skipped='no_record'`), such as
-`NativeCompaction`; harness summarizers aren't handlers until #16582;
-`'context_overflow'` always falls through.
+falls through to the next `compact_history` handler, such as `NativeCompaction` (harness summarizers aren't
+handlers until #16582); `'context_overflow'` always falls through. Each compaction emits a `compact_messages`
+span with the record's token usage, and each fall-through one with `compaction.skipped='no_record'`.
 
 ### `RelevanceCompaction`
 

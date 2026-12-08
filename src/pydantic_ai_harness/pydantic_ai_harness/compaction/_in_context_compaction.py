@@ -25,7 +25,11 @@ from pydantic_ai.models import Model, ModelRequestParameters
 from pydantic_ai.settings import ModelSettings, ToolOrOutput
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai_harness.compaction._pinning import reinject_pinned
-from pydantic_ai_harness.compaction._shared import keep_standing_system_prompt, record_failed_compaction
+from pydantic_ai_harness.compaction._shared import (
+    SPAN_NAME,
+    keep_standing_system_prompt,
+    record_failed_compaction,
+)
 
 __all__ = ('InContextCompaction',)
 
@@ -262,6 +266,19 @@ class InContextCompaction(AbstractCapability[AgentDepsT]):
         compacted = keep_standing_system_prompt(
             prefix, tail, reinject_pinned(prefix, [ModelRequest(parts=[part]), *tail], insert_at=1)
         )
+        with ctx.tracer.start_as_current_span(SPAN_NAME) as span:
+            span.set_attributes(
+                {
+                    'gen_ai.conversation.compacted': True,
+                    'compaction.strategy': 'in_context',
+                    'compaction.reason': request.reason,
+                    'compaction.messages_before': len(messages),
+                    'compaction.messages_after': len(compacted),
+                    'compaction.input_tokens': response.usage.input_tokens,
+                    'compaction.cache_read_tokens': response.usage.cache_read_tokens,
+                    'compaction.output_tokens': response.usage.output_tokens,
+                }
+            )
         return CompactionResult(
             messages=compacted,
             part=part,
@@ -286,10 +303,12 @@ def _with_instruction(prefix: list[ModelMessage], instruction: str, conversation
     """*prefix* with *instruction* as a user prompt after it, in its last request if it ends with one.
 
     That request is stamped with the run's conversation, as the conversation's own request would be.
+    Its request-scoped parts are left out: they applied to the request that was answered.
     """
     part = UserPromptPart(instruction)
     if isinstance(last := prefix[-1], ModelRequest):
-        return [*prefix[:-1], replace(last, parts=[*last.parts, part], conversation_id=conversation_id)]
+        kept = [p for p in last.parts if getattr(p, 'scope', None) != 'request']
+        return [*prefix[:-1], replace(last, parts=[*kept, part], conversation_id=conversation_id)]
     return [*prefix, ModelRequest(parts=[part], conversation_id=conversation_id)]
 
 
