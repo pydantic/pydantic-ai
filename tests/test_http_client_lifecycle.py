@@ -495,6 +495,20 @@ async def test_names_resolved_through_capability_are_not_reused(provider_clients
     assert [client.is_closed for client in provider_clients] == [True, True]
 
 
+async def test_run_closes_client_of_model_its_capability_resolves(provider_clients: list[httpx2.AsyncClient]):
+    """A `Model` a `resolve_model_id` capability returns for the run's model name is closed when the run ends."""
+
+    def resolve(ctx: ModelResolutionContext[Any], model_id: str) -> Model:
+        return OpenAIChatModel('gpt-5.2', provider=OpenAIProvider())
+
+    agent = Agent(capabilities=[ResolveModelId(resolve)])
+
+    await agent.run('What is the capital of France?', model='my-model')
+    async with agent:
+        await agent.run('What is the capital of France?', model='my-model')
+    assert [client.is_closed for client in provider_clients] == [True, True]
+
+
 @pytest.mark.skipif(not huggingface_imports_successful(), reason='huggingface_hub not installed')
 def test_unentered_huggingface_model_gets_new_client_on_new_event_loop(
     monkeypatch: pytest.MonkeyPatch, allow_model_requests: None
