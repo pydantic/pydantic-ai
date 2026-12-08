@@ -6513,3 +6513,7 @@ async def test_compound_refuses_restricted_side_turn(allow_model_requests: None)
     with pytest.raises(UserError, match='always runs its hosted web search'):
         await agent.run_ephemeral('Side question')
     assert (await agent.run_ephemeral('Side question', tools='all')).output == 'ok'
+
+    plain_client = MockGroq.create_mock(completion_message(ChatCompletionMessage(content='ok', role='assistant')))
+    plain = Agent(GroqModel('llama-3.3-70b-versatile', provider=GroqProvider(groq_client=plain_client)))
+    assert (await plain.run_ephemeral('Side question')).output == 'ok'

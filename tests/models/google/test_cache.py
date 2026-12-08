@@ -153,9 +153,21 @@ async def test_google_model_cached_content_refused_in_restricted_side_turn(
 ):
     """The cache's own tools would stay available, so a tool-restricted side turn refuses it before sending."""
     model = google_model('gemini-2.5-pro')
-    mock = mocker.patch.object(model.client.aio.models, 'generate_content')
+    chunk = GenerateContentResponse(
+        candidates=[
+            Candidate(
+                content=Content(parts=[Part(text='cached-ok')], role='model'), finish_reason=GoogleFinishReason.STOP
+            )
+        ],
+        response_id='cached',
+        model_version='gemini-2.5-pro',
+    )
+    mock = mocker.patch.object(model.client.aio.models, 'generate_content', return_value=chunk)
     agent = Agent(model, model_settings=GoogleModelSettings(google_cached_content='projects/p/cachedContents/c'))
 
     with pytest.raises(UserError, match='cannot be used in a `run_ephemeral\\(\\)` side turn that restricts tools'):
         await agent.run_ephemeral('Side question')
     mock.assert_not_called()
+
+    assert (await agent.run_ephemeral('Side question', tools='all')).output == 'cached-ok'
+    mock.assert_called_once()

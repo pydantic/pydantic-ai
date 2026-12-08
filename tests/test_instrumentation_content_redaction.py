@@ -152,6 +152,7 @@ SECRETS = {
     'deps': 'SENTINEL-deps',
     'validation_context': 'SENTINEL-validation-context',
     'compact': 'SENTINEL-compact-focus',
+    'grounding_conversation': 'SENTINEL-grounding-conversation',
 }
 
 
@@ -1272,6 +1273,32 @@ async def test_no_content_reaches_telemetry_through_a_fallback_refresh(include_c
 
 
 @pytest.mark.parametrize('include_content', [True, False])
+async def test_no_content_reaches_telemetry_from_a_grounded_side_turn(include_content: bool) -> None:
+    """A side turn's grounding conversation id reaches no span, through a `FallbackModel` refresh too."""
+    settings, exporter = redacted_setup(include_content)
+
+    def fail(messages: list[ModelMessage], _: AgentInfo) -> ModelResponse:
+        raise ModelHTTPError(status_code=500, model_name='first', body='unavailable')
+
+    def respond(messages: list[ModelMessage], _: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[TextPart(SECRETS['model_text'])])
+
+    agent = Agent(
+        FallbackModel(FunctionModel(fail), FunctionModel(respond)), capabilities=[Instrumentation(settings=settings)]
+    )
+    conversation = Conversation(
+        conversation_id=SECRETS['grounding_conversation'],
+        messages=[
+            ModelRequest(parts=[UserPromptPart(content=SECRETS['conversation'])]),
+            ModelResponse(parts=[TextPart('earlier reply')]),
+        ],
+    )
+    await agent.run_ephemeral(SECRETS['user_prompt'], conversation=conversation, record_summary=True)
+
+    check(exporter, include_content, {'user_prompt', 'conversation', 'model_text'})
+
+
+@pytest.mark.parametrize('include_content', [True, False])
 async def test_no_content_reaches_telemetry_from_a_failed_fallback_attempt(include_content: bool) -> None:
     """An error `FallbackModel` fell back from gets its own span even though the run succeeds.
 
@@ -1554,7 +1581,7 @@ async def _probe_realtime_deps(settings: InstrumentationSettings) -> None:
     assert read == [SECRETS['deps']]
 
 
-EntryPointGroup = Literal['run', 'realtime']
+EntryPointGroup = Literal['run', 'realtime', 'ephemeral']
 
 ENTRY_POINTS: dict[EntryPointGroup, tuple[Callable[..., object], ...]] = {
     'run': (
@@ -1567,6 +1594,7 @@ ENTRY_POINTS: dict[EntryPointGroup, tuple[Callable[..., object], ...]] = {
         Agent.run_stream_events,
     ),
     'realtime': (Agent.realtime,),
+    'ephemeral': (Agent.run_ephemeral, Agent.run_ephemeral_sync),
 }
 """The entry points whose parameters `ENTRY_POINT_PARAMETERS` classifies, by the group that keys them."""
 
@@ -1727,6 +1755,31 @@ ENTRY_POINT_PARAMETERS: dict[tuple[EntryPointGroup, str], Swept | NotExported | 
     ),
 }
 """How content each entry-point parameter carries is kept out of telemetry, keyed by entry-point group and name."""
+
+_EPHEMERAL_OWN_PARAMETERS: dict[str, Swept | NotExported | ExportedByDesign | NotContent] = {
+    'conversation': Swept(
+        channels=('conversation', 'grounding_conversation'),
+        reason='Its messages and its `conversation_id`, which grounds the side turn and is not exported, in '
+        '`test_no_content_reaches_telemetry_from_a_grounded_side_turn`.',
+    ),
+    'tools': NotContent(f'Which tools the side turn exposes. {_TOOL_DEFINITIONS_BY_DESIGN}'),
+    'record_summary': NotContent(
+        'A flag or a formatter of the output; the note it adds goes to the result, not a span.'
+    ),
+    'side_conversation_id': ExportedByDesign(
+        "The side turn's own `conversation_id`, exported by design like the `run` parameter. The grounding "
+        "conversation's id is not, per `test_no_content_reaches_telemetry_from_a_grounded_side_turn`."
+    ),
+}
+# `run_ephemeral` forwards the rest to `run`, so they reach telemetry as `run`'s do.
+ENTRY_POINT_PARAMETERS.update(
+    {
+        ('ephemeral', name): _EPHEMERAL_OWN_PARAMETERS.get(name) or ENTRY_POINT_PARAMETERS[('run', name)]
+        for entry_point in ENTRY_POINTS['ephemeral']
+        for name in inspect.signature(entry_point).parameters
+        if name != 'self'
+    }
+)
 
 
 @pytest.mark.parametrize('group', list(ENTRY_POINTS))

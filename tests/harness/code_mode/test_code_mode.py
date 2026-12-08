@@ -42,6 +42,7 @@ from typing_extensions import TypedDict
 from pydantic_ai import (
     AbstractToolset,
     Agent,
+    EphemeralRunResult,
     ExternalToolset,
     RunContext,
     Tool,
@@ -6057,7 +6058,7 @@ async def test_code_mode_ephemeral_restricted_tools_downgrade_mounts(tmp_path: P
         """Read a safe item."""
         return 'read-ok'  # pragma: no cover
 
-    def run_code_returns(result: Any) -> str:
+    def run_code_returns(result: EphemeralRunResult[str]) -> str:
         return str(
             [
                 part.content
