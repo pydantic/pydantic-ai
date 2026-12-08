@@ -13,7 +13,8 @@ from acp import schema
 from anyio import to_thread
 from pydantic import JsonValue
 
-from pydantic_ai.capabilities import AgentCapability
+from pydantic_ai import RunContext
+from pydantic_ai.capabilities import AbstractCapability, AgentCapability, DynamicCapability
 from pydantic_ai.models import Model
 from pydantic_ai.usage import UsageLimits
 from pydantic_ai_harness.experimental.acp import ACPSession, ACPSessionConfig, PydanticAIACPAgent
@@ -101,19 +102,23 @@ async def _session_config(
     if session.mcp_servers:
         names = ', '.join(server.name for server in session.mcp_servers)
         print(f'The MCP servers the client offered are not connected: {names}.', file=sys.stderr)
-    # With nothing configured beside it, this is the folder's `LocalWorkspace`, which replaces the launch directory's.
-    path_authority = await to_thread.run_sync(
-        lambda: workspace_path_authority(
-            global_file_paths, store.load().workspace_untrusted_paths, working_dir=folder, authority=trust.authority
+
+    async def workspace(ctx: RunContext[None]) -> AbstractCapability[None]:
+        # Built each turn, so a `workspace.untrusted_paths` you change applies from the next prompt.
+        path_authority = await to_thread.run_sync(
+            lambda: workspace_path_authority(
+                global_file_paths, store.load().workspace_untrusted_paths, working_dir=folder, authority=trust.authority
+            )
         )
-    )
-    workspace: AgentCapability[None] | None = local_workspace(
-        [], folder, authority=trust.authority, path_authority=path_authority
-    )
-    # Cannot fail: with `configured` empty, `local_workspace` always returns a `LocalWorkspace` (a `WindowsWorkspace`
-    # on Windows), never `None` or a capability function. The assert only narrows the declared return type.
-    assert workspace is not None and not callable(workspace)
-    return ACPSessionConfig(deps=None, capabilities=[workspace])
+        # With nothing configured beside it, this is the folder's `LocalWorkspace` (a `WindowsWorkspace` on Windows),
+        # which replaces the launch directory's; the assert only narrows the declared return type.
+        local: AgentCapability[None] | None = local_workspace(
+            [], folder, authority=trust.authority, path_authority=path_authority
+        )
+        assert local is not None and not callable(local)
+        return local
+
+    return ACPSessionConfig(deps=None, capabilities=[DynamicCapability[None](workspace)])
 
 
 _PROMPT_CAPABILITIES = schema.PromptCapabilities(embedded_context=True)

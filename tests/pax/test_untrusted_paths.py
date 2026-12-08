@@ -3,7 +3,7 @@
 import io
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
 from rich.console import Console
@@ -12,13 +12,16 @@ from pydantic_ai import Agent, RunContext
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.messages import Authority
 from pydantic_ai.models.test import TestModel
+from pydantic_ai.workspaces import AuthorityWorkspace
 from pydantic_ai_harness.experimental.acp import ACPSession
+from pydantic_ai_harness.sub_agents import DelegationWorkspaceRequest
 from pydantic_ai_pax.cli.acp import _session_config  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai_pax.config import Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.runtime.session import untrusted_paths_authority, workspace_path_authority
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
+from pydantic_ai_pax.runtime.tasks import review_workspace
 from pydantic_ai_pax.runtime.workspace_trust import trust_scope
 
 pytestmark = pytest.mark.skipif(sys.platform == 'win32', reason='Pax binds a `LocalWorkspace`, not on Windows')
@@ -55,7 +58,7 @@ def _folder(tmp_path: Path, *, trusted: bool) -> tuple[Path, SettingsStore]:
     return folder, store
 
 
-def _shell(tmp_path: Path, probe: AuthorityProbe, *, trusted: bool) -> SessionRuntime[None, str]:
+def _shell(tmp_path: Path, probe: AbstractCapability[None], *, trusted: bool) -> SessionRuntime[None, str]:
     folder, store = _folder(tmp_path, trusted=trusted)
     return create_shell(
         Agent(TestModel(call_tools=[]), deps_type=type(None), output_type=str),
@@ -113,6 +116,38 @@ async def test_pax_acp_lowers_them_too(tmp_path: Path) -> None:
         'extra/AGENTS.md': 'none',
         'missing/AGENTS.md': 'operator',
     }
+    # An open session picks up a change from its next prompt.
+    store.set('workspace.untrusted_paths', ['missing'])
+    await agent.run('two')
+    assert (probe.seen['extra/AGENTS.md'], probe.seen['missing/AGENTS.md']) == ('operator', 'none')
+
+
+class ReviewProbe(AbstractCapability[None]):
+    """Records the authority Review, rooted at `src`, gives the folder's root `AGENTS.md` as `RepoContext` walks up to it."""
+
+    seen: Authority | None = None
+
+    async def before_run(self, ctx: RunContext[None]) -> None:
+        root = await ctx.workspace.working_dir()
+        request = DelegationWorkspaceRequest(agent_name='Review', directory=f'{root}/src')
+        review = await review_workspace(cast('RunContext[object]', ctx), request)
+        # `RepoContext`'s walk-up view, which names the ancestors it reads at `'operator'`.
+        walk_up = AuthorityWorkspace(review, authority='operator', path_authority={root: 'operator'})
+        self.seen = await walk_up.authority_of(f'{root}/AGENTS.md')
+
+
+async def test_review_in_a_subfolder_keeps_an_untrusted_root_file_lowered(tmp_path: Path) -> None:
+    probe = ReviewProbe()
+    shell = _shell(tmp_path, probe, trusted=True)
+    (tmp_path / 'repo' / 'src').mkdir()
+    try:
+        await shell.session.prompt('one')
+        assert probe.seen == 'operator'
+        await shell.commands.execute_async('/set workspace.untrusted_paths \'["AGENTS.md"]\'')
+        await shell.session.prompt('two')
+        assert probe.seen == 'none'
+    finally:
+        await shell.close('exit')
 
 
 async def test_an_untrusted_folder_has_no_authority_anywhere(tmp_path: Path) -> None:

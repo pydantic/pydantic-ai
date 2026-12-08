@@ -110,8 +110,11 @@ def session_context(session_id: str) -> Generator[None]:
         _CURRENT_SESSION_ID.reset(token)
 
 
-_FOLDER_AUTHORITY: ContextVar[tuple[str, Authority] | None] = ContextVar('pax_folder_authority', default=None)
-"""The running session's folder (`Session.workspace`) and the `authority` its `LocalWorkspace` gives its files."""
+_FOLDER_AUTHORITY: ContextVar[tuple[str, Authority, dict[str, Authority]] | None] = ContextVar(
+    'pax_folder_authority', default=None
+)
+"""The running session's folder (`Session.workspace`), the `authority` its `LocalWorkspace` gives its files, and the
+absolute paths its `untrusted_paths_authority` lowers."""
 
 
 async def folder_authority(directory: str | Path) -> Authority:
@@ -121,9 +124,15 @@ async def folder_authority(directory: str | Path) -> Authority:
     """
     if (folder := _FOLDER_AUTHORITY.get()) is None:
         return 'operator'
-    session_folder, authority = folder
+    session_folder, authority, _ = folder
     resolved = await to_thread.run_sync(Path(directory).resolve)
     return authority if str(resolved) == session_folder else 'operator'
+
+
+def folder_lowered_paths() -> dict[str, Authority]:
+    """The absolute paths the running session's folder lowers, such as `workspace.untrusted_paths`; empty outside a run."""
+    folder = _FOLDER_AUTHORITY.get()
+    return {} if folder is None else folder[2]
 
 
 class SessionStepStore(SqliteStepStore):
@@ -1541,7 +1550,6 @@ class Session(Generic[DepsT, OutputT]):
         """
         configured = [*(agent_capabilities(self.agent) or ()), *self.plugins]
         authority: Authority = 'operator' if self.trust is None else self.trust.authority
-        _FOLDER_AUTHORITY.set((self.workspace, authority))
         path_authority = await to_thread.run_sync(
             partial(
                 workspace_path_authority,
@@ -1551,6 +1559,11 @@ class Session(Generic[DepsT, OutputT]):
                 authority=authority,
             )
         )
+        root = Path(self.workspace)
+        lowered: dict[str, Authority] = {
+            str(root / path): level for path, level in (path_authority or {}).items() if level == 'none'
+        }
+        _FOLDER_AUTHORITY.set((self.workspace, authority, lowered))
         if (
             local := local_workspace(
                 configured, self.workspace, self._messages, authority=authority, path_authority=path_authority
