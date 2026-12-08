@@ -11,7 +11,7 @@ from prefect.utilities.importtools import to_qualified_name
 from pydantic import BaseModel
 
 from pydantic_ai import ToolsetTool
-from pydantic_ai._egress import egress_proxy_cache_key, root_egress_proxy
+from pydantic_ai._egress import root_egress_endpoint_id
 from pydantic_ai._utils import TOOL_CALL_ID_PREFIX
 from pydantic_ai.messages import (
     AgentInstructionSource,
@@ -177,8 +177,8 @@ def _project_run_context(value: RunContext[object]) -> dict[str, Any]:
         'usage_limits': value.usage_limits,
         **({'workspace': value.workspace.ref} if value.workspace.ref is not None else {}),
         **(
-            {'egress_proxy': egress_proxy_cache_key(egress_proxy)}
-            if (egress_proxy := root_egress_proxy(value.root_capability)) is not None
+            {'egress_proxy': egress_id}
+            if (egress_id := root_egress_endpoint_id(value.root_capability)) is not None
             else {}
         ),
         # A dynamic toolset's discovery, validation and call tasks list it again under this

@@ -668,7 +668,9 @@ implicit exemption for loopback and link-local destinations, and non-proxied Web
 In this mode the proxy resolves the destination and enforces its own allowlist, so the hostname goes to it as written
 and this session does not look anything up: `block_private_addresses` no longer adds a check (literal cloud-metadata IP
 addresses remain blocked client-side), and a name that only resolves on the proxy's network works. `allowed_domains`
-and `blocked_domains` still apply to the hostname before the connection is dialed. DNS rebinding is the proxy's to
+and `blocked_domains` still apply to the hostname at the tunnel before any connection is dialed (bounding passive
+subresources and redirect hops too whenever `allowlist_reach` is non-empty, since a SOCKS5 connection carries only the
+host and port). DNS rebinding is the proxy's to
 refuse, since it is the only party that resolves the name.
 
 A browser already running behind `cdp_url` owns its own network configuration, so it cannot be routed from Python:

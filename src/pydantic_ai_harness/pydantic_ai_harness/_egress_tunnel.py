@@ -86,11 +86,11 @@ async def egress_proxy_tunnel(
 ) -> AsyncGenerator[int]:
     """Serve a SOCKS5 listener on a loopback port that dials `egress_proxy`, and yield the port.
 
-    With a `policy`, each connection is checked against `blocked_domains` before it is dialed. Under
-    `enforce_policy_on_all`, the whole policy applies instead, which is what a listener the browser's own
-    interception cannot cover needs: `CDPBrowser`'s WebSocket tunnel. Without it, the allowlist is left to the
-    caller's per-request guard, because a SOCKS5 connection says nothing about what kind of request it is, and
-    an allowlist meant to bound navigation and `fetch` must not start refusing passive subresources.
+    With a `policy`, each connection is checked against `blocked_domains` (and `allowed_domains` whenever
+    `allowlist_reach` is non-empty) before it is dialed, bounding redirect hops and passive subresources at the
+    socket layer too since a SOCKS5 connection carries only the host and port. Under `enforce_policy_on_all`, a
+    custom `EgressPolicy.refuse` override also runs against the socket's `ws://host:port/` view, which is what
+    WebSocket listeners (`CDPBrowser`'s and `PlaywrightBrowser`'s) need.
 
     The policy's address rules never apply here: the hostname goes to the upstream proxy, which resolves it and
     decides whether it may be reached.
@@ -115,13 +115,11 @@ class _ProxiedEgressPolicy(EgressPolicy):
 
     _inner: EgressPolicy
 
-    def __init__(self, policy: EgressPolicy, *, drop_allowed_domains: bool = False) -> None:
+    def __init__(self, policy: EgressPolicy) -> None:
         cloned = copy.copy(policy)
         object.__setattr__(cloned, 'block_private_addresses', False)
-        if drop_allowed_domains:
-            object.__setattr__(cloned, 'allowed_domains', None)
         super().__init__(
-            allowed_domains=None if drop_allowed_domains else policy.allowed_domains,
+            allowed_domains=policy.allowed_domains,
             blocked_domains=policy.blocked_domains,
             include_subdomains=policy.include_subdomains,
             block_private_addresses=False,
@@ -147,19 +145,27 @@ class _ProxiedEgressPolicy(EgressPolicy):
         return self._inner.describe()
 
 
-def proxied_egress_policy(policy: EgressPolicy, *, drop_allowed_domains: bool = False) -> EgressPolicy:
+def proxied_egress_policy(policy: EgressPolicy) -> EgressPolicy:
     """Return a proxy-mode wrapper around `policy` that preserves subclass state and overrides."""
-    return _ProxiedEgressPolicy(policy, drop_allowed_domains=drop_allowed_domains)
+    return _ProxiedEgressPolicy(policy)
 
 
 def _tunnel_policy(policy: EgressPolicy | None, *, enforce_policy_on_all: bool) -> EgressPolicy | None:
     """Return the policy enforced at the tunnel's socket layer, or `None` when none is."""
     if policy is None:
         return None
-    drop_allowlist = not (
-        enforce_policy_on_all or {'navigation', 'data', 'subframe', 'subresource'} <= set(policy.allowlist_reach)
+    if enforce_policy_on_all:
+        return proxied_egress_policy(policy)
+    return proxied_egress_policy(
+        EgressPolicy(
+            allowed_domains=policy.allowed_domains if policy.allowlist_reach else None,
+            blocked_domains=policy.blocked_domains,
+            include_subdomains=policy.include_subdomains,
+            block_private_addresses=False,
+            allowlist_reach=frozenset({'data'}) if policy.allowlist_reach else frozenset(),
+            resolved_kinds=frozenset(),
+        )
     )
-    return proxied_egress_policy(policy, drop_allowed_domains=drop_allowlist)
 
 
 def _allows_tunnel_destination(checked_policy: EgressPolicy | None, host: str, port: int) -> bool:

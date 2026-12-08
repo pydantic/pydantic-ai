@@ -222,7 +222,7 @@ is disabled.
 The proxy resolves the destination and enforces its own allowlist, so a connection carries the hostname as written and
 this capability stops looking names up: `block_private_addresses` no longer adds a check (literal cloud-metadata IP
 addresses remain blocked client-side), while `allowed_domains` and `blocked_domains` still apply to each hostname, at
-the tunnels and in `Fetch` interception. DNS rebinding is the proxy's to refuse, since it is the only party that
+the tunnels (bounding passive subresources too whenever `allowlist_reach` is non-empty) and in `Fetch` interception. DNS rebinding is the proxy's to refuse, since it is the only party that
 resolves the name.
 
 See [network egress](https://pydantic.dev/docs/ai/production/egress/) for the other paths `Egress` covers.

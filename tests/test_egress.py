@@ -31,9 +31,9 @@ from pydantic_ai._egress import (
     check_construction_egress,
     coerce_egress_proxy,
     current_egress_proxy,
-    egress_proxy_cache_key,
     egress_proxy_endpoint_id,
     restore_run_egress_proxy,
+    root_egress_endpoint_id,
     set_current_egress_proxy,
     to_httpx2_proxy,
 )
@@ -819,15 +819,18 @@ class TestEgressConstruction:
         assert loader_threads
         assert all(tid != loop_thread for tid in loader_threads)
 
-    def test_egress_proxy_cache_key_distinguishes_credentials_without_leaking_secrets(self) -> None:
+    def test_egress_proxy_endpoint_id_is_deterministic_and_scopes_capability_ids(self) -> None:
         assert coerce_egress_proxy(None) is None
         assert coerce_egress_proxy(False) is False
         assert coerce_egress_proxy('http://proxy.internal:3128') == EgressProxy('http://proxy.internal:3128')
+        assert coerce_egress_proxy({'url': 'http://proxy.internal:3128', 'headers': {'X-A': '1'}}) == EgressProxy(
+            'http://proxy.internal:3128', headers={'X-A': '1'}
+        )
+        with pytest.raises(UserError, match='Invalid `EgressProxy` configuration'):
+            coerce_egress_proxy({'headers': 'not-a-dict'})
 
         base = EgressProxy('http://user:secret-pass@proxy.internal:3128', headers={'X-Token': 'alpha'})
-        same = EgressProxy('HTTP://user:secret-pass@proxy.internal:3128', headers={'x-token': 'alpha'})
-        diff_pass = EgressProxy('http://user:other-pass@proxy.internal:3128', headers={'X-Token': 'alpha'})
-        diff_hdr_val = EgressProxy('http://user:secret-pass@proxy.internal:3128', headers={'X-Token': 'beta'})
+        same = EgressProxy('HTTP://user:other-pass@proxy.internal:3128', headers={'x-token': 'beta'})
         no_pass = EgressProxy('http://user@proxy.internal:3128', headers={'X-Token': 'alpha'})
         diff_hdr = EgressProxy('http://user:secret-pass@proxy.internal:3128', headers={'X-Other': 'alpha'})
         ctx_a = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
@@ -835,21 +838,20 @@ class TestEgressConstruction:
         tls_ca = EgressProxy('https://proxy.internal:8443', verify='ca.pem')
         tls_default = EgressProxy('https://proxy.internal:8443', verify=True)
 
-        key_base = egress_proxy_cache_key(base)
-        assert key_base == egress_proxy_cache_key(same)
+        key_base = egress_proxy_endpoint_id(base)
+        # Cross-process deterministic and secret-free across worker restarts.
+        assert key_base == egress_proxy_endpoint_id(same)
         assert 'secret-pass' not in key_base
         assert 'alpha' not in key_base
-        assert key_base != egress_proxy_cache_key(diff_pass)
-        assert key_base != egress_proxy_cache_key(diff_hdr_val)
-        assert key_base != egress_proxy_cache_key(no_pass)
-        assert key_base != egress_proxy_cache_key(diff_hdr)
-        # `egress_proxy_endpoint_id` hashes zero secret values, so different passwords share the same non-secret endpoint marker.
-        assert egress_proxy_endpoint_id(base) == egress_proxy_endpoint_id(diff_pass)
-        assert egress_proxy_endpoint_id(tls_ca) == egress_proxy_cache_key(tls_ca)
-        assert egress_proxy_cache_key(tls_ca) != egress_proxy_cache_key(tls_default)
+        assert key_base != egress_proxy_endpoint_id(no_pass)
+        assert key_base != egress_proxy_endpoint_id(diff_hdr)
+        # Explicit authorization-scope `id` separates multi-tenant proxy configurations deterministically.
+        assert egress_proxy_endpoint_id(base, capability_id='tenant-a') != egress_proxy_endpoint_id(
+            base, capability_id='tenant-b'
+        )
+        assert egress_proxy_endpoint_id(tls_ca) != egress_proxy_endpoint_id(tls_default)
+        assert root_egress_endpoint_id(None) is None
         # Live `ssl.SSLContext` cannot be verified or fingerprinted across durable runs/workers.
-        with pytest.raises(UserError, match=r'cannot be an `ssl\.SSLContext` under durable execution'):
-            egress_proxy_cache_key(tls_a)
         with pytest.raises(UserError, match=r'cannot be an `ssl\.SSLContext` under durable execution'):
             egress_proxy_endpoint_id(tls_a)
 
@@ -896,12 +898,18 @@ class TestEgressConstruction:
         with pytest.raises(UserError, match='Cannot restore the `Egress` proxy required by this Temporal activity'):
             DurableRunContext.restore(serialized, deps=None, agent=mismatched_worker_agent, engine_spec=spec)
 
+        mismatched_scope_worker = Agent(
+            TestModel(), capabilities=[Egress('http://proxy-a.internal:3128', id='other-scope')]
+        )
+        with pytest.raises(UserError, match='Cannot restore the `Egress` proxy required by this Temporal activity'):
+            DurableRunContext.restore(serialized, deps=None, agent=mismatched_scope_worker, engine_spec=spec)
+
         with pytest.raises(UserError, match='Cannot restore the `Egress` proxy required by this Temporal activity'):
             DurableRunContext.restore(serialized, deps=None, agent=None, engine_spec=spec)
 
         check_construction_egress(
             workflow_agent.root_capability,
-            EgressProxy('http://proxy-a.internal:3128'),
+            workflow_agent.root_capability,
             engine_name='Temporal',
             durable_unit_noun='activity',
         )
@@ -910,7 +918,6 @@ class TestEgressConstruction:
             None,
             engine_name='Prefect',
             durable_unit_noun='task',
-            in_process=True,
         )
         with pytest.raises(UserError, match='Under Temporal, `Egress` comes from the capabilities'):
             check_construction_egress(
@@ -937,10 +944,9 @@ class TestEgressConstruction:
         with pytest.raises(UserError, match=r'cannot be an `ssl\.SSLContext` under durable execution'):
             check_construction_egress(
                 tls_agent.root_capability,
-                EgressProxy('https://proxy.internal:8443'),
+                tls_agent.root_capability,
                 engine_name='Prefect',
                 durable_unit_noun='task',
-                in_process=True,
             )
 
     @pytest.mark.skipif(importlib.util.find_spec('prefect') is None, reason='prefect is not installed')

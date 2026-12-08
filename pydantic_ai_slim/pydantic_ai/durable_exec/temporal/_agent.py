@@ -25,7 +25,7 @@ from pydantic_ai import (
     models,
     usage as _usage,
 )
-from pydantic_ai._egress import check_construction_egress, restore_run_egress_proxy, root_egress_proxy
+from pydantic_ai._egress import check_construction_egress, restore_run_egress_proxy
 from pydantic_ai._warnings import PydanticAIDeprecationWarning
 from pydantic_ai.agent import (
     AbstractAgent,
@@ -46,7 +46,6 @@ from pydantic_ai.agent.abstract import (
 )
 from pydantic_ai.capabilities import AbstractCapability, AgentCapability
 from pydantic_ai.capabilities.abstract import reject_durable_unsupported
-from pydantic_ai.capabilities.egress import EgressProxy
 from pydantic_ai.conversation import Conversation
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.models import Model
@@ -124,12 +123,12 @@ _reject_workspace_in_workflow: RejectWorkspaceInContainer[Any] = RejectWorkspace
 
 @dataclass
 class _RejectRuntimeEgressInWorkflow(AbstractCapability[Any]):
-    construction_proxy: EgressProxy | None
+    construction_root: AbstractCapability[Any] | None
 
     async def before_run(self, ctx: RunContext[Any]) -> None:
         check_construction_egress(
             ctx.root_capability,
-            self.construction_proxy,
+            self.construction_root,
             engine_name=TEMPORAL_ENGINE_SPEC.engine_name,
             durable_unit_noun=TEMPORAL_ENGINE_SPEC.durable_unit_noun,
         )
@@ -1407,7 +1406,7 @@ class TemporalAgent(WrapperAgent[AgentDepsT, OutputDataT]):
             capabilities = [
                 *(capabilities or ()),
                 _reject_workspace_in_workflow,
-                _RejectRuntimeEgressInWorkflow(root_egress_proxy(self.wrapped.root_capability)),
+                _RejectRuntimeEgressInWorkflow(self.wrapped.root_capability),
             ]
         else:
             resolved_model = self._temporal_model.resolve_model(model)

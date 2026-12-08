@@ -254,28 +254,6 @@
         "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_agent.py::<module>"
       ]
     },
-    "egress_proxy_cache_key": {
-      "engines": [
-        "prefect"
-      ],
-      "kinds": [
-        "import"
-      ],
-      "sites": [
-        "pydantic_ai_slim/pydantic_ai/durable_exec/prefect/_cache_policies.py::<module>"
-      ]
-    },
-    "egress_proxy_endpoint_id": {
-      "engines": [
-        "durable_exec"
-      ],
-      "kinds": [
-        "import"
-      ],
-      "sites": [
-        "pydantic_ai_slim/pydantic_ai/durable_exec/_run_context.py::<module>"
-      ]
-    },
     "restore_run_egress_proxy": {
       "engines": [
         "durable_exec",
@@ -294,20 +272,17 @@
         "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_model.py::<module>"
       ]
     },
-    "root_egress_proxy": {
+    "root_egress_endpoint_id": {
       "engines": [
         "durable_exec",
-        "prefect",
-        "temporal"
+        "prefect"
       ],
       "kinds": [
         "import"
       ],
       "sites": [
-        "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::<module>",
         "pydantic_ai_slim/pydantic_ai/durable_exec/_run_context.py::<module>",
-        "pydantic_ai_slim/pydantic_ai/durable_exec/prefect/_cache_policies.py::<module>",
-        "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_agent.py::<module>"
+        "pydantic_ai_slim/pydantic_ai/durable_exec/prefect/_cache_policies.py::<module>"
       ]
     }
   },
@@ -3822,19 +3797,6 @@
       ],
       "sites": [
         "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_transports.py::restore_telemetry_mcp_url_ids"
-      ]
-    }
-  },
-  "pydantic_ai_slim/pydantic_ai/capabilities/egress.py": {
-    "EgressProxy": {
-      "engines": [
-        "temporal"
-      ],
-      "kinds": [
-        "annotation_only"
-      ],
-      "sites": [
-        "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_agent.py::<module>"
       ]
     }
   },
