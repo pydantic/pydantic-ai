@@ -448,6 +448,15 @@ class _LiveKitTransportError(Exception):
 
 
 @dataclass(frozen=True)
+class _LiveKitSession:
+    """Validated LiveKit session credentials returned by `POST /v1/agent/sessions`."""
+
+    session_id: str
+    livekit_url: str
+    token: str
+
+
+@dataclass(frozen=True)
 class _DataEvent:
     """Reliable data packet received on the room."""
 
@@ -686,8 +695,6 @@ class _LiveKitRoomTransport:
                 pcm = frame_event.frame.data.tobytes()
                 if pcm:
                     self._enqueue(_AudioChunkEvent(data=pcm))
-        except asyncio.CancelledError:
-            raise
         except _LIVEKIT_RUNTIME_ERRORS as e:
             self._enqueue(_DisconnectEvent(reason=f'audio stream error: {e}'))
         finally:
@@ -1261,7 +1268,7 @@ class FishAudioAgentsRealtimeModel(RealtimeModel):
             )
         _raise_for_status(response, self.agent_id)
 
-    async def _create_session(self, payload: dict[str, Any]) -> _SessionCreateResponse:
+    async def _create_session(self, payload: dict[str, Any]) -> _LiveKitSession:
         with _map_rest_errors(self.agent_id):
             response = await self._http_client.post(
                 f'{self._provider.base_url}/v1/agent/sessions',
@@ -1299,7 +1306,11 @@ class FishAudioAgentsRealtimeModel(RealtimeModel):
                 model_name=self.agent_id,
                 message='Fish Audio Agents session response returned a non-TLS `livekit_url`; expected a `wss://` URL.',
             )
-        return session
+        return _LiveKitSession(
+            session_id=session.session_id,
+            livekit_url=session.livekit_url,
+            token=session.token,
+        )
 
     # --- Settings, overrides, and tool reconciliation ---------------------------------------------
 
@@ -1574,7 +1585,6 @@ class FishAudioAgentsRealtimeModel(RealtimeModel):
 
         session_payload = self._session_payload(requested=requested_overrides, settings=settings)
         session = await self._create_session(session_payload)
-        assert session.livekit_url is not None and session.token is not None
 
         profile = self.profile
         text_output = settings.get('output_modality', 'audio') == 'text'
@@ -1587,25 +1597,24 @@ class FishAudioAgentsRealtimeModel(RealtimeModel):
             connect_timeout=handshake_timeout,
             publish_audio=not text_output,
         )
-        try:
-            transport = await opening.__aenter__()
-        except (_LiveKitTransportError, OSError) as e:
-            await self._end_session_rest(session.session_id)
-            raise RealtimeError(model_name=self.agent_id, message=str(e)) from e
-        except BaseException:
-            await self._end_session_rest(session.session_id)
-            raise
-        connection = FishAudioAgentsRealtimeConnection(
-            transport,
-            session_id=session.session_id,
-            text_output=text_output,
-        )
-        try:
+        connection: FishAudioAgentsRealtimeConnection | None = None
+        async with contextlib.AsyncExitStack() as stack:
+
+            async def _end_if_unclean() -> None:
+                if connection is None or not connection._ended_cleanly:  # pyright: ignore[reportPrivateUsage]
+                    await self._end_session_rest(session.session_id)
+
+            stack.push_async_callback(_end_if_unclean)
+            try:
+                transport = await stack.enter_async_context(opening)
+            except (_LiveKitTransportError, OSError) as e:
+                raise RealtimeError(model_name=self.agent_id, message=str(e)) from e
+            connection = FishAudioAgentsRealtimeConnection(
+                transport,
+                session_id=session.session_id,
+                text_output=text_output,
+            )
             yield connection
-        finally:
-            await opening.__aexit__(None, None, None)
-            if not connection._ended_cleanly:  # pyright: ignore[reportPrivateUsage]
-                await self._end_session_rest(session.session_id)
 
 
 # --- Connection & Codec --------------------------------------------------------------------------
