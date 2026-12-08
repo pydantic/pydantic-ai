@@ -220,7 +220,7 @@ async def test_anthropic_placeholder_deferred_tool_is_left_out_with_only_instruc
 @dataclass
 class _ToolsetFunctionCapability(AbstractCapability[None]):
     def get_toolset(self) -> AgentToolset[None] | None:
-        def toolset(ctx: RunContext[None]) -> AbstractToolset[None] | None:  # pragma: no cover
+        def toolset(ctx: RunContext[None]) -> AbstractToolset[None] | None:
             return None
 
         return toolset
