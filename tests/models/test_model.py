@@ -1020,6 +1020,8 @@ def test_a_self_referencing_model_repr_does_not_recurse():
 
 
 def test_is_realtime_model():
+    """Not a VCR test: the check only reads a model's type and makes no request."""
+
     class _Realtime(AbstractModel):
         @property
         def model_name(self) -> str:

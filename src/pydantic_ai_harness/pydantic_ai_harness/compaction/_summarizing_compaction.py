@@ -805,11 +805,11 @@ class SummarizingCompaction(AbstractCapability[AgentDepsT]):
     summary-of-summary decay.
     """
 
-    incremental_instruction: str = field(default=_INCREMENTAL_UPDATE_INSTRUCTION, kw_only=True)
-    """The instruction added to the summary request when `incremental` updates an earlier summary.
+    incremental_instruction: str | None = field(default=None, kw_only=True)
+    """Notes appended to the built-in update instruction whenever a summary is extended.
 
-    It goes between the prompt and the `<previous-summary>` block, so it changes how the summary
-    is updated without replacing `summary_prompt` or `instructions`.
+    That is when `incremental` updates an earlier summary, and between chunks when a long history is
+    summarized in chunks (even with `incremental=False`). `summary_prompt` and `instructions` are unchanged.
     """
 
     bridge_prefix: bool = False
@@ -1475,8 +1475,11 @@ class _SummaryRequests(Generic[AgentDepsT]):
         if has_data:
             prompt = f'{prompt}\n\n{_HARNESS_DATA_INSTRUCTION}'
         if summary is not None:
+            instruction = '\n\n'.join(
+                filter(None, [_INCREMENTAL_UPDATE_INSTRUCTION, self.summarizer.incremental_instruction])
+            )
             prompt = (
-                f'{prompt}\n\n{self.summarizer.incremental_instruction}\n\n'
+                f'{prompt}\n\n{instruction}\n\n'
                 f'<previous-summary>\n{_neutralize_transcript_tags(summary)}\n</previous-summary>'
             )
         return prompt

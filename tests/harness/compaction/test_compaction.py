@@ -2992,13 +2992,13 @@ class TestIncrementalSummarization:
         assert '<previous-summary>' in prompt_text
         assert 'Previous context here.' in prompt_text
 
-    async def test_incremental_instruction_replaces_the_default(self):
+    async def test_incremental_instruction_is_appended(self):
         comp = SummarizingCompaction(
             model='test:m',
             max_messages=4,
             keep_messages=3,
             preserve_first_user_message=False,
-            incremental_instruction='Rewrite the summary below.',
+            incremental_instruction='Keep the list of open PRs current.',
         )
         messages: list[ModelMessage] = [
             ModelRequest(parts=[SystemPromptPart(content=f'{SUMMARY_PREFIX}Previous context here.')]),
@@ -3018,8 +3018,8 @@ class TestIncrementalSummarization:
             await comp.before_model_request(_make_ctx(messages), _make_request_context(messages))
 
         prompt_text = mock_agent_instance.run.call_args[0][0]
-        assert 'Rewrite the summary below.\n\n<previous-summary>' in prompt_text
-        assert 'anchored summary from earlier compaction' not in prompt_text
+        assert 'Keep the list of open PRs current.\n\n<previous-summary>' in prompt_text
+        assert 'anchored summary from earlier compaction' in prompt_text
 
     async def test_incremental_no_previous_summary(self):
         """When incremental=True but no prior summary exists, prompt should be plain."""
