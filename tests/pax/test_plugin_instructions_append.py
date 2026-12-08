@@ -36,6 +36,8 @@ from pydantic_ai_pax.plugins.loader import (
 from pydantic_ai_pax.plugins.process_plugins import ProcessPlugins
 from pydantic_ai_pax.runtime.capability_guard import CapabilitySetupError
 
+from .own_plugin_fixture import Unbound
+
 GREETER = """
 from pydantic_ai.capabilities import Capability
 from pydantic_ai_pax.plugins import NoSettings, Plugin
@@ -456,6 +458,7 @@ def test_a_capability_deferring_one_or_giving_tools_is_not_grouped() -> None:
     assert not _groupable(Capability[None](instructions='Tooled.', tools=[Tool(lambda: '', name='t')]))
     assert not _groupable(CombinedCapability[None]([Capability(), Capability(id='later', defer_loading=True)]))
     assert not _groupable(lambda ctx: None)
+    assert not _groupable(Unbound())
 
 
 MANY = """

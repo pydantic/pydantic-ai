@@ -221,7 +221,10 @@ def _groupable(capability: AgentCapability[DepsT]) -> TypeGuard[AbstractCapabili
 
 
 def _gives_tools(capability: AbstractCapability[Any]) -> bool:
-    toolset = capability.get_toolset()
+    try:
+        toolset = capability.get_toolset()
+    except Exception:  # noqa: BLE001 -- one that can't build its toolset yet, before `for_agent`, may have tools.
+        return True
     return toolset is not None and not (isinstance(toolset, FunctionToolset) and not toolset.tools)
 
 
@@ -494,6 +497,8 @@ class SessionPlugins(Generic[DepsT]):
     ) -> tuple[list[AgentCapability[DepsT]], CombinedCapability[DepsT] | None]:
         """`name`'s capabilities guarded, with those that can join it in a deferred group if `name` is deferred."""
         capabilities = [self._guarded(name, capability) for capability in raw]
+        if name not in self._deferred:
+            return capabilities, None
         # Judged unguarded: a guard only reports setup errors, and a groupable capability sets nothing up.
         members = [
             cast('AbstractCapability[DepsT]', guarded)
@@ -501,7 +506,7 @@ class SessionPlugins(Generic[DepsT]):
             if _groupable(capability)
         ]
         # Without instructions, binding it doesn't move the prefix, and a group would add the loader.
-        if name not in self._deferred or not any(member.get_instructions() for member in members):
+        if not any(member.get_instructions() for member in members):
             return capabilities, None
         return [c for c in capabilities if not any(c is m for m in members)], self._group(name, members)
 
