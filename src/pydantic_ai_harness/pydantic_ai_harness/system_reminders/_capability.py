@@ -521,7 +521,10 @@ class RestateChangedInstructions(AbstractCapability[AgentDepsT]):
     request, and stops once the instruction is back to its first value. No model call.
 
     Only the agent's and a run's own instructions are repeated, not a capability's or a toolset's. The first value
-    is the one recorded when the conversation's instructions were last opened, which compaction can move.
+    is the one recorded when the conversation's instructions were last opened, which compaction can move. An
+    instruction first added after that has no first value, so it counts as changed and is repeated on every request
+    until they're next opened. An instruction whose text changes on every request, such as one that includes the
+    time, is repeated every time too: leave it out with `names`.
     """
 
     names: Sequence[str] | None = None
