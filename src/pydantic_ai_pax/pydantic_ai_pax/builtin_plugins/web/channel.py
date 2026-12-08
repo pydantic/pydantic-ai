@@ -95,7 +95,14 @@ class SessionChannel:
         self._steered = 0
         self._prompt_images: list[BinaryContent] = []
         """The running turn's prompt and steering images, held until its run adds them to the conversation."""
-        self._image_ids = ImageIds()
+        self._images = (self.id, ImageIds())
+
+    @property
+    def _image_ids(self) -> ImageIds:
+        """The held conversation's image IDs, started afresh on a switch so the last one's images are no longer served."""
+        if self._images[0] != self.id:
+            self._images = (self.id, ImageIds())
+        return self._images[1]
 
     @property
     def id(self) -> str:
