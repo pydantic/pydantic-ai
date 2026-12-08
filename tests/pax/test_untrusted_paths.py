@@ -3,7 +3,6 @@
 import io
 import sys
 from pathlib import Path
-from typing import Any, cast
 
 import pytest
 from rich.console import Console
@@ -23,6 +22,7 @@ from pydantic_ai_pax.runtime.session import untrusted_paths_authority, workspace
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
 from pydantic_ai_pax.runtime.tasks import review_workspace
 from pydantic_ai_pax.runtime.workspace_trust import trust_scope
+from tests.harness.experimental.acp._acp_clients import RecordingClientBase
 
 pytestmark = pytest.mark.skipif(sys.platform == 'win32', reason='Pax binds a `LocalWorkspace`, not on Windows')
 
@@ -101,8 +101,9 @@ async def test_a_trusted_folder_lowers_vendored_code_submodules_and_your_entries
 async def test_pax_acp_lowers_them_too(tmp_path: Path) -> None:
     folder, store = _folder(tmp_path, trusted=True)
     store.set('workspace.untrusted_paths', ['extra'])
-    client: Any = None
-    session = ACPSession(cwd=str(folder), mcp_servers=[], client_capabilities=None, client=client, session_id='s')
+    session = ACPSession(
+        cwd=str(folder), mcp_servers=[], client_capabilities=None, client=RecordingClientBase(), session_id='s'
+    )
     config = await _session_config(session, store=store, global_file_paths=())
     probe = AuthorityProbe()
     agent = Agent(TestModel(call_tools=[]), deps_type=type(None), capabilities=[*(config.capabilities or ()), probe])
@@ -130,7 +131,7 @@ class ReviewProbe(AbstractCapability[None]):
     async def before_run(self, ctx: RunContext[None]) -> None:
         root = await ctx.workspace.working_dir()
         request = DelegationWorkspaceRequest(agent_name='Review', directory=f'{root}/src')
-        review = await review_workspace(cast('RunContext[object]', ctx), request)
+        review = await review_workspace(ctx, request)
         # `RepoContext`'s walk-up view, which names the ancestors it reads at `'operator'`.
         walk_up = AuthorityWorkspace(review, authority='operator', path_authority={root: 'operator'})
         self.seen = await walk_up.authority_of(f'{root}/AGENTS.md')
@@ -165,7 +166,7 @@ def test_untrusted_paths_authority(tmp_path: Path) -> None:
     outside.mkdir()
     folder = tmp_path / 'repo'
     folder.mkdir()
-    # A link out of the folder, whether a submodule or a default, is not brought into the workspace.
+    # A link out of the folder, whether a default, a submodule or yours, caps the link; only `../x` is skipped.
     (folder / 'vendor').symlink_to(outside)
     (folder / 'linked').symlink_to(outside)
     (folder / '.gitmodules').write_text(
@@ -176,9 +177,7 @@ def test_untrusted_paths_authority(tmp_path: Path) -> None:
     assert paths is not None
     assert set(paths.values()) == {'none'}
     assert {'real', 'node_modules', '/abs/shared', str(Path('~/code').expanduser())} <= paths.keys()
-    assert not {'vendor', 'linked'} & paths.keys()
-    # Your relative entry for a link leaving the folder caps the link, without bringing in its target.
-    assert (untrusted_paths_authority(['linked'], working_dir=folder) or {}).get('linked') == 'none'
+    assert {'vendor', 'linked'} <= paths.keys()
     assert 'escape' not in str(untrusted_paths_authority(['../escape'], working_dir=folder))
     assert not any(key.startswith('~') for key in paths), 'an unknown `~user` is skipped'
     assert untrusted_paths_authority([], working_dir=folder, authority='none') is None

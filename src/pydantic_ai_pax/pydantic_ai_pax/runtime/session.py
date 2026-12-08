@@ -80,6 +80,7 @@ from pydantic_ai_pax.runtime.auxiliary_usage import (
 from pydantic_ai_pax.runtime.capability_guard import CapabilitySetupError, raised_here, setup_errors
 from pydantic_ai_pax.runtime.memory import release_freed_memory_soon
 from pydantic_ai_pax.runtime.monty_cells import MONTY_CELL, MontyCell
+from pydantic_ai_pax.runtime.processes import git_executable
 from pydantic_ai_pax.runtime.project_identity import ProjectIdentity, git_checkout, project_identity
 from pydantic_ai_pax.runtime.project_instructions import ProjectInstructions
 from pydantic_ai_pax.runtime.repl_state import ReplStates
@@ -595,17 +596,17 @@ def _submodule_paths(working_dir: Path) -> list[str]:
     """
     if not (gitmodules := working_dir / '.gitmodules').is_file():
         return []
-    command = [
-        'git',
-        'config',
-        '--file',
-        str(gitmodules),
-        '--no-includes',
-        '--null',
-        '--get-regexp',
-        r'^submodule\..*\.path$',
-    ]
     try:
+        command = [
+            git_executable(),
+            'config',
+            '--file',
+            str(gitmodules),
+            '--no-includes',
+            '--null',
+            '--get-regexp',
+            r'^submodule\..*\.path$',
+        ]
         output = subprocess.run(command, capture_output=True, check=True, timeout=10).stdout
     except (OSError, subprocess.SubprocessError):
         return []
@@ -628,25 +629,21 @@ def untrusted_paths_authority(
 
     That is `DEFAULT_UNTRUSTED_PATHS`, the git submodules `.gitmodules` lists, and `extra`, the `workspace.untrusted_paths`
     setting. A folder whose `authority` is `'none'` already has every path there, so it adds nothing. Only `extra`
-    may name a path outside `working_dir`, absolute or with `~`. A default or submodule that resolves outside it is
-    skipped, so naming it does not bring the target into the workspace; a relative `extra` entry is kept wherever its
-    links lead, as it caps the link itself.
+    may name a path outside `working_dir`, absolute or with `~`; any other entry that leads outside it as written, like
+    `../x`, is skipped. An entry that is a link leaving the folder is kept: it caps the link, and its target no higher.
     """
     if authority == 'none':
         return None
     root = Path(working_dir).resolve()
 
     def inside(path: str) -> bool:
-        resolved = _resolved(root / path)
-        return resolved is not None and resolved.is_relative_to(root)
+        return Path(os.path.normpath(root / path)).is_relative_to(root)
 
     own = (*DEFAULT_UNTRUSTED_PATHS, *_submodule_paths(root))
     entries: dict[str, Authority] = {path: 'none' for path in own if not path.startswith('~') and inside(path)}
     for raw in extra:
         with suppress(RuntimeError):  # An unknown `~user`.
-            if (path := Path(raw).expanduser()).is_absolute() or Path(os.path.normpath(root / raw)).is_relative_to(
-                root
-            ):
+            if (path := Path(raw).expanduser()).is_absolute() or inside(raw):
                 entries[str(path)] = 'none'
     return entries or None
 
