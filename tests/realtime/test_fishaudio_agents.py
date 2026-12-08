@@ -3311,7 +3311,7 @@ async def test_livekit_cassette_record_and_replay_roundtrip(tmp_path: Path, monk
         _TranscriptionEvent('user_prod_real_id', 'seg-u', f'key {secret_val}', True, False, True, True),
         _TranscriptionEvent('agent_1', 'seg-a', 'Hello', True, False, True, True),
         _DataEvent('agent-event', json.dumps({'type': 'ping', 'items': ['Bearer tok_secret', 1]}).encode('utf-8')),
-        _DataEvent('raw-topic', b'\xff\xfe\xfd'),
+        _DataEvent('raw-topic', b'\xff\xfe' + secret_val.encode('utf-8')),
         _ReconnectEvent('reconnecting'),
         _ReconnectEvent('reconnected'),
         _AgentStateEvent('idle'),
@@ -3371,7 +3371,7 @@ async def test_livekit_cassette_record_and_replay_roundtrip(tmp_path: Path, monk
     data_ev = await replay.next_event()
     assert isinstance(data_ev, _DataEvent) and data_ev.topic == 'agent-event'
     assert json.loads(data_ev.payload.decode('utf-8')) == {'type': 'ping', 'items': ['<scrubbed>', 1]}
-    assert await replay.next_event() == _DataEvent('raw-topic', b'\xff\xfe\xfd')
+    assert await replay.next_event() == _DataEvent('raw-topic', b'\xff\xfe')
 
     assert await replay.next_event() == _ReconnectEvent('reconnecting')
     assert replay.is_reconnecting is True

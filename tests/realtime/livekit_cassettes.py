@@ -105,11 +105,13 @@ def _serialize_event(
             payload: Any = _scrub(json.loads(event.payload.decode('utf-8')), secrets=secrets)
             return {'direction': 'received', 'kind': 'data', 'topic': event.topic, 'payload': payload}
         except (UnicodeDecodeError, json.JSONDecodeError):
+            # Never persist unredacted raw bytes from a malformed frame; record a fixed marker so
+            # replay still exercises the parse-error path without risking secret leakage.
             return {
                 'direction': 'received',
                 'kind': 'data',
                 'topic': event.topic,
-                'payload_b64': base64.b64encode(event.payload).decode('ascii'),
+                'invalid_payload': True,
             }
     if isinstance(event, _TranscriptionEvent):
         identity = (
@@ -139,8 +141,8 @@ def _serialize_event(
 def _deserialize_event(entry: dict[str, Any]) -> _TransportEvent:
     kind = entry['kind']
     if kind == 'data':
-        if 'payload_b64' in entry:
-            raw = base64.b64decode(entry['payload_b64'])
+        if entry.get('invalid_payload'):
+            raw = b'\xff\xfe'
         else:
             raw = json.dumps(entry['payload']).encode('utf-8')
         return _DataEvent(topic=entry['topic'], payload=raw)
