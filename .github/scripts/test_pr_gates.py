@@ -1814,11 +1814,40 @@ def test_the_publisher_fails_closed_on_a_verification_it_cannot_use(
     assert merge_group_statuses(github)['github-dir'] == 'failure'
 
 
-def test_the_publisher_fails_closed_on_a_file_a_failed_download_left(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+@pytest.mark.parametrize(
+    ('first', 'again', 'expected'),
+    [
+        ('success', 'skipped', 'success'),
+        ('failure', 'success', 'success'),
+        ('failure', 'failure', 'failure'),
+        ('failure', 'skipped', 'failure'),
+    ],
+    ids=['first-download', 'retry-succeeds', 'retry-fails', 'no-retry'],
+)
+def test_the_publisher_reads_the_file_only_after_a_successful_download(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    first: str,
+    again: str,
+    expected: review_gates.CommitStatus,
+):
+    workflow = _Workflow.model_validate(yaml.load(REVIEW_WORKFLOW.read_text(), Loader=yaml.BaseLoader))
+    expression = workflow.jobs['review-statuses'].steps[-1].env['DOWNLOAD_OUTCOME']
+    # Actions' `&&` and `||` return an operand, as Python's `and` and `or` do.
+    for source, value in {
+        'steps.download.outcome': repr(first),
+        'steps.download-again.outcome': repr(again),
+        '&&': 'and',
+        '||': 'or',
+    }.items():
+        expression = expression.replace(source, value)
+    outcome = str(eval(expression.removeprefix('${{ ').removesuffix(' }}')))
+
     github = stub_main(monkeypatch, tmp_path, {SCRIPT: '100644 1'})
     assert run_verify_job(monkeypatch) == 0
-    assert run_publisher_job(monkeypatch, 'success', download='failure') == 1
-    assert merge_group_statuses(github)['github-dir'] == 'failure'
+    # The file is there in every case: a failed download can leave one behind.
+    assert run_publisher_job(monkeypatch, 'success', download=outcome) == (expected == 'failure')
+    assert merge_group_statuses(github)['github-dir'] == expected
 
 
 def test_the_publisher_reads_no_verification_outside_a_merge_group(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
