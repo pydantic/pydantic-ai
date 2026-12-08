@@ -87,10 +87,12 @@ def _item_property_count(node: dict[object, object]) -> int:
 
 
 def _check_dict_limits(
-    node: dict[object, object], options: int, item_properties: int, *, in_items: bool
-) -> tuple[int, int]:
-    if _is_list(enum := node.get('enum')) and len(enum) > _MAX_ENUM_VALUES:
-        raise ValueError(f'an enum has more than {_MAX_ENUM_VALUES} values')
+    node: dict[object, object], options: int, enum_values: int, item_properties: int, *, in_items: bool
+) -> tuple[int, int, int]:
+    if _is_list(enum := node.get('enum')):
+        enum_values += len(enum)
+        if enum_values > _MAX_ENUM_VALUES:
+            raise ValueError(f'it has more than {_MAX_ENUM_VALUES} enum values')
     options += sum(len(value) for key in _COMBINATORS if _is_list(value := node.get(key)))
     if options > _MAX_SCHEMA_OPTIONS:
         raise ValueError(f'it has more than {_MAX_SCHEMA_OPTIONS} anyOf, allOf and oneOf options')
@@ -100,7 +102,7 @@ def _check_dict_limits(
             raise ValueError(
                 f'array item schemas have more than {_MAX_ITEM_PROPERTIES} properties and required entries'
             )
-    return options, item_properties
+    return options, enum_values, item_properties
 
 
 def _add_bytes(total: int, value: object) -> int:
@@ -129,7 +131,7 @@ def _check_size(schema: object) -> None:
     `properties` and `required` entries per element, so their caps bound the validation work per value.
     """
     stack: list[tuple[object, int, bool]] = [(schema, 0, False)]
-    count = options = item_properties = total_bytes = 0
+    count = options = enum_values = item_properties = total_bytes = 0
     while stack:
         count += 1
         if count > _MAX_SCHEMA_VALUES:
@@ -138,7 +140,9 @@ def _check_size(schema: object) -> None:
         if depth > _MAX_SCHEMA_DEPTH:
             raise ValueError(f'it nests more than {_MAX_SCHEMA_DEPTH} levels deep')
         if _is_dict(node):
-            options, item_properties = _check_dict_limits(node, options, item_properties, in_items=in_items)
+            options, enum_values, item_properties = _check_dict_limits(
+                node, options, enum_values, item_properties, in_items=in_items
+            )
             total_bytes = _add_keys_bytes(total_bytes, node)
             stack.extend(_dict_children(node, depth, in_items))
         elif _is_list(node):

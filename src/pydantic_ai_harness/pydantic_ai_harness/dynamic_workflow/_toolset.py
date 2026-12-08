@@ -226,7 +226,7 @@ A sub-agent with an `output_schema` overload can return a result in a shape you 
 schema with `"type": "object"`, and the call returns a dict validated against it instead of the
 agent's own output. Write nested objects inline. The schema can use only these keywords:
 {keywords}. Keep it within 1,000 values, 64,000 bytes, 32 levels deep, 16 `anyOf`/`allOf`/`oneOf` options in total,
-64 entries per `enum`, and 64 `properties`/`required` entries under `items`.
+64 `enum` entries in total, and 64 `properties`/`required` entries under `items`.
 
 ```python
 finding = await researcher(task="...", output_schema={

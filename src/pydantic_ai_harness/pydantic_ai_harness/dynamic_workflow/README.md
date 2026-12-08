@@ -178,7 +178,7 @@ it can use only the keywords `type`, `properties`, `required`, `additionalProper
 `format`, `title`, `description`, `default` and `examples`. A schema that is not an object schema,
 that uses any other keyword (such as `$ref`, `$defs`, `pattern` or `uniqueItems`), that holds more
 than 1,000 values, exceeds 64,000 bytes, nests more than 32 levels deep, has more than 16 `anyOf`,
-`allOf` and `oneOf` options in total, has an `enum` with more than 64 entries, or has more than 64
+`allOf` and `oneOf` options in total, has more than 64 `enum` entries in total, or has more than 64
 `properties`/`required` entries under `items`, fails the call before it counts against
 `max_agent_calls` (up to 8 rejected schemas per `run_workflow` call). A sub-agent with
 [output validators](https://pydantic.dev/docs/ai/core-concepts/output/#output-validator-functions)

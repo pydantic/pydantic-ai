@@ -437,9 +437,9 @@ Gotchas:
 - `task` is keyword-only in the script. A structured `output_type` arrives as a `dict`: `r['field']`.
 - `WorkflowAgent(agent, allow_output_schema=True)` lets the script pass `output_schema=` (an object JSON
   schema with inline nested objects; `$ref`, `$defs`, `pattern` and `uniqueItems` are rejected, as is
-  more than 1,000 values, 64,000 bytes, 32 nesting levels, 16 `anyOf`/`allOf`/`oneOf` options in total,
-  64 entries per `enum`, or 64 `properties`/`required` entries under `items`, with at most 8 rejected
-  schemas per `run_workflow` call) to replace the child's `output_type` for that call with
+  more than 1,000 values, 64,000 bytes, 32 nesting levels, 16 `anyOf`/`allOf`/`oneOf` options, 64 `enum`
+  entries, or 64 `properties`/`required` entries under `items` in total, with at most 8 rejected schemas
+  per `run_workflow` call) to replace the child's `output_type` for that call with
   `StructuredDict(schema, validate=True)`. The `dict` result is validated against it, and a mismatch is
   retried. A child with output validators fails such a call.
 - Without `sub_agent_usage_limits`, children sharing usage run under the parent `run(usage_limits=...)`;

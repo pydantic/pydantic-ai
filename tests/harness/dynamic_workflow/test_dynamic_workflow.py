@@ -641,7 +641,7 @@ async def test_output_schema_is_shown_only_for_agents_that_allow_it() -> None:
     assert 'A sub-agent with an `output_schema` overload can return a result in a shape you choose' in desc
     assert (
         'Keep it within 1,000 values, 64,000 bytes, 32 levels deep, 16 `anyOf`/`allOf`/`oneOf` options in total,\n'
-        '64 entries per `enum`, and 64 `properties`/`required` entries under `items`.'
+        '64 `enum` entries in total, and 64 `properties`/`required` entries under `items`.'
     ) in desc
     assert desc.split('Available sub-agents:\n\n')[1] == snapshot("""\
 ```python
@@ -805,7 +805,13 @@ await sub(task='x', output_schema={'type': 'object', 'anyOf': options, 'properti
         ),
         (
             "await sub(task='x', output_schema={'type': 'object', 'properties': {'a': {'enum': list(range(65))}}})",
-            'output_schema is not usable: an enum has more than 64 values',
+            'output_schema is not usable: it has more than 64 enum values',
+        ),
+        (
+            """\
+branch = {'enum': list(range(10))}
+await sub(task='x', output_schema={'type': 'object', 'properties': {'a': {'allOf': [branch for _ in range(7)]}}})""",
+            'output_schema is not usable: it has more than 64 enum values',
         ),
         (
             """\
@@ -820,7 +826,7 @@ await sub(task='x', output_schema={'type': 'object', 'properties': {'rows': {'ty
             'output_schema is not usable: array item schemas have more than 64 properties and required entries',
         ),
     ],
-    ids=['combinators', 'enum', 'item-properties', 'item-required'],
+    ids=['combinators', 'enum', 'enum-across-allof', 'item-properties', 'item-required'],
 )
 @requires_jsonschema
 async def test_output_schema_with_too_many_options_is_rejected(code: str, match: str) -> None:
