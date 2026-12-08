@@ -97,7 +97,7 @@ highlight.
 The domain lists apply to `web_search` only. Firecrawl turns them into `site:`
 operators, which some self-hosted search backends treat as hints, so results
 outside them are also dropped before the model sees them. `get_page` reads any
-public `http(s)` URL the model passes; it refuses other schemes, `localhost`,
+public `http(s)` URL the model passes; it refuses overlong URLs, other schemes, `localhost`,
 private, loopback, and link-local IP addresses, and cloud metadata addresses,
 including shorthand IPv4 spellings such as `127.1` or `0x7f000001`. It does not resolve hostnames, since the
 scraper does that, so a self-hosted deployment still needs its own egress
@@ -114,8 +114,9 @@ export FIRECRAWL_API_KEY='fc-...'
 
 Set `FIRECRAWL_API_URL` to point at a self-hosted Firecrawl deployment. It must
 be `https`, except against loopback for local development, and carry no query or
-fragment: the endpoint path is appended to it. A key with whitespace or control
-characters inside is rejected with a `UserError`.
+fragment: the endpoint path is appended to it. Put TLS in front of a
+non-loopback self-hosted deployment, or pass a custom `FirecrawlClient`. A key
+with whitespace or control characters inside is rejected with a `UserError`.
 
 To configure either explicitly rather than through the environment, pass a
 client:

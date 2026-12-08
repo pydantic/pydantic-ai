@@ -28,6 +28,10 @@ from pydantic_ai_harness._web_search import defer_to_native_web_search
 FIRECRAWL_MAX_RESULTS = 100
 """The most results one Firecrawl search returns; the API rejects a larger `limit`."""
 
+# Titles and URLs come from third-party pages, so they are bounded like bodies.
+_MAX_TITLE_CHARS = 300
+_MAX_URL_CHARS = 2048
+
 _PAGE_CONTENT_TAG = register_tag('page_content')
 
 FirecrawlExtractionMode = Literal['highlights', 'full_page']
@@ -184,6 +188,10 @@ def _text(value: object) -> str:
     return value if isinstance(value, str) else ''
 
 
+def _title(value: object) -> str | None:
+    return one_line(_text(value))[:_MAX_TITLE_CHARS].rstrip() or None
+
+
 def _format_result(title: str | None, url: str, body: str) -> str:
     """Render one result as labelled metadata lines followed by its body text."""
     lines = [f'Title: {title or "(untitled)"}', f'URL: {url}']
@@ -213,16 +221,18 @@ def _in_domains(host: str, domains: Sequence[str]) -> bool:
 
 
 def _check_page_url(url: str) -> None:
-    """Refuse a URL a scraper should not fetch: one that is not `http(s)`, or names a private or metadata address.
+    """Refuse a URL a scraper should not fetch: overlong, not `http(s)`, or naming a private or metadata address.
 
     A self-hosted Firecrawl fetches from inside your network, and the model picks the URL.
     A hostname is not resolved here, since the scraper resolves it, not this process.
     """
+    if len(url) > _MAX_URL_CHARS:
+        raise ModelRetry(f'URL exceeds {_MAX_URL_CHARS} characters, which `get_page` does not read.')
     try:
         parsed = httpx2.URL(url)
     except httpx2.InvalidURL:
         parsed = None
-    if parsed is None or parsed.scheme not in ('http', 'https') or not parsed.host:
+    if parsed is None or parsed.scheme not in ('http', 'https') or not parsed.host or any(c.isspace() for c in url):
         raise ModelRetry(f'{url!r} is not an absolute http(s) URL.')
     host = _domain(parsed.host)
     address = _ip_address(host)
@@ -343,19 +353,26 @@ class FirecrawlSearchToolset(FunctionToolset[AgentDepsT]):
 
         Page text can't pass for another result: a full page is framed in a `<page_content>` tag, and a
         highlight goes on one line. A result whose scrape failed has no markdown, so its highlight stands in.
+        When domain filters are configured, full-page markdown is attached only if the scraped page's final
+        URL (`metadata.url`) is present and passes the same domain policy.
         """
         markdown = _text(result.get('markdown')) if self._full_page else ''
+        if markdown and (self._include_domains or self._exclude_domains):
+            metadata = result.get('metadata')
+            final_url = _text(metadata.get('url')).strip() if is_mapping(metadata) else ''
+            if not self._is_usable_result_url(final_url):
+                markdown = ''
         if markdown:
             return wrap(_PAGE_CONTENT_TAG, truncate_head_within(markdown, self._max_text_chars))
         return truncate_head_within(one_line(_text(result.get('description'))), self._max_text_chars)
 
     def _is_usable_result_url(self, url: str) -> bool:
-        """Whether a result URL is one to show: well formed, and inside the domain lists.
+        """Whether a result URL is one to show: well formed, bounded, and inside the domain lists.
 
         Firecrawl applies the lists as `site:` operators, which some self-hosted search
         backends treat as hints, so they are enforced on what comes back as well.
         """
-        if not url or any(char.isspace() for char in url):
+        if not url or len(url) > _MAX_URL_CHARS or any(char.isspace() for char in url):
             return False
         host = _host(url)
         if host is None:
@@ -390,7 +407,7 @@ class FirecrawlSearchToolset(FunctionToolset[AgentDepsT]):
             url = _text(result.get('url')).strip()
             if not self._is_usable_result_url(url):
                 continue
-            title = one_line(_text(result.get('title'))) or None
+            title = _title(result.get('title'))
             sources.setdefault(url, title)
             sections.append(_format_result(title, url, self._result_body(result)))
             if len(sections) >= self._max_results:
@@ -430,8 +447,13 @@ class FirecrawlSearchToolset(FunctionToolset[AgentDepsT]):
         markdown = _text(page.get('markdown'))
         if not markdown:
             raise ModelRetry(f'No content could be retrieved for {url!r}. Check the URL or try another page.')
-        resolved = one_line(_text(details.get('url'))) or url
-        title = one_line(_text(details.get('title'))) or None
+        raw_resolved = _text(details.get('url')).strip()
+        resolved = (
+            raw_resolved
+            if raw_resolved and len(raw_resolved) <= _MAX_URL_CHARS and not any(char.isspace() for char in raw_resolved)
+            else url
+        )
+        title = _title(details.get('title'))
         return ToolReturn(
             _format_result(title, resolved, truncate_head_within(markdown, self._max_text_chars)),
             metadata={'sources': _source_list({resolved: title})},

@@ -420,6 +420,72 @@ class TestFirecrawlSearchToolset:
         )
 
     @pytest.mark.parametrize(
+        'domains',
+        [{'include_domains': ['a.dev']}, {'exclude_domains': ['evil.example']}],
+    )
+    async def test_web_search_full_page_checks_redirect_target_against_domain_filters(
+        self, domains: dict[str, list[str]]
+    ):
+        client = FakeClient(
+            results=[
+                {
+                    'url': 'https://a.dev/ok',
+                    'title': 'Ok',
+                    'description': 'Ok highlight.',
+                    'markdown': '# Allowed',
+                    'metadata': {'url': 'https://docs.a.dev/final'},
+                },
+                {
+                    'url': 'https://a.dev/redirect',
+                    'title': 'Redirect',
+                    'description': 'Fallback.',
+                    'markdown': '# Off-domain secret',
+                    'metadata': {'url': 'https://evil.example/secret'},
+                },
+                {
+                    'url': 'https://a.dev/no-meta',
+                    'title': 'No meta',
+                    'description': 'Missing final URL.',
+                    'markdown': '# Unverified',
+                },
+            ]
+        )
+        toolset = FirecrawlSearch[None](client=client, extraction_mode='full_page', **domains).get_toolset()  # pyright: ignore[reportArgumentType]
+
+        returned = await toolset.web_search('cats')
+
+        assert _text(returned) == (
+            "Found 3 results for 'cats':\n\n"
+            'Title: Ok\nURL: https://a.dev/ok\n\n<page_content># Allowed</page_content>\n\n---\n\n'
+            'Title: Redirect\nURL: https://a.dev/redirect\n\nFallback.\n\n---\n\n'
+            'Title: No meta\nURL: https://a.dev/no-meta\n\nMissing final URL.'
+        )
+
+    async def test_titles_and_citation_urls_are_bounded(self):
+        long_title = 't' * 500
+        overlong_url = f'https://a.dev/{"x" * 2050}'
+        client = FakeClient(
+            results=[
+                {'url': overlong_url, 'title': 'Dropped'},
+                {'url': 'https://a.dev/one', 'title': long_title, 'description': 'Hi.'},
+            ],
+            page={'markdown': '# Page', 'metadata': {'url': overlong_url, 'title': long_title}},
+        )
+        toolset = FirecrawlSearch[None](client=client).get_toolset()
+
+        search_return = await toolset.web_search('cats')
+        assert search_return.metadata == {'sources': [FirecrawlSource(url='https://a.dev/one', title='t' * 300)]}
+        assert f'Title: {"t" * 300}\nURL: https://a.dev/one' in _text(search_return)
+
+        page_return = await toolset.get_page('https://a.dev/start')
+        assert page_return.metadata == {'sources': [FirecrawlSource(url='https://a.dev/start', title='t' * 300)]}
+        assert _text(page_return) == f'Title: {"t" * 300}\nURL: https://a.dev/start\n\n# Page'
+
+        with pytest.raises(ModelRetry, match='URL exceeds 2048 characters'):
+            await toolset.get_page(overlong_url)
+        assert client.urls == ['https://a.dev/start']
+
+    @pytest.mark.parametrize(
         'url',
         [
             'file:///etc/passwd',
