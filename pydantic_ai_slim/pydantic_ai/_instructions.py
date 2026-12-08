@@ -810,6 +810,12 @@ class LoweredInstructions:
             self.values[change.id] = (change.content, change.authority)
         return restated
 
+    def supersede(self, part: ModelRequestPart | ModelResponsePart) -> None:
+        """Forget the block `part` takes over, if it's a statement at `'operator'` authority for a lowered block's id."""
+        if isinstance(part, InstructionDeltaPart) and part.id in self.values and not is_lowered_statement(part):
+            self.values.pop(part.id)
+            self.changed.discard(part.id)
+
 
 def lowered_block_id(capability: AbstractCapability[Any]) -> str:
     """The key a capability below `'operator'` authority states its instructions under; see `lowered_instruction_id`.

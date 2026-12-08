@@ -8,16 +8,19 @@ the messages it receives, which are what `prepare_messages` produced.
 from __future__ import annotations as _annotations
 
 from dataclasses import dataclass
-from typing import Any
 
 import pytest
 
 from pydantic_ai import Agent, RunContext
+from pydantic_ai._instructions import lowered_instruction_id
 from pydantic_ai.capabilities import Capability
 from pydantic_ai.messages import (
+    Authority,
+    CapabilityPart,
     InstructionDeltaPart,
     ModelMessage,
     ModelRequest,
+    ModelRequestPart,
     ModelResponse,
     SystemPromptPart,
     TextContent,
@@ -93,7 +96,6 @@ async def test_changed_instruction_is_restated_at_the_end_and_never_stored():
     received: list[list[ModelMessage]] = []
     history = await run_modes(agent_receiving(received, RESTATING), 'English', 'French', 'French')
 
-    restatement = ('system', '<pyai:context id="agent:mode">\nReply in French.\n</pyai:context>')
     assert [texts(messages[-1]) for messages in received] == snapshot(
         [
             [('user', 'Go on.')],
@@ -112,7 +114,6 @@ Reply in French.
             [('user', 'Go on.'), ('system', '<pyai:context id="agent:mode">\nReply in French.\n</pyai:context>')],
         ]
     )
-    assert texts(received[1][-1])[-1] == restatement
 
     # The record stays append-only: one change, no system prompt part, and nothing restated.
     stored = [part for message in history if isinstance(message, ModelRequest) for part in message.parts]
@@ -168,7 +169,7 @@ class Notes:
     count: int = 1
 
 
-def lowered_agent(received: list[list[ModelMessage]], authority: Any) -> Agent[Notes, str]:
+def lowered_agent(received: list[list[ModelMessage]], authority: Authority) -> Agent[Notes, str]:
     capability = Capability[Notes](id='notes')
 
     @capability.instructions
@@ -205,7 +206,7 @@ async def test_operator_authority_is_restated_as_a_system_message():
 
 
 @pytest.mark.parametrize('authority', ['none', 'user'])
-async def test_lowered_authority_is_restated_as_the_framed_data_its_change_was(authority: str):
+async def test_lowered_authority_is_restated_as_the_framed_data_its_change_was(authority: Authority):
     """A capability's instructions below operator authority are restated at that authority, never as a system message."""
     received: list[list[ModelMessage]] = []
     await lowered_agent(received, authority).run('Hi', deps=Notes())
@@ -222,6 +223,33 @@ async def test_lowered_authority_is_restated_as_the_framed_data_its_change_was(a
     )
     assert framing[1] == ('user', '<capability_instructions>The count is 2.</capability_instructions>')
     assert 'count' not in framing[0][1]
+
+
+@pytest.mark.parametrize('withdrawal', [None, 'Now operator text.'])
+def test_a_lowered_block_taken_over_at_operator_authority_is_not_restated(withdrawal: str | None):
+    """An operator-authority statement of a block that was lowered ends it: the lowered text isn't repeated again."""
+    block = lowered_instruction_id('notes')
+
+    def request(*parts: ModelRequestPart) -> ModelRequest:
+        return ModelRequest(parts=[UserPromptPart('Go on.'), *parts])
+
+    messages: list[ModelMessage] = [
+        request(InstructionDeltaPart(id=block, content='one', authority='user')),
+        ModelResponse(parts=[TextPart('ok')]),
+        request(InstructionDeltaPart(id=block, content='two', authority='user')),
+        ModelResponse(parts=[TextPart('ok')]),
+        request(InstructionDeltaPart(id=block, content=withdrawal)),
+    ]
+    model = FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart('ok')]), profile=RESTATING)
+
+    last = model.prepare_messages(messages)[-1]
+    assert isinstance(last, ModelRequest)
+    assert not [part for part in last.parts if isinstance(part, CapabilityPart)]
+    assert [text for kind, text in texts(last) if kind == 'system'][-1:] == [
+        '<pyai:context id="capability:notes">\nThis context has been withdrawn.\n</pyai:context>'
+        if withdrawal is None
+        else '<pyai:context id="capability:notes">\nNow operator text.\n</pyai:context>'
+    ]
 
 
 async def test_restatement_is_not_added_to_a_history_that_ends_in_a_response():

@@ -5832,6 +5832,8 @@ def _project_instruction_state(
         opened_at = window_boundary_index(message) if index == current_start else -1
         for part_index, part in enumerate(message.parts):
             in_loads_window = (index, part_index) >= loads_start
+            # An operator-authority statement of a block that was lowered ends it, so it isn't restated again.
+            lowered.supersede(part)
             if is_lowered_statement(part):
                 parts.extend(_project_lowered_statement(part, lowered, in_window=in_loads_window, message=message))
             elif in_loads_window and loaded.tracks(part):
