@@ -292,7 +292,7 @@ async def test_for_run_outside_a_run_needs_no_state() -> None:
 
 
 def test_state_must_be_declared_as_a_class_var() -> None:
-    with pytest.raises((TypeError, RuntimeError)) as exc_info:
+    with pytest.raises(RuntimeError) as exc_info:
 
         @dataclass
         class Misdeclared(AbstractCapability[Any]):  # pyright: ignore[reportUnusedClass]
@@ -300,6 +300,7 @@ def test_state_must_be_declared_as_a_class_var() -> None:
 
     # Python 3.11 wraps an error raised in `__set_name__` in a `RuntimeError`.
     error = exc_info.value.__cause__ or exc_info.value
+    assert isinstance(error, UserError)
     assert str(error) == snapshot(
         '`Misdeclared.counts` must be declared as `ClassVar[CapabilityState[...]]`: state lives on the run, and '
         'configuration goes in fields.'

@@ -305,7 +305,7 @@ class RequestCounter(AbstractCapability[Any]):
         return result
 ```
 
-- Without `ClassVar`, declaring it raises `TypeError`: state must never become a field, constructor parameter or agent-spec key.
+- Without `ClassVar`, declaring it raises `UserError`: state must never become a field, constructor parameter or agent-spec key.
 - `scope='run'` (default) lasts until the run ends, through `after_run` and `wrap_run`; it survives the capability being unloaded and reloaded, so keep limits and budgets there. `scope='activation'` is dropped after `on_deactivate` returns (which can still read it), so a reload starts fresh.
 - A `for_run()` copy and the instance it was made from share the value, so a toolset built on the construction-time instance reads the run's state.
 - Reading it inside a durable unit (Temporal activity, DBOS step, Prefect task, any engine) raises `UserError`. Read it in a hook, which runs in workflow code, and pass what the tool or `@durable_operation` needs as an argument.

@@ -83,7 +83,7 @@ class CapabilityState(Generic[StateT]):
         # one: each spells `ClassVar` when printed. Without `ClassVar`, `@dataclass` and Pydantic would make the state a
         # field, and so configuration.
         if annotation is not None and 'ClassVar' not in str(annotation):
-            raise TypeError(
+            raise UserError(
                 f'`{owner.__name__}.{name}` must be declared as `ClassVar[CapabilityState[...]]`: state lives on the '
                 'run, and configuration goes in fields.'
             )
