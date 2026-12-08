@@ -4557,7 +4557,10 @@ async def test_durability_unregistered_model_instance_errors(client: Client):
 
 
 async def test_per_run_hooks_only_capability_allowed_inside_workflow():
-    """Temporal permits hooks-only per-run capabilities but rejects executing toolsets."""
+    """Temporal permits hooks-only per-run capabilities but rejects executing toolsets.
+
+    Not a VCR test: the workflow context is faked to reach the guard, which makes no provider request.
+    """
 
     @dataclass
     class _BaseOne(AbstractCapability[None]):
