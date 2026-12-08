@@ -302,30 +302,30 @@ def _json_types(property_schema: dict[str, Any]) -> set[str]:
     return types
 
 
-def _copy_args(value: Any, memo: dict[int, Any] | None = None) -> Any:
+def _copy_args(value: Any, *, memo: dict[int, Any] | None = None) -> Any:
     """Copy the dicts, lists and tuples in tool call arguments, so a tool stage can work on its own copy of them.
 
     Other values are kept as they are: validated arguments can hold objects that can't be copied, or whose
     identity matters to the tool, such as a client resolved by a validator.
     """
-    # Exact classes only; comparing `kind` rather than narrowing `value` keeps it typed as `Any`.
-    kind = value.__class__
-    if kind not in (dict, list, tuple):
+    # Exact classes only; comparing `cls` rather than narrowing `value` keeps it typed as `Any`.
+    cls = value.__class__
+    if cls not in (dict, list, tuple):
         return value
     memo = {} if memo is None else memo
     if id(value) in memo:
         return memo[id(value)]
-    if kind is dict:
+    if cls is dict:
         mapping: dict[Any, Any] = {}
         memo[id(value)] = mapping
-        mapping.update((k, _copy_args(v, memo)) for k, v in value.items())
+        mapping.update((k, _copy_args(v, memo=memo)) for k, v in value.items())
         return mapping
-    if kind is list:
+    if cls is list:
         items: list[Any] = []
         memo[id(value)] = items
-        items.extend(_copy_args(v, memo) for v in value)
+        items.extend(_copy_args(v, memo=memo) for v in value)
         return items
-    return tuple(_copy_args(v, memo) for v in value)
+    return tuple(_copy_args(v, memo=memo) for v in value)
 
 
 @dataclass
