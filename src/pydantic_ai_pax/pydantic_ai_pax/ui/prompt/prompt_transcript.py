@@ -287,6 +287,11 @@ class Render(Protocol):
     def __call__(self, *, source: str, width: int) -> str: ...
 
 
+def _empty_render(*, source: str, width: int) -> str:
+    del source, width
+    return ''
+
+
 class MarkdownBlock(io.StringIO):
     """One assistant text or thinking part, kept as Markdown so a new width or theme renders it again.
 
@@ -378,6 +383,17 @@ class MarkdownBlock(io.StringIO):
         """Freeze a cancelled part, keeping its preview: nothing will replace it now."""
         self._stream.keep_preview()
         self.freeze()
+
+    def clear(self) -> None:
+        """Drop this block's rows, e.g. when provisional text folds into a compact process block."""
+        self.source = ''
+        self._stream = _Lines(max_chars=self._stream.max_chars, max_lines=self._stream.max_lines)
+        self.streaming = False
+        self._resized_while_streaming = False
+        self._render = _empty_render
+        self.expanded = None
+        self._rows, self._continued = ((), ()), ()
+        self._changed()
 
     def _lines(self, *, width: int) -> list[_Line]:
         key = (width, theme.name())

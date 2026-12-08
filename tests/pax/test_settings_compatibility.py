@@ -303,6 +303,8 @@ def test_upgrade_legacy_database_preserves_data(tmp_path: Path, version: int, ha
     assert store.load().update_channel == 'stable'
     # Databases from before grouped tool calls keep one line per call.
     assert store.load().tool_calls == 'detailed'
+    # Databases from before compact transcript mode keep the full transcript layout.
+    assert store.load().transcript == 'full'
     # Databases without a saved `run.permissions` now default to `auto`.
     assert store.load().permissions == 'auto'
     # Older databases show the model in delegated-task rows unless the user turns it off.
@@ -600,6 +602,21 @@ def test_session_import_is_on_for_databases_from_before_the_setting(tmp_path: Pa
         connection.execute("INSERT INTO settings VALUES ('sessions.import_external', 'false')")
     loaded = SettingsStore(path).load()
     assert loaded.session_import_external is False and loaded.session_namer is False
+
+
+def test_transcript_display_defaults_to_full_and_persists_compact(tmp_path: Path) -> None:
+    """Older databases have no `display.transcript` row and stay `full`; saving `compact` preserves `display.tool_calls`."""
+    path = tmp_path / 'config.db'
+    store = SettingsStore(path)
+    store.set('display.tool_calls', 'grouped')
+    assert store.load().transcript == 'full'
+    assert store.load().tool_calls == 'grouped'
+    store.set('display.transcript', 'compact')
+    reopened = SettingsStore(path).load()
+    assert reopened.transcript == 'compact'
+    assert reopened.tool_calls == 'grouped'
+    store.reset('display.transcript')
+    assert SettingsStore(path).load().transcript == 'full'
 
 
 @pytest.mark.parametrize('value_json', ['false', 'true'])

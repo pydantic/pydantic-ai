@@ -155,7 +155,9 @@ EXPAND_HINT = 'ctrl+o to expand'
 """Ends a live result row whose output Ctrl+O can show."""
 
 
-def _draw_row(console: Console, *, text: str, role: str, label: str, log: str | None, hint: bool) -> None:
+def draw_result_row(
+    console: Console, *, text: str, role: str, label: str = '', log: str | None = None, hint: bool = False
+) -> None:
     """Print a result row at `console`'s width, naming the call `label` last when it is not under its header.
 
     `role` is resolved when the row is drawn, so a row drawn again after a theme change takes its colours.
@@ -173,6 +175,36 @@ def _draw_row(console: Console, *, text: str, role: str, label: str, log: str | 
         row.truncate(console.width, overflow='ellipsis')
         # The path wraps rather than clips, so it stays usable.
         console.print(row + Text(f' · log {terminal_text(log, keep="")}', style=muted))
+
+
+def tool_failure_reason(event: FunctionToolResultEvent, *, change: FileChangeRequestedEvent | None = None) -> str:
+    """One-line reason a tool call failed, was retried, or had its file change refused; empty on success."""
+    if event.part.outcome != 'success':
+        if event.part.retry is not None and event.part.retry.cause == 'validation_error':
+            # Its reason is a dump of validation errors, not a sentence.
+            return 'invalid arguments'
+        lines = event.part.model_response_str(wrap_if_error=False).strip().splitlines()
+        return lines[0] if lines else event.part.outcome
+    # A refused file change still succeeds, telling the model why nothing changed.
+    if not (change and change.cancelled):
+        return ''
+    refusal = (change.cancel_reason or '').strip().split('\n', 1)[0]
+    return f'refused: {refusal or "not approved"}'
+
+
+def print_diff(console: Console, diff: str, *, truncated: bool) -> None:
+    """Print a file diff with syntax highlighting on terminals, plus a truncation note if clipped."""
+    safe_diff = terminal_text(diff).rstrip('\n')
+    if safe_diff:
+        if console.is_terminal:
+            # Termflow drops file and hunk headers, so a diff of headers only renders no rows.
+            if rendered := theme.diff_renderer().render(safe_diff):
+                console.file.write(rendered + '\n')
+                console.file.flush()
+        else:
+            console.print(safe_diff, markup=False, highlight=False)
+    if truncated:
+        console.print('Diff truncated.', style=theme.color(theme.MUTED))
 
 
 def _row_ansi(
@@ -329,7 +361,7 @@ class ToolOutput:
         if not under_header:
             self.separate()
         label = '' if under_header else self._labels.get(tool_call_id, name)
-        draw = partial(_draw_row, text=text, role=role, label=label, log=log)
+        draw = partial(draw_result_row, text=text, role=role, label=label, log=log)
         self._blank_owed = False
         self._owed = None
         surface = self.console.file
@@ -378,7 +410,7 @@ class ToolOutput:
 
     def render_result(self, event: FunctionToolResultEvent) -> None:
         """Mark a call that failed, was refused, was interrupted, or has to be retried; a success shows only a native call's summary."""
-        reason = self._failure_reason(event)
+        reason = tool_failure_reason(event, change=self._changes.get(event.part.tool_call_id))
         pending = self._outputs.pop(event.part.tool_call_id, None)
         if pending is not None and isinstance(event.part.content, str):
             block, pid = pending
@@ -391,20 +423,6 @@ class ToolOutput:
             summary = event.part.model_response_str().strip().split('\n', 1)[0]
             self._row(event.part.tool_call_id, summary, role=theme.MUTED, name=event.part.tool_name)
             self.console.print()
-
-    def _failure_reason(self, event: FunctionToolResultEvent) -> str:
-        if event.part.outcome != 'success':
-            if event.part.retry is not None and event.part.retry.cause == 'validation_error':
-                # Its reason is a dump of validation errors, not a sentence.
-                return 'invalid arguments'
-            lines = event.part.model_response_str(wrap_if_error=False).strip().splitlines()
-            return lines[0] if lines else event.part.outcome
-        # A refused file change still succeeds, telling the model why nothing changed.
-        request = self._changes.get(event.part.tool_call_id)
-        if not (request and request.cancelled):
-            return ''
-        refusal = (request.cancel_reason or '').strip().split('\n', 1)[0]
-        return f'refused: {refusal or "not approved"}'
 
     def _shell_chunk(self, event: CommandOutputEvent) -> None:
         preview = self._shells.setdefault(event.tool_call_id, ShellPreview())
@@ -468,17 +486,7 @@ class ToolOutput:
     def _diff(self, diff: str, *, truncated: bool) -> None:
         self.separate()
         # Neither form ends in a newline, so the blank line printed below is a row of its own.
-        safe_diff = terminal_text(diff).rstrip('\n')
-        if safe_diff:
-            if self.console.is_terminal:
-                # Termflow drops file and hunk headers, so a diff of headers only renders no rows.
-                if rendered := theme.diff_renderer().render(safe_diff):
-                    self.console.file.write(rendered + '\n')
-                    self.console.file.flush()
-            else:
-                self.console.print(safe_diff, markup=False, highlight=False)
-        if truncated:
-            self.console.print('Diff truncated.', style=theme.color(theme.MUTED))
+        print_diff(self.console, diff, truncated=truncated)
         self.console.print()
 
     def abort(self) -> None:

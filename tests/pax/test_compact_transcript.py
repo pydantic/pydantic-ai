@@ -1,0 +1,801 @@
+"""AGY-style compact transcript mode (`display.transcript = compact`): bounded turn process and Ctrl+O expansion."""
+
+import io
+from dataclasses import dataclass
+from pathlib import Path
+
+import pytest
+from prompt_toolkit.application import create_app_session
+from prompt_toolkit.input import create_pipe_input
+from prompt_toolkit.output import DummyOutput
+from rich.console import Console, RenderableType
+from rich.text import Text
+
+from pydantic_ai import (
+    Agent,
+    AgentStreamEvent,
+    CapabilityEvent,
+    FunctionToolCallEvent,
+    FunctionToolResultEvent,
+    PartDeltaEvent,
+    PartEndEvent,
+    PartStartEvent,
+    TextPart,
+    TextPartDelta,
+    ThinkingPart,
+    ThinkingPartDelta,
+)
+from pydantic_ai.messages import (
+    ModelMessage,
+    ModelRequest,
+    ModelResponse,
+    NativeToolCallPart,
+    NativeToolReturnPart,
+    RetryInfo,
+    ToolCallPart,
+    ToolRetryCause,
+    ToolReturnPart,
+    UserPromptPart,
+)
+from pydantic_ai.models.test import TestModel
+from pydantic_ai_harness.file_system import FileChangeRequestedEvent, FileEditedEvent, FileWrittenEvent
+from pydantic_ai_harness.shell import CommandFinishedEvent, CommandOutputEvent, CommandStartedEvent
+from pydantic_ai_harness.step_persistence.conversations import SqliteSessionStore
+from pydantic_ai_pax import StreamRenderer, chat
+from pydantic_ai_pax.commands import set_completions
+from pydantic_ai_pax.config import Settings, resolve_settings
+from pydantic_ai_pax.config.project_settings import SAFE_PROJECT_KEYS, widens
+from pydantic_ai_pax.config.settings_store import SettingsStore
+from pydantic_ai_pax.runtime.sandbox_calls import (
+    DelegationCallStartedEvent,
+    DelegationToolCallEvent,
+    SandboxCallFinishedEvent,
+    SandboxCallStartedEvent,
+)
+from pydantic_ai_pax.runtime.session import Session
+from pydantic_ai_pax.ui.menus.field_menu import CUSTOM, FieldMenu
+from pydantic_ai_pax.ui.menus.set_menu import SettingsSource
+from pydantic_ai_pax.ui.menus.transcript_preview import transcript_preview
+from pydantic_ai_pax.ui.prompt.prompt_surface import PromptSurface
+from pydantic_ai_pax.ui.rendering import theme
+from pydantic_ai_pax.ui.rendering.compact_transcript import CompactTranscript
+from pydantic_ai_pax.ui.rendering.history import render_history
+from pydantic_ai_pax.ui.rendering.rendering import print_prompt, render_markdown
+from tests.pax.menu_script import make_context
+
+
+@dataclass(kw_only=True)
+class _UnrelatedEvent(CapabilityEvent, namespace='test', name='compact_unrelated'):
+    pass
+
+
+def _call(name: str, call_id: str, **args: object) -> FunctionToolCallEvent:
+    return FunctionToolCallEvent(part=ToolCallPart(name, args, tool_call_id=call_id))
+
+
+def _result(
+    name: str,
+    call_id: str,
+    content: str = 'ok',
+    *,
+    outcome: str = 'success',
+    retry: RetryInfo[ToolRetryCause] | None = None,
+) -> FunctionToolResultEvent:
+    return FunctionToolResultEvent(
+        part=ToolReturnPart(
+            name,
+            content,
+            tool_call_id=call_id,
+            outcome='failed' if outcome == 'failed' else 'retried' if outcome == 'retried' else 'success',
+            retry=retry,
+        )
+    )
+
+
+def _live(
+    *,
+    width: int = 100,
+    show_thinking: bool = True,
+    smooth: bool = False,
+    tool_calls: str = 'detailed',
+    show_tool_output: bool = False,
+    renderers: tuple[object, ...] = (),
+    clock_values: list[float] | None = None,
+) -> tuple[PromptSurface, StreamRenderer]:
+    surface = PromptSurface(output=io.StringIO(), size=lambda: (width, 30))
+    console = Console(file=surface, force_terminal=True, color_system='truecolor', width=width)
+    ticks = iter(clock_values) if clock_values is not None else None
+    renderer = StreamRenderer(
+        console,
+        stop_loading=lambda: None,
+        show_thinking=show_thinking,
+        show_tool_output=show_tool_output,
+        tool_calls='grouped' if tool_calls == 'grouped' else 'detailed',
+        transcript='compact',
+        renderers=renderers,  # pyright: ignore[reportArgumentType]
+        smooth=smooth,
+        clock=(lambda: next(ticks)) if ticks is not None else (lambda: 0.0),
+    )
+    return surface, renderer
+
+
+def _rows(surface: PromptSurface, *, width: int = 100) -> list[str]:
+    lines = [Text.from_ansi(row).plain for row in surface.transcript.frame(width=width, height=200).rows]
+    while lines and not lines[-1]:
+        lines.pop()
+    return lines
+
+
+def test_setting_validation_completion_and_safe_project_key() -> None:
+    assert Settings().transcript == 'full'
+    assert resolve_settings({'display.transcript': 'compact'}).transcript == 'compact'
+    assert resolve_settings({'display.transcript': 'full'}).transcript == 'full'
+    with pytest.raises(ValueError):
+        resolve_settings({'display.transcript': 'minimal'})
+    assert tuple(set_completions(['display.transcript', ''])) == ('full', 'compact')
+    assert 'display.transcript' in SAFE_PROJECT_KEYS
+    assert not widens('display.transcript', 'compact', saved=Settings())
+
+
+def test_set_menu_previews_transcript_modes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    full = Text.from_ansi(transcript_preview('full', width=70)).plain
+    compact = Text.from_ansi(transcript_preview('compact', width=70)).plain
+    assert 'Thinking Checking the test failure' in full
+    assert '● edit_file src/app.py' in full
+    assert '- old' in full and '+ new' in full
+    assert '○ Thought for 4s (Checking the test failure in app.py.)' in compact
+    assert '● Explored 2 files (app.py, util.py)' in compact
+    assert '● Edited 1 file (app.py)' in compact
+    assert '● Ran 2 commands (pytest -q, ruff check)' in compact
+    assert '- old' not in compact
+    assert 'Fixed the check and tests pass.' in compact
+
+    context, _ = make_context(tmp_path)
+    menu = FieldMenu(SettingsSource(context))
+    row = menu.row_for('display.transcript')
+    assert row is not None and row.choices == ('full', 'compact')
+    output = io.StringIO()
+    monkeypatch.setattr('sys.stdout', output)
+    monkeypatch.setenv('COLUMNS', '100')
+    monkeypatch.setenv('LINES', '30')
+    keys = iter(['down', 'enter'])
+    monkeypatch.setattr('pydantic_ai_pax.ui.menus.field_menu.menu_key', lambda: next(keys))
+    result = menu.build_choices(row).run()
+    assert result.item is not None and result.item.value == 'compact'
+    plain = Text.from_ansi(output.getvalue().replace('\r\n', '\n')).plain
+    assert '● Explored 2 files (app.py, util.py)' in plain
+    keys = iter(['down', 'down', 'enter'])
+    result = menu.build_choices(row).run()
+    assert result.item is not None and result.item.value == CUSTOM
+
+
+async def test_consecutive_same_kind_actions_collapse_with_previews_and_status_dots() -> None:
+    surface, renderer = _live(width=100)
+    await renderer.on_stream_event(_call('read_file', 'r1', path='docs/herdr.md'))
+    await renderer.on_stream_event(_call('file_info', 'r2', path='docs/agent-messaging.md'))
+    await renderer.on_stream_event(_call('list_files', 'r3', path='src/pax', glob='*.py'))
+    await renderer.on_stream_event(_call('grep', 'r4', pattern='StreamRenderer', path='src'))
+    await renderer.on_stream_event(_call('search_files', 'r5', pattern='*.md'))
+    await renderer.on_stream_event(_call('read_file', 'r6', file='bad-arg'))
+    # While pending, the dot is muted.
+    pending_ansi = surface.transcript.frame(width=100, height=20).rows[0]
+    console = Console(force_terminal=True, color_system='truecolor')
+    assert Text.from_ansi(pending_ansi).get_style_at_offset(console, 0).color == console.get_style(theme.MUTED).color
+
+    for call_id, name in (
+        ('r1', 'read_file'),
+        ('r2', 'file_info'),
+        ('r3', 'list_files'),
+        ('r4', 'grep'),
+        ('r5', 'search_files'),
+        ('r6', 'read_file'),
+    ):
+        await renderer.on_stream_event(_result(name, call_id))
+
+    # Once all calls in the group succeed, the dot turns SUCCESS.
+    done_ansi = surface.transcript.frame(width=100, height=20).rows[0]
+    assert Text.from_ansi(done_ansi).get_style_at_offset(console, 0).color == console.get_style(theme.SUCCESS).color
+
+    # Native MCP tool call + failure turns the dot ERROR.
+    mcp_call = NativeToolCallPart(
+        tool_name='mcp_server:chrome-devtools',
+        args={'action': 'call_tool', 'tool_name': 'list_pages', 'tool_args': {}},
+        tool_call_id='m1',
+        provider_name='anthropic',
+    )
+    await renderer.on_stream_event(PartEndEvent(index=1, part=mcp_call))
+    mcp_return = NativeToolReturnPart(
+        tool_name='mcp_server:chrome-devtools',
+        content={'is_error': True, 'content': [{'text': 'browser closed'}]},
+        tool_call_id='m1',
+        provider_name='anthropic',
+    )
+    await renderer.on_stream_event(PartStartEvent(index=2, part=mcp_return))
+    # Client-side mcp_ prefixed tool also groups as MCP.
+    await renderer.on_stream_event(_call('mcp_github__list_prs', 'm2', repo='pydantic/pydantic-ai'))
+    await renderer.on_stream_event(_result('mcp_github__list_prs', 'm2'))
+    # Generic custom tool.
+    await renderer.on_stream_event(_call('lookup_ticket', 't1', ticket='123'))
+    await renderer.on_stream_event(_result('lookup_ticket', 't1'))
+    await renderer.finish()
+
+    rendered = _rows(surface, width=100)
+    assert rendered[0].startswith('● Explored 3 files, 1 listing, 2 searches (+2 · ')
+    assert rendered[1] == '● Called 2 MCP tools (chrome-devtools/list_pages, mcp_github__list_prs)'
+    assert rendered[2] == '● Called 1 tool (lookup_ticket) · ctrl+o to expand'
+    mcp_row_ansi = surface.transcript.frame(width=100, height=20).rows[1]
+    assert Text.from_ansi(mcp_row_ansi).get_style_at_offset(console, 0).color == console.get_style(theme.ERROR).color
+
+
+async def test_run_code_wrapper_noise_is_hidden_in_both_arrival_orders() -> None:
+    surface, renderer = _live(width=100)
+    # Order A: slow stream where `run_code` arrives BEFORE its nested sandbox calls.
+    await renderer.on_stream_event(_call('run_code', 'rc1', code='print(await shell(command="git status"))'))
+    assert _rows(surface) == []
+    await renderer.on_stream_event(
+        SandboxCallStartedEvent(call=ToolCallPart('shell', {'command': 'git status'}, tool_call_id='rc1__0'))
+    )
+    await renderer.on_stream_event(
+        SandboxCallFinishedEvent(result=ToolReturnPart('shell', 'clean', tool_call_id='rc1__0'))
+    )
+    await renderer.on_stream_event(_result('run_code', 'rc1'))
+
+    # Order B: eager execution where nested sandbox call arrives BEFORE `run_code`.
+    await renderer.on_stream_event(
+        SandboxCallStartedEvent(call=ToolCallPart('read_file', {'path': 'src/app.py'}, tool_call_id='rc2__0'))
+    )
+    await renderer.on_stream_event(
+        SandboxCallFinishedEvent(result=ToolReturnPart('read_file', 'ok', tool_call_id='rc2__0'))
+    )
+    await renderer.on_stream_event(_call('run_code', 'rc2', code='print(await read_file(path="src/app.py"))'))
+    await renderer.on_stream_event(_result('run_code', 'rc2'))
+
+    # Pure Python `run_code` with no nested calls surfaces as `Ran 1 script`.
+    await renderer.on_stream_event(_call('run_code', 'rc3', code='total = 2 + 2\nprint(total)'))
+    await renderer.on_stream_event(_result('run_code', 'rc3', '4'))
+
+    # Wrapper `run_code` that fails in Python after a successful inner call surfaces the error.
+    await renderer.on_stream_event(
+        SandboxCallStartedEvent(call=ToolCallPart('read_file', {'path': 'a.py'}, tool_call_id='rc4__0'))
+    )
+    await renderer.on_stream_event(
+        SandboxCallFinishedEvent(result=ToolReturnPart('read_file', 'ok', tool_call_id='rc4__0'))
+    )
+    await renderer.on_stream_event(_result('run_code', 'rc4', 'NameError: x', outcome='failed'))
+
+    # Wrapper `run_code` whose inner call already failed does not duplicate the failure.
+    await renderer.on_stream_event(
+        SandboxCallStartedEvent(call=ToolCallPart('read_file', {'path': 'missing.py'}, tool_call_id='rc5__0'))
+    )
+    await renderer.on_stream_event(
+        SandboxCallFinishedEvent(
+            result=ToolReturnPart('read_file', 'not found', tool_call_id='rc5__0', outcome='failed')
+        )
+    )
+    await renderer.on_stream_event(_result('run_code', 'rc5', 'not found', outcome='failed'))
+    await renderer.finish()
+
+    assert _rows(surface, width=100) == [
+        '● Ran 1 command (git status)',
+        '● Explored 1 file (app.py)',
+        '● Ran 1 script (total = 2 + 2)',
+        '● Explored 1 file (a.py)',
+        '● Ran 1 script (run_code)',
+        '● Explored 1 file (missing.py) · ctrl+o to expand',
+    ]
+
+
+async def test_thinking_collapses_with_duration_or_without_and_respects_show_thinking() -> None:
+    surface, renderer = _live(width=100, smooth=True, clock_values=[10.0, 163.0, 170.0, 170.0, 180.0, 180.2])
+    await renderer.on_stream_event(PartStartEvent(index=0, part=ThinkingPart('')))
+    await renderer.on_stream_event(PartDeltaEvent(index=0, delta=ThinkingPartDelta(content_delta=None)))
+    await renderer.on_stream_event(PartDeltaEvent(index=0, delta=ThinkingPartDelta(content_delta='   ')))
+    assert _rows(surface) == []  # Empty/whitespace-only thinking stays hidden until text arrives.
+    await renderer.on_stream_event(
+        PartDeltaEvent(index=0, delta=ThinkingPartDelta(content_delta='**Path resolution**'))
+    )
+    assert _rows(surface) == ['○ Thinking… (Path resolution) · ctrl+o to expand']
+    await renderer.on_stream_event(PartDeltaEvent(index=0, delta=ThinkingPartDelta(content_delta='\nmore details')))
+    await renderer.on_stream_event(PartEndEvent(index=0, part=ThinkingPart('**Path resolution**\nmore details')))
+    # Empty signature-only thinking produces no row.
+    empty = ThinkingPart('', signature='enc')
+    await renderer.on_stream_event(PartStartEvent(index=1, part=empty))
+    await renderer.on_stream_event(PartEndEvent(index=1, part=empty))
+    # Prefix-only thinking renders without parenthesized preview.
+    await renderer.on_stream_event(PartStartEvent(index=2, part=ThinkingPart('###')))
+    await renderer.on_stream_event(PartEndEvent(index=2, part=ThinkingPart('###')))
+    await renderer.finish()
+    assert _rows(surface) == [
+        '○ Thought for 2m 33s (Path resolution)',
+        '○ Thought for <1s · ctrl+o to expand',
+    ]
+
+    # Non-timed replay (`smooth=False`) omits bogus `0s`.
+    replay_surface, replay = _live(width=100, smooth=False)
+    await replay.on_stream_event(PartStartEvent(index=0, part=ThinkingPart('# Checking config\nbody')))
+    await replay.on_stream_event(PartEndEvent(index=0, part=ThinkingPart('# Checking config\nbody')))
+    await replay.finish()
+    assert _rows(replay_surface) == ['○ Thought (Checking config) · ctrl+o to expand']
+
+    # `show_thinking=False` hides thinking completely.
+    hidden_surface, hidden = _live(width=100, show_thinking=False)
+    await hidden.on_stream_event(PartStartEvent(index=0, part=ThinkingPart('secret thought')))
+    await hidden.on_stream_event(PartEndEvent(index=0, part=ThinkingPart('secret thought')))
+    await hidden.on_stream_event(PartStartEvent(index=1, part=TextPart('Final answer.')))
+    await hidden.on_stream_event(PartEndEvent(index=1, part=TextPart('Final answer.')))
+    await hidden.finish()
+    assert _rows(hidden_surface) == ['Final answer.']
+
+
+async def test_intermediate_text_and_file_diffs_fold_into_process_and_ctrl_o_expands() -> None:
+    surface, renderer = _live(width=100, tool_calls='grouped', show_tool_output=True)
+    print_prompt(renderer.console, 'fix the bug')
+
+    # Intermediate text emitted BEFORE tool calls (streamed via deltas).
+    await renderer.on_stream_event(PartStartEvent(index=0, part=TextPart('')))
+    await renderer.on_stream_event(PartDeltaEvent(index=0, delta=TextPartDelta(content_delta='Let me check app.py.')))
+    await renderer.on_stream_event(PartEndEvent(index=0, part=TextPart('Let me check app.py.')))
+    assert renderer.rendered_text is True
+
+    # Tool calls fold the intermediate text into the process block.
+    await renderer.on_stream_event(_call('edit_file', 'e1', path='src/app.py'))
+    assert renderer.rendered_text is False
+    await renderer.on_stream_event(
+        FileEditedEvent(
+            path='src/app.py',
+            root_dir='/tmp',
+            content_hash='h1',
+            diff='-old_line\n+new_line',
+            truncated=True,
+            tool_call_id='e1',
+        )
+    )
+    await renderer.on_stream_event(_result('edit_file', 'e1'))
+
+    # Second edit to the same file keeps unique file count = 1; write to a second file -> Modified 2 files.
+    await renderer.on_stream_event(_call('edit_file', 'e2', path='src/app.py'))
+    await renderer.on_stream_event(_result('edit_file', 'e2'))
+    await renderer.on_stream_event(_call('write_file', 'w1', path='src/new.py'))
+    await renderer.on_stream_event(
+        FileChangeRequestedEvent(
+            path='src/new.py',
+            root_dir='/tmp',
+            operation='write',
+            diff='+brand_new',
+            truncated=False,
+            tool_call_id='w1',
+        )
+    )
+    await renderer.on_stream_event(
+        FileWrittenEvent(path='src/new.py', root_dir='/tmp', content_hash='h2', tool_call_id='w1')
+    )
+    await renderer.on_stream_event(_result('write_file', 'w1'))
+
+    # Shell command with secret-masked output captured from tool result.
+    await renderer.on_stream_event(_call('shell', 's1', command='pytest -q'))
+    await renderer.on_stream_event(CommandStartedEvent(tool_call_id='s1', command='pytest -q', pid=42))
+    await renderer.on_stream_event(CommandOutputEvent(tool_call_id='s1', text='raw secret\n'))
+    await renderer.on_stream_event(
+        CommandFinishedEvent(
+            tool_call_id='s1',
+            exit_code=0,
+            pid=42,
+            output_path='/tmp/out',
+            status_path='/tmp/status',
+            line_count=1,
+            truncated=False,
+        )
+    )
+    await renderer.on_stream_event(_result('shell', 's1', '1 passed in 0.1s\n[pid: 42]'))
+
+    # Final reply starts empty and arrives via deltas (including an empty delta).
+    await renderer.on_stream_event(PartStartEvent(index=5, part=TextPart('')))
+    await renderer.on_stream_event(PartDeltaEvent(index=5, delta=TextPartDelta(content_delta='')))
+    await renderer.on_stream_event(PartDeltaEvent(index=5, delta=TextPartDelta(content_delta='All fixed and green.')))
+    await renderer.on_stream_event(PartEndEvent(index=5, part=TextPart('All fixed and green.')))
+    await renderer.finish()
+    assert renderer.rendered_text is True
+
+    collapsed = _rows(surface, width=100)
+    assert collapsed == [
+        '> fix the bug',
+        '',
+        '● Modified 2 files (app.py, new.py)',
+        '● Ran 1 command (pytest -q) · ctrl+o to expand',
+        '',
+        'All fixed and green.',
+    ]
+    # Cleared provisional text block stays empty when rendered at a different width.
+    assert 'Let me check app.py.' not in '\n'.join(_rows(surface, width=80))
+    assert 'Let me check app.py.' not in '\n'.join(collapsed)
+    assert 'old_line' not in '\n'.join(collapsed)
+    assert 'raw secret' not in '\n'.join(collapsed)
+
+    # Ctrl+O expands intermediate text, full diffs, shell header, exit row, and masked output.
+    surface.transcript.toggle_details()
+    expanded = '\n'.join(_rows(surface, width=100))
+    assert 'Let me check app.py.' in expanded
+    assert '● edit_file src/app.py' in expanded
+    assert '- old_line' in expanded and '+ new_line' in expanded
+    assert 'Diff truncated.' in expanded
+    assert '● write_file src/new.py' in expanded
+    assert '+ brand_new' in expanded
+    assert '● shell pytest -q' in expanded
+    assert '  ⎿ exit 0 · 1 line' in expanded
+    assert '    1 passed in 0.1s' in expanded
+    assert 'raw secret' not in expanded
+    assert expanded.index('Let me check app.py.') < expanded.index('● edit_file src/app.py')
+    assert expanded.index('1 passed in 0.1s') < expanded.index('All fixed and green.')
+
+    # Pressing Ctrl+O again collapses right back.
+    surface.transcript.toggle_details()
+    assert _rows(surface, width=100) == collapsed
+
+
+async def test_long_turn_folds_middle_actions_and_surfaces_folded_failures() -> None:
+    surface, renderer = _live(width=100)
+    # Create 9 alternating groups -> head 3 + fold (3 groups) + tail 3 = 7 rows.
+    await renderer.on_stream_event(PartStartEvent(index=0, part=ThinkingPart('Initial plan')))
+    await renderer.on_stream_event(PartEndEvent(index=0, part=ThinkingPart('Initial plan')))
+    await renderer.on_stream_event(_call('read_file', 'c1', path='a.py'))
+    await renderer.on_stream_event(_result('read_file', 'c1'))
+    await renderer.on_stream_event(_call('shell', 'c2', command='echo 1'))
+    await renderer.on_stream_event(_result('shell', 'c2'))
+    # Folded middle groups covering every fold noun (read, command, edit, mcp, script, tool, thought) + failure:
+    await renderer.on_stream_event(_call('read_file', 'c3', path='b.py'))
+    await renderer.on_stream_event(_result('read_file', 'c3'))
+    await renderer.on_stream_event(_call('shell', 'c4', command='false'))
+    await renderer.on_stream_event(_result('shell', 'c4', 'boom', outcome='failed'))
+    await renderer.on_stream_event(_call('edit_file', 'c5', path='b.py'))
+    await renderer.on_stream_event(_result('edit_file', 'c5'))
+    await renderer.on_stream_event(_call('mcp_srv__ping', 'c5m'))
+    await renderer.on_stream_event(_result('mcp_srv__ping', 'c5m'))
+    await renderer.on_stream_event(_call('run_code', 'c5s', code='1 + 1'))
+    await renderer.on_stream_event(_result('run_code', 'c5s'))
+    await renderer.on_stream_event(_call('custom_lookup', 'c5t'))
+    await renderer.on_stream_event(_result('custom_lookup', 'c5t'))
+    await renderer.on_stream_event(PartStartEvent(index=6, part=ThinkingPart('Mid thought')))
+    await renderer.on_stream_event(PartEndEvent(index=6, part=ThinkingPart('Mid thought')))
+    # Tail 3 groups:
+    await renderer.on_stream_event(_call('write_file', 'c6', path='c.py'))
+    await renderer.on_stream_event(_result('write_file', 'c6'))
+    await renderer.on_stream_event(_call('shell', 'c7', command='pytest'))
+    await renderer.on_stream_event(_result('shell', 'c7'))
+    await renderer.on_stream_event(PartStartEvent(index=9, part=ThinkingPart('Final wrap up')))
+    await renderer.on_stream_event(PartEndEvent(index=9, part=ThinkingPart('Final wrap up')))
+    await renderer.finish()
+
+    lines = _rows(surface, width=140)
+    assert len(lines) == 7
+    assert lines == [
+        '○ Thought (Initial plan)',
+        '● Explored 1 file (a.py)',
+        '● Ran 1 command (echo 1)',
+        '… 7 more actions (1 read, 1 command, 1 edit, 1 MCP tool, 1 script, 1 tool, 1 thought, 1 failed) …',
+        '● Wrote 1 file (c.py)',
+        '● Ran 1 command (pytest)',
+        '○ Thought (Final wrap up) · ctrl+o to expand',
+    ]
+
+    # A long turn with zero folded failures omits the `, N failed` suffix.
+    clean_surface, clean = _live(width=100)
+    for index in range(8):
+        name = 'read_file' if index % 2 == 0 else 'shell'
+        arg = {'path': f'f{index}.py'} if name == 'read_file' else {'command': f'cmd {index}'}
+        await clean.on_stream_event(_call(name, f'ok-{index}', **arg))
+        await clean.on_stream_event(_result(name, f'ok-{index}'))
+    await clean.finish()
+    clean_lines = _rows(clean_surface, width=100)
+    assert len(clean_lines) == 7
+    assert clean_lines[3] == '… 2 more actions (1 command, 1 read) …'
+
+
+async def test_width_resize_hint_truncation_and_theme_repaint() -> None:
+    surface, renderer = _live(width=100)
+    await renderer.on_stream_event(_call('shell', 's1', command='a_very_long_command_name_that_exceeds_fifty_columns'))
+    await renderer.on_stream_event(_result('shell', 's1'))
+    await renderer.finish()
+
+    # Medium width keeps the expand hint by truncating the preview.
+    medium = _rows(surface, width=55)
+    assert len(medium) == 1
+    assert medium[0].endswith(' · ctrl+o to expand')
+    assert len(medium[0]) <= 55
+
+    # Very narrow width drops the hint so the summary gets full room.
+    narrow = _rows(surface, width=30)
+    assert len(narrow) == 1
+    assert 'ctrl+o to expand' not in narrow[0]
+    assert narrow[0].startswith('● Ran 1 command')
+
+    # Theme switch repaints the compact block in the new palette.
+    with theme.use(lambda: 'default'):
+        default_ansi = surface.transcript.frame(width=100, height=20).rows[0]
+    with theme.use(lambda: 'tokyo_night'):
+        themed_ansi = surface.transcript.frame(width=100, height=20).rows[0]
+    assert default_ansi != themed_ansi
+
+
+async def test_non_tty_buffers_turn_and_prints_compact_summary_before_final_reply() -> None:
+    output = io.StringIO()
+    console = Console(file=output, width=100, color_system=None)
+    renderer = StreamRenderer(console, stop_loading=lambda: None, transcript='compact', smooth=False)
+    await renderer.on_stream_event(PartStartEvent(index=0, part=TextPart('Intermediate note.')))
+    await renderer.on_stream_event(PartEndEvent(index=0, part=TextPart('Intermediate note.')))
+    await renderer.on_stream_event(_call('read_file', 'r1', path='src/a.py'))
+    await renderer.on_stream_event(_result('read_file', 'r1'))
+    await renderer.on_stream_event(PartStartEvent(index=1, part=TextPart('Final ')))
+    await renderer.on_stream_event(PartDeltaEvent(index=1, delta=TextPartDelta(content_delta='reply.')))
+    await renderer.on_stream_event(PartEndEvent(index=1, part=TextPart('Final reply.')))
+    assert output.getvalue() == ''  # Buffered until turn end on non-TTY.
+    await renderer.finish()
+
+    text = output.getvalue()
+    assert 'Intermediate note.' not in text
+    assert 'ctrl+o to expand' not in text
+    assert text == '● Explored 1 file (a.py)\n\nFinal reply.\n\n'
+
+    # Non-TTY abort with no open text block flushes accumulated process cleanly.
+    abort_out = io.StringIO()
+    abort_renderer = StreamRenderer(
+        Console(file=abort_out, width=100, color_system=None),
+        stop_loading=lambda: None,
+        transcript='compact',
+        smooth=False,
+    )
+    await abort_renderer.on_stream_event(_call('shell', 's-empty', command=''))
+    await abort_renderer.abort()
+    assert abort_out.getvalue() == '● Ran 1 command\n\n'
+
+
+async def test_resume_history_replays_turns_in_compact_mode_with_ctrl_o(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    messages: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('first task')], run_id='r1'),
+        ModelResponse(
+            parts=[
+                ThinkingPart('Checking files'),
+                TextPart('Inspecting a.py first.'),
+                ToolCallPart('read_file', {'path': 'src/a.py'}, tool_call_id='t1'),
+            ],
+            run_id='r1',
+        ),
+        ModelRequest(parts=[ToolReturnPart('read_file', 'contents', tool_call_id='t1')], run_id='r1'),
+        ModelResponse(parts=[TextPart('First done.')], run_id='r1'),
+        ModelRequest(parts=[UserPromptPart('second task')], run_id='r2'),
+        ModelResponse(
+            parts=[
+                NativeToolCallPart(tool_name='web_search', tool_call_id='w1'),
+                NativeToolReturnPart('web_search', [{'url': 'https://ai.pydantic.dev/'}], tool_call_id='w1'),
+                TextPart('Second done.'),
+            ],
+            run_id='r2',
+        ),
+    ]
+    surface, renderer = _live(width=100, smooth=False)
+    await render_history(messages, console=renderer.console, renderer=renderer)
+    assert _rows(surface, width=100) == [
+        '> first task',
+        '',
+        '○ Thought (Checking files)',
+        '● Explored 1 file (a.py) · ctrl+o to expand',
+        '',
+        'First done.',
+        '',
+        '> second task',
+        '',
+        '● Called 1 tool (web_search) · ctrl+o to expand',
+        '',
+        'Second done.',
+    ]
+    surface.transcript.toggle_details()
+    expanded = '\n'.join(_rows(surface, width=100))
+    assert 'Thinking Checking files' in expanded
+    assert 'Inspecting a.py first.' in expanded
+    assert '● read_file src/a.py' in expanded
+    assert '  ⎿ 1 result: ai.pydantic.dev' in expanded
+
+    # End-to-end startup `--resume` honors `Settings.transcript = 'compact'`.
+    monkeypatch.chdir(tmp_path)
+
+    def read_file(path: str) -> str:
+        return path
+
+    prior = Session(
+        Agent(TestModel(custom_output_text='resumed answer'), tools=[read_file]),
+        deps=None,
+        conversations=SqliteSessionStore(database=tmp_path / 'sessions.db'),
+        workspace=tmp_path,
+    )
+    await prior.prompt('check file')
+    out = io.StringIO()
+    with create_pipe_input() as pipe, create_app_session(input=pipe, output=DummyOutput()):
+        pipe.send_text('/exit\r')
+        await chat(
+            Agent(TestModel()),
+            deps=None,
+            console=Console(file=out, width=100),
+            store=SettingsStore(tmp_path / 'settings.db'),
+            settings=Settings(model=None, session_namer=False, transcript='compact'),
+            resume=prior.summary.id,
+        )
+    assert '● Explored 1 file (a)\n\nresumed answer' in out.getvalue()
+
+
+async def test_edge_cases_refusal_background_shell_plugins_delegations_abort_and_surface_switch() -> None:
+    def render_note(event: AgentStreamEvent) -> RenderableType | None:
+        if isinstance(event, FunctionToolCallEvent) and event.part.tool_name == 'ask_user_question':
+            return Text('Question shown')
+        return None
+
+    surface, renderer = _live(width=100, renderers=(render_note,))
+
+    # Intermediate text before plugin-rendered tool call folds into note-only block before plugin output.
+    await renderer.on_stream_event(PartStartEvent(index=0, part=TextPart('About to ask you.')))
+    await renderer.on_stream_event(PartEndEvent(index=0, part=TextPart('About to ask you.')))
+    await renderer.on_stream_event(_call('ask_user_question', 'q1', prompt='Continue?'))
+    assert _rows(surface) == [
+        '○ 1 intermediate note (About to ask you.) · ctrl+o to expand',
+        '',
+        'Question shown',
+    ]
+
+    # Delegations and unrelated capability events stay out of the compact block.
+    await renderer.on_stream_event(DelegationCallStartedEvent(call=ToolCallPart('delegate', {}, tool_call_id='d__0')))
+    await renderer.on_stream_event(DelegationToolCallEvent(part=ToolCallPart('delegate', {}, tool_call_id='d1')))
+    await renderer.on_stream_event(_result('delegate', 'd1'))
+    await renderer.on_stream_event(_UnrelatedEvent())
+
+    # Standalone CommandFinishedEvent before any shell call is ignored.
+    await renderer.on_stream_event(
+        CommandFinishedEvent(
+            tool_call_id='no-such-shell',
+            exit_code=0,
+            pid=99,
+            output_path='/tmp/none',
+            status_path='/tmp/none',
+            line_count=0,
+            truncated=False,
+        )
+    )
+
+    # Standalone CommandStartedEvent (with and without id) + background/zero-line/failing CommandFinishedEvent.
+    await renderer.on_stream_event(CommandStartedEvent(tool_call_id=None, command='\n   \n', pid=7))
+    # Interleave a non-shell call so `_latest_tool('shell')` skips past it.
+    await renderer.on_stream_event(_call('read_file', 'r-between', path='mid.py'))
+    await renderer.on_stream_event(
+        CommandFinishedEvent(
+            tool_call_id=None,
+            exit_code=None,
+            pid=7,
+            output_path='/tmp/bg.log',
+            status_path='/tmp/bg.status',
+            line_count=2,
+            truncated=False,
+        )
+    )
+    await renderer.on_stream_event(CommandStartedEvent(tool_call_id='rc_bad__0', command='\n  echo hi', pid=8))
+    await renderer.on_stream_event(
+        CommandFinishedEvent(
+            tool_call_id='rc_bad__0',
+            exit_code=2,
+            pid=8,
+            output_path='/tmp/fail.log',
+            status_path='/tmp/fail.status',
+            line_count=0,
+            truncated=False,
+        )
+    )
+    await renderer.on_stream_event(_result('shell', 'rc_bad__0', 'command failed', outcome='failed'))
+    await renderer.on_stream_event(CommandStartedEvent(tool_call_id='direct-fail', command='exit 3', pid=9))
+    await renderer.on_stream_event(
+        CommandFinishedEvent(
+            tool_call_id='direct-fail',
+            exit_code=3,
+            pid=9,
+            output_path='/tmp/fail2.log',
+            status_path='/tmp/fail2.status',
+            line_count=0,
+            truncated=False,
+        )
+    )
+
+    # Shell with non-validating args and edit/write capability events (including operation='edit' and call_id=None).
+    await renderer.on_stream_event(_call('shell', 's-bad-args', command=123))
+    await renderer.on_stream_event(_result('shell', 's-bad-args'))
+    await renderer.on_stream_event(
+        FileChangeRequestedEvent(
+            path='edited.py',
+            root_dir='/tmp',
+            operation='edit',
+            diff='-a\n+b',
+            truncated=False,
+            tool_call_id=None,
+        )
+    )
+    await renderer.on_stream_event(
+        FileEditedEvent(
+            path='edited.py', root_dir='/tmp', content_hash='h', diff='-a\n+b', truncated=False, tool_call_id=None
+        )
+    )
+    await renderer.on_stream_event(
+        FileChangeRequestedEvent(
+            path='denied.py',
+            root_dir='/tmp',
+            operation='write',
+            diff='+no',
+            truncated=False,
+            cancelled=True,
+            cancel_reason='user declined',
+            tool_call_id='w-denied',
+        )
+    )
+    await renderer.on_stream_event(
+        FileWrittenEvent(path='denied.py', root_dir='/tmp', content_hash='h', tool_call_id='w-denied')
+    )
+    await renderer.on_stream_event(_result('write_file', 'w-denied'))
+    await renderer.on_stream_event(_result('ghost_tool', 'orphan-ok'))  # Ignored on success.
+    await renderer.on_stream_event(
+        _result('ghost_tool', 'orphan-err', 'invalid', outcome='retried', retry=RetryInfo(cause='validation_error'))
+    )
+    # Sandbox child id without `__` prefix is handled harmlessly, and pending run_code flushes on close.
+    await renderer.on_stream_event(
+        SandboxCallStartedEvent(call=ToolCallPart('read_file', {'path': 'x.py'}, tool_call_id='plain'))
+    )
+    await renderer.on_stream_event(_call('run_code', 'rc-pending', code='x = 1'))
+
+    # Expand mid-turn before `finish()` (trailing_blank=False), then finish.
+    surface.transcript.toggle_details()
+    assert '● shell' in '\n'.join(_rows(surface, width=100))
+    surface.transcript.toggle_details()
+
+    # Empty text part at turn end is cleared cleanly.
+    await renderer.on_stream_event(PartStartEvent(index=8, part=TextPart('')))
+    await renderer.on_stream_event(PartEndEvent(index=8, part=TextPart('')))
+    await renderer.finish()
+
+    surface.transcript.toggle_details()
+    expanded = '\n'.join(_rows(surface, width=100))
+    assert '  ⎿ running in background · 2 lines · log /tmp/bg.log' in expanded
+    assert '  ⎿ exit 2' in expanded
+    assert '  ⎿ command failed' in expanded
+    assert '● edit_file edited.py' in expanded
+    assert '● write_file denied.py' in expanded
+    assert '  ⎿ refused: user declined' in expanded
+    assert '  ⎿ invalid arguments' in expanded
+
+    # Mid-turn surface switch closes the old surface block and starts fresh on the new surface, then abort freezes partial reply.
+    await renderer.on_stream_event(_call('read_file', 'r-before-switch', path='before.py'))
+    other = PromptSurface(output=io.StringIO(), size=lambda: (100, 30))
+    renderer.console.file = other
+    await renderer.on_stream_event(_call('read_file', 'r-other', path='other.py'))
+    await renderer.on_stream_event(PartStartEvent(index=9, part=TextPart('Partial reply\n')))
+    await renderer.abort()
+    assert '● Explored 1 file (other.py) · ctrl+o to expand' in _rows(other, width=100)
+    assert 'Partial reply' in _rows(other, width=100)
+
+    # Smooth live streaming: folding provisional text (including whitespace-only) and aborting an active writer.
+    smooth_surface, smooth_renderer = _live(width=100, smooth=True)
+    await smooth_renderer.on_stream_event(PartStartEvent(index=0, part=TextPart('   ')))
+    await smooth_renderer.on_stream_event(_call('read_file', 's-r1', path='smooth.py'))
+    await smooth_renderer.on_stream_event(_result('read_file', 's-r1'))
+    await smooth_renderer.on_stream_event(PartStartEvent(index=1, part=TextPart('Streaming reply\n')))
+    await smooth_renderer.abort()
+    assert '● Explored 1 file (smooth.py) · ctrl+o to expand' in _rows(smooth_surface, width=100)
+
+    # Mid-turn surface switch while streaming text continues seamlessly on the new surface.
+    _, switch_renderer = _live(width=100)
+    switch_b = PromptSurface(output=io.StringIO(), size=lambda: (100, 30))
+    await switch_renderer.on_stream_event(PartStartEvent(index=0, part=TextPart('First half ')))
+    switch_renderer.console.file = switch_b
+    await switch_renderer.on_stream_event(PartDeltaEvent(index=0, delta=TextPartDelta(content_delta='second half')))
+    await switch_renderer.on_stream_event(PartEndEvent(index=0, part=TextPart('First half second half')))
+    await switch_renderer.finish()
+    assert _rows(switch_b, width=100) == ['First half second half']
+
+    # `CompactTranscript.add_tool_call` ignores a `run_code` call already marked as a wrapper.
+    compact = CompactTranscript(Console(file=io.StringIO(), width=100), render_markdown=render_markdown)
+    compact.note_sandbox_parent('already__0')
+    compact.add_tool_call(_call('run_code', 'already', code='pass'))
+    assert not compact.has_entries

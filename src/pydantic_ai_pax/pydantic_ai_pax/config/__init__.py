@@ -35,6 +35,8 @@ STORED_MAIN_CHANNEL = 'bleeding'
 """`main`'s former name, still what is saved for it: older builds accept only this name."""
 ToolCallDisplay = Literal['detailed', 'grouped']
 TOOL_CALL_DISPLAYS: tuple[ToolCallDisplay, ...] = get_args(ToolCallDisplay)
+TranscriptDisplay = Literal['full', 'compact']
+TRANSCRIPT_DISPLAYS: tuple[TranscriptDisplay, ...] = get_args(TranscriptDisplay)
 TrustLevel = Literal['trusted', 'untrusted']
 FooterField = Literal[
     'model',
@@ -321,6 +323,14 @@ class Settings(BaseModel):
             'and growing as the session needs room. Takes effect next start.'
         ),
     )
+    transcript: TranscriptDisplay = Field(
+        default='full',
+        description=(
+            'How each turn renders: full prints thinking, intermediate text, tool calls, and file diffs as '
+            'they arrive; compact folds a turn into a bounded process summary between the prompt and final '
+            'reply that Ctrl+O expands, overriding display.tool_calls.'
+        ),
+    )
     tool_calls: ToolCallDisplay = Field(
         default='detailed',
         description=(
@@ -422,6 +432,7 @@ SETTING_FIELDS = {
     'display.footer_fields': 'footer_fields',
     'display.splash': 'splash',
     'display.full_screen': 'full_screen',
+    'display.transcript': 'transcript',
     'display.tool_calls': 'tool_calls',
     'display.tool_output': 'tool_output',
     'display.shell_lines': 'shell_lines',
@@ -482,6 +493,7 @@ STRING_SETTINGS = frozenset(
         'run.permissions',
         'display.theme',
         'display.spinner',
+        'display.transcript',
         'display.tool_calls',
         'updates.channel',
     }

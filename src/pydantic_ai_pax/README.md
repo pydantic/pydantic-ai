@@ -226,7 +226,10 @@ show it under the row, or `/set display.tool_output true` to always print a prev
 model always gets the full output. Consecutive file reads, searches, and listings share one
 line, such as `● Explored 3 files, 2 searches`, and <kbd>Ctrl</kbd>+<kbd>O</kbd> lists each
 call under it. To list fewer lines, `/set display.tool_calls grouped` counts calls in a row
-instead, such as `● shell 4, grep 2`. That style prints no result rows.
+instead, such as `● shell 4, grep 2`. That style prints no result rows. To keep your prompt
+visible above the final reply on multi-step turns, `/set display.transcript compact` folds
+thinking, intermediate text, tool calls, and file diffs into a bounded process summary that
+<kbd>Ctrl</kbd>+<kbd>O</kbd> expands in full.
 
 ### Questions from the model
 

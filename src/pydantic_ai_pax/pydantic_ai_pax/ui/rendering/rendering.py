@@ -2,8 +2,10 @@
 
 import io
 import re
+import time
 from collections.abc import Callable, Sequence
 from copy import deepcopy
+from dataclasses import dataclass
 from functools import partial
 from typing import IO
 
@@ -45,12 +47,19 @@ from pydantic_ai import (
     ThinkingPart,
     ThinkingPartDelta,
 )
-from pydantic_ai_pax.config import ToolCallDisplay
-from pydantic_ai_pax.runtime.sandbox_calls import DelegationToolCallEvent, SandboxCallOrder
+from pydantic_ai_harness.file_system import FileEditedEvent, FileWrittenEvent
+from pydantic_ai_harness.shell import CommandStartedEvent
+from pydantic_ai_pax.config import ToolCallDisplay, TranscriptDisplay
+from pydantic_ai_pax.runtime.sandbox_calls import (
+    DelegationToolCallEvent,
+    SandboxCallOrder,
+    SandboxCallStartedEvent,
+)
 from pydantic_ai_pax.ui.prompt.prompt_selection import trim_url
 from pydantic_ai_pax.ui.prompt.prompt_surface import PromptSurface
 from pydantic_ai_pax.ui.prompt.prompt_transcript import DROP, PREVIEW, MarkdownBlock
 from pydantic_ai_pax.ui.rendering import theme
+from pydantic_ai_pax.ui.rendering.compact_transcript import CompactTranscript
 from pydantic_ai_pax.ui.rendering.explored_group import ExploredGroup
 from pydantic_ai_pax.ui.rendering.grep_output import GrepOutput
 from pydantic_ai_pax.ui.rendering.markdown_table import table_lines
@@ -401,6 +410,7 @@ def render_markdown(
     thinking: bool,
     colors: ColorSystemName | None,
     continuation: tuple[Parser, str] | None = None,
+    hyperlinks: bool = True,
 ) -> str:
     """Render a whole part as the stream did, for a width or theme it was not streamed at.
 
@@ -416,7 +426,7 @@ def render_markdown(
         output=LinkOutput(output=output),
         console=console,
         thinking=thinking,
-        hyperlinks=True,
+        hyperlinks=hyperlinks,
         continuation=continuation,
     )
     *lines, rest = source.split('\n')
@@ -426,6 +436,14 @@ def render_markdown(
         markdown.line(rest)
     markdown.finish()
     return output.getvalue()
+
+
+@dataclass
+class _ProvisionalText:
+    """Assistant text streamed or buffered before we know whether another tool call will fold it."""
+
+    text: str = ''
+    block: MarkdownBlock | None = None
 
 
 class StreamRenderer:
@@ -443,8 +461,10 @@ class StreamRenderer:
         grep_lines: int = 20,
         tool_arg_chars: int = 40,
         tool_calls: ToolCallDisplay = 'detailed',
+        transcript: TranscriptDisplay = 'full',
         renderers: Sequence[Callable[[AgentStreamEvent], RenderableType | None]] = (),
         smooth: bool = True,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         """`smooth=False` writes each part at once, for history that has already streamed."""
         self.console = console
@@ -453,11 +473,28 @@ class StreamRenderer:
         self._sandbox_calls = SandboxCallOrder()
         self.show_tool_output = show_tool_output
         self.tool_arg_chars = tool_arg_chars
+        self._compact = (
+            CompactTranscript(
+                console,
+                tool_arg_chars=tool_arg_chars,
+                measure_thinking=smooth,
+                clock=clock,
+                render_markdown=render_markdown,
+            )
+            if transcript == 'compact'
+            else None
+        )
+        self._compact_thinking_index: int | None = None
+        self._provisional_texts: list[_ProvisionalText] = []
         self._tool_output = ToolOutput(
             console, shell_lines=shell_lines, show_output=show_tool_output, tool_calls=tool_calls
         )
         self._grep_output = GrepOutput(self._tool_output, lines=grep_lines, show_output=show_tool_output)
-        self._group = ToolCallGroup(console, colors=color_system(console)) if tool_calls == 'grouped' else None
+        self._group = (
+            ToolCallGroup(console, colors=color_system(console))
+            if self._compact is None and tool_calls == 'grouped'
+            else None
+        )
         self._explored = ExploredGroup(self._tool_output)
         self._delegations: set[str] = set()
         """Delegation calls in flight, whose outcome the task row already shows."""
@@ -479,6 +516,8 @@ class StreamRenderer:
         """Bind this callback to `Session.on_stream_event`."""
         if self._markdown is not None and self.console.file is not self._output:
             await self._follow_console(self._markdown)
+        if self._compact is not None:
+            self._compact.follow_console()
         if await self._render_sandbox_call(event):
             return
         if await self._render_with_plugins(event):
@@ -488,12 +527,21 @@ class StreamRenderer:
             return
         event = native_stream_event(event) or event
         match event:
+            case PartStartEvent() if isinstance(event.part, ThinkingPart) and self._compact is not None:
+                await self._start_compact_thinking(event.index, event.part)
+            case PartStartEvent() if isinstance(event.part, TextPart) and self._compact is not None:
+                await self._start_compact_text(event.index, event.part)
             case PartStartEvent() if isinstance(event.part, (TextPart, ThinkingPart)):
                 await self._stream_part(event.index, event.part)
+            case PartDeltaEvent() if event.index == self._compact_thinking_index:
+                await self._feed_compact_thinking(event)
             case PartDeltaEvent() if event.index == self._index:
                 self._feed_delta(event)
             case PartStartEvent():
+                self._end_compact_thinking()
                 await self._drain()
+            case PartEndEvent() if event.index == self._compact_thinking_index:
+                self._end_compact_thinking()
             case PartEndEvent() if event.index == self._index:
                 await self._drain()
             case FunctionToolCallEvent() | FunctionToolResultEvent():
@@ -528,14 +576,89 @@ class StreamRenderer:
     def _feed_delta(self, event: PartDeltaEvent) -> None:
         match event.delta:
             case TextPartDelta():
-                self._feed(event.delta.content_delta)
+                if self._compact is not None:
+                    self._feed_compact_text(event.delta.content_delta)
+                else:
+                    self._feed(event.delta.content_delta)
             case ThinkingPartDelta():
                 self._feed(event.delta.content_delta or '')
             case _:
                 pass
 
+    async def _start_compact_thinking(self, index: int, part: ThinkingPart) -> None:
+        assert self._compact is not None
+        await self._drain()
+        self.stop_loading()
+        if not self.show_thinking:
+            return
+        if part.content.strip():
+            await self._fold_provisional_text()
+        self._compact_thinking_index = index
+        self._compact.start_thinking(part.content)
+
+    async def _feed_compact_thinking(self, event: PartDeltaEvent) -> None:
+        assert self._compact is not None
+        if isinstance(event.delta, ThinkingPartDelta) and event.delta.content_delta:
+            if event.delta.content_delta.strip():
+                await self._fold_provisional_text()
+            self._compact.feed_thinking(event.delta.content_delta)
+
+    def _end_compact_thinking(self) -> None:
+        if self._compact is not None and self._compact_thinking_index is not None:
+            self._compact.end_thinking()
+            self._compact_thinking_index = None
+
+    async def _start_compact_text(self, index: int, part: TextPart) -> None:
+        assert self._compact is not None
+        self._end_compact_thinking()
+        await self._drain()
+        self.stop_loading()
+        self._thinking = False
+        self._index = index
+        if self.console.is_terminal and isinstance(self.console.file, PromptSurface):
+            if part.content and self._compact.has_entries:
+                self._compact.set_trailing_blank(True)
+            self._start_part()
+            self._provisional_texts.append(_ProvisionalText(text=part.content, block=self._block))
+            self._feed(part.content)
+        else:
+            self._provisional_texts.append(_ProvisionalText(text=part.content))
+        if part.content:
+            self.rendered_text = True
+
+    def _feed_compact_text(self, delta: str) -> None:
+        self._provisional_texts[-1].text += delta
+        if delta:
+            self.rendered_text = True
+            if self._markdown is not None:
+                if self._compact is not None and self._compact.has_entries:
+                    self._compact.set_trailing_blank(True)
+                self._feed(delta)
+
+    async def _fold_provisional_text(self) -> None:
+        if self._compact is None or not self._provisional_texts:
+            return
+        writer, self._writer = self._writer, None
+        self._reset()
+        if writer is not None:
+            writer.abort()
+            await anyio.sleep(0)
+        for item in self._provisional_texts:
+            if item.block is not None:
+                item.block.clear()
+            if item.text.strip():
+                self._compact.add_note(item.text)
+        self._provisional_texts.clear()
+        self.rendered_text = False
+        self._compact.set_trailing_blank(False)
+
     async def _render_capability(self, event: CapabilityEvent) -> bool:
         """Return whether the event was handled. A diff ends the tool-call group."""
+        if self._compact is not None:
+            if isinstance(event, (CommandStartedEvent, FileEditedEvent, FileWrittenEvent)):
+                self._end_compact_thinking()
+                await self._fold_provisional_text()
+            return self._compact.handle_capability(event)
         await self._drain()
         if self._tool_output.prints_diff(event):
             self._close_group()
@@ -543,6 +666,8 @@ class StreamRenderer:
 
     async def _render_sandbox_call(self, event: AgentStreamEvent) -> bool:
         """Render a call from inside `run_code` like a direct one."""
+        if self._compact is not None and isinstance(event, SandboxCallStartedEvent):
+            self._compact.note_sandbox_parent(event.call.tool_call_id)
         tool_events = self._sandbox_calls.tool_events(event)
         if tool_events is None:
             return False
@@ -552,6 +677,20 @@ class StreamRenderer:
         return True
 
     async def _render_tool(self, event: FunctionToolCallEvent | FunctionToolResultEvent) -> None:
+        self._end_compact_thinking()
+        if self._compact is not None:
+            self.stop_loading()
+            if isinstance(event, FunctionToolResultEvent):
+                delegated = event.part.tool_call_id in self._delegations
+                self._delegations.discard(event.part.tool_call_id)
+                if not delegated:
+                    self._compact.add_tool_result(event)
+            elif isinstance(event, DelegationToolCallEvent):
+                self._delegations.add(event.part.tool_call_id)
+            else:
+                await self._fold_provisional_text()
+                self._compact.add_tool_call(event)
+            return
         await self._drain()
         self.stop_loading()
         self._render_tool_event(event)
@@ -603,6 +742,8 @@ class StreamRenderer:
         for renderer in self._renderers:
             renderable = renderer(event)
             if renderable is not None:
+                if self._compact is not None and isinstance(event, FunctionToolCallEvent):
+                    await self._fold_provisional_text()
                 await self.print_renderable(renderable)
                 return True
         return False
@@ -613,9 +754,14 @@ class StreamRenderer:
         continuation = markdown.continuation()
         # The line still arriving goes where the rest of the part does.
         self._buffer = ''
-        await self.finish()
+        if self._compact is not None:
+            await self._drain()
+        else:
+            await self.finish()
         self._index, self._thinking = index, thinking
         self._start_part(continuation)
+        if self._compact is not None:
+            self._provisional_texts.append(_ProvisionalText(text=buffer, block=self._block))
         self._buffer = buffer
         if self._block is not None:
             self._block.extend(buffer)
@@ -696,8 +842,40 @@ class StreamRenderer:
 
     async def finish(self) -> None:
         """Drain rendered Markdown and end any tool-call group before a plugin rendering, a widget, or the prompt appears."""
+        self._end_compact_thinking()
         await self._drain()
-        self._close_group()
+        if self._compact is not None:
+            self._finish_compact()
+        else:
+            self._close_group()
+
+    def _finish_compact(self) -> None:
+        assert self._compact is not None
+        texts = [item for item in self._provisional_texts if item.text]
+        self._compact.close(trailing_blank=True)
+        if self.console.is_terminal and isinstance(self.console.file, PromptSurface):
+            for item in self._provisional_texts:
+                if not item.text and item.block is not None:
+                    item.block.clear()
+            if texts:
+                self.console.print()
+        else:
+            self._write_compact_texts(texts)
+        self._provisional_texts.clear()
+        self.console.file.flush()
+
+    def _write_compact_texts(self, texts: Sequence[_ProvisionalText]) -> None:
+        colors = color_system(self.console)
+        for item in texts:
+            rendered = render_markdown(
+                source=item.text,
+                width=self.console.width,
+                thinking=False,
+                colors=colors,
+                hyperlinks=self.console.is_terminal,
+            )
+            self.console.file.write(rendered)
+            self.console.print()
 
     def _close_group(self) -> None:
         """End what tool output left open: a group's line, or the blank line a header owes."""
@@ -722,20 +900,25 @@ class StreamRenderer:
             # A cancelled close leaves the streamed rows; nothing else can reach the block to end it.
             if block is not None:
                 block.end()
-        if visible:
+        if visible and self._compact is None:
             self.console.print()
         self.console.file.flush()
 
     async def abort(self) -> None:
         """Discard pending output on cancellation and let the drainer terminate."""
+        self._end_compact_thinking()
         self._tool_output.abort()
-        self._close_group()
         if self._block is not None:
             self._block.abort()
         writer, self._writer = self._writer, None
         self._reset()
         if writer is not None:
             writer.abort()
+        if self._compact is not None:
+            self._compact.close(trailing_blank=True)
+            self._provisional_texts.clear()
+        else:
+            self._close_group()
         await anyio.sleep(0)
 
     def _reset(self) -> None:
