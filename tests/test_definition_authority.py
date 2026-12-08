@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from typing import Any
 
@@ -78,21 +79,23 @@ async def test_a_source_never_raises_a_definition_that_is_already_lower() -> Non
     assert await authorities(DefinitionAuthorityToolset(inner, authority='user')) == {'echo': 'none'}
 
 
-@pytest.mark.parametrize(
-    'wrap',
-    [
-        pytest.param(lambda ts: ts.prefixed('p'), id='prefixed'),
-        pytest.param(lambda ts: ts.filtered(lambda ctx, tool_def: True), id='filtered'),
-        pytest.param(lambda ts: ts.renamed({'echo': 'say'}), id='renamed'),
-        pytest.param(lambda ts: ts.approval_required(), id='approval_required'),
-        pytest.param(lambda ts: ts.with_metadata(source='case'), id='with_metadata'),
-        pytest.param(lambda ts: ts.include_return_schemas(), id='include_return_schemas'),
-        pytest.param(lambda ts: ts.defer_loading(), id='defer_loading'),
-        pytest.param(lambda ts: ts.prepared(lambda ctx, tool_defs: tool_defs), id='prepared'),
-        pytest.param(lambda ts: CombinedToolset([ts]), id='combined'),
-    ],
-)
-async def test_a_wrapper_keeps_the_authority_of_the_definitions_it_wraps(wrap: Any) -> None:
+Wrap = Callable[[AbstractToolset[None]], AbstractToolset[None]]
+
+WRAPPERS: dict[str, Wrap] = {
+    'prefixed': lambda ts: ts.prefixed('p'),
+    'filtered': lambda ts: ts.filtered(lambda ctx, tool_def: True),
+    'renamed': lambda ts: ts.renamed({'echo': 'say'}),
+    'approval_required': lambda ts: ts.approval_required(),
+    'with_metadata': lambda ts: ts.with_metadata(source='case'),
+    'include_return_schemas': lambda ts: ts.include_return_schemas(),
+    'defer_loading': lambda ts: ts.defer_loading(),
+    'prepared': lambda ts: ts.prepared(lambda ctx, tool_defs: tool_defs),
+    'combined': lambda ts: CombinedToolset([ts]),
+}
+
+
+@pytest.mark.parametrize('wrap', [pytest.param(wrap, id=name) for name, wrap in WRAPPERS.items()])
+async def test_a_wrapper_keeps_the_authority_of_the_definitions_it_wraps(wrap: Wrap) -> None:
     lowered = DefinitionAuthorityToolset(tools_toolset(), authority='none')
 
     assert set((await authorities(wrap(lowered))).values()) == {'none'}
@@ -265,7 +268,7 @@ async def test_a_tool_already_named_like_a_gate_tool_is_refused() -> None:
 
     @taken.tool_plain(name='call_docs_tool')
     def call_docs_tool() -> str:
-        return 'taken'
+        return 'taken'  # pragma: no cover
 
     agent = Agent(model(Seen()), toolsets=[lowered, taken])
 

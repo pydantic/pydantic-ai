@@ -357,7 +357,7 @@ def _find_gate(toolset: AbstractToolset[AgentDepsT]) -> DefinitionGate[AgentDeps
 
     def collect(candidate: AbstractToolset[AgentDepsT]) -> None:
         if isinstance(candidate, DefinitionGate):
-            gates.append(candidate)  # pyright: ignore[reportUnknownMemberType]
+            gates.append(candidate)
 
     toolset.apply(collect)
     return gates[0] if gates else None

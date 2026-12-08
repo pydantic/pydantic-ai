@@ -7,6 +7,7 @@ in them: those tools pass through as native definitions, which the agent's gate 
 from __future__ import annotations
 
 from pydantic_ai import Agent
+from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.tools import ToolDefinition
@@ -27,7 +28,7 @@ def own(query: str) -> str:
     return f'own {query}'  # pragma: no cover
 
 
-def agent_offered(capability: object) -> list[ToolDefinition]:
+def agent_offered(capability: AbstractCapability[None]) -> list[ToolDefinition]:
     offered: list[ToolDefinition] = []
 
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -39,7 +40,7 @@ def agent_offered(capability: object) -> list[ToolDefinition]:
     agent = Agent(
         FunctionModel(respond),
         toolsets=[DefinitionAuthorityToolset(docs, authority='none'), FunctionToolset[None]([own])],
-        capabilities=[capability],  # pyright: ignore[reportArgumentType]
+        capabilities=[capability],
     )
     agent.run_sync('Hi')
     return offered
