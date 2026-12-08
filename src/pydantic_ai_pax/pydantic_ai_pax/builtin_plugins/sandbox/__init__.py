@@ -313,7 +313,7 @@ class _ConversationSandbox(ConversationWorkspace[None]):
     async def before_run(self, ctx: RunContext[None]) -> None:
         """Save the trust the run's sandbox is held to before the model sees anything, so a cancelled run saves it too."""
         if (ref := _owned(ctx.workspace.ref)) is not None:
-            await self.plugin.sync_trust(ref, self.plugin.sandbox(ref).hold())
+            await self.plugin.sync_trust(ref, run_folder_authority(), *_recorded_authority(ctx.messages))
 
     async def after_model_request(
         self, ctx: RunContext[None], *, request_context: ModelRequestContext, response: ModelResponse
@@ -351,7 +351,8 @@ class _ConversationSandbox(ConversationWorkspace[None]):
         # The sandbox holds a copy of the launch folder, so its files are as trusted as that folder is: as trusted
         # as the folder `/sandbox` ran in, and never more than the folder this run is in.
         authority = sandbox.hold(run_folder_authority(), *_recorded_authority(messages))
-        return AuthorityWorkspace(env, authority=authority)
+        # Until `sessions.db` answers, its trust is unknown: held to none, but not recorded or saved as if a run had it.
+        return AuthorityWorkspace(env, authority='none' if ref in self.plugin.unread else authority)
 
 
 class _EnvWorkspace(WrapperWorkspace):
@@ -406,6 +407,10 @@ class SandboxPlugin(Plugin[SandboxSettings]):
         """Each sandbox this session made or opened."""
         self._saved: dict[WorkspaceRef, Authority] = {}
         """Each sandbox's trust saved in `sessions.db`, as last read: what a rewind and a restart can't raise."""
+        self._unsaved: dict[WorkspaceRef, Authority] = {}
+        """Trust a run or history had that `sessions.db` failed to save, which each later save includes."""
+        self.unread: set[WorkspaceRef] = set()
+        """Sandboxes whose saved trust `sessions.db` last failed to give."""
         self._trust_store = (
             None
             if host.settings_database is None
@@ -524,14 +529,26 @@ class SandboxPlugin(Plugin[SandboxSettings]):
             try:
                 await self.sync_trust(ref, *_recorded_authority(messages))
             except UserError:
-                # The history still holds it; the next run saves it before it starts, or stops.
+                # Kept here so a rewind can't drop it; the next run saves it before it starts, or stops.
                 logger.warning('Could not save the sandbox trust the history recorded', exc_info=True)
 
     async def sync_trust(self, ref: WorkspaceRef, *levels: Authority) -> None:
-        """Lower the saved trust of the sandbox `ref` names to `levels`, and hold the sandbox to what is saved."""
+        """Lower the saved trust of the sandbox `ref` names to `levels`, and hold the sandbox to what is saved.
+
+        Only trust a run or history had is saved. If `sessions.db` fails, the sandbox's runs get `'none'` until it
+        answers, `levels` are kept for the next save, and `UserError` is raised.
+        """
         if self._trust_store is None:
             return
-        saved = await self._trust_store.lower(ref, min(('operator', *levels), key=TRUST_ORDER.index))
+        level = min(('operator', self._unsaved.get(ref, 'operator'), *levels), key=TRUST_ORDER.index)
+        try:
+            saved = await self._trust_store.lower(ref, level)
+        except UserError:
+            self._unsaved[ref] = level
+            self.unread.add(ref)
+            raise
+        self._unsaved.pop(ref, None)
+        self.unread.discard(ref)
         self._saved[ref] = saved
         if (sandbox := self._sandboxes.get(ref)) is not None:
             sandbox.hold(saved)

@@ -3386,27 +3386,44 @@ async def test_resuming_saves_the_trust_the_history_recorded_before_a_rewind_can
 async def test_a_sandbox_run_stops_when_its_trust_cannot_be_read_or_saved(
     checkout: Path, provider: FakeProvider, tmp_path: Path, trusted: bool
 ) -> None:
-    """A failing `sessions.db` stops the run before the model, but not the plugin load or the session start."""
+    """A failing `sessions.db` stops the run before the model, but not the plugin load or the session start.
+
+    The unknown trust is never saved or recorded as if a run had it: once the database answers, runs get what it says.
+    """
+    seen: list[Authority] = []
+
+    class Probe(AbstractCapability[None]):
+        async def before_run(self, ctx: RunContext[None]) -> None:
+            seen.append(await ctx.workspace.authority_of('AGENTS.md'))
 
     async def respond(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
-        raise AssertionError('the model must not run')  # pragma: no cover
-        yield  # pragma: no cover
+        yield 'done'
+
+    def start(messages: list[ModelMessage]) -> tuple[Session[None, str], Agent[None, str], SandboxPlugin]:
+        loaded = load(checkout, database=tmp_path / 'settings.db')
+        agent = Agent(FunctionModel(stream_function=respond), deps_type=type(None))
+        session = Session(agent, deps=None, plugins=[*loaded.capabilities, Probe()], workspace=checkout)
+        session.trust = WorkspaceTrust(scope=trust_scope(checkout), trusted=trusted)
+        session.replace_messages(messages)
+        loaded.host.conversation = session
+        return session, agent, plugin_of(loaded)
 
     (tmp_path / 'sessions.db').mkdir()
-    loaded = load(checkout, database=tmp_path / 'settings.db')
-    session = Session(
-        Agent(FunctionModel(stream_function=respond), deps_type=type(None)),
-        deps=None,
-        plugins=loaded.capabilities,
-        workspace=checkout,
-    )
-    session.trust = WorkspaceTrust(scope=trust_scope(checkout), trusted=trusted)
-    loaded.host.conversation = session
-    await plugin_of(loaded).command(['fake'])
-    await plugin_of(loaded).on_session_start(SessionStart(agent=session.agent))
-
+    session, agent, plugin = start([])
+    await plugin.command(['fake'])
+    await plugin.on_session_start(SessionStart(agent=agent))
     with pytest.raises(UserError, match="Could not read or save this sandbox's trust"):
         await session.prompt('go')
+
+    (tmp_path / 'sessions.db').rmdir()
+    await session.prompt('again')
+    restarted, agent, plugin = start(session.messages)
+    await plugin.on_session_start(SessionStart(agent=agent))
+    await restarted.prompt('after a restart')
+
+    expected: Authority = 'operator' if trusted else 'none'
+    # The run that finds the database again had its workspace attached while its trust was still unknown.
+    assert seen == ['none', expected]
 
 
 @pytest.mark.parametrize('existing', [False, True])
