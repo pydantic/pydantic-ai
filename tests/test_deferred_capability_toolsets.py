@@ -313,6 +313,35 @@ async def test_a_failure_listing_the_tools_a_load_reveals_fails_the_load() -> No
     assert probe.enters == probe.exits
 
 
+async def test_a_toolset_whose_exit_fails_during_a_failed_load_does_not_mask_the_load_error() -> None:
+    """A cleanup error while rolling back is not shown, and the toolsets after it are still exited."""
+
+    class ExitFails(_Probe):
+        def __init__(self) -> None:
+            super().__init__()
+            self.listings = 0
+
+        async def get_tools(self, ctx: RunContext[Any]):
+            self.listings += 1
+            if self.listings % 2 == 0:
+                raise RuntimeError('listing failed')
+            return await super().get_tools(ctx)
+
+        async def __aexit__(self, *args: Any) -> bool | None:
+            await super().__aexit__(*args)
+            raise RuntimeError('cleanup failed for https://mcp.example/?token=sekret')
+
+    first, second = ExitFails(), _Probe()
+    capability = Capability[Any](
+        id='billing', description='Billing tools.', toolsets=[first, second], defer_loading=True
+    )
+    result = await Agent(FunctionModel(_loads_then_calls), capabilities=[capability]).run('hi')
+
+    assert "Couldn't load capability 'billing'" in str(result.output)
+    assert 'sekret' not in str(result.output)
+    assert (first.exits, second.exits) == (1, 1)
+
+
 async def test_a_toolset_that_fails_to_be_prepared_after_entering_is_exited() -> None:
     probe = _Probe(fail_steps=2)
     result = await Agent(FunctionModel(_loads_then_calls), capabilities=[_billing(probe)]).run('hi')

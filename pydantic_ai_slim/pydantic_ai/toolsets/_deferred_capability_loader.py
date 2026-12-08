@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Generator, Mapping
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, cast
@@ -194,7 +194,10 @@ class DeferredCapabilityLoaderToolset(WrapperToolset[AgentDepsT]):
             return {name: tool.tool_def for name, tool in (await self.wrapped.get_tools(loaded_ctx)).items()}
         except Exception as error:
             for toolset in owned:
-                await toolset.deactivate()
+                # A failing exit is secondary to the load error, which is chained below, and its message can hold
+                # credentials, so it mustn't replace the sanitized error or stop the other toolsets from exiting.
+                with suppress(Exception):
+                    await toolset.deactivate()
             if _connects_in_replayed_container_code(ctx):
                 # Connecting happens in container code no unit records, so on a replay the connect may succeed where
                 # this one failed, and the run would take the success branch against the recorded failure's
