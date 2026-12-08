@@ -8,6 +8,7 @@ import os
 import re
 import socket
 import sys
+import weakref
 from collections.abc import AsyncIterator, Callable
 from dataclasses import replace
 from pathlib import Path
@@ -326,9 +327,9 @@ def test_history_items() -> None:
     assert (listed.text, listed.images) == ('', [hashlib.sha256(b'png').hexdigest()])
     assert history_items([image_only], image_ids=ids)[0].images == listed.images, 'from the IDs already hashed'
     assert history_items([ModelRequest(parts=[UserPromptPart('plain')])], image_ids=ids)[0].images == []
-    assert ids.find(listed.images[0]) is image
+    freed = weakref.ref(image)
     del image, image_only, listed
-    assert ids.find(hashlib.sha256(b'png').hexdigest()) is None, 'not once nothing holds it'
+    assert freed() is None and not ids._known, 'forgotten once nothing holds it'  # pyright: ignore[reportPrivateUsage]
     note = MontyCell(code='x = 1', returned='{}').note()
     assert history_items([ModelRequest(parts=[UserPromptPart([note, 'what is x?'])])])[0].text == 'what is x?'
     assert items[3].text.endswith('\n… 5 more characters') and len(items[3].text) < len(long) + 40

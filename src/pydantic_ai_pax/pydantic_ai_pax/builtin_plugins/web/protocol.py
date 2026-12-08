@@ -1151,11 +1151,6 @@ class ImageIds:
             known = self._known[key] = (weakref.ref(image, lambda _: self._known.pop(key, None)), image_id(image))
         return known[1]
 
-    def find(self, wanted: str) -> BinaryContent | None:
-        """The image whose ID is `wanted`, of those the transcript listed and the session still holds."""
-        found = (ref() for ref, known in tuple(self._known.values()) if known == wanted)
-        return next((image for image in found if image is not None), None)
-
 
 def user_images(part: UserPromptPart) -> list[BinaryContent]:
     """The images a prompt carries, which the browser shows as thumbnails."""

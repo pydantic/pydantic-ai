@@ -14,6 +14,7 @@ import shutil
 import subprocess
 import sys
 import threading
+import weakref
 from collections.abc import AsyncGenerator, AsyncIterator, Callable, Iterator, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import AbstractContextManager, asynccontextmanager
@@ -693,19 +694,24 @@ def test_a_session_lets_go_of_the_images_its_history_drops(make_web: 'MakeWeb') 
     channel = web_.plugin.service.default()
     conversation = channel.session.conversation
     [red] = decode_images([encoded(png('red'))])
-    prompt: list[UserContent] = ['look', BinaryContent(red.data, media_type=red.media_type)]
+    image = BinaryContent(red.data, media_type=red.media_type)
+    freed = weakref.ref(image)
+    prompt: list[UserContent] = ['look', image]
     web_.portal.call(channel.run_started, prompt)
     web_.portal.call(conversation.commit_messages, [ModelRequest(parts=[UserPromptPart(prompt)])])
     web_.portal.call(channel.run_ended, 'completed')
-    del prompt
+    del prompt, image
     held = channel.image(image_id(red))
     assert held is not None, 'from the history'
-    # As `/compact` replaces the history; an in-flight request still holding the image doesn't make it served.
+    # As `/compact` replaces the history.
     web_.portal.call(conversation.commit_messages, list[ModelMessage]())
-    assert channel.image(image_id(red)) is None
+    assert channel.image(image_id(red)) is None, 'not while only an in-flight request still holds it'
+    again = BinaryContent(red.data, media_type=red.media_type)
+    web_.portal.call(conversation.commit_messages, [ModelRequest(parts=[UserPromptPart(['again', again])])])
+    assert channel.image(image_id(red)) is again, 'the same image pasted again, though the dropped copy lives'
     del held
     gc.collect()
-    assert channel.image(image_id(red)) is None
+    assert freed() is None, 'freed once only the session held it'
 
 
 def test_a_prompt_keeps_its_images_while_it_waits_for_the_terminal(
