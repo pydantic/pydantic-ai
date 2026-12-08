@@ -746,6 +746,25 @@ def _url_origin(url: str) -> str:
     return _without_credentials(_URL_ORIGIN.sub(r'\1', url, count=1))
 
 
+_PENDING_URL_SCHEME = re.compile(r'^[a-zA-Z][a-zA-Z0-9+.\-]*:')
+
+
+def _sanitize_tab_title(title: str, *, enforced: bool) -> str:
+    """Suppress Playwright's provisional `Loading <pending URL>` fallback title.
+
+    While a navigation is in flight, `page.title()` falls back to
+    `Loading <pending request URL>` before `page.url` updates. Under an enforced
+    policy keep only the URL's origin so neither a disallowed path nor a query
+    credential leaks; otherwise strip credentials as for the tab's own URL.
+    """
+    if title.startswith('Loading '):
+        pending = title.removeprefix('Loading ')
+        if _PENDING_URL_SCHEME.match(pending):
+            cleaned = _url_origin(pending) if enforced else _without_credentials(pending)
+            return f'Loading {cleaned}'
+    return title
+
+
 _URL_IN_TEXT = re.compile(r'[a-zA-Z][\w+.\-]{0,31}://\S+')
 """A URL anywhere in a message, up to the next whitespace.
 
@@ -3329,7 +3348,9 @@ class PlaywrightBrowserToolset(FunctionToolset[AgentDepsT]):
             ):
                 lines.append(f'{position}{marker}: {blocked}')
                 continue
-            lines.append(f'{position}{marker}: {title} -- {_without_credentials(after_url)}')
+            lines.append(
+                f'{position}{marker}: {_sanitize_tab_title(title, enforced=enforced)} -- {_without_credentials(after_url)}'
+            )
         return '\n'.join(lines)
 
     async def _tab_list_block(self, page: _Page, url: str, deadlines: _Deadlines) -> str | None:

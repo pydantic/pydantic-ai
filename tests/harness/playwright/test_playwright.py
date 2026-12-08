@@ -405,9 +405,7 @@ class _FakeCDPSession:
             payload = json.dumps(
                 {'method': 'Target.receivedMessageFromTarget', 'params': {'sessionId': session_id, 'message': payload}}
             )
-        handler = self.handlers.get('Target.receivedMessageFromTarget')
-        if handler is not None:
-            handler({'sessionId': path[0], 'message': payload})
+        self.handlers['Target.receivedMessageFromTarget']({'sessionId': path[0], 'message': payload})
 
 
 def _unwrapped(params: dict[str, object] | None) -> tuple[tuple[str, ...], str, str | None]:
@@ -5605,6 +5603,25 @@ class TestTabs:
         assert listing == '0 (active): Local Admin -- http://127.0.0.1:8080/admin'
         assert page.goto_calls == []
 
+    async def test_list_sanitizes_provisional_loading_url_in_title(self) -> None:
+        pending_http = _FakePage(
+            url='https://example.com/',
+            title='Loading http://user:pass@127.0.0.1:8080/secret?code=oauth-secret',
+        )
+        pending_data = _FakePage(url='https://example.com/', title='Loading data:text/html,<p>secret</p>')
+        plain_loading = _FakePage(url='https://example.com/', title='Loading Step 1: Overview')
+        session = self._session(pending_http)
+        session.pages = [pending_http, pending_data, plain_loading]
+        listing = await _toolset(pending_http, session=session).tabs()
+        assert listing == (
+            '0 (active): Loading http://127.0.0.1:8080 -- https://example.com/\n'
+            '1: Loading data: -- https://example.com/\n'
+            '2: Loading Step 1: Overview -- https://example.com/'
+        )
+
+        unenforced = await _toolset(pending_http, block_private_addresses=False).tabs()
+        assert unenforced == ('0 (active): Loading http://127.0.0.1:8080/secret?code=REDACTED -- https://example.com/')
+
     async def test_select_switches_the_page_every_tool_acts_on(self) -> None:
         page = _FakePage()
         popup = _FakePage(url='https://example.com/popup', body='Popup body')
@@ -6390,6 +6407,10 @@ class TestBrowserWideRequestCheck:
     async def test_child_targets_get_the_guard_script(self, monkeypatch: pytest.MonkeyPatch) -> None:
         attached = {'sessionId': 'child', 'targetInfo': {'type': 'worker'}}
         nested: dict[str, object] = {'method': 'Target.attachedToTarget', 'params': {**attached, 'sessionId': 'inner'}}
+        nested_iframe: dict[str, object] = {
+            'method': 'Target.attachedToTarget',
+            'params': {'sessionId': 'grandchild', 'targetInfo': {'type': 'iframe'}},
+        }
         deeper: dict[str, object] = {
             'method': 'Target.receivedMessageFromTarget',
             'params': {'sessionId': 'inner', 'message': json.dumps(nested)},
@@ -6404,7 +6425,7 @@ class TestBrowserWideRequestCheck:
             assert len(cdp.sent) == 6
             reply: dict[str, object] = {'id': 1, 'result': {}}
             ignored_event: dict[str, object] = {'method': 'Page.loadEventFired', 'params': {}}
-            for message in (nested, deeper, reply, ignored_event):
+            for message in (nested, nested_iframe, deeper, reply, ignored_event):
                 await cdp.emit(
                     'Target.receivedMessageFromTarget', {'sessionId': 'child', 'message': json.dumps(message)}
                 )
@@ -6416,6 +6437,7 @@ class TestBrowserWideRequestCheck:
             *((('child',), *sent) for sent in [*frame, *resume]),
             *((('other',), *sent) for sent in resume),
             *((('child', 'inner'), *sent) for sent in [script, *resume]),
+            *((('child', 'grandchild'), *sent) for sent in [*frame, *resume]),
             *((('child', 'inner', 'inner'), *sent) for sent in [script, *resume]),
         ]
 
