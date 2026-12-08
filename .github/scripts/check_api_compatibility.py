@@ -20,12 +20,40 @@ PACKAGES = {
     'pydantic_ai_harness': 'src/pydantic_ai_harness',
     'pydantic_ai_pax': 'src/pydantic_ai_pax',
 }
-# The `clai2` web UI and the `workspaces` plugin behind it are application code, not an SDK for others to build on,
-# so their changes need no compatibility waiver. Each excludes every module in the package.
-EXCLUDED_PACKAGES = (
-    'pydantic_ai_pax.builtin_plugins.web',
-    'pydantic_ai_pax.builtin_plugins.workspaces',
-)
+# Pax is an application whose stable public Python API is its package root, `app` entry points, `commands`, `config`,
+# `pax_docs`, `customization`, the plugin authoring modules (`plugins/__init__.py`, `plugins/keys.py`,
+# `plugins/menus.py`, `plugins/sign_in.py`), and the defining modules of symbols re-exported by
+# `pydantic_ai_pax.__all__` and `pydantic_ai_pax.plugins.__all__` (Griffe reports findings at the defining file path).
+# Internal shell modules (`builtin_plugins/`, `cli/`, `models/`, other `runtime/` and `ui/` modules, and loader
+# internals) are excluded.
+INCLUDED_PATHS: dict[str, tuple[str, ...]] = {
+    'pydantic_ai_pax': (
+        'pydantic_ai_pax/__init__.py',
+        'pydantic_ai_pax/app.py',
+        'pydantic_ai_pax/commands.py',
+        'pydantic_ai_pax/config/__init__.py',
+        'pydantic_ai_pax/config/api_keys.py',
+        'pydantic_ai_pax/config/builtins.py',
+        'pydantic_ai_pax/config/features.py',
+        'pydantic_ai_pax/config/input_bindings.py',
+        'pydantic_ai_pax/config/plugin_requirements.py',
+        'pydantic_ai_pax/customization.py',
+        'pydantic_ai_pax/mcp/tokens.py',
+        'pydantic_ai_pax/pax_docs.py',
+        'pydantic_ai_pax/pkce.py',
+        'pydantic_ai_pax/plugins/__init__.py',
+        'pydantic_ai_pax/plugins/keys.py',
+        'pydantic_ai_pax/plugins/menus.py',
+        'pydantic_ai_pax/plugins/sign_in.py',
+        'pydantic_ai_pax/runtime/auxiliary_usage.py',
+        'pydantic_ai_pax/runtime/session.py',
+        'pydantic_ai_pax/ui/prompt/line_input.py',
+        'pydantic_ai_pax/ui/rendering/rendering.py',
+        'pydantic_ai_pax/ui/rendering/spinners.py',
+        'pydantic_ai_pax/ui/rendering/status.py',
+        'pydantic_ai_pax/ui/rendering/theme.py',
+    ),
+}
 # Run from its own tool environment: `griffe` 1.x, which `prefect` accepts, installs over `griffelib`'s `griffe`
 # module, and `griffecli` crashes against it. A bump of either package can reword or add findings, which changes
 # their fingerprints.
@@ -221,9 +249,12 @@ def release_version(tag: str) -> tuple[int, ...]:
 
 
 def is_excluded(finding: Finding, search_path: str) -> bool:
-    """Whether the finding is in a file of one of `EXCLUDED_PACKAGES` under `search_path`."""
+    """Whether the finding is outside the public paths configured in `INCLUDED_PATHS` for its package."""
+    included = INCLUDED_PATHS.get(finding.package)
+    if included is None:
+        return False
     path = Path(finding.path)
-    return any(path.is_relative_to(Path(search_path, *package.split('.'))) for package in EXCLUDED_PACKAGES)
+    return not any(path.is_relative_to(Path(search_path, entry)) for entry in included)
 
 
 def load_allowlist(path: Path) -> tuple[set[tuple[str, str]], set[tuple[str, str]]]:
