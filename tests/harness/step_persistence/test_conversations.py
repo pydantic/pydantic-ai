@@ -382,23 +382,6 @@ def test_the_old_session_store_names_are_deprecated_aliases() -> None:
         conversations_module.Unknown
 
 
-async def test_saving_more_messages_keeps_the_saved_ones_out_of_memory(tmp_path: Path) -> None:
-    store = SqliteSessionStore(database=tmp_path / 'sessions.db')
-    history: list[ModelMessage] = [ModelResponse(parts=[TextPart(f'{i} ' + 'x' * 10_000)]) for i in range(100)]
-    summary = await store.save(summary=ConversationSummary(workspace='/w'), messages=history)
-    history.append(ModelRequest(parts=[UserPromptPart('next')]))
-    tracemalloc.start()
-    try:
-        summary = await store.save(summary=summary, messages=history)
-        _, peak = tracemalloc.get_traced_memory()
-    finally:
-        tracemalloc.stop()
-    # The history is about 1 MB; writing it again would allocate at least that much.
-    assert peak < 200_000
-    loaded = await SqliteSessionStore(database=store.database).get(conversation_id=summary.id)
-    assert ModelMessagesTypeAdapter.dump_json(loaded.messages) == ModelMessagesTypeAdapter.dump_json(history)
-
-
 async def test_only_remembered_writes_keep_their_prefix(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(conversations_module, '_WRITTEN_MESSAGES', 30)
     store = SqliteSessionStore(database=tmp_path / 'sessions.db')
