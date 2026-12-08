@@ -697,6 +697,13 @@ def _report_context_usage(messages: Sequence[ModelMessage], report: Callable[[in
             return
 
 
+def _steering_text(part: UserPromptPart) -> str:
+    """Steering's text, with `[image]` for each image."""
+    if isinstance(part.content, str):
+        return part.content
+    return ' '.join(item if isinstance(item, str) else '[image]' for item in part.content)
+
+
 def _first_title(text: str | None) -> str:
     """A new conversation's title: its first prompt's printable text on one line, cut to 64 characters."""
     printable = ''.join(c for c in (text or '') if c.isprintable() or c.isspace())
@@ -841,7 +848,7 @@ class Session(Generic[DepsT, OutputT]):
         """The running turn's latest context, kept past its stream to find the steering left in its queue."""
         self._pending_steering: list[ModelRequest] = []
         self.unread_steering: list[str] = []
-        """The steering the last turn's model never read, as the turn ended first."""
+        """The steering the last turn's model never read, as the turn ended first; a new or resumed conversation clears it."""
         self._monty_notes: list[tuple[str, str]] = []
         """Cells the user ran in Monty since the last prompt, with the conversation they ran in."""
         self.on_context_usage: Callable[[int], None] | None = None
@@ -964,6 +971,7 @@ class Session(Generic[DepsT, OutputT]):
             cleared = len(self._messages)
             self._messages = []
             self._auxiliary_usage.clear()
+            self.unread_steering = []
             telemetry.record('conversation cleared', messages=cleared)
             self.summary = ConversationSummary(id=conversation_id or str(uuid4()), workspace=self.workspace)
         finally:
@@ -1023,6 +1031,7 @@ class Session(Generic[DepsT, OutputT]):
             self.summary = saved
             self._messages = copied
             self._auxiliary_usage.clear()
+            self.unread_steering = []
             if not truncated:
                 await self._copy_repl(source.id, self.summary.id)
             elif self.repl_states is not None:
@@ -1199,6 +1208,7 @@ class Session(Generic[DepsT, OutputT]):
             self._messages = list(messages)
             self.summary = summary
             self._auxiliary_usage = {entry.source: entry for entry in loaded_auxiliary}
+            self.unread_steering = []
             self._record_resumed = partial(
                 telemetry.record,
                 'conversation resumed',
@@ -1582,7 +1592,7 @@ class Session(Generic[DepsT, OutputT]):
         pending = self._last_context.pending_messages if self._last_context is not None else None
         queued = [message for entry in pending or () for message in entry.messages]
         return [
-            part.content if isinstance(part.content, str) else ' '.join(c for c in part.content if isinstance(c, str))
+            _steering_text(part)
             for request in (*self._pending_steering, *queued)
             if isinstance(request, ModelRequest) and (request.metadata or {}).get(STEERING)
             for part in request.parts

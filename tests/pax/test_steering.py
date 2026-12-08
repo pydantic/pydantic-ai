@@ -12,8 +12,8 @@ from rich.console import Console
 from rich.text import Text
 
 from pydantic_ai import Agent, AgentRunResult, AgentStreamEvent, RunContext
-from pydantic_ai.capabilities import AbstractCapability
-from pydantic_ai.messages import BinaryContent, ModelRequest, UserPromptPart
+from pydantic_ai.capabilities import AbstractCapability, ProcessHistory
+from pydantic_ai.messages import BinaryContent, ModelMessage, ModelRequest, UserPromptPart
 from pydantic_ai.models import Model
 from pydantic_ai.models.test import TestModel
 from pydantic_ai_pax.config.project_settings import ProjectSettings
@@ -1165,6 +1165,59 @@ async def test_closing_names_the_queued_input_and_steering_it_drops(tmp_path: Pa
     dropped = transcript.getvalue().partition('dropped')[2]
     assert 'also the parser (steering)' in dropped and 'then the\\x1bc lexer and tests' in dropped
     assert '\x1b' not in dropped, 'queued text is made inert'
+
+
+async def test_closing_names_steering_sent_before_the_first_request(tmp_path: Path) -> None:
+    """Steering Pax holds until the turn's first request is listed when the turn ends before it; images show as such."""
+    reached = anyio.Event()
+
+    async def hold(messages: list[ModelMessage]) -> list[ModelMessage]:
+        reached.set()
+        await anyio.sleep_forever()
+        raise AssertionError('cancelled')  # pragma: no cover
+
+    transcript = StringIO()
+    shell = create_shell(
+        Agent(TestModel(), capabilities=[ProcessHistory(hold)]),
+        deps=None,
+        plugins=(),
+        usage_limits=None,
+        console=Console(file=transcript, width=200),
+        settings=None,
+        store=SettingsStore(tmp_path / 'config.db'),
+        builtin_plugins=(),
+        project=ProjectSettings(),
+        headless=True,
+    )
+    async with anyio.create_task_group() as tasks:
+        tasks.start_soon(shell.session.prompt, 'start')
+        await reached.wait()
+        assert shell.steer('early')
+        assert shell.session.steer('', images=[BinaryContent(b'png', media_type='image/png')])
+        tasks.cancel_scope.cancel()
+    await shell.close('exit')
+    dropped = transcript.getvalue().partition('dropped')[2]
+    assert 'early (steering)' in dropped and '[image] (steering)' in dropped
+
+
+async def test_a_new_conversation_forgets_steering_dropped_from_the_last(tmp_path: Path) -> None:
+    transcript = StringIO()
+    shell = create_shell(
+        Agent(TestModel()),
+        deps=None,
+        plugins=(),
+        usage_limits=None,
+        console=Console(file=transcript),
+        settings=None,
+        store=SettingsStore(tmp_path / 'config.db'),
+        builtin_plugins=(),
+        project=ProjectSettings(),
+        headless=True,
+    )
+    shell.session.unread_steering = ['stale']
+    await shell.session.clear()
+    await shell.close('exit')
+    assert 'stale' not in transcript.getvalue()
 
 
 async def test_closing_with_nothing_queued_says_nothing(tmp_path: Path) -> None:

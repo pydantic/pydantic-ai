@@ -15,6 +15,7 @@ from typing import Protocol
 
 from anyio import CancelScope, Event, create_task_group, sleep, to_thread
 from anyio.abc import TaskGroup, TaskStatus
+from rich.console import Console
 
 from pydantic_ai_harness.step_persistence.conversations import SqliteSessionStore
 from pydantic_ai_pax.cli.command_context import CommandContext
@@ -109,6 +110,8 @@ class LiveRuntimes(JoinedSessions):
         self.focused: str | None = None
         """The session the terminal shows, never closed for being idle; `None` while no terminal shows one."""
         self.composer = False
+        self.screen: Console | None = None
+        """The console of the session the terminal shows, where a hidden session lists the input it drops at close."""
         """Whether the terminal shows sessions with an editor, where a hidden session's request waits to be shown.
 
         `False` with no terminal, as with `-p` or `pax --web`, and with a line prompt, which never opens an editor.

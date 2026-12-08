@@ -1078,16 +1078,20 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             *(f'{text} (steering)' for text in self.session.unread_steering),
             *(entry.text for entry in self._queued_prompts()),
         ]
+        screen = self.process.live.screen
+        out = self.console if self.terminal is not None or screen is None else screen
+        where = '' if out is self.console else f' in session {self.session.conversation_id}'
         if dropped:
-            self.console.print(
+            out.print(
                 '\n'.join(
                     [
-                        'Input that never ran is dropped:',
+                        f'Input that never ran{where} is dropped:',
                         *(f'  {" ".join(terminal_text(text).split())}' for text in dropped),
                     ]
                 ),
                 style=theme.color(theme.WARNING),
                 markup=False,
+                highlight=False,
             )
         self.process.live.leaving(self)
         try:
@@ -1556,6 +1560,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         if terminal is not None:
             self.process.live.focused = self.live_session.id
             self.process.live.composer = not terminal.lines
+            self.process.live.screen = self.console
         self.bind(terminal.editor if terminal is not None else None)
         # Both now hold every image; each keeps those its own texts use, so none counts twice against the limit.
         self._retain_images()

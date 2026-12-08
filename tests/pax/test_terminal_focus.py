@@ -340,6 +340,23 @@ async def test_ctrl_c_follows_the_terminal_between_running_operations() -> None:
     assert signal.getsignal(signal.SIGINT) is original
 
 
+async def test_a_hidden_session_lists_the_input_it_drops_in_the_terminal(tmp_path: Path) -> None:
+    """A session the terminal isn't showing prints nowhere, so it names what it drops on the terminal shown."""
+    started, release, calls = {'b': anyio.Event()}, {'b': anyio.Event()}, {'b': 0}
+    desk = Desk(tmp_path)
+    desk.agents = {'b': blocked('b', started, release, calls)}
+    await desk.process.conversations.listing()
+    async with desk.live.serving():
+        b = await desk.live.new(workspace=desk.folder('b'))
+        b.send_input('go')
+        await started['b'].wait()
+        b.send_input('queued in b')
+        conversation = b.conversation.conversation_id
+    assert f'Input that never ran in session {conversation} is dropped:\n  queued in b' in desk.shown()
+    assert 'queued in b' not in desk.outputs['b'].getvalue()
+    await desk.home.close('exit')
+
+
 async def test_line_mode_terminal_follows_the_session_shown(tmp_path: Path) -> None:
     """Without a terminal console, the line prompt completes the commands of the session shown."""
     desk = Desk(tmp_path)
