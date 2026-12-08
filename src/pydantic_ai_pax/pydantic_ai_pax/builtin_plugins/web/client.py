@@ -314,7 +314,8 @@ class SessionView:
     async def wait(self, *, timeout: float, ignoring: Collection[str] = ()) -> WaitOutcome:
         """Wait up to `timeout` seconds until no turn runs or is queued, or something is asked.
 
-        The question requests whose IDs are in `ignoring` do not count as asked.
+        The question requests whose IDs are in `ignoring` do not count as asked, but while one is open the
+        outcome is not `'idle'`: something still waits for its answer.
         """
         with anyio.move_on_after(timeout):
             while True:
@@ -322,7 +323,7 @@ class SessionView:
                     return 'closed'
                 if any(request not in ignoring for request in self.questions) or self.dialogs:
                     return 'asking'
-                if not self.running and not self._queued:
+                if not self.running and not self._queued and not any(request in ignoring for request in self.questions):
                     return 'idle'
                 await self._changed.wait()
         return 'timeout'

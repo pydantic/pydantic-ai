@@ -294,7 +294,6 @@ class WorkspaceTools:
         link.reported.intersection_update(view.questions)
         outcome = await view.wait(timeout=min(max(timeout, 0), MAX_WAIT), ignoring=link.reported)
         approvals = [request.id for request in view.questions.values() if request.needs_user_approval]
-        still_waits = f'\n{APPROVAL_WAITS}' if approvals else ''
         if outcome == 'asking':
             link.reported.update(approvals)
             if view.questions and all(request.needs_user_approval for request in view.questions.values()):
@@ -304,6 +303,7 @@ class WorkspaceTools:
                 )
             return f'Workspace {workspace} asks:\n{_asked(view)}\nAnswer with `session_answer`.'
         if outcome == 'timeout':
+            still_waits = f'\n{APPROVAL_WAITS}' if approvals else ''
             return (
                 f'Workspace {workspace} is still running. Wait again, `session_read` it, or `session_interrupt` it.'
                 f'{still_waits}'
@@ -316,10 +316,7 @@ class WorkspaceTools:
             return f'Lost track of the session of workspace {workspace}, which is still open. Wait again to follow it.'
         answer = next((item.text for item in reversed(view.items) if item.kind == 'assistant'), '')
         ended = view.last_turn.outcome if view.last_turn is not None else 'no turn ran'
-        return (
-            f'Workspace {workspace} is idle; last turn: {ended}. Its final answer:\n{_cut(answer, ANSWER_CHARS)}'
-            f'{still_waits}'
-        )
+        return f'Workspace {workspace} is idle; last turn: {ended}. Its final answer:\n{_cut(answer, ANSWER_CHARS)}'
 
     async def session_interrupt(self, workspace: str) -> str:
         """Stop the workspace's running turn, as Esc does."""

@@ -2003,7 +2003,7 @@ in a page, so `send` raises `ValueError` for it and nothing runs; send it with a
 included), `running`, `questions`, `dialogs`, `notices` (command results), `last_turn` (how it ended,
 with its usage), and `session`. `wait(timeout=)` returns `'idle'` once no turn runs and nothing sent
 through the view is still queued, `'asking'` while a question or dialog waits (question requests whose
-IDs are in `ignoring=` do not count), `'timeout'`, or
+IDs are in `ignoring=` do not count, though the view is not `'idle'` while one is open), `'timeout'`, or
 `'closed'` once the connection ended. `send`, `answer`, and `answer_dialog` go through the view so
 `wait` counts what they started or closed.
 
