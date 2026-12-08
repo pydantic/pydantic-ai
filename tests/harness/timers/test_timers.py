@@ -6,7 +6,6 @@ import gc
 import weakref
 from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
-from typing import Any
 
 import anyio
 import pytest
@@ -119,11 +118,11 @@ class FakeClock:
 
 
 def _in_flight_recorder() -> tuple[
-    list[tuple[str, str, str]], Callable[[RunContext[Any], AsyncIterable[AgentStreamEvent]], Awaitable[None]]
+    list[tuple[str, str, str]], Callable[[RunContext[object], AsyncIterable[AgentStreamEvent]], Awaitable[None]]
 ]:
     seen: list[tuple[str, str, str]] = []
 
-    async def handler(ctx: RunContext[Any], events: AsyncIterable[AgentStreamEvent]) -> None:
+    async def handler(ctx: RunContext[object], events: AsyncIterable[AgentStreamEvent]) -> None:
         async for event in events:
             if isinstance(event, InFlightWorkEvent):
                 seen.extend((event.phase, work.kind, work.on_end) for work in event.work)
@@ -966,7 +965,9 @@ async def test_pause_leaves_other_timer_kind_work_alone() -> None:
     step = 0
     other: list[InFlightWork[None]] = []
 
-    async def settle_other(ctx: RunContext[Any], *, node: AgentNode[Any], result: NodeResult[Any]) -> NodeResult[Any]:
+    async def settle_other(
+        ctx: RunContext[object], *, node: AgentNode[object], result: NodeResult[object]
+    ) -> NodeResult[object]:
         # Listed before `Timers`, so it runs after `Timers.after_node_run` handled the pause, before the run waits.
         if isinstance(result, End) and other:
             ctx.in_flight.settle(other[0])
