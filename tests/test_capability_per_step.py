@@ -492,6 +492,7 @@ The following capabilities are deferred and can be loaded using the `load_capabi
                         tool_call_id='status',
                         timestamp=IsDatetime(),
                     ),
+                    ToolAvailabilityDeltaPart(tools_removed=['refund_status']),
                     InstructionDeltaPart(
                         id=InstructionId(source=CapabilityInstructionSource(id='deferred_capabilities')), content=None
                     ),
@@ -510,7 +511,7 @@ The following capabilities are deferred and can be loaded using the `load_capabi
             ),
             ModelResponse(
                 parts=[TextPart(content='done')],
-                usage=RequestUsage(input_tokens=126, output_tokens=11),
+                usage=RequestUsage(input_tokens=134, output_tokens=11),
                 model_name='function:model_fn:',
                 model_id='function:function:model_fn:',
                 timestamp=IsDatetime(),
@@ -653,6 +654,7 @@ The following capabilities are deferred and can be loaded using the `load_capabi
                         tool_call_id='status-1',
                         timestamp=IsDatetime(),
                     ),
+                    ToolAvailabilityDeltaPart(tools_removed=['refund_status']),
                     InstructionDeltaPart(
                         id=InstructionId(source=CapabilityInstructionSource(id='deferred_capabilities')), content=None
                     ),
@@ -671,7 +673,7 @@ The following capabilities are deferred and can be loaded using the `load_capabi
             ),
             ModelResponse(
                 parts=[ToolCallPart(tool_name='ping', args={}, tool_call_id='ping')],
-                usage=RequestUsage(input_tokens=126, output_tokens=12),
+                usage=RequestUsage(input_tokens=134, output_tokens=12),
                 model_name='function:model_fn:',
                 model_id='function:function:model_fn:',
                 timestamp=IsDatetime(),
@@ -699,7 +701,7 @@ The following capabilities are deferred and can be loaded using the `load_capabi
             ),
             ModelResponse(
                 parts=[LoadCapabilityCallPart(args={'id': 'refunds'}, tool_call_id='load-3')],
-                usage=RequestUsage(input_tokens=161, output_tokens=17),
+                usage=RequestUsage(input_tokens=169, output_tokens=17),
                 model_name='function:model_fn:',
                 model_id='function:function:model_fn:',
                 timestamp=IsDatetime(),
@@ -729,7 +731,7 @@ The following capabilities are deferred and can be loaded using the `load_capabi
             ),
             ModelResponse(
                 parts=[ToolCallPart(tool_name='refund_status', args={'order_id': 'A1'}, tool_call_id='status-4')],
-                usage=RequestUsage(input_tokens=192, output_tokens=22),
+                usage=RequestUsage(input_tokens=200, output_tokens=22),
                 model_name='function:model_fn:',
                 model_id='function:function:model_fn:',
                 timestamp=IsDatetime(),
@@ -755,7 +757,7 @@ The following capabilities are deferred and can be loaded using the `load_capabi
             ),
             ModelResponse(
                 parts=[TextPart(content='done')],
-                usage=RequestUsage(input_tokens=197, output_tokens=23),
+                usage=RequestUsage(input_tokens=205, output_tokens=23),
                 model_name='function:model_fn:',
                 model_id='function:function:model_fn:',
                 timestamp=IsDatetime(),
@@ -805,6 +807,7 @@ async def test_unload_is_streamed_like_a_load() -> None:
     ] == snapshot(
         [
             ToolAvailabilityDeltaPart(tools_added=['refund_status'], tool_call_id='load-0'),
+            ToolAvailabilityDeltaPart(tools_removed=['refund_status']),
             CapabilityLoadDeltaPart(unloaded=['refunds']),
             ToolAvailabilityDeltaPart(tools_added=['refund_status'], tool_call_id='load-3'),
         ]
@@ -874,7 +877,8 @@ async def test_reveal_of_an_unloaded_capability_ends_with_the_unload(loaded_by: 
     assert [('refund_status' in tools) for tools in seen.tools] == snapshot([False, True, False, False, True, True])
     reveal = '<system>The following tool(s) are now available: `refund_status`</system>'
     assert announcements == [[], [reveal], [], [], [reveal], [reveal]]
-    # The first load's reveal stays in history as recorded, and the reload records a fresh one.
+    # The first load's reveal stays in history as recorded, the tool's departure is recorded, and the reload records
+    # a fresh reveal.
     reveals = [
         part
         for message in result.all_messages()
@@ -882,7 +886,11 @@ async def test_reveal_of_an_unloaded_capability_ends_with_the_unload(loaded_by: 
         for part in message.parts
         if isinstance(part, ToolAvailabilityDeltaPart)
     ]
-    assert [part.tools_added for part in reveals] == [['refund_status'], ['refund_status']]
+    assert [(part.tools_added, part.tools_removed) for part in reveals] == [
+        (['refund_status'], []),
+        ([], ['refund_status']),
+        (['refund_status'], []),
+    ]
 
 
 async def test_unloaded_capability_leaving_mid_run_leaves_the_catalog() -> None:

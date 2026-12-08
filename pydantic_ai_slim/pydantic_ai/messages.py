@@ -3824,12 +3824,9 @@ def _prefix_rank(part: InstructionPart) -> int:
 class ToolAvailabilityDeltaPart:
     """Records that the set of tools available to the model changed at this point.
 
-    A removal, in `tools_removed`, is only a record for now: no provider can be told about one without also
-    invalidating the prompt cache this part exists to protect (Anthropic rejects a reference to a tool the request
-    doesn't declare, so a withdrawn tool would have to leave the `tools` array, and that is itself the
-    invalidation), so a model's adapter keeps the tool's definition declared and the framework refuses calls to it.
-    A model whose API can't express one itself is told in text. Rendering a removal natively is
-    https://github.com/pydantic/pydantic-ai/issues/6985.
+    A removal, in `tools_removed`, is told to every model in a note appended where it was recorded, and the
+    framework refuses calls to the tool from then on. No provider's native way to express one is used yet
+    (https://github.com/pydantic/pydantic-ai/issues/6985).
     """
 
     tools_added: Annotated[
@@ -3852,7 +3849,9 @@ class ToolAvailabilityDeltaPart:
     """Names of tools this point in history withdraws, which a later reveal in `tools_added` makes available again.
 
     [`RunContext.unload_capability`][pydantic_ai.tools.RunContext.unload_capability] records its capability's tools
-    here. Left out of the serialized part while empty, so histories recorded before it existed are unchanged.
+    here, and so does a step whose function tools no longer include one the run offered before, such as a tool a
+    `prepare_tools` function hides: see [Tools that leave mid-run](../tools-advanced.md#mid-run-tool-removals). Left out of the serialized part while
+    empty, so histories recorded before it existed are unchanged.
     """
 
     tool_call_id: str | None = None
@@ -8750,7 +8749,7 @@ class FunctionToolResultEvent(ToolResultEvent):
 
 @dataclass(repr=False, kw_only=True)
 class ToolAvailabilityDeltaEvent:
-    """An event indicating tools were made available mid-run, carrying the recorded delta part.
+    """An event indicating tools were made available or withdrawn mid-run, carrying the recorded delta part.
 
     This is request-side because the delta is created while executing a tool, after response-part
     streaming has finished. It records the post-dedup change, while `ToolReturnPart.tools` preserves

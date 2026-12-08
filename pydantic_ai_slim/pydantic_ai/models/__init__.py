@@ -2401,6 +2401,8 @@ class Model(AbstractModel, Generic[InterfaceClient]):
 
         supports_tool_addition = self.tool_addition_mode is not None
         messages = self._translate_legacy_tool_reveals(messages, model_request_parameters)
+        # No adapter renders a removal itself yet, so every model is told in a note, whatever its addition channel.
+        messages = _announce_tool_removal_messages(messages)
         delta_parts = [
             part
             for message in messages
@@ -6607,24 +6609,56 @@ def _replace_tool_search_exchanges_with_deltas(
     return transformed
 
 
-def _tool_change_announcements(
-    part: ToolAvailabilityDeltaPart, deferred_tool_names: set[str] | None
+def _tool_change_announcement(
+    announcement: str, names: Sequence[str], *, vouched_for: bool = False
 ) -> list[SystemPromptPart]:
-    """What `part` says to a model whose API can't express a tool change itself: its removals, then its reveals."""
-    announcements: list[SystemPromptPart] = []
-    for announcement, announced in (
-        (TOOL_REMOVAL_ANNOUNCEMENT, part.tools_removed),
-        (TOOL_AVAILABILITY_ANNOUNCEMENT, part.tools_added),
-    ):
-        named = [
-            name
-            for name in announced
-            if (deferred_tool_names is None or name in deferred_tool_names) and neutralize_tags(name) == name
-        ]
-        if named:
-            names = ', '.join(f'`{name}`' for name in named)
-            announcements.append(SystemPromptPart(content=announcement.format(names=names)))
-    return announcements
+    """`announcement` naming `names`, or nothing if there are none.
+
+    A name can come from a remote MCP server or a history a client supplied. One that carries a framing tag (which
+    could end the `<system>` wrap on a fallback model, or open a frame of its own) isn't named. Unless the request's
+    tools `vouched_for` the names, only a plain tool name is: one with a newline or other text could otherwise speak
+    in the system voice.
+    """
+    named = [
+        name
+        for name in names
+        if (vouched_for or _utils.TOOL_NAME_SANITIZER.search(name) is None) and neutralize_tags(name) == name
+    ]
+    if not named:
+        return []
+    return [SystemPromptPart(content=announcement.format(names=', '.join(f'`{name}`' for name in named)))]
+
+
+def _tool_removal_announcements(part: ToolAvailabilityDeltaPart) -> list[ModelRequestPart] | None:
+    """The note telling the model about `part`'s removals, followed by `part` with only its reveals, or `None` if it removes nothing.
+
+    Removals aren't checked against the request's tools, as reveals are: a withdrawn tool is typically no longer
+    among them. The names aren't only the run's own (a history can reach here without a UI adapter, which would drop the
+    removals a client supplies), so they're held to a plain tool name.
+    """
+    if not part.tools_removed:
+        return None
+    reveal: list[ModelRequestPart] = [replace(part, tools_removed=[])] if part.tools_added else []
+    return [*_tool_change_announcement(TOOL_REMOVAL_ANNOUNCEMENT, part.tools_removed), *reveal]
+
+
+def _tool_reveal_announcements(
+    part: ToolAvailabilityDeltaPart, *, deferred_tool_names: set[str] | None
+) -> list[ModelRequestPart]:
+    """What `part` says to a model whose API can't express a reveal itself: the tools it reveals that are served deferred."""
+    added = [name for name in part.tools_added if deferred_tool_names is None or name in deferred_tool_names]
+    return [
+        *_tool_change_announcement(TOOL_AVAILABILITY_ANNOUNCEMENT, added, vouched_for=deferred_tool_names is not None)
+    ]
+
+
+def _announce_tool_removal_messages(messages: list[ModelMessage]) -> list[ModelMessage]:
+    """Render the removals tool availability changes record as a mid-conversation system instruction, on every model.
+
+    Its reveals stay for the model's own channel, whether that's native or the announcement. Requests without a
+    removal are left as they are.
+    """
+    return _project_tool_availability_deltas(messages, _tool_removal_announcements)
 
 
 def _announce_tool_availability_delta_messages(
@@ -6652,6 +6686,23 @@ def _announce_tool_availability_delta_messages(
     operator authority the statement deserves; elsewhere `_wrap_non_leading_system_prompts` — which
     runs after this — degrades it to `<system>`-tagged user text. Either way it's append-only, so the
     cached prefix ahead of it survives.
+
+    Removals were already announced by `_announce_tool_removal_messages`, so this only announces reveals. A delta
+    that reveals nothing has nothing to announce, so it drops out entirely. A name with a framing tag isn't named;
+    its content gains nothing otherwise, since the model sees the same name in the request's tool definitions. The
+    tool itself still goes on the wire; it just isn't announced.
+    """
+    return _project_tool_availability_deltas(
+        messages, partial(_tool_reveal_announcements, deferred_tool_names=deferred_tool_names)
+    )
+
+
+def _project_tool_availability_deltas(
+    messages: list[ModelMessage], project: Callable[[ToolAvailabilityDeltaPart], list[ModelRequestPart] | None]
+) -> list[ModelMessage]:
+    """Replace each `ToolAvailabilityDeltaPart` with the parts `project` returns for it, after the request's tool results.
+
+    `project` returns `None` to keep a part as it is, and a request it keeps every part of is kept as it is.
     """
     transformed: list[ModelMessage] = []
     changed = False
@@ -6660,23 +6711,13 @@ def _announce_tool_availability_delta_messages(
         if not isinstance(message, ModelRequest):
             transformed.append(message)
             continue
-        if not any(isinstance(part, ToolAvailabilityDeltaPart) for part in message.parts):
+        replacement_parts = _projected_request_parts(message, project)
+        if replacement_parts is None:
             transformed.append(message)
             is_first_kept_request = False
             continue
 
         changed = True
-        replacement_parts: list[ModelRequestPart] = []
-        for part in message.parts:
-            if not isinstance(part, ToolAvailabilityDeltaPart):
-                replacement_parts.append(part)
-                continue
-            # A delta that adds or removes nothing has nothing to announce, so it drops out entirely. A name can come
-            # from a remote MCP server, so one that carries a framing tag (which could end the `<system>`
-            # wrap on a fallback model, or open a frame of its own) isn't named. Its content gains nothing
-            # otherwise: the model sees the same name in the request's tool definitions. The tool itself
-            # still goes on the wire; it just isn't announced.
-            replacement_parts.extend(_tool_change_announcements(part, deferred_tool_names))
         # A request whose only part was an empty delta would otherwise reach the adapter with no
         # parts at all, which providers reject.
         if replacement_parts:
@@ -6693,6 +6734,20 @@ def _announce_tool_availability_delta_messages(
             is_first_kept_request = False
 
     return transformed if changed else messages
+
+
+def _projected_request_parts(
+    request: ModelRequest, project: Callable[[ToolAvailabilityDeltaPart], list[ModelRequestPart] | None]
+) -> list[ModelRequestPart] | None:
+    """`request`'s parts with each `ToolAvailabilityDeltaPart` `project` replaces replaced, or `None` if it replaces none."""
+    projected = [
+        (part, project(part) if isinstance(part, ToolAvailabilityDeltaPart) else None) for part in request.parts
+    ]
+    if all(replacement is None for _, replacement in projected):
+        return None
+    return [
+        new_part for part, replacement in projected for new_part in ([part] if replacement is None else replacement)
+    ]
 
 
 def _synthesize_tool_availability_delta_messages(

@@ -34,6 +34,7 @@ from pydantic_ai.messages import (
 from pydantic_ai.models import TOOL_REMOVAL_ANNOUNCEMENT, ModelRequestContext
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.native_tools import WebSearchTool
+from pydantic_ai.profiles import ModelProfile, ToolAdditionMode, ToolDeferralMode
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import DeferredToolRequests, ToolDefinition
 from pydantic_ai.toolsets import ExternalToolset, FunctionToolset
@@ -101,8 +102,10 @@ class Script:
         args = {'id': 'refunds'} if name == 'load_capability' else {'order_id': 'A1'} if name == 'refund_status' else {}
         return ModelResponse(parts=[ToolCallPart(name, args, tool_call_id=f'call-{step}')])
 
-    def agent(self, *capabilities: AbstractCapability[object]) -> Agent[object, str]:
-        return Agent(FunctionModel(self), capabilities=[_refunds(), *capabilities])
+    def agent(
+        self, *capabilities: AbstractCapability[object], profile: ModelProfile | None = None
+    ) -> Agent[object, str]:
+        return Agent(FunctionModel(self, profile=profile), capabilities=[_refunds(), *capabilities])
 
 
 def _with_unloading_tool(agent: Agent[object, Any]) -> None:
@@ -326,10 +329,25 @@ async def test_the_model_is_told_about_an_unload_in_a_note_appended_to_history()
     }
 
 
-async def test_the_model_is_told_which_tools_an_unload_took_away() -> None:
-    """A model whose API can't express a tool change is told in a note that the unloaded capability's tools are gone."""
+@pytest.mark.parametrize(
+    ('tool_addition_mode', 'tool_deferral_mode'),
+    [
+        pytest.param(None, None, id='no-channel'),
+        pytest.param('with_definitions', None, id='with-definitions'),
+        pytest.param('by_reference', 'standalone', id='by-reference'),
+    ],
+)
+async def test_the_model_is_told_which_tools_an_unload_took_away(
+    tool_addition_mode: ToolAdditionMode | None, tool_deferral_mode: ToolDeferralMode | None
+) -> None:
+    """Every model is told in a note that the unloaded capability's tools are gone, whatever its tool-addition channel.
+
+    No adapter renders a removal natively yet, so a model that takes reveals natively gets the same note.
+    """
     script = Script(['load_capability', 'close_case', 'refund_status'])
-    agent = script.agent()
+    agent = script.agent(
+        profile=ModelProfile(tool_addition_mode=tool_addition_mode, tool_deferral_mode=tool_deferral_mode)
+    )
     _with_unloading_tool(agent)
 
     await agent.run('Was I refunded?')

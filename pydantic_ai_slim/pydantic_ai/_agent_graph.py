@@ -91,6 +91,8 @@ from pydantic_ai.tool_manager import ToolManager
 from pydantic_ai.toolsets._tool_search import (
     _discovered_tool_names_in_order,  # pyright: ignore[reportPrivateUsage]
     parse_discovered_tools,
+    removed_tool_names,
+    withdrawn_tool_names,
 )
 from pydantic_graph import BaseNode, End, Graph, GraphBuilder, GraphRunContext
 from pydantic_graph.basenode import NodeRunEndT
@@ -1549,6 +1551,13 @@ class GraphAgentDeps(Generic[DepsT, OutputDataT]):
 
     Not persisted and not needed to be: it is re-derived the same way when a run is revived, and
     durable replay re-executes the same steps against the same history.
+    """
+
+    offered_tool_names: set[str] = dataclasses.field(default_factory=set[str], repr=False)
+    """Every function tool a model request of this run has carried, deferred ones included.
+
+    A tool that leaves the population is recorded as removed only if this run offered it: a tool an earlier run
+    revealed that this run doesn't define was never declared by this run. Re-derived like `established_tool_names`.
     """
 
     # Resolved once before the graph starts; never changes during the run.
@@ -6954,10 +6963,15 @@ def _record_tool_population_changes(
     Each delta recorded is also emitted as a `ToolAvailabilityDeltaEvent`, once however many requests
     carry it, so a UI that rebuilds history from the event stream keeps it.
 
-    Deferred tools are left to the reveal machinery that already owns them, and a tool that leaves the
-    population is not recorded (removals are https://github.com/pydantic/pydantic-ai/issues/6985).
-    Callability is untouched: `RunContext.is_tool_available` reads the tool's own definition, which
-    this doesn't change.
+    A tool the model has been given that this run offered and that has left the population, deferred tools
+    included, is recorded as withdrawn in `tools_removed` on the same delta, however it left: a `prepare_tools`
+    hook hiding it, a dynamic toolset or MCP server no longer listing it, a `before_model_request` hook leaving it
+    out, a per-step `DynamicCapability` no longer returning its capability. The model is told in a note, and a
+    call to it is refused (see `ToolManager`); its definition leaves `tools` as before. A tool that comes back
+    after that is a newcomer again, recorded and delivered like one. Deferred tools are left to the reveal
+    machinery that already owns them, and a capability unloaded from code keeps its tools in the population, so
+    its own removal record is the only one. Callability of a tool in the population is untouched: `RunContext.is_tool_available`
+    reads the tool's own definition, which this doesn't change.
 
     The delta goes on each of `requests` (see `_history_recording_targets`), and also on the outgoing tail
     when none of them is inside the post-compaction window of `messages`. They are empty on a
@@ -6971,7 +6985,31 @@ def _record_tool_population_changes(
     without a delta.
     """
     immediate = [tool.name for tool in parameters.function_tools if not tool.defer_loading]
+    population = {tool.name for tool in parameters.function_tools}
     discovered = parse_discovered_tools(messages)
+    removed = removed_tool_names(messages)
+    established = _established_tool_names(ctx, parameters, immediate, discovered)
+    # A tool withdrawn in the window no longer holds its place in `tools`: when it comes back, it's a newcomer.
+    in_tools = established - withdrawn_tool_names(messages)
+    departed = sorted(((in_tools | discovered) & ctx.deps.offered_tool_names) - removed - population)
+    ctx.deps.offered_tool_names.update(population)
+    introduced = [name for name in immediate if name not in in_tools]
+    if not introduced and not departed:
+        return parameters
+
+    announced = [name for name in introduced if name not in discovered or name in removed]
+    if (announced or departed) and requests:
+        _record_tool_availability_delta(ctx, announced, departed, messages, requests)
+    return replace(parameters, introduced_tool_names=set(introduced)) if introduced else parameters
+
+
+def _established_tool_names(
+    ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, Any]],
+    parameters: models.ModelRequestParameters,
+    immediate: list[str],
+    discovered: set[str],
+) -> set[str]:
+    """The run's `established_tool_names`, set from this request's immediate tools if it has none yet, or nothing plainly visible is left."""
     established = ctx.deps.established_tool_names
     if established is None:
         established = ctx.deps.established_tool_names = {name for name in immediate if name not in discovered}
@@ -6980,24 +7018,18 @@ def _record_tool_population_changes(
         # there is no `tools` section to protect, and a request whose only tools are deferred is one
         # Anthropic rejects. The tools present now establish it.
         established.update(immediate)
-    introduced = [name for name in immediate if name not in established]
-    if not introduced:
-        return parameters
-
-    announced = [name for name in introduced if name not in discovered]
-    if announced and requests:
-        _record_tool_availability_delta(ctx, announced, messages, requests)
-    return replace(parameters, introduced_tool_names=set(introduced))
+    return established
 
 
 def _record_tool_availability_delta(
     ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, Any]],
     announced: list[str],
+    departed: list[str],
     messages: list[_messages.ModelMessage],
     requests: Sequence[_messages.ModelRequest],
 ) -> None:
-    """Append a `ToolAvailabilityDeltaPart` naming `announced` to `requests`, emit its event and reveal the tools."""
-    delta = _messages.ToolAvailabilityDeltaPart(tools_added=announced)
+    """Append a `ToolAvailabilityDeltaPart` adding `announced` and removing `departed` to `requests`, emit its event and reveal the added tools."""
+    delta = _messages.ToolAvailabilityDeltaPart(tools_added=announced, tools_removed=departed)
     targets = list(requests)
     window = _messages.post_compaction_window(messages)
     if not any(message is target for message in window for target in targets):
