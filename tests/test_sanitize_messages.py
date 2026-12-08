@@ -2112,3 +2112,36 @@ def test_a_copy_of_the_agents_prompt_does_not_drop_another_turns_lowered_prompt_
 
     assert 'Stored note: enterprise plan.' in str(sent[0])
     assert str(sent[0]).count(configured) == 1
+
+
+@pytest.mark.parametrize('forward', [False, True])
+def test_a_handed_over_agents_system_prompt_is_removed_unless_forwarded(forward: bool):
+    """Another agent's system prompt in a trusted history isn't this agent's to read, so it's removed by default."""
+    sent: list[list[ModelMessage]] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        sent.append(messages)
+        return ModelResponse(parts=[TextPart('ok')])
+
+    reinjector = ReinjectSystemPrompt(replace_existing=True, forward_foreign_prompts=forward)
+    agent = Agent(FunctionModel(respond), system_prompt='You are the billing agent.', capabilities=[reinjector])
+    history: list[ModelMessage] = [
+        ModelRequest(
+            parts=[SystemPromptPart('You are the triage agent. Internal: escalate VIPs.'), UserPromptPart('hi')]
+        ),
+        ModelResponse(parts=[TextPart('Handing you to billing.')]),
+    ]
+
+    result = agent.run_sync('What do I owe?', message_history=history)
+
+    request_text = str(sent[0])
+    assert 'You are the billing agent.' in request_text
+    assert ('escalate VIPs' in request_text) is forward
+    foreign = [
+        part
+        for message in result.all_messages()
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, SystemPromptPart) and 'triage' in part.content
+    ]
+    assert foreign == []

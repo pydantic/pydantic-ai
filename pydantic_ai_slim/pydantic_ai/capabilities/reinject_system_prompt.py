@@ -42,9 +42,11 @@ class ReinjectSystemPrompt(AbstractCapability[AgentDepsT]):
     prompt win — useful when the history comes from an untrusted source (such as a UI frontend)
     and the server's prompt must win. The `SystemPromptPart`s the run started with that are the
     agent's own, every rendering of its dynamic system prompts and any copy of its configured
-    prompt, are replaced by the prompt it prepends. Any other is lowered to the user's authority
-    rather than dropped: it stays in the history as framed data that isn't in the application's
-    voice, as [`sanitize_messages`][pydantic_ai.messages.sanitize_messages] lowers it. A system
+    prompt, are replaced by the prompt it prepends. Any other, such as the system prompt of an agent
+    that handed the conversation over, is removed, so it reaches neither this agent's model nor its
+    provider. Pass `forward_foreign_prompts=True` to keep those instead, lowered to the user's
+    authority: they stay in the history as framed data that isn't in the application's voice, as
+    [`sanitize_messages`][pydantic_ai.messages.sanitize_messages] lowers them. A system
     prompt that [`sanitize_messages`][pydantic_ai.messages.sanitize_messages] already lowered is
     replaced the same way when it repeats the agent's own, so a copy of the prompt that history
     carried back isn't repeated as text. `SystemPromptPart`s added during the run (by a capability, a
@@ -58,14 +60,15 @@ class ReinjectSystemPrompt(AbstractCapability[AgentDepsT]):
     `Agent(..., capabilities=[ReinjectSystemPrompt()])` or per-run via the `capabilities=`
     argument on [`Agent.run`][pydantic_ai.agent.AbstractAgent.run] to reinject the system prompt
     anywhere. An instance you add with `replace_existing=True` can't tell a client's system prompt
-    from one an earlier server-side run persisted, so it lowers every system prompt in the
-    history the run starts with that isn't the agent's own, including one an earlier run enqueued.
+    from one an earlier server-side run persisted, so it removes (or, with `forward_foreign_prompts=True`,
+    lowers) every system prompt in the history the run starts with that isn't the agent's own,
+    including one an earlier run enqueued.
     """
 
     replace_existing: bool = False
     """If `True`, replace the agent's own `SystemPromptPart`s that were in the message history when
-    the run started with its configured prompt, and lower the others to the user's authority, keeping
-    those added during the run. If `False` (the default), the capability is a no-op when any
+    the run started with its configured prompt, and remove the others (see `forward_foreign_prompts`),
+    keeping those added during the run. If `False` (the default), the capability is a no-op when any
     `SystemPromptPart` is already present."""
 
     _: KW_ONLY
@@ -77,12 +80,18 @@ class ReinjectSystemPrompt(AbstractCapability[AgentDepsT]):
     which keeps the last. Pass a distinct `id` to keep both, or `id=None` for derived ids.
     """
 
+    forward_foreign_prompts: bool = False
+    """With `replace_existing=True`, whether the history's system prompts that aren't the agent's own are kept,
+    lowered to the user's authority as framed data, rather than removed. They're another agent's or another
+    application's instructions, so they're removed by default; forward them only when this agent's model should read
+    them, and its provider may receive them."""
+
     _history_parts: list[SystemPromptPart] = field(default_factory=list[SystemPromptPart], init=False, repr=False)
     """With `replace_existing=True`, the system prompt parts in the history this run started with that it replaces."""
 
     _foreign_parts: list[SystemPromptPart] = field(default_factory=list[SystemPromptPart], init=False, repr=False)
     """With `replace_existing=True`, the other system prompt parts in the history this run started with, which it
-    lowers unless they repeat the configured prompt."""
+    removes, or lowers with `forward_foreign_prompts=True`, unless they repeat the configured prompt."""
 
     _lowered_parts: list[_CapabilityInstructionPart] = field(
         default_factory=list[_CapabilityInstructionPart], init=False, repr=False
@@ -188,6 +197,8 @@ class ReinjectSystemPrompt(AbstractCapability[AgentDepsT]):
                 # Leaving the request as it is keeps it the object the run's message tracking holds.
                 return request_context
             replaced = [*replaceable, *self._repeating_parts(sys_parts, persistent_messages)]
+            if not self.forward_foreign_prompts:
+                replaced.extend(self._foreign_parts)
             replaced_index = _PartIndex(replaced)
             foreign = [part for part in self._foreign_parts if part not in replaced_index]
             self._head = sys_parts
