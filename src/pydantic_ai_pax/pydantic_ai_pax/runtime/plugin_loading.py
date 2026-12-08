@@ -123,9 +123,11 @@ class LoadAuthoredPlugin(AbstractCapability[DepsT]):
             raise require_tool_approval(
                 f'Loads the plugin file {path.name}: its Python runs inside Pax, as you, with your environment.'
             )
-        # Reloading unloads it first, so its old tools go now, whether or not the new file loads.
+        # Reloading unloads it first, so the tools this run served for it go now, whether or not the new file loads.
         run = ctx.run_id or ''
         loaded = self._loaded_in_run.setdefault(run, {})
+        # Bound when this run started: its old tools stay in the run, and new ones by the same names would clash.
+        bound_at_start = name not in loaded and bool(self.plugins.loaded_capabilities(name))
         loaded.pop(name, None)
         self._serve(run)
         try:
@@ -136,6 +138,8 @@ class LoadAuthoredPlugin(AbstractCapability[DepsT]):
         except (PluginError, ValueError) as exc:
             return f'{exc}\nNothing was loaded; fix the file and call {LOAD_TOOL} again.'
         self.plugins.append_instructions(name)
+        if bound_at_start:
+            return f'Reloaded {name}. Its new version applies from the next prompt; this one keeps the old.'
         loaded[name] = self._toolsets(name)
         self._serve(run)
         return f'Loaded {name}. Its tools are callable from your next step; its instructions and hooks from the next prompt.'

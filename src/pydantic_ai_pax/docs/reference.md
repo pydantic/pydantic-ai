@@ -2835,12 +2835,13 @@ The built-in `plugin_loading` plugin is on by default. It gives the model `load_
 Pax for a new tool it can write a plugin file into the plugins folder and use it in the same turn, headless
 runs included, without a restart or `/plugins reload`.
 
-- Only drop-in files in the plugins folder qualify. Plugins a project or `/plugins add` declares, process-scoped
-  plugins, and a loaded plugin whose capabilities hook the run or build themselves per run (it may enforce a policy)
+- Only plugin files in the plugins folder qualify, not symlinks. Plugins from elsewhere (a project's, a package's),
+  process-scoped plugins, and a loaded plugin whose capabilities hook the run or build themselves per run (it may enforce a policy)
   are left to you, with `/plugins reload NAME`.
 - The plugin loads through the `/plugins reload` path, in this session only. A file that fails to import or set up
   loads nothing, and the model is told why; a plugin that rejects its settings is reported without them.
-- Its tools are callable from the model's next step. Its instructions and hooks apply from the next prompt, appended
+- Its tools are callable from the model's next step; a new version of a plugin the turn started with applies from
+  the next prompt. Its instructions and hooks apply from the next prompt, appended
   to the conversation so the cached prompt stays as it was. A capability that hooks the run, builds itself per
   run, lowers its authority or loads on demand keeps its tools for the next prompt too, bound as its own.
 - Plugin code runs as you, so the call asks for approval unless `/permissions` is `full` and plan mode is off. A

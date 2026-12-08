@@ -297,6 +297,16 @@ async def test_reloading_binds_the_new_capabilities_appended(tmp_path: Path) -> 
     await loader.close('exit')
 
 
+async def test_reloading_a_plugin_bound_at_the_start_of_the_run_applies_from_the_next_prompt(tmp_path: Path) -> None:
+    script, _, loader = await converse(tmp_path, preload=True)
+    assert returns(script.requests[2]) == [
+        'Reloaded greeter. Its new version applies from the next prompt; this one keeps the old.'
+    ]
+    # The run keeps the tool it started with, with no clash from the new instance's.
+    assert returns(script.requests[3]) == ['Hello, Douwe!']
+    await loader.close('exit')
+
+
 @pytest.mark.moves_cache_prefix(reason='a failed reload withdraws the tools it served mid-run')
 async def test_a_failed_reload_drops_the_old_tools(tmp_path: Path) -> None:
     script, _, loader = await converse(tmp_path, broken_reload=True)
