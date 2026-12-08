@@ -14,7 +14,9 @@ from pydantic_ai._instrumentation import (
     ANY_ADAPTER,
     GEN_AI_PROVIDER_NAME_ATTRIBUTE,
     GEN_AI_REQUEST_MODEL_ATTRIBUTE,
+    operational_setting_attributes,
     record_uncaught_errors,
+    recorded_settings,
     server_attributes,
 )
 from pydantic_ai._warnings import CostCalculationFailedWarning
@@ -66,11 +68,6 @@ class InstrumentedEmbeddingModel(WrapperEmbeddingModel):
             finish(result)
             return result
 
-    @staticmethod
-    def _recorded_settings(settings: EmbeddingSettings | None) -> dict[str, object]:
-        """The settings recorded on the span: all but the request header and body overrides."""
-        return {key: value for key, value in (settings or {}).items() if key not in ('extra_headers', 'extra_body')}
-
     @contextmanager
     def _instrument(
         self,
@@ -88,10 +85,11 @@ class InstrumentedEmbeddingModel(WrapperEmbeddingModel):
             **self.model_attributes(self.wrapped),
             'input_type': input_type,
             'inputs_count': inputs_count,
+            **operational_setting_attributes(settings),
         }
 
-        if recorded_settings := self._recorded_settings(settings):
-            attributes['embedding_settings'] = json.dumps(self.serialize_any(recorded_settings))
+        if settings_to_record := recorded_settings(settings, self.instrumentation_settings):
+            attributes['embedding_settings'] = json.dumps(self.serialize_any(settings_to_record))
 
         if self.instrumentation_settings.include_content:
             attributes['inputs'] = json.dumps(inputs)
@@ -102,9 +100,12 @@ class InstrumentedEmbeddingModel(WrapperEmbeddingModel):
                 'properties': {
                     'input_type': {'type': 'string'},
                     'inputs_count': {'type': 'integer'},
-                    'embedding_settings': {'type': 'object'},
                     **(
-                        {'inputs': {'type': ['array']}, 'embeddings': {'type': 'array'}}
+                        {
+                            'embedding_settings': {'type': 'object'},
+                            'inputs': {'type': ['array']},
+                            'embeddings': {'type': 'array'},
+                        }
                         if self.instrumentation_settings.include_content
                         else {}
                     ),
