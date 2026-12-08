@@ -840,8 +840,15 @@ class ClaudeCodeSessions:
             return
         idle = [session for session in self.sessions.values() if not session.busy]
         self.sessions = {key: session for key, session in self.sessions.items() if session.busy}
+        # Each idle session is closed even when closing another fails, so none is left running.
+        failure: BaseException | None = None
         for session in idle:
-            await session.close()
+            try:
+                await session.close()
+            except BaseException as error:
+                failure = failure or error
+        if failure is not None:
+            raise failure
 
     @asynccontextmanager
     async def lease(self) -> AsyncGenerator[None]:
