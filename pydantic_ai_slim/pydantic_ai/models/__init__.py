@@ -6609,13 +6609,21 @@ def _replace_tool_search_exchanges_with_deltas(
     return transformed
 
 
-def _tool_change_announcement(announcement: str, names: Sequence[str]) -> list[SystemPromptPart]:
+def _tool_change_announcement(
+    announcement: str, names: Sequence[str], *, vouched_for: bool = False
+) -> list[SystemPromptPart]:
     """`announcement` naming `names`, or nothing if there are none.
 
-    A name can come from a remote MCP server, so one that carries a framing tag (which could end the `<system>` wrap
-    on a fallback model, or open a frame of its own) isn't named.
+    A name can come from a remote MCP server or a history a client supplied. One that carries a framing tag (which
+    could end the `<system>` wrap on a fallback model, or open a frame of its own) isn't named. Unless the request's
+    tools `vouched_for` the names, only a plain tool name is: one with a newline or other text could otherwise speak
+    in the system voice.
     """
-    named = [name for name in names if neutralize_tags(name) == name]
+    named = [
+        name
+        for name in names
+        if (vouched_for or _utils.TOOL_NAME_SANITIZER.search(name) is None) and neutralize_tags(name) == name
+    ]
     if not named:
         return []
     return [SystemPromptPart(content=announcement.format(names=', '.join(f'`{name}`' for name in named)))]
@@ -6625,7 +6633,8 @@ def _tool_removal_announcements(part: ToolAvailabilityDeltaPart) -> list[ModelRe
     """The note telling the model about `part`'s removals, followed by `part` with only its reveals, or `None` if it removes nothing.
 
     Removals aren't checked against the request's tools, as reveals are: a withdrawn tool is typically no longer
-    among them. UI adapters drop the removals a client supplies, so the names are the run's own.
+    among them. The names aren't only the run's own (a history can reach here without a UI adapter, which would drop the
+    removals a client supplies), so they're held to a plain tool name.
     """
     if not part.tools_removed:
         return None
@@ -6638,7 +6647,9 @@ def _tool_reveal_announcements(
 ) -> list[ModelRequestPart]:
     """What `part` says to a model whose API can't express a reveal itself: the tools it reveals that are served deferred."""
     added = [name for name in part.tools_added if deferred_tool_names is None or name in deferred_tool_names]
-    return [*_tool_change_announcement(TOOL_AVAILABILITY_ANNOUNCEMENT, added)]
+    return [
+        *_tool_change_announcement(TOOL_AVAILABILITY_ANNOUNCEMENT, added, vouched_for=deferred_tool_names is not None)
+    ]
 
 
 def _announce_tool_removal_messages(messages: list[ModelMessage]) -> list[ModelMessage]:
