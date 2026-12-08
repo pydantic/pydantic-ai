@@ -15,11 +15,12 @@ much, and the run handle. Never the summary, the user's words, a tool's output o
 from __future__ import annotations
 
 import re
+from collections.abc import Iterator
 from contextvars import ContextVar, Token
 from dataclasses import dataclass
 from typing import Protocol, runtime_checkable
 
-from pydantic_ai.capabilities import AbstractCapability
+from pydantic_ai.capabilities import AbstractCapability, CombinedCapability, WrapperCapability
 from pydantic_ai.messages import (
     InstructionCapabilityPart,
     ModelMessage,
@@ -54,15 +55,35 @@ class TranscriptHandleProvider(Protocol):
     def compaction_transcript_handle(self) -> str | None: ...  # pragma: no cover
 
 
+def _descendants(capability: AbstractCapability[AgentDepsT]) -> Iterator[AbstractCapability[AgentDepsT]]:
+    """The capabilities a wrapper or combined capability holds, at any depth."""
+    if isinstance(capability, WrapperCapability):
+        children: list[AbstractCapability[AgentDepsT]] = [capability.wrapped]
+    elif isinstance(capability, CombinedCapability):
+        children = list(capability.capabilities)
+    else:
+        return
+    for child in children:
+        yield child
+        yield from _descendants(child)
+
+
 def discover_transcript_handle(ctx: RunContext[AgentDepsT]) -> str | None:
     """Return a transcript handle from the first provider, else `None`.
 
     Only a provider with `'operator'` authority counts: the receipt speaks in the application's voice, so a
     capability whose [`authority`][pydantic_ai.capabilities.AbstractCapability.authority] is lowered can't supply
-    text for it.
+    text for it. That includes a provider inside a lowered wrapper or combined capability, which is registered on its
+    own but is held to the ceiling of what holds it.
     """
+    lowered_ids = {
+        id(descendant)
+        for capability in ctx.capabilities.values()
+        if isinstance(capability, AbstractCapability) and capability._effective_authority != 'operator'  # pyright: ignore[reportPrivateUsage]
+        for descendant in _descendants(capability)
+    }
     for capability in ctx.capabilities.values():
-        if (
+        if id(capability) in lowered_ids or (
             isinstance(capability, AbstractCapability) and capability._effective_authority != 'operator'  # pyright: ignore[reportPrivateUsage]
         ):
             continue
