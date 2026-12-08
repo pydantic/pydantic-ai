@@ -183,30 +183,21 @@ class PluginLoads(AbstractCapability[DepsT]):
             ctx.load_capability(group)
 
 
-# Hooks core runs before a group loaded in `before_run` is active, or never for a group member.
-_RUN_SETUP = (
-    'get_workspace',
-    'get_model',
-    'get_wrapper_model',
-    'resolve_model_id',
-    'wrap_run',
-    'before_run',
-    'before_node_run',
-    'after_node_run',
-    'wrap_node_run',
-    'on_node_run_error',
-    'before_model_request',
-    'wrap_model_request',
+# A group member's hooks apply only while the group is loaded: from after `before_run` on, and not once history
+# processing drops its load. So only a capability that contributes instructions alone joins a group.
+_CONTENT = {'get_serialization_name', 'get_ordering', 'get_instructions', 'get_description', 'get_toolset'}
+_HOOKS = tuple(
+    name
+    for name in vars(AbstractCapability)
+    if name.startswith(('before_', 'after_', 'wrap_', 'on_', 'prepare_', 'for_', 'get_', 'handle_', 'resolve_'))
+    and name not in _CONTENT
 )
-_PASS_THROUGH = {
-    getattr(base, method)
-    for base in (AbstractCapability, WrapperCapability, CombinedCapability)
-    for method in _RUN_SETUP
-}
+_BASES = (AbstractCapability, WrapperCapability, CombinedCapability)
+_PASS_THROUGH = {getattr(base, method) for base in _BASES for method in (*_HOOKS, 'get_toolset')}
 
 
 def _groupable(capability: AgentCapability[DepsT]) -> TypeGuard[AbstractCapability[DepsT]]:
-    """Whether `capability` can join a deferred group: not a function, nothing in it deferred, setting up the run, or giving tools.
+    """Whether `capability` can join a deferred group: not a function, and nothing in it deferred, hooked or with tools.
 
     A group member's tools name the group as their owner, which policy checks on a tool's capability don't expect.
     """
@@ -214,8 +205,8 @@ def _groupable(capability: AgentCapability[DepsT]) -> TypeGuard[AbstractCapabili
         return False
     return not any(
         part.defer_loading
-        or any(getattr(type(part), method) not in _PASS_THROUGH for method in _RUN_SETUP)
-        or (not isinstance(part, CombinedCapability | WrapperCapability) and _gives_tools(part))
+        or any(getattr(type(part), method) not in _PASS_THROUGH for method in _HOOKS)
+        or (type(part).get_toolset not in _PASS_THROUGH and _gives_tools(part))
         for part in parts(cast('AbstractCapability[Any]', capability))
     )
 
@@ -977,11 +968,18 @@ class SessionPlugins(Generic[DepsT]):
         and their capabilities come after the others'.
         """
         kept = [name for name in self._loaded if self._is_shared(name)]
+        # The conversation goes on, so each plugin keeps its mode.
+        carried = {name: name in self._deferred for name in self._loaded if name not in kept}
         for name in reversed(list(self._loaded)):
             if name not in kept:
                 await self.unload(name)
         self._project = canonical_plugin_declarations(project)
-        await self.load_all()
+        self._carried.update(carried)
+        try:
+            await self.load_all()
+        finally:
+            for name in carried:
+                self._carried.pop(name, None)
         for name in [name for name in self._loaded if name in kept]:
             self._loaded[name] = self._loaded.pop(name)
 

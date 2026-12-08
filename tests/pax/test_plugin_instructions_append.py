@@ -17,7 +17,7 @@ from inline_snapshot import snapshot
 from rich.console import Console
 
 from pydantic_ai import Agent, RunContext, Tool
-from pydantic_ai.capabilities import AbstractCapability, Capability, CombinedCapability
+from pydantic_ai.capabilities import AbstractCapability, Capability, CombinedCapability, WrapperCapability
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import ModelMessage, ModelMessagesTypeAdapter, ModelRequest, UserPromptPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
@@ -28,7 +28,7 @@ from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.pax_docs import PaxDocs
 from pydantic_ai_pax.plugins import ConversationChanged, SessionStart
 from pydantic_ai_pax.plugins.loader import (
-    _RUN_SETUP,  # pyright: ignore[reportPrivateUsage]
+    _HOOKS,  # pyright: ignore[reportPrivateUsage]
     PluginError,
     PluginLoader,
     _groupable,  # pyright: ignore[reportPrivateUsage]
@@ -286,6 +286,19 @@ async def test_resuming_another_conversation_decides_the_plugin_modes_again(tmp_
     await second.loader.close('exit')
 
 
+async def test_moving_to_another_directory_keeps_a_plugin_deferred(tmp_path: Path) -> None:
+    model, [session] = live(tmp_path)
+    await session.loader.load_all()
+    await session.prompt('Hi')
+    write(session, greeter())
+    await session.loader.enable('greeter')
+    await session.loader.restart(project=[])
+    await session.prompt('Moved')
+    assert len(set(model.instructions)) == 1
+    assert model.appended(1) == [catalog(), loaded()]
+    await session.loader.close('exit')
+
+
 async def test_a_plugin_enabled_before_the_first_turn_is_part_of_the_instructions(tmp_path: Path) -> None:
     model, [session] = live(tmp_path)
     await session.loader.load_all()
@@ -446,15 +459,16 @@ async def test_a_capability_deferred_itself_stays_out_of_the_group(tmp_path: Pat
     await session.loader.close('exit')
 
 
-@pytest.mark.parametrize('method', _RUN_SETUP)
-def test_a_capability_setting_up_the_run_is_not_grouped(method: str) -> None:
+@pytest.mark.parametrize('method', _HOOKS)
+def test_a_capability_with_a_hook_is_not_grouped(method: str) -> None:
     sets_up = type('SetsUp', (AbstractCapability,), {method: None})
     assert not _groupable(sets_up())
-    assert not _groupable(sets_up().prefix_tools('x'))
+    assert not _groupable(WrapperCapability(sets_up()))
 
 
 def test_a_capability_deferring_one_or_giving_tools_is_not_grouped() -> None:
-    assert _groupable(Capability[None](instructions='Grouped.').prefix_tools('x'))
+    assert _groupable(WrapperCapability(Capability[None](instructions='Grouped.')))
+    assert not _groupable(Capability[None](instructions='Prefixed.').prefix_tools('x'))
     assert not _groupable(Capability[None](instructions='Tooled.', tools=[Tool(lambda: '', name='t')]))
     assert not _groupable(CombinedCapability[None]([Capability(), Capability(id='later', defer_loading=True)]))
     assert not _groupable(lambda ctx: None)
