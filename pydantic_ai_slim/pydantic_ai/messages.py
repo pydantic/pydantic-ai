@@ -5798,6 +5798,14 @@ class StatePart(_StateContentPart, namespace='pydantic_ai', name='state', tag='s
     A withdrawal has the `content` `''`, such as `StatePart(key='cart', content='', withdrawn=True)`.
     """
 
+    base_kind: Literal['pydantic_ai.state'] = field(default='pydantic_ai.state', init=False)
+    """The kind of `StatePart` itself, which every statement is stored with, whatever its own `kind`.
+
+    A process that hasn't imported a subclass loads its statements as
+    [`UnknownCapabilityPart`][pydantic_ai.messages.UnknownCapabilityPart]s, and reads one back as a statement of state
+    only when it's stored with this. Any other unknown part stays framed data, whatever fields it has.
+    """
+
     def __post_init__(self) -> None:
         super().__post_init__()
         if not _STATE_KEY.fullmatch(self.key):

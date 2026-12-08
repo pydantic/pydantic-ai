@@ -559,10 +559,15 @@ _STATE_FIELDS = frozenset(f.name for f in fields(StatePart)) - frozenset(f.name 
 
 
 def _revived(part: ModelRequestPart) -> ModelRequestPart:
-    """`part` as the statement it records, if it's one of a `StatePart` kind this process hasn't imported."""
+    """`part` as the statement it records, if it's one of a `StatePart` kind this process hasn't imported.
+
+    Only a part stored with `StatePart`'s `base_kind` is one: an unknown part of another kind that happens to have the
+    same fields stays framed data, so its source can't put it in the application's voice.
+    """
     if (
         not isinstance(part, UnknownCapabilityPart)
         or part.data is None
+        or part.data.get('base_kind') != _BASE_KIND
         or not _STATE_FIELDS <= part.data.keys()
         or not isinstance(part.content, str | StructuredContent)
     ):
