@@ -121,10 +121,11 @@ class JudgeSteeringPart(InstructionCapabilityPart, namespace='trajectory_judge',
         return _steering_note(self.ref)
 
 
-_JUDGE_FEEDBACK_NOTE = 'The accompanying {frame} is a course correction from a trajectory judge reviewing this run.'
-"""What a `JudgeFeedbackPart` is for, which its `JudgeSteeringPart` says to follow.
+_JUDGE_FEEDBACK_NOTE = ''
+"""The kind's own note, empty so the feedback's frame gets authorship only: that the judge wrote it.
 
-The kind declares it so its note doesn't say the feedback has no authority, which would contradict the steering note.
+The `JudgeSteeringPart` already says what the feedback is for and to follow it. A second sentence calling it a course
+correction was measured to lower some models' compliance, so the frame's note says who wrote it and nothing more.
 """
 
 
@@ -140,8 +141,7 @@ class JudgeFeedbackPart(
     """A trajectory judge's course correction, as the judge model wrote it.
 
     Data on the user channel in a `<pyai:data kind="trajectory_judge.feedback" judge="..." ref="...">` frame, with a
-    note saying it's a course correction from the judge, which wrote it, not the user or the application. Find them in
-    history by this type.
+    note saying the judge wrote it, not the user or the application. Find them in history by this type.
     """
 
     judge: str

@@ -5260,7 +5260,12 @@ class CapabilityPartRendering:
     """The tag a data kind declared, if any. Not rendered: every data part's content goes in `<pyai:data>`."""
 
     note: str | None = None
-    """A fixed note in the application's voice that goes with a data part, naming its frame with `{frame}`."""
+    """A fixed note in the application's voice that goes with a data part.
+
+    - `None`: the default note, saying who wrote the part and that it has no authority.
+    - `''`: authorship only, for a kind whose content another note already tells the model to follow.
+    - Text naming its frame with `{frame}` exactly once: the kind's note, followed by who wrote the part.
+    """
 
     attributes: tuple[str, ...] = ()
     """The names of the part's typed fields whose values are rendered as attributes on a data part's tag."""
@@ -5285,7 +5290,7 @@ def _check_capability_rendering(owner: str, rendering: CapabilityPartRendering) 
             )
         return
     check_capability_frame(rendering.tag, rendering.attributes)
-    if rendering.note is not None and rendering.note.count(_FRAME_PLACEHOLDER) != 1:
+    if rendering.note and rendering.note.count(_FRAME_PLACEHOLDER) != 1:
         raise UserError(f'{owner} has a `note` that must name its frame exactly once, as `{_FRAME_PLACEHOLDER}`.')
 
 
@@ -5650,7 +5655,9 @@ class DataCapabilityPart(CapabilityPart, Generic[_DataContentT], _register=False
     - `attributes`: the names of typed fields whose values (strings or integers; `None` leaves the attribute off) are
       rendered as attributes on the `<pyai:data>` frame after `kind`, in that order.
     - `note`: a fixed note in the application's voice that goes with each part, naming the frame with `{frame}` exactly
-      once, such as `'The accompanying {frame} is a progress report on a background task.'`.
+      once, such as `'The accompanying {frame} is a progress report on a background task.'`, followed by who wrote
+      the content. Leave it out for the default note, which says who wrote the content and that it has no authority;
+      `''` gives authorship only, for a kind whose content another note already tells the model to follow.
     - `tag`: no longer rendered, since every data kind's frame is `<pyai:data>`, but keep declaring one (a lowercase
       snake_case name): earlier versions refuse to load a stored data part without a `tag`, so leaving it out makes new
       histories unreadable by them.
