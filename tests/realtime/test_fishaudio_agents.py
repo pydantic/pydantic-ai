@@ -1874,7 +1874,10 @@ async def test_tool_sync_skips_mismatched_orphan_and_creates_new_tool() -> None:
     async with agent.realtime(model).session() as session:
         transport.push_agent_event({'type': 'session.ended', 'reason': 'user_hangup'})
         _ = [e async for e in session]
-    assert 't_bad_orphan' not in rest.live_tool_ids and 't1' in rest.live_tool_ids
+    created_ids = [tid for tid, t in rest.tools.items() if t['name'] == 'needs_new' and tid != 't_bad_orphan']
+    assert len(created_ids) == 1
+    assert rest.live_tool_ids == ['t1', created_ids[0]]
+    assert 't_bad_orphan' not in rest.live_tool_ids
 
 
 async def test_tool_sync_in_place_patch_publishes_without_config_override() -> None:
@@ -1912,10 +1915,10 @@ async def test_tool_sync_in_place_patch_publishes_without_config_override() -> N
     assert pub_reqs and pub_reqs[0][2] is not None and 'config' not in pub_reqs[0][2]
 
 
-async def test_default_open_transport_connects_text_mode_and_maps_enter_failure(
+async def test_default_open_transport_publishes_microphone_only_in_audio_mode(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Default `_open_transport` connects via `_connect_livekit` in text mode and maps enter errors to `RealtimeError`."""
+    """Default `_open_transport` skips microphone publishing in text mode and publishes one in audio mode."""
     agent = Agent()
     rest = FakeFishRest()
     model = FishAudioAgentsRealtimeModel(
@@ -1923,15 +1926,37 @@ async def test_default_open_transport_connects_text_mode_and_maps_enter_failure(
         provider=FishAudioProvider(api_key='fish_test_key', http_client=rest.make_client()),
         settings=FishAudioAgentsRealtimeModelSettings(fishaudio_agents_tool_sync='off'),
     )
-    fake_room = _FakeRoom(remote_participants={'other': _FakeParticipant('other', tracks=[None])})
-    _patch_livekit_sdk(monkeypatch, fake_room)
+    text_room = _FakeRoom(remote_participants={'other': _FakeParticipant('other', tracks=[None])})
+    _patch_livekit_sdk(monkeypatch, text_room)
     async with agent.realtime(
         model,
         model_settings=FishAudioAgentsRealtimeModelSettings(fishaudio_agents_tool_sync='off', output_modality='text'),
     ).session() as session:
-        fake_room.handlers['disconnected']('END')
+        assert text_room.local_participant.published_tracks == []
+        text_room.handlers['disconnected']('END')
         with pytest.raises(RealtimeError, match='LiveKit room disconnected'):
             _ = [e async for e in session]
+
+    audio_room = _FakeRoom()
+    _patch_livekit_sdk(monkeypatch, audio_room)
+    async with agent.realtime(
+        model,
+        model_settings=FishAudioAgentsRealtimeModelSettings(fishaudio_agents_tool_sync='off', output_modality='audio'),
+    ).session() as session:
+        assert len(audio_room.local_participant.published_tracks) == 1
+        audio_room.handlers['disconnected']('END')
+        with pytest.raises(RealtimeError, match='LiveKit room disconnected'):
+            _ = [e async for e in session]
+
+
+async def test_open_transport_enter_failure_maps_to_realtime_error() -> None:
+    """A `_LiveKitTransportError` raised when entering `_open_transport` maps to `RealtimeError`."""
+    rest = FakeFishRest()
+    model = FishAudioAgentsRealtimeModel(
+        AGENT_ID,
+        provider=FishAudioProvider(api_key='fish_test_key', http_client=rest.make_client()),
+        settings=FishAudioAgentsRealtimeModelSettings(fishaudio_agents_tool_sync='off'),
+    )
 
     @asynccontextmanager
     async def _fail_enter(*_args: Any, **_kwargs: Any) -> AsyncGenerator[_LiveKitTransport]:
@@ -1940,7 +1965,7 @@ async def test_default_open_transport_connects_text_mode_and_maps_enter_failure(
 
     model._open_transport = _fail_enter  # pyright: ignore[reportPrivateUsage]
     with pytest.raises(RealtimeError, match='handshake boom'):
-        async with agent.realtime(model).session():
+        async with Agent().realtime(model).session():
             pass  # pragma: no cover
 
 
