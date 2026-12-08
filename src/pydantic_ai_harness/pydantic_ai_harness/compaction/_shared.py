@@ -262,7 +262,7 @@ def resolve_token_trigger(
 BackgroundOutcome: TypeAlias = Literal['used', 'stale', 'failed']
 """What became of a background compaction when the chain was due: recorded on the `compact_messages` span."""
 
-_SPAN_NAME = 'compact_messages'
+SPAN_NAME = 'compact_messages'
 """Static, low-cardinality span name emitted whenever a strategy compacts. The strategy name
 goes in the `compaction.strategy` attribute rather than the span name to keep cardinality low."""
 
@@ -349,7 +349,7 @@ async def compact_with_span(
     if not _history_changed(before, compacted):
         return messages
     await events.end(compacted)
-    with ctx.tracer.start_as_current_span(_SPAN_NAME) as span:
+    with ctx.tracer.start_as_current_span(SPAN_NAME) as span:
         if span.is_recording():
             span.set_attributes(
                 {
@@ -478,7 +478,7 @@ def record_failed_compaction(
     tokenizer: Callable[[str], int] | None = None,
 ) -> None:
     """Emit a `compact_messages` span recording a compaction attempt that raised *error* and was skipped."""
-    with ctx.tracer.start_as_current_span(_SPAN_NAME) as span:
+    with ctx.tracer.start_as_current_span(SPAN_NAME) as span:
         span.set_attributes(
             {
                 'compaction.strategy': strategy,
@@ -514,7 +514,7 @@ async def compact_if_smaller(
         compacted = await compact()
         receipts = drain_receipts()
     except skip_on as error:
-        with ctx.tracer.start_as_current_span(_SPAN_NAME) as span:
+        with ctx.tracer.start_as_current_span(SPAN_NAME) as span:
             span.set_attributes(
                 {
                     'compaction.strategy': strategy,
@@ -531,7 +531,7 @@ async def compact_if_smaller(
         tokens_before = estimate_token_count(messages, tokenizer)
         tokens_after = estimate_token_count(compacted, tokenizer)
         if tokens_after >= tokens_before:
-            with ctx.tracer.start_as_current_span(_SPAN_NAME) as span:
+            with ctx.tracer.start_as_current_span(SPAN_NAME) as span:
                 span.set_attributes(
                     {
                         'compaction.strategy': strategy,
