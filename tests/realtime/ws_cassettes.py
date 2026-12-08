@@ -280,7 +280,8 @@ def _scrub(value: Any) -> Any:
             item = _SECRET_PLACEHOLDER if key in _INTERNAL_CONFIG_KEYS else _scrub(item)
             # A Google Cloud project id or number is often recognizable only next to its key.
             if isinstance(item, str | int):
-                item = json.loads(scrub_vertex_project_in_text(json.dumps({key: item})))[key]
+                # The key can name a project too, so take both back from the scrubbed pair.
+                ((key, item),) = json.loads(scrub_vertex_project_in_text(json.dumps({key: item}))).items()
             scrubbed[key] = item
         return scrubbed
     if isinstance(value, list):

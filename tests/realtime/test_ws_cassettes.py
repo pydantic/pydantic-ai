@@ -434,7 +434,7 @@ async def test_recording_scrubs_google_cloud_project(monkeypatch: pytest.MonkeyP
     """Unit test: replay never records, so only this reaches the project scrub on frames and close reasons."""
     monkeypatch.delenv('GOOGLE_PROJECT', raising=False)
     monkeypatch.setenv('GOOGLE_CLOUD_PROJECT', 'my-env-project')
-    frame = {'projectId': 'my-env-project', 'projectNumber': 111122223333, 'count': 3}
+    frame = {'projectId': 'my-env-project', 'projectNumber': 111122223333, 'projects/my-project-123/locations/us': 3}
     close = Close(1008, 'denied on projects/my-project-123/locations/global')
     fake_ws = _FakeWebSocket([json.dumps(frame), ConnectionClosedError(close, None)])
     cassette = RealtimeCassette()
@@ -446,7 +446,8 @@ async def test_recording_scrubs_google_cloud_project(monkeypatch: pytest.MonkeyP
 
     assert cassette.interactions == [
         CassetteMessage(
-            direction='received', data={'projectId': 'pydantic-ai', 'projectNumber': 123456789012, 'count': 3}
+            direction='received',
+            data={'projectId': 'pydantic-ai', 'projectNumber': 123456789012, 'projects/pydantic-ai/locations/us': 3},
         ),
         CassetteClose(code=1008, reason='denied on projects/pydantic-ai/locations/global', ok=False),
     ]
