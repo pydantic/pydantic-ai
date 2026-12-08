@@ -1770,9 +1770,9 @@ class TestRealtimeModelSkipsTokenTriggers:
             model_request_parameters=ModelRequestParameters(),
         )
 
-        await _process_history(capability, _ctx(), request_context)
+        result = await _process_history(capability, _ctx(model=_FakeRealtimeModel()), request_context)
 
-        assert len(request_context.messages) == 12, 'no token trigger means nothing is trimmed'
+        assert len(result.messages) == 12, 'no token trigger means nothing is trimmed'
 
     async def test_tiered_compaction_does_not_compact_a_realtime_run(self):
         tiered: TieredCompaction[None] = TieredCompaction(
