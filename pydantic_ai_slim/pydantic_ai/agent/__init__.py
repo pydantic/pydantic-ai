@@ -89,6 +89,7 @@ from .._ephemeral import (
     EphemeralTools,
     claim_ephemeral_run,
     filter_ephemeral_native_tools,
+    refuse_pending_side_turn_output,
     resolve_ephemeral_turn,
 )
 from .._instructions import AgentInstructions, lowered_block_id
@@ -2235,10 +2236,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         )
         del model
         output_schema = self._prepare_output_schema(output_type)
-        if output_schema.allows_pending_model_response and ephemeral_turn is not None and not ephemeral_turn.nested:
-            raise exceptions.UserError(
-                'An ephemeral side turn must finish in one go, so its `output_type` cannot include `PendingModelResponse`.'
-            )
+        refuse_pending_side_turn_output(ephemeral_turn, allows_pending=output_schema.allows_pending_model_response)
 
         output_type_ = output_type or self.output_type
 

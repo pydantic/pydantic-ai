@@ -94,8 +94,8 @@ class Timers(AbstractCapability[AgentDepsT]):
     id: str | None = 'timers'
 
     _binding: TimerRunBinding | None = field(default=None, init=False, repr=False, compare=False)
-    _side_registry: TimerRegistry | None = field(default=None, init=False, repr=False, compare=False)
-    """The external registry a side turn's timer tools reach, since a side turn doesn't bind to it."""
+    _side_turn: bool = field(default=False, init=False, repr=False, compare=False)
+    """Whether this run is a side turn, which doesn't bind to the registry."""
     _draining: dict[InFlightWork[None], Callable[[], None]] = field(
         default_factory=dict[InFlightWork[None], Callable[[], None]], init=False, repr=False, compare=False
     )
@@ -139,11 +139,11 @@ class Timers(AbstractCapability[AgentDepsT]):
         if ctx.ephemeral_turn is not None:
             # A side turn's transcript is discarded, so it neither receives wake-ups nor waits for timers: they stay
             # for the next regular turn.
-            self._side_registry = self.registry
+            self._side_turn = True
             try:
                 return await handler()
             finally:
-                self._side_registry = None
+                self._side_turn = False
         start = None
         if self.registry is not None:
             registry = self.registry
@@ -233,8 +233,11 @@ class Timers(AbstractCapability[AgentDepsT]):
     def _require_registry(self) -> TimerRegistry:
         if self._binding is not None:
             return self._binding.registry
-        if self._side_registry is not None:
-            return self._side_registry
+        if self._side_turn:
+            if self.registry is not None:
+                return self.registry
+            # A run-local registry would be discarded with the side turn, so its timers could never fire.
+            raise ModelRetry('Timers are unavailable in this side turn; answer without them.')
         raise UserError('Timer tools require an active run wrapped by `Timers`.')
 
 

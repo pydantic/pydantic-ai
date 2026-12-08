@@ -38,6 +38,7 @@ __all__ = (
     'claim_ephemeral_run',
     'ephemeral_run_pending',
     'ephemeral_run',
+    'refuse_pending_side_turn_output',
     'resolve_ephemeral_turn',
     'filter_ephemeral_native_tools',
     'in_ephemeral_run',
@@ -313,6 +314,14 @@ def resolve_ephemeral_turn(claimed: EphemeralRun | None) -> EphemeralTurn | None
             restricts_tools=restricts_ephemeral_tools(claimed.tools),
         )
     return EphemeralTurn(nested=True) if in_ephemeral_run() else None
+
+
+def refuse_pending_side_turn_output(turn: EphemeralTurn | None, *, allows_pending: bool) -> None:
+    """Refuse a side turn whose output may be a `PendingModelResponse`: a side turn must finish in one go."""
+    if allows_pending and turn is not None and not turn.nested:
+        raise UserError(
+            'An ephemeral side turn must finish in one go, so its `output_type` cannot include `PendingModelResponse`.'
+        )
 
 
 @contextmanager

@@ -869,6 +869,16 @@ async def test_side_turn_neither_waits_for_nor_consumes_wakeups() -> None:
         listed = await agent.run_ephemeral('List', tools=['list_timers'], model=TestModel(call_tools=['list_timers']))
         assert 'list_timers' in str(listed.ephemeral_messages())
 
+    # Without a registry of its own, a side turn's timer tools ask the model to answer without them.
+    async def list_once(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('list_timers', {})])
+        return ModelResponse(parts=[TextPart('done')])
+
+    local = Agent(_streaming_model(list_once), capabilities=[Timers()])
+    side = await local.run_ephemeral('List', tools='all')
+    assert 'Timers are unavailable in this side turn' in str(side.ephemeral_messages())
+
 
 async def test_overlapping_run_settles_earlier_runs_timer_work() -> None:
     clock = FakeClock()
