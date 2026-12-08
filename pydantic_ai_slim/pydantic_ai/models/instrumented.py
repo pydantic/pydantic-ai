@@ -98,6 +98,7 @@ class InstrumentationSettings:
     include_binary_content: bool = True
     include_content: bool = True
     include_model_request_parameters: bool = True
+    include_tool_definitions: bool = True
     version: Literal[2, 3, 4, 5, 6] = DEFAULT_INSTRUMENTATION_VERSION
     use_aggregated_usage_attribute_names: bool = True
 
@@ -109,6 +110,7 @@ class InstrumentationSettings:
         include_binary_content: bool = True,
         include_content: bool = True,
         include_model_request_parameters: bool = True,
+        include_tool_definitions: bool = True,
         version: Literal[2, 3, 4, 5, 6] = DEFAULT_INSTRUMENTATION_VERSION,
         use_aggregated_usage_attribute_names: bool = True,
     ):
@@ -137,6 +139,12 @@ class InstrumentationSettings:
                 omit it entirely, which is useful when large tool output schemas make the attribute big enough
                 to strain span export. The OpenTelemetry `gen_ai.tool.definitions` attribute (tool name,
                 description, and parameters) is always emitted regardless of this setting.
+            include_tool_definitions: Whether to emit the `gen_ai.tool.definitions` span attribute on model request
+                spans, which serializes every tool definition (name, description, and parameters schema) offered to
+                the model on every request. Defaults to `True`. Set to `False` to omit it entirely, which avoids the
+                per-request JSON work as well as the attribute size: useful when a large tool surface makes the
+                attribute big enough to strain span export, or to truncate in backends with attribute value limits.
+                Independent of `include_model_request_parameters`, which serializes the full `ModelRequestParameters`.
             version: Version of the data format. This is unrelated to the Pydantic AI package version.
                 Defaults to version 5. Versions 2, 3, and 4 are deprecated compatibility formats
                 and emit a `PydanticAIDeprecationWarning` when used.
@@ -175,6 +183,7 @@ class InstrumentationSettings:
         self.include_binary_content = include_binary_content
         self.include_content = include_content
         self.include_model_request_parameters = include_model_request_parameters
+        self.include_tool_definitions = include_tool_definitions
 
         if version not in (2, 3, 4, 5, 6):
             raise ValueError('Instrumentation version must be one of 2, 3, 4, 5, or 6.')

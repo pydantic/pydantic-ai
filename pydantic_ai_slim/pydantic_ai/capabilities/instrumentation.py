@@ -234,6 +234,7 @@ class Instrumentation(AbstractCapability[Any]):
         include_binary_content: bool = True,
         include_content: bool = True,
         include_model_request_parameters: bool = True,
+        include_tool_definitions: bool = True,
         version: Literal[2, 3, 4, 5, 6] = DEFAULT_INSTRUMENTATION_VERSION,
         use_aggregated_usage_attribute_names: bool = True,
     ) -> Instrumentation:
@@ -255,6 +256,7 @@ class Instrumentation(AbstractCapability[Any]):
               - Instrumentation:
                   version: 2
                   include_content: false
+                  include_tool_definitions: false
         """
         from pydantic_ai.models.instrumented import InstrumentationSettings
 
@@ -263,6 +265,7 @@ class Instrumentation(AbstractCapability[Any]):
                 include_binary_content=include_binary_content,
                 include_content=include_content,
                 include_model_request_parameters=include_model_request_parameters,
+                include_tool_definitions=include_tool_definitions,
                 version=version,
                 use_aggregated_usage_attribute_names=use_aggregated_usage_attribute_names,
             ),
