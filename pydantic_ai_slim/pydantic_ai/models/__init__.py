@@ -5888,7 +5888,7 @@ def _drop_capability_load_deltas(messages: list[ModelMessage]) -> list[ModelMess
         return messages
     ended = unloaded_reveals(post_compaction_window(messages))
 
-    def kept(parts: list[ModelRequestPart]) -> list[ModelRequestPart]:
+    def kept(parts: Sequence[ModelRequestPart]) -> list[ModelRequestPart]:
         result: list[ModelRequestPart] = []
         for part in parts:
             if isinstance(part, CapabilityLoadDeltaPart):

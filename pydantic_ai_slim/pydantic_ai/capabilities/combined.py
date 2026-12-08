@@ -517,7 +517,7 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
                 native_tools.extend(cap_native_tools)
                 continue
 
-            native_tools.extend(DeferredNativeTool(capability, native_tool) for native_tool in cap_native_tools)
+            native_tools.extend(_DeferredNativeTool(capability, native_tool) for native_tool in cap_native_tools)
         return native_tools
 
     @property
@@ -1350,7 +1350,7 @@ def _ctx_for_cap(capability: AbstractCapability[AgentDepsT], ctx: RunContext[Age
 
 
 @dataclass(frozen=True)
-class DeferredNativeTool:
+class _DeferredNativeTool:
     """A native tool of a deferred capability, resolved to the tool only while the capability is active.
 
     Keeps the capability it belongs to, so a request that unloads the capability can drop the tool it had resolved.
