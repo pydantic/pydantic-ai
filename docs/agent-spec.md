@@ -112,7 +112,7 @@ Load specs only from sources you trust. If your application accepts specs from i
 
 `Agent.from_file` and `Agent.from_spec` take an `authority=` argument that says where the spec came from, as an [`Authority`][pydantic_ai.messages.Authority]. It defaults to `'operator'`, which leaves everything above as it is. A spec's file can't set it: only the code that loads the spec does.
 
-```python {title="spec_authority.py" test="skip"}
+```python {title="spec_authority.py" test="skip - loads uploaded_agent.yaml from disk"}
 from pydantic_ai import Agent
 
 agent = Agent.from_file('uploaded_agent.yaml', authority='none')
