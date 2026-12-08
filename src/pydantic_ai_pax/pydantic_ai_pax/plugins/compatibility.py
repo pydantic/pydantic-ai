@@ -98,46 +98,50 @@ def binds(capability: AbstractCapability[DepsT], kind: Binds) -> bool:
     return False
 
 
-def _bound(
-    active: Sequence[tuple[str, AgentCapability[DepsT]]],
-    factory_of: Callable[[str], str | None],
-) -> list[tuple[str, str | None, AbstractCapability[DepsT]]]:
-    return [
-        (name, factory_of(name), capability)
-        for name, capability in active
-        if isinstance(capability, AbstractCapability)
-    ]
+def _yield_owner(
+    factory: str,
+    bound: Sequence[tuple[str, str | None, AbstractCapability[DepsT]]],
+    agent_yields: frozenset[str] = frozenset(),
+) -> str | None:
+    kind = YIELDS.get(factory)
+    if kind is None:
+        return None
+    if factory in agent_yields:
+        return AGENT_OWNER
+    return next(
+        (name for name, other_factory, cap in bound if other_factory != factory and binds(cap, kind)),
+        None,
+    )
 
 
 def yielded_to(
     factory: str,
     active: Sequence[tuple[str, AgentCapability[DepsT]]],
     factory_of: Callable[[str], str | None],
+    *,
+    agent_yields: frozenset[str] = frozenset(),
 ) -> str | None:
-    """Name of another loaded plugin whose bound capability covers `YIELDS[factory]`, or `None`."""
-    kind = YIELDS.get(factory)
-    if kind is None:
-        return None
-    return next(
-        (
-            name
-            for name, other_factory, capability in _bound(active, factory_of)
-            if other_factory != factory and binds(capability, kind)
-        ),
-        None,
-    )
+    """Name of another loaded plugin (or `the agent`) whose bound capability covers `YIELDS[factory]`, or `None`."""
+    bound: list[tuple[str, str | None, AbstractCapability[DepsT]]] = [
+        (name, factory_of(name), capability)
+        for name, capability in active
+        if isinstance(capability, AbstractCapability)
+    ]
+    return _yield_owner(factory, bound, agent_yields)
 
 
 def filter_yielded(
     active: Sequence[tuple[str, AgentCapability[DepsT]]],
     factory_of: Callable[[str], str | None],
+    *,
+    agent_yields: frozenset[str] = frozenset(),
 ) -> list[tuple[str, AgentCapability[DepsT]]]:
-    """Drop capabilities listed in `YIELDS` for a plugin's factory when another plugin factory already binds them."""
+    """Drop capabilities listed in `YIELDS` for a plugin's factory when another plugin factory or the agent binds them."""
     entries: list[tuple[str, str | None, AgentCapability[DepsT], AbstractCapability[DepsT] | None]] = [
         (name, factory_of(name), capability, capability if isinstance(capability, AbstractCapability) else None)
         for name, capability in active
     ]
-    bound = [(factory, abstract) for _, factory, _, abstract in entries if abstract is not None]
+    bound = [(name, factory, abstract) for name, factory, _, abstract in entries if abstract is not None]
     return [
         (name, capability)
         for name, factory, capability, abstract in entries
@@ -146,9 +150,15 @@ def filter_yielded(
             and abstract is not None
             and (kind := YIELDS.get(factory)) is not None
             and binds(abstract, kind)
-            and any(other_factory != factory and binds(other_cap, kind) for other_factory, other_cap in bound)
+            and _yield_owner(factory, bound, agent_yields) is not None
         )
     ]
+
+
+def agent_yielded(capabilities: Sequence[AgentCapability[DepsT]]) -> frozenset[str]:
+    """Plugin factories whose `YIELDS` capability the supplied agent's own `capabilities` already bind."""
+    bound: list[AbstractCapability[DepsT]] = [cap for cap in capabilities if isinstance(cap, AbstractCapability)]
+    return frozenset(factory for factory, kind in YIELDS.items() if any(binds(cap, kind) for cap in bound))
 
 
 def agent_included(capabilities: Sequence[AgentCapability[DepsT]]) -> frozenset[str]:

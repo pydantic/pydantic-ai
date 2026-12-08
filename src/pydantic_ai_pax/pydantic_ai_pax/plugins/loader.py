@@ -213,6 +213,7 @@ class SessionPlugins(Generic[DepsT]):
         composer: ComposerAnswerer | None = None,
         append_to_draft: Callable[[str], bool] | None = None,
         agent_includes: frozenset[str] = frozenset(),
+        agent_yields: frozenset[str] = frozenset(),
     ) -> None:
         """Join `process`, the plugins every live session of this Pax shares.
 
@@ -271,6 +272,7 @@ class SessionPlugins(Generic[DepsT]):
         self._retired: list[tuple[str, LoadedPlugin[DepsT], SessionEndReason]] | None = None
         self.enabled = enabled
         self._agent_includes = agent_includes
+        self._agent_yields = agent_yields
         self.kept: frozenset[str] = frozenset()
         """Plugins still listed with `enabled=False`, and never taken from an unapproved project declaration."""
         self._base = PluginHost[None](
@@ -432,7 +434,7 @@ class SessionPlugins(Generic[DepsT]):
         ]
 
     def _active_capabilities(self) -> list[tuple[str, AgentCapability[DepsT]]]:
-        return filter_yielded(self._raw_active_capabilities(), self._factory)
+        return filter_yielded(self._raw_active_capabilities(), self._factory, agent_yields=self._agent_yields)
 
     def _factory(self, name: str) -> str | None:
         entry = self._entries.get(name)
@@ -1056,7 +1058,12 @@ class SessionPlugins(Generic[DepsT]):
         """Every plugin as `/plugins` shows it, for `host.plugins`; see `PluginCatalog`."""
         active = self._raw_active_capabilities()
         return [
-            _info(entry, yielded_to=yielded_to(entry.declaration.factory, active, self._factory))
+            _info(
+                entry,
+                yielded_to=yielded_to(
+                    entry.declaration.factory, active, self._factory, agent_yields=self._agent_yields
+                ),
+            )
             for entry in self.entries()
         ]
 

@@ -48,7 +48,7 @@ from pydantic_ai_harness.compaction import (
     estimate_message_tokens,
     resolve_context_window,
 )
-from pydantic_ai_harness.conversation_search import ConversationSearch
+from pydantic_ai_harness.conversation_search import ConversationSearch, SnapshotHistorySource
 from pydantic_ai_harness.step_persistence.conversations import SqliteSessionStore
 from pydantic_ai_pax import DEFAULT_PLUGINS, Session, chat
 from pydantic_ai_pax.builtin_plugins.compaction import (
@@ -75,8 +75,10 @@ from pydantic_ai_pax.plugins import (
     collect,
     load_plugin,
 )
+from pydantic_ai_pax.plugins.compatibility import AGENT_OWNER, agent_yielded
 from pydantic_ai_pax.plugins.loader import PluginLoader
 from pydantic_ai_pax.plugins.menus import FieldRow
+from pydantic_ai_pax.runtime.session import agent_capabilities, step_store
 from pydantic_ai_pax.runtime.session_runtime import create_shell
 from pydantic_ai_pax.runtime.sessions import PersistencePlugin
 from pydantic_ai_pax.ui.menus import dialogs
@@ -1356,6 +1358,72 @@ async def test_search_history_yields_to_coder_session_recall(tmp_path: Path) -> 
         assert source.apply(search_row, 'true') == 'Saved Search history.'
         session.plugins = plugins.run_capabilities()
         await session.prompt('hi again')
+        assert 'search_conversation_history' in requests[-1][0]
+    finally:
+        await plugins.close('exit')
+
+
+async def test_listing_reports_yielded_to_before_search_history_is_enabled(tmp_path: Path) -> None:
+    """`PluginInfo.yielded_to` names the owner even while `search_history` is off, so `/plugins configure` can warn first."""
+    conversations = SqliteSessionStore(database=tmp_path / 'sessions.db')
+    session = Session(Agent(TestModel()), deps=None, conversations=conversations)
+    builtin = tuple(plugin for plugin in DEFAULT_PLUGINS if plugin.id in {'coder', 'compaction'})
+    plugins = PluginLoader[None](
+        store=SettingsStore(tmp_path / 'settings.db'),
+        console=Console(file=io.StringIO()),
+        commands=Commands(),
+        session_start=lambda: SessionStart(agent=session.agent),
+        conversation=session,
+        workspace=lambda: tmp_path,
+        builtin=builtin,
+    )
+    try:
+        await plugins.load_all()
+        compaction_info = next(info for info in plugins.listing() if info.name == 'compaction')
+        assert compaction_info.yielded_to == 'coder'
+
+        await plugins.disable('coder')
+        compaction_info = next(info for info in plugins.listing() if info.name == 'compaction')
+        assert compaction_info.yielded_to is None
+    finally:
+        await plugins.close('exit')
+
+
+async def test_search_history_yields_to_agent_conversation_search(tmp_path: Path) -> None:
+    """When the supplied agent already binds `ConversationSearch`, `compaction` yields to `the agent`."""
+    conversations = SqliteSessionStore(database=tmp_path / 'sessions.db')
+    requests: list[tuple[list[str], str | None]] = []
+    agent_search: ConversationSearch[None] = ConversationSearch(
+        SnapshotHistorySource(step_store(conversations)), scope='conversation'
+    )
+    agent = Agent(tools_and_instructions(requests), deps_type=type(None), capabilities=[agent_search])
+    session = Session(agent, deps=None, conversations=conversations)
+    compaction = next(plugin for plugin in DEFAULT_PLUGINS if plugin.id == 'compaction').model_copy(
+        update={'settings': {'search_history': True}}
+    )
+    plugins = PluginLoader[None](
+        store=SettingsStore(tmp_path / 'settings.db'),
+        console=Console(file=io.StringIO()),
+        commands=Commands(),
+        session_start=lambda: SessionStart(agent=agent),
+        conversation=session,
+        workspace=lambda: tmp_path,
+        builtin=(compaction,),
+        agent_yields=agent_yielded(agent_capabilities(agent) or ()),
+    )
+    try:
+        await plugins.load_all()
+        assert not any(isinstance(cap, ConversationSearch) for cap in plugins.run_capabilities())
+        compaction_info = next(info for info in plugins.listing() if info.name == 'compaction')
+        assert compaction_info.yielded_to == AGENT_OWNER
+        loaded = plugins.entries()[0].loaded
+        assert loaded is not None
+        source = CompactionSource(loaded.host)
+        search_row = next(row for row in source.rows() if row.key == 'search_history')
+        assert f'inactive while {AGENT_OWNER} provides conversation search' in search_row.description
+        assert f'inactive while {AGENT_OWNER} provides conversation search' in source.apply(search_row, 'true')
+        session.plugins = plugins.run_capabilities()
+        await session.prompt('hi')
         assert 'search_conversation_history' in requests[-1][0]
     finally:
         await plugins.close('exit')
