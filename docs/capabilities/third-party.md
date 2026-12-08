@@ -30,7 +30,7 @@ Pydantic AI demonstrates the retrieval pattern in the [RAG example](../examples/
 
 MCP servers for public social media data help agents answer questions about creators, brands and online conversations:
 
-* [SocialTap](https://socialtap.dev/docs/mcp/?ref=oss-pydantic-ai) - Hosted MCP server for public posts, profiles, comments and transcripts on TikTok, Instagram, YouTube, X, Reddit, LinkedIn and other platforms, from a link, a handle or a search query, returned in one schema across platforms. Use it through the [`MCP`][pydantic_ai.capabilities.MCP] capability with an API key: `MCP('https://socialtap.dev/mcp', authorization_token=f'Bearer {api_key}')`.
+* [SocialTap](https://socialtap.dev/docs/mcp/?ref=oss-pydantic-ai) - Hosted MCP server for public posts, profiles, comments and transcripts on TikTok, Instagram, YouTube, X, Reddit, LinkedIn and other platforms, from a link, a handle or a search query, returned in one schema across platforms. Use it through the [`MCP`][pydantic_ai.capabilities.MCP] capability with an API key: `MCP('https://socialtap.dev/mcp', authorization_token=f'Bearer {api_key}', include_instructions=False)`.
 
 To add your package to this page, open a pull request.
 
