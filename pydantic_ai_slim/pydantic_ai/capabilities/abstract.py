@@ -237,6 +237,8 @@ class _LoweredInstructionSource(Generic[AgentDepsT]):
     own: bool = True
     """Whether the block includes the capability's own `get_instructions()`, which an overriding wrapper or container
     replaces; its toolsets' instructions are always included."""
+    gate: AbstractCapability[AgentDepsT] | None = None
+    """The deferred group holding the block back: it is stated only once that group is loaded."""
 
 
 _history_processed: ContextVar[bool] = ContextVar('pydantic_ai.capabilities.history_processed', default=False)

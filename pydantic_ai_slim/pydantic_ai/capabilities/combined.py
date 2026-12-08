@@ -417,17 +417,20 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
         # Each source is judged on its own: `with_authority` lowers a container's children too. A container whose
         # subclass took `get_instructions` over decides what it says instead of its lowered children, whose toolsets'
         # instructions are still stated; below operator authority, what it says is a block of its own.
-        if self.defer_loading is True:
-            # A deferred group's members' instructions are delivered when the group is loaded.
-            return []
         children = [
             source
             for capability in self._ordered_instruction_sources()
             for source in capability._lowered_instruction_sources()
         ]
         if type(self).get_instructions is CombinedCapability.get_instructions:
-            return children
-        return [*super()._lowered_instruction_sources(), *self._replace_lowered_instructions(children)]
+            sources = children
+        else:
+            sources = [*super()._lowered_instruction_sources(), *self._replace_lowered_instructions(children)]
+        if self.defer_loading is True:
+            # A deferred group's members stay classified as lowered, so loading the group never promotes their text to
+            # the group's authority, but each states its block only once the group is loaded.
+            return [replace(source, gate=self) for source in sources]
+        return sources
 
     def get_model_settings(self) -> ModelSettings | Callable[[RunContext[AgentDepsT]], ModelSettings] | None:
         # Collect settings in order, preserving each capability's position in the merge chain.

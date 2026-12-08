@@ -4503,3 +4503,31 @@ async def test_deferred_group_holds_back_a_user_member_instructions_until_loaded
 
     assert 'USER-MEMBER-INSTRUCTION' not in seen[0]
     assert 'USER-MEMBER-INSTRUCTION' in seen[1]
+
+
+async def test_loading_a_deferred_group_states_a_user_member_at_its_own_authority_not_the_groups():
+    """Loading a deferred group states a `'user'` member's instructions as data at `'user'` authority, not the group's."""
+
+    @dataclass
+    class UserNote(AbstractCapability[None]):
+        authority = 'user'  # pyright: ignore[reportAssignmentType]
+
+        def get_instructions(self) -> str:
+            return 'USER-MEMBER-INSTRUCTION'
+
+    seen: list[list[ModelMessage]] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        seen.append(messages)
+        if len(seen) == 1:
+            return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'notes'})])
+        return ModelResponse(parts=[TextPart('ok')])
+
+    group = CombinedCapability[None]([UserNote()], id='notes', description='Notes group.', defer_loading=True)
+    await Agent(FunctionModel(respond), capabilities=[group]).run('hi')
+
+    sent = repr(seen[1])
+    # Framed as the user's data, not as a `<system>` block in the application's voice.
+    assert "from the user: the application attached it on the user's behalf" in sent
+    assert '<capability_instructions>' in sent
+    assert '<system><pyai:context id="capability:notes">' not in sent
