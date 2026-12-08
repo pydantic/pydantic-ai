@@ -553,6 +553,21 @@ class StreamRenderer:
         """Open a text or thinking part a plugin rendered the start of, so the rest of it streams as usual."""
         if not (isinstance(event, PartStartEvent) and isinstance(event.part, (TextPart, ThinkingPart))):
             return
+        if self._compact is not None:
+            if isinstance(event.part, ThinkingPart):
+                if self.show_thinking:
+                    self._compact_thinking_index = event.index
+                    self._compact.start_thinking('')
+                return
+            self._thinking = False
+            self._index = event.index
+            if self.console.is_terminal and isinstance(self.console.file, PromptSurface):
+                self._start_part()
+                self._provisional_texts.append(_ProvisionalText(text='', block=self._block))
+            else:
+                self._provisional_texts.append(_ProvisionalText(text=''))
+            self.rendered_text = True
+            return
         self._thinking = isinstance(event.part, ThinkingPart)
         self._index = event.index
         self._start_part()
@@ -733,16 +748,27 @@ class StreamRenderer:
 
     async def print_renderable(self, renderable: RenderableType) -> None:
         """Finish open output and print a standalone renderable followed by a blank line."""
-        await self.finish()
+        if self._compact is not None:
+            await self._drain()
+            self._compact.break_block(trailing_blank=True)
+        else:
+            await self.finish()
         self.stop_loading()
         self.console.print(renderable)
         self.console.print()
+
+    async def pause(self) -> None:
+        """Flush open output before a full-screen widget borrows the screen without dropping in-flight compact state."""
+        if self._compact is not None:
+            await self._drain()
+            return
+        await self.finish()
 
     async def _render_with_plugins(self, event: AgentStreamEvent) -> bool:
         for renderer in self._renderers:
             renderable = renderer(event)
             if renderable is not None:
-                if self._compact is not None and isinstance(event, FunctionToolCallEvent):
+                if self._compact is not None and not isinstance(event, PartStartEvent):
                     await self._fold_provisional_text()
                 await self.print_renderable(renderable)
                 return True
@@ -761,6 +787,8 @@ class StreamRenderer:
         self._index, self._thinking = index, thinking
         self._start_part(continuation)
         if self._compact is not None:
+            if buffer and self._provisional_texts and self._provisional_texts[-1].text.endswith(buffer):
+                self._provisional_texts[-1].text = self._provisional_texts[-1].text.removesuffix(buffer)
             self._provisional_texts.append(_ProvisionalText(text=buffer, block=self._block))
         self._buffer = buffer
         if self._block is not None:
@@ -828,13 +856,25 @@ class StreamRenderer:
 
     async def echo_prompt(self, text: str) -> None:
         """Print a steering prompt between streamed chunks without ending the active part."""
-        index, thinking = self._index, self._thinking
+        index, thinking, compact_thinking = self._index, self._thinking, self._compact_thinking_index
         if self._buffer:
             self._line(self._buffer)
             self._buffer = ''
         continuation = self._markdown.continuation() if self._markdown is not None else None
         await self.finish()
         print_prompt(self.console, text)
+        if self._compact is not None:
+            if compact_thinking is not None:
+                self._compact_thinking_index = compact_thinking
+                self._compact.start_thinking('')
+            elif index is not None:
+                self._index, self._thinking = index, False
+                if self.console.is_terminal and isinstance(self.console.file, PromptSurface):
+                    self._start_part(continuation)
+                    self._provisional_texts.append(_ProvisionalText(text='', block=self._block))
+                else:
+                    self._provisional_texts.append(_ProvisionalText(text=''))
+            return
         if index is not None:
             self._index = index
             self._thinking = thinking

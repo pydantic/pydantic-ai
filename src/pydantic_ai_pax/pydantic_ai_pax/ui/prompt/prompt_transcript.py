@@ -330,6 +330,7 @@ class MarkdownBlock(io.StringIO):
         self._rows: tuple[object, tuple[str, ...]] = ((), ())
         self._continued: tuple[bool, ...] = ()
         """Per cached row, whether it wraps on from the row above."""
+        self._revision = 0
 
     @classmethod
     def rebind(cls, block: 'MarkdownBlock') -> 'MarkdownBlock':
@@ -340,6 +341,7 @@ class MarkdownBlock(io.StringIO):
         vars(block).setdefault('_resized_while_streaming', False)
         vars(block).setdefault('expanded', None)
         vars(block).setdefault('details', False)
+        vars(block).setdefault('_revision', 0)
         # Blocks from before a reload have no wrap flags, so render their rows again.
         block._rows, block._continued = ((), ()), ()
         return block
@@ -384,6 +386,11 @@ class MarkdownBlock(io.StringIO):
         self._stream.keep_preview()
         self.freeze()
 
+    def invalidate(self) -> None:
+        """Mark a renderer-backed block dirty so the next frame renders it again without growing `source`."""
+        self._revision += 1
+        self._changed()
+
     def clear(self) -> None:
         """Drop this block's rows, e.g. when provisional text folds into a compact process block."""
         self.source = ''
@@ -413,7 +420,7 @@ class MarkdownBlock(io.StringIO):
         """Rows at `width`; the cache follows theme, source, and `details`, not just width."""
         source = None if self.source is None else len(self.source)
         expanded = self.details and self.expanded is not None
-        key = (width, theme.name(), source, self._stream.revision, self.streaming, expanded)
+        key = (width, theme.name(), source, self._stream.revision, self._revision, self.streaming, expanded)
         if self._rows[0] != key:
             lines = self._lines(width=width)
             self._rows = (key, tuple(row for line in lines for row in line.rows(width=width)))

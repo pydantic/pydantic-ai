@@ -10,7 +10,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from functools import partial
 from pathlib import PurePosixPath
-from typing import Literal, Protocol, assert_never
+from typing import Literal, Protocol
 
 from rich.ansi import AnsiDecoder
 from rich.console import Console
@@ -55,6 +55,8 @@ _MAX_PREVIEWS = 4
 """Most action previews shown inline before switching to `+N · latest...`."""
 _MIN_HINT_WIDTH = len(EXPAND_HINT) + 23
 """Narrowest terminal width at which the collapsed block appends `ctrl+o to expand`."""
+_MAX_EXPANDED_CHARS = 512_000
+"""Per-block cap on retained expanded text, shell output, and diffs so closures stay memory-bounded."""
 
 _MARKDOWN_PREFIX = re.compile(r'^(?:#+\s*|[-*+]\s+|>\s+)+')
 _PROVIDER_SUFFIX = re.compile(r'\s+\([^()]+\)$')
@@ -67,6 +69,18 @@ _FOLD_EXPLORE_NOUNS: dict[str, tuple[str, str]] = {
     'find_files': ('search', 'searches'),
     'search_files': ('search', 'searches'),
     'grep': ('search', 'searches'),
+}
+_FOLD_SIMPLE_NOUNS: dict[ActionKind, tuple[str, str]] = {
+    'shell': ('command', 'commands'),
+    'mcp': ('MCP tool', 'MCP tools'),
+    'script': ('script', 'scripts'),
+    'tool': ('tool', 'tools'),
+}
+_SIMPLE_GROUP_LABELS: dict[ActionKind, tuple[str, str, str]] = {
+    'shell': ('Ran', 'command', 'commands'),
+    'mcp': ('Called', 'MCP tool', 'MCP tools'),
+    'script': ('Ran', 'script', 'scripts'),
+    'tool': ('Called', 'tool', 'tools'),
 }
 
 
@@ -132,6 +146,7 @@ _CollapsedRow = _CollapsedThinking | _CollapsedTools
 class _ProcessState:
     entries: list[_Entry] = field(default_factory=list[_Entry])
     trailing_blank: bool = False
+    retained_chars: int = 0
 
 
 def _first_line(text: str) -> str:
@@ -152,6 +167,11 @@ def _thinking_preview(text: str) -> str:
 def _basename(path: str) -> str:
     normalized = path.replace('\\', '/').rstrip('/')
     return PurePosixPath(normalized).name or path
+
+
+def _parent_and_name(path: str) -> str:
+    parts = PurePosixPath(path.replace('\\', '/').rstrip('/')).parts
+    return '/'.join(parts[-2:]) if len(parts) >= 2 else _basename(path)
 
 
 def _strip_provider_suffix(name: str) -> str:
@@ -213,8 +233,7 @@ def _collapse(entries: Sequence[_Entry]) -> list[_CollapsedRow]:
         if isinstance(entry, _NoteEntry):
             continue
         if isinstance(entry, _ThinkingEntry):
-            if entry.text.strip():
-                rows.append(_CollapsedThinking(entry))
+            rows.append(_CollapsedThinking(entry))
             continue
         if rows and isinstance(rows[-1], _CollapsedTools) and rows[-1].kind == entry.kind:
             rows[-1].calls.append(entry)
@@ -227,12 +246,8 @@ def _plural(count: int, one: str, many: str) -> str:
     return f'{count} {one if count == 1 else many}'
 
 
-_SIMPLE_GROUP_LABELS: dict[ActionKind, tuple[str, str, str]] = {
-    'shell': ('Ran', 'command', 'commands'),
-    'mcp': ('Called', 'MCP tool', 'MCP tools'),
-    'script': ('Ran', 'script', 'scripts'),
-    'tool': ('Called', 'tool', 'tools'),
-}
+def _unique_file_paths(calls: Sequence[_ToolEntry]) -> list[str]:
+    return list(dict.fromkeys(key for call in calls if (key := call.argument or call.preview)))
 
 
 def _group_verb_and_count(group: _CollapsedTools) -> tuple[str, str]:
@@ -246,14 +261,16 @@ def _group_verb_and_count(group: _CollapsedTools) -> tuple[str, str]:
         return 'Explored', summary
     names = {call.tool_name for call in calls}
     verb = 'Edited' if names == {'edit_file'} else 'Wrote' if names == {'write_file'} else 'Modified'
-    unique = list(dict.fromkeys(call.preview for call in calls if call.preview))
-    return verb, _plural(len(unique) or len(calls), 'file', 'files')
+    return verb, _plural(len(_unique_file_paths(calls)) or len(calls), 'file', 'files')
 
 
 def _group_preview(group: _CollapsedTools) -> str:
-    raw = [call.preview for call in group.calls if call.preview]
     if group.kind == 'file_change':
-        raw = list(dict.fromkeys(raw))
+        paths = _unique_file_paths(group.calls)
+        basenames = Counter(_basename(path) for path in paths)
+        raw = [_parent_and_name(path) if basenames[_basename(path)] > 1 else _basename(path) for path in paths]
+    else:
+        raw = [call.preview for call in group.calls if call.preview]
     if not raw:
         return ''
     if len(raw) > _MAX_PREVIEWS:
@@ -297,21 +314,11 @@ def _render_collapsed_row(row: _CollapsedRow) -> Text:
 
 
 def _fold_noun(call: _ToolEntry) -> tuple[str, str]:
-    match call.kind:
-        case 'explore':
-            return _FOLD_EXPLORE_NOUNS[call.tool_name]
-        case 'shell':
-            return ('command', 'commands')
-        case 'file_change':
-            return ('edit', 'edits') if call.tool_name == 'edit_file' else ('write', 'writes')
-        case 'mcp':
-            return ('MCP tool', 'MCP tools')
-        case 'script':
-            return ('script', 'scripts')
-        case 'tool':
-            return ('tool', 'tools')
-        case _:  # pragma: no cover -- exhaustive over ActionKind.
-            assert_never(call.kind)
+    if call.kind == 'explore':
+        return _FOLD_EXPLORE_NOUNS[call.tool_name]
+    if call.kind == 'file_change':
+        return ('edit', 'edits') if call.tool_name == 'edit_file' else ('write', 'writes')
+    return _FOLD_SIMPLE_NOUNS[call.kind]
 
 
 def _render_fold_row(middle: Sequence[_CollapsedRow]) -> Text:
@@ -348,7 +355,7 @@ def _append_expand_hint(row: Text, *, width: int) -> Text:
 def _collapsed_lines(state: _ProcessState) -> list[Text]:
     rows = _collapse(state.entries)
     if not rows:
-        notes = [entry for entry in state.entries if isinstance(entry, _NoteEntry) and entry.text.strip()]
+        notes = [entry for entry in state.entries if isinstance(entry, _NoteEntry)]
         if not notes:
             return []
         muted = theme.color(theme.MUTED)
@@ -429,10 +436,9 @@ def _render_expanded(
     render_markdown: RenderMarkdown,
 ) -> str:
     del source
-    visible = [entry for entry in state.entries if not (isinstance(entry, _ThinkingEntry) and not entry.text.strip())]
     output = io.StringIO()
     console = Console(file=output, force_terminal=True, color_system=colors, width=width, height=24)
-    for index, entry in enumerate(visible):
+    for index, entry in enumerate(state.entries):
         if index:
             output.write('\n')
         if isinstance(entry, _ThinkingEntry):
@@ -444,6 +450,15 @@ def _render_expanded(
     if state.trailing_blank:
         output.write('\n')
     return output.getvalue()
+
+
+@dataclass
+class _TrackedCall:
+    """An in-flight or completed call paired with the block and state that render it."""
+
+    entry: _ToolEntry
+    state: _ProcessState
+    block: MarkdownBlock | None = None
 
 
 class CompactTranscript:
@@ -462,6 +477,7 @@ class CompactTranscript:
         measure_thinking: bool = True,
         clock: Callable[[], float] = time.monotonic,
         render_markdown: RenderMarkdown,
+        max_expanded_chars: int = _MAX_EXPANDED_CHARS,
     ) -> None:
         """Track compact process entries for `console`, timing thinking only when `measure_thinking` is true."""
         self.console = console
@@ -469,11 +485,13 @@ class CompactTranscript:
         self.measure_thinking = measure_thinking
         self.clock = clock
         self._render_markdown = render_markdown
+        self._max_expanded_chars = max_expanded_chars
         self._state = _ProcessState()
         self._block: MarkdownBlock | None = None
         self._surface: PromptSurface | None = None
         self._thinking: _ThinkingEntry | None = None
-        self._by_id: dict[str, _ToolEntry] = {}
+        self._thinking_attached = False
+        self._by_id: dict[str, _TrackedCall] = {}
         self._changes: dict[str | None, FileChangeRequestedEvent] = {}
         self._writes: dict[tuple[str | None, str, str], FileChangeRequestedEvent] = {}
         self._pending_run_code: dict[str, ToolCallPart] = {}
@@ -488,24 +506,30 @@ class CompactTranscript:
     def follow_console(self) -> None:
         """Detach from an earlier surface if the terminal switched to another live session."""
         if self._surface is not None and self.console.file is not self._surface:
-            self.close(trailing_blank=False)
+            self.break_block(trailing_blank=False)
 
     def start_thinking(self, content: str) -> None:
-        """Begin a thinking step; empty thinking stays invisible until text arrives."""
+        """Begin a thinking step; defer appending until non-whitespace text arrives."""
         self.end_thinking()
         started = self.clock() if self.measure_thinking else None
-        entry = _ThinkingEntry(text=content, started_at=started)
+        entry = _ThinkingEntry(text=self._bound_text(self._state, content), started_at=started)
         self._thinking = entry
-        self._state.entries.append(entry)
-        if content.strip():
-            self._touch(content)
+        self._thinking_attached = False
+        if entry.text.strip():
+            self._state.entries.append(entry)
+            self._thinking_attached = True
+            self._touch()
 
     def feed_thinking(self, delta: str) -> None:
         """Append streamed thinking text to the open thinking step."""
         assert self._thinking is not None
-        self._thinking.text += delta
-        if self._thinking.text.strip():
-            self._touch(delta)
+        self._thinking.text += self._bound_text(self._state, delta)
+        if not self._thinking.text.strip():
+            return
+        if not self._thinking_attached:
+            self._state.entries.append(self._thinking)
+            self._thinking_attached = True
+        self._touch()
 
     def end_thinking(self) -> None:
         """Close the open thinking step and record its elapsed duration if timed."""
@@ -513,16 +537,20 @@ class CompactTranscript:
         if entry is None:
             return
         self._thinking = None
+        attached = self._thinking_attached
+        self._thinking_attached = False
         entry.done = True
         if entry.started_at is not None:
             entry.duration = max(0.0, self.clock() - entry.started_at)
-        if entry.text.strip():
-            self._touch('\n')
+        if attached:
+            self._touch()
 
     def add_note(self, text: str) -> None:
         """Fold non-empty intermediate assistant text into the turn's process timeline."""
-        self._state.entries.append(_NoteEntry(text=text))
-        self._touch(text)
+        if not text.strip():
+            return
+        self._state.entries.append(_NoteEntry(text=self._bound_text(self._state, text)))
+        self._touch()
 
     def note_sandbox_parent(self, child_tool_call_id: str) -> None:
         """Mark the enclosing `run_code` call as a wrapper so its header never prints."""
@@ -545,11 +573,11 @@ class CompactTranscript:
         if call_id in self._wrapped_run_codes:
             self._finish_wrapped_run_code(event)
             return
-        entry = self._resolve_result_entry(event)
+        tracked = self._resolve_result_entry(event)
         change = self._changes.pop(call_id, None)
         self._writes = {key: value for key, value in self._writes.items() if key[0] != call_id}
         reason = tool_failure_reason(event, change=change)
-        if entry is None:
+        if tracked is None:
             if not reason:
                 return
             entry = _ToolEntry(
@@ -560,7 +588,8 @@ class CompactTranscript:
                 argument='',
             )
             self._state.entries.append(entry)
-        self._apply_tool_result(entry, event, reason=reason)
+            tracked = _TrackedCall(entry=entry, state=self._state, block=self._block)
+        self._apply_tool_result(tracked, event, reason=reason)
 
     def _finish_wrapped_run_code(self, event: FunctionToolResultEvent) -> None:
         call_id = event.part.tool_call_id
@@ -577,18 +606,21 @@ class CompactTranscript:
                 failure_reason=reason,
             )
             self._state.entries.append(entry)
-            self._touch(reason)
+            self._touch()
 
-    def _resolve_result_entry(self, event: FunctionToolResultEvent) -> _ToolEntry | None:
+    def _resolve_result_entry(self, event: FunctionToolResultEvent) -> _TrackedCall | None:
         call_id = event.part.tool_call_id
         if (pending := self._pending_run_code.pop(call_id, None)) is not None:
             return self._record_call(pending)
         return self._by_id.get(call_id)
 
-    def _apply_tool_result(self, entry: _ToolEntry, event: FunctionToolResultEvent, *, reason: str) -> None:
+    def _apply_tool_result(self, tracked: _TrackedCall, event: FunctionToolResultEvent, *, reason: str) -> None:
+        entry = tracked.entry
         entry.done = True
         if entry.shell_pid is not None and isinstance(event.part.content, str):
-            entry.shell_output = command_output(event.part.content, pid=entry.shell_pid)
+            entry.shell_output = self._bound_text(
+                tracked.state, command_output(event.part.content, pid=entry.shell_pid)
+            )
         if reason:
             entry.failed = True
             entry.failure_reason = reason
@@ -596,7 +628,7 @@ class CompactTranscript:
                 self._failed_children.add(parent)
         elif isinstance(event, NativeToolResultEvent):
             entry.native_summary = event.part.model_response_str().strip().split('\n', 1)[0]
-        self._touch(entry.shell_output or reason or entry.native_summary or '\n')
+        self._touch_block(tracked.block, tracked.state)
 
     def handle_capability(self, event: CapabilityEvent) -> bool:
         """Capture shell status and file diffs for `Ctrl+O` without printing them inline."""
@@ -624,43 +656,56 @@ class CompactTranscript:
         if self._block is None or self._state.trailing_blank == trailing_blank:
             return
         self._state.trailing_blank = trailing_blank
-        self._touch('\n')
+        self._touch()
+
+    def break_block(self, *, trailing_blank: bool = True) -> None:
+        """Close the current visual block while keeping in-flight call correlation intact."""
+        self.end_thinking()
+        self._flush_visual(trailing_blank=trailing_blank)
+        self._state = _ProcessState()
+        self._block = None
+        self._surface = None
 
     def close(self, *, trailing_blank: bool = True) -> None:
-        """Finalize the open turn's process block, printing once on non-interactive consoles."""
+        """Finalize the open turn's process block and clear all per-turn state."""
         self.end_thinking()
         for part in self._pending_run_code.values():
             self._record_call(part)
         self._pending_run_code.clear()
-        if self.has_entries:
-            self._state.trailing_blank = trailing_blank
-            if self._block is not None:
-                self._touch('\n')
-            else:
-                rendered = _render_collapsed(
-                    source='',
-                    width=self.console.width,
-                    state=self._state,
-                    colors=color_system(self.console),
-                    interactive=False,
-                )
-                self.console.file.write(rendered)
-                self.console.file.flush()
+        self._flush_visual(trailing_blank=trailing_blank)
         self._reset()
 
-    def _record_call(self, part: ToolCallPart) -> _ToolEntry:
+    def _flush_visual(self, *, trailing_blank: bool) -> None:
+        if not self.has_entries:
+            return
+        self._state.trailing_blank = trailing_blank
+        if self._block is not None:
+            self._touch()
+        else:
+            rendered = _render_collapsed(
+                source='',
+                width=self.console.width,
+                state=self._state,
+                colors=color_system(self.console),
+                interactive=False,
+            )
+            self.console.file.write(rendered)
+            self.console.file.flush()
+
+    def _record_call(self, part: ToolCallPart) -> _TrackedCall:
         kind, preview, argument = _classify_tool(part, arg_chars=self.tool_arg_chars)
         entry = _ToolEntry(
             tool_call_id=part.tool_call_id,
             tool_name=part.tool_name,
             kind=kind,
             preview=preview,
-            argument=argument,
+            argument=self._bound_text(self._state, argument),
         )
-        self._by_id[part.tool_call_id] = entry
         self._state.entries.append(entry)
-        self._touch(f'{part.tool_name} {argument}\n')
-        return entry
+        self._touch()
+        tracked = _TrackedCall(entry=entry, state=self._state, block=self._block)
+        self._by_id[part.tool_call_id] = tracked
+        return tracked
 
     def _shell_started(self, event: CommandStartedEvent) -> None:
         call_id = event.tool_call_id
@@ -670,22 +715,23 @@ class CompactTranscript:
                 tool_name='shell',
                 kind='shell',
                 preview=_first_line(event.command),
-                argument=event.command,
+                argument=self._bound_text(self._state, event.command),
                 shell_pid=event.pid,
             )
-            if call_id is not None:
-                self._by_id[call_id] = entry
             self._state.entries.append(entry)
-            self._touch(event.command or '\n')
+            self._touch()
+            if call_id is not None:
+                self._by_id[call_id] = _TrackedCall(entry=entry, state=self._state, block=self._block)
         else:
-            self._by_id[call_id].shell_pid = event.pid
+            self._by_id[call_id].entry.shell_pid = event.pid
 
     def _shell_finished(self, event: CommandFinishedEvent) -> None:
-        entry = self._by_id.get(event.tool_call_id or '') if event.tool_call_id is not None else None
-        if entry is None:
-            entry = self._latest_tool('shell')
-        if entry is None:
+        tracked = self._by_id.get(event.tool_call_id) if event.tool_call_id is not None else None
+        if tracked is None:
+            tracked = self._latest_tool('shell')
+        if tracked is None:
             return
+        entry = tracked.entry
         entry.shell_finished = True
         entry.shell_exit_code = event.exit_code
         entry.shell_pid = event.pid
@@ -696,23 +742,25 @@ class CompactTranscript:
             entry.failed = True
             if event.tool_call_id and (parent := event.tool_call_id.rpartition('__')[0]):
                 self._failed_children.add(parent)
-        self._touch('\n')
+        self._touch_block(tracked.block, tracked.state)
 
     def _file_edited(self, event: FileEditedEvent) -> None:
-        entry = self._ensure_file_entry(event.tool_call_id, tool_name='edit_file', path=event.path)
-        entry.diff = event.diff
-        entry.diff_truncated = event.truncated
-        self._touch(event.diff or '\n')
+        tracked = self._ensure_file_entry(event.tool_call_id, tool_name='edit_file', path=event.path)
+        diff = self._bound_text(tracked.state, event.diff)
+        tracked.entry.diff = diff
+        tracked.entry.diff_truncated = event.truncated or len(diff) < len(event.diff)
+        self._touch_block(tracked.block, tracked.state)
 
     def _file_written(self, event: FileWrittenEvent) -> None:
-        entry = self._ensure_file_entry(event.tool_call_id, tool_name='write_file', path=event.path)
+        tracked = self._ensure_file_entry(event.tool_call_id, tool_name='write_file', path=event.path)
         request = self._writes.pop((event.tool_call_id, event.root_dir, event.path), None)
         if request is not None and not request.cancelled:
-            entry.diff = request.diff
-            entry.diff_truncated = request.truncated
-            self._touch(request.diff or '\n')
+            diff = self._bound_text(tracked.state, request.diff)
+            tracked.entry.diff = diff
+            tracked.entry.diff_truncated = request.truncated or len(diff) < len(request.diff)
+            self._touch_block(tracked.block, tracked.state)
 
-    def _ensure_file_entry(self, call_id: str | None, *, tool_name: str, path: str) -> _ToolEntry:
+    def _ensure_file_entry(self, call_id: str | None, *, tool_name: str, path: str) -> _TrackedCall:
         if call_id is not None and call_id in self._by_id:
             return self._by_id[call_id]
         entry = _ToolEntry(
@@ -722,18 +770,26 @@ class CompactTranscript:
             preview=_basename(path),
             argument=path,
         )
-        if call_id is not None:
-            self._by_id[call_id] = entry
         self._state.entries.append(entry)
-        return entry
+        self._touch()
+        tracked = _TrackedCall(entry=entry, state=self._state, block=self._block)
+        if call_id is not None:
+            self._by_id[call_id] = tracked
+        return tracked
 
-    def _latest_tool(self, tool_name: str) -> _ToolEntry | None:
+    def _latest_tool(self, tool_name: str) -> _TrackedCall | None:
         for entry in reversed(self._state.entries):
             if isinstance(entry, _ToolEntry) and entry.tool_name == tool_name:
-                return entry
+                return _TrackedCall(entry=entry, state=self._state, block=self._block)
         return None
 
-    def _touch(self, payload: str) -> None:
+    def _bound_text(self, state: _ProcessState, text: str) -> str:
+        remaining = max(0, self._max_expanded_chars - state.retained_chars)
+        kept = text[:remaining]
+        state.retained_chars += len(kept)
+        return kept
+
+    def _touch(self) -> None:
         surface = self.console.file
         if not (self.console.is_terminal and isinstance(surface, PromptSurface)):
             return
@@ -748,13 +804,24 @@ class CompactTranscript:
                 width=self.console.width,
                 expanded=partial(_render_expanded, state=state, colors=colors, render_markdown=self._render_markdown),
             )
-        self._block.extend(payload or '\n')
+            # Mark non-empty once so `TranscriptBuffer.printed_details()` detects expandable blocks.
+            self._block.extend('\n')
+        else:
+            self._block.invalidate()
+
+    def _touch_block(self, block: MarkdownBlock | None, state: _ProcessState) -> None:
+        del state
+        if block is None:
+            self._touch()
+            return
+        block.invalidate()
 
     def _reset(self) -> None:
         self._state = _ProcessState()
         self._block = None
         self._surface = None
         self._thinking = None
+        self._thinking_attached = False
         self._by_id.clear()
         self._changes.clear()
         self._writes.clear()

@@ -1,6 +1,7 @@
 """AGY-style compact transcript mode (`display.transcript = compact`): bounded turn process and Ctrl+O expansion."""
 
 import io
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -57,6 +58,7 @@ from pydantic_ai_pax.ui.menus.field_menu import CUSTOM, FieldMenu
 from pydantic_ai_pax.ui.menus.set_menu import SettingsSource
 from pydantic_ai_pax.ui.menus.transcript_preview import transcript_preview
 from pydantic_ai_pax.ui.prompt.prompt_surface import PromptSurface
+from pydantic_ai_pax.ui.prompt.prompt_transcript import TranscriptBuffer
 from pydantic_ai_pax.ui.rendering import theme
 from pydantic_ai_pax.ui.rendering.compact_transcript import CompactTranscript
 from pydantic_ai_pax.ui.rendering.history import render_history
@@ -99,7 +101,7 @@ def _live(
     smooth: bool = False,
     tool_calls: str = 'detailed',
     show_tool_output: bool = False,
-    renderers: tuple[object, ...] = (),
+    renderers: Sequence[Callable[[AgentStreamEvent], RenderableType | None]] = (),
     clock_values: list[float] | None = None,
 ) -> tuple[PromptSurface, StreamRenderer]:
     surface = PromptSurface(output=io.StringIO(), size=lambda: (width, 30))
@@ -112,7 +114,7 @@ def _live(
         show_tool_output=show_tool_output,
         tool_calls='grouped' if tool_calls == 'grouped' else 'detailed',
         transcript='compact',
-        renderers=renderers,  # pyright: ignore[reportArgumentType]
+        renderers=renderers,
         smooth=smooth,
         clock=(lambda: next(ticks)) if ticks is not None else (lambda: 0.0),
     )
@@ -784,18 +786,210 @@ async def test_edge_cases_refusal_background_shell_plugins_delegations_abort_and
     await smooth_renderer.abort()
     assert '● Explored 1 file (smooth.py) · ctrl+o to expand' in _rows(smooth_surface, width=100)
 
-    # Mid-turn surface switch while streaming text continues seamlessly on the new surface.
+    # Mid-turn surface switch while streaming text continues seamlessly on the new surface without duplicating buffer.
     _, switch_renderer = _live(width=100)
     switch_b = PromptSurface(output=io.StringIO(), size=lambda: (100, 30))
     await switch_renderer.on_stream_event(PartStartEvent(index=0, part=TextPart('First half ')))
     switch_renderer.console.file = switch_b
     await switch_renderer.on_stream_event(PartDeltaEvent(index=0, delta=TextPartDelta(content_delta='second half')))
     await switch_renderer.on_stream_event(PartEndEvent(index=0, part=TextPart('First half second half')))
+    await switch_renderer.on_stream_event(_call('read_file', 'r-after-switch', path='after.py'))
+    await switch_renderer.on_stream_event(_result('read_file', 'r-after-switch'))
     await switch_renderer.finish()
-    assert _rows(switch_b, width=100) == ['First half second half']
+    switch_b.transcript.toggle_details()
+    assert '\n'.join(_rows(switch_b, width=100)).count('First half') == 1
 
-    # `CompactTranscript.add_tool_call` ignores a `run_code` call already marked as a wrapper.
+    # `CompactTranscript.add_note` ignores blank notes and `add_tool_call` ignores wrapped `run_code`.
     compact = CompactTranscript(Console(file=io.StringIO(), width=100), render_markdown=render_markdown)
+    compact.add_note('   ')
     compact.note_sandbox_parent('already__0')
     compact.add_tool_call(_call('run_code', 'already', code='pass'))
     assert not compact.has_entries
+
+
+async def test_steering_and_plugin_rendered_parts_in_compact_mode() -> None:
+    # Mid-stream steering during live text and compact thinking.
+    surface, renderer = _live(width=100)
+    await renderer.on_stream_event(PartStartEvent(index=0, part=TextPart('First ')))
+    await renderer.echo_prompt('steer text')
+    await renderer.on_stream_event(PartDeltaEvent(index=0, delta=TextPartDelta(content_delta='continued.')))
+    await renderer.on_stream_event(PartEndEvent(index=0, part=TextPart('First continued.')))
+    await renderer.finish()
+    await renderer.on_stream_event(PartStartEvent(index=1, part=ThinkingPart('Plan A')))
+    await renderer.echo_prompt('steer thinking')
+    await renderer.on_stream_event(PartDeltaEvent(index=1, delta=ThinkingPartDelta(content_delta='Plan B')))
+    await renderer.on_stream_event(PartEndEvent(index=1, part=ThinkingPart('Plan APlan B')))
+    await renderer.finish()
+    rendered = '\n'.join(_rows(surface, width=100))
+    assert 'First' in rendered and '> steer text' in rendered and 'continued.' in rendered
+    assert '○ Thought (Plan A)' in rendered and '> steer thinking' in rendered and '○ Thought (Plan B)' in rendered
+
+    # Mid-stream steering on a non-TTY console stays buffered cleanly.
+    non_tty_out = io.StringIO()
+    non_tty = StreamRenderer(
+        Console(file=non_tty_out, width=100, color_system=None),
+        stop_loading=lambda: None,
+        transcript='compact',
+        smooth=False,
+    )
+    await non_tty.on_stream_event(PartStartEvent(index=0, part=TextPart('Part one.')))
+    await non_tty.echo_prompt('steer non-tty')
+    await non_tty.on_stream_event(PartDeltaEvent(index=0, delta=TextPartDelta(content_delta='Part two.')))
+    await non_tty.on_stream_event(PartEndEvent(index=0, part=TextPart('Part one.Part two.')))
+    await non_tty.finish()
+    assert non_tty_out.getvalue() == 'Part one.\n\n> steer non-tty\n\nPart two.\n\n'
+
+    # Plugin-rendered PartStartEvent(TextPart) and PartStartEvent(ThinkingPart) on live and non-TTY consoles.
+    def render_part_start(event: AgentStreamEvent) -> RenderableType | None:
+        if isinstance(event, PartStartEvent) and isinstance(event.part, (TextPart, ThinkingPart)):
+            return Text('Banner')
+        return None
+
+    plugin_surface, plugin_renderer = _live(width=100, renderers=(render_part_start,))
+    await plugin_renderer.on_stream_event(PartStartEvent(index=0, part=TextPart('ignored')))
+    await plugin_renderer.on_stream_event(PartDeltaEvent(index=0, delta=TextPartDelta(content_delta='after banner')))
+    await plugin_renderer.on_stream_event(PartEndEvent(index=0, part=TextPart('after banner')))
+    await plugin_renderer.finish()
+    await plugin_renderer.on_stream_event(PartStartEvent(index=1, part=ThinkingPart('ignored')))
+    await plugin_renderer.on_stream_event(
+        PartDeltaEvent(index=1, delta=ThinkingPartDelta(content_delta='deep thought'))
+    )
+    await plugin_renderer.on_stream_event(PartEndEvent(index=1, part=ThinkingPart('deep thought')))
+    await plugin_renderer.finish()
+    plugin_rows = '\n'.join(_rows(plugin_surface, width=100))
+    assert 'Banner' in plugin_rows and 'after banner' in plugin_rows and '○ Thought (deep thought)' in plugin_rows
+
+    # Plugin-rendered PartStartEvent(TextPart) on non-TTY and PartStartEvent(ThinkingPart) with show_thinking=False.
+    non_tty_plugin_out = io.StringIO()
+    non_tty_plugin = StreamRenderer(
+        Console(file=non_tty_plugin_out, width=100, color_system=None),
+        stop_loading=lambda: None,
+        transcript='compact',
+        show_thinking=False,
+        renderers=(render_part_start,),
+        smooth=False,
+    )
+    await non_tty_plugin.on_stream_event(PartStartEvent(index=0, part=TextPart('ignored')))
+    await non_tty_plugin.on_stream_event(PartDeltaEvent(index=0, delta=TextPartDelta(content_delta='body')))
+    await non_tty_plugin.on_stream_event(PartEndEvent(index=0, part=TextPart('body')))
+    await non_tty_plugin.on_stream_event(PartStartEvent(index=1, part=ThinkingPart('ignored')))
+    await non_tty_plugin.on_stream_event(PartDeltaEvent(index=1, delta=ThinkingPartDelta(content_delta='hidden')))
+    await non_tty_plugin.finish()
+    assert 'Banner' in non_tty_plugin_out.getvalue() and 'body' in non_tty_plugin_out.getvalue()
+    assert 'hidden' not in non_tty_plugin_out.getvalue()
+
+
+async def test_pause_and_mid_turn_plugin_renderables_preserve_in_flight_correlation() -> None:
+    # 1. Permission picker (`pause()`) between call and result keeps one block and keeps `run_code` hidden.
+    surface, renderer = _live(width=100)
+    await renderer.on_stream_event(_call('run_code', 'rc1', code='await shell(command="rm -rf tmp")'))
+    await renderer.on_stream_event(
+        SandboxCallStartedEvent(call=ToolCallPart('shell', {'command': 'rm -rf tmp'}, tool_call_id='rc1__0'))
+    )
+    await renderer.pause()  # Simulates `take_screen()` for permission prompt.
+    await renderer.on_stream_event(CommandStartedEvent(tool_call_id='rc1__0', command='rm -rf tmp', pid=11))
+    await renderer.on_stream_event(
+        CommandFinishedEvent(
+            tool_call_id='rc1__0',
+            exit_code=0,
+            pid=11,
+            output_path='/tmp/o',
+            status_path='/tmp/s',
+            line_count=1,
+            truncated=False,
+        )
+    )
+    await renderer.on_stream_event(
+        SandboxCallFinishedEvent(result=ToolReturnPart('shell', 'removed\n[pid: 11]', tool_call_id='rc1__0'))
+    )
+    await renderer.on_stream_event(_result('run_code', 'rc1'))
+    await renderer.finish()
+
+    assert _rows(surface, width=100) == ['● Ran 1 command (rm -rf tmp) · ctrl+o to expand']
+    console = Console(force_terminal=True, color_system='truecolor')
+    dot = Text.from_ansi(surface.transcript.frame(width=100, height=20).rows[0]).get_style_at_offset(console, 0).color
+    assert dot == console.get_style(theme.SUCCESS).color
+
+    # `pause()` in full mode finishes open output as usual.
+    full_out = io.StringIO()
+    full_renderer = StreamRenderer(Console(file=full_out, width=80), stop_loading=lambda: None, tool_calls='grouped')
+    await full_renderer.on_stream_event(_call('shell', 's1', command='ls'))
+    await full_renderer.pause()
+    assert full_out.getvalue() == '● shell 1\n\n'
+
+    # 2. Mid-turn non-tool plugin renderable folds provisional text and keeps earlier call correlation intact.
+    def render_notice(event: AgentStreamEvent) -> RenderableType | None:
+        return Text('Cache notice') if isinstance(event, _UnrelatedEvent) else None
+
+    mid_surface, mid_renderer = _live(width=100, renderers=(render_notice,))
+    await mid_renderer.on_stream_event(_call('shell', 's-late', command='pytest'))
+    await mid_renderer.on_stream_event(PartStartEvent(index=0, part=TextPart('Intermediate note.')))
+    await mid_renderer.on_stream_event(PartEndEvent(index=0, part=TextPart('Intermediate note.')))
+    await mid_renderer.on_stream_event(_UnrelatedEvent())
+    # Result for `s-late` arrives AFTER the plugin renderable closed the earlier visual block.
+    await mid_renderer.on_stream_event(_result('shell', 's-late', 'failed test', outcome='failed'))
+    await mid_renderer.on_stream_event(PartStartEvent(index=1, part=TextPart('Final reply.')))
+    await mid_renderer.on_stream_event(PartEndEvent(index=1, part=TextPart('Final reply.')))
+    await mid_renderer.finish()
+
+    mid_rows = _rows(mid_surface, width=100)
+    assert mid_rows == [
+        '● Ran 1 command (pytest) · ctrl+o to expand',
+        '',
+        'Cache notice',
+        '',
+        'Final reply.',
+    ]
+    assert 'Intermediate note.' not in '\n'.join(mid_rows)
+    first_dot = (
+        Text.from_ansi(mid_surface.transcript.frame(width=100, height=20).rows[0]).get_style_at_offset(console, 0).color
+    )
+    assert first_dot == console.get_style(theme.ERROR).color
+
+
+async def test_distinct_files_with_same_basename_empty_thinking_order_and_memory_bounds() -> None:
+    # Distinct files sharing a basename count as 2 files and disambiguate with parent dir.
+    surface, renderer = _live(width=100)
+    await renderer.on_stream_event(PartStartEvent(index=0, part=TextPart('Before thinking.')))
+    await renderer.on_stream_event(PartEndEvent(index=0, part=TextPart('Before thinking.')))
+    # Empty thinking start followed by delta keeps chronological order: note BEFORE thinking.
+    await renderer.on_stream_event(PartStartEvent(index=1, part=ThinkingPart('')))
+    await renderer.on_stream_event(PartDeltaEvent(index=1, delta=ThinkingPartDelta(content_delta='After note.')))
+    await renderer.on_stream_event(PartEndEvent(index=1, part=ThinkingPart('After note.')))
+    await renderer.on_stream_event(_call('edit_file', 'e1', path='src/a/__init__.py'))
+    await renderer.on_stream_event(_result('edit_file', 'e1'))
+    await renderer.on_stream_event(_call('edit_file', 'e2', path='src/b/__init__.py'))
+    await renderer.on_stream_event(_result('edit_file', 'e2'))
+    await renderer.finish()
+
+    assert _rows(surface, width=100) == [
+        '○ Thought (After note.)',
+        '● Edited 2 files (a/__init__.py, b/__init__.py) · ctrl+o to expand',
+    ]
+    surface.transcript.toggle_details()
+    expanded = '\n'.join(_rows(surface, width=100))
+    assert expanded.index('Before thinking.') < expanded.index('Thinking After note.')
+
+    # Many updates use `MarkdownBlock.invalidate()` so `block.source` never grows or freezes,
+    # while `max_expanded_chars` bounds retained diff payloads.
+    tiny_surface = PromptSurface(output=io.StringIO(), size=lambda: (80, 20), transcript=TranscriptBuffer(max_chars=80))
+    tiny_console = Console(file=tiny_surface, force_terminal=True, color_system=None, width=80)
+    compact = CompactTranscript(tiny_console, render_markdown=render_markdown, max_expanded_chars=12)
+    for index in range(100):
+        compact.add_tool_call(_call('edit_file', f'ef-{index}', path=f'f{index}.py'))
+        compact.handle_capability(
+            FileEditedEvent(
+                path=f'f{index}.py',
+                root_dir='/tmp',
+                content_hash='h',
+                diff='-' + 'x' * 50,
+                truncated=False,
+                tool_call_id=f'ef-{index}',
+            )
+        )
+    compact.close(trailing_blank=True)
+    tiny_rows = _rows(tiny_surface, width=80)
+    assert len(tiny_rows) == 1
+    assert tiny_rows[0].startswith('● Edited 100 files (+96 · ')
+    tiny_surface.transcript.toggle_details()
+    assert 'Diff truncated.' in '\n'.join(_rows(tiny_surface, width=80))

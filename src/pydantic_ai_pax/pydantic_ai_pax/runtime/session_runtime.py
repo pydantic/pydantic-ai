@@ -2256,7 +2256,7 @@ async def _run_prompt(
     @asynccontextmanager
     async def take_screen() -> AsyncGenerator[None]:
         async with render_lock:
-            await renderer.finish()
+            await renderer.pause()
         async with status_line.paused():
             yield
 
