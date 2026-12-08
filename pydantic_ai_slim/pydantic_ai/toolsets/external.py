@@ -23,7 +23,7 @@ class ExternalToolset(AbstractToolset[AgentDepsT]):
     validate_args: bool
     """Whether the arguments of each tool call are checked against the tool's `parameters_json_schema`."""
     _id: str | None
-    _args_validators: dict[str, SchemaValidator | SchemaValidatorProt]
+    _args_validators: dict[str, tuple[str, SchemaValidator | SchemaValidatorProt]]
 
     def __init__(self, tool_defs: list[ToolDefinition], *, id: str | None = None, validate_args: bool = False):
         """Build a new `ExternalToolset`.

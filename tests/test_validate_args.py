@@ -378,3 +378,12 @@ def test_mcp_validate_args_warns_once_for_an_unresolvable_reference_and_keeps_ch
     assert calls == [sent[0], sent[2]]
     [content] = retry_contents(result.all_messages())
     assert content[0]['msg'].startswith('Arguments do not match the tool JSON schema')
+
+
+def test_external_toolset_validate_args_keeps_one_validator_per_tool_across_schema_changes():
+    toolset = ExternalToolset([external_tool_def()], validate_args=True)
+    for limit in range(5):
+        schema = {**COUNT_SCHEMA, 'properties': {'count': {'type': 'integer', 'minimum': limit}}}
+        toolset._args_validator(ToolDefinition(name='set_count', parameters_json_schema=schema))  # pyright: ignore[reportPrivateUsage]
+
+    assert len(toolset._args_validators) == 1  # pyright: ignore[reportPrivateUsage]

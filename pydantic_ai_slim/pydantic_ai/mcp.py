@@ -947,7 +947,7 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
     _server_capabilities: ServerCapabilities | None
     _instructions: str | None
     _cached_tools: list[mcp_types.Tool] | None
-    _args_validators: dict[str, pydantic_core.SchemaValidator | SchemaValidatorProt]
+    _args_validators: dict[str, tuple[str, pydantic_core.SchemaValidator | SchemaValidatorProt]]
     _cached_resources: list[Resource] | None
     _cached_prompts: list[Prompt] | None
     _running_count: int

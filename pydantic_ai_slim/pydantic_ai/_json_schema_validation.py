@@ -150,27 +150,30 @@ def json_schema_args_validator(
 
 
 def cached_json_schema_args_validator(
-    cache: dict[str, SchemaValidator | SchemaValidatorProt],
+    cache: dict[str, tuple[str, SchemaValidator | SchemaValidatorProt]],
     base: SchemaValidator | SchemaValidatorProt,
     tool_def: ToolDefinition,
     *,
     what: str,
     on_unusable_schema: Literal['raise', 'warn'] = 'raise',
 ) -> SchemaValidator | SchemaValidatorProt:
-    """`json_schema_args_validator` for `tool_def`, built once per tool name and schema and kept in `cache`.
+    """`json_schema_args_validator` for `tool_def`, built once per tool and schema and kept in `cache`.
 
     A toolset lists its tools for every model request, so the validator, and the warning for a schema that can't be
-    checked, come once per schema rather than at every step.
+    checked, come once per schema rather than at every step. `cache` keeps one entry per tool name, replaced when the
+    tool's schema changes, so a server that keeps changing a schema doesn't grow it.
     """
-    key = f'{tool_def.name}:{json.dumps(tool_def.parameters_json_schema, sort_keys=True)}'
-    if (validator := cache.get(key)) is None:
-        validator = cache[key] = json_schema_args_validator(
-            base,
-            tool_def.parameters_json_schema,
-            tool_name=tool_def.name,
-            what=what,
-            on_unusable_schema=on_unusable_schema,
-        )
+    schema_key = json.dumps(tool_def.parameters_json_schema, sort_keys=True)
+    if (cached := cache.get(tool_def.name)) is not None and cached[0] == schema_key:
+        return cached[1]
+    validator = json_schema_args_validator(
+        base,
+        tool_def.parameters_json_schema,
+        tool_name=tool_def.name,
+        what=what,
+        on_unusable_schema=on_unusable_schema,
+    )
+    cache[tool_def.name] = (schema_key, validator)
     return validator
 
 
