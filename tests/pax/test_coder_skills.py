@@ -479,20 +479,6 @@ class TestSkillCatalog:
         assert [command.name for command in loaded.commands] == ['release', 'review']
         assert output.getvalue() == ''
 
-    async def test_a_personal_skill_wins_over_a_project_skill_with_the_same_name(
-        self, project: Path, home: Path
-    ) -> None:
-        write_skill(project / '.claude' / 'skills', 'review', description='Project review.')
-        write_skill(home / '.claude' / 'skills', 'review', description='Personal review.')
-        loaded, output = await load_coder()
-
-        (command,) = loaded.commands
-        assert command.description == 'Skill: Personal review.'
-        assert output.getvalue() == (
-            f'Skipping {project.resolve()}/.claude/skills/review/SKILL.md: skill name '
-            f"'review' is already taken by {home.resolve()}/.claude/skills/review/SKILL.md.\n"
-        )
-
     @pytest.mark.parametrize('settings', [{}, {'skill_folders': []}], ids=['no-skills-found', 'skills-off'])
     async def test_without_skills_coder_adds_no_catalog_tool_or_commands(
         self, project: Path, settings: dict[str, JsonValue]
@@ -519,7 +505,8 @@ class TestSkillCatalog:
         loaded, output = await load_coder()
 
         assert has_skills(loaded)
-        assert [command.name for command in loaded.commands] == ['review']
+        (command,) = loaded.commands
+        assert (command.name, command.description) == ('review', 'Skill: Personal review.')
         resolved_home = home.resolve()
         assert output.getvalue() == (
             f'Skipping {resolved_home}/.claude/skills/broken/SKILL.md: {resolved_home}/.claude/skills/broken/SKILL.md '
