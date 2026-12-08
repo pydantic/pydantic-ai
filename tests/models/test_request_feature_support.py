@@ -7,8 +7,8 @@ request without it, and compares the two payloads.
 
 - **sent:** the payload moved. A fallback that renders the feature as text, such as instructions moved into a user
   message, also moves the payload and counts as sent.
-- **raises:** the request raised before reaching the wire. Any exception counts, except a warning, which counts as
-  dropped: which class an adapter should raise is https://github.com/pydantic/pydantic-ai/issues/14027 (F1).
+- **raises:** the request raised a deliberate refusal before reaching the wire (see `_is_refusal`); any other
+  exception fails the test. A warning counts as dropped.
 - **dropped:** the payload didn't move and nothing was raised: the feature was silently ignored.
 
 A feature with a profile flag is expected to be sent when the flag is on and to raise when it's off, so a class states
