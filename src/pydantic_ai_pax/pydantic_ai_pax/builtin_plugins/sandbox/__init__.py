@@ -51,7 +51,6 @@ from pydantic_ai.workspaces import (
     WorkspaceRef,
     WrapperWorkspace,
 )
-from pydantic_ai.workspaces._authority_paths import lowest_authority
 from pydantic_ai.workspaces.workspace import workspace_layers
 from pydantic_ai_harness.bubblewrap_sandbox import BubblewrapWorkspace
 from pydantic_ai_pax.builtin_plugins.sandbox.bubblewrap import (
@@ -134,6 +133,9 @@ def _owner(ref: WorkspaceRef) -> SandboxProvider | None:
 
 logger = logging.getLogger(__name__)
 
+_TRUST_ORDER: tuple[Authority, ...] = ('none', 'user', 'operator')
+"""The authority levels, least trusted first."""
+
 SANDBOX_AUTHORITY = 'pax_sandbox_authority'
 """The `metadata` key of a sandbox run's responses, holding the lowest trust of the folders the conversation ran from."""
 
@@ -183,7 +185,7 @@ class _Sandbox:
 
     def hold(self, *levels: Authority) -> Authority:
         """Lower the trust this sandbox is held to by `levels`, and return it; it never rises."""
-        self._authority = lowest_authority([self._authority, *levels])
+        self._authority = min((self._authority, *levels), key=_TRUST_ORDER.index)
         return self._authority
 
     def add_desktop(self) -> None:
