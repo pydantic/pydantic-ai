@@ -8,7 +8,7 @@ import sys
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any, Literal
+from typing import Literal
 from unittest.mock import AsyncMock, MagicMock
 
 import anyio
@@ -51,7 +51,6 @@ from pydantic_ai_harness.repo_context import (
     ContextSource,
     RepoContext,
     RepoContextToolset,
-    _capability as capability,
     file_digest,
     pin_accepted_files,
 )
@@ -1390,12 +1389,13 @@ AAAAAAAAAAAAAAAAAAAA
             ]
         )
 
-    def test_a_directory_name_matches_the_exclusions_whatever_its_case(self) -> None:
+    @pytest.mark.parametrize('name', ['NODE_MODULES', 'Vendor'])
+    async def test_a_directory_name_matches_the_exclusions_whatever_its_case(self, tmp_path: Path, name: str) -> None:
         """A case-insensitive volume opens `NODE_MODULES` as `node_modules`, and `realpath` keeps the case it was given."""
-        repo_context = RepoContext(autoload_instructions=False)
-        assert repo_context._nested_excluded(Path('/w/pkg/NODE_MODULES/dep'), Path('/w'))  # pyright: ignore[reportPrivateUsage]
-        assert repo_context._nested_excluded(Path('/w/Vendor'), Path('/w'))  # pyright: ignore[reportPrivateUsage]
-        assert not repo_context._nested_excluded(Path('/w/pkg/src'), Path('/w'))  # pyright: ignore[reportPrivateUsage]
+        _write(tmp_path / name / 'AGENTS.md', 'DEPENDENCY BODY')
+        _write(tmp_path / name / 'x.py', 'x')
+        result = await self._read_files(tmp_path, [f'{name}/x.py'])
+        assert _repo_notes(result.all_messages()) == []
 
     @pytest.mark.parametrize('limit', [pytest.param(5, id='over-budget'), pytest.param(None, id='pointer')])
     async def test_a_file_that_is_not_inlined_is_not_checked_for_a_frame(
@@ -1405,7 +1405,7 @@ AAAAAAAAAAAAAAAAAAAA
         _write(tmp_path / 'sub' / 'AGENTS.md', 'NESTED BODY' * 10)
         _write(tmp_path / 'sub' / 'one.py', 'one')
 
-        monkeypatch.setattr(capability, 'resembles_frame', pytest.fail)
+        monkeypatch.setattr('pydantic_ai_harness.repo_context._capability.resembles_frame', pytest.fail)
         result = await self._read_files(
             tmp_path,
             ['sub/one.py'],
@@ -1977,6 +1977,14 @@ NESTED BODY
         notes = _repo_notes(result.all_messages(), inline_system_prompts=False)
         assert notes == snapshot(['<context-file path="sub/AGENTS.md">\nNESTED BODY\n</context-file>'])
         assert notes == _repo_notes(result.all_messages())
+        # As user text, not a system message the model would reject.
+        prepared = _NO_INLINE_SYSTEM_PROMPTS.prepare_messages(result.all_messages())
+        assert not [
+            part
+            for message in prepared
+            for part in message.parts
+            if isinstance(part, SystemPromptPart) and part.content.startswith('<context-file')
+        ]
 
     async def test_an_instruction_file_in_a_nested_clone_below_the_directory_is_sent_as_data(
         self, tmp_path: Path
@@ -2058,7 +2066,7 @@ NESTED BODY
         _write(tmp_path / 'sub' / 'one.py', 'one')
         link = tmp_path / 'sub' / '.github'
         link.symlink_to(tmp_path / 'sub' / 'untrusted' / '.github', target_is_directory=True)
-        original = capability.WorkspaceSource.from_workspace
+        original = WorkspaceSource.from_workspace
 
         def retarget() -> None:
             link.unlink()
@@ -2067,12 +2075,12 @@ NESTED BODY
         # Only the configured instruction file is read in this folder, so the first look-up is the one after its read.
         retarget_once = functools.cache(retarget)
 
-        async def retarget_before_the_check(workspace: Workspace, path: str) -> Any:
+        async def retarget_before_the_check(workspace: Workspace, path: str) -> WorkspaceSource:
             # After the file was read, before its authority is looked up.
             await anyio.to_thread.run_sync(retarget_once)
             return await original(workspace, path)
 
-        monkeypatch.setattr(capability.WorkspaceSource, 'from_workspace', staticmethod(retarget_before_the_check))
+        monkeypatch.setattr(WorkspaceSource, 'from_workspace', staticmethod(retarget_before_the_check))
 
         async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls | str]:
             if _tool_returns(messages) == 0:
