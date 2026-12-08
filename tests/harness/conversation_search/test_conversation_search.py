@@ -1675,7 +1675,7 @@ def test_unset_toolset_scope_warning_points_at_the_constructing_code() -> None:
 
 
 async def test_ephemeral_grounded_side_turn_searches_grounded_conversation() -> None:
-    """`ConversationSearch(scope='conversation')` targets `ctx.durable_conversation_id` on side turns."""
+    """`ConversationSearch(scope='conversation')` targets `ctx.scope_conversation_id` on side turns."""
     store = InMemoryStepStore()
     search_cap = ConversationSearch(source=SnapshotHistorySource(store), scope='conversation')
     persistence = StepPersistence(store=store)

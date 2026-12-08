@@ -285,7 +285,7 @@ class RequestCounter(AbstractCapability[Any]):
         return result
 ```
 
-`replace()` is shallow: do not mutate nested mutable configuration from any code executed during a run. Make that data run-local too, or copy it explicitly in `for_run()`. Capabilities with no mutable per-run state can keep the default `for_run()` implementation. On side turns (`ctx.ephemeral_turn is not None`), skip writes that would persist the side turn's history. Return a no-op `Capability(id=self.id)` from `for_run()` only for persistence-only capabilities; keep authorization, guardrails, and spend enforcement and accounting active. For grounded side turns, use `ctx.durable_conversation_id` to key conversation-scoped reads and budgets.
+`replace()` is shallow: do not mutate nested mutable configuration from any code executed during a run. Make that data run-local too, or copy it explicitly in `for_run()`. Capabilities with no mutable per-run state can keep the default `for_run()` implementation. On side turns (`ctx.ephemeral_turn is not None`), skip writes that would persist the side turn's history. Return a no-op `Capability(id=self.id)` from `for_run()` only for persistence-only capabilities; keep authorization, guardrails, and spend enforcement and accounting active. For grounded side turns, use `ctx.scope_conversation_id` to key conversation-scoped reads and budgets.
 
 For every capability, consider whether `defer_loading=True` would improve the system by keeping instructions and tool schemas out of the eager context. Keep it eager only when the model benefits from that capability on most turns, when its hooks/settings must always apply, or when deferral would make capability selection unreliable.
 

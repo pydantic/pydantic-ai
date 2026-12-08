@@ -264,7 +264,7 @@ class WorkLog(AbstractCapability[AgentDepsT]):
 
     def _target(self, ctx: RunContext[AgentDepsT]) -> tuple[WorkLogStore, str]:
         """The store, bound to the run's workspace when it keeps logs there, and this conversation's log id."""
-        log_id = ctx.durable_conversation_id
+        log_id = ctx.scope_conversation_id
         assert log_id is not None, 'every run resolves a conversation id at its start'
         store = self.store
         return (store.bind(ctx.workspace) if isinstance(store, WorkspaceWorkLogStore) else store), log_id

@@ -264,7 +264,7 @@ class EphemeralTurn:
     """How a run takes part in an ephemeral side turn, as [`RunContext.ephemeral_turn`][pydantic_ai.tools.RunContext.ephemeral_turn]."""
 
     grounding_conversation_id: str | None = None
-    """The durable conversation the side turn is grounded on, if any. `None` on a nested run."""
+    """The parent conversation the side turn is grounded on, if any. `None` on a nested run."""
     restricts_tools: bool = False
     """Whether the side turn restricts its tools (`tools` isn't `'all'`), so `CodeMode` makes mounts read-only and
     models drop provider-native passthrough tools. `False` on a nested run."""
@@ -681,8 +681,8 @@ class RunContext(Generic[RunContextAgentDepsT]):
         return realtime is not None and isinstance(self.model, realtime.RealtimeModel)
 
     @property
-    def durable_conversation_id(self) -> str | None:
-        """The conversation whose durable state this run reads and accounts against.
+    def scope_conversation_id(self) -> str | None:
+        """The conversation whose stored state this run reads and accounts against.
 
         A grounded side turn's [`grounding_conversation_id`][pydantic_ai.tools.EphemeralTurn.grounding_conversation_id],
         otherwise [`conversation_id`][pydantic_ai.tools.RunContext.conversation_id]. Capabilities keying

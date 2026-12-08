@@ -402,7 +402,7 @@ class ConversationSearchToolset(FunctionToolset[AgentDepsT]):
             # Fail closed. Filtering on `conversation_id is None` would match every
             # unlabelled run in the store, which is the exposure the scope exists to
             # prevent, so an unlabelled run searches nothing rather than everything.
-            target_conversation_id = ctx.durable_conversation_id
+            target_conversation_id = ctx.scope_conversation_id
             if target_conversation_id is None:
                 return (
                     'Conversation-scoped search needs a conversation id, and this run has none. '
