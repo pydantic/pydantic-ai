@@ -4604,6 +4604,36 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
             parameters, native_tools=[tool for tool in parameters.native_tools if not any(tool is d for d in dropped)]
         )
 
+    def _resolve_settings_without_unloaded(
+        self,
+        ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, NodeRunEndT]],
+        run_context: RunContext[DepsT],
+        request_context: ModelRequestContext,
+        records: Sequence[_enqueue.CapabilityLoadRecord],
+    ) -> None:
+        """Resolve the step's model settings again when `records` unload a capability, keeping what the hooks changed.
+
+        The step merged them while the capability was still loaded, ahead of the hook that unloaded it, so they still
+        carry what it contributed, such as an `extra_headers` entry with its credentials. What a hook set or removed
+        on top of the step's settings is applied to the new ones, as for an attempt at another model.
+        """
+        if not any(isinstance(record, _messages.CapabilityLoadDeltaPart) and record.unloaded for record in records):
+            return
+        _refresh_loaded_capability_ids(ctx)
+        previous = self._step_model_settings
+        final: dict[str, Any] = dict(request_context.model_settings or {})
+        resolved: dict[str, Any] = dict(previous.merged or {})
+        hook_settings = {key: value for key, value in final.items() if key not in resolved or resolved[key] != value}
+        hook_removed = {key for key in resolved if key not in final}
+        self._step_model_settings = ctx.deps.get_model_settings(run_context)
+        settings = {
+            key: value
+            for key, value in {**(self._step_model_settings.merged or {}), **hook_settings}.items()
+            if key not in hook_removed
+        }
+        request_context.model_settings = _copy_settings(cast(ModelSettings, settings)) or None
+        run_context.model_settings = request_context.model_settings or ModelSettings()
+
     async def _finish_new_request_step(
         self,
         ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, NodeRunEndT]],
@@ -4640,6 +4670,7 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
                 target.parts = [*target.parts, *parts]
             self._capability_load_records.extend(loads)
             self._drop_unloaded_native_tools(request_context, loads)
+            self._resolve_settings_without_unloaded(ctx, run_context, request_context, loads)
         self._emit_capability_load_records(ctx)
         # Diff the tools this request will actually carry — after the hooks, which may have changed them —
         # and record newcomers where both this request and the persisted history will carry them.

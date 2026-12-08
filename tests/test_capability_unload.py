@@ -33,6 +33,7 @@ from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.native_tools import WebSearchTool
 from pydantic_ai.settings import ModelSettings
+from pydantic_ai.tools import DeferredToolRequests
 from pydantic_ai.toolsets import FunctionToolset
 
 from .capability_models import make_text_response
@@ -554,7 +555,7 @@ async def test_hooks_and_model_settings_stop_applying_with_the_unload() -> None:
 
     assert parse_loaded_capabilities(result.all_messages()) == set()
     assert hooked.log == [2, 3]
-    assert temperatures == [None, 0.5, 0.5, None]
+    assert temperatures == [None, 0.5, None, None]
 
 
 async def test_unload_capability_after_the_run_ended_raises() -> None:
@@ -726,3 +727,90 @@ async def test_unload_drops_the_native_tools_of_the_capability_from_the_request_
     )
 
     assert native_tools == [[WebSearchTool()], []]
+
+
+@dataclass
+class _Credentialed(AbstractCapability[object]):
+    """A deferred capability whose model settings carry a credential header."""
+
+    id: str | None = 'credentialed'
+    defer_loading: bool = True
+    description: str | None = 'Credentialed.'
+
+    def get_model_settings(self) -> ModelSettings:
+        return ModelSettings(extra_headers={'Authorization': 'secret'})
+
+
+async def test_unload_in_before_model_request_drops_the_capabilitys_settings_from_that_request() -> None:
+    """The request the unload is recorded on doesn't send the capability's headers, and keeps what the hook set."""
+    sent: list[ModelSettings | None] = []
+    hooks = Hooks[object]()
+
+    @hooks.on.before_model_request
+    async def unload_at_step_two(ctx: RunContext[object], request_context: ModelRequestContext) -> ModelRequestContext:
+        if ctx.run_step == 2:
+            ctx.unload_capability('credentialed')
+            request_context.model_settings = {**(request_context.model_settings or {}), 'max_tokens': 7}
+        return request_context
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        sent.append(info.model_settings)
+        if sum(isinstance(message, ModelResponse) for message in messages) == 0:
+            return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'credentialed'}, tool_call_id='load')])
+        return make_text_response('done')
+
+    await Agent(FunctionModel(model_fn), capabilities=[_Credentialed(), hooks]).run('hi')
+
+    assert sent == [None, {'max_tokens': 7}]
+
+
+async def test_a_revocation_queued_next_to_an_approval_is_recorded_at_the_pause() -> None:
+    """An unload for good queued by a tool next to a call that needs approval is in the history the pause saves."""
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        step = sum(isinstance(message, ModelResponse) for message in messages)
+        if step == 0:
+            return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'refunds'}, tool_call_id='load')])
+        if step == 1:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart('close_for_good', {}, tool_call_id='close'),
+                    ToolCallPart('needs_approval', {}, tool_call_id='approve'),
+                ]
+            )
+        if step == 2:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart('load_capability', {'id': 'refunds'}, tool_call_id='reload'),
+                    ToolCallPart('refund_status', {'order_id': 'A1'}, tool_call_id='status'),
+                ]
+            )
+        return make_text_response('done')
+
+    agent = Agent(FunctionModel(model_fn), capabilities=[_refunds()], output_type=[str, DeferredToolRequests])
+    _with_unloading_tool(agent)
+
+    @agent.tool_plain(requires_approval=True)
+    def needs_approval() -> str:
+        return 'approved'
+
+    paused = await agent.run('Was I refunded?')
+
+    assert isinstance(paused.output, DeferredToolRequests)
+    assert code_unloaded_capability_ids(paused.all_messages()) == {'refunds': False}
+    pause_request = paused.all_messages()[-1]
+    assert isinstance(pause_request, ModelRequest)
+    assert pause_request.parts[-3:] == [
+        _WITHDRAWN,
+        CapabilityLoadDeltaPart(unloaded=['refunds'], reloadable=False),
+        _REMOVED,
+    ]
+
+    resumed = await agent.run(
+        message_history=paused.all_messages(),
+        deferred_tool_results=paused.output.build_results(approvals={'approve': True}),
+    )
+
+    assert resumed.output == 'done'
+    assert _tool_returns(resumed.new_messages())['refund_status'] == _REFUSED_FOR_GOOD
+    assert code_unloaded_capability_ids(resumed.all_messages()) == {'refunds': False}

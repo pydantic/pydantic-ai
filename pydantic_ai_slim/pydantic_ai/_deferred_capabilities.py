@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Collection, Sequence
 from dataclasses import KW_ONLY, dataclass, field, replace
 from typing import TYPE_CHECKING, Annotated, Literal, NotRequired
@@ -10,6 +11,7 @@ import pydantic
 from typing_extensions import TypedDict
 
 # Imported late by `messages.py`; avoid imports that would re-enter it.
+from ._framing import neutralize_tags
 from .messages import (
     _TYPED_PART_TAGS,  # pyright: ignore[reportPrivateUsage]
     _TYPED_PART_TAGS_BY_TYPE,  # pyright: ignore[reportPrivateUsage]
@@ -346,6 +348,7 @@ def _fold_unloads(messages: Sequence[ModelMessage], unloaded: dict[str, bool]) -
     return unloaded
 
 
+_NOTE_CAPABILITY_ID = re.compile(r'[A-Za-z0-9_.:<>/-]{1,128}')
 CAPABILITY_UNLOADED_NOTE = "Capability {capability_id!r} was unloaded; it's available again via `load_capability`."
 CAPABILITY_UNLOADED_UNAVAILABLE_NOTE = 'Capability {capability_id!r} was unloaded and is no longer available.'
 
@@ -359,4 +362,10 @@ def capability_unload_notes(part: CapabilityLoadDeltaPart) -> list[str]:
     if part.reloadable is None:
         return []
     template = CAPABILITY_UNLOADED_NOTE if part.reloadable else CAPABILITY_UNLOADED_UNAVAILABLE_NOTE
-    return [template.format(capability_id=capability_id) for capability_id in dict.fromkeys(part.unloaded)]
+    # The note is a system-role message built from a record a UI client can supply, so it carries nothing but the
+    # fixed wording and an id shaped like one, never free text.
+    return [
+        template.format(capability_id=capability_id)
+        for capability_id in dict.fromkeys(part.unloaded)
+        if _NOTE_CAPABILITY_ID.fullmatch(capability_id) and neutralize_tags(capability_id) == capability_id
+    ]

@@ -649,6 +649,30 @@ def _drop_capability_unloads(messages: Sequence[ModelMessage]) -> list[ModelMess
     return result
 
 
+def _drop_tool_removals(messages: Sequence[ModelMessage]) -> list[ModelMessage]:
+    """Drop `tools_removed` from client-supplied `ToolAvailabilityDeltaPart`s.
+
+    Only the server records a removal, as part of an unload it made, and a removal renders to the model as a
+    system-role notice that a tool is unavailable, which a client mustn't be able to forge. The part keeps its reveals.
+    """
+    result: list[ModelMessage] = []
+    for message in messages:
+        if isinstance(message, ModelRequest) and any(
+            isinstance(part, ToolAvailabilityDeltaPart) and part.tools_removed for part in message.parts
+        ):
+            message = replace(
+                message,
+                parts=[
+                    replace(part, tools_removed=[])
+                    if isinstance(part, ToolAvailabilityDeltaPart) and part.tools_removed
+                    else part
+                    for part in message.parts
+                ],
+            )
+        result.append(message)
+    return result
+
+
 def _drop_revoked_capability_loads(messages: Sequence[ModelMessage], revoked: set[str]) -> list[ModelMessage]:
     """Drop the loads of the `revoked` capabilities from client-supplied messages: `CapabilityLoadDeltaPart`s and `load_capability` exchanges.
 
@@ -799,6 +823,8 @@ def _answering_parts(
     for part in message.parts:
         if isinstance(part, CapabilityLoadDeltaPart):
             continue
+        if isinstance(part, ToolAvailabilityDeltaPart) and part.tools_removed:
+            part = replace(part, tools_removed=[])
         if _is_tool_result_part(part):
             if part.tool_call_id not in answerable:
                 dropped += part.tool_call_id not in resubmitted_results
@@ -1488,6 +1514,8 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
                 # included. Its loads stay, except those of a capability the application unloaded for good: a
                 # client can already load a capability it was offered.
                 frontend_messages = _drop_capability_unloads(frontend_messages)
+                # A tool removal is the server's record of an unload, so a client-supplied one is forged.
+                frontend_messages = _drop_tool_removals(frontend_messages)
                 # And a client-supplied load must not end an unload the application made for good, which the model
                 # can't undo either.
                 frontend_messages = _drop_revoked_capability_loads(
