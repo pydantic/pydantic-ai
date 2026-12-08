@@ -4375,7 +4375,10 @@ are listed, if the user turns `accounts.pool` on; `PREFIX@default:MODEL`
 reaches your `resolve`, never `resolve_profile`. Pax cannot see your tokens, so it
 lists an account from the time it signed in until the user removes it there;
 removing one does not sign it out of your plugin, and the menu says so. Offer your
-own logout for that.
+own logout for that. The user's `accounts.list` setting can also name your accounts:
+they are then listed, in its order, before their first sign-in (Enter signs in through
+your `/login`), they stay until the setting drops them, and `PREFIX@*:MODEL` and a pooled
+`PREFIX:MODEL` try only those, even one, failing when none is signed in.
 
 The web UI's **Keys & accounts** section lists your accounts too, and renames,
 reorders, and removes them there. `handler` and `profile_handler` take no `Dialogs`,
