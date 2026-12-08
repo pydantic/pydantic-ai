@@ -1224,6 +1224,16 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
         ):
             return
 
+        # A run capability replaces its agent-level namesake, so one sharing an `id` with the branch holding this
+        # durability capability would drop durability from the run.
+        assert self._agent is not None
+        durable_ids = {leaf.id for leaf in leaf_capabilities(self._agent.root_capability) if _holds_durability(leaf)}
+        if colliding := sorted({c.id for c in capabilities if c.id is not None and c.id in durable_ids}):
+            raise UserError(
+                f'Capabilities added per-run inside a {self.engine_name} {self.durable_container_noun} would replace '
+                f'the agent capability holding `{type(self).__name__}` under the same `id`: '
+                f'{", ".join(map(repr, colliding))}. Give them another `id`.'
+            )
         unsafe_capabilities = [
             capability
             for capability in capabilities

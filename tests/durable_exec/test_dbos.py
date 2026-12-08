@@ -6818,6 +6818,24 @@ async def test_per_run_workspace_capability_rejected_inside_workflow(dbos: DBOS,
         await run_with_read_only_workspace()
 
 
+async def test_per_run_capability_sharing_the_durability_branch_id_rejected_inside_workflow(dbos: DBOS) -> None:
+    """A per-run capability under the `id` of the branch holding durability would replace it, dropping durability."""
+    agent = Agent(
+        _durability_fn_model,
+        name='durability_per_run_id_collision',
+        capabilities=[WrapperCapability(wrapped=DBOSDurability(), id='shared')],
+    )
+
+    @DBOS.workflow()
+    async def run_with_colliding_capability() -> None:
+        await agent.run('Hello', capabilities=[WrapperCapability(wrapped=Hooks(), id='shared')])
+
+    with pytest.raises(
+        UserError, match="would replace the agent capability holding `DBOSDurability` under the same `id`: 'shared'"
+    ):
+        await run_with_colliding_capability()
+
+
 class _CustomExecutingToolset(AbstractToolset[Any]):
     """A custom executing toolset the runtime-toolset guard has no kind for."""
 
