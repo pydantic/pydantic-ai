@@ -246,10 +246,12 @@ async def test_a_grouped_capability_keeps_its_lowered_authority(tmp_path: Path) 
     await session.loader.close('exit')
 
 
-async def test_a_resumed_conversation_keeps_a_plugin_loaded_mid_conversation_appended(tmp_path: Path) -> None:
+@pytest.mark.parametrize('mid_conversation', [True, False])
+async def test_a_resumed_conversation_keeps_each_plugin_where_it_was(tmp_path: Path, mid_conversation: bool) -> None:
     model, [first] = live(tmp_path)
     await first.loader.load_all()
-    await first.prompt('Hi')
+    if mid_conversation:
+        await first.prompt('Hi')
     write(first, greeter())
     await first.loader.enable('greeter')
     await first.prompt('Again')
@@ -260,7 +262,7 @@ async def test_a_resumed_conversation_keeps_a_plugin_loaded_mid_conversation_app
     await resumed.loader.load_all()
     await resumed.prompt('Resumed')
     assert len(set(model.instructions)) == 1
-    assert model.appended(2) == []
+    assert model.appended(-1) == []
     await resumed.loader.close('exit')
 
 
@@ -299,6 +301,18 @@ async def test_moving_to_another_directory_keeps_a_plugin_deferred(tmp_path: Pat
         loaded(),
         '<system><pyai:context id="capability:plugin_other">\nOther.\n</pyai:context></system>',
     ]
+    await session.loader.close('exit')
+
+
+async def test_a_plugin_enabled_during_the_first_turn_appends(tmp_path: Path) -> None:
+    model, [session] = live(tmp_path)
+    await session.loader.load_all()
+    write(session, greeter())
+    async with session.loader.turn():
+        await session.loader.enable('greeter')
+    await session.prompt('Hi')
+    assert model.instructions[0] is not None and 'Use greet to greet.' not in model.instructions[0]
+    assert model.appended(0) == [loaded()]
     await session.loader.close('exit')
 
 
