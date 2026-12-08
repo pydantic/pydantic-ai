@@ -17,7 +17,8 @@ from typing import Any, Literal, TypeAlias
 from opentelemetry.trace import Span
 from pydantic import TypeAdapter, ValidationError
 
-from pydantic_ai.framing import neutralize_tags, register_tag, render_history_as_data, wrap
+from pydantic_ai._history_data import render_relabeled_history_as_data
+from pydantic_ai.framing import neutralize_tags, register_tag, wrap
 from pydantic_ai.messages import CapabilityPart, CompactionPart, ModelMessage, ToolCallPart
 from pydantic_ai.tools import RunContext
 from pydantic_ai.usage import UsageLimits
@@ -80,7 +81,7 @@ def tool_call_prompt(
     tool_call = wrap(JUDGED_TOOL_CALL, f'\n{_neutralize_tags(payload)}\n')
     if not include_conversation:
         return tool_call
-    conversation = render_history_as_data(
+    conversation = render_relabeled_history_as_data(
         messages,
         tag=CONVERSATION_ENTRY,
         max_chars=conversation_window * CHARS_PER_TOKEN,

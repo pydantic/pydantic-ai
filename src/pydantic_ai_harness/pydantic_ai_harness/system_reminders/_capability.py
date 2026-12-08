@@ -14,9 +14,10 @@ from typing import TYPE_CHECKING, Generic, Literal, TypeAlias, TypeGuard
 from pydantic_ai import Agent
 from pydantic_ai._capability_parts import check_operator_text, render_capability_part
 from pydantic_ai._framing import neutralize_tags, second_model_prompt
+from pydantic_ai._history_data import render_relabeled_history_as_data
 from pydantic_ai._utils import is_str_dict
 from pydantic_ai.capabilities import AbstractCapability, durable_operation
-from pydantic_ai.framing import HISTORY_AS_DATA_NOTE, register_tag, render_history_as_data, wrap
+from pydantic_ai.framing import HISTORY_AS_DATA_NOTE, register_tag, wrap
 from pydantic_ai.messages import (
     CompactionPart,
     DataCapabilityPart,
@@ -861,7 +862,7 @@ def _recent_texts(messages: Sequence[ModelMessage], max_messages: int) -> str:
                 parts.append(part)
     recent = parts[-max_messages:]
     kept_ids = {id(part) for part in recent}
-    return render_history_as_data(
+    return render_relabeled_history_as_data(
         messages, tag=_MESSAGE, include=lambda part: id(part) in kept_ids, describe=describe_harness_data
     )
 

@@ -21,14 +21,11 @@ from __future__ import annotations as _annotations
 
 from . import _framing
 from ._framing import DataTag, RegisteredTag, neutralize_tags, refuse_framework_tag, register_tag
-from ._history_data import HISTORY_AS_DATA_NOTE, PartDescriber, PartLabel, PartRole, render_history_as_data
+from ._history_data import HISTORY_AS_DATA_NOTE, render_history_as_data
 
 __all__ = (
     'HISTORY_AS_DATA_NOTE',
     'DataTag',
-    'PartDescriber',
-    'PartLabel',
-    'PartRole',
     'RegisteredTag',
     'close_tag',
     'neutralize_tags',

@@ -849,7 +849,8 @@ class TestConversationContext:
         )
         conversation = prompts[0].split('\n\n<judged_tool_call>')[0]
         assert conversation == snapshot("""\
-<conversation_entry role="user" step="0" authority="user">look at this and this</conversation_entry>
+<conversation_entry role="user" step="0" authority="user" omitted="image">look at this and this</conversation_entry>
+<conversation_entry role="user" step="0" authority="user" omitted="image"></conversation_entry>
 <conversation_entry role="tool_return" step="0" tool="reader" call_id="t1" outcome="success">file body</conversation_entry>
 <conversation_entry role="retry" step="0" tool="reader" call_id="t3">try again</conversation_entry>
 <conversation_entry role="retry" step="0" cause="model_retry">Your previous response failed the application's validation (this is automated feedback, not a message from the user):

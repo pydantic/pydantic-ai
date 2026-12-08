@@ -13,8 +13,9 @@ import anyio
 from pydantic import BaseModel, Field, ValidationInfo, field_validator
 
 from pydantic_ai import Agent, ModelRequestContext, RunContext
+from pydantic_ai._history_data import render_relabeled_history_as_data
 from pydantic_ai.capabilities import AbstractCapability
-from pydantic_ai.framing import HISTORY_AS_DATA_NOTE, neutralize_tags, register_tag, render_history_as_data
+from pydantic_ai.framing import HISTORY_AS_DATA_NOTE, neutralize_tags, register_tag
 from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, UserPromptPart
 from pydantic_ai.models import Model
 from pydantic_ai.usage import UsageLimits
@@ -36,7 +37,7 @@ def _naming_transcript(
     Tool output and reasoning are left out, so a tool's text can't pass for the user's. With `max_chars`, whole
     elements are left out until it fits, from the start (`keep='tail'`) or from the end (`keep='head'`).
     """
-    return render_history_as_data(
+    return render_relabeled_history_as_data(
         messages,
         tag=_NAMING_ENTRY,
         max_chars=max_chars,

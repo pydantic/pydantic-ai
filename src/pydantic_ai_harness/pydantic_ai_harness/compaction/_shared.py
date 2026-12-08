@@ -26,10 +26,10 @@ from typing import (
 )
 
 from pydantic_ai._context_size import context_input_tokens, context_tokens
+from pydantic_ai._history_data import PartLabel
 from pydantic_ai._instructions import instruction_window_start, is_loaded_block, window_boundary_index
 from pydantic_ai._utils import is_str_dict
 from pydantic_ai.exceptions import UserError
-from pydantic_ai.framing import PartLabel
 from pydantic_ai.messages import (
     CapabilityLoadDeltaPart,
     CapabilityPart,
