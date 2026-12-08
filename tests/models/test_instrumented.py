@@ -3637,3 +3637,59 @@ def test_response_part_renders_as_classified(part_type: type, version: Literal[5
         TextPart('It is sunny in Paris.'),
         version,
     )
+
+
+async def test_instrumented_model_excludes_message_history(capfire: CaptureLogfire):
+    """`include_message_history=False` records only the current request's messages on a model request span."""
+    model = InstrumentedModel(MyModel(), InstrumentationSettings(include_message_history=False))
+    messages: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('Earlier')], timestamp=IsDatetime()),
+        ModelResponse(parts=[TextPart('Earlier answer')]),
+        ModelRequest(parts=[UserPromptPart('Hello')], timestamp=IsDatetime()),
+    ]
+    await model.request(messages, model_settings=None, model_request_parameters=ModelRequestParameters())
+
+    attrs = capfire.exporter.exported_spans_as_dict(parse_json_attributes=True)[0]['attributes']
+    assert attrs['gen_ai.input.messages'] == snapshot(
+        [{'role': 'user', 'parts': [{'type': 'text', 'content': 'Hello'}]}]
+    )
+
+
+async def test_agent_run_excludes_message_history(capfire: CaptureLogfire):
+    """In an agent run, each model request span records only what was sent since the previous response."""
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 3:
+            return ModelResponse(parts=[ToolCallPart('get_answer', {}, tool_call_id='call_1')])
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent = Agent(
+        FunctionModel(respond),
+        capabilities=[Instrumentation(settings=InstrumentationSettings(include_message_history=False))],
+    )
+
+    @agent.tool_plain
+    def get_answer() -> int:
+        return 42
+
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('Earlier')]),
+        ModelResponse(parts=[TextPart('Earlier answer')]),
+    ]
+    await agent.run('Hello', message_history=history)
+
+    spans = capfire.exporter.exported_spans_as_dict(parse_json_attributes=True)
+    inputs = [span['attributes']['gen_ai.input.messages'] for span in spans if span['name'].startswith('chat ')]
+    assert inputs == snapshot(
+        [
+            [{'role': 'user', 'parts': [{'type': 'text', 'content': 'Hello'}]}],
+            [
+                {
+                    'role': 'user',
+                    'parts': [{'type': 'tool_call_response', 'id': 'call_1', 'name': 'get_answer', 'result': 42}],
+                }
+            ],
+        ]
+    )
+    run_span = next(span for span in spans if span['name'] == 'invoke_agent agent')
+    assert len(run_span['attributes']['pydantic_ai.all_messages']) == 6
