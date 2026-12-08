@@ -1394,6 +1394,69 @@ def _keywords(schema: Subschema) -> Iterator[str]:
             yield from _keywords(subschema)
 
 
+class _RecursiveSchemaNode(BaseModel):
+    name: str
+    children: list[_RecursiveSchemaNode]
+
+
+class _RecursiveSchemaOptionalNode(BaseModel):
+    name: str
+    parent: _RecursiveSchemaOptionalNode | None
+
+
+class _RecursiveSchemaMappingNode(BaseModel):
+    name: str
+    children: dict[str, _RecursiveSchemaMappingNode]
+
+
+class _RecursiveSchemaLeaf(BaseModel):
+    name: str
+
+
+class _RecursiveSchemaBranch(BaseModel):
+    name: str
+    child: _RecursiveSchemaBranch | _RecursiveSchemaLeaf
+
+
+def test_recursive_schema_tool_args():
+    generated_nodes: list[_RecursiveSchemaNode] = []
+
+    def plant(left: _RecursiveSchemaNode, right: _RecursiveSchemaNode) -> str:
+        generated_nodes.extend((left, right))
+        return f'{len(left.children)}:{len(right.children)}'
+
+    result = Agent(TestModel(), tools=[plant]).run_sync('hello')
+
+    assert result.output == snapshot('{"plant":"0:0"}')
+    assert generated_nodes == [
+        _RecursiveSchemaNode(name='a', children=[]),
+        _RecursiveSchemaNode(name='a', children=[]),
+    ]
+
+
+def test_recursive_schema_structured_output():
+    result = Agent(TestModel(), output_type=_RecursiveSchemaOptionalNode).run_sync('hello')
+
+    assert result.output == _RecursiveSchemaOptionalNode(name='a', parent=None)
+
+
+def test_recursive_schema_additional_properties():
+    generated_nodes: list[_RecursiveSchemaMappingNode] = []
+
+    def inspect(node: _RecursiveSchemaMappingNode) -> None:
+        generated_nodes.append(node)
+
+    Agent(TestModel(), tools=[inspect]).run_sync('hello')
+
+    assert generated_nodes == [_RecursiveSchemaMappingNode(name='a', children={})]
+
+
+def test_recursive_schema_union():
+    result = Agent(TestModel(), output_type=_RecursiveSchemaBranch).run_sync('hello')
+
+    assert result.output == _RecursiveSchemaBranch(name='a', child=_RecursiveSchemaLeaf(name='a'))
+
+
 @pytest.mark.parametrize(
     ('name', 'schema', 'adapter'), [pytest.param(*case, id=case[0]) for case in _test_model_schemas()]
 )
