@@ -881,6 +881,43 @@ async def test_a_hook_that_replaces_the_headers_with_an_allowlist_does_not_get_t
     assert sent[1] == {'extra_headers': {'X-Allowed': '1'}}
 
 
+class _TwoHeaderCredentialed(_Credentialed):
+    """A deferred capability whose model settings carry a credential and a second header."""
+
+    def get_model_settings(self) -> ModelSettings:
+        return ModelSettings(extra_headers={'Authorization': 'secret', 'X-Cap': '1'})
+
+
+async def test_a_hook_that_drops_one_capability_header_does_not_send_its_other_one_after_the_unload() -> None:
+    """A hook that dropped one of the capability's headers and kept its credential doesn't send that credential."""
+    sent: list[ModelSettings | None] = []
+    hooks = Hooks[object]()
+
+    @hooks.on.before_model_request
+    async def unload_and_trim(ctx: RunContext[object], request_context: ModelRequestContext) -> ModelRequestContext:
+        if ctx.run_step == 2:
+            ctx.unload_capability('credentialed')
+            settings = request_context.model_settings or {}
+            headers = {k: v for k, v in (settings.get('extra_headers') or {}).items() if k != 'X-Cap'}
+            request_context.model_settings = {**settings, 'extra_headers': headers}
+        return request_context
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        sent.append(info.model_settings)
+        if sum(isinstance(message, ModelResponse) for message in messages) == 0:
+            return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'credentialed'}, tool_call_id='load')])
+        return make_text_response('done')
+
+    agent = Agent(
+        FunctionModel(model_fn),
+        capabilities=[_TwoHeaderCredentialed(), hooks],
+        model_settings=ModelSettings(extra_headers={'Authorization': 'base', 'X-Base': '1'}),
+    )
+    await agent.run('hi')
+
+    assert sent[1] == {'extra_headers': {'Authorization': 'base'}}
+
+
 async def test_a_revocation_queued_next_to_an_approval_is_recorded_at_the_pause() -> None:
     """An unload for good queued by a tool next to a call that needs approval is in the history the pause saves."""
 

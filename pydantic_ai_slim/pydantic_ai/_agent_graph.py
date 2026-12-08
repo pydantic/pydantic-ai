@@ -7055,15 +7055,23 @@ def _with_entry_changes(was: dict[str, Any], entries: dict[str, Any], now: dict[
     """`now` with the entries a hook set in `was`, which it left as `entries`, applied on top.
 
     A hook that dropped an entry of `was` replaced the map rather than edited it, as one that switches providers and
-    sends only an allowlist of headers does. Its map stands as it is, so an entry of `now` that `was` masked, a
-    credential of the agent's own settings included, isn't added back to what the hook chose to send.
+    sends only an allowlist of headers does. Its map stands, so an entry of `now` that `was` masked, a credential of
+    the agent's own settings included, isn't added back to what the hook chose to send. An entry it kept from `was`
+    unchanged still takes its value from `now`, and is left out when `now` has none, so the unloaded capability's own
+    value, such as its credential, isn't sent.
     """
     if any(key not in entries for key in was):
-        return dict(entries)
+        return _replaced_entries(was, entries, now)
     return {
         **{k: v for k, v in now.items() if k in entries or k not in was},
         **{k: v for k, v in entries.items() if k not in was or was[k] != v},
     }
+
+
+def _replaced_entries(was: dict[str, Any], entries: dict[str, Any], now: dict[str, Any]) -> dict[str, Any]:
+    """The map a hook replaced, with each entry it kept from `was` unchanged taking its value from `now`, if any."""
+    kept = {key for key, value in entries.items() if key in was and was[key] == value}
+    return {key: now[key] if key in kept else value for key, value in entries.items() if key not in kept or key in now}
 
 
 def _continuation_needs_prepare(messages: list[_messages.ModelMessage]) -> bool:
