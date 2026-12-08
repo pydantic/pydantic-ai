@@ -31,13 +31,15 @@ from pydantic_ai.capabilities import (
     Hooks,
     ModelFallback,
     ProcessHistory,
+    WrapModelRequestHandler,
     WrapperCapability,
 )
 from pydantic_ai.exceptions import ModelAPIError, RetryModelRequest
-from pydantic_ai.models import ModelRequestContext, ModelRequestParameters
+from pydantic_ai.models import AbstractModel, ModelRequestContext, ModelRequestParameters
 from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
+from pydantic_ai.realtime import RealtimeModelSettings
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.toolsets._deferred_capability_loader import LOAD_CAPABILITY_TOOL_NAME
 from pydantic_ai.usage import RunUsage
@@ -573,7 +575,7 @@ class SwapsModel(AbstractCapability[Any]):
         return request_context
 
     async def wrap_model_request(
-        self, ctx: RunContext[Any], *, request_context: ModelRequestContext, handler: Any
+        self, ctx: RunContext[Any], *, request_context: ModelRequestContext, handler: WrapModelRequestHandler
     ) -> ModelResponse:
         if self.where == 'wrap':
             request_context.model = self.model
@@ -585,7 +587,9 @@ class SwapsModel(AbstractCapability[Any]):
 class Records(AbstractCapability[Any]):
     """Records what `process_history` sees of the request in progress on `ctx`."""
 
-    seen: list[tuple[Any, Any, ModelRequestParameters | None]] = field(default_factory=list[Any])
+    seen: list[tuple[AbstractModel, ModelSettings | RealtimeModelSettings | None, ModelRequestParameters | None]] = (
+        field(default_factory=list)
+    )
 
     async def process_history(self, ctx: RunContext[Any], messages: list[ModelMessage]) -> list[ModelMessage]:
         self.seen.append((ctx.model, ctx.model_settings, ctx.model_request_parameters))

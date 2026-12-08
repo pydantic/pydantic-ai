@@ -186,6 +186,8 @@ While `process_history` runs, `ctx.model`, `ctx.model_settings` and the read-onl
 !!! warning "Compatibility: `process_history` now runs before every `before_model_request`"
     `process_history` used to run right before the same capability's `before_model_request`, capability by capability, so a later capability's processor saw (and persisted) a request-only message an earlier capability's `before_model_request` added. A capability that defines both hooks, or whose `process_history` depends on another capability's `before_model_request` output, behaves differently now.
 
+    Content an earlier capability's `before_model_request` adds directly to `request_context.messages` is no longer seen by a later capability's `process_history`, so a processor that redacted it no longer does, and it reaches the provider. If you rely on redaction of what is sent, run it in a final `prepare_model_request` hook, which runs after every `before_model_request`.
+
     To migrate: if a processor relied on what an earlier capability's `before_model_request` added, do that work in `before_model_request` instead, which runs after all processors and sees their result; if a message should persist, add it to `ctx.messages` there or enqueue it. If a `before_model_request` relied on running before a later capability's `process_history`, move the work into that capability's own `process_history`.
 
 !!! warning "Message objects may still be shared"
