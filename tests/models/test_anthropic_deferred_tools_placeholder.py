@@ -11,7 +11,16 @@ from __future__ import annotations as _annotations
 import pytest
 from pydantic import JsonValue
 
-from pydantic_ai import Agent, ModelMessage, ModelMessagesTypeAdapter, ModelRequest, RunContext, Tool, UserPromptPart
+from pydantic_ai import (
+    Agent,
+    ModelMessage,
+    ModelMessagesTypeAdapter,
+    ModelRequest,
+    ModelResponse,
+    RunContext,
+    Tool,
+    UserPromptPart,
+)
 from pydantic_ai.capabilities import Capability, ToolSearch
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.models import ModelRequestParameters
@@ -24,7 +33,7 @@ from .conftest import AnthropicModelFactory, json_objects
 with try_import() as imports_successful:
     from anthropic.types.beta import BetaTextBlock, BetaUsage
 
-    from pydantic_ai.models.anthropic import AnthropicModel
+    from pydantic_ai.models.anthropic import AnthropicModel, AnthropicModelSettings
     from pydantic_ai.providers.anthropic import AnthropicProvider
 
     from .test_anthropic import MockAnthropic, completion_message, get_mock_chat_completion_kwargs
@@ -87,13 +96,22 @@ async def test_anthropic_deferred_capability_tool_added_mid_run_follows_the_plac
     """A deferred tool that first appears mid-run lands after a placeholder declared from the first request.
 
     No tool is deferred on request 1, so without the placeholder the later request would be the first to
-    declare a deferred tool (and, on some models, add the one-time preamble), moving the cached prefix. Each
-    request's tools must stay a prefix of the next one's, with the placeholder at the same index throughout.
+    declare a deferred tool and, on `claude-sonnet-5-5`, add the one-time preamble, moving the cached prefix. Each
+    request's tools must stay a prefix of the next one's, and the request that adds `late_notes_lookup` must read
+    the whole prefix the first request wrote.
     """
     toolset = FunctionToolset[None]()
     notes = Capability[None](id='notes', description='Notes tools.', toolsets=[toolset], defer_loading=True)
+    # Past the model's minimum cacheable prefix, so the instructions breakpoint caches the tools and system prompt.
+    policy_notes = ' '.join(
+        f'Policy note {i}: orders from region {i} are refundable within {10 + i} days of delivery.' for i in range(400)
+    )
     agent: Agent[None, str] = Agent(
-        anthropic_model('claude-haiku-4-5', capture=True), deps_type=type(None), capabilities=[notes]
+        anthropic_model('claude-sonnet-5-5', capture=True),
+        deps_type=type(None),
+        instructions=f'You keep notes. {policy_notes}',
+        capabilities=[notes],
+        model_settings=AnthropicModelSettings(anthropic_cache_instructions=True),
     )
 
     @agent.tool_plain
@@ -105,7 +123,7 @@ async def test_anthropic_deferred_capability_tool_added_mid_run_follows_the_plac
         return 'Added.'
 
     # The capability's toolset waits for the load, so `late_notes_lookup` joins `tools` only once `notes` is loaded.
-    await agent.run('Call add_tool once, then load the notes capability, then reply with just "Done."')
+    result = await agent.run('Call add_tool once, then load the notes capability, then reply with just "Done."')
 
     names = [_tool_names(body) for body in request_capture.bodies('/v1/messages')]
     assert len(names) >= 2
@@ -115,6 +133,16 @@ async def test_anthropic_deferred_capability_tool_added_mid_run_follows_the_plac
     assert names[-1] == ['load_capability', 'add_tool', 'pydantic_ai_deferred_tools', 'late_notes_lookup']
     last_tools = json_objects(request_capture.bodies('/v1/messages')[-1]['tools'])
     assert last_tools[3]['defer_loading'] is True
+    usages = [
+        (r.usage.cache_write_tokens, r.usage.cache_read_tokens)
+        for r in result.all_messages()
+        if isinstance(r, ModelResponse)
+    ]
+    # The first request wrote the prefix (or read it, when an earlier recording left it warm); the request that adds
+    # `late_notes_lookup` reads all of it and writes nothing.
+    first_cached = sum(usages[0])
+    assert first_cached > 0
+    assert usages[-1] == (0, first_cached)
 
 
 @pytest.mark.vcr()
