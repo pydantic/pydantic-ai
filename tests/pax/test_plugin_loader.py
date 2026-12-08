@@ -1410,6 +1410,7 @@ async def test_one_session_ends_its_own_plugins_before_the_process_ones(tmp_path
     harness.write('alpha')
     (harness.store.plugins_dir / 'shared.py').write_text(SHARED)
     await harness.loader.load_all()
+    assert harness.loader.live_session.idle, 'without an idle check, a session is idle when not busy'
     await harness.loader.close('exit')
     assert harness.text.index('alpha stopped exit') < harness.text.index('shared stopped exit')
 
@@ -1486,6 +1487,8 @@ async def test_a_process_plugin_follows_the_session_being_handled(
         assert live.plugin.host.model_settings('chosen') == {'temperature': 0.1}
     other = process.live.get('b')
     assert (other.running, other.workspace, other.tasks, other.sessions) == (True, tmp_path / 'b', None, None)
+    assert a.live_session.idle and not other.idle
+    assert live.plugin.host.idle and not live.plugin.host.process_idle, 'a is idle, b is not'
     assert other.conversation is not a.live_session.conversation and other.status is not a.live_session.status
     other.send_input('hi')
     assert other.interrupt() and calls == ['b send hi', 'b interrupt']

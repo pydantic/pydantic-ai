@@ -503,6 +503,11 @@ class LiveSession(Protocol):
         ...
 
     @property
+    def idle(self) -> bool:
+        """Whether nothing runs or waits in the session, background `/fork` runs and delegated tasks included."""
+        ...
+
+    @property
     def waiting_for(self) -> str | None:
         """The most recent active user wait, or `None` when none is open."""
         ...
@@ -1138,6 +1143,7 @@ class PluginHost(Generic[DepsT]):
         wake: Callable[[], bool] | None = None,
         can_wake: Callable[[], bool] | None = None,
         idle: Callable[[], bool] | None = None,
+        process_idle: Callable[[], bool] | None = None,
         interrupt: Callable[[], bool] = lambda: False,
         commands: Commands | None = None,
         sessions: SessionCatalog | None = None,
@@ -1159,8 +1165,8 @@ class PluginHost(Generic[DepsT]):
         `save_settings` writes changed settings back to the plugin's declaration; without it they
         last until the plugin unloads. `submit_prompt` runs a prompt as the next turn, `send_input`
         and `interrupt` drive the prompt as the keyboard does, and `wake` / `can_wake` trigger and
-        check automated idle wake-up turns with no user prompt, and `idle` reads the session's full idle
-        check; see the methods and properties of the same names. `commands` is the shell's registry, which `complete` reads; `sessions` its saved
+        check automated idle wake-up turns with no user prompt, and `idle` and `process_idle` read the
+        session's and the process's full idle checks; see the methods and properties of the same names. `commands` is the shell's registry, which `complete` reads; `sessions` its saved
         conversations; `setting` reads its settings, as the method of the same name does; `plugins`
         is what `/plugins` manages; `tasks` returns what `/tasks` shows, and `workspace` the session's
         directory, each read each time, as the properties of the same names are. `live` is given to a
@@ -1192,6 +1198,7 @@ class PluginHost(Generic[DepsT]):
         self._wake = wake
         self._can_wake = can_wake
         self._idle = idle
+        self._process_idle = process_idle
         self._interrupt = interrupt
         self._commands = commands
         self.sessions = sessions
@@ -1311,6 +1318,11 @@ class PluginHost(Generic[DepsT]):
         When it is `True`, restarting the session loses nothing. A host built outside the shell is always idle.
         """
         return self._idle is None or self._idle()
+
+    @property
+    def process_idle(self) -> bool:
+        """Whether every live session of this Pax process is `idle`, so restarting the process loses nothing."""
+        return self.idle if self._process_idle is None else self._process_idle()
 
     def wake(self) -> bool:
         """Wake an idle prompt loop to run an automated turn with no user prompt.

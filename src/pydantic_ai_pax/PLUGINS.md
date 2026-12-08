@@ -474,12 +474,20 @@ Other approval prompts are not tracked. The file is removed when
 Pax exits; AoE removes the directory when it stops the session.
 
 **Idle check.** `idle` beside the status file holds `true` only while restarting the
-session loses nothing: no turn, command, queued prompt or command, background `/fork`,
-or delegated task (`host.idle`). It is `false` otherwise, rechecked every second, and
-removed when Pax exits. A supervisor restarts the session only when it reads `true`:
+pane loses nothing: no session of this Pax, browser-opened ones included, has a turn,
+command, queued prompt or command, background `/fork`, or delegated task
+(`host.process_idle`). It is `false` otherwise, rechecked every second, and removed when
+Pax exits. Unlike the `idle` *status*, which ignores queued input and background work, it
+is safe to restart on. It is a sample: input typed after it was written is not counted,
+so read it just before restarting. Check the directories as Pax does before trusting it
+(GNU `stat`):
 
 ```sh
-[ "$(cat /tmp/aoe-hooks-$(id -u)/<id>/idle 2>/dev/null)" = true ] && echo safe to restart
+base=/tmp/aoe-hooks-$(id -u); dir=$base/<id>
+for d in "$base" "$dir"; do
+  [ -d "$d" ] && [ ! -L "$d" ] && [ "$(stat -c %u:%a "$d")" = "$(id -u):700" ] || exit 1
+done
+[ -f "$dir/idle" ] && [ ! -L "$dir/idle" ] && [ "$(cat "$dir/idle")" = true ] && echo safe to restart
 ```
 
 **Conversation.** The current conversation ID goes to `session_id` beside the status
@@ -3298,8 +3306,10 @@ prompt the keyboard does:
   a non-TTY line-mode prompt, or a `PluginHost` built without `wake=`. Check `self.host.can_wake`
   before exposing tools or instructions that depend on waking an idle prompt.
 - `self.host.idle` is `True` only while nothing runs or waits in the session: no turn, command,
-  queued input, background `/fork`, or delegated task, so restarting it loses nothing. Nothing
-  notifies a change; read it when needed. A `PluginHost` built without `idle=` is always idle.
+  queued input, background `/fork`, or delegated task, so restarting it loses nothing.
+  `self.host.process_idle` is `True` only while every live session of the process is idle, as
+  restarting Pax needs. Nothing notifies a change; read them when needed. A `PluginHost` built
+  without `idle=` is always idle.
 - `self.host.setting(KEY)` reads the effective value of a Pax setting, such as
   `run.code_mode`, as `/set KEY` shows it; change one as the user would, with
   `send_input('/set KEY VALUE')`. It raises `KeyError` for an unknown key, and on a host without

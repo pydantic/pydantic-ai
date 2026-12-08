@@ -206,7 +206,7 @@ async def load(
         console=Console(file=output or io.StringIO(), force_terminal=terminal),
         settings={'titles': True} if titles else {},
         conversation=conversation,
-        idle=idle,
+        process_idle=idle,
     )
     loaded = load_plugin(aoe.AoePlugin, host)
     if conversation is not None:
@@ -502,7 +502,7 @@ async def test_the_shell_gives_plugins_its_full_idle_check(env: Fixture, tmp_pat
 
     @agent.tool_plain
     def work() -> str:
-        seen.append(hosts[0].idle)
+        seen.append(hosts[0].idle or hosts[0].process_idle)
         return 'done'
 
     shell = create_shell(
@@ -523,7 +523,7 @@ async def test_the_shell_gives_plugins_its_full_idle_check(env: Fixture, tmp_pat
         [entry] = [entry for entry in shell.loader.entries() if entry.name == 'aoe']
         assert entry.loaded is not None
         hosts.append(entry.loaded.host)
-        assert hosts[0].idle
+        assert hosts[0].idle and hosts[0].process_idle
         ended = await shell.run_turn(TurnStart(text='hello'), headless=True)
         assert ended.outcome == 'completed'
         assert seen == [False]

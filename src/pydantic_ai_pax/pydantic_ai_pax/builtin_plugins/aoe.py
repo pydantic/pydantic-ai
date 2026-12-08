@@ -2,7 +2,7 @@
 
 AoE launches Pax as a custom agent in a tmux session and reads a non-built-in agent's state from
 `/tmp/aoe-hooks-<euid>/<instance>/status`. This plugin writes that file the way AoE's own hooks do,
-publishes the conversation ID and Pax's full idle check (`host.idle`) beside it, remembers which
+publishes the conversation ID and Pax's full idle check (`host.process_idle`) beside it, remembers which
 conversation the AoE session holds so a restarted pane picks it up again, and, when its `titles`
 setting is on, pushes the conversation title with `aoe session rename`.
 """
@@ -54,7 +54,8 @@ _PAX_COMMANDS = frozenset({'pax', 'pydantic-ai-pax', 'clai2', 'pydantic-clai2'})
 _RUNNING_REFRESH = 60.0
 """AoE ignores a `running` status older than 15 minutes, so a long run rewrites it well before that."""
 _IDLE_POLL = 1.0
-"""Commands, queued input, and background work send no event, so the full idle check is polled."""
+"""Commands, queued input, and background work send no event, so the full idle check is polled; this also
+wakes the `running` refresh."""
 _LOOKUP_ATTEMPTS = 20
 _LOOKUP_INTERVAL = 0.25
 """AoE sets the instance ID on the tmux session just after starting the pane, so allow it five seconds."""
@@ -382,7 +383,7 @@ class _Reporter:
                     await step()
                 except Exception:
                     _LOGGER.debug('aoe: publishing failed', exc_info=True)
-            with anyio.move_on_after(min(_IDLE_POLL, _RUNNING_REFRESH)):
+            with anyio.move_on_after(_IDLE_POLL):
                 await self.changed.wait()
 
     @property
@@ -391,7 +392,7 @@ class _Reporter:
         return self.hooks
 
     async def publish_idle(self) -> None:
-        idle = self.host.idle
+        idle = self.host.process_idle
         if idle != self.published.idle:
             await run_sync(self.instance.write, 'idle', 'true' if idle else 'false')
             self.published.idle = idle

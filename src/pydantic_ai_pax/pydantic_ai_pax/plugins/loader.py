@@ -281,6 +281,7 @@ class SessionPlugins(Generic[DepsT]):
             wake=wake,
             can_wake=can_wake,
             idle=idle,
+            process_idle=self._process_idle,
             interrupt=interrupt,
             commands=commands,
             sessions=sessions,
@@ -301,8 +302,12 @@ class SessionPlugins(Generic[DepsT]):
             changed=lambda: self._process.live.changed(self.live_session),
             inputs=inputs,
             forks=forks,
+            idle=idle,
         )
         """This session as `host.live` lists it to process-scoped plugins; it joins the process as it loads."""
+
+    def _process_idle(self) -> bool:
+        return self.live_session.idle and all(session.idle for session in self._process.live.listing())
 
     @property
     def process(self) -> ProcessPlugins[DepsT]:
@@ -618,6 +623,7 @@ class SessionPlugins(Generic[DepsT]):
             wake=(lambda: here().wake()) if process and wake else wake,
             can_wake=(lambda: here().can_wake) if process and self._can_wake else self._can_wake,
             idle=(lambda: here().idle) if process and self._idle else self._idle,
+            process_idle=self._process_idle,
             interrupt=(lambda: here().interrupt()) if process else self._interrupt,
             commands=self._commands,
             sessions=self._sessions,

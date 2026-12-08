@@ -171,13 +171,14 @@ class LiveRuntime:
         changed: Callable[[], None] = lambda: None,
         inputs: Callable[[], PromptInputs | None] = lambda: None,
         forks: Callable[[], tuple[ForkInfo, ...]] = tuple,
+        idle: Callable[[], bool] | None = None,
     ) -> None:
         """`host` carries the session's context; `running` says whether a turn runs in it, and `forks` lists its forks.
 
         `changed` tells the process's `LiveSessions` that its state may have changed. `inputs` is the session's
         prompt, which holds the input waiting for its turn and steers that turn; `None` holds none and steers nothing.
         `queued` counts the waiting input when `inputs` returns `None`; otherwise the count is the prompt's own
-        queue length.
+        queue length. `idle` is the session's full idle check; without it, the session is idle when not `busy`.
         """
         self._id = live_id
         self._host = host
@@ -185,6 +186,7 @@ class LiveRuntime:
         self._queued = queued
         self._inputs = inputs
         self._forks = forks
+        self._idle = idle
         self._changed = changed
         self._watchers = 0
         self._listeners: list[Callable[[], None]] = []
@@ -240,6 +242,11 @@ class LiveRuntime:
         """Whether the session handles input now or has input queued."""
         inputs = self._inputs()
         return self.running or self.queued > 0 or (inputs is not None and inputs.handling)
+
+    @property
+    def idle(self) -> bool:
+        """Whether nothing runs or waits in the session, background `/fork` runs and delegated tasks included."""
+        return not self.busy if self._idle is None else self._idle()
 
     @property
     def waiting_for(self) -> str | None:
