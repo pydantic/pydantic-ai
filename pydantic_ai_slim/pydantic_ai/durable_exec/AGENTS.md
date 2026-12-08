@@ -149,8 +149,9 @@ The `area: durable-exec` status from `PR Review Gates` fails while the pull requ
 entries and no sign-off covers them, and passes once one does. Removing
 the label is what re-runs it; a sign-off comment alone does not. It blocks a merge once it is a required check.
 Because the classifier decides what that status requires, only a maintainer may change
-`scripts/durable_exec_contract.py` or `scripts/durable_exec_contract.json`: `Gate: .github changes by a maintainer`
-fails any other pull request that does, and a maintainer carries the change forward.
+`scripts/durable_exec_contract.py`: `Gate: .github changes by a maintainer` fails any other pull request that does,
+and a maintainer carries the change forward. Regenerating `scripts/durable_exec_contract.json` stays open to every
+pull request.
 
 `tests/durable_exec/test_durable_exec_contract_manifest.py` fails when the manifest is stale.
 Regenerate it with `uv run python scripts/durable_exec_contract.py --write` and commit the diff.

@@ -2348,9 +2348,10 @@ def test_gh_cli_answers_disposition_lookups(listed: int):
         (('pydanty[bot]', 'Bot'), 'write', ['THREAT_MODEL.md'], False),
         # Only the repository-root files define the security boundary.
         (('contributor', 'User'), 'read', ['docs/THREAT_MODEL.md'], True),
-        # The durable-exec classifier and its manifest decide what `area: durable-exec` requires.
+        # The durable-exec classifier decides what `area: durable-exec` requires; ordinary durable-exec pull requests
+        # regenerate its manifest.
         (('contributor', 'User'), 'read', ['scripts/durable_exec_contract.py'], False),
-        (('contributor', 'User'), 'read', ['scripts/durable_exec_contract.json'], False),
+        (('contributor', 'User'), 'read', ['scripts/durable_exec_contract.json'], True),
         (('maintainer', 'User'), 'write', ['scripts/durable_exec_contract.py'], True),
         (('contributor', 'User'), 'read', ['scripts/other.py'], True),
     ],
@@ -2553,7 +2554,6 @@ def test_gh_cli_reads_the_head_branch_activity_and_github_dir_tree():
         SCRIPT: f'100644 {"3" * 40}',
         '.github/scripts/pr_size.sh': f'100755 {"4" * 40}',
         'scripts/durable_exec_contract.py': f'100644 {"9" * 40}',
-        'scripts/durable_exec_contract.json': f'100644 {"a" * 40}',
     }
     assert github.protected_files(BRANCHED) == {}
     with pytest.raises(GateError, match='truncated'):

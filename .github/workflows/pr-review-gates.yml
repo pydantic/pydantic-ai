@@ -172,8 +172,8 @@ jobs:
     if: needs.review-target.outputs.group == ''
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    # `scripts/durable_exec_contract.py` is outside `.github/`, so a change to it passes the maintainer-only gate.
-    # It runs here, with no environment, no secret and only read permissions, so it can never read the status token.
+    # `scripts/durable_exec_contract.py` lives outside `.github/`; the maintainer-only gate covers it, but not the
+    # manifest it reads or the GitHub data it parses. It runs here, with no environment, no secret and only read permissions, so it can never read the status token.
     # `review-statuses` uses the output only for the head it recomputes, and fails the lane closed without it.
     permissions:
       contents: read

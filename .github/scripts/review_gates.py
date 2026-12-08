@@ -51,11 +51,11 @@ def admission_only_gates() -> list[ReviewGate]:
 
 
 # The security policy and the threat model decide what counts as a vulnerability and how one is reported, and the
-# durable-exec classifier and its manifest decide what the `area: durable-exec` status requires, so the `.github/`
-# gate guards them as well. Each sits at the root or one directory below it, which `protected_files` relies on.
-PROTECTED_FILES = frozenset(
-    {'SECURITY.md', 'THREAT_MODEL.md', 'scripts/durable_exec_contract.py', 'scripts/durable_exec_contract.json'}
-)
+# durable-exec classifier decides what the `area: durable-exec` status requires, so the `.github/` gate guards them as
+# well. The classifier's manifest, `scripts/durable_exec_contract.json`, is not guarded: ordinary durable-exec pull
+# requests regenerate it, and CI checks that it matches the code. Each protected file sits at the root or one
+# directory below it, which `protected_files` relies on.
+PROTECTED_FILES = frozenset({'SECURITY.md', 'THREAT_MODEL.md', 'scripts/durable_exec_contract.py'})
 PROTECTED_DESCRIPTION = '`.github/`, `SECURITY.md`, `THREAT_MODEL.md` or the durable-exec classifier'
 # Dependabot owns the action-pin bumps in `.github/workflows/` and holds no repository permission of its own.
 # Exact logins, not a `*[bot]` glob: `pydanty[bot]` builds branches out of outside text.
@@ -1275,7 +1275,7 @@ class ReviewGhCli(GhCli):
     def durable_exec_signoff(self, pull: ReviewPullRequest) -> DurableExecSignoff:
         """The `durable-exec-classify` job's verdict for this head; a missing, unreadable or stale one raises.
 
-        The classifier runs a script that is not under `.github/`, so it runs in a job that holds no token.
+        The classifier reads a manifest and GitHub data that no maintainer reviews, so it runs in a job that holds no token.
         """
         try:
             result = DurableExecClassification.model_validate_json(self._durable_classification)
@@ -1383,7 +1383,7 @@ def main() -> int:
             output.write(f'merges={merges}\n')
         return 0
     if sys.argv[1:] == ['classify']:
-        # Runs in a job with no secret: the classifier executes a script that the `.github/` gate does not cover.
+        # Runs in a job with no secret: the classifier reads a manifest and GitHub data that no maintainer reviews.
         github = ReviewGhCli(repo, int(env['PR_NUMBER']), '')
         pull = github.pull_request()
         if pull.state != 'open' or pull.head.sha != env['EXPECTED_HEAD_SHA']:

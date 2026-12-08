@@ -301,8 +301,8 @@ workflows have distinct job names because GitHub matches required checks by job 
 workflows and event types.
 
 `Gate: .github changes by a maintainer` fails a PR that changes a file under `.github/`, the root
-`SECURITY.md` or `THREAT_MODEL.md`, or the durable-exec classifier `scripts/durable_exec_contract.py` or its manifest
-`scripts/durable_exec_contract.json` (`PROTECTED_FILES`), or renames one of them away, unless its
+`SECURITY.md` or `THREAT_MODEL.md`, or the durable-exec classifier `scripts/durable_exec_contract.py`
+(`PROTECTED_FILES`), or renames one of them away, unless its
 author is a `User` with `write` or `admin` permission, or `dependabot[bot]`.
 It also fails when the head still carries such a change from a push by any other account. The
 repository activity log names the account behind each push, whether it came from `git push` or the
@@ -320,8 +320,8 @@ gate fails. It applies at every size.
 Otherwise the status fails until a sign-off covers the fingerprint of the pull request's own changes, at every size.
 `area: durable-exec` is the only lane so far: the `scripts/durable_exec_contract.json` entries `--touched` finds put a
 pull request in it, and the reviewer comments the `--signoff-marker` line and removes `needs-durable-exec-review`,
-which re-runs the gate. The classifier decides what the status requires, so the `.github` gate guards it and its
-manifest. Area statuses are judged at admission only, like the
+which re-runs the gate. The classifier decides what the status requires, so the `.github` gate guards it; its
+generated manifest stays open, because ordinary durable-exec pull requests regenerate it. Area statuses are judged at admission only, like the
 douwebot and disposition statuses, and block a merge once they are required checks.
 `Gate: clean douwebot approval` requires a clean douwebot approval for M/L/XL.
 The status fails until exactly one size label matches the shared PR Bots calculation; changing a label cannot
@@ -346,7 +346,8 @@ match the pull request's head in mode and blob; when it does not, update the pul
 change has merged. A pull request with no protected change in its own diff, or one that has already failed, needs no
 merge.
 
-`scripts/durable_exec_contract.py` is outside `.github/`, so a pull request can change it without a maintainer. It runs
+`scripts/durable_exec_contract.py` lives outside `.github/`. The maintainer-only gate covers it, but not the manifest
+it reads or the GitHub data it parses. It runs
 only in the `durable-exec-classify` job, which has no environment, no secret and only read permissions, because a
 child process of the token-holding job could read the parent's environment. `review-statuses` runs no classifier: it
 reads the job's `{head, touched, signed_off, detail}` output, and fails the `area: durable-exec` status when the output
