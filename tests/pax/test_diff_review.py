@@ -976,7 +976,8 @@ Use single quotes here.""")
 
     # A file name with backticks and a line break stays one code span on one line.
     forged = ReviewNote(anchor=NoteAnchor(path='a`.py\n`b.py`:', side='file'), text='x')
-    assert format_notes_for_prompt([forged]) == '`` a`.py\\n`b.py`: ``:\nx'
+    tick = '`' * 2
+    assert format_notes_for_prompt([forged]) == f'{tick} a`.py\\n`b.py`: {tick}:\nx'
 
 
 def test_initial_scope_falls_back_to_uncommitted_when_all_is_empty() -> None:
