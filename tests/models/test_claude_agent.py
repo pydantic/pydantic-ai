@@ -1171,6 +1171,23 @@ async def test_a_setting_claude_code_would_drop_raises(settings: AnthropicModelS
     assert fake.sessions == []
 
 
+async def test_a_strict_tool_is_refused():
+    """Function tools reach Claude Code over MCP, which has no strict mode, so a strict one isn't run without it."""
+    model, fake = claude_agent()
+    agent = Agent(model)
+
+    @agent.tool_plain(strict=True)
+    def double(x: int) -> int:
+        return x * 2  # pragma: no cover
+
+    with pytest.raises(ModelHTTPError, match="Claude Code can't serve this request") as exc_info:
+        await agent.run('Double 2.')
+
+    assert exc_info.value.status_code == 400
+    assert 'strict' in str(exc_info.value.body)
+    assert fake.sessions == []
+
+
 async def test_the_transport_refuses_a_body_field_it_doesnt_serve():
     """The transport's own check, for a request that doesn't come from `ClaudeAgentModel`: refused, and not retried."""
     model, fake = claude_agent()

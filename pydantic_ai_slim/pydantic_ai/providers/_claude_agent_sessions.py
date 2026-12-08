@@ -214,6 +214,9 @@ class _Tool(BaseModel):
     name: str
     description: str = ''
     input_schema: dict[str, JsonValue]
+    # Claude Code offers function tools over MCP, which has no strict mode, so a request for one is refused rather than
+    # run without it.
+    strict: Literal[False] | None = None
 
 
 class _WebSearchTool(BaseModel):
@@ -823,6 +826,9 @@ class ClaudeCodeSessions:
 
     def _fork_point(self, conversation_id: str | None, request: _MessagesRequest) -> tuple[_ForkPoint, int] | None:
         """The latest answer of the history one of this provider's sessions ended, and the history's length to it."""
+        # Without a conversation, nothing says the history is the one whose transcript holds more than was sent.
+        if not conversation_id:
+            return None
         config = _SessionConfig.of(request)
         for length, digest in reversed(_answer_digests(request.messages)):
             if (point := self.fork_points.get((conversation_id, config, digest))) is not None:

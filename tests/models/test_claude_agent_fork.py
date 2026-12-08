@@ -12,6 +12,7 @@ import pytest
 from inline_snapshot import snapshot
 
 from pydantic_ai import Agent
+from pydantic_ai.direct import model_request
 from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, TextPart
 
 from ..conftest import try_import
@@ -115,6 +116,20 @@ async def test_another_conversation_with_the_same_history_doesnt_fork():
     other = [replace(message, conversation_id='other-conversation') for message in first.all_messages()]
     await agent.run('Again.', message_history=other)
 
+    assert forked_from(fake.sessions[1]) == (None, None)
+
+
+async def test_a_request_without_a_conversation_doesnt_fork():
+    """Two direct requests that send the same history could be anyone's, so neither reads the other's transcript."""
+    agent, fake = claude_agent(FakeResponse([text('One.')]), FakeResponse([text('Two.')]))
+    model = agent.model
+    assert isinstance(model, ClaudeAgentModel)
+
+    question = ModelRequest.user_text_prompt('Count.')
+    answer = await model_request(model, [question])
+    await model_request(model, [question, answer, ModelRequest.user_text_prompt('Again.')])
+
+    assert question.conversation_id is None and answer.conversation_id is None
     assert forked_from(fake.sessions[1]) == (None, None)
 
 
