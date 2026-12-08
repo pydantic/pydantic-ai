@@ -13,18 +13,17 @@ from prompt_toolkit.history import InMemoryHistory
 from prompt_toolkit.input import create_pipe_input
 from prompt_toolkit.output import DummyOutput
 from pydantic import JsonValue
-from rich.console import Console, RenderableType
+from rich.console import Console
 from termflow.tui.menu import MenuResult
 
 from pydantic_ai import Agent
 from pydantic_ai.messages import BinaryContent, ModelMessage, ToolCallPart, UserContent, UserPromptPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
-from pydantic_ai_harness.ask_user import AskUserAnswer, AskUserRequest, AskUserResponse
+from pydantic_ai_harness.ask_user import AskUserAnswer, AskUserResponse
 from pydantic_ai_harness.permissions import PermissionRequest
 from pydantic_ai_harness.step_persistence.conversations import ConversationSummary
 from pydantic_ai_pax import chat
-from pydantic_ai_pax.builtin_plugins.ask_user_menu import TerminalAnswerer
 from pydantic_ai_pax.builtin_plugins.web import WebPlugin
 from pydantic_ai_pax.config import PluginSettings, Settings
 from pydantic_ai_pax.config.input_bindings import QuestionPlacement
@@ -43,7 +42,6 @@ from pydantic_ai_pax.ui.prompt.terminal import NOWHERE, Terminal
 from tests.pax.dialog_script import ScriptedDialogs
 from tests.pax.menu_script import Script, pick
 from tests.pax.surface_terminal import SurfaceTerminal
-from tests.pax.test_ask_user_menu import ScreenLog
 from tests.pax.test_input_ergonomics import question_request
 from tests.pax.test_live_runtimes import RECORDER, Fleet, Recorder, blocked, until
 from tests.pax.test_permissions import COMMAND, removing_agent
@@ -676,26 +674,59 @@ async def test_a_picker_waiting_on_an_overlay_does_not_open_after_focus_moves(
         assert await desk.run(body) == 'exit'
 
 
-async def test_a_hidden_session_whose_composer_returns_none_never_opens_an_unseen_picker() -> None:
-    """When a hidden session's composer returns `None` immediately, the picker stays parked instead of reading unseen keys."""
+async def test_resuming_another_session_stops_a_background_forks_open_picker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`/resume ID` stops a background fork's open picker and detaches its key reader without resolving the browser card."""
+    ran: list[str] = []
+    desk = Desk(
+        tmp_path,
+        agent=removing_agent(tmp_path, ran),
+        builtin=(RECORDER, WEB),
+        settings=Settings(model=None, question_placement='picker'),
+    )
+    home, terminal = desk.home, desk.terminal
+    opened, closed = anyio.Event(), anyio.Event()
 
-    async def no_composer(
-        request: AskUserRequest, /, *, approval: bool, preamble: RenderableType | None
-    ) -> AskUserResponse | None:
-        return None
+    with create_pipe_input() as qpipe:
+        original_close = qpipe.close
 
-    screen = ScreenLog()
-    answerer = TerminalAnswerer(full_screen=screen, console=Console(file=NOWHERE), composer=no_composer)
-    answers: list[AskUserResponse] = []
+        def open_input() -> object:
+            opened.set()
+            return qpipe
 
-    async def ask() -> None:
-        answers.append(await answerer(question_request()))
+        def track_close() -> None:
+            closed.set()
+            original_close()
 
-    async with anyio.create_task_group() as group:
-        group.start_soon(ask)
-        await anyio.wait_all_tasks_blocked()
-        assert screen.events == [] and answers == []
-        group.cancel_scope.cancel()
+        monkeypatch.setattr(qpipe, 'close', track_close)
+        monkeypatch.setattr('pydantic_ai_pax.ui.prompt.question_input.create_input', open_input)
+
+        async def body() -> None:
+            (web,) = [entry.loaded.plugin for entry in home.loader.entries() if entry.loaded and entry.name == 'web']
+            assert isinstance(web, WebPlugin)
+            answerer = web.service.answerer
+            b = await desk.live.new(workspace=desk.folder('b'))
+            other = desk.runtimes[b.id]
+            await settle(lambda: home.editor is not None)
+            home.send_input('/permissions auto')
+            await until(desk.live, lambda: home.idle)
+            home.send_input('/fork clean up')
+            await opened.wait()
+            assert answerer.questions and ran == []
+            assert terminal.editor is not None and terminal.editor._suspended  # pyright: ignore[reportPrivateUsage]
+            home.send_input(f'/resume {b.conversation.conversation_id}')
+            await until(desk.live, lambda: terminal.shown is other and not home.handling)
+            assert closed.is_set(), 'the fork picker detached its key reader before focus moved'
+            assert terminal.editor is not None and not terminal.editor._suspended  # pyright: ignore[reportPrivateUsage]
+            assert answerer.questions and ran == [], 'the browser approval stays open'
+            (card,) = answerer.questions
+            answerer.reply(card.id, None)
+            await home.forks.records[0].task
+            assert ran == [] and not answerer.questions
+            b.send_input('/exit')
+
+        assert await desk.run(body) == 'exit'
 
 
 @pytest.mark.parametrize('answered_in', ['browser', 'terminal'])

@@ -105,8 +105,10 @@ class Terminal(Generic[DepsT, OutputT]):
 
     async def show(self, runtime: 'SessionRuntime[DepsT, OutputT]') -> None:
         """Show `runtime`, live in this process, as `/resume` would: on a clear screen, with its history."""
+        previous = self._shown()
         with runtime.redrawn():
             self.attach(runtime)
+            await previous.screen.release()
             await runtime.sessions.show_resumed()
             runtime.console.print(
                 f'Showing session {runtime.session.conversation_id}, which is live in this Pax.', markup=False

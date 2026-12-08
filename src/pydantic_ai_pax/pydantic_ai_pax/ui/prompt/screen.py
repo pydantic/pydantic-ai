@@ -31,6 +31,9 @@ class Screen:
         self._owner = anyio.Lock(fast_acquire=True)
         self._overlay: object | None = None
         self.editor: FullScreen | None = None
+        self._active: anyio.CancelScope | None = None
+        self._released = anyio.Event()
+        self._released.set()
 
     @contextmanager
     def bound(self, take: FullScreen) -> Generator[None]:
@@ -41,14 +44,29 @@ class Screen:
         finally:
             self._take = bare_screen
 
+    async def release(self) -> None:
+        """Stop an active `full()` owner and wait until it detaches its key reader and exits."""
+        if self._active is not None:
+            self._active.cancel()
+            await self._released.wait()
+
     @asynccontextmanager
     async def full(self) -> AsyncGenerator[None]:
         """Own the terminal until the block exits. Give this to `PluginHost` as its `full_screen`."""
         if self._overlay is not None and _OVERLAY.get() is self._overlay:
             yield
             return
-        async with self._owner, self._take(), (self.editor or bare_screen)():
-            yield
+        async with self._owner:
+            scope = anyio.CancelScope()
+            self._active = scope
+            self._released = anyio.Event()
+            try:
+                async with self._take(), (self.editor or bare_screen)():
+                    with scope:
+                        yield
+            finally:
+                self._active = None
+                self._released.set()
 
     @asynccontextmanager
     async def overlay(self) -> AsyncGenerator[None]:

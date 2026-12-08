@@ -100,7 +100,7 @@ class TerminalAnswerer:
                 if response is not None:
                     return response
                 if self._resolve_console().file is NOWHERE:
-                    # Without a bound terminal, never open an unseen picker; let a browser racing it answer.
+                    # Line-mode and headless sessions never open a picker (`is_terminal` is False); park so a racing browser can answer.
                     await anyio.sleep_forever()
             if (response := await self._ask(request, held=held)) is not None:
                 return response
@@ -125,9 +125,10 @@ class TerminalAnswerer:
         request: AskUserRequest,
         key_source: Callable[[], QuestionKey] | None,
         asker: str | None = None,
-        console: Console,
+        console: Console | None = None,
     ) -> AskUserResponse:
         """Keep one decoder for the batch so pasted text cannot escape to the next question."""
+        target = self._resolve_console() if console is None else console
         answers: list[AskUserAnswer] = []
         for position, question in enumerate(request.questions, start=1):
             menu = QuestionMenu(question=question, position=position, total=len(request.questions), asker=asker)
@@ -135,7 +136,7 @@ class TerminalAnswerer:
                 operation = partial(self._runner, menu)
             else:
                 assert key_source is not None
-                operation = partial(menu.run, console=console, key_source=key_source)
+                operation = partial(menu.run, console=target, key_source=key_source)
             selected = await run_worker(operation, inline=True)
             if selected is None:
                 return AskUserResponse(cancelled=True)
