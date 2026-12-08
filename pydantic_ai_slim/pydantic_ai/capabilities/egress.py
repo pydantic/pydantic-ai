@@ -6,6 +6,7 @@ import ssl
 from collections.abc import Mapping, Sequence
 from dataclasses import KW_ONLY, dataclass
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, TypeAlias
+from urllib.parse import urlsplit, urlunsplit
 
 from pydantic_ai._run_context import AgentDepsT
 
@@ -83,13 +84,10 @@ class EgressProxy:
             object.__setattr__(self, 'headers', dict(self.headers))
 
     def __repr__(self) -> str:
-        from urllib.parse import urlsplit, urlunsplit
-
         parts = urlsplit(self.url)
-        if parts.password is not None:
-            userinfo, _, host_port = parts.netloc.rpartition('@')
-            user, _, _ = userinfo.partition(':')
-            redacted_url = urlunsplit(parts._replace(netloc=f'{user}:***@{host_port}'))
+        if '@' in parts.netloc:
+            _, _, host_port = parts.netloc.rpartition('@')
+            redacted_url = urlunsplit(parts._replace(netloc=f'***@{host_port}'))
         else:
             redacted_url = self.url
         redacted_headers = dict.fromkeys(self.headers, '***') if self.headers is not None else None

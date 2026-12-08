@@ -944,10 +944,8 @@ class PlaywrightBrowserSession:
         self.policy = policy if policy is not None else EgressPolicy()
         """Egress policy the route guard enforces, and the default for a toolset built on this session."""
         self._proxy_param: EgressProxyParam = proxy
-        self._tunnel_port: int | None = None
-        """Loopback port of the HTTP(S) egress proxy tunnel, once the browser has one."""
-        self._ws_tunnel_port: int | None = None
-        """Loopback port of the policy-enforcing WebSocket egress proxy tunnel, once the browser has one."""
+        self._tunnel_ports: tuple[int, int] | None = None
+        """Loopback `(http_port, ws_port)` of the HTTP(S) and WebSocket egress proxy tunnels, once started."""
         self._egress_stack: AsyncExitStack | None = None
         self._headless = headless
         self._storage_state = storage_state
@@ -1228,7 +1226,7 @@ class PlaywrightBrowserSession:
         if (
             self._cdp_url is None
             and self._cdp_url_function is None
-            and (self._tunnel_port is not None or resolve_egress_proxy(self._proxy_param) is not None)
+            and (self._tunnel_ports is not None or resolve_egress_proxy(self._proxy_param) is not None)
         ):
             return proxied_egress_policy(self.policy)
         return self.policy
@@ -1240,7 +1238,7 @@ class PlaywrightBrowserSession:
         would leave the first listening with nothing pointed at them. WebSockets get a separate policy-enforcing
         tunnel because `route_web_socket`'s `connect_to_server()` would dial from the host outside `--proxy-server`.
         """
-        if self._tunnel_port is not None:
+        if self._tunnel_ports is not None:
             return
         egress_proxy = resolve_egress_proxy(self._proxy_param)
         if egress_proxy is None:
@@ -1251,10 +1249,11 @@ class PlaywrightBrowserSession:
                 'the proxy on that browser and pass `proxy=False` to `PlaywrightBrowser`.'
             )
         self._egress_stack = AsyncExitStack()
-        self._tunnel_port = await self._egress_stack.enter_async_context(egress_proxy_tunnel(egress_proxy, self.policy))
-        self._ws_tunnel_port = await self._egress_stack.enter_async_context(
+        http_port = await self._egress_stack.enter_async_context(egress_proxy_tunnel(egress_proxy, self.policy))
+        ws_port = await self._egress_stack.enter_async_context(
             egress_proxy_tunnel(egress_proxy, self.policy, enforce_policy_on_all=True)
         )
+        self._tunnel_ports = (http_port, ws_port)
 
     async def _launch(self) -> None:
         """Start the driver and Chromium, then open the guarded page.
@@ -1434,14 +1433,14 @@ class PlaywrightBrowserSession:
         """
         if self._cdp_context == 'default':
             await self._bounded(context.add_init_script(script=_BLOCK_SERVICE_WORKER_REGISTRATION))
-        if self._request_policy.enforced() or self._tunnel_port is not None:
+        if self._request_policy.enforced() or self._tunnel_ports is not None:
             await self._bounded(context.route('**/*', self._route_guard))
             # A network route never sees a WebSocket, so unproxied sockets get `route_web_socket`. Under a proxy tunnel,
             # `websocket.connect_to_server()` would dial directly from the Playwright host driver bypassing `--proxy-server`,
-            # so WebSockets are enforced and tunneled by `self._ws_tunnel_port` instead.
-            if self._tunnel_port is None and self._request_policy.enforced():
+            # so WebSockets are enforced and tunneled by `self._tunnel_ports` instead.
+            if self._tunnel_ports is None and self._request_policy.enforced():
                 await self._bounded(context.route_web_socket('**/*', self._websocket_guard))
-        if self.policy.enforced() or self._tunnel_port is not None:
+        if self.policy.enforced() or self._tunnel_ports is not None:
             await self._bounded(context.add_init_script(script=_ENFORCED_POLICY_PAGE_SCRIPT))
 
     async def _bounded(self, awaitable: Awaitable[_T]) -> _T:
@@ -1462,10 +1461,10 @@ class PlaywrightBrowserSession:
     def _launch_args(self) -> list[str]:
         """The extra flags a launched Chromium gets: the policy's, and the proxy route when one is configured."""
         args: list[str] = (
-            list(_ENFORCED_POLICY_LAUNCH_ARGS) if self.policy.enforced() or self._tunnel_port is not None else []
+            list(_ENFORCED_POLICY_LAUNCH_ARGS) if self.policy.enforced() or self._tunnel_ports is not None else []
         )
-        if self._tunnel_port is not None:
-            args.extend(proxied_chromium_args(self._tunnel_port, self._ws_tunnel_port))
+        if self._tunnel_ports is not None:
+            args.extend(proxied_chromium_args(*self._tunnel_ports))
         return args
 
     async def _connect(self, pw: PlaywrightDriver) -> PlaywrightBrowserHandle | None:
@@ -1813,8 +1812,7 @@ class PlaywrightBrowserSession:
                     raise
             finally:
                 stack, self._egress_stack = self._egress_stack, None
-                self._tunnel_port = None
-                self._ws_tunnel_port = None
+                self._tunnel_ports = None
                 if stack is not None:
                     await stack.aclose()
 

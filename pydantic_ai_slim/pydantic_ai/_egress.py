@@ -126,7 +126,8 @@ async def prepare_egress_proxy_for_async(proxy: EgressProxy) -> EgressProxy:
 def to_httpx2_proxy(proxy: EgressProxy) -> httpx2.Proxy:
     """Build the `httpx2.Proxy` that sends a client's requests through `proxy`."""
     validate_egress_proxy(proxy)
-    scheme = _parse_proxy_url(proxy.url).scheme
+    parsed = _parse_proxy_url(proxy.url)
+    scheme = parsed.scheme
     if scheme in _SOCKS_SCHEMES and importlib.util.find_spec('socksio') is None:
         raise UserError('SOCKS5 egress proxies require `socksio`: install `httpx2[socks]`.')
     ssl_context: ssl.SSLContext | None = None
@@ -141,8 +142,13 @@ def to_httpx2_proxy(proxy: EgressProxy) -> httpx2.Proxy:
             ssl_context = ssl.create_default_context(cafile=proxy.verify)
         else:
             ssl_context = httpx2.create_ssl_context(verify=True)
+    proxy_url: httpx2.URL | str = (
+        parsed.copy_with(username=None, password=None)
+        if parsed.userinfo and any(name.lower() == 'proxy-authorization' for name in (proxy.headers or ()))
+        else proxy.url
+    )
     return httpx2.Proxy(
-        proxy.url,
+        proxy_url,
         headers=dict(proxy.headers) if proxy.headers else None,
         ssl_context=ssl_context,
     )
