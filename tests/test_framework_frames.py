@@ -1196,6 +1196,10 @@ async def test_a_users_copied_seal_is_not_escaped_without_sealed_blocks():
     ],
 )
 def test_escape_sealed_copies_catches_the_spellings_detection_catches(copy: str, escaped: str):
+    """A unit test of pure string normalization: each spelling is isolated here, where a model round trip adds nothing.
+
+    The behavior through the public API is covered by the `Agent.run` tests above.
+    """
     assert escape_sealed_copies(copy) == escaped
 
 
@@ -1212,6 +1216,7 @@ def test_escape_sealed_copies_catches_the_spellings_detection_catches(copy: str,
     ],
 )
 def test_escape_sealed_copies_leaves_text_without_a_seal_alone(text: str):
+    """A unit test of pure string normalization: text without a seal must come back as it went in, byte for byte."""
     assert escape_sealed_copies(text) == text
 
 
