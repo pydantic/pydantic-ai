@@ -8,7 +8,6 @@ other. Only the orchestrator's own agent gets these tools (`web.orchestrator`), 
 
 import asyncio
 import functools
-import math
 from collections import defaultdict
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
@@ -318,14 +317,12 @@ class WorkspaceTools:
     async def session_wait(self, ctx: RunContext[None], workspace: str, timeout: float = 300) -> str:
         """Wait up to `timeout` seconds until the turn ends or the session asks something; then its final answer.
 
-        The reply also names the other workspaces whose sessions this run started and are still running.
+        The reply also names the other workspaces this run prompted that are still busy.
         """
         view = await self.view(workspace)
         turns = ctx.in_flight.live(kind=TURN_KIND)
         turn = next((work for work in turns if work.name == workspace), None)
-        outcome: WaitOutcome = 'timeout'
-        with anyio.move_on_after(min(max(timeout, 0), MAX_WAIT)):
-            outcome = await view.wait(timeout=math.inf)
+        outcome = await view.wait(timeout=min(max(timeout, 0), MAX_WAIT))
         if outcome == 'idle' and turn is not None:
             # The session goes idle just after its page hears the turn end, or stays busy with a command.
             with anyio.move_on_after(SETTLE_GRACE):
