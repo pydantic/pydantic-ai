@@ -5,7 +5,7 @@ from __future__ import annotations
 import secrets
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, Annotated, Any, ClassVar, Literal, TypeAlias
+from typing import TYPE_CHECKING, Annotated, ClassVar, Literal, TypeAlias
 
 import anyio
 import pydantic_core
@@ -16,7 +16,7 @@ from pydantic_ai._framing import second_model_prompt
 from pydantic_ai._utils import is_str_dict
 from pydantic_ai.capabilities import AbstractCapability, durable_operation
 from pydantic_ai.exceptions import UserError
-from pydantic_ai.in_flight import InFlightWork
+from pydantic_ai.in_flight import InFlightRegistry, InFlightWork
 from pydantic_ai.messages import (
     DataCapabilityPart,
     InstructionCapabilityPart,
@@ -319,7 +319,7 @@ class TrajectoryJudge(AbstractCapability[AgentDepsT]):
                     lambda: self._evaluate(ctx, prompt, limits),
                     kind=_IN_FLIGHT_KIND,
                     name=name,
-                    id=_work_id(ctx, f'{name}@{ctx.run_step}'),
+                    id=_work_id(ctx.in_flight, f'{name}@{ctx.run_step}'),
                     on_end='cancel',
                 )
                 # Let the evaluation enter `_evaluate`, so its `finally` releases the claim however it ends.
@@ -402,9 +402,9 @@ class TrajectoryJudge(AbstractCapability[AgentDepsT]):
         return None
 
 
-def _work_id(ctx: RunContext[Any], base: str) -> str:
+def _work_id(in_flight: InFlightRegistry, base: str) -> str:
     """`base`, suffixed if live work of any kind already has it, as same-named judges can launch on one step."""
-    live = {work.id for work in ctx.in_flight.live()}
+    live = {work.id for work in in_flight.live()}
     work_id, repeats = base, 0
     while work_id in live:
         repeats += 1
