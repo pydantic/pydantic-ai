@@ -680,7 +680,7 @@ agent = Agent('anthropic:claude-sonnet-4-6', capabilities=[CodeMode(monty_sandbo
 ```
 
 The pool's `request_timeout` (default 10 seconds) adds a per-turn transport deadline, on top of
-`max_duration_seconds` outside durable workflow code. In durable workflow code, Code Mode disables the execution
+`max_duration_seconds` outside durable workflow code. In durable workflow code the engine replays, Code Mode disables the execution
 timer for deterministic replay, and the transport deadline still applies. When turns run as
 activities (see [Remote turns as activities](#remote-turns-as-activities)), the timer applies again
 and the factory is called once per turn, so return a new pool from each call.

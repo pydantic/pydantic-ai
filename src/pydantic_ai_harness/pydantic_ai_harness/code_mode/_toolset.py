@@ -233,6 +233,14 @@ def in_durable_execution(ctx: RunContext[object]) -> bool:
     return bool(_active_durability(ctx))
 
 
+def _in_replayed_durable_code(ctx: RunContext[object]) -> bool:
+    """Whether this code runs in a durable container the engine replays, where an elapsed-time limit could diverge.
+
+    Engines that run container code once, such as Prefect and Render Workflows, keep the limit.
+    """
+    return any(capability.engine_spec.replays_orchestrator_code for capability in _active_durability(ctx))
+
+
 def _durable_run_ending_error_types(ctx: RunContext[object]) -> tuple[type[BaseException], ...]:
     """The errors from a sandbox call that fail a durable run instead of reaching the sandbox.
 
@@ -1736,7 +1744,7 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
         # woken from Monty's thread, so Monty is called through a portal (see `call_monty`).
         replays = in_temporal_workflow() or in_durable_task_orchestration()
         configured = _resolve_resource_limits(self.resource_limits)
-        limits = replay_safe_limits(configured, replayed=replays or in_durable_execution(ctx))
+        limits = replay_safe_limits(configured, replayed=replays or _in_replayed_durable_code(ctx))
         reraise = _durable_run_ending_error_types(ctx)
         if repl is not None and await repl.restore(run_state, limits=limits, use_portal=replays):
             # The type checker would reject the names the restored state defines.
