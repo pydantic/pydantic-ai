@@ -319,7 +319,7 @@ def _copy_args(value: Any, *, memo: dict[int, Any] | None = None) -> Any:
         if id(item) in memo:
             return memo[id(item)]
         if cls is tuple:
-            # A tuple that contains itself through a list or dict is memoized while its items are copied.
+            # A tuple that contains itself through a list or dict is copied again while its items are: keep that copy.
             return memo.setdefault(id(item), tuple(_copy_args(v, memo=memo) for v in item))
         memo[id(item)] = shallow = item.copy()
         pending.append(shallow)

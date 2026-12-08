@@ -233,6 +233,8 @@ Validation hooks fire when the model's JSON arguments are parsed and validated. 
 
 To skip validation, raise [`SkipToolValidation(args)`][pydantic_ai.exceptions.SkipToolValidation] from `before_tool_validate` or `tool_validate` (wrap).
 
+Each stage gets its own copy of the dicts, lists and tuples in the tool call's arguments, so an edit made in place reaches only that stage and the stages after it.
+
 A tool call can only be [deferred](deferred-tools.md) once its arguments have been validated, so a call with invalid arguments is retried instead of reaching whoever resolves the deferral. So [`ApprovalRequired`][pydantic_ai.exceptions.ApprovalRequired] and [`CallDeferred`][pydantic_ai.exceptions.CallDeferred] can be raised from `after_tool_validate` (and from `tool_validate` after its `handler()` has returned), but raising them from `before_tool_validate`, from `tool_validate` before it calls `handler()`, or from `tool_validate_error` is a [`UserError`][pydantic_ai.exceptions.UserError]. A deferral from a tool's [`args_validator`](tools-advanced.md#args-validator) is held until `after_tool_validate` has checked the validated arguments; a deferral raised by `tool_validate` after its handler returns happens after that gate has already run.
 
 An [external tool](deferred-tools.md#external-tool-execution) is executed outside the run, which therefore can't approve its calls, so raising `ApprovalRequired` while validating one is a [`UserError`][pydantic_ai.exceptions.UserError]. Raise `CallDeferred` instead, with any `metadata` the code that executes the call needs to approve it.
@@ -249,6 +251,8 @@ Whoever resolves the deferral can see the arguments as these hooks rewrote them 
 | `tool_execute_error` | `tool_execute_error=` | `on_tool_execute_error` |
 
 Execution hooks fire when the tool function runs. `args` is always the validated `dict[str, Any]`.
+
+Execution gets its own copy of the dicts, lists and tuples in the validated arguments, so an edit made in place there reaches only the execution hooks and tool function that run after it.
 
 To skip execution, raise [`SkipToolExecution(result)`][pydantic_ai.exceptions.SkipToolExecution] from `before_tool_execute` or `tool_execute` (wrap).
 
