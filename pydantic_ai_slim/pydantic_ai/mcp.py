@@ -29,7 +29,7 @@ from typing import (
 
 import anyio
 import pydantic_core
-from pydantic import AnyUrl, Field, TypeAdapter
+from pydantic import AnyUrl, Field, TypeAdapter, ValidationError
 from typing_extensions import TypedDict
 
 from pydantic_ai.tools import AgentDepsT, RunContext, ToolAnnotations, ToolDefinition
@@ -87,7 +87,15 @@ else:
 
 # after mcp imports so any import error maps to this file, not _mcp.py
 from . import _mcp, _utils, exceptions, messages, models
-from ._mcp_apps import MCP_APP_METADATA_KEY, MCPAppToolResult
+from ._mcp_apps import (
+    MCP_APP_METADATA_KEY,
+    MCP_RESULT_METADATA_KEY,
+    MCPAppToolResult,
+    MCPContentBlockType,
+    MCPContentMetaWire,
+    MCPResultMetadataWire,
+    MCPUserBlockWire,
+)
 from ._mcp_compat import MCP_SDK_V2 as _MCP_SDK_V2, mcp_field, mcp_optional_field, mcp_validated_field
 from ._removed_names import removed_names_getattr
 from ._unsupported_settings import suppress_warnings as suppress_unsupported_setting_warnings
@@ -109,6 +117,8 @@ class _MCPSDKServer(Protocol):
 _JSON_SCHEMA_ADAPTER = TypeAdapter(dict[str, Any])
 _STOP_SEQUENCES_ADAPTER = TypeAdapter(list[str])
 _EXTENSIONS_ADAPTER = TypeAdapter(dict[str, dict[str, Any]])
+_MCP_RESULT_METADATA_WIRE_ADAPTER: TypeAdapter[MCPResultMetadataWire] = TypeAdapter(MCPResultMetadataWire)
+_MCP_CONTENT_BLOCK_ADAPTER: TypeAdapter[mcp_types.ContentBlock] = TypeAdapter(mcp_types.ContentBlock)
 
 
 class _ToolTask(Protocol):
@@ -151,6 +161,12 @@ __all__ = (
     'ContentBlock',
     'PromptRole',
     'MCPAppToolResult',
+    'MCP_RESULT_METADATA_KEY',
+    'MCPResultMetadataWire',
+    'MCPContentMeta',
+    'MCPUserContent',
+    'MCPToolResultMetadata',
+    'get_mcp_tool_result_metadata',
 )
 
 
@@ -701,6 +717,116 @@ ToolResult = (
     | None
 )
 """The result type of an MCP tool call."""
+
+
+@dataclass(frozen=True, kw_only=True, repr=False)
+class MCPContentMeta:
+    """Per-block `_meta` from an assistant-visible MCP tool-result content block."""
+
+    index: int
+    """Zero-based index of this block in `CallToolResult.content`."""
+
+    assistant_index: int
+    """Zero-based index of this block among the assistant-visible blocks."""
+
+    type: MCPContentBlockType
+    """The MCP content block type."""
+
+    meta: dict[str, Any] | None = None
+    """`_meta` attached to the content block itself."""
+
+    resource_meta: dict[str, Any] | None = None
+    """`_meta` attached to the nested resource of an `EmbeddedResource` (`type == 'resource'`)."""
+
+    uri: str | None = None
+    """The resource URI when `type` is `'resource'` or `'resource_link'`."""
+
+    @property
+    def merged_meta(self) -> dict[str, Any] | None:
+        """Shallow merge of `meta` and `resource_meta` (`resource_meta` wins on shared keys)."""
+        if self.meta and self.resource_meta:
+            return {**self.meta, **self.resource_meta}
+        return self.resource_meta or self.meta
+
+    __repr__ = _utils.dataclasses_no_defaults_repr
+
+
+@dataclass(frozen=True, kw_only=True, repr=False)
+class MCPUserContent:
+    """An `annotations.audience == ['user']` content block from an MCP tool result."""
+
+    index: int
+    """Zero-based index of this block in `CallToolResult.content`."""
+
+    content: str | messages.BinaryContent | ResourceLink | EmbeddedResource
+    """Mapped Pydantic AI content: `str`, `BinaryImage`/`BinaryContent`, `ResourceLink`, or `EmbeddedResource`."""
+
+    annotations: ResourceAnnotations | None = None
+    """MCP annotations on the block (`audience`, `priority`, `last_modified`)."""
+
+    meta: dict[str, Any] | None = None
+    """`_meta` on the block (for `EmbeddedResource`, inner resource `_meta` is on `content.resource_metadata`)."""
+
+    __repr__ = _utils.dataclasses_no_defaults_repr
+
+
+@dataclass(frozen=True, kw_only=True, repr=False)
+class MCPToolResultMetadata:
+    """Typed MCP metadata and user-only content extracted from a tool return."""
+
+    meta: dict[str, Any] | None = None
+    """Cleaned top-level `CallToolResult._meta` (excluding MCP-reserved prefixes and `'fastmcp'`)."""
+
+    content_meta: tuple[MCPContentMeta, ...] = ()
+    """Per-block `_meta` for assistant-visible content blocks that carried `_meta`."""
+
+    user_content: tuple[MCPUserContent, ...] = ()
+    """Content blocks restricted to `annotations.audience == ['user']`, excluded from model prompts."""
+
+    @classmethod
+    def from_metadata(cls, metadata: Any) -> MCPToolResultMetadata | None:
+        """Parse `ToolReturn.metadata` or `ToolReturnPart.metadata` into a typed `MCPToolResultMetadata`, or `None`."""
+        if not _utils.is_str_dict(metadata) or (raw := metadata.get(MCP_RESULT_METADATA_KEY)) is None:
+            return None
+        try:
+            wire = _MCP_RESULT_METADATA_WIRE_ADAPTER.validate_python(raw)
+            if not wire:
+                return None
+            content_meta = tuple(
+                MCPContentMeta(
+                    index=entry['index'],
+                    assistant_index=entry['assistant_index'],
+                    type=entry['type'],
+                    meta=entry.get('meta'),
+                    resource_meta=entry.get('resource_meta'),
+                    uri=entry.get('uri'),
+                )
+                for entry in wire.get('content_meta', ())
+            )
+            user_content = tuple(
+                _map_mcp_user_block(entry['index'], _MCP_CONTENT_BLOCK_ADAPTER.validate_python(entry['block']))
+                for entry in wire.get('user_content', ())
+            )
+        except (ValidationError, ValueError):
+            return None
+        return cls(meta=wire.get('meta'), content_meta=content_meta, user_content=user_content)
+
+    __repr__ = _utils.dataclasses_no_defaults_repr
+
+
+def get_mcp_tool_result_metadata(
+    result: ToolResult | messages.BaseToolReturnPart[Any, Any],
+) -> MCPToolResultMetadata | None:
+    """Return typed MCP metadata and user-only content from a `ToolResult` or `ToolReturnPart`, or `None`.
+
+    Safe to pass the raw return value of [`MCPToolset.direct_call_tool`][pydantic_ai.mcp.MCPToolset.direct_call_tool]
+    or [`CallToolFunc`][pydantic_ai.mcp.CallToolFunc] directly: a bare `dict` tool return value (not wrapped in
+    [`ToolReturn`][pydantic_ai.messages.ToolReturn]) is model-facing tool output, not metadata, so this returns
+    `None` for it rather than inspecting its keys.
+    """
+    if isinstance(result, (messages.ToolReturn, messages.BaseToolReturnPart)):
+        return MCPToolResultMetadata.from_metadata(result.metadata)
+    return None
 
 
 class CallToolFunc(Protocol):
@@ -1677,12 +1803,13 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
 
         When the result carries application-level `_meta` (at the result or content-block level) or
         content blocks restricted to `annotations.audience == ['user']`, this returns a
-        [`ToolReturn`][pydantic_ai.messages.ToolReturn] with those values under namespaced keys in
-        `metadata` (`'mcp_meta'`, `'mcp_content_meta'`, `'mcp_user_content'`, `'mcp_user_content_meta'`)
-        so they stay accessible to application code without reaching the model. Otherwise it returns the
-        mapped return value directly. Because `ToolReturnPart.metadata` is untyped (`Any`),
-        [`BinaryContent`][pydantic_ai.messages.BinaryContent] items inside `'mcp_user_content'` come back
-        as plain JSON dicts after `ModelMessagesTypeAdapter` or durable-execution deserialization.
+        [`ToolReturn`][pydantic_ai.messages.ToolReturn] with a JSON-native [`MCPResultMetadataWire`][pydantic_ai.mcp.MCPResultMetadataWire]
+        record under `metadata['mcp_result']` (`MCP_RESULT_METADATA_KEY`) so they stay accessible to
+        application code without reaching the model. Use
+        [`get_mcp_tool_result_metadata`][pydantic_ai.mcp.get_mcp_tool_result_metadata] to read the typed
+        [`MCPToolResultMetadata`][pydantic_ai.mcp.MCPToolResultMetadata] view (both in-process and after
+        `ModelMessagesTypeAdapter` or durable-execution JSON round-trips). Otherwise this returns the
+        mapped return value directly.
 
         Args:
             name: The name of the tool to call.
@@ -2133,7 +2260,8 @@ def _tool_error_result_message(name: str, result: CallToolResult) -> str:
     """The message a tool result the server flagged as an error is raised with."""
     if result.structured_content is None and not result.content:
         return f'Tool {name!r} returned an error'
-    assistant_parts, _ = _partition_mcp_content(result.content)
+    indexed_assistant, _ = _partition_mcp_content(result.content)
+    assistant_parts = [part for _, part in indexed_assistant]
     mapped_error = _select_mcp_return_value(result, assistant_parts, prefer_structured=True)
     message = messages.ToolReturnPart(tool_name=name, content=mapped_error).model_response_str(wrap_if_error=False)
     if not message:
@@ -2372,35 +2500,64 @@ def _is_ignored_result_meta_key(key: str) -> bool:
     return len(labels) >= 2 and labels[1] in {'modelcontextprotocol', 'mcp'}
 
 
-def _part_meta(part: mcp_types.ContentBlock) -> dict[str, Any] | None:
-    """Extract `_meta` from an MCP content block, merging outer and inner `_meta` for embedded resources."""
+def _build_mcp_content_meta_wire(
+    index: int, assistant_index: int, part: mcp_types.ContentBlock
+) -> MCPContentMetaWire | None:
+    """Build a JSON-native per-block `_meta` wire entry for an assistant-visible MCP block, if any `_meta` exists."""
+    meta = part.meta or None
+    resource_meta = part.resource.meta or None if isinstance(part, mcp_types.EmbeddedResource) else None
+    if meta is None and resource_meta is None:
+        return None
+    entry: MCPContentMetaWire = {'index': index, 'assistant_index': assistant_index, 'type': part.type}
+    if meta is not None:
+        entry['meta'] = meta
+    if resource_meta is not None:
+        entry['resource_meta'] = resource_meta
     if isinstance(part, mcp_types.EmbeddedResource):
-        merged: dict[str, Any] = {}
-        if part.meta:
-            merged.update(part.meta)
-        if part.resource.meta:
-            merged.update(part.resource.meta)
-        return merged or None
-    return part.meta or None
+        entry['uri'] = str(part.resource.uri)
+    elif isinstance(part, mcp_types.ResourceLink):
+        entry['uri'] = str(part.uri)
+    return entry
+
+
+def _map_mcp_user_block(index: int, part: mcp_types.ContentBlock) -> MCPUserContent:
+    """Map a validated user-only MCP `ContentBlock` into a typed `MCPUserContent`."""
+    annotations = ResourceAnnotations.from_mcp_sdk(part.annotations) if part.annotations else None
+    content: str | messages.BinaryContent | ResourceLink | EmbeddedResource
+    if isinstance(part, mcp_types.TextContent):
+        content = part.text
+    elif isinstance(part, mcp_types.ImageContent):
+        content = messages.BinaryContent.narrow_type(
+            messages.BinaryContent(data=base64.b64decode(part.data), media_type=mcp_field(part, 'mime_type', str))
+        )
+    elif isinstance(part, mcp_types.AudioContent):
+        content = messages.BinaryContent(data=base64.b64decode(part.data), media_type=mcp_field(part, 'mime_type', str))
+    elif isinstance(part, mcp_types.EmbeddedResource):
+        content = EmbeddedResource.from_mcp_sdk(part, _resource_content_to_pai(part.resource))
+    elif isinstance(part, mcp_types.ResourceLink):
+        content = ResourceLink.from_mcp_sdk(part)
+    else:
+        assert_never(part)
+    return MCPUserContent(index=index, content=content, annotations=annotations, meta=part.meta or None)
 
 
 def _partition_mcp_content(
     content: Sequence[mcp_types.ContentBlock],
-) -> tuple[list[mcp_types.ContentBlock], list[mcp_types.ContentBlock]]:
-    """Split MCP content blocks by `annotations.audience` into `(assistant_parts, user_parts)`.
+) -> tuple[list[tuple[int, mcp_types.ContentBlock]], list[tuple[int, mcp_types.ContentBlock]]]:
+    """Split MCP content blocks by `annotations.audience` into indexed `(assistant_parts, user_parts)`.
 
     Blocks with no audience annotation or whose audience includes `'assistant'` go to `assistant_parts`.
     Blocks whose audience excludes `'assistant'` and includes `'user'` go to `user_parts`.
     Blocks with an empty audience list (`[]`) are omitted from both.
     """
-    assistant_parts: list[mcp_types.ContentBlock] = []
-    user_parts: list[mcp_types.ContentBlock] = []
-    for part in content:
+    assistant_parts: list[tuple[int, mcp_types.ContentBlock]] = []
+    user_parts: list[tuple[int, mcp_types.ContentBlock]] = []
+    for index, part in enumerate(content):
         audience = part.annotations.audience if part.annotations is not None else None
         if audience is None or 'assistant' in audience:
-            assistant_parts.append(part)
+            assistant_parts.append((index, part))
         elif 'user' in audience:
-            user_parts.append(part)
+            user_parts.append((index, part))
     return assistant_parts, user_parts
 
 
@@ -2433,26 +2590,31 @@ def _select_mcp_return_value(
 
 def _map_mcp_call_tool_result(result: CallToolResult) -> ToolResult:
     """Map an MCP `CallToolResult` to a Pydantic AI tool return, preserving `_meta` and `audience`."""
-    assistant_parts, user_parts = _partition_mcp_content(result.content)
+    indexed_assistant, indexed_user = _partition_mcp_content(result.content)
+    assistant_parts = [part for _, part in indexed_assistant]
     return_value = _select_mcp_return_value(result, assistant_parts)
 
-    metadata: dict[str, Any] = {}
+    wire: MCPResultMetadataWire = {}
     if result.meta and (cleaned := {k: v for k, v in result.meta.items() if not _is_ignored_result_meta_key(k)}):
-        metadata['mcp_meta'] = cleaned
+        wire['meta'] = cleaned
 
-    content_meta = [_part_meta(part) for part in assistant_parts]
-    if any(meta is not None for meta in content_meta):
-        metadata['mcp_content_meta'] = content_meta
+    content_meta = [
+        entry
+        for assistant_index, (index, part) in enumerate(indexed_assistant)
+        if (entry := _build_mcp_content_meta_wire(index, assistant_index, part)) is not None
+    ]
+    if content_meta:
+        wire['content_meta'] = content_meta
 
-    if user_parts:
-        metadata['mcp_user_content'] = [_map_mcp_tool_result(part, parse_json=False) for part in user_parts]
-        user_content_meta = [_part_meta(part) for part in user_parts]
-        if any(meta is not None for meta in user_content_meta):
-            metadata['mcp_user_content_meta'] = user_content_meta
+    if indexed_user:
+        wire['user_content'] = [
+            MCPUserBlockWire(index=index, block=part.model_dump(mode='json', by_alias=True, exclude_none=True))
+            for index, part in indexed_user
+        ]
 
-    if not metadata:
+    if not wire:
         return return_value
-    return messages.ToolReturn(return_value=return_value, metadata=metadata)
+    return messages.ToolReturn(return_value=return_value, metadata={MCP_RESULT_METADATA_KEY: wire})
 
 
 def _map_tool_annotations(mcp_annotations: mcp_types.ToolAnnotations | None) -> ToolAnnotations | None:
@@ -2485,15 +2647,14 @@ def _map_mcp_tool_results(
 
 
 def _map_mcp_tool_result(
-    part: mcp_types.ContentBlock, *, parse_json: bool = True
+    part: mcp_types.ContentBlock,
 ) -> str | messages.BinaryContent | dict[str, Any] | list[Any]:
     # Tool results don't preserve MCP annotations/`_meta` onto `BinaryContent.vendor_metadata`;
     # only `_map_mcp_prompt_part` does that via `_map_mcp_binary_content`. Per-block `_meta` on
-    # tool results is surfaced via `ToolReturn.metadata['mcp_content_meta']` /
-    # `ToolReturn.metadata['mcp_user_content_meta']` instead.
+    # tool results is surfaced via `ToolReturn.metadata['mcp_result']` (`get_mcp_tool_result_metadata`) instead.
     if isinstance(part, mcp_types.TextContent):
         text = part.text
-        if parse_json and text.startswith(('[', '{')):
+        if text.startswith(('[', '{')):
             try:
                 return pydantic_core.from_json(text)
             except ValueError:

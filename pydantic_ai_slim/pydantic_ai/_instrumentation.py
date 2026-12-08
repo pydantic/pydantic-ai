@@ -24,7 +24,6 @@ from pydantic_graph._utils import get_traceparent
 from ._durable_replay import ReplaySnapshot, snapshot as replay_snapshot_now, start_as_current_span
 from ._genai_prices import best_effort_price
 from ._unsupported_settings import suppress_warnings as suppress_unsupported_setting_warnings
-from ._utils import is_list, is_str_dict
 from .exceptions import ModelHTTPError
 
 if TYPE_CHECKING:
@@ -388,8 +387,8 @@ def _walk_binary_content(
 ) -> object:
     """Walk `value` replacing its media: with `media_part`'s message part, or, without one, `BinaryContent` redacted.
 
-    `redact` also drops base64 data that MCP metadata (`mcp_app` wire blocks and JSON-round-tripped
-    `mcp_user_content` binary dicts) keeps in serialized form.
+    `redact` also drops the base64 data MCP records in a `ToolReturn`'s or tool return part's metadata keep in
+    wire form.
     """
     try:
         return _replace_binary_content(value, set(), media_part, redact)
@@ -404,25 +403,11 @@ def _walk_binary_content(
         return f'Unable to redact binary content: {type(e).__name__}'
 
 
-def _redact_mcp_metadata_binary(metadata: object) -> object:
-    from pydantic_ai._mcp_apps import redact_mcp_app_binary
-
-    metadata = redact_mcp_app_binary(metadata)
-    if not (is_str_dict(metadata) and is_list(user_content := metadata.get('mcp_user_content'))):
-        return metadata
-    items: list[object] = [
-        {key: val for key, val in item.items() if key != 'data'}
-        if is_str_dict(item) and item.get('kind') == 'binary'
-        else item
-        for item in user_content
-    ]
-    return {**metadata, 'mcp_user_content': items}
-
-
 def _replace_binary_content(
     value: Any, active: set[int], media_part: Callable[[MultiModalContent], object] | None, redact: bool
 ) -> object:
     from pydantic_ai._deferred import DeferredToolRequests
+    from pydantic_ai._mcp_apps import redact_mcp_metadata_binary
     from pydantic_ai.messages import BaseToolReturnPart, BinaryContent, ToolReturn, is_multi_modal_content
 
     if media_part is not None and is_multi_modal_content(value):
@@ -455,7 +440,7 @@ def _replace_binary_content(
                 return {
                     'return_value': walk(value.return_value),
                     'content': walk(value.content),
-                    'metadata': walk(_redact_mcp_metadata_binary(value.metadata) if redact else value.metadata),
+                    'metadata': walk(redact_mcp_metadata_binary(value.metadata) if redact else value.metadata),
                     # Tool names, so never binary.
                     'tools': value.tools,
                     'kind': value.kind,
@@ -472,7 +457,7 @@ def _replace_binary_content(
                 return replace(
                     part,
                     content=redact_walk(part.content),
-                    metadata=redact_walk(_redact_mcp_metadata_binary(part.metadata)),
+                    metadata=redact_walk(redact_mcp_metadata_binary(part.metadata)),
                 )
             case DeferredToolRequests():
                 # Carries the metadata a deferring tool attached, so the run's own output has to drop

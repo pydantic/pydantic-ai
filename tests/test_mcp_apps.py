@@ -209,7 +209,7 @@ async def test_app_tool_returns_carry_app_data(weather: MCPToolset[Any]):
         'get_forecast': (
             {'city': 'a', 'temp_c': 14},
             {
-                'mcp_meta': {'selectedDay': 'tuesday'},
+                'mcp_result': {'meta': {'selectedDay': 'tuesday'}},
                 'mcp_app': {
                     'resource_uri': 'ui://weather/forecast',
                     'tool_input': {'city': 'a'},
@@ -289,7 +289,7 @@ def hooked_weather(request: pytest.FixtureRequest) -> MCPToolset[Any]:
             ToolReturn(
                 return_value={'city': 'a', 'temp_c': 14},
                 metadata={
-                    'mcp_meta': {'selectedDay': 'tuesday'},
+                    'mcp_result': {'meta': {'selectedDay': 'tuesday'}},
                     'mcp_app': {
                         'resource_uri': 'ui://weather/forecast',
                         'tool_input': {'city': 'a'},
@@ -305,7 +305,7 @@ def hooked_weather(request: pytest.FixtureRequest) -> MCPToolset[Any]:
             ToolReturn(
                 return_value={'city': 'a', 'temp_c': 14},
                 metadata={
-                    'mcp_meta': {'selectedDay': 'tuesday'},
+                    'mcp_result': {'meta': {'selectedDay': 'tuesday'}},
                     'mcp_app': {
                         'resource_uri': 'ui://weather/forecast',
                         'tool_input': {'city': 'a'},
@@ -321,7 +321,7 @@ def hooked_weather(request: pytest.FixtureRequest) -> MCPToolset[Any]:
             ToolReturn(
                 return_value={'city': 'a', 'temp_c': 14},
                 metadata={
-                    'mcp_meta': {'selectedDay': 'tuesday'},
+                    'mcp_result': {'meta': {'selectedDay': 'tuesday'}},
                     'mcp_app': {
                         'resource_uri': 'ui://weather/forecast',
                         'tool_input': {'city': 'a'},
@@ -335,7 +335,7 @@ def hooked_weather(request: pytest.FixtureRequest) -> MCPToolset[Any]:
         pytest.param('rewrite', {'temp_c': 14}, id='rewritten-result'),
         pytest.param(
             'rewrite-in-place',
-            ToolReturn(return_value={'temp_c': 14}, metadata={'mcp_meta': {'selectedDay': 'tuesday'}}),
+            ToolReturn(return_value={'temp_c': 14}, metadata={'mcp_result': {'meta': {'selectedDay': 'tuesday'}}}),
             id='result-rewritten-in-place',
         ),
         pytest.param('other-tool', 'a: 09:00', id='other-tool'),
@@ -344,7 +344,7 @@ def hooked_weather(request: pytest.FixtureRequest) -> MCPToolset[Any]:
             ToolReturn(
                 return_value={'city': 'b', 'temp_c': 14},
                 metadata={
-                    'mcp_meta': {'selectedDay': 'tuesday'},
+                    'mcp_result': {'meta': {'selectedDay': 'tuesday'}},
                     'mcp_app': {
                         'resource_uri': 'ui://weather/forecast',
                         'tool_input': {'city': 'a'},
@@ -360,7 +360,7 @@ def hooked_weather(request: pytest.FixtureRequest) -> MCPToolset[Any]:
             ToolReturn(
                 return_value={'city': 'b', 'temp_c': 14},
                 metadata={
-                    'mcp_meta': {'selectedDay': 'tuesday'},
+                    'mcp_result': {'meta': {'selectedDay': 'tuesday'}},
                     'mcp_app': {
                         'resource_uri': 'ui://weather/forecast',
                         'tool_input': {'city': 'a'},
