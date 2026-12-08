@@ -1,5 +1,6 @@
 """Conversation state and run-scoped capability plugins."""
 
+import configparser
 import logging
 import os
 import sqlite3
@@ -64,6 +65,7 @@ from pydantic_ai_harness.step_persistence.conversations import (
     ensure_inactive,
 )
 from pydantic_ai_harness.sub_agents import DelegationReports, DelegationTasks
+from pydantic_ai_pax.config import DEFAULT_UNTRUSTED_PATHS
 from pydantic_ai_pax.models.context_window import ContextWindowModel
 from pydantic_ai_pax.plugins import ConversationChanged, ConversationDeleted, ConversationDeletedReason
 from pydantic_ai_pax.runtime.auxiliary_usage import (
@@ -553,6 +555,44 @@ def global_files_authority(paths: Sequence[str], *, working_dir: str | Path) -> 
     return authority or None
 
 
+def _submodule_paths(working_dir: Path) -> list[str]:
+    """The paths `working_dir/.gitmodules` gives to git submodules, relative to `working_dir`; none when unreadable."""
+    parser = configparser.RawConfigParser(strict=False)
+    try:
+        parser.read_string((working_dir / '.gitmodules').read_text(encoding='utf-8', errors='replace'))
+    except (OSError, configparser.Error):
+        return []
+    return [
+        path
+        for section in parser.sections()
+        if section.startswith('submodule ') and (path := parser.get(section, 'path', fallback='').strip().strip('"'))
+    ]
+
+
+def untrusted_paths_authority(
+    extra: Sequence[str], *, working_dir: str | Path, authority: Authority = 'operator'
+) -> dict[str, Authority] | None:
+    """`'none'` `path_authority` entries for code in `working_dir` that its owner did not write.
+
+    That is `DEFAULT_UNTRUSTED_PATHS`, the git submodules `.gitmodules` lists, and `extra`, the `workspace.untrusted_paths`
+    setting. A folder whose `authority` is `'none'` already has every path there, so it adds nothing. A relative
+    entry that links outside `working_dir` is skipped, so naming it does not bring the target into the workspace.
+    """
+    if authority == 'none':
+        return None
+    resolved_working_dir = Path(working_dir).resolve()
+    entries: dict[str, Authority] = {}
+    for raw in (*DEFAULT_UNTRUSTED_PATHS, *_submodule_paths(resolved_working_dir), *extra):
+        expanded = Path(raw).expanduser()
+        # Before Python 3.13, resolving a symlink loop raises; skip any path that cannot be resolved.
+        with suppress(OSError, RuntimeError):
+            if expanded.is_absolute() or (resolved_working_dir / expanded).resolve().is_relative_to(
+                resolved_working_dir
+            ):
+                entries[str(expanded)] = 'none'
+    return entries or None
+
+
 def local_workspace(
     configured: Sequence[AgentCapability[DepsT]],
     directory: str | Path,
@@ -811,6 +851,8 @@ class Session(Generic[DepsT, OutputT]):
 
         `None` gives the folder's files `'operator'` authority, for a host that decides that itself.
         """
+        self.untrusted_paths: Callable[[], Sequence[str]] = lambda: ()
+        """The `workspace.untrusted_paths` setting: paths, beside the defaults and git submodules, lowered to `'none'`."""
         self.global_instruction_files: Callable[[], Sequence[str]] = lambda: ()
         """Active user-global instruction files granted `'operator'` `path_authority` on Pax's `LocalWorkspace`."""
         self.resolve_trust: Callable[[Path], Awaitable[WorkspaceTrust]] | None = None
@@ -1381,7 +1423,7 @@ class Session(Generic[DepsT, OutputT]):
         try:
             with session_context(self.summary.id), self._folder_authority():
                 _, capabilities = self._bind(await self._models())
-                self._add_local_workspace(capabilities)
+                await self._add_local_workspace(capabilities)
                 await self.agent.run(
                     "Run the user's Monty cell.",
                     output_type=str,
@@ -1411,7 +1453,7 @@ class Session(Generic[DepsT, OutputT]):
         with session_context(self.summary.id), self._folder_authority(), self.delegations.bind():
             run_model, capabilities = self._bind(await self._models())
             capabilities.append(script)
-            self._add_local_workspace(capabilities)
+            await self._add_local_workspace(capabilities)
             await self.agent.run(
                 "Resume the user's task.",
                 output_type=str,
@@ -1436,7 +1478,7 @@ class Session(Generic[DepsT, OutputT]):
         finally:
             _FOLDER_AUTHORITY.reset(token)
 
-    def _add_local_workspace(self, capabilities: list[AgentCapability[DepsT]]) -> bool:
+    async def _add_local_workspace(self, capabilities: list[AgentCapability[DepsT]]) -> bool:
         """Add Pax's `LocalWorkspace` to a run's `capabilities` unless a configured one supplies it; whether it did.
 
         It reads `trust` once, for that workspace and for the run's `folder_authority`, inside `_folder_authority`.
@@ -1444,7 +1486,19 @@ class Session(Generic[DepsT, OutputT]):
         configured = [*(agent_capabilities(self.agent) or ()), *self.plugins]
         authority: Authority = 'operator' if self.trust is None else self.trust.authority
         _FOLDER_AUTHORITY.set((self.workspace, authority))
-        path_authority = global_files_authority(self.global_instruction_files(), working_dir=self.workspace)
+        # Reads `.gitmodules` and resolves paths, so off the event loop.
+        untrusted = await to_thread.run_sync(
+            partial(
+                untrusted_paths_authority,
+                self.untrusted_paths(),
+                working_dir=self.workspace,
+                authority=authority,
+            )
+        )
+        path_authority = {
+            **(global_files_authority(self.global_instruction_files(), working_dir=self.workspace) or {}),
+            **(untrusted or {}),
+        } or None
         if (
             local := local_workspace(
                 configured, self.workspace, self._messages, authority=authority, path_authority=path_authority
@@ -1468,7 +1522,7 @@ class Session(Generic[DepsT, OutputT]):
             content = [*notes, *([content] if isinstance(content, str) else content)]
         return content
 
-    def _bind_prompt(
+    async def _bind_prompt(
         self, text: str | None, previous: Sequence[ModelMessage], models: Sequence[str]
     ) -> tuple[str | None, list[AgentCapability[DepsT]], Literal['new'] | None]:
         """`_bind` for a prompt, plus its task reports and Pax's `LocalWorkspace`, and the run's `workspace`.
@@ -1485,7 +1539,7 @@ class Session(Generic[DepsT, OutputT]):
                 )
             )
         workspace: Literal['new'] | None = None
-        if self._add_local_workspace(capabilities) and _stale_local_workspace(previous, self.workspace):
+        if await self._add_local_workspace(capabilities) and _stale_local_workspace(previous, self.workspace):
             # A conversation resumed from another directory: work in this session's.
             workspace = 'new'
         return run_model, capabilities, workspace
@@ -1522,7 +1576,7 @@ class Session(Generic[DepsT, OutputT]):
                         # failed or cancelled observer still finalizes the `running` head saved above.
                         await self._publish()
                         models = await self._models()
-                        run_model, capabilities, workspace = self._bind_prompt(text, previous, models)
+                        run_model, capabilities, workspace = await self._bind_prompt(text, previous, models)
                         result = await self.agent.run(
                             content,
                             deps=self.deps,

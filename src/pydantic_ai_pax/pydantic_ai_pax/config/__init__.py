@@ -63,6 +63,15 @@ DEFAULT_GLOBAL_INSTRUCTION_FILES: tuple[str, ...] = (
     '~/.codex/AGENTS.md',
 )
 """User-global instruction files loaded before repository instructions by default."""
+DEFAULT_UNTRUSTED_PATHS: tuple[str, ...] = (
+    'node_modules',
+    'vendor',
+    'third_party',
+    '.venv',
+    'venv',
+    'site-packages',
+)
+"""Workspace paths, besides git submodules, whose files have `'none'` authority even in a trusted folder."""
 
 
 def _validate_user_path(value: str) -> str:
@@ -263,6 +272,14 @@ class Settings(BaseModel):
             'instructions when repo_context global_files is on. Use [] to turn them off.'
         ),
     )
+    workspace_untrusted_paths: list[str] = Field(
+        default=[],
+        description=(
+            'JSON list of workspace paths, such as vendored code, whose files have no authority in a trusted '
+            'folder, added to node_modules, vendor, third_party, .venv, venv, site-packages and every git '
+            'submodule, which always apply.'
+        ),
+    )
     session_namer: bool = Field(
         default=True,
         description=(
@@ -376,6 +393,15 @@ class Settings(BaseModel):
             raise ValueError('Footer fields must be unique')
         return value
 
+    @field_validator('workspace_untrusted_paths')
+    @classmethod
+    def validate_workspace_untrusted_paths(cls, value: list[str]) -> list[str]:
+        """Each entry names a path: not empty, and without a NUL."""
+        for path in value:
+            if '\0' in path or not path.strip():
+                raise ValueError('Use a path, such as `vendor` or `~/code/shared`.')
+        return value
+
     @field_validator('worktree_remove_commands')
     @classmethod
     def validate_worktree_remove_commands(cls, value: dict[str, list[str]]) -> dict[str, list[str]]:
@@ -444,6 +470,7 @@ SETTING_FIELDS = {
     'repo_context.walk_up_roots': 'repo_context_walk_up_roots',
     'repo_context.autoload_symlink_roots': 'repo_context_autoload_symlink_roots',
     'repo_context.global_file_paths': 'repo_context_global_file_paths',
+    'workspace.untrusted_paths': 'workspace_untrusted_paths',
     'worktrees.remove_commands': 'worktree_remove_commands',
     'input.bindings': 'input_bindings',
     'input.keyboard_labels': 'keyboard_labels',
