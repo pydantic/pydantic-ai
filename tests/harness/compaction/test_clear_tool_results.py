@@ -657,5 +657,6 @@ async def test_clearing_a_run_code_result_clears_its_nested_returns(
 
     cleared = _returns(result.all_messages())['rc']
     assert cleared.content == expected
+    assert cleared.metadata['pydantic-ai-harness.compaction.cleared-tool-result.v1'] is True
     nested = to_jsonable_python(cleared.metadata['tool_returns'])
     assert [value['content'] for value in nested.values()] == ['[cleared with the enclosing result]'] * 2

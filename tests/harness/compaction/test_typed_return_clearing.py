@@ -348,3 +348,23 @@ async def test_clear_tool_results_clears_typed_nested_returns_the_same_way_after
     assert odd is None
     assert own.content == '[tool result cleared]'
     assert own.metadata['tool_returns'] == own_metadata['tool_returns']
+
+
+async def test_clearing_drops_a_nested_return_dicts_file_digests() -> None:
+    """The digests of a nested return's original files don't outlive its cleared content."""
+    nested = {'part_kind': 'tool-return', 'content': 'secret', 'content_file_digests': ['abc'], 'tool_name': 'f'}
+    metadata = {'code_mode': True, 'tool_returns': {'1': nested}}
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('Go')]),
+        ModelResponse(parts=[ToolCallPart('run_code', {}, tool_call_id='rc')]),
+        ModelRequest(parts=[ToolReturnPart('run_code', 'ran', tool_call_id='rc', metadata=metadata)]),
+        ModelResponse(parts=[TextPart('Done')]),
+    ]
+
+    [run_code] = _returns(await _first_request(ClearToolResults[object](max_messages=1, keep_pairs=0), history))
+
+    assert run_code.metadata['tool_returns']['1'] == {
+        'part_kind': 'tool-return',
+        'content': '[cleared with the enclosing result]',
+        'tool_name': 'f',
+    }

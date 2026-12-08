@@ -1232,7 +1232,9 @@ def _with_cleared_nested_returns(metadata: dict[str, object]) -> dict[str, objec
         if _is_tool_return(nested):
             cleared[key] = _cleared_nested(nested)
         elif is_str_dict(nested):
-            cleared[key] = {**nested, 'content': _NESTED_RETURN_CLEARED}
+            entry = {**nested, 'content': _NESTED_RETURN_CLEARED}
+            entry.pop('content_file_digests', None)
+            cleared[key] = entry
         else:
             cleared[key] = nested
     return {**metadata, 'tool_returns': cleared}
