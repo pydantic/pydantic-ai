@@ -101,6 +101,16 @@ def _record_undelivered(ctx: RunContext[Any], recorded: list[PendingMessage], *,
         )
 
 
+def mark_step_output(ctx: RunContext[Any], result: _agent_graph.AgentNode[Any, Any] | End[FinalResult[Any]]) -> None:
+    """Mark what's queued as arrived during the step, if the step produced the run's output.
+
+    Called when the step returns, before `after_node_run`: what a hook queues after this, such as by waiting for
+    background work before the run ends, continues the run instead of carrying over to the next one.
+    """
+    if isinstance(result, End):
+        run_queue(ctx).mark_output_produced()
+
+
 def drain_pending_messages_at_end(
     ctx: RunContext[Any],
     result: _agent_graph.AgentNode[Any, Any] | End[FinalResult[Any]],
@@ -108,8 +118,9 @@ def drain_pending_messages_at_end(
     """Drain pending messages after all capability hooks if the agent would terminate.
 
     An output tool's validated result ends the run when the only content queued is `'asap'` content that arrived
-    during its final step: that's recorded after the output, undelivered, so the next run continuing the history
-    delivers it. A text output doesn't: a model that ends its turn with text while background work runs expects
+    during its final step, with no capability load queued: that's recorded after the output, undelivered, so the
+    next run continuing the history delivers it. Content a hook queues after the step, such as by waiting for
+    background work, continues the run. A text output doesn't: a model that ends its turn with text while background work runs expects
     that work's result in the same run.
     Otherwise the run continues with the queued messages, `'asap'` first, then `'when_idle'`. Each priority is
     appended independently so the history keeps the priority split visible. On the wire,
@@ -146,8 +157,9 @@ def drain_pending_messages_at_end(
 
     # An output tool's validated result ends the run: `'asap'` content that arrived during its final step is
     # recorded after it, undelivered, and the next run continuing the history delivers it. Content that asks to be
-    # delivered before the run ends (`'when_idle'`, or `'asap'` held from an earlier request) still continues the
-    # run, and so does anything queued at a text output, which is how a model waits for background work.
+    # delivered before the run ends (`'when_idle'`, `'asap'` held from an earlier request, or queued by a hook after
+    # the step, such as one that waits for background work) still continues the run, and so does a queued
+    # capability load or anything queued at a text output, which is how a model waits for background work.
     carried, continuing = run_queue(ctx).drain_at_output(carry_over=result.data.tool_name is not None)
     if continuing:
         return _redirect_with(ctx, continuing)

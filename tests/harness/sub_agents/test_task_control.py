@@ -25,7 +25,7 @@ from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from pydantic import TypeAdapter
 
-from pydantic_ai import Agent, AgentRunResult, RunContext, ToolOutput
+from pydantic_ai import Agent, AgentRunResult, ModelRequestContext, RunContext, ToolOutput
 from pydantic_ai.agent import AbstractAgent
 from pydantic_ai.capabilities import AbstractCapability, HandleDeferredToolCalls, PrefixTools, on_event
 from pydantic_ai.capabilities.abstract import ValidatedToolArgs
@@ -776,11 +776,11 @@ class TestSubAgentsTaskControl:
             return text('child done')
 
         @dataclass
-        class ReleaseWithOutput(AbstractCapability[Any]):
+        class ReleaseWithOutput(AbstractCapability[object]):
             """Lets the task settle after the parent's final response, before its output is processed."""
 
             async def after_model_request(
-                self, ctx: RunContext[Any], *, request_context: Any, response: ModelResponse
+                self, ctx: RunContext[object], *, request_context: ModelRequestContext, response: ModelResponse
             ) -> ModelResponse:
                 if any(isinstance(part, ToolCallPart) and part.tool_name == 'final_result' for part in response.parts):
                     release.set()

@@ -353,9 +353,15 @@ class PendingMessage:
     _queued_before_request: bool = field(default=False, repr=False, compare=False)
     """Whether this content was already queued when one of the run's model requests started.
 
-    Content queued later arrived during the step in progress, so if that step's output tool call ends the run,
-    `'asap'` content carries over to the next run instead of continuing this one. Set by
-    `PendingMessageQueue.mark_request_started`.
+    Set by `PendingMessageQueue.mark_request_started`.
+    """
+
+    _queued_during_step: bool = field(default=False, repr=False, compare=False)
+    """Whether this content was queued while the step that produced the run's output was in progress.
+
+    Only such `'asap'` content carries over to the next run when that output came from an output tool call:
+    content queued after the step produced it, such as by a hook that waits for background work before the run
+    ends, continues the run. Set by `PendingMessageQueue.mark_output_produced`.
     """
 
     _tool_call: tuple[str, int] | None = field(default=None, repr=False, compare=False)
@@ -551,6 +557,12 @@ class PendingMessageQueue(list[PendingMessage]):
             for pending in self:
                 pending._queued_before_request = True  # pyright: ignore[reportPrivateUsage]
 
+    def mark_output_produced(self) -> None:
+        """Mark what's queued now as queued during the step that produced the run's output, if it ends the run."""
+        with self._lock:
+            for pending in self:
+                pending._queued_during_step = not pending._queued_before_request  # pyright: ignore[reportPrivateUsage]
+
     def drain_at_output(self, *, carry_over: bool) -> tuple[list[PendingMessage], list[PendingMessage]]:
         """Drain the queue of a run that produced a validated output, as `(carried over, continuing the run)`.
 
@@ -558,10 +570,12 @@ class PendingMessageQueue(list[PendingMessage]):
         that produced it carries over to the next run:
         it's recorded after the output, undelivered. Anything else queued continues the run, as before: `'when_idle'`
         content, which asks to be delivered when the run would otherwise end, `'asap'` content held from an earlier
-        request (such as one that resumed a suspended response), and content that can't be recorded after the
-        output (a `ModelResponse` or an interrupted request). When anything continues the run, everything does,
-        `'asap'` first. With nothing queued, or nothing that continues the run, the queue closes atomically, so an `enqueue`
-        racing the run's end is either drained here or rejected.
+        request (such as one that resumed a suspended response) or queued after the step produced its output (such
+        as by a hook that waits for background work before the run ends), content that can't be recorded after the
+        output (a `ModelResponse` or an interrupted request), and queued capability loads, which only take effect in a
+        request of this run. When anything continues the run, everything does, `'asap'` first. With nothing queued,
+        or nothing that continues the run, the queue closes atomically, so an `enqueue` racing the run's end is
+        either drained here or rejected.
         """
         with self._lock:
             asap = self._pop_priority('asap')
@@ -573,8 +587,10 @@ class PendingMessageQueue(list[PendingMessage]):
             if (
                 not carry_over
                 or when_idle
+                or self._capability_loads
                 or any(
                     pending._queued_before_request  # pyright: ignore[reportPrivateUsage]
+                    or not pending._queued_during_step  # pyright: ignore[reportPrivateUsage]
                     or any(
                         isinstance(message, ModelResponse) or message.state != 'complete'
                         for message in pending.messages
@@ -583,8 +599,6 @@ class PendingMessageQueue(list[PendingMessage]):
                 )
             ):
                 return [], [*asap, *when_idle]
-            # Nothing continues the run, so the queued capability loads go with it: a load alone never continues it.
-            self._capability_loads.clear()
             self._closed = True
             return asap, []
 

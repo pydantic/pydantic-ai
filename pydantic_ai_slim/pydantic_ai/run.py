@@ -39,7 +39,7 @@ from ._run_context import (
     no_workspace,
 )
 from ._run_conversation import conversation_from_state, full_history, keep_full_history
-from .capabilities._pending_messages import drain_pending_messages_at_end
+from .capabilities._pending_messages import drain_pending_messages_at_end, mark_step_output
 from .conversation import Conversation
 from .output import OutputDataT
 from .tools import AgentDepsT, DeferredToolRequests
@@ -569,6 +569,7 @@ class AgentRun(Generic[AgentDepsT, OutputDataT]):
         # If the step (or a hook wrapping it) absorbed an external cancellation, re-assert it
         # before `after_node_run` fires; the step's messages are already recorded.
         _utils.raise_if_cancelling()
+        mark_step_output(run_context, result)
         pre_hook_result = result
         result = await cap.after_node_run(run_context, node=node, result=result)
         result = await self.ctx.deps.in_flight._after_step(run_context, result)  # pyright: ignore[reportPrivateUsage]
@@ -629,6 +630,7 @@ class AgentRun(Generic[AgentDepsT, OutputDataT]):
                 # If the step or recovery absorbed an external cancellation, re-assert it before
                 # `after_node_run` fires; the step's messages are already recorded.
                 _utils.raise_if_cancelling()
+                mark_step_output(run_context, result)
                 pre_hook_result = result
                 result = await cap.after_node_run(run_context, node=lifecycle_node, result=result)
                 if result is not pre_hook_result:

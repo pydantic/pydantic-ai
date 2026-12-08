@@ -2151,9 +2151,52 @@ async def test_enqueue_asap_arriving_during_final_step_carries_over_to_the_next_
     result = await agent.run('Hello')
     assert result.output == 'answer 1'
     assert len(received) == 1
-    *_, carried = result.new_messages()
-    assert isinstance(carried, ModelRequest)
-    assert [part.content for part in carried.parts if isinstance(part, UserPromptPart)] == ['background task result']
+    assert result.all_messages() == snapshot(
+        [
+            ModelRequest(
+                parts=[UserPromptPart(content='Hello', timestamp=IsDatetime())],
+                timestamp=IsDatetime(),
+                run_id=IsStr(),
+                conversation_id=IsStr(),
+            ),
+            ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool_name='final_result',
+                        args={'response': 'answer 1'},
+                        tool_call_id=IsStr(),
+                        tool_kind='output',
+                    )
+                ],
+                usage=RequestUsage(input_tokens=51, output_tokens=6),
+                model_name='function:model_fn:',
+                model_id='function:function:model_fn:',
+                timestamp=IsDatetime(),
+                run_id=IsStr(),
+                conversation_id=IsStr(),
+            ),
+            ModelRequest(
+                parts=[
+                    ToolReturnPart(
+                        tool_name='final_result',
+                        content='Final result processed.',
+                        tool_call_id=IsStr(),
+                        tool_kind='output',
+                        timestamp=IsDatetime(),
+                    )
+                ],
+                timestamp=IsDatetime(),
+                run_id=IsStr(),
+                conversation_id=IsStr(),
+            ),
+            ModelRequest(
+                parts=[UserPromptPart(content='background task result', timestamp=IsDatetime())],
+                timestamp=IsDatetime(),
+                run_id=IsStr(),
+                conversation_id=IsStr(),
+            ),
+        ]
+    )
 
     following = await agent.run('Next', message_history=result.all_messages())
     assert following.output == 'answer 2'
@@ -2163,6 +2206,114 @@ async def test_enqueue_asap_arriving_during_final_step_carries_over_to_the_next_
         'background task result',
         'Next',
     ]
+
+
+async def test_enqueue_asap_by_a_hook_after_the_final_step_continues_the_run():
+    """`'asap'` content a hook queues after the step produced its output continues the run.
+
+    Such a hook waits for work before the run ends, like `BackgroundTools` does for its live tasks, so the run
+    delivers what it waited for instead of carrying it over to the next run.
+    """
+    received: list[list[ModelMessage]] = []
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        received.append(messages)
+        return ModelResponse(parts=[ToolCallPart('final_result', {'response': f'answer {len(received)}'})])
+
+    @dataclass
+    class WaitAtEnd(AbstractCapability[object]):
+        """Delivers a waited-for result when the run first produces its output."""
+
+        delivered: bool = False
+
+        async def after_node_run(
+            self, ctx: RunContext[object], *, node: AgentNode[object], result: NodeResult[object]
+        ) -> NodeResult[object]:
+            if isinstance(result, End) and not self.delivered:
+                ctx.enqueue('waited-for result', priority='asap')
+                self.delivered = True
+            return result
+
+    agent = Agent(FunctionModel(model_fn), output_type=ToolOutput(str), capabilities=[WaitAtEnd()])
+
+    result = await agent.run('Hello')
+    assert result.output == 'answer 2'
+    assert result.all_messages() == snapshot(
+        [
+            ModelRequest(
+                parts=[UserPromptPart(content='Hello', timestamp=IsDatetime())],
+                timestamp=IsDatetime(),
+                run_id=IsStr(),
+                conversation_id=IsStr(),
+            ),
+            ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool_name='final_result',
+                        args={'response': 'answer 1'},
+                        tool_call_id=IsStr(),
+                        tool_kind='output',
+                    )
+                ],
+                usage=RequestUsage(input_tokens=51, output_tokens=6),
+                model_name='function:model_fn:',
+                model_id='function:function:model_fn:',
+                timestamp=IsDatetime(),
+                run_id=IsStr(),
+                conversation_id=IsStr(),
+            ),
+            ModelRequest(
+                parts=[
+                    ToolReturnPart(
+                        tool_name='final_result',
+                        content='Final result processed.',
+                        tool_call_id=IsStr(),
+                        tool_kind='output',
+                        timestamp=IsDatetime(),
+                    )
+                ],
+                timestamp=IsDatetime(),
+                run_id=IsStr(),
+                conversation_id=IsStr(),
+            ),
+            ModelRequest(
+                parts=[UserPromptPart(content='waited-for result', timestamp=IsDatetime())],
+                timestamp=IsDatetime(),
+                run_id=IsStr(),
+                conversation_id=IsStr(),
+            ),
+            ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool_name='final_result',
+                        args={'response': 'answer 2'},
+                        tool_call_id=IsStr(),
+                        tool_kind='output',
+                    )
+                ],
+                usage=RequestUsage(input_tokens=57, output_tokens=12),
+                model_name='function:model_fn:',
+                model_id='function:function:model_fn:',
+                timestamp=IsDatetime(),
+                run_id=IsStr(),
+                conversation_id=IsStr(),
+            ),
+            ModelRequest(
+                parts=[
+                    ToolReturnPart(
+                        tool_name='final_result',
+                        content='Final result processed.',
+                        tool_call_id=IsStr(),
+                        tool_kind='output',
+                        timestamp=IsDatetime(),
+                    )
+                ],
+                timestamp=IsDatetime(),
+                run_id=IsStr(),
+                conversation_id=IsStr(),
+            ),
+        ]
+    )
 
 
 async def test_enqueue_at_deferred_tool_pause_is_recorded_without_another_model_request():
