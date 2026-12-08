@@ -45,6 +45,7 @@ from pydantic_ai.workspaces import (
     Workspace,
     WorkspaceBackend,
     WorkspaceCommand,
+    WorkspaceError,
     WorkspaceRef,
 )
 from pydantic_ai_harness.approval_reviewer import ApprovalReviewer
@@ -1722,6 +1723,14 @@ class TestProtectedCommandWords:
         paths = [glob.escape(str(tmp_path / 'settings.json'))]
         held = await _held(*map(_command, commands), workspace=LocalWorkspaceBackend(tmp_path), paths=paths)
         assert held == commands[:2]
+
+    async def test_pwd_without_a_working_directory_counts_as_protected(self, tmp_path: Path) -> None:
+        class NoWorkingDir(LocalWorkspaceBackend):
+            async def working_dir(self) -> str:
+                raise WorkspaceError('no working directory')
+
+        command = 'echo x > "$PWD/a"'
+        assert await _held(_command(command), workspace=NoWorkingDir(tmp_path)) == [command]
 
     async def test_a_quoted_bracket_is_matched_as_written(self) -> None:
         """Quoted, `[work]` is literal to the shell, so it names the protected folder as written, not as a pattern."""

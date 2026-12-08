@@ -129,7 +129,7 @@ def matches(location: str, globs: Sequence[str], *, posix: bool, pattern: bool =
     matches when a path it could expand to does, as `.git/hook?/x` does `.git/hooks/*`, and the folder holding a
     protected path matches too, as a copy into it may land on that path.
     """
-    if len(location) > _LENGTH_LIMIT or (pattern and location.count('[') > _WILDCARD_LIMIT):
+    if _too_long(location, pattern=pattern):
         return True
     location = (location if posix else _windows_path(location)).lower()
     shell = _shell_pattern(location, posix=posix) if pattern else []
@@ -147,6 +147,11 @@ def matches(location: str, globs: Sequence[str], *, posix: bool, pattern: bool =
             _forms(parent, parent, posix=posix) for glob in folded if (parent := glob.rpartition('/')[0].rstrip('/'))
         ]
     return any(_matches_glob(location, wildcards, form) for group in forms for form in group)
+
+
+def _too_long(location: str, *, pattern: bool) -> bool:
+    """Whether `location` is too long, or as a pattern holds too many `[`s, to match in reasonable time."""
+    return len(location) > _LENGTH_LIMIT or (pattern and location.count('[') > _WILDCARD_LIMIT)
 
 
 def _forms(glob: str, *forms: str, posix: bool) -> tuple[str, ...]:
