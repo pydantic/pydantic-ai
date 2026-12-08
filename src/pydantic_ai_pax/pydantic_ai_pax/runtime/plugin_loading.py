@@ -136,13 +136,14 @@ class LoadAuthoredPlugin(AbstractCapability[DepsT]):
         return [
             toolset if isinstance(toolset, AbstractToolset) else DynamicToolset[DepsT](toolset)
             for capability in self.plugins.loaded_capabilities(name)
-            # One that hooks the run, limits its authority, has an id, loads on demand or requires another waits.
+            # One that hooks the run, or has a part that limits its authority, has an id (served by this loader, its
+            # tools would lose the owner rules match), loads on demand or requires another, waits.
             if is_plain(capability)
-            and capability.authority == 'operator'
-            # Served by this loader, its tools would lose an `id` that owner-scoped rules match.
-            and capability.id is None
             and not any(
-                part.defer_loading or ((ordering := part.get_ordering()) is not None and ordering.requires)
+                part.authority != 'operator'
+                or part.id is not None
+                or part.defer_loading
+                or ((ordering := part.get_ordering()) is not None and ordering.requires)
                 for part in parts(capability)
             )
             and (toolset := capability.get_toolset()) is not None
@@ -161,5 +162,5 @@ def _full_access(ctx: RunContext[DepsT]) -> bool:
 
 
 def _drop_in(path: Path, folder: Path) -> bool:
-    """Whether `path` is a file of its own in `folder`, not a link to code elsewhere."""
-    return not path.is_symlink() and path.resolve().parent == folder.resolve()
+    """Whether `path` is a regular file of its own in `folder`, not a link to code elsewhere or a pipe."""
+    return not path.is_symlink() and path.is_file() and path.resolve().parent == folder.resolve()
