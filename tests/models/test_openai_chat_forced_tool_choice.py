@@ -32,6 +32,9 @@ with try_import() as imports_successful:
 
 pytestmark = pytest.mark.skipif(not imports_successful(), reason='openai not installed')
 
+with try_import() as tenacity_available:
+    import tenacity  # noqa: F401  # pyright: ignore[reportUnusedImport]
+
 
 class Fruit(BaseModel):
     name: str
@@ -199,6 +202,7 @@ async def test_rejected_allowed_tools_forcing_is_sent_again_in_auto_mode(allow_m
     assert tools == [['final_result', 'get_weather']] * 3
 
 
+@pytest.mark.skipif(not tenacity_available(), reason='tenacity not installed')
 async def test_rejected_forcing_through_a_retrying_transport_is_feature_unsupported(
     allow_model_requests: None,
 ) -> None:

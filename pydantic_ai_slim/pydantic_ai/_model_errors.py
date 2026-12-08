@@ -138,11 +138,13 @@ def rejects_forced_tool_choice(status_code: int | None, message: object, param: 
         return False
     if param == 'tool_choice':
         return True
-    return isinstance(message, str) and _TOOL_CHOICE_REJECTION.search(message) is not None
+    return (
+        isinstance(message, str) and 'tool_choice' in message.lower() and _SUPPORTED_OR_ONLY.search(message) is not None
+    )
 
 
-_TOOL_CHOICE_REJECTION = re.compile(r'(?=.*tool_choice)(?=.*(?:\bsupport|\bonly\b))', re.IGNORECASE | re.DOTALL)
-"""A message naming `tool_choice` along with what it supports, like Meta's `only "auto" is supported for tool_choice`.
+_SUPPORTED_OR_ONLY = re.compile(r'\bsupport|\bonly\b', re.IGNORECASE)
+"""What a message naming `tool_choice` also says to reject it, like Meta's `only "auto" is supported for tool_choice`.
 
 Meta's is the only real provider message this has been checked against. A provider that rejects a forced `tool_choice`
 in other words, without a `param`, isn't recognized; add its wording here, with a test, once it's seen."""
