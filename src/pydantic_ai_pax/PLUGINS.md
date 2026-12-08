@@ -1244,6 +1244,21 @@ file. Reloading a disabled plugin is rejected; enable it first. Drop-in entry
 modules are compiled from current source. Installed modules use `importlib.reload`,
 which can retain globals removed from source; initialize plugin state explicitly.
 
+A plugin loaded before a conversation's first request, at startup or by `/plugins enable` before you
+have sent anything, is part of the instructions every request carries. One that loads once the
+conversation has begun (`/plugins enable`, `/plugins reload`, or another live session's change) is
+bound as an [on-demand capability](https://pydantic.dev/docs/ai/capabilities/on-demand/) group,
+`plugin_<name>`, that Pax loads from code on the next prompt: its instructions are appended to the
+conversation and the prompt prefix stays byte-identical, also on `--resume` once a prompt has gone
+out since the plugin loaded; before that, a restart or `--resume` loads it into the instructions.
+Reloading it appends what changed; disabling it appends a withdrawal note, which doesn't remove the
+earlier text from the history. Only a capability that contributes instructions alone joins the
+group; one returned as a function, deferred itself, with tools, lowered below operator authority, or
+overriding any hook stays bound as before, since a group member's hooks apply only while the group
+is loaded. Unloading or reloading a plugin loaded before the conversation began still changes the
+instructions. With `--agent`, an agent that has no on-demand capability gains the `load_capability`
+tool when the first such group is bound, which moves the prefix once.
+
 `/reload` refreshes Pax code, not Harness or core. After changing those packages,
 restart with the same launch options and `--resume` to continue the saved session.
 Keep the worktree if asked to remove it. Exit removes a clean `--worktree` checkout with no

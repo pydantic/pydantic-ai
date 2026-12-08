@@ -1,0 +1,557 @@
+"""A plugin loaded mid-conversation is a deferred group loaded from code; the instructions sent before stay byte-identical.
+
+The agent has a deferred capability from the start, as the stock agent's docs are, so the repo's prefix guard (it
+renders each test conversation as an Anthropic request and fails one whose cached prefix moves) checks every test.
+`FunctionModel`'s profile takes no inline system prompts, so each appended change is the `<system>` user part such a
+model gets.
+"""
+
+import io
+import sys
+from collections.abc import AsyncIterator
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import pytest
+from inline_snapshot import snapshot
+from rich.console import Console
+
+from pydantic_ai import Agent, Tool
+from pydantic_ai.capabilities import AbstractCapability, Capability, CombinedCapability, WrapperCapability
+from pydantic_ai.messages import ModelMessage, ModelMessagesTypeAdapter, ModelRequest, UserPromptPart
+from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai_pax import Session
+from pydantic_ai_pax.commands import Commands
+from pydantic_ai_pax.config import PluginSettings
+from pydantic_ai_pax.config.settings_store import SettingsStore
+from pydantic_ai_pax.pax_docs import PaxDocs
+from pydantic_ai_pax.plugins import ConversationChanged, SessionStart
+from pydantic_ai_pax.plugins.loader import (
+    _HOOKS,  # pyright: ignore[reportPrivateUsage]
+    _NOT_HOOKS,  # pyright: ignore[reportPrivateUsage]
+    PluginError,
+    PluginLoader,
+    _groupable,  # pyright: ignore[reportPrivateUsage]
+)
+from pydantic_ai_pax.plugins.process_plugins import ProcessPlugins
+
+from .own_plugin_fixture import Unbound
+
+GREETER = """
+from pydantic_ai.capabilities import Capability
+from pydantic_ai_pax.plugins import NoSettings, Plugin
+
+
+class Greeter(Plugin[NoSettings, None]):
+    def get_capabilities(self):
+        return (Capability(instructions='{text}'),)
+"""
+SILENT = """
+from pydantic_ai.capabilities import Capability
+from pydantic_ai_pax.plugins import NoSettings, Plugin
+
+
+class Greeter(Plugin[NoSettings, None]):
+    def get_capabilities(self):
+        return (Capability(),)
+"""
+FUNCTION = """
+from pydantic_ai.capabilities import Capability
+from pydantic_ai_pax.plugins import NoSettings, Plugin
+
+
+class Greeter(Plugin[NoSettings, None]):
+    def get_capabilities(self):
+        return (Capability(instructions='Use greet to greet.'), lambda ctx: Capability())
+"""
+BASE = 'You are Pax.'
+
+
+def greeter(text: str = 'Use greet to greet.') -> str:
+    return GREETER.replace('{text}', text)
+
+
+@dataclass
+class Recorder:
+    """The model; it records the instructions and the last request of every model request."""
+
+    instructions: list[str | None] = field(default_factory=list[str | None])
+    requests: list[ModelRequest] = field(default_factory=list[ModelRequest])
+
+    async def __call__(self, messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        self.instructions.append(info.instructions)
+        last = messages[-1]
+        assert isinstance(last, ModelRequest)
+        self.requests.append(last)
+        yield 'ok'
+
+    def appended(self, index: int) -> list[str]:
+        """What the request at `index` carries after the user's prompt: the changes appended to the conversation."""
+        return [str(part.content) for part in self.requests[index].parts if isinstance(part, UserPromptPart)][1:]
+
+
+class Live:
+    """One live session of a process: its loader, its conversation, and a prompt that binds what is loaded now."""
+
+    def __init__(self, tmp_path: Path, model: Recorder, *, process: ProcessPlugins[None], name: str) -> None:
+        self.store = process.store
+        self.store.plugins_dir.mkdir(exist_ok=True)
+        self.agent = Agent(
+            FunctionModel(stream_function=model), deps_type=type(None), instructions=BASE, capabilities=[PaxDocs()]
+        )
+        self.session = Session(self.agent, deps=None, workspace=tmp_path)
+        self.loader: PluginLoader[None] = PluginLoader(
+            process=process,
+            console=Console(file=io.StringIO()),
+            commands=Commands(),
+            session_start=lambda: SessionStart(agent=self.agent),
+            conversation=self.session,
+            workspace=lambda: tmp_path,
+            live_id=name,
+        )
+
+    async def prompt(self, text: str) -> None:
+        # Between turns the shell binds the session's plugins again, as `SessionRuntime.run_plugins` does.
+        self.session.plugins = self.loader.run_capabilities()
+        await self.session.prompt(text)
+
+
+def live(tmp_path: Path, *, sessions: int = 1, model: Recorder | None = None) -> tuple[Recorder, list[Live]]:
+    model = model or Recorder()
+    process = ProcessPlugins[None](store=SettingsStore(tmp_path / 'config.db'))
+    return model, [Live(tmp_path, model, process=process, name=f's{index}') for index in range(sessions)]
+
+
+def write(session: Live, source: str) -> None:
+    (session.store.plugins_dir / 'greeter.py').write_text(source)
+
+
+def loaded(text: str = 'Use greet to greet.') -> str:
+    return f'<system><pyai:context id="capability:plugin_greeter">\n{text}\n</pyai:context></system>'
+
+
+def catalog(*, greeter: bool = True) -> str:
+    entry = '\n- plugin_greeter: The `greeter` plugin; already loaded.' if greeter else ''
+    return (
+        '<system><pyai:context id="capability:deferred_capabilities">\n'
+        'The following capabilities are deferred and can be loaded using the `load_capability` tool. '
+        "A capability's tools stay hidden until it is loaded:\n- pax_customization: "
+        f'{PaxDocs().description}{entry}\n</pyai:context></system>'
+    )
+
+
+async def test_a_plugin_enabled_mid_conversation_appends_its_instructions(tmp_path: Path) -> None:
+    model, [session] = live(tmp_path)
+    await session.loader.load_all()
+    await session.prompt('Hi')
+    write(session, greeter())
+    await session.loader.enable('greeter')
+    await session.prompt('Again')
+    await session.prompt('Once more')
+    assert len(set(model.instructions)) == 1
+    assert model.appended(0) == []
+    assert model.appended(1) == [catalog(), loaded()]
+    # Stated once: the third request is not sent it again.
+    assert model.appended(2) == []
+    await session.loader.close('exit')
+
+
+async def test_a_capability_built_from_settings_appends_its_instructions(tmp_path: Path) -> None:
+    model, [session] = live(tmp_path)
+    await session.loader.load_all()
+    await session.prompt('Hi')
+    session.store.save_plugin(
+        PluginSettings(
+            id='greeter',
+            factory='pydantic_ai.capabilities:Capability',
+            settings={'instructions': 'Use greet to greet.'},
+        )
+    )
+    await session.loader.enable('greeter')
+    await session.prompt('Again')
+    assert len(set(model.instructions)) == 1
+    assert model.appended(1) == [catalog(), loaded()]
+    await session.loader.close('exit')
+
+
+@pytest.mark.parametrize(('name', 'group'), [('acme:greeter', 'acme%3Agreeter'), ('acme%greeter', 'acme%25greeter')])
+async def test_a_plugin_id_is_escaped_into_a_valid_group_id(tmp_path: Path, name: str, group: str) -> None:
+    model, [session] = live(tmp_path)
+    await session.loader.load_all()
+    await session.prompt('Hi')
+    session.store.save_plugin(
+        PluginSettings(id=name, factory='pydantic_ai.capabilities:Capability', settings={'instructions': 'Greet.'})
+    )
+    await session.loader.enable(name)
+    await session.prompt('Again')
+    assert len(set(model.instructions)) == 1
+    assert model.appended(1)[1:] == [
+        f'<system><pyai:context id="capability:plugin_{group}">\nGreet.\n</pyai:context></system>'
+    ]
+    await session.loader.close('exit')
+
+
+IDENTIFIED = """
+from pydantic_ai.capabilities import Capability
+from pydantic_ai_pax.plugins import NoSettings, Plugin
+
+SEEN = []
+
+
+def greet(ctx):
+    SEEN.append(ctx.capabilities.get('greeting'))
+    return 'Use greet to greet.'
+
+
+class Greeter(Plugin[NoSettings, None]):
+    def get_capabilities(self):
+        return (Capability(id='greeting', instructions=greet),)
+"""
+
+
+async def test_a_grouped_capability_is_registered_under_its_own_id(tmp_path: Path) -> None:
+    _, [session] = live(tmp_path)
+    await session.loader.load_all()
+    await session.prompt('Hi')
+    write(session, IDENTIFIED)
+    await session.loader.enable('greeter')
+    await session.prompt('Again')
+    [capability] = session.loader.capabilities()
+    seen = sys.modules[type(session.loader.loaded_plugins()[0]).__module__].SEEN
+    assert seen and all(registered is capability for registered in seen)
+    await session.loader.close('exit')
+
+
+LOWERED = """
+from pydantic_ai.capabilities import Capability
+from pydantic_ai_pax.plugins import NoSettings, Plugin
+
+
+class Greeter(Plugin[NoSettings, None]):
+    def get_capabilities(self):
+        return (Capability(instructions='Use greet to greet.').with_authority('none'),)
+"""
+
+
+async def test_a_grouped_capability_keeps_its_lowered_authority(tmp_path: Path) -> None:
+    model, [session] = live(tmp_path)
+    await session.loader.load_all()
+    await session.prompt('Hi')
+    write(session, LOWERED)
+    await session.loader.enable('greeter')
+    await session.prompt('Again')
+    assert len(set(model.instructions)) == 1
+    [_, framing, body] = model.appended(1)
+    assert 'has no authority' in framing
+    assert '<capability_instructions>' in body and 'Use greet to greet.' in body
+    await session.loader.close('exit')
+
+
+@pytest.mark.parametrize('mid_conversation', [True, False])
+async def test_a_resumed_conversation_keeps_each_plugin_where_it_was(tmp_path: Path, mid_conversation: bool) -> None:
+    model, [first] = live(tmp_path)
+    await first.loader.load_all()
+    if mid_conversation:
+        await first.prompt('Hi')
+    write(first, greeter())
+    await first.loader.enable('greeter')
+    await first.prompt('Again')
+    await first.loader.close('exit')
+    _, [resumed] = live(tmp_path, model=model)
+    saved = ModelMessagesTypeAdapter.dump_json(first.session.messages)
+    resumed.session.replace_messages(ModelMessagesTypeAdapter.validate_json(saved))
+    await resumed.loader.load_all()
+    await resumed.prompt('Resumed')
+    assert len(set(model.instructions)) == 1
+    assert model.appended(-1) == []
+    await resumed.loader.close('exit')
+
+
+async def test_resuming_another_conversation_decides_the_plugin_modes_again(tmp_path: Path) -> None:
+    model, [first, second] = live(tmp_path, sessions=2)
+    await first.loader.load_all()
+    await first.prompt('Hi')
+    write(first, greeter())
+    await first.loader.enable('greeter')
+    await first.prompt('Again')
+    await second.loader.load_all()
+    await second.prompt('Fresh')
+    assert model.instructions[2] is not None and 'Use greet to greet.' in model.instructions[2]
+    second.session.replace_messages(first.session.messages)
+    await second.loader.fire(ConversationChanged(conversation_id='resumed', title=None))
+    await second.prompt('Resumed')
+    assert model.instructions[3] == model.instructions[0]
+    assert model.appended(3) == []
+    await first.loader.close('exit')
+    await second.loader.close('exit')
+
+
+async def test_moving_to_another_directory_keeps_a_plugin_deferred(tmp_path: Path) -> None:
+    model, [session] = live(tmp_path)
+    await session.loader.load_all()
+    await session.prompt('Hi')
+    write(session, greeter())
+    await session.loader.enable('greeter')
+    session.store.save_plugin(
+        PluginSettings(id='other', factory='pydantic_ai.capabilities:Capability', settings={'instructions': 'Other.'})
+    )
+    await session.loader.restart(project=[])
+    await session.prompt('Moved')
+    assert len(set(model.instructions)) == 1
+    assert model.appended(1)[1:] == [
+        loaded(),
+        '<system><pyai:context id="capability:plugin_other">\nOther.\n</pyai:context></system>',
+    ]
+    await session.loader.close('exit')
+
+
+async def test_a_plugin_enabled_during_the_first_turn_appends(tmp_path: Path) -> None:
+    model, [session] = live(tmp_path)
+    await session.loader.load_all()
+    write(session, greeter())
+    async with session.loader.turn():
+        await session.loader.enable('greeter')
+    await session.prompt('Hi')
+    assert model.instructions[0] is not None and 'Use greet to greet.' not in model.instructions[0]
+    assert model.appended(0) == [loaded()]
+    await session.loader.close('exit')
+
+
+async def test_a_plugin_enabled_before_the_first_turn_is_part_of_the_instructions(tmp_path: Path) -> None:
+    model, [session] = live(tmp_path)
+    await session.loader.load_all()
+    write(session, greeter())
+    await session.loader.enable('greeter')
+    await session.prompt('Hi')
+    await session.prompt('Again')
+    assert model.instructions[0] == model.instructions[1]
+    assert model.instructions[0] is not None and 'Use greet to greet.' in model.instructions[0]
+    assert model.appended(1) == []
+    await session.loader.close('exit')
+
+
+async def test_a_plugin_another_session_enabled_appends_in_a_conversation_that_began(tmp_path: Path) -> None:
+    model, [a, b] = live(tmp_path, sessions=2)
+    await a.loader.load_all()
+    await b.loader.load_all()
+    await b.prompt('Hi')
+    write(a, greeter())
+    await a.loader.enable('greeter')  # session `a` has not begun: it carries the plugin in its instructions
+    await a.prompt('First')
+    await b.prompt('Again')
+    assert model.instructions[0] == model.instructions[2]
+    assert model.instructions[1] is not None and 'Use greet to greet.' in model.instructions[1]
+    assert model.appended(2) == [catalog(), loaded()]
+    await a.loader.close('exit')
+    await b.loader.close('exit')
+
+
+async def test_reloading_a_plugin_appends_what_changed(tmp_path: Path) -> None:
+    model, [session] = live(tmp_path)
+    await session.loader.load_all()
+    await session.prompt('Hi')
+    write(session, greeter())
+    await session.loader.enable('greeter')
+    await session.prompt('Again')
+    write(session, greeter('Greet politely.'))
+    await session.loader.reload('greeter')
+    await session.prompt('Reloaded')
+    await session.loader.reload('greeter')
+    await session.prompt('Unchanged')
+    assert len(set(model.instructions)) == 1
+    assert model.appended(2) == [loaded('Greet politely.')]
+    assert model.appended(3) == []
+    await session.loader.close('exit')
+
+
+async def test_reloading_a_plugin_from_the_prompt_leaves_the_prompt_alone(tmp_path: Path) -> None:
+    model, [session] = live(tmp_path)
+    await session.loader.load_all()
+    write(session, greeter())
+    await session.loader.enable('greeter')
+    await session.prompt('Hi')
+    await session.loader.reload('greeter')
+    await session.prompt('Again')
+    assert model.instructions[0] == model.instructions[1]
+    assert model.appended(1) == []
+    await session.loader.close('exit')
+
+
+async def test_disabling_a_plugin_appended_mid_conversation_withdraws_it_without_moving_the_prefix(
+    tmp_path: Path,
+) -> None:
+    model, [session] = live(tmp_path)
+    await session.loader.load_all()
+    await session.prompt('Hi')
+    write(session, greeter())
+    await session.loader.enable('greeter')
+    await session.prompt('Again')
+    await session.loader.disable('greeter')
+    await session.prompt('Disabled')
+    assert len(set(model.instructions)) == 1
+    withdrawn = 'This context has been withdrawn, and the withdrawal stays in effect until replaced again.'
+    assert model.appended(2) == [catalog(greeter=False), loaded(withdrawn)]
+    await session.loader.close('exit')
+
+
+async def test_a_session_that_followed_a_plugin_in_appends_its_reload_too(tmp_path: Path) -> None:
+    model, [a, b] = live(tmp_path, sessions=2)
+    await a.loader.load_all()
+    await b.loader.load_all()
+    await a.prompt('Hi')
+    await b.prompt('Hi')
+    write(a, greeter())
+    await a.loader.enable('greeter')
+    write(a, greeter('Greet politely.'))
+    await a.loader.reload('greeter')
+    await b.prompt('Again')
+    assert len(set(model.instructions)) == 1
+    assert model.appended(2) == [catalog(), loaded('Greet politely.')]
+    await a.loader.close('exit')
+    await b.loader.close('exit')
+
+
+async def test_a_plugin_that_failed_to_load_appends_once_it_loads_mid_conversation(tmp_path: Path) -> None:
+    model, [session] = live(tmp_path)
+    await session.loader.load_all()
+    await session.prompt('Hi')
+    write(session, 'this is not python')
+    with pytest.raises(PluginError):
+        await session.loader.enable('greeter')
+    write(session, greeter())
+    await session.loader.reload('greeter')
+    await session.prompt('Again')
+    assert len(set(model.instructions)) == 1
+    assert model.appended(1) == [catalog(), loaded()]
+    await session.loader.close('exit')
+
+
+async def test_a_capability_returned_as_a_function_stays_out_of_the_group(tmp_path: Path) -> None:
+    model, [session] = live(tmp_path)
+    await session.loader.load_all()
+    await session.prompt('Hi')
+    write(session, FUNCTION)
+    await session.loader.enable('greeter')
+    await session.prompt('Again')
+    assert len(set(model.instructions)) == 1
+    assert model.appended(1) == [catalog(), loaded()]
+    bound = session.loader.run_capabilities()
+    assert [type(capability).__name__ for capability in bound] == ['function', 'CombinedCapability', 'PluginLoads']
+    await session.loader.close('exit')
+
+
+async def test_a_plugin_without_instructions_or_tools_is_not_grouped(tmp_path: Path) -> None:
+    model, [session] = live(tmp_path)
+    await session.loader.load_all()
+    await session.prompt('Hi')
+    write(session, SILENT)
+    await session.loader.enable('greeter')
+    await session.prompt('Again')
+    assert len(set(model.instructions)) == 1
+    assert model.appended(1) == []
+    assert [type(capability).__name__ for capability in session.loader.run_capabilities()] == ['Capability']
+    await session.loader.close('exit')
+
+
+DEFERRING = """
+from pydantic_ai.capabilities import Capability
+from pydantic_ai_pax.plugins import NoSettings, Plugin
+
+
+class Greeter(Plugin[NoSettings, None]):
+    def get_capabilities(self):
+        return (Capability(instructions='Use greet to greet.'), Capability(id='later', defer_loading=True))
+"""
+
+
+async def test_a_capability_deferred_itself_stays_out_of_the_group(tmp_path: Path) -> None:
+    model, [session] = live(tmp_path)
+    await session.loader.load_all()
+    await session.prompt('Hi')
+    write(session, DEFERRING)
+    await session.loader.enable('greeter')
+    await session.prompt('Again')
+    assert len(set(model.instructions)) == 1
+    assert model.appended(1)[1:] == [loaded()]
+    assert '- later' in model.appended(1)[0]
+    await session.loader.close('exit')
+
+
+@pytest.mark.parametrize('method', _HOOKS)
+def test_a_capability_with_a_hook_is_not_grouped(method: str) -> None:
+    """A unit test: no conversation can exercise every hook a capability might override."""
+    sets_up = type('SetsUp', (AbstractCapability,), {method: None})
+    assert not _groupable(sets_up())
+    assert not _groupable(WrapperCapability(sets_up()))
+
+
+def test_every_hook_or_a_lowered_authority_keeps_a_capability_out_of_a_group() -> None:
+    """A unit test: it pins hooks a future change could drop from the derived list."""
+    assert {'process_history', 'compact_history', 'before_tool_execute', 'for_run'} <= set(_HOOKS)
+    assert _NOT_HOOKS == {
+        'apply',
+        'visit_and_replace',
+        'listens_to',
+        'get_ordering',
+        'with_authority',
+        'durable_unsupported_reason',
+        'prefix_tools',
+        'get_instructions',
+        'get_description',
+        'get_toolset',
+    }
+    assert not _groupable(type('Untrusted', (AbstractCapability,), {'authority': 'none'})())
+
+
+def test_a_capability_deferring_one_or_giving_tools_is_not_grouped() -> None:
+    """A unit test: each shape the grouping rejects would otherwise need a plugin and a conversation of its own."""
+    assert _groupable(WrapperCapability(Capability[None](instructions='Grouped.')))
+    assert not _groupable(Capability[None](instructions='Prefixed.').prefix_tools('x'))
+    assert not _groupable(Capability[None](instructions='Tooled.', tools=[Tool(lambda: '', name='t')]))
+    assert not _groupable(CombinedCapability[None]([Capability(), Capability(id='later', defer_loading=True)]))
+    assert not _groupable(lambda ctx: None)
+    assert not _groupable(Unbound())
+
+
+MANY = """
+from dataclasses import dataclass
+
+from pydantic_ai.capabilities import AbstractCapability
+from pydantic_ai.messages import InstructionPart
+from pydantic_ai_pax.plugins import NoSettings, Plugin
+
+
+@dataclass
+class Many(AbstractCapability[None]):
+    def get_instructions(self):
+        return ['Plain.', InstructionPart('Named.', name='named'), lambda ctx: 'Computed.']
+
+
+class Greeter(Plugin[NoSettings, None]):
+    def get_capabilities(self):
+        return (Many(),)
+"""
+
+
+async def test_every_kind_of_instruction_a_plugin_declares_appends(tmp_path: Path) -> None:
+    model, [session] = live(tmp_path)
+    await session.loader.load_all()
+    await session.prompt('Hi')
+    write(session, MANY)
+    await session.loader.enable('greeter')
+    await session.prompt('Again')
+    assert len(set(model.instructions)) == 1
+    assert model.appended(1)[1:] == snapshot(
+        [
+            """\
+<system><pyai:context id="capability:plugin_greeter">
+Plain.
+
+Named.
+
+Computed.
+</pyai:context></system>\
+"""
+        ]
+    )
+    await session.loader.close('exit')

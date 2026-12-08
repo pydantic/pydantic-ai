@@ -123,7 +123,8 @@ async def run_headless(
                         )
                         if warning := _resume_warning(notice):
                             print(warning, file=sys.stderr)
-                    await _load_plugins(shell.loader)
+                    with shell.loader.starting():
+                        await _load_plugins(shell.loader)
                     # Now that observability has subscribed and plugins have loaded.
                     await shell.sessions.finish_start()
                     start = TurnStart(text=text)
