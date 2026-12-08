@@ -607,6 +607,46 @@ class TestSubAgentsTaskControl:
         assert task_texts(result.all_messages()) == []
         assert sum(isinstance(message, ModelResponse) for message in result.all_messages()) == len(steps)
 
+    async def test_a_task_cancelled_by_another_task_still_reports_to_its_parent(self) -> None:
+        """Only a task's own parent gives up its report by cancelling it: a task cancelled by another still reports."""
+        gate = Gate()
+        inner = Agent(scripted(call('pause'), text('never')), name='inner', tools=[gate.pause])
+        inner_ids: list[str] = []
+        middle_ids: list[str] = []
+
+        def wait_for_inner(messages: list[ModelMessage]) -> ModelResponse:
+            inner_ids.append(task_id_in(tool_returns(messages)[-1]))
+            return text('Waiting.')
+
+        middle = Agent(
+            scripted(
+                call('delegate_task', agent_name='inner', task='Deep.', background=True),
+                wait_for_inner,
+                lambda messages: text(f'cancelled report seen: {not no_cancelled_report(messages)}'),
+            ),
+            name='middle',
+            capabilities=[SubAgents(agents=[SubAgent(inner)], task_control=TaskControl())],
+        )
+
+        async def cancel_inner(messages: list[ModelMessage]) -> ModelResponse:
+            middle_ids.append(task_id_in(tool_returns(messages)[-1]))
+            await gate.entered.wait()
+            return call('cancel_task', task_id=inner_ids[0], force=True)
+
+        parent = Agent(
+            scripted(
+                call('delegate_task', agent_name='middle', task='Go deep.', background=True),
+                cancel_inner,
+                text('Waiting.'),
+                text('Done.'),
+            ),
+            capabilities=[SubAgents(agents=[SubAgent(middle)], task_control=TaskControl())],
+        )
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            result = await parent.run('Go.')
+        assert f'Its report goes to task {middle_ids[0]}, which started it.' in tool_returns(result.all_messages())[1]
+        assert 'cancelled report seen: True' in task_texts(result.all_messages())[-1]
+
     async def test_a_resumed_task_continues_its_conversation(self) -> None:
         recorder = Recorder()
         seen: list[int] = []
