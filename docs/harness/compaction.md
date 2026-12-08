@@ -173,7 +173,7 @@ Each reading carries `used_tokens`, `window_tokens`, `fraction`, and `resolved` 
 
 A strategy's `compact` needs a `RunContext`, which an application doesn't have *between* runs, such as when a user types `/compact`. `compact_now` builds a throwaway one so a command handler can run the agent's strategy:
 
-```python {test="skip"}
+```python {test="skip - fragment: awaits at the top level; history is your own message history" lint="skip"}
 from pydantic_ai_harness import SummarizingCompaction
 from pydantic_ai_harness.compaction import compact_now
 

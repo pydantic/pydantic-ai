@@ -160,14 +160,21 @@ RUNNABLE_HARNESS_PAGES = frozenset(
         'artifact-scanning.md',
         'aws-lambda.md',
         'azure-durable-task.md',
+        'bubblewrap-sandbox.md',
         'cdp-browser.md',
+        'compaction.md',
+        'computer-use.md',
         'deny-unanswered.md',
         'detect-loops.md',
         'memory.md',
         'pax.md',
+        'peers.md',
         'permissions.md',
+        'plan-mode.md',
         'report-remaining-budget.md',
         'report-tool-errors.md',
+        'smart-search.md',
+        'timers.md',
         'tool-budgets.md',
         'wrap-up-at-limits.md',
     }
@@ -1298,6 +1305,15 @@ text_responses: dict[str, str | ToolCallPart | Sequence[ToolCallPart]] = {
     # docs/models/openrouter.md
     'Answer using the reference material.': 'The reference material covers this in its overview.',
     'rm -rf /var/lib/postgresql/data': ToolCallPart(tool_name='final_result', args={'irreversible': True}),
+    # docs/harness/keenable-search.md
+    'What changed in the EU AI Act this year? Cite your sources.': 'The general-purpose AI obligations took effect.',
+    # docs/harness/peers.md
+    'Use list_peers to find bob, then send_message with your findings about the migration.': 'Sent bob my findings.',
+    'Review the migration findings sent by alice.': 'The migration findings look sound.',
+    # docs/harness/smart-search.md
+    'Where do we retry failed webhook deliveries?': 'In the webhook delivery worker.',
+    # docs/harness/timers.md
+    'Check the deployment status in 5 minutes and report back.': 'I will check the deployment in 5 minutes.',
     # docs/native-tools.md
     'Design a caching strategy for our API. Consult your advisor first.': 'Cache reads at the edge and invalidate on write.',
     'What does the collection say about pydantic?': 'Based on the collection, Pydantic is ...',

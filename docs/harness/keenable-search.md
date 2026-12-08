@@ -44,7 +44,7 @@ the capability uses `httpx2` (already a `pydantic-ai-harness` dependency), so
 nothing extra needs to be installed or configured. The examples use an Anthropic
 model, so set `ANTHROPIC_API_KEY`.
 
-```python {title="keenable_search.py" test="skip" lint="skip"}
+```python {title="keenable_search.py" lint="skip"}
 from pydantic_ai import Agent
 from pydantic_ai_harness import KeenableSearch
 
@@ -68,7 +68,7 @@ parsing the text.
 
 ## Configuration
 
-```python {title="keenable_search_configured.py" test="skip" lint="skip"}
+```python {title="keenable_search_configured.py" lint="skip"}
 from pydantic_ai import Agent
 from pydantic_ai_harness import KeenableSearch
 
@@ -115,7 +115,7 @@ fragment: the endpoint path is appended to it.
 To configure either explicitly rather than through the environment, pass a
 client:
 
-```python {title="keenable_client.py" test="skip" lint="skip"}
+```python {title="keenable_client.py" lint="skip"}
 from pydantic_ai_harness.keenable import HttpKeenableClient, KeenableSearch
 
 KeenableSearch(client=HttpKeenableClient(api_key='keen_...'))
@@ -174,7 +174,7 @@ elsewhere, pass its tool to core `WebSearch` instead of adding the capability.
 This adds only `web_search`, not `get_page`, so the agent needs another tool to
 read the pages it finds.
 
-```python {title="keenable_fallback.py" test="skip" lint="skip"}
+```python {title="keenable_fallback.py" lint="skip"}
 from pydantic_ai.capabilities import WebSearch
 from pydantic_ai_harness import KeenableSearch
 

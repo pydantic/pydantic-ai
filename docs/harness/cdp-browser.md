@@ -54,7 +54,7 @@ binary yourself.
 
 ## Usage
 
-```python {test="skip"}
+```python {test="skip - drives a local Chrome browser"}
 from pydantic_ai import Agent
 from pydantic_ai_harness import CDPBrowser, CodeMode
 
@@ -111,7 +111,7 @@ The tool allows three retries in a row, since CDP mistakes are common and the mo
 Pass `driver` a decision model (or a `CDPDriver` to configure its models and limits) to add
 `browser_drive(goal, url, max_steps)` next to `browser_cdp`:
 
-```python {test="skip"}
+```python
 from pydantic_ai import Agent
 from pydantic_ai_harness import CDPBrowser, CDPDriver
 
