@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from pydantic_ai import Agent
 from pydantic_ai.capabilities import AbstractCapability, Capability, CombinedCapability, WebFetch, WebSearch
 from pydantic_ai.tools import AgentDepsT
+from pydantic_ai_harness._warn import warn_argument_renamed
 from pydantic_ai_harness._workspace import RequireWorkspace
 from pydantic_ai_harness.sub_agents import SubAgent, SubAgents
 from pydantic_ai_harness.tool_output_limits import ToolOutputLimits, WorkspaceOverflowStore
@@ -44,28 +45,38 @@ class Researcher(CombinedCapability[AgentDepsT]):
     overflow store such as `LocalFileOverflowStore()`.
 
     Args:
-        instructions: Replaces `DEFAULT_RESEARCHER_INSTRUCTIONS`; `None` adds no instructions.
-        subagents: Delegates for `SubAgents`. `None` uses a focused web `researcher`
+        instructions: Appended to `DEFAULT_RESEARCHER_INSTRUCTIONS`.
+        sub_agents: Delegates for `SubAgents`. `None` uses a focused web `researcher`
             delegate; an empty sequence leaves delegation out.
         store: Where oversized tool results are spilled, for `Researcher` and its
             default delegate. `None` uses the run's workspace.
+        subagents: Deprecated: renamed to `sub_agents`.
     """
 
     def __init__(
         self,
         *,
-        instructions: str | None = DEFAULT_RESEARCHER_INSTRUCTIONS,
-        subagents: Sequence[SubAgent[AgentDepsT]] | None = None,
+        instructions: str | None = None,
+        sub_agents: Sequence[SubAgent[AgentDepsT]] | None = None,
         store: OverflowStore | WorkspaceOverflowStore | None = None,
+        subagents: Sequence[SubAgent[AgentDepsT]] | None = None,
     ) -> None:
-        delegates = [_researcher(store)] if subagents is None else subagents
+        if subagents is not None:
+            if sub_agents is not None:
+                raise TypeError('Pass `sub_agents` only: `subagents` is its deprecated name.')
+            warn_argument_renamed('Researcher', 'subagents', 'sub_agents')
+            sub_agents = subagents
+        delegates = [_researcher(store)] if sub_agents is None else sub_agents
         capabilities: list[AbstractCapability[AgentDepsT]] = []
         if store is None or isinstance(store, WorkspaceOverflowStore):
             capabilities.append(RequireWorkspace[AgentDepsT]('Researcher'))
-        if instructions is not None:
-            # The id also names the capability's (empty) function toolset, which durable
-            # execution requires.
-            capabilities.append(Capability[AgentDepsT](id='researcher_instructions', instructions=instructions))
+        # The id also names the capability's (empty) function toolset, which durable execution requires.
+        capabilities.append(
+            Capability[AgentDepsT](
+                id='researcher_instructions',
+                instructions=[DEFAULT_RESEARCHER_INSTRUCTIONS, *([instructions] if instructions else [])],
+            )
+        )
         capabilities.extend(
             [
                 WebSearch[AgentDepsT](local=True),

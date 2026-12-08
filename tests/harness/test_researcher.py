@@ -15,6 +15,7 @@ from pydantic_ai.messages import ModelResponse, TextPart
 from pydantic_ai.models.function import FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.native_tools import WebFetchTool, WebSearchTool
+from pydantic_ai_harness import HarnessDeprecationWarning
 from pydantic_ai_harness.researcher import DEFAULT_RESEARCHER_INSTRUCTIONS, Researcher, researcher_agent
 from pydantic_ai_harness.sub_agents import SubAgents
 from pydantic_ai_harness.tool_output_limits import ToolOutputLimits
@@ -100,23 +101,25 @@ def test_researcher_members_are_transparent() -> None:
     assert any(isinstance(capability, ToolOutputLimits) for capability in delegate_capabilities)
 
 
-def test_researcher_threads_instructions() -> None:
+def test_researcher_appends_instructions_to_the_defaults() -> None:
     researcher = Researcher(instructions='Custom instructions')
 
     capability = next(capability for capability in researcher.capabilities if isinstance(capability, Capability))
-    assert capability.get_instructions() == ['Custom instructions']
+    assert capability.get_instructions() == [DEFAULT_RESEARCHER_INSTRUCTIONS, 'Custom instructions']
 
 
-def test_researcher_none_disables_instructions() -> None:
-    researcher = Researcher(instructions=None)
-
-    assert not any(isinstance(capability, Capability) for capability in researcher.capabilities)
-
-
-def test_researcher_empty_subagents_disables_delegation() -> None:
-    researcher = Researcher(subagents=[])
+def test_researcher_empty_sub_agents_disables_delegation() -> None:
+    researcher = Researcher(sub_agents=[])
 
     assert not any(isinstance(capability, SubAgents) for capability in researcher.capabilities)
+
+
+def test_researcher_subagents_is_a_deprecated_alias() -> None:
+    with pytest.warns(HarnessDeprecationWarning, match=r'`Researcher\(subagents=\.\.\.\)` has been renamed'):
+        researcher = Researcher(subagents=[])
+    assert not any(isinstance(capability, SubAgents) for capability in researcher.capabilities)
+    with pytest.raises(TypeError, match='Pass `sub_agents` only'):
+        Researcher(subagents=[], sub_agents=[])
 
 
 def test_researcher_for_agent_preserves_subclass() -> None:
