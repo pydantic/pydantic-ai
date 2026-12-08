@@ -2288,6 +2288,14 @@ A later <pyai:context> element with the same id replaces the earlier one and sta
         assert any(r.name == 'greeting' for r in resources)
         assert resources == cached
 
+    async def test_list_resources_caches_when_enabled(self, fastmcp_server: FastMCP[None]):
+        toolset = MCPToolset(fastmcp_server)
+        async with toolset:
+            first = await toolset.list_resources()
+            assert toolset._cached_resources is not None  # pyright: ignore[reportPrivateUsage]
+            second = await toolset.list_resources()
+        assert first == second
+
     async def test_list_resources_no_caching_when_disabled(self, fastmcp_server: FastMCP[None]):
         toolset = MCPToolset(fastmcp_server, cache_resources=False)
         async with toolset:
