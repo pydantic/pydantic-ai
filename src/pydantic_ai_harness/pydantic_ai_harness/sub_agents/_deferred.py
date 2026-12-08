@@ -314,7 +314,12 @@ def delegated_results(
                 mapping.pop(flat, None)
         routed.approvals[call.tool_call_id] = ToolApproved()
         routed.metadata[call.tool_call_id] = {
-            STATE_KEY: {**state, 'results': _RESULTS.dump_python(wrap_plain_call_values(child_results), mode='json')}
+            STATE_KEY: {
+                **state,
+                'results': _RESULTS.dump_python(
+                    wrap_plain_call_values(child_results, by_alias=False), mode='json', by_alias=False
+                ),
+            }
         }
     return routed
 

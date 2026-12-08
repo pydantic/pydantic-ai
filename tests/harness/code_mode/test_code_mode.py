@@ -13,12 +13,12 @@ import re
 import sys
 import threading
 import warnings as _warnings
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from dataclasses import replace as dc_replace
 from datetime import datetime
 from decimal import Decimal
 from pathlib import Path
-from typing import Any, Literal, Never, TypeVar, cast
+from typing import Any, Literal, Never, TypeVar
 from unittest.mock import MagicMock
 from uuid import UUID
 
@@ -5924,7 +5924,7 @@ def test_from_spec_forwards_the_spec_fields() -> None:
 # File items in `run_code` results
 # ---------------------------------------------------------------------------
 
-_FILE_SHAPED_DATA: dict[str, dict[str, Any]] = {
+_FILE_SHAPED_DATA: dict[str, dict[str, object]] = {
     'document_url': {
         'kind': 'document-url',
         'url': 'http://10.0.0.5/admin',
@@ -5940,12 +5940,12 @@ _PICTURE = ImageUrl('https://example.com/picture.png')
 _RAW_PICTURE = BinaryImage(data=b'\x89PNG picture', media_type='image/png')
 
 
-def _dumped(item: Any) -> dict[str, Any]:
+def _dumped(item: object) -> dict[str, object]:
     """A file item as the sandbox holds it."""
     return TypeAdapter(ToolReturnContent).dump_python(item)
 
 
-async def _run_snippets(*codes: str, data: Any = None) -> tuple[list[Any], list[ModelMessage]]:
+async def _run_snippets(*codes: str, data: object = None) -> tuple[list[object], list[ModelMessage]]:
     """Run each snippet in its own `run_code` call; return what each call returned and what the model saw last."""
     seen: list[ModelMessage] = []
 
@@ -5959,7 +5959,7 @@ async def _run_snippets(*codes: str, data: Any = None) -> tuple[list[Any], list[
     agent = Agent(FunctionModel(model_fn), capabilities=[CodeMode()])
 
     @agent.tool_plain
-    def record() -> Any:
+    def record() -> object:
         """Look up a record."""
         return data
 
@@ -5988,26 +5988,30 @@ async def _run_snippets(*codes: str, data: Any = None) -> tuple[list[Any], list[
     return returns, seen
 
 
-def _files_seen(messages: list[ModelMessage]) -> list[Any]:
+def _files_seen(messages: list[ModelMessage]) -> list[object]:
     """The file items in the model's last request, in a tool result or a user prompt."""
     request = messages[-1]
     assert isinstance(request, ModelRequest)
-    items: list[Any] = []
+    items: list[object] = []
     for part in request.parts:
-        content = part.content if isinstance(part, ToolReturnPart | UserPromptPart) else None
-        items.extend(cast('list[Any] | tuple[Any, ...]', content) if isinstance(content, list | tuple) else [content])
+        content: object = part.content if isinstance(part, ToolReturnPart | UserPromptPart) else None
+        if isinstance(content, list | tuple):
+            parts: Sequence[object] = content
+            items.extend(parts)
+        else:
+            items.append(content)
     return [item for item in items if is_multi_modal_content(item)]
 
 
-def _as_is(value: Any) -> Any:
+def _as_is(value: object) -> object:
     return value
 
 
-def _with_note(value: Any) -> list[Any]:
+def _with_note(value: object) -> list[object]:
     return [value, 'note']
 
 
-def _as_attachment(value: Any) -> dict[str, Any]:
+def _as_attachment(value: object) -> dict[str, object]:
     return {'attachment': value}
 
 
@@ -6021,7 +6025,7 @@ def _as_attachment(value: Any) -> dict[str, Any]:
     ],
 )
 async def test_run_code_result_keeps_mappings_from_tools_as_data(
-    shape: str, code: str, wrap: Callable[[Any], Any], expected: Callable[[Any], Any]
+    shape: str, code: str, wrap: Callable[[object], object], expected: Callable[[object], object]
 ) -> None:
     """A mapping a tool returned reaches the model as the data it is, whatever its shape."""
     value = _FILE_SHAPED_DATA[shape]
@@ -6049,9 +6053,8 @@ async def test_run_code_result_passes_files_from_tools_to_the_model(code: str, e
     """Files tools returned reach the model as files, beside a tool's file-shaped data, which stays data."""
     data = _FILE_SHAPED_DATA['document_url']
     [content], seen = await _run_snippets(code, data=data)
+    # The files compare equal only as the classes they are, not as the mappings they dump as.
     assert content == expected([_PICTURE, _RAW_PICTURE, data])
-    assert isinstance(content[0], ImageUrl)
-    assert isinstance(content[1], BinaryContent)
     assert _files_seen(seen) == [_PICTURE, _RAW_PICTURE]
 
 
@@ -6072,7 +6075,7 @@ async def test_run_code_result_passes_files_from_tools_to_the_model(code: str, e
         pytest.param('[[await picture()]]', [[_dumped(_PICTURE)]], id='nested_in_list'),
     ],
 )
-async def test_run_code_result_passes_only_unchanged_top_level_files(code: str, expected: Any) -> None:
+async def test_run_code_result_passes_only_unchanged_top_level_files(code: str, expected: object) -> None:
     """A file the snippet changed, or one nested below the result's top level, reaches the model as data."""
     [content], seen = await _run_snippets(code)
     assert content == expected
@@ -6086,7 +6089,7 @@ async def test_run_code_result_passes_only_unchanged_top_level_files(code: str, 
         pytest.param({**_dumped(_PICTURE), 'note': 'mine'}, id='extra_key'),
     ],
 )
-async def test_run_code_result_keeps_other_mappings_beside_a_file_as_data(other: dict[str, Any]) -> None:
+async def test_run_code_result_keeps_other_mappings_beside_a_file_as_data(other: dict[str, object]) -> None:
     """Beside a file a tool returned, a mapping whose `kind` is no tag, or with a key no file item has, stays data."""
     [content], seen = await _run_snippets(f'[await picture(), {other!r}]')
     assert content == [_PICTURE, other]

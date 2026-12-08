@@ -278,4 +278,8 @@ async def _ask(
         results = await await_maybe(handler(ctx, requests, token))
     else:
         results = await await_maybe(await run_in_executor(handler, ctx, requests, token))
-    return None if results is None else _RESULTS_ADAPTER.dump_python(wrap_plain_call_values(results), mode='json')
+    return (
+        None
+        if results is None
+        else _RESULTS_ADAPTER.dump_python(wrap_plain_call_values(results, by_alias=False), mode='json', by_alias=False)
+    )

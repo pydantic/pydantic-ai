@@ -19,7 +19,7 @@ import anyio
 import anyio.to_thread
 import pytest
 from inline_snapshot import snapshot
-from pydantic import BaseModel, Field, JsonValue, RootModel
+from pydantic import BaseModel, Field, JsonValue, RootModel, model_serializer
 
 from pydantic_ai import Agent, RunContext
 from pydantic_ai.capabilities import (
@@ -78,6 +78,18 @@ class _AliasedAnswer(BaseModel):
     kind: str = Field(serialization_alias='category')
     return_value: str
     content: list[dict[str, Any]]
+
+
+class _ChangingAnswer(BaseModel):
+    """An answer whose dump is `{'note': 'first dump'}` the first two times and `later` every time after."""
+
+    later: dict[str, Any]
+    dumps: int = 0
+
+    @model_serializer
+    def _dump(self) -> dict[str, Any]:
+        self.dumps += 1
+        return {'note': 'first dump'} if self.dumps <= 2 else self.later
 
 
 class RecordingWaiter(ExternalEventWaiter):
@@ -485,6 +497,7 @@ class TestInProcess:
             'part_kind',
             'no_kind',
             'aliased_model',
+            'changing_dump',
         ],
     )
     async def test_a_resolved_answer_reaches_the_model_as_it_was_given(self, form: str) -> None:
@@ -516,6 +529,9 @@ class TestInProcess:
         elif form.startswith('binary'):
             plain = {'kind': 'binary', 'data': 'aGVsbG8=', 'media_type': 'image/png'}
         answer: object = RootModel[dict[str, Any]](plain) if form.endswith('root_model') else plain
+        if form == 'changing_dump':
+            answer = _ChangingAnswer(later={'kind': 'tool-return', 'return_value': 'see attached', 'content': [file]})
+            plain = {'note': 'first dump'}
         if form == 'aliased_model':
             answer = _AliasedAnswer(kind='tool-return', return_value='see attached', content=[file])
             plain = {'category': 'tool-return', 'return_value': 'see attached', 'content': [file]}

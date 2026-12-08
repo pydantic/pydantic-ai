@@ -398,11 +398,11 @@ def _settle(token: str, *, payload: JsonValue = None, error: ExternalEventError 
 
 def _to_json(payload: object) -> JsonValue:
     """The JSON form of a payload, as it would arrive through a durable engine."""
-    if isinstance(payload, DeferredToolResults):
-        # Read back, a plain `calls` value that spells a call result would become that result.
-        payload = wrap_plain_call_values(payload)
     try:
-        return to_jsonable_python(payload)
+        if isinstance(payload, DeferredToolResults):
+            # Read back, a plain `calls` value that spells a call result would become that result.
+            payload = wrap_plain_call_values(payload, by_alias=True)
+        return to_jsonable_python(payload, by_alias=True)
     except PydanticSerializationError as error:
         raise UserError(f'The payload for an external event must be JSON-serializable: {error}') from error
 

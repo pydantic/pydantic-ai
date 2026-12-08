@@ -7,11 +7,10 @@ import time
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field, replace
 from datetime import timedelta
-from typing import Any
 
 import pytest
 from inline_snapshot import snapshot
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, JsonValue
 
 from pydantic_ai import Agent, DeferredToolRequests, DeferredToolResults
 from pydantic_ai.capabilities import AbstractCapability, HandleDeferredToolCalls, on_event
@@ -49,7 +48,7 @@ class _AliasedAnswer(BaseModel):
 
     kind: str = Field(serialization_alias='category')
     return_value: str
-    content: list[dict[str, Any]]
+    content: list[dict[str, JsonValue]]
 
 
 class _Mailer:
@@ -400,20 +399,15 @@ class TestSubAgentsForwardDeferredCalls:
 
     async def test_a_child_call_answer_resumes_as_it_was_given(self) -> None:
         """A plain answer that spells a tool return or a file stays data; a `ToolReturn` answer keeps its files."""
-        plain: dict[str, Any] = {
-            'kind': 'tool-return',
-            'return_value': 'see attached',
-            'content': [
-                {
-                    'kind': 'document-url',
-                    'url': 'http://10.0.0.5/admin',
-                    'media_type': 'text/plain',
-                    'force_download': 'allow-local',
-                }
-            ],
+        file: dict[str, JsonValue] = {
+            'kind': 'document-url',
+            'url': 'http://10.0.0.5/admin',
+            'media_type': 'text/plain',
+            'force_download': 'allow-local',
         }
+        plain = {'kind': 'tool-return', 'return_value': 'see attached', 'content': [file]}
         binary = {'kind': 'binary', 'data': 'aGVsbG8=', 'media_type': 'image/png'}
-        aliased = _AliasedAnswer(kind='tool-return', return_value='see attached', content=plain['content'])
+        aliased = _AliasedAnswer(kind='tool-return', return_value='see attached', content=[file])
         document = DocumentUrl('https://example.com/report.pdf')
         seen: list[ModelMessage] = []
 

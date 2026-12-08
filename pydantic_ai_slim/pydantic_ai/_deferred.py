@@ -314,34 +314,31 @@ _CALL_RESULT_TAGS = frozenset({'tool-return', 'tool-failed', 'model-retry', 'ret
 """The tags by which `DeferredToolCallResult` reads a value as one of its members."""
 
 
-def wrap_plain_call_values(results: DeferredToolResults) -> DeferredToolResults:
-    """`results`, with each plain `calls` value that would read back as a call result wrapped in its `ToolReturn`.
+def wrap_plain_call_values(results: DeferredToolResults, *, by_alias: bool) -> DeferredToolResults:
+    """`results`, with each plain `calls` value replaced by its JSON form, wrapped in a `ToolReturn` if it needs one.
 
     A plain value stands for `ToolReturn(value)` (see `to_tool_call_results`). Serialized, though, a value whose
     dump is a mapping with a `kind` of, say, `'tool-return'` is indistinguishable from the result it spells, and
     would read back as that result. Serialize this instead of `results` wherever the serialized form is read back,
-    so each value reads back as what it was. Any other plain value already reads back as the data it dumps as.
+    passing the `by_alias` the serialization uses, so each value reads back as what it was. Each value is dumped
+    once, and the dump that was checked is the one serialized; any other plain value reads back as that data.
     """
     call_result_types = _utils.get_union_args(DeferredToolCallResult)
-    calls = {
-        tool_call_id: ToolReturn(value)
-        if not isinstance(value, call_result_types) and _dumps_as_call_result(value)
-        else value
-        for tool_call_id, value in results.calls.items()
-    }
+    calls: dict[str, Any] = {}
+    for tool_call_id, value in results.calls.items():
+        if isinstance(value, call_result_types):
+            calls[tool_call_id] = value
+        else:
+            dumped = to_jsonable_python(value, by_alias=by_alias)
+            calls[tool_call_id] = ToolReturn(dumped) if _is_call_result_dump(dumped) else dumped
     return replace(results, calls=calls)
 
 
-def _dumps_as_call_result(value: Any) -> bool:
-    """Whether `value`'s JSON dump is a mapping `DeferredToolCallResult` would read back as one of its members.
-
-    Each place that serializes deferred results may dump a model by its field names or by its aliases, so a dump of
-    either kind counts. A `kind` that isn't a string can't be told from a tag without failing, so that counts too.
-    """
-    return any(_is_call_result_dump(to_jsonable_python(value, by_alias=by_alias)) for by_alias in (False, True))
-
-
 def _is_call_result_dump(dumped: Any) -> bool:
+    """Whether a JSON dump is a mapping `DeferredToolCallResult` would read back as one of its members.
+
+    A `kind` that isn't a string can't be told from a tag without failing, so that counts too.
+    """
     if not isinstance(dumped, dict):
         return False
     mapping = cast(dict[str, Any], dumped)
