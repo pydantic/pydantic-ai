@@ -240,6 +240,50 @@ Excerpts quoted when the conversation was compacted. Their sources are as the su
 
         assert summarize.calls == 1
 
+    async def test_a_suspended_record_is_cancelled_and_left_to_the_next_handler(self):
+        class Cancelling(FunctionModel):
+            cancelled: list[ModelResponse] = []
+
+            async def cancel_suspended_response(self, response: ModelResponse) -> None:
+                self.cancelled.append(response)
+
+        suspended = ModelResponse(parts=[TextPart('<summary>s</summary>')], state='suspended')
+        model = Cancelling(Recorder(record=suspended))
+        summarize = Summarize()
+        agent = Agent(model, capabilities=[InContextCompaction(), summarize])
+
+        await agent.run('next', message_history=history(), compact={'reason': 'threshold'})
+
+        assert model.cancelled == [suspended]
+        assert summarize.calls == 1
+
+    async def test_a_forced_tool_choice_is_sent_as_auto(self):
+        class Booking(BaseModel):
+            flight: str
+
+        recorder = Recorder(record='<summary>s</summary>')
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            response = recorder(messages, info)
+            if response.parts != [TextPart('done')]:
+                return response
+            return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, {'flight': 'FL123'})])
+
+        agent = Agent(
+            FunctionModel(respond),
+            output_type=Booking,
+            model_settings={'tool_choice': ['final_result']},
+            capabilities=[InContextCompaction()],
+        )
+
+        await agent.run('next', message_history=history(), compact=True, conversation_id='conv-1')
+
+        [(sent, info)] = recorder.compactions
+        assert info.model_settings is not None
+        assert info.model_settings.get('tool_choice') == 'auto'
+        assert isinstance(last := sent[-1], ModelRequest)
+        assert last.conversation_id == 'conv-1'
+
     async def test_a_skipped_record_is_priced(self):
         unpriced = ModelResponse(
             parts=[TextPart('no record')], usage=RECORD_USAGE, model_name='gpt-4o', provider_name='openai'

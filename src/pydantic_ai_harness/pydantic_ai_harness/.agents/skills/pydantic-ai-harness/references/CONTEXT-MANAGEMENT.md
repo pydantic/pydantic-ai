@@ -200,6 +200,16 @@ Under Temporal, failed summary operations still propagate as `ActivityError` wra
 `ApplicationError`: capability operations do not yet rebuild the model errors this recovery path
 catches. This gap is tracked in [#12291](https://github.com/pydantic/pydantic-ai/issues/12291).
 
+### `InContextCompaction`
+
+`InContextCompaction(instruction=..., max_quotes=8, max_quote_chars=400)`: opt-in; a `compact_history`
+handler that asks the conversation's own model, with its settings and tools, for a record (a third-person
+summary and verbatim quotes) appended to the cached prefix, so it is cheap while the prompt cache is warm.
+The summary becomes a request-side `CompactionPart`; quotes follow it as unverified data. Pins and the
+standing system prompt are kept. A reply with no `<summary>` raises on a `'manual'` compaction and otherwise
+falls through to the next handler (`compaction.skipped='no_record'`), so list a summarizer after it;
+`'context_overflow'` always falls through.
+
 ### `RelevanceCompaction`
 
 `RelevanceCompaction(model, *, summarizer=None, max_tokens=None, max_fraction=None, target_tokens=None, target_fraction=None, keep_tokens=8_000, summary_input_tokens=30_000, judge_step_tokens=2_000, judge_context_tokens=500, judge_concurrency=8, truncated_result_chars=300, receipts=False, judge_capabilities=(), id='relevance_compaction')`:

@@ -10,6 +10,7 @@ from itertools import islice
 from typing import Any, Literal
 
 from pydantic_ai.capabilities import AbstractCapability, CompactionRequest, CompactionResult
+from pydantic_ai.direct import model_request
 from pydantic_ai.exceptions import UnexpectedModelBehavior
 from pydantic_ai.framing import neutralize_tags, register_tag, wrap
 from pydantic_ai.messages import (
@@ -21,6 +22,7 @@ from pydantic_ai.messages import (
     UserPromptPart,
 )
 from pydantic_ai.models import Model, ModelRequestParameters
+from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import RunContext
 from pydantic_ai_harness.compaction._pinning import reinject_pinned
 from pydantic_ai_harness.compaction._shared import keep_standing_system_prompt, record_failed_compaction
@@ -164,7 +166,8 @@ class InContextCompaction(AbstractCapability[Any]):
 
     It's opt-in, and it's only cheaper while the prompt cache is warm. Letting the model answer in text can change
     the request beyond the instruction: under tool output it no longer forces a tool call, which Anthropic counts as
-    a `tool_choice` change that leaves the history uncached, and native or prompted output is dropped.
+    a `tool_choice` change that leaves the history uncached; a `tool_choice` setting that forces a call is sent
+    as `'auto'`; and native or prompted output is dropped.
     Pinned parts are kept after the summary. When the record can't be parsed, a
     `'manual'` compaction raises [`UnexpectedModelBehavior`][pydantic_ai.exceptions.UnexpectedModelBehavior], and
     any other leaves the request to the next capability that compacts. A `'context_overflow'` is always left to
@@ -219,12 +222,20 @@ class InContextCompaction(AbstractCapability[Any]):
         model = conversation.model
         parameters = _text_parameters(conversation.parameters, model)
         # Prepared like the conversation's own request, so the prefix goes out as the bytes the provider cached.
-        sent = model.prepare_messages(_with_instruction(prefix, instruction), parameters)
-        response = await model.request(sent, conversation.settings, parameters)
-        filtered = response.finish_reason == 'content_filter'
+        sent = model.prepare_messages(_with_instruction(prefix, instruction, ctx.conversation_id), parameters)
+        response = await model_request(
+            model,
+            sent,
+            model_settings=_text_settings(conversation.settings),
+            model_request_parameters=parameters,
+            instrument=False,
+        )
+        if suspended := response.state == 'suspended':
+            # A background job this handler won't wait for.
+            await model.cancel_suspended_response(response)
         record = (
             None
-            if filtered
+            if suspended or response.finish_reason == 'content_filter'
             else _parse_record(
                 response.text or '',
                 tool_names=_tool_names(prefix, conversation.parameters),
@@ -271,12 +282,22 @@ def _turn_start(messages: Sequence[ModelMessage]) -> int:
     return start
 
 
-def _with_instruction(prefix: list[ModelMessage], instruction: str) -> list[ModelMessage]:
-    """*prefix* with *instruction* as a user prompt after it, in its last request if it ends with one."""
+def _with_instruction(prefix: list[ModelMessage], instruction: str, conversation_id: str | None) -> list[ModelMessage]:
+    """*prefix* with *instruction* as a user prompt after it, in its last request if it ends with one.
+
+    That request is stamped with the run's conversation, as the conversation's own request would be.
+    """
     part = UserPromptPart(instruction)
     if isinstance(last := prefix[-1], ModelRequest):
-        return [*prefix[:-1], replace(last, parts=[*last.parts, part])]
-    return [*prefix, ModelRequest(parts=[part])]
+        return [*prefix[:-1], replace(last, parts=[*last.parts, part], conversation_id=conversation_id)]
+    return [*prefix, ModelRequest(parts=[part], conversation_id=conversation_id)]
+
+
+def _text_settings(settings: ModelSettings | None) -> ModelSettings | None:
+    """*settings*, without a `tool_choice` that forces a tool call, which would leave no room for the record."""
+    if settings is None or settings.get('tool_choice') in (None, 'auto', 'none'):
+        return settings
+    return {**settings, 'tool_choice': 'auto'}
 
 
 def _text_parameters(parameters: ModelRequestParameters, model: Model) -> ModelRequestParameters:
