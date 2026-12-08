@@ -135,7 +135,7 @@ ROUTES_WITH_A_NATIVE_SYSTEM_MESSAGE: dict[str, Callable[[httpx2.AsyncClient], Mo
     'azure-chat': lambda client: OpenAIChatModel(
         'gpt-6-luna', provider=azure_gateway_provider(client), settings={'thinking': False}
     ),
-    'azure-responses': lambda client: OpenAIResponsesModel('gpt-6.1-sol', provider=azure_gateway_provider(client)),
+    'azure-responses': lambda client: OpenAIResponsesModel('gpt-6-luna', provider=azure_gateway_provider(client)),
     'bedrock-mantle': lambda client: infer_model(
         'bedrock-mantle:openai.gpt-5.6-luna',
         lambda _: BedrockMantleProvider(
