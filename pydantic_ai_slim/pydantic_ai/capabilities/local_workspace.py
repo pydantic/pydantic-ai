@@ -104,7 +104,7 @@ class LocalWorkspace(AbstractCapability[AgentDepsT]):
         # own doing, and stays unless the ceiling is below it.
         ceiling = self._authority_ceiling or 'operator'
         authority = lowest_authority((self.authority, ceiling))
-        path_authority = {
+        path_authority: dict[str, Authority] = {
             path: lowest_authority((level, ceiling)) for path, level in (self.path_authority or {}).items()
         }
         if authority != 'operator' or path_authority:

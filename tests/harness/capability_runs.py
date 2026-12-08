@@ -29,7 +29,7 @@ from pydantic_ai.messages import (
     ToolReturnPart,
 )
 from pydantic_ai.models import ModelRequestContext, ModelRequestParameters
-from pydantic_ai.tools import ToolDefinition
+from pydantic_ai.tools import AgentDepsT, ToolDefinition
 from pydantic_ai_harness.background_tools import BackgroundToolResultPart
 
 from .. import capability_cases as core
@@ -175,7 +175,7 @@ class RouteRun:
     """The parameters of the run's last model request, such as the tools it offered."""
 
 
-def lowered(capability: AbstractCapability[None], authority: Authority) -> AbstractCapability[None]:
+def lowered(capability: AbstractCapability[AgentDepsT], authority: Authority) -> AbstractCapability[AgentDepsT]:
     """`capability` lowered to `authority`, except a workspace: it holds where the calls' files live and is no content
     source, and lowering it would lower the authority of every file in it, which `CapabilityCreation` refuses to run in."""
     return capability if isinstance(capability, LocalWorkspace) else capability.with_authority(authority)

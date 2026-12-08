@@ -116,7 +116,7 @@ class DeferredCapabilityLoader(AbstractCapability[AgentDepsT]):
                 description = await SystemPromptRunner[AgentDepsT](description).run(
                     ctx._attributed_to(capability)  # pyright: ignore[reportPrivateUsage]
                 )
-            authority = capability._effective_authority  # pyright: ignore[reportPrivateUsage]
+            authority = capability._effective_authority
             if authority != 'operator':
                 # What a lower authority wrote is never in the operator's prefix: only the id is.
                 if description:
