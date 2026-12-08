@@ -171,7 +171,8 @@ class Instrumentation(AbstractCapability[Any]):
     # a run — if the agent loop ever issues concurrent model requests, accesses to
     # these fields would race.
     _agent_name: str = field(default='agent', repr=False, init=False)
-    _new_message_index: int = field(default=0, repr=False, init=False)
+    _run_start: int = field(default=0, repr=False, init=False)
+    """How many messages the run's history held when it started."""
     _run_usage: RunUsage = field(default_factory=RunUsage, repr=False, init=False)
     """Usage this run recorded while its span was open, credited by `_usage_attribution`.
 
@@ -179,6 +180,8 @@ class Instrumentation(AbstractCapability[Any]):
     what a delegate records is the delegate's; this holds only what this run recorded itself.
     """
     _last_messages: list[ModelMessage] | None = field(default=None, repr=False, init=False)
+    _last_added_messages: list[ModelMessage] = field(default_factory=list[ModelMessage], repr=False, init=False)
+    """The messages this run had added when it sent `_last_messages`, including any a capability left out of it."""
     _last_model_request_parameters: ModelRequestParameters | None = field(default=None, repr=False, init=False)
     _last_formatted_instructions: str | None | Unset = field(default=UNSET, repr=False, init=False)
     """Last formatted instructions sent to the model, or `UNSET` before the first request."""
@@ -269,7 +272,7 @@ class Instrumentation(AbstractCapability[Any]):
         """Return a fresh copy for per-run state isolation."""
         inst = replace(self)
         inst._agent_name = (ctx.agent.name if ctx.agent else None) or 'agent'
-        inst._new_message_index = len(ctx.messages)
+        inst._run_start = len(ctx.messages)
         # Usage this run's span is accountable for, credited by `_usage_attribution` for as long as
         # the span is open in `wrap_run`; see `_run_span_end_attributes`.
         inst._run_usage = RunUsage()
@@ -426,15 +429,28 @@ class Instrumentation(AbstractCapability[Any]):
         }
 
         if new_messages is None:
-            # A failed run keeps the boundary counted when it started, in `ModelMessage`s rather than
-            # `pydantic_ai.all_messages` entries, so it can be off: https://github.com/pydantic/pydantic-ai/issues/14963
-            new_message_index = self._new_message_index
-        else:
-            # Counted in `pydantic_ai.all_messages` entries, not `ModelMessage`s: a request makes one entry
-            # per role, so a system prompt and a user prompt make two.
-            new_message_index = len(otel_messages) - len(
-                settings.messages_to_otel_messages(list(new_messages), mcp_url_ids=history_ids)
+            # A failed run records the last request it sent, which ends with the run's own messages. They start at the
+            # first message carrying this run's `run_id` or a part the run added, like a request that merged the run's
+            # first request into an earlier one, or at the length of the history the run started with if that comes
+            # first, as when a history processor rebuilt the run's first message without either. There are never more
+            # of them than the run added, and that wins: a processor can put messages ahead of the history, and a
+            # request the run resumed without a prompt carries its `run_id` too.
+            added = self._last_added_messages
+            added_parts = {id(part) for message in added for part in message.parts}
+            first = next(
+                (
+                    index
+                    for index, message in enumerate(message_history)
+                    if message.run_id == ctx.run_id or any(id(part) in added_parts for part in message.parts)
+                ),
+                len(message_history),
             )
+            new_messages = message_history[max(min(first, self._run_start), len(message_history) - len(added)) :]
+        # Counted in `pydantic_ai.all_messages` entries, not `ModelMessage`s: a request makes one entry
+        # per role, so a system prompt and a user prompt make two.
+        new_message_index = len(otel_messages) - len(
+            settings.messages_to_otel_messages(list(new_messages), mcp_url_ids=history_ids)
+        )
         if new_message_index > 0:
             attrs['pydantic_ai.new_message_index'] = new_message_index
 
@@ -478,6 +494,8 @@ class Instrumentation(AbstractCapability[Any]):
     ) -> ModelResponse:
         def track_request(context: ModelRequestContext) -> None:
             self._last_messages = context.messages
+            added = ctx._appended_messages  # pyright: ignore[reportPrivateUsage]
+            self._last_added_messages = (added.messages or [])[added.new_message_index :]
             self._last_model_request_parameters = context.model_request_parameters
             current_instructions = get_instructions(context.messages, context.model_request_parameters)
             if not isinstance(self._last_formatted_instructions, Unset):
