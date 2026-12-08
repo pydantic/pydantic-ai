@@ -1,9 +1,9 @@
 """Conversation state and run-scoped capability plugins."""
 
-import configparser
 import logging
 import os
 import sqlite3
+import subprocess
 import sys
 import weakref
 from collections.abc import AsyncIterable, Awaitable, Callable, Generator, Mapping, Sequence
@@ -589,17 +589,28 @@ def global_files_authority(paths: Sequence[str], *, working_dir: str | Path) -> 
 
 
 def _submodule_paths(working_dir: Path) -> list[str]:
-    """The paths `working_dir/.gitmodules` gives to git submodules, relative to `working_dir`; none when unreadable."""
-    parser = configparser.RawConfigParser(strict=False, inline_comment_prefixes=('#', ';'))
-    try:
-        parser.read_string((working_dir / '.gitmodules').read_text(encoding='utf-8', errors='replace'))
-    except (OSError, configparser.Error):
+    """The paths `working_dir/.gitmodules` gives to git submodules, relative to `working_dir`, as git reads them.
+
+    None when there is no `.gitmodules`, git can't read it, or git isn't installed.
+    """
+    if not (gitmodules := working_dir / '.gitmodules').is_file():
         return []
-    return [
-        path
-        for section in parser.sections()
-        if section.startswith('submodule ') and (path := parser.get(section, 'path', fallback='').strip().strip('"'))
+    command = [
+        'git',
+        'config',
+        '--file',
+        str(gitmodules),
+        '--no-includes',
+        '--null',
+        '--get-regexp',
+        r'^submodule\..*\.path$',
     ]
+    try:
+        output = subprocess.run(command, capture_output=True, check=True, timeout=10).stdout
+    except (OSError, subprocess.SubprocessError):
+        return []
+    entries = output.decode('utf-8', errors='replace').split('\0')
+    return [path for entry in entries if (path := entry.partition('\n')[2])]
 
 
 def _resolved(path: Path) -> Path | None:
@@ -617,8 +628,9 @@ def untrusted_paths_authority(
 
     That is `DEFAULT_UNTRUSTED_PATHS`, the git submodules `.gitmodules` lists, and `extra`, the `workspace.untrusted_paths`
     setting. A folder whose `authority` is `'none'` already has every path there, so it adds nothing. Only `extra`
-    may name a path outside `working_dir`, absolute or with `~`; any other entry, and a relative `extra` entry, that
-    resolves outside it is skipped, so naming it does not bring the target into the workspace.
+    may name a path outside `working_dir`, absolute or with `~`. A default or submodule that resolves outside it is
+    skipped, so naming it does not bring the target into the workspace; a relative `extra` entry is kept wherever its
+    links lead, as it caps the link itself.
     """
     if authority == 'none':
         return None
@@ -632,7 +644,9 @@ def untrusted_paths_authority(
     entries: dict[str, Authority] = {path: 'none' for path in own if not path.startswith('~') and inside(path)}
     for raw in extra:
         with suppress(RuntimeError):  # An unknown `~user`.
-            if (path := Path(raw).expanduser()).is_absolute() or inside(raw):
+            if (path := Path(raw).expanduser()).is_absolute() or Path(os.path.normpath(root / raw)).is_relative_to(
+                root
+            ):
                 entries[str(path)] = 'none'
     return entries or None
 

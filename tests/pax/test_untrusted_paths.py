@@ -177,6 +177,9 @@ def test_untrusted_paths_authority(tmp_path: Path) -> None:
     assert set(paths.values()) == {'none'}
     assert {'real', 'node_modules', '/abs/shared', str(Path('~/code').expanduser())} <= paths.keys()
     assert not {'vendor', 'linked'} & paths.keys()
+    # Your relative entry for a link leaving the folder caps the link, without bringing in its target.
+    assert (untrusted_paths_authority(['linked'], working_dir=folder) or {}).get('linked') == 'none'
+    assert 'escape' not in str(untrusted_paths_authority(['../escape'], working_dir=folder))
     assert not any(key.startswith('~') for key in paths), 'an unknown `~user` is skipped'
     assert untrusted_paths_authority([], working_dir=folder, authority='none') is None
 
@@ -187,6 +190,9 @@ def test_untrusted_paths_authority(tmp_path: Path) -> None:
         not {str(Path('~/.claude').expanduser()), '~/.claude', '/etc'}
         & (untrusted_paths_authority([], working_dir=folder) or {}).keys()
     )
+    # Git reads section names in any case, and a quoted `#` isn't a comment.
+    (folder / '.gitmodules').write_text('[SubModule "a"]\n\tpath = "dep #1" # pinned\n')
+    assert 'dep #1' in (untrusted_paths_authority([], working_dir=folder) or {})
     (folder / '.gitmodules').write_text('[core]\n\tpath = other\n')
     assert 'other' not in (untrusted_paths_authority([], working_dir=folder) or {})
     (folder / '.gitmodules').write_text('not a config')

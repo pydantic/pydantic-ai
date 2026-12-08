@@ -382,7 +382,7 @@ skills in them reach the model as the repository's data, as in an untrusted fold
 ```
 
 Entries are relative to the workspace unless they are absolute or start with `~`. A path that
-does not exist is harmless, and a relative entry that is a link leaving the folder is skipped.
+does not exist is harmless, and a relative entry that is a link leaving the folder caps that link.
 Only the voice of the files changes: the agent still reads, edits, and runs code in these
 paths. Only you set `workspace.untrusted_paths`: like other user-only settings, a project file
 that sets it stops startup. The setting applies from the next prompt, and `pax acp` applies it
