@@ -93,7 +93,8 @@ def compacted_on_the_wire(capture: RequestCapture, model: Model) -> dict[str, An
     The follow-up is the request sent after the compaction, which carries the provider's compaction item first: the
     history keeps the messages it compacted, but the provider is only sent the window from its own compaction on.
     """
-    bodies = list(zip(capture.paths, capture.bodies()))
+    # The recorded bodies are arbitrary JSON: read them as such, as the provider's request shapes differ.
+    bodies: list[tuple[str, dict[str, Any]]] = list(zip(capture.paths, capture.bodies()))
     if model.system == 'openai':
         [compact] = [body for uri, body in bodies if uri.endswith('/responses/compact')]
         # `/responses/compact` answers with one `CompactedResponse`: the SDK's `responses.compact()` takes no `stream`.
