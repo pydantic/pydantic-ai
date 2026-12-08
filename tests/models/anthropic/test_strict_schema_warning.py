@@ -49,7 +49,10 @@ def _lookup(name: str, strict: bool | None, schema: JsonSchema = _ORDER_SCHEMA) 
 
 
 async def test_warning_names_each_lossy_tool_and_the_request_keeps_its_constraints(allow_model_requests: None):
-    """Every strict tool warns by name with what was removed, and the request carries the transformed schema.
+    """Every strict tool that lost a keyword warns by name with what was removed; the request keeps the transform.
+
+    `lookup_invoice` loses two keywords, so the sorted, comma-joined list in the message is pinned. `lookup_plain`
+    has nothing to lose and stays silent: it is here to show that `strict=True` alone does not warn.
 
     A mock transport rather than a recording: the claim is what goes out on the wire, and the response is a stub.
     An explicit `max_tokens` keeps the request from being streamed behind the scenes.
@@ -75,7 +78,7 @@ async def test_warning_names_each_lossy_tool_and_the_request_keeps_its_constrain
     def lookup_order(order_id: Annotated[str, Field(pattern='^ORD-[0-9]{6}$')]) -> str:
         return order_id  # pragma: no cover
 
-    def lookup_invoice(invoice_id: Annotated[str, Field(pattern='^INV-[0-9]{6}$')]) -> str:
+    def lookup_invoice(invoice_id: Annotated[str, Field(pattern='^INV-[0-9]{6}$', min_length=11)]) -> str:
         return invoice_id  # pragma: no cover
 
     def lookup_plain(plain_id: str) -> str:
@@ -94,7 +97,7 @@ async def test_warning_names_each_lossy_tool_and_the_request_keeps_its_constrain
     assert [str(w.message) for w in record] == [
         "Tool 'lookup_order': the schema keywords `pattern` were removed or moved into the description by "
         "Anthropic's strict-schema transformation, so the model may not enforce them.",
-        "Tool 'lookup_invoice': the schema keywords `pattern` were removed or moved into the description by "
+        "Tool 'lookup_invoice': the schema keywords `minLength`, `pattern` were removed or moved into the description by "
         "Anthropic's strict-schema transformation, so the model may not enforce them.",
     ]
     [body] = bodies
