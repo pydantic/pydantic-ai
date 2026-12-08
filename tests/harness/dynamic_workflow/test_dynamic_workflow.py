@@ -54,6 +54,7 @@ from pydantic_ai_harness.dynamic_workflow import (
     WorkflowResourceLimits,
 )
 from tests.harness._recording_durability import RecordingDurability
+from tests.harness.dynamic_workflow._concurrent_sub_agents import EXPECTED, build_orchestrator, summarize_model
 
 from .._deferred_tools import asking_agent, deferring_agent, pending_agent
 from ._concurrent_sub_agents import DeferredStarts
@@ -1047,6 +1048,15 @@ async def test_a_cancelled_durable_sub_agent_charges_what_it_added() -> None:
     with pytest.raises(asyncio.CancelledError):
         await _run_script(ts, "await sub(task='x')", ctx)
     assert ctx.usage.requests == 1
+
+
+async def test_sub_agents_on_an_engine_without_start_order_run_concurrently_under_a_plain_orchestrator() -> None:
+    """Only a delegate on an engine that identifies units by start order needs a durable orchestrator to overlap."""
+    calls: list[str] = []
+    orchestrator = build_orchestrator(RecordingDurability, summarize_model(calls), durable_orchestrator=False)
+    # Alpha's model waits for beta's sub-agent to finish, so the calls must overlap.
+    assert (await orchestrator.run('Summarize alpha and beta')).output == EXPECTED
+    assert calls[-1] == 'alpha 3'
 
 
 async def test_sub_agent_usage_limits_replace_parent_usage_limits() -> None:

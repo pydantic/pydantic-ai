@@ -1630,13 +1630,21 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
         """
         return None
 
+    @property
+    def identifies_units_by_start_order(self) -> bool:
+        """Whether the engine identifies each recorded unit by the order units start in.
+
+        Concurrent work on such an engine needs units of its own (see `dispatch_concurrent_unit`).
+        """
+        return self.engine_spec._steps_identified_by_start_order  # pyright: ignore[reportPrivateUsage]
+
     async def can_scope_concurrent_units(self, ctx: RunContext[AgentDepsT]) -> bool:
         """Whether work run through `dispatch_concurrent_unit` keeps its own recorded results on recovery.
 
         Not on an engine that identifies recorded units by start order unless it overrides this along with
         `dispatch_concurrent_unit`. Where it can't, such as on AWS Lambda, work must not run alongside other work.
         """
-        return not self.engine_spec._steps_identified_by_start_order  # pyright: ignore[reportPrivateUsage]
+        return not self.identifies_units_by_start_order
 
     def next_concurrent_unit_key(self, ctx: RunContext[AgentDepsT], kind: str) -> str:
         """A key for `dispatch_concurrent_unit` naming the next unit of `kind` in the run.

@@ -104,7 +104,7 @@ reports = await asyncio.gather(
 await summarizer(task='Summarize these review findings:\n' + '\n\n'.join(reports))
 ```
 
-Call sub-agents with `await` and a keyword-only `task`. `asyncio.gather` runs calls concurrently; the last expression supplies the tool result.
+Call sub-agents with `await` and a keyword-only `task`. `asyncio.gather` runs calls concurrently (except in the cases under [Running under other durable engines](#running-under-other-durable-engines)); the last expression supplies the tool result.
 
 Each call is an isolated `Agent.run` with its own model loop, history, tools, and output.
 Include all required context in `task`: calls do not remember earlier runs. Each run costs tokens;
@@ -423,7 +423,7 @@ The script runs in Monty, a subset of Python:
   unseeded `random` fail. `time.sleep` and `asyncio.sleep` really wait; with `max_duration_seconds` set,
   a script may sleep for at most that long in total.
 - `asyncio.gather(...)` takes positional awaitables but no keyword arguments, including
-  `return_exceptions=True`. It runs sub-agents and `asyncio.sleep` calls concurrently. Other task creation and wait APIs are
+  `return_exceptions=True`. It runs sub-agents and `asyncio.sleep` calls concurrently, except in the cases under [Running under other durable engines](#running-under-other-durable-engines). Other task creation and wait APIs are
   unavailable.
 
 Before a script runs, it is statically type-checked against the sub-agent signatures. An ordinary,
@@ -504,7 +504,10 @@ runs close to it can stop at a different point on replay and cause a `Nondetermi
 Inside a DBOS workflow, each call to a sub-agent that carries `DBOSDurability` runs in a
 [workflow of its own](https://ai.pydantic.dev/durable_execution/dbos/#parallel-tool-execution), so concurrent calls' steps
 recover apart. The same goes for `AbsurdDurability` and `PGTaskDurability`, whose steps are named
-after each call. A sub-agent that carries `DBOSDurability` checkpoints its model requests,
+after each call. That takes the orchestrator carrying the same durability: when it doesn't, or in a
+DBOS workflow recorded before units existed, calls to those sub-agents run one at a time, and the
+`call_scheduler` factory isn't called. A sub-agent that carries `DBOSDurability` checkpoints its model
+requests,
 MCP tool calls, and tools decorated with `@DBOS.step`, DBOS checks the roles those `@DBOS.step`
 tools require, and recovery runs on from its last checkpoint. Its other function tools run again on
 recovery, so put side effects in `@DBOS.step` tools. A sub-agent without `DBOSDurability` keeps no

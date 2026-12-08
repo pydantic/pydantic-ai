@@ -235,7 +235,8 @@ own checkpoints whatever order they start in. Changing which tool calls run conc
 step names, so let in-flight tasks finish before deploying such a change. Output tools and
 `durable=False` tools aren't scoped that way, so in a task they run one at a time, as do the calls a
 tool makes itself, such as `CodeMode`'s.
-Only what runs inside the tool call is scoped to it. Stay sequential if another capability's
+Only the steps Pydantic AI manages inside the tool call are scoped to it: a step made with the engine's
+SDK directly needs a call-specific name. Stay sequential if another capability's
 `wrap_tool_execute` awaits and records a durable step before it calls `handler`: that step is named
 as usual, so concurrent calls can reach it in a different order on replay.
 

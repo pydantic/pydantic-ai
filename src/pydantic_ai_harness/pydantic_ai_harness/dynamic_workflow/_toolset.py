@@ -358,6 +358,8 @@ async def _cannot_run_concurrently(ctx: RunContext[Any], agent: AbstractAgent[An
     if (found := _unit_durability(ctx, agent)) is None:
         return False
     durability, parent = found
+    if not durability.identifies_units_by_start_order:
+        return False
     return parent is None or not await durability.can_scope_concurrent_units(ctx)
 
 

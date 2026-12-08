@@ -507,3 +507,34 @@ async def test_dbos_background_calls_in_a_workspace_run_get_one_unit_each(dbos: 
     assert sorted(body_runs) == ['a', 'b', 'c']
     units = [w for w in await DBOS.list_workflows_async() if w.workflow_id.startswith(f'{workflow_id}-unit-')]
     assert len(units) == 3
+
+
+async def submitter(ctx: RunContext[None], label: str) -> str:
+    await ctx.workspace.write_text(f'{label}.txt', label)
+    await ctx.submit_output('final_result', {'response': True})
+    return label
+
+
+submit_agent = Agent(
+    FunctionModel(
+        lambda messages, info: ModelResponse(
+            parts=[ToolCallPart('submitter', {'label': label}, tool_call_id=label) for label in ('a', 'b')]
+        )
+    ),
+    name='dbos_submit_in_unit',
+    output_type=ToolOutput(bool),
+    tools=[submitter],
+    capabilities=[provider.capability(), DBOSDurability()],
+)
+
+
+@DBOS.workflow()
+async def submit_workflow() -> bool:
+    return (await submit_agent.run('go')).output
+
+
+async def test_dbos_submit_output_is_refused_in_a_unit(dbos: DBOS) -> None:
+    """Replaying a unit restores its result but not a submission, so a tool call in one can't submit the output."""
+    provider.reset()
+    with pytest.raises(UserError, match='cannot be called from a tool call that runs in a durable unit'):
+        await submit_workflow()

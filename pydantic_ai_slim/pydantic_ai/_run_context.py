@@ -997,6 +997,11 @@ class RunContext(Generic[RunContextAgentDepsT]):
                 in the same response becomes the final result.
             ModelRetry: If a submission from outside a tool call was rejected, carrying the feedback.
         """
+        if self._in_unit() is not self:
+            raise UserError(
+                '`submit_output` cannot be called from a tool call that runs in a durable unit of its own: replaying '
+                'the unit restores its result but not the submission.'
+            )
         submitter = self._live_output_submitter
         if submitter is None:
             raise UserError(
