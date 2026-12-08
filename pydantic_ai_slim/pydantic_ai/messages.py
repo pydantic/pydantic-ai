@@ -4328,8 +4328,8 @@ class CompactionPart:
     `SummarizingCompaction`, lives in a [`ModelRequest`][pydantic_ai.messages.ModelRequest] instead,
     with no `provider_name`, `id` or `provider_details`. The assistant continuing the conversation
     didn't write it, so every provider model sends its `content` as data from the summarization model: in a
-    `<conversation_summary>` frame on the user channel, behind a note in the application's voice saying a separate
-    summarization model wrote it, never as user text. A `FunctionModel` receives the part itself, a `DecisionModel`
+    `<conversation_summary>` frame on the user channel, behind a note in the application's voice saying the earlier
+    conversation was compacted and the summary stands in for it, never as user text. A `FunctionModel` receives the part itself, a `DecisionModel`
     passes it on as a summary entry, and realtime sessions send it as user text.
     """
 

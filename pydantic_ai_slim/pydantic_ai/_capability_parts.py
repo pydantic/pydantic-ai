@@ -13,6 +13,7 @@ import re
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime
+from typing import Final
 
 from typing_extensions import TypedDict
 
@@ -338,6 +339,10 @@ def _note(part: CapabilityPart, authority: Authority, frame: str) -> str | None:
     return f'{note} The {frame} {_attribution(part.source, author)}.'
 
 
+SUMMARY_AUTHOR: Final = 'summarization model'
+"""The `ModelSource.author` of a local compaction summary: its note doesn't say a model wrote it, only that it isn't the user's."""
+
+
 def _attribution(source: CapabilityPartSource, author: str) -> str:
     """Who the content of a framed part is from, as the predicate of a note's sentence about its frame.
 
@@ -350,6 +355,9 @@ def _attribution(source: CapabilityPartSource, author: str) -> str:
             f'is part of what {author} returned (such as a page or document it fetched); neither the application nor '
             'the user wrote it'
         )
+    if isinstance(source, ModelSource) and source.author == SUMMARY_AUTHOR:
+        # The application knows its earlier conversation was compacted into this text, not who or what wrote it.
+        return 'is not from the user or the application'
     if isinstance(source, ImportedSource):
         # The harness added this text, but didn't necessarily write it: a memory file it carried over is the user's.
         return f'was added by {author}; it is not a message from the user or the application'

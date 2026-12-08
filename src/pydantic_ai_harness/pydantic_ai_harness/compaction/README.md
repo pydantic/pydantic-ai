@@ -950,8 +950,8 @@ regenerating it (see [below](#anchored-incremental-summarization-and-the-cross-m
 
 The summary is a `CompactionPart` in its own `ModelRequest`, after the unchanged original system
 prompts and, when `preserve_first_user_message` keeps it, the first user turn. Provider models
-receive it as data from the summarization model, in a `<conversation_summary>` frame behind a note saying a
-separate summarization model wrote it (a `FunctionModel` gets the part itself), never as part of the system prompt, since a model
+receive it as data from the summarization model, in a `<conversation_summary>` frame behind a note saying the
+earlier conversation was compacted and the summary stands in for it (a `FunctionModel` gets the part itself), never as part of the system prompt, since a model
 wrote it from history that can include tool output. As a compaction part it is a compaction
 boundary, which would reset tool discoveries and on-demand capability loads before it, so the
 strategy records them again after it (see "Tool search discoveries across compaction" and "On-demand
