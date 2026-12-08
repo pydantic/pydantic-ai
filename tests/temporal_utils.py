@@ -35,14 +35,14 @@ def release_workflow_references() -> Iterator[None]:
     """
     # Not imported here. Temporal test modules import durability at collection, so it is loaded before any setup.
     backend = sys.modules.get('pydantic_ai.durable_exec.temporal._operation_backend')
-    registered = dict(vars(backend)) if backend else {}
+    registry = vars(backend) if backend else {}
+    registered = dict(registry)
     yield
     # CPython's private list of `typing` cache-clearing hooks: no public API clears them. Reading it directly makes a
     # Python release that drops it fail here instead of retaining memory again.
     for clear in typing._cleanups:  # pyright: ignore[reportAttributeAccessIssue,reportUnknownMemberType,reportUnknownVariableType]
         clear()
-    if backend:
-        # A sandboxed re-import overwrites the entries made when the test module was first imported.
-        vars(backend).update(registered)
-        for name in vars(backend).keys() - registered.keys():
-            delattr(backend, name)
+    # A sandboxed re-import overwrites the entries made when the test module was first imported.
+    registry.update(registered)
+    for name in registry.keys() - registered.keys():
+        del registry[name]
