@@ -23,7 +23,7 @@ Pydantic AI is one part of a stack: the [Harness SDK](https://pydantic.dev/docs/
 
 ## Realtime, side by side
 
-Our realtime support means speech-to-speech models: one persistent connection, audio in and audio out, on the six providers below. LiveKit also runs a cascaded pipeline you compose from plugins; we don't build one in, though [ElevenLabs Agents](../realtime/elevenlabs.md#elevenlabs-agents), [Fish Audio](../realtime/fishaudio.md) (cascaded or Live 3), and [Azure AI Voice Live](../realtime/azure.md#azure-ai-voice-live)'s cascade models run hosted ones. If you are choosing a voice stack, these are the rows that decide it:
+Our realtime support means speech-to-speech models: one persistent connection, audio in and audio out, on the six providers below. LiveKit also runs a cascaded pipeline you compose from plugins; we don't build one in, though [ElevenLabs Agents](../realtime/elevenlabs.md#elevenlabs-agents), [Fish Audio](../realtime/fishaudio.md)'s cascaded agents (alongside its Live 3 speech-to-speech engine), and [Azure AI Voice Live](../realtime/azure.md#azure-ai-voice-live)'s cascade models run hosted ones. If you are choosing a voice stack, these are the rows that decide it:
 
 | | LiveKit Agents | Pydantic AI |
 |---|---|---|

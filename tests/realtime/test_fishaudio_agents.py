@@ -15,6 +15,7 @@ from collections.abc import AsyncGenerator, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any, Literal
 
 import anyio
@@ -1354,8 +1355,6 @@ async def test_connection_direct_error_cases_and_tool_result_rendering() -> None
     conn = FishAudioAgentsRealtimeConnection(transport, session_id='s1')
     assert conn.model_name is None
     assert conn.session_id == 's1'
-    assert conn.agent_state is None
-    assert conn.end_reason is None
     assert conn.reconnect_restores_in_flight_state is False
 
     # Unsupported input raises UserError.
@@ -1456,8 +1455,8 @@ async def test_explicit_interrupt_and_transcript_tail_timeout(monkeypatch: pytes
     assert len(done_events) == 2
     assert done_events[0].interrupted is True
     assert done_events[1].interrupted is False
-    assert conn.agent_state == 'listening'
-    assert conn.end_reason == 'user_hangup'
+    assert conn._agent_state == 'listening'  # pyright: ignore[reportPrivateUsage]
+    assert conn._end_reason == 'user_hangup'  # pyright: ignore[reportPrivateUsage]
 
 
 # --- LiveKit SDK wrapper test doubles & tests -----------------------------------------------------
@@ -1595,7 +1594,11 @@ class _FakeRoom:
         self.handlers: dict[str, Callable[..., Any]] = {}
         self.text_handlers: dict[str, Callable[..., Any]] = {}
         self.local_participant = _FakeParticipant('user_1')
-        self.remote_participants = remote_participants if remote_participants is not None else {}
+        self.remote_participants = (
+            remote_participants
+            if remote_participants is not None
+            else {'agent_1': _FakeParticipant('agent_1', attributes={'fish.agent.ready': '1700000000000'})}
+        )
         self.connect_exc = connect_exc
         self.disconnected = False
 
@@ -1642,7 +1645,7 @@ async def test_livekit_room_transport_wrapper_unit(monkeypatch: pytest.MonkeyPat
         remote_participants={
             'agent_1': _FakeParticipant(
                 'agent_1',
-                attributes={'lk.agent.state': 'listening'},
+                attributes={'lk.agent.state': 'listening', 'fish.agent.ready': '1700000000000'},
                 tracks=[_FakeTrack(rtc.TrackKind.KIND_AUDIO)],
             )
         }
@@ -1720,8 +1723,13 @@ async def test_livekit_room_transport_wrapper_unit(monkeypatch: pytest.MonkeyPat
     fake_room.handlers['reconnected']()
     assert transport.is_reconnecting is False
     assert await transport.next_event() == _ReconnectEvent(phase='reconnected')
+    # Reconnect re-seeds existing remote participant attributes and tracks before disconnect.
+    assert await transport.next_event() == _AgentStateEvent(state='listening')
+    assert await transport.next_event() == _AudioChunkEvent(data=PCM_CHUNK)
     fake_room.handlers['disconnected']('CLIENT_INITIATED')
     assert await transport.next_event() == _DisconnectEvent(reason='CLIENT_INITIATED')
+    fake_room.handlers['disconnected'](None)
+    assert await transport.next_event() == _DisconnectEvent(reason=None)
 
     await transport.close()
     await transport.close()  # idempotent
@@ -1905,7 +1913,11 @@ async def test_default_open_transport_publishes_microphone_only_in_audio_mode(
         provider=FishAudioProvider(api_key='fish_test_key', http_client=rest.make_client()),
         settings=FishAudioAgentsRealtimeModelSettings(fishaudio_agents_tool_sync='off'),
     )
-    text_room = _FakeRoom(remote_participants={'other': _FakeParticipant('other', tracks=[None])})
+    text_room = _FakeRoom(
+        remote_participants={
+            'other': _FakeParticipant('other', attributes={'fish.agent.ready': '1700000000000'}, tracks=[None])
+        }
+    )
     _patch_livekit_sdk(monkeypatch, text_room)
     async with agent.realtime(
         model,
@@ -2175,7 +2187,11 @@ async def test_livekit_transport_dedup_tracks_and_lazy_identity_during_connect(
 ) -> None:
     """Tracks subscribed during `connect()` are deduplicated and early user transcriptions resolve local identity lazily."""
     audio_track = _FakeTrack(rtc.TrackKind.KIND_AUDIO, sid='TR_audio_1')
-    agent_participant = _FakeParticipant('agent_1', attributes={'lk.agent.state': 'listening'}, tracks=[audio_track])
+    agent_participant = _FakeParticipant(
+        'agent_1',
+        attributes={'lk.agent.state': 'listening', 'fish.agent.ready': '1700000000000'},
+        tracks=[audio_track],
+    )
     from_track_calls = 0
     stream_started = asyncio.Event()
     transcription_read = asyncio.Event()
@@ -2230,7 +2246,11 @@ async def test_livekit_transport_shielded_close_and_late_callbacks_ignored(
 ) -> None:
     """`close()` completes async teardown inside a cancelled scope and ignores callbacks arriving afterward."""
     audio_track = _FakeTrack(rtc.TrackKind.KIND_AUDIO, sid='TR_audio_close')
-    agent_participant = _FakeParticipant('agent_1', attributes={'lk.agent.state': 'listening'}, tracks=[audio_track])
+    agent_participant = _FakeParticipant(
+        'agent_1',
+        attributes={'lk.agent.state': 'listening', 'fish.agent.ready': '1700000000000'},
+        tracks=[audio_track],
+    )
     from_track_calls = 0
     stream_started = asyncio.Event()
 
@@ -2261,7 +2281,7 @@ async def test_livekit_transport_shielded_close_and_late_callbacks_ignored(
     assert audio_source.closed is True
     assert 'lk.transcription' not in room.text_handlers
     assert not transport._tasks  # pyright: ignore[reportPrivateUsage]
-    assert not transport._audio_streams  # pyright: ignore[reportPrivateUsage]
+    assert not transport._audio_streams_by_key  # pyright: ignore[reportPrivateUsage]
 
     room.handlers['track_subscribed'](_FakeTrack(rtc.TrackKind.KIND_AUDIO, sid='TR_after'), None, agent_participant)
     assert from_track_calls == 1
@@ -2660,28 +2680,21 @@ async def test_transcript_tail_deadline_closes_turn_on_new_reply_and_text_mode_r
     assert len(reenter_dones) == 2
     assert all(isinstance(d, rt_fish.ResponseDone) and not d.interrupted for d in reenter_dones)
     assert [ev.provider_details for ev in reenter_ended] == [{'session_id': 'sess_reenter'}] * 2
+    audio_indices = [i for i, ev in enumerate(flat_reenter) if isinstance(ev, rt_fish.AudioDelta)]
     t2_transcript_idx = next(
         i for i, ev in enumerate(flat_reenter) if isinstance(ev, rt_fish.OutputTranscript) and ev.text == 'Turn 2'
     )
-    assert reenter_done_indices[0] < t2_transcript_idx < reenter_done_indices[1]
+    assert len(audio_indices) == 2
+    assert audio_indices[0] < reenter_done_indices[0] < audio_indices[1] < t2_transcript_idx < reenter_done_indices[1]
 
-    # Text mode: direct speaking (open hung segment) -> thinking finalizes Turn 1 instead of arming into Turn 2.
+    # Text mode: direct speaking (open hung segment) -> thinking finalizes Turn 1 immediately instead of arming
+    # into Turn 2, and Turn 2's final transcript closes Turn 2 in the same frame with no clock jump.
     t_text_direct = FakeLiveKitTransport()
     conn_text_direct = FishAudioAgentsRealtimeConnection(
         t_text_direct,
         session_id='sess_text_direct',
         text_output=True,
     )
-    td_orig_next = t_text_direct.next_event
-
-    async def _td_clocked_next() -> _TransportEvent:
-        nonlocal now
-        ev = await td_orig_next()
-        if isinstance(ev, _DataEvent) and b'future.ping' in ev.payload:
-            now += 1.5
-        return ev
-
-    t_text_direct.next_event = _td_clocked_next
     t_text_direct.push(_AgentStateEvent(state='speaking'))
     t_text_direct.push(
         _TranscriptionEvent(
@@ -2694,7 +2707,6 @@ async def test_transcript_tail_deadline_closes_turn_on_new_reply_and_text_mode_r
         )
     )
     t_text_direct.push(_AgentStateEvent(state='thinking'))
-    t_text_direct.push_agent_event({'type': 'future.ping'})
     t_text_direct.push(
         _TranscriptionEvent(
             participant_identity='agent_1',
@@ -2708,13 +2720,19 @@ async def test_transcript_tail_deadline_closes_turn_on_new_reply_and_text_mode_r
     )
     t_text_direct.push(_AgentStateEvent(state='listening'))
     t_text_direct.push_agent_event({'type': 'session.ended', 'reason': 'user_hangup'})
-    flat_td = [ev for frame in [f async for f in conn_text_direct.frames()] for ev in frame]
+    td_frames = [f async for f in conn_text_direct.frames()]
+    flat_td = [ev for frame in td_frames for ev in frame]
     td_done_indices = [i for i, ev in enumerate(flat_td) if isinstance(ev, rt_fish.ResponseDone)]
     assert len(td_done_indices) == 2
     td_t2_idx = next(
         i for i, ev in enumerate(flat_td) if isinstance(ev, rt_fish.OutputTranscript) and ev.text == 'Text reply'
     )
     assert td_done_indices[0] < td_t2_idx < td_done_indices[1]
+    assert any(
+        any(isinstance(ev, rt_fish.OutputTranscript) and ev.text == 'Text reply' for ev in frame)
+        and any(isinstance(ev, rt_fish.ResponseDone) for ev in frame)
+        for frame in td_frames
+    )
 
 
 async def test_client_tool_batch_window_timeout_closes_calls(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -3463,3 +3481,351 @@ async def test_livekit_cassette_record_and_replay_roundtrip(tmp_path: Path, monk
     with pytest.raises(AssertionError, match='data frame mismatch'):
         await replay_3.publish_data(json.dumps({'type': 'user.hangup'}).encode('utf-8'), topic='client-event')
     await replay_3.close()
+
+
+async def test_livekit_transport_waits_for_agent_ready_fallback_timeout_and_disconnect(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`connect()` waits for `fish.agent.ready`, falls back for older runtimes, and fails on join timeout or disconnect."""
+    # 1. Agent joins via `participant_connected` and later signals `fish.agent.ready` via attributes.
+    room_delayed = _FakeRoom(remote_participants={})
+    _patch_livekit_sdk(monkeypatch, room_delayed)
+    t_delayed = _LiveKitRoomTransport(input_sample_rate=24000, output_sample_rate=24000, publish_audio=False)
+    agent_p = _FakeParticipant('agent_delayed', attributes={'lk.agent.state': 'initializing'})
+
+    async def _signal_ready() -> None:
+        await anyio.lowlevel.checkpoint()
+        room_delayed.remote_participants['agent_delayed'] = agent_p
+        room_delayed.handlers['participant_connected'](agent_p)
+        await anyio.lowlevel.checkpoint()
+        room_delayed.handlers['participant_attributes_changed']({'fish.agent.ready': '1700000000000'}, agent_p)
+
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(_signal_ready)
+        await t_delayed.connect('wss://lk.test', 'tok', connect_timeout=5.0)
+    assert t_delayed.is_connected is True
+    await t_delayed.close()
+
+    # 2. Older runtime sets `lk.agent.state` without `fish.agent.ready`: fallback elapsed lets connect succeed.
+    monkeypatch.setattr(rt_fish, '_AGENT_READY_FALLBACK', 0.0)
+    room_fallback = _FakeRoom(
+        remote_participants={'agent_old': _FakeParticipant('agent_old', attributes={'lk.agent.state': 'listening'})}
+    )
+    _patch_livekit_sdk(monkeypatch, room_fallback)
+    t_fallback = _LiveKitRoomTransport(input_sample_rate=24000, output_sample_rate=24000, publish_audio=False)
+    await t_fallback.connect('wss://lk.test', 'tok', connect_timeout=5.0)
+    assert t_fallback.is_connected is True
+    await t_fallback.close()
+
+    # 3. No remote participant joins within `_AGENT_JOIN_TIMEOUT`: raises `_LiveKitTransportError`.
+    monkeypatch.setattr(rt_fish, '_AGENT_JOIN_TIMEOUT', 0.0)
+    room_timeout = _FakeRoom(remote_participants={})
+    _patch_livekit_sdk(monkeypatch, room_timeout)
+    t_timeout = _LiveKitRoomTransport(input_sample_rate=24000, output_sample_rate=24000, publish_audio=False)
+    with pytest.raises(_LiveKitTransportError, match='Timed out waiting for the Fish Audio agent participant'):
+        await t_timeout.connect('wss://lk.test', 'tok', connect_timeout=5.0)
+
+    # 4. Room disconnects before ready wait starts (during `room.connect`) and during ready wait.
+    monkeypatch.setattr(rt_fish, '_AGENT_JOIN_TIMEOUT', 5.0)
+
+    class _DisconnectDuringConnectRoom(_FakeRoom):
+        async def connect(self, url: str, token: str, options: Any = None) -> None:
+            await super().connect(url, token, options)
+            self.handlers['disconnected'](5)  # ROOM_DELETED
+
+    _patch_livekit_sdk(monkeypatch, _DisconnectDuringConnectRoom(remote_participants={}))
+    t_disc_pre = _LiveKitRoomTransport(input_sample_rate=24000, output_sample_rate=24000, publish_audio=False)
+    with pytest.raises(_LiveKitTransportError, match='disconnected before the Fish Audio agent became ready'):
+        await t_disc_pre.connect('wss://lk.test', 'tok', connect_timeout=5.0)
+
+    room_disc_mid = _FakeRoom(remote_participants={})
+    _patch_livekit_sdk(monkeypatch, room_disc_mid)
+    t_disc_mid = _LiveKitRoomTransport(input_sample_rate=24000, output_sample_rate=24000, publish_audio=False)
+    connect_task = asyncio.create_task(t_disc_mid.connect('wss://lk.test', 'tok', connect_timeout=5.0))
+    # Let `connect()` finish `room.connect` and enter `_wait_for_event_or_disconnect`'s `asyncio.wait`.
+    for _ in range(4):
+        await anyio.lowlevel.checkpoint()
+    room_disc_mid.handlers['disconnected'](999)  # unknown int reason falls back to str
+    with pytest.raises(_LiveKitTransportError, match='disconnected before the Fish Audio agent became ready'):
+        await connect_task
+
+
+async def test_livekit_transport_reconnect_unsub_depart_and_capture_exception(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cover `track_unsubscribed`, full reconnect audio re-seeding, empty-roster hangup, int disconnect reasons, and bare `Exception` from `capture_frame`."""
+    track = _FakeTrack(rtc.TrackKind.KIND_AUDIO, sid='TR_rejoin')
+    agent_p = _FakeParticipant(
+        'agent_1',
+        attributes={'lk.agent.state': 'listening', 'fish.agent.ready': '1700000000000'},
+        tracks=[track],
+    )
+    room = _FakeRoom(remote_participants={'agent_1': agent_p})
+    streams_created = 0
+
+    def _from_track(**_kwargs: Any) -> _FakeAudioStream:
+        nonlocal streams_created
+        streams_created += 1
+        return _FakeAudioStream([PCM_CHUNK])
+
+    _patch_livekit_sdk(monkeypatch, room, _from_track)
+    transport = _LiveKitRoomTransport(input_sample_rate=24000, output_sample_rate=24000, publish_audio=True)
+    await transport.connect('wss://lk.test', 'tok', connect_timeout=5.0)
+    assert streams_created == 1
+
+    # Unsubscribing closes the tracked stream so the same sid can be re-subscribed cleanly.
+    room.handlers['track_unsubscribed'](track, None, agent_p)
+    room.handlers['track_unsubscribed'](_FakeTrack(rtc.TrackKind.KIND_AUDIO, sid='TR_unknown'), None, agent_p)
+    await anyio.lowlevel.checkpoint()
+    room.handlers['track_subscribed'](track, None, agent_p)
+    assert streams_created == 2
+
+    # `AudioSource.capture_frame` raising bare `Exception` wraps into `_LiveKitTransportError`.
+    source = transport._audio_source  # pyright: ignore[reportPrivateUsage]
+    assert source is not None
+
+    async def _boom(_frame: Any) -> None:
+        raise Exception('ffi capture failed')
+
+    monkeypatch.setattr(source, 'capture_frame', _boom)
+    with pytest.raises(_LiveKitTransportError, match='Failed to capture audio frame: ffi capture failed'):
+        await transport.send_audio(PCM_CHUNK)
+
+    # Full reconnect with agent still present refreshes local_identity and re-seeds tracks/attributes.
+    room.local_participant = _FakeParticipant('user_reconnected')
+    room.handlers['reconnecting']()
+    room.handlers['reconnected']()
+    assert transport.local_identity == 'user_reconnected'
+    assert streams_created == 3
+
+    # Participant departure while reconnecting does NOT emit hangup; departure while connected does.
+    room.handlers['reconnecting']()
+    room.remote_participants.clear()
+    room.handlers['participant_disconnected'](agent_p)
+    await anyio.lowlevel.checkpoint()
+    assert transport.is_connected is True
+
+    # Reconnected with an empty roster emits `agent_hangup`.
+    room.handlers['reconnected']()
+    events: list[_TransportEvent] = []
+    while True:
+        ev = await transport.next_event()
+        events.append(ev)
+        if isinstance(ev, _DisconnectEvent):
+            break
+    assert events[-1] == _DisconnectEvent(reason='agent_hangup')
+    await transport.close()
+
+    # Connected room where agent departs without `session.ended` emits `agent_hangup` after one tick.
+    room_depart = _FakeRoom()
+    _patch_livekit_sdk(monkeypatch, room_depart)
+    t_depart = _LiveKitRoomTransport(input_sample_rate=24000, output_sample_rate=24000, publish_audio=False)
+    await t_depart.connect('wss://lk.test', 'tok', connect_timeout=5.0)
+    departed = room_depart.remote_participants.pop('agent_1')
+    room_depart.handlers['participant_disconnected'](departed)
+    assert await t_depart.next_event() == _DisconnectEvent(reason='agent_hangup')
+    await t_depart.close()
+
+    # Int `DisconnectReason` formats enum names (5 -> 'ROOM_DELETED') and unknown ints fall back to `str`.
+    room_disc = _FakeRoom()
+    _patch_livekit_sdk(monkeypatch, room_disc)
+    t_disc = _LiveKitRoomTransport(input_sample_rate=24000, output_sample_rate=24000, publish_audio=False)
+    await t_disc.connect('wss://lk.test', 'tok', connect_timeout=5.0)
+    room_disc.handlers['disconnected'](5)
+    assert await t_disc.next_event() == _DisconnectEvent(reason='ROOM_DELETED')
+    room_disc.handlers['disconnected'](9999)
+    assert await t_disc.next_event() == _DisconnectEvent(reason='9999')
+    await t_disc.close()
+
+
+async def test_fixed_opener_stays_single_response_and_unspoken_reply_finalizes_on_grace(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A fixed opener closing `lk.transcription` during `'listening'` stays one response with audio; a silent reply finalizes on grace."""
+    # 1. Fixed opener: agent_state='listening' -> transcript open/close -> speaking + audio -> listening.
+    t_open = FakeLiveKitTransport()
+    conn_open = FishAudioAgentsRealtimeConnection(t_open, session_id='sess_opener')
+    t_open.push(_AgentStateEvent(state='listening'))
+    t_open.push(
+        _TranscriptionEvent(
+            participant_identity='agent_1',
+            segment_id='seg_opener',
+            text='Welcome! How can I help?',
+            is_final=False,
+            is_delta=True,
+            stream_started=True,
+        )
+    )
+    t_open.push(
+        _TranscriptionEvent(
+            participant_identity='agent_1',
+            segment_id='seg_opener',
+            text='Welcome! How can I help?',
+            is_final=True,
+            is_delta=False,
+            stream_closed=True,
+        )
+    )
+    t_open.push(_AgentStateEvent(state='speaking'))
+    t_open.push(_AudioChunkEvent(data=PCM_CHUNK))
+    t_open.push(_AgentStateEvent(state='listening'))
+    t_open.push_agent_event({'type': 'session.ended', 'reason': 'user_hangup'})
+
+    flat_open = [ev for frame in [f async for f in conn_open.frames()] for ev in frame]
+    dones = [ev for ev in flat_open if isinstance(ev, rt_fish.ResponseDone)]
+    assert len(dones) == 1
+    assert any(isinstance(ev, rt_fish.OutputTranscript) and ev.text == 'Welcome! How can I help?' for ev in flat_open)
+    assert any(isinstance(ev, rt_fish.AudioDelta) for ev in flat_open)
+
+    # 2. A reply in audio mode whose transcript closes during `'listening'` and never speaks finalizes after grace.
+    monkeypatch.setattr(rt_fish, '_UNSPOKEN_REPLY_GRACE', 0.0)
+    t_silent = FakeLiveKitTransport()
+    conn_silent = FishAudioAgentsRealtimeConnection(t_silent, session_id='sess_silent')
+    t_silent.push(_AgentStateEvent(state='listening'))
+    t_silent.push(
+        _TranscriptionEvent(
+            participant_identity='agent_1',
+            segment_id='seg_silent',
+            text='Silent reply',
+            is_final=True,
+            is_delta=False,
+            stream_started=True,
+            stream_closed=True,
+        )
+    )
+    silent_events: list[Any] = []
+    async for frame in conn_silent.frames():
+        silent_events.extend(frame)
+        if any(isinstance(ev, rt_fish.ResponseDone) for ev in frame):
+            t_silent.push_agent_event({'type': 'session.ended', 'reason': 'user_hangup'})
+    assert len([ev for ev in silent_events if isinstance(ev, rt_fish.ResponseDone)]) == 1
+
+
+async def test_abandoned_segment_late_close_does_not_duplicate_text(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Late events from a transcript segment abandoned on tail timeout are ignored instead of re-emitting text."""
+    monkeypatch.setattr(rt_fish, '_TRANSCRIPT_TAIL_GRACE', 0.0)
+    t = FakeLiveKitTransport()
+    conn = FishAudioAgentsRealtimeConnection(t, session_id='sess_abandoned')
+    t.push(_AgentStateEvent(state='speaking'))
+    t.push(
+        _TranscriptionEvent(
+            participant_identity='agent_1',
+            segment_id='seg_late',
+            text='Hello world',
+            is_final=False,
+            is_delta=True,
+            stream_started=True,
+        )
+    )
+    t.push(_AgentStateEvent(state='listening'))
+
+    all_events: list[Any] = []
+    sent_late = False
+    async for frame in conn.frames():
+        all_events.extend(frame)
+        if not sent_late and any(isinstance(ev, rt_fish.ResponseDone) for ev in frame):
+            sent_late = True
+            # Late delta + late final close for the already-abandoned segment must both be dropped.
+            t.push(
+                _TranscriptionEvent(
+                    participant_identity='agent_1',
+                    segment_id='seg_late',
+                    text=' straggler',
+                    is_final=False,
+                    is_delta=True,
+                )
+            )
+            t.push(
+                _TranscriptionEvent(
+                    participant_identity='agent_1',
+                    segment_id='seg_late',
+                    text='Hello world',
+                    is_final=True,
+                    is_delta=False,
+                    stream_closed=True,
+                )
+            )
+            t.push_agent_event({'type': 'session.ended', 'reason': 'user_hangup'})
+
+    assert len([ev for ev in all_events if isinstance(ev, rt_fish.ResponseDone)]) == 1
+    assert [ev.text for ev in all_events if isinstance(ev, rt_fish.OutputTranscript)] == ['Hello world']
+
+
+async def test_deeply_nested_tool_params_and_oversized_tool_result_and_mapping_scrub() -> None:
+    """Deeply nested `client_tool.call` params recover cleanly, >60 KB tool results send `isError`, and non-`dict` `Mapping` overrides scrub."""
+    # 1. 300-deep nested params triggers `PydanticSerializationError` (a `ValueError`) -> recoverable error, not crash.
+    nested: dict[str, Any] = {}
+    cursor = nested
+    for _ in range(300):
+        nxt: dict[str, Any] = {}
+        cursor['a'] = nxt
+        cursor = nxt
+
+    t = FakeLiveKitTransport()
+    conn = FishAudioAgentsRealtimeConnection(t, session_id='sess_nested')
+    t.push_agent_event(
+        {'type': 'client_tool.call', 'callId': 'c_deep', 'toolName': 'deep', 'params': nested, 'expectsResponse': True}
+    )
+    t.push_agent_event({'type': 'session.ended', 'reason': 'user_hangup'})
+    flat = [ev for frame in [f async for f in conn.frames()] for ev in frame]
+    assert any(
+        isinstance(ev, RealtimeSessionErrorEvent) and ev.recoverable and 'Failed to parse' in ev.message for ev in flat
+    )
+    assert not any(isinstance(ev, rt_fish.ToolCall) for ev in flat)
+
+    # 2. Tool result exceeding 60 KB sends a concise `isError: true` response instead of failing the data channel.
+    t_big = FakeLiveKitTransport()
+    conn_big = FishAudioAgentsRealtimeConnection(t_big, session_id='sess_big')
+    await conn_big.send(ToolResult(tool_call_id='c_big', output='x' * (65 * 1024)))
+    assert len(t_big.published_data) == 1
+    topic, sent_payload = t_big.published_data[0]
+    assert topic == 'client-event'
+    assert sent_payload['type'] == 'client_tool.result'
+    assert sent_payload['callId'] == 'c_big'
+    assert sent_payload['isError'] is True
+    assert 'size limit' in sent_payload['result']
+
+    # 3. Non-`dict` `Mapping` in `fishaudio_agents_overrides` still scrubs `llm.fallback`.
+    rest = FakeFishRest()
+    model = FishAudioAgentsRealtimeModel(
+        AGENT_ID,
+        provider=FishAudioProvider(api_key='fish_test_key', http_client=rest.make_client()),
+    )
+    overrides = MappingProxyType({'llm': MappingProxyType({'fallback': {'api_key': 'secret'}, 'temperature': 0.2})})
+    recorded = model._recorded_model_settings(  # pyright: ignore[reportPrivateUsage]
+        {'fishaudio_agents_overrides': overrides}  # type: ignore[typeddict-item]
+    )
+    assert recorded.get('fishaudio_agents_overrides') == {'llm': {'temperature': 0.2}}
+
+
+@pytest.mark.parametrize(
+    ('session_override', 'expected_match'),
+    [
+        ({'transport': 'sip'}, "Unsupported Fish Audio Agents session transport 'sip'"),
+        ({'livekit_url': None}, 'missing `livekit_url` or `token`'),
+        ({'livekit_url': 'ws://insecure.example'}, 'non-TLS `livekit_url`'),
+    ],
+)
+async def test_create_session_validation_errors_end_created_session(
+    session_override: dict[str, Any], expected_match: str
+) -> None:
+    """When our own validation rejects a created session response, we still `/end` the session on Fish Audio."""
+    base_session: dict[str, Any] = {
+        'session_id': 'sess_rejected_1',
+        'expires_at': '2026-12-06T23:00:00Z',
+        'max_duration_seconds': 1800,
+        'transport': 'livekit',
+        'livekit_url': 'wss://livekit.example',
+        'token': 'jwt_1',
+    }
+    base_session.update(session_override)
+    rest = FakeFishRest(session_response=base_session)
+    model = FishAudioAgentsRealtimeModel(
+        AGENT_ID,
+        provider=FishAudioProvider(api_key='fish_test_key', http_client=rest.make_client()),
+        settings=FishAudioAgentsRealtimeModelSettings(fishaudio_agents_tool_sync='off'),
+    )
+    with pytest.raises(RealtimeError, match=expected_match):
+        async with Agent().realtime(model).session():
+            pass  # pragma: no cover
+    assert ('POST', '/v1/agent/sessions/sess_rejected_1/end') in [(m, p) for m, p, *_ in rest.requests]

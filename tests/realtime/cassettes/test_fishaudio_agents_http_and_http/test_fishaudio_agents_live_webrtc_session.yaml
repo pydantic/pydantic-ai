@@ -1,12 +1,6 @@
 version: 1
 local_identity: user_local
 interactions:
-- direction: sent
-  kind: data
-  topic: client-event
-  payload:
-    type: user.message
-    text: What is the weather in Tokyo?
 - direction: received
   kind: agent_state
   state: initializing
@@ -16,21 +10,98 @@ interactions:
 - direction: received
   kind: audio
   pcm_b64: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
-  count: 21
+  count: 45
+- direction: received
+  kind: agent_state
+  state: speaking
+- direction: received
+  kind: audio
+  pcm_b64: A/5p/dT8aPxS/Kf8Yv1t/pz/xQDUAbsCjwN2BHAFVQY=
+- direction: received
+  kind: transcription
+  participant_identity: agent_prod_sess_7a414f3c-45c2-4165-93ff-481243c48735
+  segment_id: SG_24867682-904
+  text: Hello!
+  is_final: false
+  is_delta: true
+  stream_started: true
+  stream_closed: false
+- direction: received
+  kind: audio
+  pcm_b64: YgI+AWMA1f96/yz/yv5u/kr+ef7p/lj/hP9N/9L+Wf4=
+  count: 52
+- direction: received
+  kind: transcription
+  participant_identity: agent_prod_sess_7a414f3c-45c2-4165-93ff-481243c48735
+  segment_id: SG_24867682-904
+  text: ' Ready'
+  is_final: false
+  is_delta: true
+  stream_started: false
+  stream_closed: false
+- direction: received
+  kind: audio
+  pcm_b64: 9//4//7////8//r/9//7/wUADgANAAYAAAD1//H/8/8=
+  count: 26
+- direction: received
+  kind: transcription
+  participant_identity: agent_prod_sess_7a414f3c-45c2-4165-93ff-481243c48735
+  segment_id: SG_24867682-904
+  text: ' to'
+  is_final: false
+  is_delta: true
+  stream_started: false
+  stream_closed: false
+- direction: received
+  kind: audio
+  pcm_b64: AwADAAIA///6//f/+P/6//7/AQAAAAAAAwAIAAsACQA=
+  count: 26
+- direction: received
+  kind: transcription
+  participant_identity: agent_prod_sess_7a414f3c-45c2-4165-93ff-481243c48735
+  segment_id: SG_24867682-904
+  text: ' help.'
+  is_final: false
+  is_delta: true
+  stream_started: false
+  stream_closed: false
+- direction: received
+  kind: transcription
+  participant_identity: agent_prod_sess_7a414f3c-45c2-4165-93ff-481243c48735
+  segment_id: SG_24867682-904
+  text: Hello! Ready to help.
+  is_final: true
+  is_delta: false
+  stream_started: false
+  stream_closed: true
+- direction: received
+  kind: audio
+  pcm_b64: 3vwB+tT2YPH46DbfNdca1I/Xx+Dm7DL42f8PAyYDhgI=
+  count: 415
+- direction: received
+  kind: agent_state
+  state: listening
+- direction: sent
+  kind: data
+  topic: client-event
+  payload:
+    type: user.message
+    text: What is the weather in Tokyo?
+- direction: received
+  kind: audio
+  pcm_b64: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+  count: 19
 - direction: received
   kind: agent_state
   state: thinking
 - direction: received
   kind: audio
-  pcm_b64: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAEAAAA=
-  count: 96
-- direction: received
-  kind: agent_state
-  state: speaking
+  pcm_b64: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+  count: 92
 - direction: received
   kind: transcription
-  participant_identity: agent_prod_sess_ef1923c2-9c02-4828-b141-510a2fa96ed2
-  segment_id: SG_35f4592e-b51
+  participant_identity: agent_prod_sess_7a414f3c-45c2-4165-93ff-481243c48735
+  segment_id: SG_dbbdcc1e-233
   text: Let
   is_final: false
   is_delta: true
@@ -40,21 +111,31 @@ interactions:
   kind: audio
   pcm_b64: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
 - direction: received
+  kind: agent_state
+  state: speaking
+- direction: received
+  kind: audio
+  pcm_b64: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+  count: 9
+- direction: received
   kind: data
   topic: agent-event
   payload:
     type: tool.started
-    callId: tool_99644db4-e6ff-4ded-8206-14d919c7506f
+    callId: tool_0cd96470-85dc-4c38-8536-5068a7aea862
     toolName: get_weather
     toolSource: client
     nodeId: main
     input: '{"city":"Tokyo"}'
 - direction: received
+  kind: audio
+  pcm_b64: AAD//wAAAAD//wAAAQD//wEAAAAAAP//AQD+////AAA=
+- direction: received
   kind: data
   topic: agent-event
   payload:
     type: client_tool.call
-    callId: 3c04de70-8464-4d2f-811b-474e738ac65a
+    callId: 4f4cdb89-57d1-4143-86ac-d91ce70f4f86
     toolName: get_weather
     params:
       city: Tokyo
@@ -64,30 +145,16 @@ interactions:
   topic: client-event
   payload:
     type: client_tool.result
-    callId: 3c04de70-8464-4d2f-811b-474e738ac65a
+    callId: 4f4cdb89-57d1-4143-86ac-d91ce70f4f86
     result: Sunny and 22C in Tokyo.
 - direction: received
   kind: audio
-  pcm_b64: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
-  count: 20
-- direction: received
-  kind: data
-  topic: agent-event
-  payload:
-    type: tool.completed
-    callId: tool_99644db4-e6ff-4ded-8206-14d919c7506f
-    toolName: get_weather
-    toolSource: client
-    nodeId: main
-    output: Sunny and 22C in Tokyo.
-- direction: received
-  kind: audio
-  pcm_b64: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
-  count: 5
+  pcm_b64: AQD//////f///wAAAAABAP7////9////AQAAAAAAAAA=
+  count: 15
 - direction: received
   kind: transcription
-  participant_identity: agent_prod_sess_ef1923c2-9c02-4828-b141-510a2fa96ed2
-  segment_id: SG_35f4592e-b51
+  participant_identity: agent_prod_sess_7a414f3c-45c2-4165-93ff-481243c48735
+  segment_id: SG_dbbdcc1e-233
   text: ' me'
   is_final: false
   is_delta: true
@@ -95,12 +162,26 @@ interactions:
   stream_closed: false
 - direction: received
   kind: audio
-  pcm_b64: AQD+/wAAAAD+/////v///wIAAQABAAEAAAAAAAEA//8=
-  count: 26
+  pcm_b64: J/mO+ff5d/r/+ov7HPyk/Cf9nf0M/n3+5v5W/8D/DwA=
+  count: 5
+- direction: received
+  kind: data
+  topic: agent-event
+  payload:
+    type: tool.completed
+    callId: tool_0cd96470-85dc-4c38-8536-5068a7aea862
+    toolName: get_weather
+    toolSource: client
+    nodeId: main
+    output: Sunny and 22C in Tokyo.
+- direction: received
+  kind: audio
+  pcm_b64: Ku/l7bHtVe5x77rwAfI180T0JvXZ9XP2+fZm96/3v/c=
+  count: 20
 - direction: received
   kind: transcription
-  participant_identity: agent_prod_sess_ef1923c2-9c02-4828-b141-510a2fa96ed2
-  segment_id: SG_35f4592e-b51
+  participant_identity: agent_prod_sess_7a414f3c-45c2-4165-93ff-481243c48735
+  segment_id: SG_dbbdcc1e-233
   text: ' check'
   is_final: false
   is_delta: true
@@ -108,67 +189,70 @@ interactions:
   stream_closed: false
 - direction: received
   kind: audio
-  pcm_b64: ghGiEeURaRInEwEUsRTsFHQUKhNREVgPrQ2HDMALsQo=
-  count: 26
-- direction: received
-  kind: transcription
-  participant_identity: agent_prod_sess_ef1923c2-9c02-4828-b141-510a2fa96ed2
-  segment_id: SG_35f4592e-b51
-  text: ' that'
-  is_final: false
-  is_delta: true
-  stream_started: false
-  stream_closed: false
-- direction: received
-  kind: audio
-  pcm_b64: qAFiAhgBgf53/KT8G/8PAmoDXwISAJL++f6PAK4BTwE=
+  pcm_b64: cATDBPwEBwXlBKIETQTrA5MDTAMhAxIDEgMQAwMD5QI=
   count: 27
 - direction: received
   kind: transcription
-  participant_identity: agent_prod_sess_ef1923c2-9c02-4828-b141-510a2fa96ed2
-  segment_id: SG_35f4592e-b51
-  text: ' for'
+  participant_identity: agent_prod_sess_7a414f3c-45c2-4165-93ff-481243c48735
+  segment_id: SG_dbbdcc1e-233
+  text: ' the'
   is_final: false
   is_delta: true
   stream_started: false
   stream_closed: false
 - direction: received
   kind: audio
-  pcm_b64: BwAHAAcABgAIAAcABwAHAAYABgAFAAMAAgACAP////8=
+  pcm_b64: k//2/0YAcAB7AHkAfwB+AFoACQCQ/x7/1P7A/tf+AP8=
   count: 26
 - direction: received
   kind: transcription
-  participant_identity: agent_prod_sess_ef1923c2-9c02-4828-b141-510a2fa96ed2
-  segment_id: SG_35f4592e-b51
-  text: ' you.'
+  participant_identity: agent_prod_sess_7a414f3c-45c2-4165-93ff-481243c48735
+  segment_id: SG_dbbdcc1e-233
+  text: ' current'
+  is_final: false
+  is_delta: true
+  stream_started: false
+  stream_closed: false
+- direction: received
+  kind: audio
+  pcm_b64: SwVvBcYFcAZ1B5MIbAm6CU4JGQhkBoAEsQJWAYEANQA=
+  count: 52
+- direction: received
+  kind: transcription
+  participant_identity: agent_prod_sess_7a414f3c-45c2-4165-93ff-481243c48735
+  segment_id: SG_dbbdcc1e-233
+  text: ' conditions.'
   is_final: false
   is_delta: true
   stream_started: false
   stream_closed: false
 - direction: received
   kind: transcription
-  participant_identity: agent_prod_sess_ef1923c2-9c02-4828-b141-510a2fa96ed2
-  segment_id: SG_35f4592e-b51
-  text: Let me check that for you.
+  participant_identity: agent_prod_sess_7a414f3c-45c2-4165-93ff-481243c48735
+  segment_id: SG_dbbdcc1e-233
+  text: Let me check the current conditions.
   is_final: true
   is_delta: false
   stream_started: false
   stream_closed: true
 - direction: received
   kind: audio
-  pcm_b64: /P1w/Rj98vz1/Bb9RP1+/cD9B/5T/p/+7f5H/6n/GQA=
-  count: 112
+  pcm_b64: mABFANL/l/++/yQAagBWAPD/iP9u/5r/4f/5/97/tv8=
+  count: 69
 - direction: received
   kind: agent_state
   state: thinking
 - direction: received
   kind: audio
-  pcm_b64: AAAAAAAA//8AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
-  count: 105
+  pcm_b64: AAAAAAAAAAD///////8AAAAAAAAAAAAAAAAAAAAAAAA=
+  count: 92
+- direction: received
+  kind: agent_state
+  state: speaking
 - direction: received
   kind: transcription
-  participant_identity: agent_prod_sess_ef1923c2-9c02-4828-b141-510a2fa96ed2
-  segment_id: SG_bca8cc12-fd2
+  participant_identity: agent_prod_sess_7a414f3c-45c2-4165-93ff-481243c48735
+  segment_id: SG_6e47dfa2-4f7
   text: It’s
   is_final: false
   is_delta: true
@@ -176,18 +260,12 @@ interactions:
   stream_closed: false
 - direction: received
   kind: audio
-  pcm_b64: AQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
-- direction: received
-  kind: agent_state
-  state: speaking
-- direction: received
-  kind: audio
   pcm_b64: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
   count: 26
 - direction: received
   kind: transcription
-  participant_identity: agent_prod_sess_ef1923c2-9c02-4828-b141-510a2fa96ed2
-  segment_id: SG_bca8cc12-fd2
+  participant_identity: agent_prod_sess_7a414f3c-45c2-4165-93ff-481243c48735
+  segment_id: SG_6e47dfa2-4f7
   text: ' sunny'
   is_final: false
   is_delta: true
@@ -195,12 +273,12 @@ interactions:
   stream_closed: false
 - direction: received
   kind: audio
-  pcm_b64: 6v8BABAAFAATABUAHwAnACIAEwADAPz//f8CAAEA9P8=
+  pcm_b64: Mzn6QMlFjEfoR85IhUz/Us9XcFZOTLg6FinDHtAc9R8=
   count: 52
 - direction: received
   kind: transcription
-  participant_identity: agent_prod_sess_ef1923c2-9c02-4828-b141-510a2fa96ed2
-  segment_id: SG_bca8cc12-fd2
+  participant_identity: agent_prod_sess_7a414f3c-45c2-4165-93ff-481243c48735
+  segment_id: SG_6e47dfa2-4f7
   text: ' and'
   is_final: false
   is_delta: true
@@ -208,25 +286,25 @@ interactions:
   stream_closed: false
 - direction: received
   kind: audio
-  pcm_b64: 1/MN9UD2QfcE+In48/hp+ef5Z/rb+j37rPsg/JL84fw=
+  pcm_b64: 4/GZ8yP1uvaR+Mz6XP39/38C3AQNBxEJEgsXDREP6hA=
   count: 26
 - direction: received
   kind: transcription
-  participant_identity: agent_prod_sess_ef1923c2-9c02-4828-b141-510a2fa96ed2
-  segment_id: SG_bca8cc12-fd2
-  text: ' 22'
+  participant_identity: agent_prod_sess_7a414f3c-45c2-4165-93ff-481243c48735
+  segment_id: SG_6e47dfa2-4f7
+  text: ' twenty-two'
   is_final: false
   is_delta: true
   stream_started: false
   stream_closed: false
 - direction: received
   kind: audio
-  pcm_b64: wwNFBMEDfwLUAPv+Fv1z+5L69PrD/IP/TgI2BMwEQgQ=
-  count: 26
+  pcm_b64: ChsKGugZbBrVGiEa5heAFLkQqw0ZDP8LhAzSCwoIAAA=
+  count: 79
 - direction: received
   kind: transcription
-  participant_identity: agent_prod_sess_ef1923c2-9c02-4828-b141-510a2fa96ed2
-  segment_id: SG_bca8cc12-fd2
+  participant_identity: agent_prod_sess_7a414f3c-45c2-4165-93ff-481243c48735
+  segment_id: SG_6e47dfa2-4f7
   text: ' degrees'
   is_final: false
   is_delta: true
@@ -234,12 +312,12 @@ interactions:
   stream_closed: false
 - direction: received
   kind: audio
-  pcm_b64: n/+0/+f/CAALAAEA+P/w/9v/tv+U/5f/0/84AKIA1AA=
-  count: 53
+  pcm_b64: 0RBPEQERahAkEKUQ2xFFExcUqxP/EXoPtAwfCqEH5AQ=
+  count: 52
 - direction: received
   kind: transcription
-  participant_identity: agent_prod_sess_ef1923c2-9c02-4828-b141-510a2fa96ed2
-  segment_id: SG_bca8cc12-fd2
+  participant_identity: agent_prod_sess_7a414f3c-45c2-4165-93ff-481243c48735
+  segment_id: SG_6e47dfa2-4f7
   text: ' Celsius'
   is_final: false
   is_delta: true
@@ -247,12 +325,12 @@ interactions:
   stream_closed: false
 - direction: received
   kind: audio
-  pcm_b64: jAWNBxIJmgkhCRAIyQaSBVcE6gIlAQb/4vwz+3/6JPs=
+  pcm_b64: nQM5AkMApv7N/a794/38/eT92P02/hT/TgBuAeoBbAE=
   count: 52
 - direction: received
   kind: transcription
-  participant_identity: agent_prod_sess_ef1923c2-9c02-4828-b141-510a2fa96ed2
-  segment_id: SG_bca8cc12-fd2
+  participant_identity: agent_prod_sess_7a414f3c-45c2-4165-93ff-481243c48735
+  segment_id: SG_6e47dfa2-4f7
   text: ' in'
   is_final: false
   is_delta: true
@@ -260,12 +338,12 @@ interactions:
   stream_closed: false
 - direction: received
   kind: audio
-  pcm_b64: GgEEAXwAy/9Y/2v/9P+XAPEA1AB0AB0AHgBuAMcA6AA=
-  count: 26
+  pcm_b64: vP+5/8f/1f/n//z/CAALAAkABgAPABoAJgAvAC0AJgA=
+  count: 27
 - direction: received
   kind: transcription
-  participant_identity: agent_prod_sess_ef1923c2-9c02-4828-b141-510a2fa96ed2
-  segment_id: SG_bca8cc12-fd2
+  participant_identity: agent_prod_sess_7a414f3c-45c2-4165-93ff-481243c48735
+  segment_id: SG_6e47dfa2-4f7
   text: ' Tokyo.'
   is_final: false
   is_delta: true
@@ -273,17 +351,17 @@ interactions:
   stream_closed: false
 - direction: received
   kind: transcription
-  participant_identity: agent_prod_sess_ef1923c2-9c02-4828-b141-510a2fa96ed2
-  segment_id: SG_bca8cc12-fd2
-  text: It’s sunny and 22 degrees Celsius in Tokyo.
+  participant_identity: agent_prod_sess_7a414f3c-45c2-4165-93ff-481243c48735
+  segment_id: SG_6e47dfa2-4f7
+  text: It’s sunny and twenty-two degrees Celsius in Tokyo.
   is_final: true
   is_delta: false
   stream_started: false
   stream_closed: true
 - direction: received
   kind: audio
-  pcm_b64: LwAjABEACgAYADEARwBHACkAAQDh/9//+f8YAB8ADgA=
-  count: 333
+  pcm_b64: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+  count: 281
 - direction: received
   kind: agent_state
   state: listening
@@ -296,18 +374,21 @@ interactions:
 - direction: received
   kind: audio
   pcm_b64: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
-  count: 20
+  count: 18
 - direction: received
   kind: agent_state
   state: thinking
 - direction: received
   kind: audio
   pcm_b64: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
-  count: 108
+  count: 110
+- direction: received
+  kind: agent_state
+  state: speaking
 - direction: received
   kind: transcription
-  participant_identity: agent_prod_sess_ef1923c2-9c02-4828-b141-510a2fa96ed2
-  segment_id: SG_69d82f7a-4e9
+  participant_identity: agent_prod_sess_7a414f3c-45c2-4165-93ff-481243c48735
+  segment_id: SG_ec183b2c-538
   text: One.
   is_final: false
   is_delta: true
@@ -318,6 +399,9 @@ interactions:
   topic: client-event
   payload:
     type: user.interrupt
+- direction: received
+  kind: audio
+  pcm_b64: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
 - direction: sent
   kind: data
   topic: client-event
@@ -327,17 +411,11 @@ interactions:
 - direction: received
   kind: audio
   pcm_b64: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
-- direction: received
-  kind: agent_state
-  state: speaking
-- direction: received
-  kind: audio
-  pcm_b64: AAAAAAAAAAAAAAAAAAD/////AAAAAAAA//8AAAAAAAA=
   count: 18
 - direction: received
   kind: transcription
-  participant_identity: agent_prod_sess_ef1923c2-9c02-4828-b141-510a2fa96ed2
-  segment_id: SG_69d82f7a-4e9
+  participant_identity: agent_prod_sess_7a414f3c-45c2-4165-93ff-481243c48735
+  segment_id: SG_ec183b2c-538
   text: One.
   is_final: true
   is_delta: false
@@ -348,19 +426,25 @@ interactions:
   state: listening
 - direction: received
   kind: audio
-  pcm_b64: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+  pcm_b64: BwAJAAUAAQD8//3/AwALAAsABAD+//3/AwAQABYAEgA=
   count: 2
 - direction: received
   kind: agent_state
   state: thinking
 - direction: received
   kind: audio
+  pcm_b64: AAAGAAUAAQD9//n/+//5//n/+f/1//r/AgAGAAMA/P8=
+  count: 129
+- direction: received
+  kind: agent_state
+  state: speaking
+- direction: received
+  kind: audio
   pcm_b64: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
-  count: 127
 - direction: received
   kind: transcription
-  participant_identity: agent_prod_sess_ef1923c2-9c02-4828-b141-510a2fa96ed2
-  segment_id: SG_fabd89ec-70b
+  participant_identity: agent_prod_sess_7a414f3c-45c2-4165-93ff-481243c48735
+  segment_id: SG_107ec0e7-687
   text: Done.
   is_final: false
   is_delta: true
@@ -368,8 +452,8 @@ interactions:
   stream_closed: false
 - direction: received
   kind: transcription
-  participant_identity: agent_prod_sess_ef1923c2-9c02-4828-b141-510a2fa96ed2
-  segment_id: SG_fabd89ec-70b
+  participant_identity: agent_prod_sess_7a414f3c-45c2-4165-93ff-481243c48735
+  segment_id: SG_107ec0e7-687
   text: Done.
   is_final: true
   is_delta: false
@@ -377,14 +461,8 @@ interactions:
   stream_closed: true
 - direction: received
   kind: audio
-  pcm_b64: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD/////AAA=
-- direction: received
-  kind: agent_state
-  state: speaking
-- direction: received
-  kind: audio
   pcm_b64: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
-  count: 2270
+  count: 1747
 - direction: received
   kind: agent_state
   state: listening

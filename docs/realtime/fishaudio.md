@@ -33,7 +33,8 @@ Connecting starts with a REST preflight that fetches the agent (`GET /v1/agent/a
 key or unknown agent id raises a [`ModelHTTPError`][pydantic_ai.exceptions.ModelHTTPError], and an
 unreachable API raises a [`RealtimeError`][pydantic_ai.realtime.RealtimeError]. With
 `fishaudio_agents_tool_sync` set to `'error'` (the default) or `'off'`, the key only needs read access to
-agents and tools plus session creation; `'sync'` also writes workspace tools and publishes a new agent
+agents and tools plus session creation and teardown (`POST /v1/agent/sessions` and
+`POST /v1/agent/sessions/{session_id}/end`); `'sync'` also writes workspace tools and publishes a new agent
 version.
 
 ## Before you connect
@@ -136,19 +137,19 @@ model = FishAudioAgentsRealtimeModel('agent_example', settings=settings)
 | `fishaudio_agents_timezone`, `fishaudio_agents_client_timezone` | IANA timezones passed to the session |
 | `fishaudio_agents_context` | Per-session agent context switches such as `current_time` ([`FishAudioAgentsContextSettings`][pydantic_ai.realtime.fishaudio_agents.FishAudioAgentsContextSettings]) |
 | `fishaudio_agents_dynamic_variables` | Key-value pairs interpolated into `{{placeholders}}` in the agent's prompts |
-| `fishaudio_agents_llm_extra_body` | Extra fields forwarded to the configured LLM provider |
+| `fishaudio_agents_llm_extra_body` | Extra fields forwarded only to a custom LLM endpoint as `fishaudio_extra_body` (ignored for platform models) |
 | `fishaudio_agents_tool_events` | Whether Fish Audio broadcasts `tool.started` / `tool.completed` / `tool.failed` frames on the `agent-event` channel |
 | `fishaudio_agents_record_audio` | Whether Fish Audio records session audio |
 | `fishaudio_agents_tool_sync` | How the session's tools are reconciled with the live version's client tools; see [Tool synchronization](#tool-synchronization) |
 | `fishaudio_agents_overrides` | Raw `overrides` keys merged last as a forward-compatibility escape hatch |
 
 !!! warning "Recording and tool event defaults"
-    Fish Audio's server defaults are `record_audio=true` and `tool_events=true`. Set
-    `fishaudio_agents_record_audio=False` if callers have not consented to audio recording (Fish Audio
-    still retains the session record and conversation transcript). When
-    `tool_events` is enabled, server-side tool inputs and outputs are broadcast over the LiveKit
-    `agent-event` data channel; set `fishaudio_agents_tool_events=False` if server-side webhook or MCP
-    tools carry sensitive payloads that should not reach the client channel.
+    `record_audio` defaults to `null` (inheriting the agent's `conversation.record_audio` setting), and
+    `tool_events` defaults to `true`. Set `fishaudio_agents_record_audio=False` if callers have not
+    consented to audio recording (Fish Audio still retains the session record and conversation
+    transcript). When `tool_events` is enabled, server-side tool inputs and outputs are broadcast over
+    the LiveKit `agent-event` data channel; set `fishaudio_agents_tool_events=False` if server-side
+    webhook or MCP tools carry sensitive payloads that should not reach the client channel.
 
 OpenTelemetry and [Logfire](../logfire.md) instrumentation omits `fishaudio_agents_llm_extra_body`,
 `fishaudio_agents_dynamic_variables`, `fishaudio_agents_llm_fallback`, and
@@ -207,13 +208,16 @@ tools at connect time:
   - Validates every tool name (`^[a-zA-Z][a-zA-Z0-9_-]{0,63}$`) before making any mutation.
   - Compares the agent's current draft `config_hash` against the live version's `config_hash` and
     refuses loudly if the draft already has unrelated unpublished edits.
-  - Preserves all server-side webhook, MCP, and system tools on the agent.
+  - Preserves all server-side webhook, MCP, and system tools on the agent, and detaches any attached
+    client tools not defined on the Pydantic AI agent.
   - Patches differing attached client tools with **only** Pydantic AI-owned fields (`name`,
     `description`, `parameters`, `parameter_mode`, `expects_response`), preserving Fish Audio-side
     settings such as `timeout_seconds` and `mock_responses`.
-  - Clones any differing client tool that is shared with another agent instead of mutating it in place.
+  - Creates a new client tool with Pydantic AI-owned fields (Fish Audio defaults apply to provider-side
+    settings such as `timeout_seconds`) instead of mutating in place when a differing tool is shared with
+    another agent.
   - Adopts matching unattached workspace client tools when available, otherwise creates new ones.
-  - Publishes with `POST /v1/agent/agents/{agent_id}/publish` guarded by `expected_config_hash`.
+  - Publishes live with `POST /v1/agent/agents/{agent_id}/publish` guarded by `expected_config_hash`.
   Treat `'sync'` as a deploy-time or warm-up step rather than something every caller's first connect
   pays for, and avoid running `'sync'` concurrently across workers for the same agent (a concurrent
   publish returns HTTP 409 and raises a retryable [`UserError`][pydantic_ai.exceptions.UserError]).
@@ -249,6 +253,7 @@ enabled, their calls and outcomes are recorded in history as
 | Tools revealed mid-session | Unsupported | Client tools belong to published agent versions, so [hidden tools are rejected](tools.md#tools-revealed-mid-session) before connecting |
 | Usage | Unsupported | LiveKit streams carry no token counts or cost; [`unmeasured_requests`][pydantic_ai.usage.UsageBase.unmeasured_requests] counts responses and `usage.cost` is `None` (see [Usage and cost](#usage-and-cost)) |
 | State-restoring reconnect | Unsupported | `reconnect` is ignored with a warning; if LiveKit reconnects the transport, Fish Audio does not replay dropped data-channel frames and the session emits `RealtimeSessionReconnectEvent(state_restored=False)` |
+| Session duration | Agent-configured cap | Capped by the agent's `conversation.max_duration_seconds`; hitting the cap ends the call with `session.ended` (`conversation_timeout`), raising [`RealtimeError`][pydantic_ai.realtime.RealtimeError] |
 
 See [Audio, images, and transcripts](audio.md), [Turns and interruptions](turns.md),
 [Tools](tools.md), and [Connection lifecycle](lifecycle.md) for the provider-agnostic workflows.
@@ -265,7 +270,7 @@ Fish Audio does not stream token usage or billing amounts over LiveKit, so token
 [`unmeasured_requests`][pydantic_ai.usage.UsageBase.unmeasured_requests] counts responses, and
 [`usage.cost`][pydantic_ai.usage.RunUsage.cost] is always `None`.
 
-Look up the session's transcript, duration, and billing details afterwards via
+Look up the session's transcript, duration, and tool-call record afterwards via
 `GET /v1/agent/sessions/{session_id}`. Every completed
 [`ModelResponse`][pydantic_ai.messages.ModelResponse] carries the session id in
 `provider_details['session_id']`, and the live connection exposes it as
@@ -273,9 +278,17 @@ Look up the session's transcript, duration, and billing details afterwards via
 
 ## Provider-specific quirks
 
-- **Transport**: connecting validates that `POST /v1/agent/sessions` returns `transport: 'livekit'` and
-  fails explicitly with a [`RealtimeError`][pydantic_ai.realtime.RealtimeError] on any unrecognized
-  transport value.
+- **Transport and readiness**: connecting validates that `POST /v1/agent/sessions` returns
+  `transport: 'livekit'` and fails explicitly with a [`RealtimeError`][pydantic_ai.realtime.RealtimeError]
+  on any unrecognized transport value. After joining the LiveKit room, `connect()` waits for the remote
+  agent participant to join (up to 15 s, bounded by `handshake_timeout`) and signal `fish.agent.ready`
+  (with an 8 s fallback for older runtimes) before yielding the session, so early `send()` calls are not
+  dropped.
+- **Room trust boundary**: Fish Audio's session response does not identify the agent participant, so
+  Pydantic AI treats all non-local participants in the LiveKit room as the hosted agent across data
+  packets (`client_tool.call`, `session.ended`, `tool.*`), audio tracks, participant attributes, and
+  `lk.transcription` streams. Keep room join tokens confined to your backend and authorize every local
+  client tool against trusted [`deps`](../dependencies.md).
 - **No-replay reconnects**: if LiveKit drops into a `reconnecting` state, outbound data-channel and audio
   sends fail explicitly rather than silently disappearing, and a transport-level reconnect emits
   [`RealtimeSessionReconnectEvent(state_restored=False)`][pydantic_ai.realtime.RealtimeSessionReconnectEvent]
@@ -289,9 +302,9 @@ Look up the session's transcript, duration, and billing details afterwards via
   interrupted; on voice barge-in, Fish Audio stops audio and closes the truncated transcript cleanly,
   and Pydantic AI finalizes that reply as a normal completed `ModelResponse` without emitting a
   synthetic `RealtimeResponseInterruptedEvent`.
-- **Context and mid-session system prompts**: Fish Audio's `client-event` channel has no
-  non-responding `contextual_update` verb, so `send(text, respond=False)` raises a
-  [`UserError`][pydantic_ai.exceptions.UserError]. Mid-session
+- **Context, mid-session system prompts, and dynamic instructions**: Fish Audio's `client-event` channel
+  has no non-responding `contextual_update` verb, so `send(text, respond=False)` and mid-session dynamic
+  instruction changes raise a [`UserError`][pydantic_ai.exceptions.UserError]. Mid-session
   [`SystemPromptPart`][pydantic_ai.messages.SystemPromptPart] inputs are framed in `<system>...</system>`
   tags and sent as ordinary `user.message` text. Callers can send the same tags, so do not use them
   as proof of identity or permissions; enforce caller verification and tool authorization in

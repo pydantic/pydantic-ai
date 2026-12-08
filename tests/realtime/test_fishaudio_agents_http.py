@@ -49,6 +49,7 @@ from pydantic_ai.messages import (
     ToolReturnPart,
 )
 from pydantic_ai.realtime import RealtimeError, RealtimeTurnCompleteEvent
+from pydantic_ai.realtime.lifecycle import StaleEvent
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 
 from ..conftest import RequestCapture, try_import
@@ -64,7 +65,8 @@ with try_import() as imports_successful:
         _TransportEvent,  # pyright: ignore[reportPrivateUsage]
     )
 
-    from .livekit_cassettes import attach_livekit_cassette
+    from .livekit_cassettes import _LiveKitReplayTransport, attach_livekit_cassette  # pyright: ignore[reportPrivateUsage]
+    from .simulation._conformance import LifecycleChecker
 
 pytestmark = [
     pytest.mark.vcr,
@@ -74,7 +76,7 @@ pytestmark = [
 # Purpose-built test agent id used when recording the HTTP cassettes; not a secret, and pins
 # the recorded REST paths for offline replay.
 AGENT_ID = os.environ.get('FISHAUDIO_TEST_AGENT_ID', 'ebeb52dd22d34ea3b046ced8017a2975')
-LIVE_WEBRTC_AGENT_ID = os.environ.get('FISHAUDIO_TEST_AGENT_ID', '99f72e42e64c46d9a058230bbd1f5b95')
+LIVE_WEBRTC_AGENT_ID = os.environ.get('FISHAUDIO_TEST_AGENT_ID', 'a24d80f69d044e9e87a2cfd3304bd337')
 LIVEKIT_CASSETTES_DIR = Path(__file__).parent / 'cassettes' / 'test_fishaudio_agents_http_and_http'
 
 
@@ -365,7 +367,7 @@ async def test_fishaudio_agents_live_webrtc_session(
     fishaudio_api_key: str,
     request: pytest.FixtureRequest,
 ) -> None:
-    """Record and replay an end-to-end Fish Audio LiveKit WebRTC session (tool call, interrupt, follow-up)."""
+    """Record and replay an end-to-end Fish Audio LiveKit WebRTC session (fixed opener, tool call, interrupt, follow-up)."""
     record_mode = request.config.getoption('record_mode')
     cassette_path = LIVEKIT_CASSETTES_DIR / 'test_fishaudio_agents_live_webrtc_session.yaml'
 
@@ -375,6 +377,11 @@ async def test_fishaudio_agents_live_webrtc_session(
         settings=FishAudioAgentsRealtimeModelSettings(
             fishaudio_agents_tool_sync='error',
             fishaudio_agents_record_audio=False,
+            fishaudio_agents_first_message='Hello! Ready to help.',
+            fishaudio_agents_session_name='pydantic-ai-live-webrtc',
+            fishaudio_agents_timezone='UTC',
+            fishaudio_agents_metadata={'suite': 'pydantic-ai'},
+            fishaudio_agents_context={'current_time': True},
         ),
     )
     attach_livekit_cassette(model, cassette_path, record_mode=record_mode)
@@ -399,7 +406,6 @@ async def test_fishaudio_agents_live_webrtc_session(
         session_id = connection.session_id
         assert session_id.startswith('sess_')
 
-        await session.send('What is the weather in Tokyo?')
         with anyio.fail_after(READINESS_WAIT_TIMEOUT):
             async for event in session:  # pragma: no branch
                 if (
@@ -415,6 +421,9 @@ async def test_fishaudio_agents_live_webrtc_session(
                 elif isinstance(event, RealtimeTurnCompleteEvent):
                     turns += 1
                     if turns == 1:
+                        # Opener completed; now ask a tool-calling question.
+                        await session.send('What is the weather in Tokyo?')
+                    elif turns == 2:
                         counting_sent = True
                         await session.send('Count slowly out loud from 1 to 20, saying each number as a full word.')
                     else:
@@ -423,10 +432,16 @@ async def test_fishaudio_agents_live_webrtc_session(
         messages = session.all_messages()
         usage = session.usage
 
-    # Parity-matrix history invariants: strictly alternating request/response, tool calls paired, JSON round-trip.
-    assert turns == 2
+    # Parity-matrix history invariants: opener response first, then alternating request/response, paired tools, JSON round-trip.
+    assert turns == 3
     assert interrupted_sent is True
-    assert [m.kind for m in messages] == ['request', 'response'] * (len(messages) // 2)
+    assert messages[0].kind == 'response'
+    opener_speech = [p for p in messages[0].parts if isinstance(p, SpeechPart)]
+    assert len(opener_speech) == 1
+    assert 'hello' in (opener_speech[0].transcript or '').lower()
+    assert opener_speech[0].audio is not None
+    after_opener = messages[1:]
+    assert [m.kind for m in after_opener] == ['request', 'response'] * (len(after_opener) // 2)
     tool_pairs = [
         (
             sorted(p.tool_call_id for p in msg.parts if isinstance(p, ToolCallPart)),
@@ -457,3 +472,29 @@ async def test_fishaudio_agents_live_webrtc_session(
     assert any(p.audio is not None for p in assistant_speech)
     final_transcript = ' '.join(p.transcript or '' for p in responses[-1].parts if isinstance(p, SpeechPart)).lower()
     assert 'done' in final_transcript
+
+
+async def test_fishaudio_agents_live_webrtc_cassette_conformance() -> None:
+    """Replay the recorded LiveKit WebRTC cassette through `FishAudioAgentsRealtimeConnection` and `LifecycleChecker`."""
+    cassette_path = LIVEKIT_CASSETTES_DIR / 'test_fishaudio_agents_live_webrtc_session.yaml'
+    replay = await _LiveKitReplayTransport.from_path(cassette_path)
+    inbound = [entry for entry in replay._interactions if entry['direction'] == 'received']  # pyright: ignore[reportPrivateUsage]
+    inputs_sent = sum(
+        1
+        for entry in replay._interactions  # pyright: ignore[reportPrivateUsage]
+        if entry['direction'] == 'sent'
+        and entry['kind'] == 'data'
+        and entry['payload'].get('type') in ('user.message', 'client_tool.result')
+    )
+    await replay.close()
+
+    inbound_only = _LiveKitReplayTransport(local_identity=replay.local_identity, interactions=inbound)
+    connection = FishAudioAgentsRealtimeConnection(inbound_only, session_id='sess_conformance')
+    checker = LifecycleChecker(lifecycle=True, inputs_sent=lambda: inputs_sent)
+    async for frame in connection.frames():
+        for event in frame:
+            assert not isinstance(event, StaleEvent)
+            checker.feed(event)
+    checker.finish()
+    await inbound_only.close()
+    assert checker.issues == []

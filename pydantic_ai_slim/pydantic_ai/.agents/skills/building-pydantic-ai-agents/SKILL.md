@@ -258,7 +258,7 @@ A spec names a capability by bare class name; only the built-ins resolve by defa
 ### Realtime (speech-to-speech) sessions
 
 For voice models that stream audio over a persistent connection (OpenAI Realtime, Azure OpenAI,
-Gemini Live, xAI Grok Voice, ElevenLabs' Eleven Realtime, or ElevenLabs Agents), use
+Gemini Live, xAI Grok Voice, ElevenLabs' Eleven Realtime, ElevenLabs Agents, or Fish Audio Agents), use
 `agent.realtime().session()` instead of `run()`. It reuses the agent's tools and instructions and runs
 the tool loop for you. Stream input with `send_audio`/`send`, and iterate the
 session to consume the **same part/event vocabulary as a streamed run** — `PartStartEvent` /
@@ -369,10 +369,11 @@ Key facts for building realtime agents:
 - **Application notes mid-session are `session.send(SystemPromptPart(...), respond=False)`**: not a string,
   which the model takes as the user's words. It goes out on the provider's operator channel (a `system` message on
   OpenAI/Azure, a contextual update on ElevenLabs Agents, a note to GPT-Live's voice model, `<system>`-tagged
-  user text elsewhere), is recorded as a `SystemPromptPart`, and with the default `respond=True` gets a reply.
+  user text elsewhere), is recorded as a `SystemPromptPart`, and with the default `respond=True` gets a reply
+  (Fish Audio Agents has no non-responding context verb, so `respond=False` raises `UserError` there).
 - **Instructions are re-resolved before each model turn**, as in a standard run, and every change is appended (a
   `<pyai:context>` element on the same operator channel, recorded as an `InstructionDeltaPart`; on GPT-Live, appended to
-  the backend's instructions), whatever the block's `on_change`. Only instructions with an id can change: name an
+  the backend's instructions; on Fish Audio Agents, mid-session instruction changes raise `UserError`), whatever the block's `on_change`. Only instructions with an id can change: name an
   instruction function (`@agent.instructions(name=...)`) whose text changes mid-call, or the session warns and keeps
   the text it opened with.
 - **History handoff is the marquee integration**: `session.all_messages()` / `session.new_messages()`

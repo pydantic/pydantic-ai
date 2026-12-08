@@ -5,7 +5,7 @@ Fish Audio Agents runs a hosted voice agent over LiveKit WebRTC (`POST /v1/agent
 - reliable data channel `client-event` (`user.message`, `user.interrupt`, `user.hangup`, `client_tool.result`);
 - reliable data channel `agent-event` (`client_tool.call`, `tool.started`/`completed`/`failed`, `error`, `session.ended`);
 - `lk.transcription` text streams (user interims cumulative, agent streaming incremental + final);
-- sticky `lk.agent.state` participant attribute (`listening`, `thinking`, `speaking`, `idle`);
+- sticky `lk.agent.state` participant attribute (`initializing`, `listening`, `thinking`, `speaking`);
 - PCM audio tracks.
 """
 
@@ -234,10 +234,9 @@ class FishAudioAgentsServer:
             self.speaking = self.truth.new_response(trigger='auto', answers=triggers)
             self._open_segment = f'seg_{self._next_segment}'
             self._next_segment += 1
-            if not self.options.text_only:
-                self._emit(_AgentStateEvent(state='speaking'))
-            else:
-                self._emit(_AgentStateEvent(state='thinking'))
+            # Real Fish Audio sessions transition through `thinking` and often open `lk.transcription`
+            # before `lk.agent.state` reaches `speaking` (verified in live WebRTC recordings).
+            self._emit(_AgentStateEvent(state='thinking'))
         return self.speaking
 
     def speak(self, chunks: int = 1) -> None:
@@ -246,13 +245,6 @@ class FishAudioAgentsServer:
         first_word = not response.words
         response.words.append(word)
         self.truth.word_seq[word] = self.truth.tick()
-        if not self.options.text_only:
-            for _ in range(chunks):
-                response.audio_bytes += len(SPEECH_PCM)
-                self._emit(
-                    _AudioChunkEvent(data=SPEECH_PCM),
-                    tags={'response': response.key, 'content': True},
-                )
         delta_text = word if first_word else f' {word}'
         self._emit(
             _TranscriptionEvent(
@@ -265,6 +257,15 @@ class FishAudioAgentsServer:
             ),
             tags={'response': response.key, 'content': True},
         )
+        if not self.options.text_only:
+            if first_word:
+                self._emit(_AgentStateEvent(state='speaking'))
+            for _ in range(chunks):
+                response.audio_bytes += len(SPEECH_PCM)
+                self._emit(
+                    _AudioChunkEvent(data=SPEECH_PCM),
+                    tags={'response': response.key, 'content': True},
+                )
 
     def _finish_response(self, response: TruthResponse, *, interrupted: bool) -> None:
         self.speaking = None
@@ -288,7 +289,7 @@ class FishAudioAgentsServer:
                 tags={'response': response.key, 'terminal': True},
             )
         else:
-            self._emit(_AgentStateEvent(state='idle'))
+            self._emit(_AgentStateEvent(state='listening'))
 
     def finish(self) -> None:
         response = self.speaking
