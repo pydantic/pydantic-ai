@@ -144,7 +144,7 @@ class SessionChannel:
         )
 
     def image(self, image_id: str) -> BinaryContent | None:
-        """The image the transcript lists as `image_id`: the last prompt's, or one of the conversation's prompts."""
+        """The image the transcript lists as `image_id`: the running turn's, or one of the conversation's prompts'."""
         return self._image_ids.find(image_id)
 
     def status(self) -> StatusInfo:

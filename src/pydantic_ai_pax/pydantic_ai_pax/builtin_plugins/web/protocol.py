@@ -1153,7 +1153,8 @@ class ImageIds:
 
     def find(self, wanted: str) -> BinaryContent | None:
         """The image whose ID is `wanted`, of those the transcript listed and the session still holds."""
-        return next((ref() for ref, known in tuple(self._known.values()) if known == wanted), None)
+        found = (ref() for ref, known in tuple(self._known.values()) if known == wanted)
+        return next((image for image in found if image is not None), None)
 
 
 def user_images(part: UserPromptPart) -> list[BinaryContent]:
