@@ -54,6 +54,7 @@ from pydantic_ai_pax.ui.rendering import theme
 from pydantic_ai_pax.ui.rendering.explored_group import ExploredGroup
 from pydantic_ai_pax.ui.rendering.grep_output import GrepOutput
 from pydantic_ai_pax.ui.rendering.markdown_table import table_lines
+from pydantic_ai_pax.ui.rendering.native_tool_calls import native_stream_event
 from pydantic_ai_pax.ui.rendering.tool_group import ToolCallGroup
 from pydantic_ai_pax.ui.rendering.tool_output import (
     ColorSystemName,
@@ -485,6 +486,7 @@ class StreamRenderer:
             return
         if isinstance(event, CapabilityEvent) and await self._render_capability(event):
             return
+        event = native_stream_event(event) or event
         match event:
             case PartStartEvent() if isinstance(event.part, (TextPart, ThinkingPart)):
                 await self._stream_part(event.index, event.part)
