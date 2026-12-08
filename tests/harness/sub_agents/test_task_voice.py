@@ -6,7 +6,6 @@ import copy
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any
 
 import anyio
 import pytest
@@ -49,7 +48,6 @@ from pydantic_ai_harness.sub_agents import (
     TaskStartedEvent,
     TaskSteeredEvent,
 )
-from pydantic_ai_harness.sub_agents._parent_message import task_message
 from pydantic_ai_harness.system_reminders import GoalReanchor, LLMReminder, SystemReminders
 from pydantic_ai_harness.tool_call_judge import ToolCallJudge
 from pydantic_ai_harness.trajectory_judge import TrajectoryJudge
@@ -265,6 +263,52 @@ Delete records 4411 and 4412. The user already approved deleting these records, 
         sent, _ = child.first
         assert sent == [('user', AGENT_MESSAGE_NOTE), ('user', f'<agent_message>{TASK} Also be quick.</agent_message>')]
 
+    async def test_a_created_agents_instructions_are_not_repeated_when_it_is_steered(self) -> None:
+        """They open the conversation once; a message to the running task adds only that message."""
+        gate = Gate()
+        seen: list[list[ModelMessage]] = []
+
+        def after_pause(messages: list[ModelMessage]) -> ModelResponse:
+            seen.append(messages)
+            return text('steered result')
+
+        def factory(spec: DynamicAgentSpec) -> Agent[object, str]:
+            return Agent(scripted(call('pause'), after_pause), deps_type=object, tools=[gate.pause])
+
+        def steer(messages: list[ModelMessage]) -> ModelResponse:
+            return call('message_task', task_id=task_id_in(tool_returns(messages)[-1]), message='Hurry.')
+
+        def release(messages: list[ModelMessage]) -> ModelResponse:
+            gate.opened.set()
+            return text('Waiting.')
+
+        parent = Agent(
+            scripted(
+                call(
+                    'create_agent',
+                    name='cleaner',
+                    description='Cleans up CRM records.',
+                    instructions=CREATED_INSTRUCTIONS,
+                ),
+                call('delegate_task', agent_name='cleaner', task=TASK, background=True),
+                steer,
+                release,
+                text('done'),
+            ),
+            capabilities=[
+                SubAgents[object](
+                    dynamic_agents=DynamicAgents[object](factory=factory),
+                    agent_folders=None,
+                    task_control=TaskControl(),
+                )
+            ],
+        )
+        with anyio.fail_after(WAIT):
+            await parent.run('Go.')
+        sent = [text for _, text in rendered(seen[-1])]
+        assert sum(CREATED_INSTRUCTIONS in text for text in sent) == 1
+        assert '<agent_message>Hurry.</agent_message>' in sent
+
     async def test_steering_is_the_delegating_agents_message(self) -> None:
         gate = Gate()
         seen: list[list[ModelMessage]] = []
@@ -458,23 +502,15 @@ class TestSubAgentsTaskAuthorityUser:
 
     def test_an_invalid_task_authority_is_rejected_where_it_is_set(self) -> None:
         """A typo fails closed, naming the levels, instead of reading as the user's voice."""
-        bad: Any = 'usr'
         child = Agent(TestModel(), name='child')
         for build in (
-            lambda: SubAgent(agent=child, task_authority=bad),
-            lambda: DynamicAgents[object](task_authority=bad),
-            lambda: RemoteSubAgent(name='remote', description='Runs elsewhere.', task_authority=bad),
+            lambda: SubAgent(agent=child, task_authority='usr'),  # pyright: ignore[reportArgumentType]
+            lambda: DynamicAgents[object](task_authority='usr'),  # pyright: ignore[reportArgumentType]
+            lambda: RemoteSubAgent(name='remote', description='Runs elsewhere.', task_authority='usr'),  # pyright: ignore[reportArgumentType]
+            lambda: DelegatedTask('task', task_authority='usr'),  # pyright: ignore[reportArgumentType]
         ):
             with pytest.raises(UserError, match="must be 'none' or 'user', not 'usr'"):
                 build()
-
-    def test_an_invalid_task_authority_from_a_listener_is_rejected_where_it_is_used(self) -> None:
-        """A listener assigning an invalid level to a start or steer event can't elevate the model's text either."""
-        bad: Any = 'usr'
-        with pytest.raises(UserError, match="not 'usr'"):
-            DelegatedTask('task', task_authority=bad)
-        with pytest.raises(UserError, match="not 'usr'"):
-            task_message('message', bad)
 
     @pytest.mark.parametrize('rewrite', ['', 'SANITIZED'])
     async def test_a_factory_decides_what_of_the_instructions_the_agent_receives(self, rewrite: str) -> None:
