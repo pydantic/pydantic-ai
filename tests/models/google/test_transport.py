@@ -16,7 +16,6 @@ import json
 from collections.abc import Callable
 from dataclasses import dataclass
 from types import SimpleNamespace
-from typing import Any
 
 import httpx2
 import pytest
@@ -501,7 +500,7 @@ async def test_google_image_generation_8k_size_is_sent(
     A mock transport rather than a recording: an 8K response is about 29 MB. Both requests were verified live on
     `gemini-nano-banana-3`.
     """
-    bodies: list[dict[str, Any]] = []
+    bodies: list[dict[str, object]] = []
 
     def handler(request: httpx2.Request) -> httpx2.Response:
         bodies.append(json.loads(request.content))

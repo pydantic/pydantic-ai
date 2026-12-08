@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Literal, cast, get_args
+from typing import Literal, cast, get_args
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx2
@@ -2431,7 +2431,7 @@ def test_google_nano_banana_dimensions(aspect_ratio: str, nano_banana_21: str, n
 @pytest.mark.parametrize('model_name', ['gemini-nano-banana-3', 'gemini-custom-image'])
 async def test_google_8k_image_size_is_sent(allow_model_requests: None, model_name: str):
     """A model with no geometry profile is left to the API. A mock transport: an 8K response is about 29 MB."""
-    bodies: list[dict[str, Any]] = []
+    bodies: list[dict[str, object]] = []
 
     def handler(request: httpx2.Request) -> httpx2.Response:
         bodies.append(json.loads(request.content))
