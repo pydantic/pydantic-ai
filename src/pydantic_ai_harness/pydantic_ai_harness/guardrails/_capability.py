@@ -415,7 +415,9 @@ class InputGuardrail(AbstractCapability[AgentDepsT]):
     every other part at the user's authority: a message queued for the run, and
     a client's system prompt that `sanitize_messages(max_authority='user')`
     lowered to it. Operator and system text and data below the user's authority,
-    such as tool results, are not screened. Other requests in the same run
+    such as tool results, are not screened. Model-backed compaction, such as
+    `SummarizingCompaction`, runs before this guard and can read those parts
+    unscreened. Other requests in the same run
     (e.g. after tool calls) re-check nothing, since the user input has not changed. A run resumed
     without a new prompt (to answer deferred tool calls, say) has no new user
     input either, so its first request screens the most recent prompt in the

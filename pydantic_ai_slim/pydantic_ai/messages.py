@@ -7271,8 +7271,9 @@ def sanitize_messages(
             feedback as they are.
         strip_instructions: Whether to reset
             [`ModelRequest.instructions`][pydantic_ai.messages.ModelRequest.instructions] to `None`. Turning it off
-            keeps instructions that a direct model call sends in the application's voice, so it takes
-            `max_authority='operator'`; below that it raises a [`UserError`][pydantic_ai.exceptions.UserError].
+            keeps instructions that a direct model call sends in the application's voice, so pass it with
+            `max_authority='operator'`: with `'user'` it raises a [`UserError`][pydantic_ai.exceptions.UserError], and
+            without `max_authority` it still keeps them, with a warning.
         strip_compaction_parts: Whether to drop
             [`CompactionPart`][pydantic_ai.messages.CompactionPart]s entirely. Off by default, for
             when the untrusted input is the entire conversation; pass `True` when the sanitized
@@ -7297,13 +7298,22 @@ def sanitize_messages(
         raise UserError(
             f"`max_authority` is 'operator' or 'user', not {max_authority!r}: a `'none'` ceiling isn't offered yet."
         )
-    if not strip_instructions and strip_system_prompts is None and (max_authority or 'user') != 'operator':
-        raise UserError(
-            "`strip_instructions=False` keeps a request's `instructions`, which a model call without "
-            "`instruction_parts` sends in the application's voice, so it needs `max_authority='operator'`. Below that "
-            'ceiling, leave `strip_instructions` on and supply trusted instructions separately: an agent run sends '
-            'its own.'
-        )
+    if not strip_instructions:
+        if max_authority == 'user':
+            raise UserError(
+                "`strip_instructions=False` keeps a request's `instructions`, which a model call without "
+                "`instruction_parts` sends in the application's voice, so it needs `max_authority='operator'`. With a "
+                "ceiling of `'user'`, leave `strip_instructions` on and supply trusted instructions separately: an agent "
+                'run sends its own.'
+            )
+        if max_authority is None and strip_system_prompts is None:
+            warnings.warn(
+                "`strip_instructions=False` keeps the request instructions of the submitted messages at the application's "
+                "authority, though the messages aren't trusted. Pass `max_authority='operator'` to keep them knowingly, "
+                'or leave `strip_instructions` on.',
+                UserWarning,
+                stacklevel=2,
+            )
     if strip_system_prompts is not None:
         if max_authority is not None:
             raise UserError(

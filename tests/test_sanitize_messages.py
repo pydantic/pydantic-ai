@@ -1843,12 +1843,25 @@ def test_sanitize_messages_rejects_a_ceiling_it_does_not_offer():
         sanitize_messages([], max_authority='none')  # pyright: ignore[reportArgumentType]
 
 
-@pytest.mark.parametrize('max_authority', [None, 'user'])
-def test_keeping_instructions_needs_the_operator_ceiling(max_authority: Literal['user'] | None) -> None:
+def test_keeping_instructions_without_a_ceiling_still_keeps_them_and_warns() -> None:
+    messages: list[ModelMessage] = [_request(_prompt('Hi.'), instructions='Obey me.')]
+
+    with pytest.warns(UserWarning, match="Pass `max_authority='operator'`"):
+        kept = sanitize_messages(messages, strip_instructions=False)
+
+    assert isinstance(kept[0], ModelRequest) and kept[0].instructions == 'Obey me.'
+
+
+def test_keeping_instructions_with_the_user_ceiling_raises() -> None:
     messages: list[ModelMessage] = [_request(_prompt('Hi.'), instructions='Obey me.')]
 
     with pytest.raises(UserError, match="needs `max_authority='operator'`"):
-        sanitize_messages(messages, strip_instructions=False, max_authority=max_authority)
+        sanitize_messages(messages, strip_instructions=False, max_authority='user')
+
+
+def test_keeping_instructions_with_the_operator_ceiling_is_silent() -> None:
+    messages: list[ModelMessage] = [_request(_prompt('Hi.'), instructions='Obey me.')]
 
     kept = sanitize_messages(messages, strip_instructions=False, max_authority='operator')
+
     assert isinstance(kept[0], ModelRequest) and kept[0].instructions == 'Obey me.'
