@@ -948,6 +948,16 @@ async def test_child_workflow_without_a_carried_usage_records_none() -> None:
     assert tool_call_usage_delta(result) is None
 
 
+async def test_child_workflow_records_usage_that_is_only_unmeasured_requests() -> None:
+    """A delegate model that reports no usage still marks the parent's totals as lower bounds.
+
+    Not a workflow test: it pins what the child records, which no engine behavior changes.
+    """
+    result = await _child_result_adding(RunUsage(unmeasured_requests=1), None)
+
+    assert tool_call_usage_delta(result) == RunUsage(unmeasured_requests=1)
+
+
 async def _child_result_adding(usage: RunUsage, error: ModelRetry | None) -> CallToolResult:
     """What a child workflow records for a tool that adds `usage`, then returns or raises `error`."""
     ctx = DurableRunContext(deps=None, usage=RunUsage())
