@@ -147,6 +147,7 @@ _CAPABILITY_DOC_PAGES = _capability_doc_pages()
 # checks page-specific: a page that links the wrong module, or carries a generic
 # or empty heading, fails instead of passing on a substring match.
 _CAPABILITY_PAGE_META = {
+    'adaptive-reasoning.md': ('adaptive_reasoning', 'Adaptive Reasoning'),
     'advisor.md': ('advisor', 'Advisor'),
     'ask-user.md': ('ask_user', 'Ask User'),
     'deny-unanswered.md': ('deny_unanswered', 'Deny Unanswered'),
@@ -192,6 +193,7 @@ _CAPABILITY_PAGE_META = {
     'computer-use.md': ('computer_use', 'Computer Use'),
     'youdotcom.md': ('youdotcom', 'You.com'),
     'keenable-search.md': ('keenable', 'Keenable Search'),
+    'firecrawl-search.md': ('firecrawl', 'Firecrawl Search'),
     'macroscope.md': ('macroscope', 'Macroscope'),
     'browser-use.md': ('browser_use', 'Browser Use'),
     'cdp-browser.md': ('cdp_browser', 'CDP Browser'),

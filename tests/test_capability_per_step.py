@@ -1473,6 +1473,36 @@ async def test_refused_step_is_not_published_or_marked_refreshed() -> None:
     assert list(step_two.capabilities) == ['refunds', 'dynamic']
 
 
+@dataclass
+class _Lookup(AbstractCapability[object]):
+    """A capability whose class declares a default `id`, so repeats of it are combined when a run starts."""
+
+    id: str | None = 'lookup'
+
+
+async def test_returned_capability_sharing_a_default_id_is_refused() -> None:
+    """A repeat of a class's default `id` can't be combined mid-run, so it's refused rather than overwriting the entry.
+
+    Otherwise both capabilities' tools stay in the run under one registry entry, and the deferred one's tools could
+    be called while only the always-on one is checked.
+    """
+
+    def factory(ctx: RunContext[object]) -> AbstractCapability[object] | None:
+        return _Lookup(defer_loading=True) if ctx.run_step == 2 else None
+
+    agent = Agent(TestModel())
+    ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage(), agent=agent, run_id='run', run_step=1)
+    capability = await DynamicCapability(factory, per_run_step=True).for_run(ctx)
+    assert isinstance(capability, PerStepDynamicCapability)
+    always_on = _Lookup()
+    ctx = replace(ctx, capabilities={'lookup': always_on, 'dynamic': capability})
+
+    step_two = replace(ctx, run_step=2)
+    with pytest.raises(UserError, match="Capability id 'lookup' is used by multiple capabilities"):
+        await refresh_per_step_capabilities(step_two)
+    assert step_two.capabilities == {'lookup': always_on, 'dynamic': capability}
+
+
 async def test_step_toolset_that_failed_to_build_is_built_again() -> None:
     """A replacement whose toolset fails to build doesn't leave the previous step's tools standing in for it."""
 

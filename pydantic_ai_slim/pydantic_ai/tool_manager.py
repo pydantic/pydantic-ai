@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import inspect
 from collections.abc import Awaitable, Callable, Generator, Mapping
-from contextlib import contextmanager
+from contextlib import AbstractAsyncContextManager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from functools import lru_cache
@@ -26,6 +26,7 @@ from ._output import (
 )
 from ._parts_manager import tool_def_ui_visibility
 from ._run_context import AgentDepsT, RunContext
+from .concurrency import AbstractConcurrencyLimiter, get_concurrency_context
 from .exceptions import (
     ApprovalRequired,
     CallDeferred,
@@ -303,6 +304,38 @@ def _json_types(property_schema: dict[str, Any]) -> set[str]:
     return types
 
 
+def _copy_args(value: Any, *, memo: dict[int, Any] | None = None) -> Any:
+    """Copy the dicts, lists and tuples in tool call arguments, so a tool stage can work on its own copy of them.
+
+    Other values are kept as they are: validated arguments can hold objects that can't be copied, or whose
+    identity matters to the tool, such as a client resolved by a validator.
+    """
+    memo = {} if memo is None else memo
+    pending: list[Any] = []
+
+    def copied(item: Any) -> Any:
+        # Exact classes only; comparing `cls` rather than narrowing `item` keeps it typed as `Any`.
+        cls = item.__class__
+        if cls not in (dict, list, tuple):
+            return item
+        if id(item) in memo:
+            return memo[id(item)]
+        if cls is tuple:
+            # A tuple that contains itself through a list or dict is copied again while its items are: keep that copy.
+            return memo.setdefault(id(item), tuple(_copy_args(v, memo=memo) for v in item))
+        memo[id(item)] = shallow = item.copy()
+        pending.append(shallow)
+        return shallow
+
+    result = copied(value)
+    # A loop rather than recursion, as the model decides how deeply dicts and lists are nested.
+    while pending:
+        container = pending.pop()
+        for key in container.keys() if container.__class__ is dict else range(len(container)):
+            container[key] = copied(container[key])
+    return result
+
+
 @dataclass
 class ValidatedToolCall(Generic[AgentDepsT]):
     """Result of validating a tool call's arguments (may represent success or failure).
@@ -453,6 +486,8 @@ class ToolManager(Generic[AgentDepsT]):
 
     `None` before the manager has been prepared for a run step.
     """
+    _tool_concurrency_limiter: AbstractConcurrencyLimiter | None = None
+    """Optional limiter shared by tool calls made by this agent."""
 
     @classmethod
     @contextmanager
@@ -526,6 +561,7 @@ class ToolManager(Generic[AgentDepsT]):
             # under-count the retries the next step's carry-over derives from them.
             failed_tools=self.failed_tools if same_step else set[str](),
             succeeded_tools=self.succeeded_tools if same_step else set[str](),
+            _tool_concurrency_limiter=self._tool_concurrency_limiter,
         )
         # Make the prepared ToolManager accessible from RunContext so that
         # wrapper toolsets (e.g. CodeModeToolset) can dispatch tool calls
@@ -558,6 +594,16 @@ class ToolManager(Generic[AgentDepsT]):
         run into serial execution.
         """
         return _parallel_execution_mode_ctx_var.get()
+
+    def acquire_tool_call_capacity(self, tool_name: str) -> AbstractAsyncContextManager[None]:
+        """Hold one of the run's `max_tool_concurrency` slots for a tool call while the returned context is open.
+
+        Every executor of the run's tool calls (the agent graph and a realtime session) enters it around each call.
+        The limiter sees the call as `tool:<tool_name>`, or `tool:unknown` for a name the model made up, so a waiting
+        span never carries arbitrary model output. Without a limit, the context does nothing.
+        """
+        source = f'tool:{tool_name}' if self.get_tool_def(tool_name) is not None else 'tool:unknown'
+        return get_concurrency_context(self._tool_concurrency_limiter, source)
 
     def is_sequential(self, call: ToolCallPart) -> bool:
         """Whether a tool call must run as a barrier (`sequential=True`), executing alone.
@@ -692,7 +738,7 @@ class ToolManager(Generic[AgentDepsT]):
             )
         else:
             args_dict = validator.validate_python(
-                raw_args or {}, allow_partial=pyd_allow_partial, context=ctx.validation_context
+                _copy_args(raw_args or {}), allow_partial=pyd_allow_partial, context=ctx.validation_context
             )
 
         if tool.args_validator_func is not None:
@@ -740,7 +786,7 @@ class ToolManager(Generic[AgentDepsT]):
                     ctx,
                     call=call,
                     tool_def=tool_def,
-                    args=call.args if call.args is not None else {},
+                    args=_copy_args(call.args if call.args is not None else {}),
                     handler=lifecycle,
                 )
             except (CallDeferred, ApprovalRequired) as e:
@@ -816,6 +862,9 @@ class ToolManager(Generic[AgentDepsT]):
         call = validated.call
         ctx = validated.ctx
 
+        # Execution works on its own copy of the validated arguments.
+        args = _copy_args(validated.validated_args)
+
         async def do_execute(args: dict[str, Any]) -> Any:
             # Execute with potentially modified args
             modified_validated = replace(validated, validated_args=args)
@@ -833,7 +882,7 @@ class ToolManager(Generic[AgentDepsT]):
 
             try:
                 tool_result = await cap.wrap_tool_execute(
-                    ctx, call=call, tool_def=tool_def, args=validated.validated_args, handler=lifecycle
+                    ctx, call=call, tool_def=tool_def, args=args, handler=lifecycle
                 )
             except (ValidationError, ModelRetry) as e:
                 # Hook raised ValidationError or ModelRetry (e.g. before/after_tool_execute
@@ -851,7 +900,7 @@ class ToolManager(Generic[AgentDepsT]):
                     raise
                 raise self._wrap_error_as_failed(call.tool_name, call, e) from e
         else:
-            tool_result = await do_execute(validated.validated_args)
+            tool_result = await do_execute(args)
 
         return tool_result
 
@@ -1264,7 +1313,7 @@ class ToolManager(Generic[AgentDepsT]):
         assert cap is not None, 'validate_output_tool_call requires root_capability'
 
         try:
-            raw_args: str | dict[str, Any] = call.args if call.args is not None else {}
+            raw_args: str | dict[str, Any] = _copy_args(call.args if call.args is not None else {})
             semantic_value = await run_output_validate_hooks(
                 cap,
                 run_context=ctx,

@@ -56,6 +56,7 @@ KnownImageGenerationModelName = TypeAliasType(
         'openai:gpt-image-1-mini',
         'openai:gpt-image-1.5',
         'openai:gpt-image-2',
+        'openai:gpt-image-2.5-flare',
         'openai:gpt-image-2.6-flare',
         'openai:gpt-image-2.6-sunburst',
         'xai:grok-imagine-image',
