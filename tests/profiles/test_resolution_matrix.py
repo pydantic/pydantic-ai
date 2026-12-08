@@ -119,6 +119,7 @@ with try_import() as openai_imports:
     from pydantic_ai.providers.crusoe import CrusoeProvider
     from pydantic_ai.providers.deepseek import DeepSeekProvider
     from pydantic_ai.providers.fireworks import FireworksProvider
+    from pydantic_ai.providers.gateway import gateway_provider
     from pydantic_ai.providers.github import GitHubProvider  # pyright: ignore[reportDeprecated]
     from pydantic_ai.providers.github_copilot import GitHubCopilotProvider
     from pydantic_ai.providers.heroku import HerokuProvider
@@ -1371,8 +1372,6 @@ def test_gateway_gpt_oss_inline_defs():
     )
 
     # The `gateway/doubleword` route layers the shared family profile over `OpenAIProvider`'s.
-    from pydantic_ai.providers.gateway import gateway_provider
-
     doubleword = gateway_provider('doubleword', api_key='paig_test', base_url='https://gateway.example')
     assert _normalize(doubleword.model_profile('openai/gpt-oss-120b')) == snapshot(
         {
@@ -1390,6 +1389,7 @@ def test_gateway_gpt_oss_inline_defs():
             'supports_audio_file_input': False,
             'openai_responses_supports_max_reasoning_effort': False,
             'openai_chat_supports_allowed_tools': True,
+            'openai_responses_rejects_cut_off_reasoning': True,
             'openai_supports_batch_api': True,
             'supports_compaction_on_demand': True,
             'compaction_instructions': 'system_prompt',
