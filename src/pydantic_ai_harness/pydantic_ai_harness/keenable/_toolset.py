@@ -204,9 +204,9 @@ class HttpKeenableClient:
                         await response.stream.aclose()
         try:
             return json.loads(content)
-        except (json.JSONDecodeError, UnicodeDecodeError) as error:
-            # `json.loads` decodes bytes before parsing them, so a body in a
-            # broken encoding fails as a decode error, not a JSON one.
+        except (ValueError, RecursionError) as error:
+            # `ValueError` also covers a body in a broken encoding, which `json.loads`
+            # fails to decode before parsing, and integers past the digit limit.
             raise _MalformedResponse(str(error)) from error
 
     async def search(self, query: str, *, max_results: int) -> list[dict[str, object]]:
