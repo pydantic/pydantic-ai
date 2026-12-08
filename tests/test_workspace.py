@@ -1209,6 +1209,29 @@ async def test_a_lower_path_inside_a_lowered_directory_cannot_raise_what_a_link_
 
 
 @posix_only
+async def test_a_lower_path_that_is_a_link_out_of_the_workspace_does_not_bring_its_target_in(
+    authority_root: Path,
+) -> None:
+    """Naming a link at `operator`, even inside a lowered directory, leaves what it leads outside at `none`."""
+    root = authority_root
+    outside = root.parent / 'elsewhere'
+    outside.mkdir(exist_ok=True)
+    (outside / 'AGENTS.md').write_text('outside')
+    (root / 'linked').symlink_to(outside, target_is_directory=True)
+    (root / 'vendor' / 'rules').symlink_to(outside, target_is_directory=True)
+    plain = Workspace(LocalWorkspaceBackend(root))
+    direct = str(outside / 'AGENTS.md')
+
+    assert await plain.authority_of(direct) == 'none'
+    for lower in ({'linked': 'operator'}, {'vendor': 'none', 'vendor/rules': 'operator'}):
+        ws = AuthorityWorkspace(plain, lower=lower)
+        assert await ws.authority_of(direct) == 'none'
+        assert await ws.authority_of('linked/AGENTS.md') == 'none'
+        # Wrapping again keeps it.
+        assert await ReadOnlyWorkspace(ws).authority_of(direct) == 'none'
+
+
+@posix_only
 async def test_lower_and_lower_all_only_lower_the_level(authority_root: Path) -> None:
     root = authority_root
     plain = Workspace(LocalWorkspaceBackend(root))

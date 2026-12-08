@@ -103,6 +103,9 @@ class AuthorityWorkspace(WrapperWorkspace):
                     'working directory with `LocalWorkspace(path_authority=...)`.'
                 )
 
+    def _only_lowers(self) -> bool:
+        return self._strict
+
     def _authority_layers(self) -> list[AuthorityLayer]:
         return [*super()._authority_layers(), *self._layers]
 
