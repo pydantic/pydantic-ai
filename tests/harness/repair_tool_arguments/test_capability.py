@@ -697,6 +697,35 @@ class TestRepairToolArguments:
         calls = [part for message in result.all_messages() for part in message.parts if isinstance(part, ToolCallPart)]
         assert [call.args for call in calls] == [{'group': {'name': 'x'}, 'n': 1}]
 
+    @pytest.mark.parametrize('raw', [True, False], ids=['raw-string-args', 'parsed-dict-args'])
+    async def test_json_string_with_a_non_finite_number_is_left_for_validation(self, raw: bool) -> None:
+        """`1e400` decodes to `inf`, which history can't serialize as JSON, so the string is left as it is."""
+        arguments: dict[str, object] = {'items': '[1e400]', 'n': 1}
+        sent = json.dumps(arguments) if raw else arguments
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if len(messages) == 1:
+                return ModelResponse(parts=[ToolCallPart('take', sent, tool_call_id='call-1')])
+            return ModelResponse(parts=[TextPart('done')])
+
+        agent = Agent(model_for(respond), capabilities=[RepairToolArguments()])
+
+        @agent.tool_plain
+        def take(items: list[int], n: int) -> str:
+            raise NotImplementedError  # pragma: no cover
+
+        result = await agent.run('Go')
+        history = result.all_messages()
+        calls = [part for message in history for part in message.parts if isinstance(part, ToolCallPart)]
+        assert [call.args for call in calls] == [sent]
+        assert [
+            part.outcome
+            for message in history
+            for part in message.parts
+            if isinstance(part, ToolReturnPart) and part.outcome == 'retried'
+        ] == ['retried']
+        json.dumps([call.args_as_dict() for call in calls], allow_nan=False)
+
     async def test_unparseable_repair_result_is_returned_as_is(self, monkeypatch: pytest.MonkeyPatch) -> None:
         def fail(json_str: str, *, skip_json_loads: bool, ensure_ascii: bool) -> str:
             return 'nope'

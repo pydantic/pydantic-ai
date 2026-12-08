@@ -62,11 +62,14 @@ class RepairToolArguments(AbstractCapability[AgentDepsT]):
             schema = tool_def.parameters_json_schema
             try:
                 decoded = _decode(parsed, schema, _Schemas(schema.get('$defs', {})))
-            except RecursionError:
-                decoded = parsed  # Nested deeper than the decoder can walk: validation reports it as it is.
+                # Writing the decoded arguments to history must not break its serialization: `1e400` decodes to
+                # `inf`, which JSON can't carry, so the original is left for validation to reject.
+                text = json.dumps(decoded, ensure_ascii=False, allow_nan=False) if decoded is not parsed else ''
+            except (ValueError, RecursionError):  # also nested deeper than the decoder can walk
+                decoded, text = parsed, ''
             if decoded is not parsed:
                 with ctx.tracer.start_as_current_span('repair_tool_arguments'):
-                    current = json.dumps(decoded, ensure_ascii=False) if isinstance(args, str) else decoded
+                    current = text if isinstance(args, str) else decoded
                 if args == call.args:  # each stage gets its own copy of the arguments, so not `is`
                     repaired = current
         # Arguments an earlier hook supplied (e.g. with a credential added) aren't written back, only syntax repairs.
