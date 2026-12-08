@@ -188,7 +188,8 @@ class ReinjectSystemPrompt(AbstractCapability[AgentDepsT]):
                 # Leaving the request as it is keeps it the object the run's message tracking holds.
                 return request_context
             replaced = [*replaceable, *self._repeating_parts(sys_parts, persistent_messages)]
-            foreign = [part for part in self._foreign_parts if part not in replaced]
+            replaced_index = _PartIndex(replaced)
+            foreign = [part for part in self._foreign_parts if part not in replaced_index]
             self._head = sys_parts
             self._reinjected = True
             request_messages = _lowered(_without_parts(request_messages, replaced), foreign)
@@ -260,6 +261,26 @@ def _standing_system_prompt(messages: Sequence[ModelMessage]) -> list[SystemProm
     return [part for part in standing if isinstance(part, SystemPromptPart)]
 
 
+class _PartIndex:
+    """System prompt parts looked up by equality in constant time, which a client's thousands of parts can't make quadratic.
+
+    Parts are bucketed by the fields that are hashable, and compared only within a bucket.
+    """
+
+    def __init__(self, parts: Sequence[ModelRequestPart]) -> None:
+        self._buckets: dict[tuple[object, ...], list[SystemPromptPart]] = {}
+        for part in parts:
+            if isinstance(part, SystemPromptPart):
+                self._buckets.setdefault(self._key(part), []).append(part)
+
+    @staticmethod
+    def _key(part: SystemPromptPart) -> tuple[object, ...]:
+        return (part.content, part.timestamp, part.scope, part.dynamic_ref, part.context_id)
+
+    def __contains__(self, part: object) -> bool:
+        return isinstance(part, SystemPromptPart) and part in self._buckets.get(self._key(part), ())
+
+
 def _without_parts(messages: Sequence[ModelMessage], parts: Sequence[ModelRequestPart]) -> list[ModelMessage]:
     """Drop `parts` from `messages`, and any `ModelRequest` left empty.
 
@@ -289,7 +310,7 @@ def _dynamic_refs(parts: Sequence[ModelRequestPart]) -> set[str]:
 class _Dropped:
     """Which parts `_without_parts` drops: the ones given, and a dynamic system prompt sharing a `dynamic_ref` with one."""
 
-    system_parts: list[SystemPromptPart]
+    system_parts: _PartIndex
     lowered_records: set[str]
     """The records of the lowered copies to drop. A client can send as many as it likes, so they are looked up by
     record, not searched for in a list."""
@@ -298,7 +319,7 @@ class _Dropped:
     @classmethod
     def of(cls, parts: Sequence[ModelRequestPart]) -> _Dropped:
         return cls(
-            [part for part in parts if isinstance(part, SystemPromptPart)],
+            _PartIndex(parts),
             {part.record_id for part in parts if isinstance(part, _CapabilityInstructionPart)},
             _dynamic_refs(parts),
         )
@@ -317,14 +338,15 @@ def _lowered(messages: Sequence[ModelMessage], parts: Sequence[SystemPromptPart]
     """
     if not parts:
         return list(messages)
+    index = _PartIndex(parts)
     lowered: list[ModelMessage] = []
     for message in messages:
-        if isinstance(message, ModelRequest) and any(part in parts for part in message.parts):
+        if isinstance(message, ModelRequest) and any(part in index for part in message.parts):
             message = replace(
                 message,
                 parts=[
                     _lowered_system_prompt(part, 'user')
-                    if isinstance(part, SystemPromptPart) and part in parts
+                    if isinstance(part, SystemPromptPart) and part in index
                     else part
                     for part in message.parts
                 ],

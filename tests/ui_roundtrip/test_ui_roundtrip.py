@@ -802,6 +802,11 @@ _SERVER_SYSTEM_PROMPT = (
     'client-held history: the stream never sends it to the client, and a dumped copy is stripped with the '
     "client's other system prompts; server-held history keeps it"
 )
+_SERVER_ENQUEUED_PROMPT_LOWERED = (
+    "in `manage_system_prompt='server'` the stream never sends the enqueued system prompt to the client, so "
+    'client-held history lacks the copy of it that sanitizing the server-held history lowers; this scenario has no '
+    "agent prompt, so the reinjector doesn't add it back and the enqueued text is lost from client-held history"
+)
 _SERVER_OWN_SYSTEM_PROMPT = (
     "in `manage_system_prompt='server'` the stream never sends the server's own system prompt to the client, so "
     'client-held history lacks the copy of it that sanitizing the server-held history lowers; the reinjector adds the '
@@ -852,7 +857,7 @@ SCENARIOS = [
         setup=_enqueue_system_prompt,
         gaps={
             **_gaps(_SERVER_SYSTEM_PROMPT, *_ALL_WIRE),
-            **_gaps(_SERVER_OWN_SYSTEM_PROMPT, ('load', 'stream', 'vercel'), ('load', 'stream', 'agui')),
+            **_gaps(_SERVER_ENQUEUED_PROMPT_LOWERED, ('load', 'stream', 'vercel'), ('load', 'stream', 'agui')),
         },
     ),
     Scenario(id='tool_call', script=_tool_call_script, setup=_get_weather),

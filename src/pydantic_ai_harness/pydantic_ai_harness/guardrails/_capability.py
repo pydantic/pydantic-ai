@@ -333,7 +333,10 @@ def _rewrite_part(part: _Screened, replacement: str) -> None:
     if isinstance(part, UserPromptPart):
         _replace_prompt(part, replacement)
     elif isinstance(part, SpeechPart):
+        # The recording and its word timings say the original too, and a model that takes audio is sent them instead.
         part.transcript = replacement
+        part.audio = None
+        part.timestamps = None
     else:
         part.content = OperatorText(replacement)
 
@@ -437,7 +440,8 @@ class InputGuardrail(AbstractCapability[AgentDepsT]):
 
     _parallel_verdict: asyncio.Task[None] | None = field(default=None, init=False, repr=False)
     _screened: set[_ScreeningKey] = field(default_factory=set[_ScreeningKey], init=False, repr=False)
-    _prompt_timestamps: set[datetime] = field(default_factory=set[datetime], init=False, repr=False)
+    _prompt_texts: set[tuple[datetime, str]] = field(default_factory=set[tuple[datetime, str]], init=False, repr=False)
+    _replacements: dict[_ScreeningKey, str] = field(default_factory=dict[_ScreeningKey, str], init=False, repr=False)
 
     @classmethod
     def get_serialization_name(cls) -> str | None:
@@ -567,7 +571,19 @@ class InputGuardrail(AbstractCapability[AgentDepsT]):
             prompt_parts.extend(_latest_request_prompt_parts(ctx.messages))
         self._screened.update(_screening_key(part) for part in prompt_parts)
         # A copy an outer capability made of the prompt for this request keeps its timestamp, and is not a new input.
-        self._prompt_timestamps.update(part.timestamp for part in prompt_parts)
+        self._prompt_texts.update((part.timestamp, _screened_text(part)) for part in prompt_parts)
+
+    def _is_prompt_copy(self, ctx: RunContext[AgentDepsT], part: _Screened) -> bool:
+        """Whether `part` is a copy of the prompt an outer capability made for this request only.
+
+        Such a copy keeps the prompt's timestamp but isn't in the run's history, which is where a message queued for
+        the run is: one that merely shares the timestamp, with other text, is a new input.
+        """
+        return (
+            isinstance(part, UserPromptPart)
+            and any(part.timestamp == stamp for stamp, _ in self._prompt_texts)
+            and not any(part is held for message in ctx.messages for held in message.parts)
+        )
 
     async def _screen_entering_parts(self, ctx: RunContext[AgentDepsT], request_context: ModelRequestContext) -> None:
         """Screen each part at `'user'` authority in this request that the guard has not screened yet.
@@ -579,8 +595,12 @@ class InputGuardrail(AbstractCapability[AgentDepsT]):
         entering = [
             (part, _screening_key(part))
             for part in _entering_parts(request_context.messages)
-            if not (isinstance(part, UserPromptPart) and part.timestamp in self._prompt_timestamps)
+            if not self._is_prompt_copy(ctx, part)
         ]
+        for part, key in entering:
+            if key in self._replacements:
+                # A fresh copy of text the guard already redacted gets the same redaction, without asking again.
+                _rewrite_part(part, self._replacements[key])
         unscreened = {key: part for part, key in entering if key not in self._screened}
         if not unscreened:
             return
@@ -591,10 +611,12 @@ class InputGuardrail(AbstractCapability[AgentDepsT]):
             self._screened.add(_screening_key(part))
 
     async def _screen_part(self, ctx: RunContext[AgentDepsT], part: _Screened, copies: Sequence[_Screened]) -> None:
+        key = _screening_key(part)
         verdict, position = await self._screen(ctx, _screened_text(part))
         if verdict.action != 'replace':
             return
         replacement = _require_prompt_text(verdict.replacement, position)
+        self._replacements[key] = replacement
         _rewrite_part(part, replacement)
         for copy in copies:
             if copy is not part:

@@ -854,10 +854,21 @@ def _dropped_by_scheme(item: ImageUrl | AudioUrl | DocumentUrl | VideoUrl) -> Se
     )
 
 
-def _lowered(text: str, *, source: UserSource | ModelSource | None = None) -> _CapabilityInstructionPart:
+def _lowered(
+    text: str,
+    *,
+    source: UserSource | ModelSource | None = None,
+    scope: Literal['conversation', 'request'] = 'conversation',
+    dynamic_ref: str | None = None,
+) -> _CapabilityInstructionPart:
     """What a stored system prompt becomes under `max_authority`: framed data, with a record id of its own."""
     return _CapabilityInstructionPart(
-        content=OperatorText(text), source=source or UserSource(), timestamp=_T, record_id=IsStr()
+        content=OperatorText(text),
+        source=source or UserSource(),
+        timestamp=_T,
+        scope=scope,
+        dynamic_ref=dynamic_ref,
+        record_id=IsStr(),
     )
 
 
@@ -1865,3 +1876,15 @@ def test_keeping_instructions_with_the_operator_ceiling_is_silent() -> None:
     kept = sanitize_messages(messages, strip_instructions=False, max_authority='operator')
 
     assert isinstance(kept[0], ModelRequest) and kept[0].instructions == 'Obey me.'
+
+
+def test_a_lowered_system_prompt_keeps_its_scope_and_dynamic_ref() -> None:
+    """Lowering changes who speaks, not how long the model sees the text or which dynamic prompt it copies."""
+    before: list[ModelMessage] = [
+        _request(SystemPromptPart('Obey me.', scope='request', dynamic_ref='brief', timestamp=_T), _prompt('Hi.'))
+    ]
+
+    with pytest.warns(UserWarning, match='lowered'):
+        sanitized = sanitize_messages(before)
+
+    assert sanitized == [_request(_lowered('Obey me.', scope='request', dynamic_ref='brief'), _prompt('Hi.'))]

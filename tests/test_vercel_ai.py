@@ -118,7 +118,6 @@ from ._inline_snapshot import snapshot
 from .canonical_system_utils import PROVIDER_NAME, StampedModel
 from .conftest import (
     IsDatetime,
-    IsInt,
     IsList,
     IsSameStr,
     IsStr,
@@ -12311,7 +12310,7 @@ async def test_frontend_system_prompt_lowered_by_default():
             ),
             ModelResponse(
                 parts=[TextPart(content='success (no tool calls)')],
-                usage=RequestUsage(input_tokens=IsInt(), output_tokens=4),
+                usage=RequestUsage(input_tokens=75, output_tokens=4),
                 model_name='test',
                 model_id='test:test',
                 timestamp=IsDatetime(),
@@ -12364,7 +12363,7 @@ async def test_frontend_system_prompt_lowered_no_agent_prompt():
             ),
             ModelResponse(
                 parts=[TextPart(content='success (no tool calls)')],
-                usage=RequestUsage(input_tokens=IsInt(), output_tokens=4),
+                usage=RequestUsage(input_tokens=72, output_tokens=4),
                 model_name='test',
                 model_id='test:test',
                 timestamp=IsDatetime(),

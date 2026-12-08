@@ -10007,7 +10007,7 @@ async def test_frontend_system_prompt_lowered_by_default():
             ),
             ModelResponse(
                 parts=[TextPart(content='success (no tool calls)')],
-                usage=RequestUsage(input_tokens=IsInt(), output_tokens=4),
+                usage=RequestUsage(input_tokens=75, output_tokens=4),
                 model_name='test',
                 model_id='test:test',
                 timestamp=IsDatetime(),
@@ -10056,7 +10056,7 @@ async def test_frontend_system_prompt_lowered_no_agent_prompt():
             ),
             ModelResponse(
                 parts=[TextPart(content='success (no tool calls)')],
-                usage=RequestUsage(input_tokens=IsInt(), output_tokens=4),
+                usage=RequestUsage(input_tokens=72, output_tokens=4),
                 model_name='test',
                 model_id='test:test',
                 timestamp=IsDatetime(),
@@ -10117,7 +10117,7 @@ async def test_frontend_system_prompt_only_request_is_lowered():
             ),
             ModelResponse(
                 parts=[TextPart(content='success (no tool calls)')],
-                usage=RequestUsage(input_tokens=IsInt(), output_tokens=6),
+                usage=RequestUsage(input_tokens=72, output_tokens=6),
                 model_name='test',
                 model_id='test:test',
                 timestamp=IsDatetime(),

@@ -21,6 +21,7 @@ from pydantic_ai.conversation_store import InMemoryConversationStore
 from pydantic_ai.exceptions import RunCancelled, UserError
 from pydantic_ai.messages import (
     BinaryImage,
+    CapabilityPart,
     CompactionPart,
     DeferredToolRequestsEvent,
     DeferredToolResultsEvent,
@@ -2045,6 +2046,7 @@ async def test_reinject_system_prompt_capability_replace_drops_system_only_reque
         and any(isinstance(p, SystemPromptPart) and p.content == 'Server prompt' for p in m.parts)
         for m in seen
     ), "agent's configured system prompt should be reinjected at the head"
+    assert _framed_texts(seen) == ['<capability_instruction>Caller-supplied client prompt</capability_instruction>']
 
 
 async def test_reinject_system_prompt_capability_agent_without_model():
@@ -2256,7 +2258,7 @@ async def test_reinject_system_prompt_replace_lowers_foreign_prompts_and_keeps_m
 
 
 async def test_reinject_system_prompt_replace_strips_history_prompts_for_an_agent_without_one():
-    """An agent without a system prompt of its own still has the history's replaced, here by nothing.
+    """An agent without a system prompt of its own still has the history's replaced, here by nothing of its own.
 
     The client's prompt sits after a user prompt, out of the head, where there's nothing to compare it with.
     """
@@ -2269,6 +2271,14 @@ async def test_reinject_system_prompt_replace_strips_history_prompts_for_an_agen
     result = await agent.run('Go', message_history=history)
 
     assert _contents(result.all_messages()) == snapshot(['Hi', 'Go'])
+    lowered = [
+        part
+        for m in result.all_messages()
+        if isinstance(m, ModelRequest)
+        for part in m.parts
+        if isinstance(part, CapabilityPart)
+    ]
+    assert [part.model_content() for part in lowered] == ['Client prompt'], 'the prompt is lowered, not dropped'
 
 
 async def test_reinject_system_prompt_replace_keeps_summary_added_to_head_on_first_request():
