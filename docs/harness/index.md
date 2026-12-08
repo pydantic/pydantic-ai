@@ -129,7 +129,7 @@ Leaving a capability out bounds an agent, but it is not containment: an agent th
 
 The workspace is the layer that bounds where commands run, and how far it bounds them depends on which one you pick. Wrapping one puts `Coder` unchanged inside it:
 
-```python {test="skip"}
+```python
 from pydantic_ai import Agent
 from pydantic_ai.capabilities import LocalWorkspace
 from pydantic_ai_harness import BubblewrappedWorkspace, Coder

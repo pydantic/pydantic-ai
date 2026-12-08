@@ -5905,7 +5905,14 @@ def test_tool_annotations_serialization_round_trip():
     )
     dumped = ta.dump_python(annotated)
     assert dumped['annotations'] == snapshot(
-        {'read_only': True, 'destructive': None, 'idempotent': None, 'open_world': False, 'long_running': True}
+        {
+            'read_only': True,
+            'destructive': None,
+            'idempotent': None,
+            'open_world': False,
+            'long_running': True,
+            'model_facing': None,
+        }
     )
     assert ta.validate_python(dumped) == annotated
 
