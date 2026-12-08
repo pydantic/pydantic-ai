@@ -124,13 +124,16 @@ async def compact_now(
     )
     if not result.compactions:
         return messages
+    kept_from = result.compactions[-1].kept_from
+    compacted = result.all_messages()
+    # The agent's run prepared the request it compacted for, stating its own capabilities' instructions and withdrawing
+    # the history's others in the kept messages. The history's instruction state is the next run's to change, so the
+    # kept messages go back as they were given: only what the compaction replaced changes.
+    compacted = [*compacted[:kept_from], *messages[len(messages) - (len(compacted) - kept_from) :]]
     # The agent compacted on registers only `strategy`, so core recorded again only the loads of capabilities it
     # knows. The run the history is for is one this doesn't know, so a context without a registry stands for it:
     # every load the compaction removed is recorded again, and that run ignores one of a capability it doesn't have.
     unknown_run = RunContext[Any](deps=deps, model=resolved, usage=RunUsage())
     return keep_loaded_state(
-        messages,
-        result.all_messages(),
-        kept_from=result.compactions[-1].kept_from,
-        deferred_ids=deferred_capability_ids(unknown_run),
+        messages, compacted, kept_from=kept_from, deferred_ids=deferred_capability_ids(unknown_run)
     )

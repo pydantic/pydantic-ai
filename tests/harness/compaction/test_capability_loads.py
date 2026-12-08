@@ -498,7 +498,23 @@ class TestCapabilityLoadsAcrossCompaction:
 
         # There's no registry of the next run to check; that run ignores a load of a capability it doesn't register.
         assert [delta.loaded for delta in _load_deltas(compacted)] == [['weather']]
-        assert compacted[-1].parts[0] == next_prompt.parts[0]
+        assert compacted[-1] is next_prompt
+
+    async def test_compact_now_leaves_the_instructions_the_history_stated_alone(self) -> None:
+        history = await _first_turn_history()
+        next_prompt = ModelRequest(parts=[UserPromptPart('And in Oslo?')])
+
+        compacted = await compact_now(
+            SummarizingCompaction[None](keep_messages=1), [*history, next_prompt], model=FunctionModel(_summarize)
+        )
+
+        # The agent it compacts on doesn't register the capability, but that doesn't withdraw its instructions.
+        assert not any(isinstance(part, InstructionDeltaPart) for message in compacted for part in message.parts)
+        # So the next run, which registers it, still has it loaded, with its tool and its instructions.
+        later_turn = _LaterTurn()
+        await _agent(FunctionModel(later_turn), Weather()).run(message_history=compacted)
+        assert later_turn.tools[0] == ['get_forecast', 'load_capability']
+        assert STATED_INSTRUCTIONS in _stated(later_turn)
 
     async def test_a_history_holding_only_recorded_loads_and_a_summary_is_not_summarized_again(self) -> None:
         history = await _first_turn_history()
