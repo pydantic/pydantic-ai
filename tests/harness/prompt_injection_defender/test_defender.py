@@ -125,16 +125,6 @@ def test_ordering_is_innermost() -> None:
 
 
 @requires_onnx
-async def test_before_run_load_failure_is_a_user_error(monkeypatch: pytest.MonkeyPatch) -> None:
-    def broken(self: PromptDefense) -> None:
-        raise OSError('simulated load')
-
-    monkeypatch.setattr(PromptDefense, 'warmup_tier2', broken)
-    with pytest.raises(UserError, match='could not load the semantic classifier: simulated load'):
-        await PromptInjectionDefender(semantic_detection=True).before_run(_make_ctx())
-
-
-@requires_onnx
 async def test_before_run_warms_semantic(monkeypatch: pytest.MonkeyPatch) -> None:
     warmups: list[bool] = []
 

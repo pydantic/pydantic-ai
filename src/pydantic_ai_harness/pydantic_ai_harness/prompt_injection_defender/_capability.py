@@ -290,14 +290,7 @@ class PromptInjectionDefender(AbstractCapability[AgentDepsT]):
 
     @durable_operation('warmup')
     async def _warmup(self, ctx: RunContext[AgentDepsT]) -> None:
-        await self._load_classifier()
-
-    async def _load_classifier(self) -> None:
-        try:
-            await anyio.to_thread.run_sync(self._defense.warmup_tier2)
-        except Exception as error:
-            # Durable engines don't retry a `UserError`: a bad model path or runtime fails the same way every time.
-            raise UserError(f'PromptInjectionDefender could not load the semantic classifier: {error}') from error
+        await anyio.to_thread.run_sync(self._defense.warmup_tier2)
 
     async def after_tool_execute(
         self,
@@ -335,7 +328,11 @@ class PromptInjectionDefender(AbstractCapability[AgentDepsT]):
         # Here rather than in `before_run`, so the worker that classifies is the one that loads, and existing
         # durable histories gain no operation. A no-op once loaded or without Tier 2.
         if _has_onnx_runtime():
-            await self._load_classifier()
+            try:
+                await anyio.to_thread.run_sync(self._defense.warmup_tier2)
+            except Exception as error:
+                # Durable engines don't retry a `UserError`: a bad model path or runtime fails the same way every time.
+                raise UserError(f'PromptInjectionDefender could not load the semantic classifier: {error}') from error
         return await self._defend(payloads, tool_name)
 
     async def _defend(self, payloads: list[object], tool_name: str) -> list[DefenseResult]:

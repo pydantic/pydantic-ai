@@ -214,8 +214,8 @@ treated this way whether or not it blocks. A result with no text to classify is 
 a failure. Report-only mode with `semantic_detection=True` continues the run after
 an inference failure. Tier 3 provider failures follow StackOne Defender's own
 handling.
-Under durable execution, a model load failure raises `UserError`, which durable
-engines do not retry. For the `RuntimeError` above, the engine's retry policy applies to
+Under durable execution, a model load failure in `classify` raises `UserError`, which
+durable engines do not retry. For the `RuntimeError` above, the engine's retry policy applies to
 the `classify` operation, so the run fails once the attempts are exhausted. Temporal's
 default policy has no attempt limit. Set `maximum_attempts` on the `retry_policy` in
 `TemporalDurability(activity_config=...)`, and keep a `start_to_close_timeout` there.
