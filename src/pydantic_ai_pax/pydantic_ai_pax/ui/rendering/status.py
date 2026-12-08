@@ -71,7 +71,7 @@ class Status:
     clock: Callable[[], float] = time.time
     text_updates: int = 0
     last_text_at: float | None = None
-    """Main-assistant text time, independent of the subagent whose figures are shown."""
+    """Main-assistant text time, independent of the sub-agent whose figures are shown."""
     updates: Callable[[], str] = lambda: ''
     live: Callable[[], str] = lambda: ''
     queued: Callable[[], int] = lambda: 0
@@ -109,9 +109,9 @@ class Status:
     status_segments: tuple[StatusSegment, ...] = ()
     """Fragments in the main footer's configurable `plugins` group; the shell fills this in each turn."""
     agent: str = ''
-    """The subagent these figures belong to, named after the activity; empty for the main conversation."""
-    subagent: 'Callable[[], Status | None]' = lambda: None
-    """The running subagent whose figures replace these on the row until it settles; see `Tasks.focused`."""
+    """The sub-agent these figures belong to, named after the activity; empty for the main conversation."""
+    sub_agent: 'Callable[[], Status | None]' = lambda: None
+    """The running sub-agent whose figures replace these on the row until it settles; see `Tasks.focused`."""
 
     FIT_STEPS: ClassVar[tuple[tuple[Literal['shorten', 'hide'], FooterField], ...]] = (
         ('shorten', 'workspace'),
@@ -180,7 +180,7 @@ class Status:
 
     @property
     def agent_activity(self) -> str:
-        """`activity`, followed by the subagent it belongs to, such as `running: grep (Explore [abcd1234])`."""
+        """`activity`, followed by the sub-agent it belongs to, such as `running: grep (Explore [abcd1234])`."""
         return f'{self.activity} ({self.agent})' if self.agent else self.activity
 
     @property
@@ -229,7 +229,7 @@ class Status:
 
         Also returns the shorter form of each field a `FIT_STEPS` step shortens.
         """
-        shown = self.subagent() or self
+        shown = self.sub_agent() or self
         estimated = '~' if shown.context_estimated else ''
         context = f'{estimated}{_compact_tokens(shown.context_tokens)}/{_compact_tokens(shown.window)}'
         output = f'~{math.ceil(shown.streamed_chars / 4):,}'

@@ -659,8 +659,8 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
     def render_task(self, event: TaskProgress) -> RenderableType | None:
         if not self.settings.cache_notices or not isinstance(event.event, CacheBustDetectedEvent):
             return None
-        self._cache_notice = cache_footer_label(event.event, subagent=True)
-        return cache_notice_row(event.event, subagent=f'{event.task.agent} [{event.task.id[:8]}]')
+        self._cache_notice = cache_footer_label(event.event, sub_agent=True)
+        return cache_notice_row(event.event, sub_agent=f'{event.task.agent} [{event.task.id[:8]}]')
 
     async def on_session_start(self, event: SessionStart) -> None:
         for notice in self._skill_notices:

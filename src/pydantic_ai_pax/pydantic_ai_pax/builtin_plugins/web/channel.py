@@ -153,7 +153,7 @@ class SessionChannel:
         status = self.session.status
         return StatusInfo(
             model=status.model,
-            activity=(status.subagent() or status).agent_activity if self.running else 'ready',
+            activity=(status.sub_agent() or status).agent_activity if self.running else 'ready',
             context_tokens=status.context_tokens,
             context_window=status.window,
             cost=None if status.cost is None else str(status.cost),
