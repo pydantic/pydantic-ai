@@ -338,7 +338,8 @@ class PromptInjectionDefender(AbstractCapability[AgentDepsT]):
     async def _defend(self, payloads: list[object], tool_name: str) -> list[DefenseResult]:
         verdicts = [await self._defense.defend_tool_result_async(payload, tool_name) for payload in payloads]
         # Report-only mode has nothing to withhold. Without ONNX Runtime a defense runs pattern detection only.
-        if self._defense.get_config().block_high_risk:
+        # A blocked part withholds the whole result, so it is reported rather than raised over.
+        if self._defense.get_config().block_high_risk and all(verdict.allowed for verdict in verdicts):
             # `tier2_skip_reason` parts that mean there was no text to classify; any other part is a failure.
             nothing_to_classify = {
                 'No strings found in tier2_fields',
@@ -349,7 +350,7 @@ class PromptInjectionDefender(AbstractCapability[AgentDepsT]):
             }
             for verdict in verdicts:
                 reason = verdict.tier2_skip_reason
-                if not verdict.allowed or reason is None:
+                if reason is None:
                     continue
                 parts = reason.removeprefix('All strings skipped by classifier: ').split('; ')
                 # Probed last, so a clean verdict never searches the import path from workflow code.
