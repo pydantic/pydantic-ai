@@ -299,7 +299,7 @@ class DiffBrowser:
                 self._append_note_rows(rows, outdated_anchor, wrap_width)
             if file.note is not None:
                 rows.append(_DiffRow(kind='info', path=file.path, file=file, text=file.note))
-            else:
+            if file.note is None or file.lines:
                 self._append_entry_rows(rows, file, wrap_width)
             if file.truncated:
                 rows.append(_DiffRow(kind='info', path=file.path, file=file, text='[Diff truncated]'))
@@ -747,7 +747,7 @@ class DiffBrowser:
         if len(safe_prefix) > max_prefix:
             safe_prefix = safe_prefix[:max_prefix]
         text = _safe(self.input_buffer)
-        cursor = min(self.input_cursor, len(text))
+        cursor = min(len(_safe(self.input_buffer[: self.input_cursor])), len(text))
         avail = max(1, width - len(safe_prefix) - 1)
         start = max(0, cursor - avail + 1)
         window = text[start : start + avail]

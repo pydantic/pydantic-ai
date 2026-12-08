@@ -392,6 +392,26 @@ def test_mark_reviewed_asks_again_when_content_is_not_shown(tmp_path: Path) -> N
     assert events == ['mark_reviewed']
 
 
+def test_file_note_shows_above_its_diff_and_cursor_skips_escapes(tmp_path: Path) -> None:
+    """A file with a note and a diff shows both; the input cursor counts escaped characters at their shown width."""
+    lines, _ = parse_unified_diff('--- a/l.py\n+++ b/l.py\n@@ -1 +1 @@\n-old = 1\n+new = \ufffd\n')
+    file = ReviewedFile(path='l.py', status='M', lines=lines, note='Bytes that are not UTF-8 are shown as \ufffd.')
+    bundle = ReviewBundle(
+        repo_root=tmp_path,
+        all=DiffSnapshot(scope='all', files=(file,), base='main'),
+        uncommitted=DiffSnapshot(scope='uncommitted', files=(file,), base='HEAD'),
+        since_review=DiffSnapshot(scope='since_review', has_checkpoint=False),
+    )
+    browser, _ = make_browser(tmp_path, bundle=bundle)
+    shown = plain_frame(browser.frame(width=100, height=20))
+    assert 'shown as \ufffd' in shown and 'new = \ufffd' in shown
+    browser.handle_key('ctrl-n')
+    for ch in 'a\ufe0fb':
+        browser.handle_key(ch)
+    browser.handle_key(Key.LEFT)
+    assert browser._render_input_line('> ', width=60, role=theme.INFO).endswith('a\\u{fe0f}▌b')  # pyright: ignore[reportPrivateUsage]
+
+
 def test_reload_reconciles_shifted_and_outdated_notes(tmp_path: Path) -> None:
     """Reloading after edits shifts notes whose context moved and marks unmatched notes outdated instead of mis-anchoring."""
     target = tmp_path / 'src' / 'app.py'
