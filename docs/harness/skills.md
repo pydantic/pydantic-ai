@@ -422,14 +422,21 @@ The model decides when to load a skill. A host that also lets a person invoke a
 skill, such as a `/code-review src/app.py` command in a terminal client, reads
 the same catalog with `load` and renders the skill as a prompt:
 
-```python {test="skip - fragment: awaits at the top level, with your own agent" lint="skip"}
+```python {test="skip - needs a code-review skill in .agents/skills"}
+from pydantic_ai import Agent
+from pydantic_ai.capabilities import LocalWorkspace
 from pydantic_ai.workspaces import LocalWorkspaceBackend
 from pydantic_ai_harness import Skills
 
 skills = Skills('.agents/skills')
-catalog = await skills.load(LocalWorkspaceBackend('.'))
-review = next(skill for skill in catalog.skills if skill.name == 'code-review')
-result = await agent.run(review.render('src/app.py'))
+agent = Agent('{{ anthropic:large }}', capabilities=[LocalWorkspace('.'), skills])
+
+
+async def main():
+    catalog = await skills.load(LocalWorkspaceBackend('.'))
+    review = next(skill for skill in catalog.skills if skill.name == 'code-review')
+    result = await agent.run(review.render('src/app.py'))
+    print(result.output)
 ```
 
 `load` reads the libraries as a run would, without emitting warnings. Each

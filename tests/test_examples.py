@@ -1300,8 +1300,6 @@ text_responses: dict[str, str | ToolCallPart | Sequence[ToolCallPart]] = {
     'Your question': 'Here is the answer to your question.',
     'Follow-up question': 'Here is more on that.',
     'What is your return policy?': 'Alice, you can return any item within 30 days for a full refund.',
-    'Our API uses PostgreSQL 17 behind pgbouncer. Note that down.': 'Noted: PostgreSQL 17 behind pgbouncer.',
-    'Which database do we use?': 'PostgreSQL 17, behind pgbouncer.',
     # docs/models/bedrock.md
     'Search for Python best practices': 'Follow PEP 8, write tests and use type hints.',
     'First question': 'The documentation answers it in its first section.',

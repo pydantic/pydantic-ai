@@ -80,7 +80,8 @@ def test_unexplained_skips(tmp_path: Path) -> None:
     page = tmp_path / 'page.md'
     page.write_text(
         f'{fence}\n```\n```py {{test="skip - needs a worker"}}\n```\n'
-        f'<!-- test="skip": needs a worker -->\n{fence}\n```\n  ```{{.py test="skip - "}}\n```\n',
+        f'<!-- test="skip": needs a worker -->\n{fence}\n```\n  ```{{.py test="skip - "}}\n```\n'
+        f'<!-- test="skip": -->\n{fence}\n```\n',
         encoding='utf-8',
     )
-    assert _unexplained_skips(page) == [1, 8]
+    assert _unexplained_skips(page) == [1, 8, 11]
