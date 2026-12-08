@@ -58,6 +58,7 @@ if TYPE_CHECKING:
     from .e2b_sandbox import E2BSandbox, E2BSandboxBackend
     from .exa import ExaAgent, ExaSearch
     from .file_system import READ_ONLY_TOOL_NAMES, FileSystem
+    from .firecrawl import FirecrawlSearch
     from .github import GitHub
     from .goal import Goal, GoalVerifier
     from .google_workspace import GoogleWorkspace
@@ -191,6 +192,7 @@ __all__ = [
     'ExaSearch',
     'FallbackCompaction',
     'FileSystem',
+    'FirecrawlSearch',
     'GitHub',
     'Goal',
     'GoalVerifier',
@@ -350,6 +352,7 @@ _LAZY_EXPORTS = {
     'ExaSearch': 'exa',
     'FallbackCompaction': 'compaction',
     'FileSystem': 'file_system',
+    'FirecrawlSearch': 'firecrawl',
     'GitHub': 'github',
     'Goal': 'goal',
     'GoalVerifier': 'goal',

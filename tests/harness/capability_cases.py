@@ -63,6 +63,7 @@ from pydantic_ai_harness import (
     DynamicOutput,
     FallbackCompaction,
     FileSystem,
+    FirecrawlSearch,
     Goal,
     Grain,
     InContextCompaction,
@@ -156,6 +157,7 @@ from ..function_model_prefix import COMPACTION_REWRITES_HISTORY
 from ._counting_clients import (
     ExaAgentRuns,
     ExaClient,
+    FirecrawlClient,
     KeenableClient,
     YouClient,
     counting_aws_cli,
@@ -1676,6 +1678,21 @@ CASES: dict[str, CapabilityCase] = {
                 dbos=('capability__you_search.web_search', 'capability__you_search.get_page'),
                 temporal=('toolset__you_search__call_tool',) * 2,
                 requests=('you.search', 'you.contents'),
+            ),
+        ),
+    ),
+    'FirecrawlSearch': CapabilityCase(
+        Narrows(
+            'one Firecrawl search configuration per id, and its domain lists are an access boundary',
+            lambda cls: (cls(include_domains=['a.dev']), cls(include_domains=['b.dev'])),
+        ),
+        calls=Calls(
+            (('web_search', {'query': 'q'}), ('get_page', {'url': 'https://a.dev'})),
+            lambda _: FirecrawlSearch(client=FirecrawlClient()),
+            durable_steps=DurableSteps(
+                dbos=('capability__firecrawl_search.web_search', 'capability__firecrawl_search.get_page'),
+                temporal=('toolset__firecrawl_search__call_tool',) * 2,
+                requests=('firecrawl.search', 'firecrawl.scrape'),
             ),
         ),
     ),

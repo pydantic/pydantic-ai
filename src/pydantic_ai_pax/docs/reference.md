@@ -3999,6 +3999,17 @@ many sessions run at once.
   draft, which returns past the newest. Elsewhere in a multiline draft, Up/down
   move the caret, and with command suggestions open they pick one. Queued
   messages are edited in the list above the composer instead.
+- **Unsent text drafts.** Each session's unsent text draft is saved in the
+  browser's `localStorage` for that origin (up to the 50 most recently edited
+  sessions and 200,000 characters total), so reloading or reopening a tab
+  restores it without sending it while the same `pax --web` server is running
+  (including after `/update`, which keeps the port), and across restarts when
+  `web.port` is fixed. Clearing the composer or having a sent message accepted
+  removes the saved copy. Under the default `web.port = 0`, restarting Pax
+  binds a new port, so drafts saved under an earlier port are not restored and
+  stay in the browser profile until you clear that address's site data.
+  Deleting a session removes its draft, and drafts left untouched for 30 days
+  are dropped. Pasted images stay in memory for the open page only.
 - **`@` files.** Typing `@` at the start of the composer or after a space lists the
   session folder's files and folders that best match what follows, such as
   `README.md` for `@READ`. In a Git repository these are the files Git tracks or
@@ -4168,12 +4179,14 @@ The coding tools,
 default, `/plugins disable coder` for a chat-only shell. The model can also ask
 you multiple-choice questions mid-run through the built-in `ask_user` plugin;
 see [Questions from the model](#questions-from-the-model). The built-in
-`cdp_browser` plugin is on by default with deferred loading: it exposes harness
-[`CDPBrowser`](../../../docs/harness/cdp-browser.md) (`browser_cdp`) only when
-the model loads `cdp_browser`, starts no browser until it is used, requires a
-local Chrome or Chromium binary (returning an error on load if unavailable), and
-can be configured with `/plugins configure cdp_browser` or turned off with
-`/plugins disable cdp_browser`. The built-in
+`cdp_browser` plugin is off by default, so the agent never drives a browser
+you didn't turn on; `/plugins enable cdp_browser` adds it with deferred loading:
+it exposes harness [`CDPBrowser`](../../../docs/harness/cdp-browser.md)
+(`browser_cdp`) only when the model loads `cdp_browser`, starts no browser until
+it is used, requires a local Chrome or Chromium binary (returning an error on
+load if unavailable), and can be configured with `/plugins configure cdp_browser`.
+Settings saved for it before it was opt-in keep it on; `/plugins disable cdp_browser`
+turns it off. The built-in
 `repo_context` plugin reads the instruction files (`AGENTS.md`, else `CLAUDE.md`)
 of the launch directory and its ancestors into the agent's
 instructions, and a subdirectory's as the agent works there; `/plugins disable
