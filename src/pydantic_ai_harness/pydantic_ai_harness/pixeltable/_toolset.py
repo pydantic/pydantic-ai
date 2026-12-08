@@ -373,7 +373,29 @@ class PixeltableToolset(FunctionToolset[AgentDepsT]):
                 raise TypeError('Pass `index_name` only: `idx` is its deprecated name.')
             warn_argument_renamed('PixeltableToolset.similarity_search', 'idx', 'index_name')
             index_name = idx
-        return self._similarity_search(table, query, column, columns, limit, index_name)
+        if not query.strip():
+            raise ModelRetry('similarity_search query must be non-empty')
+        t = self._open_table(table)
+        metadata = self._metadata(t)
+        column_md = metadata['columns']
+        if column not in column_md:
+            raise ModelRetry(f'Unknown column {column!r} on {_norm(metadata["path"])!r}. Call describe_table.')
+        selected = self._default_columns(metadata) if columns is None else list(columns)
+        if column not in selected and not (
+            _is_skipped_type(column_md[column]['type_']) or _is_media_type(column_md[column]['type_'])
+        ):
+            selected = [column, *[name for name in selected if name != column]]
+        # A real column named `score` must not be shadowed by the similarity score.
+        score_name = 'score'
+        while score_name in column_md:
+            score_name = f'similarity_{score_name}'
+        try:
+            search = t[column].similarity(string=query, idx=index_name)  # pyright: ignore[reportUnknownMemberType]
+            query_obj = self._project(t, selected, metadata, **{score_name: search}).order_by(search, asc=False)
+            assert isinstance(query_obj, pxt.Query)
+            return self._collect(table, query_obj, limit)
+        except pxt.Error as exc:
+            _retry_or_raise(exc)
 
     def _similarity_search(
         self,
@@ -400,29 +422,8 @@ class PixeltableToolset(FunctionToolset[AgentDepsT]):
             Rows ordered by similarity, each with a `score` field. If the table has a column by
             that name, the field takes `similarity_` prefixes until it is free.
         """
-        if not query.strip():
-            raise ModelRetry('similarity_search query must be non-empty')
-        t = self._open_table(table)
-        metadata = self._metadata(t)
-        column_md = metadata['columns']
-        if column not in column_md:
-            raise ModelRetry(f'Unknown column {column!r} on {_norm(metadata["path"])!r}. Call describe_table.')
-        selected = self._default_columns(metadata) if columns is None else list(columns)
-        if column not in selected and not (
-            _is_skipped_type(column_md[column]['type_']) or _is_media_type(column_md[column]['type_'])
-        ):
-            selected = [column, *[name for name in selected if name != column]]
-        # A real column named `score` must not be shadowed by the similarity score.
-        score_name = 'score'
-        while score_name in column_md:
-            score_name = f'similarity_{score_name}'
-        try:
-            search = t[column].similarity(string=query, idx=index_name)  # pyright: ignore[reportUnknownMemberType]
-            query_obj = self._project(t, selected, metadata, **{score_name: search}).order_by(search, asc=False)
-            assert isinstance(query_obj, pxt.Query)
-            return self._collect(table, query_obj, limit)
-        except pxt.Error as exc:
-            _retry_or_raise(exc)
+        # Pass index_name positionally so subclasses overriding the old `idx` signature still work.
+        return self.similarity_search(table, query, column, columns, limit, index_name)
 
     def _metadata(self, t: pxt.Table) -> pxt.TableMetadata:
         try:

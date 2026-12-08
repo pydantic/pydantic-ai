@@ -492,6 +492,41 @@ class TestPixeltableToolsetSimilarity:
         with pytest.raises(TypeError, match='`idx` is its deprecated name'):
             tools.similarity_search(f'{catalog}.chunks', 'cats', 'text', index_name='e_a', idx='e_b')
 
+    def test_similarity_tool_dispatches_through_subclass_override(self, catalog: str) -> None:
+        t = get_table(f'{catalog}.chunks')
+        t.add_embedding_index('text', string_embed=tiny_embed, idx_name='e_a')
+        t.add_embedding_index('text', string_embed=tiny_embed, idx_name='e_b')
+        seen: list[tuple[str, str | None]] = []
+
+        class GuardedToolset(PixeltableToolset[None]):
+            def similarity_search(  # pyright: ignore[reportIncompatibleMethodOverride]
+                self,
+                table: str,
+                query: str,
+                column: str,
+                columns: list[str] | None = None,
+                limit: int = 5,
+                idx: str | None = None,
+            ):
+                seen.append((table, idx))
+                if columns and 'status' in columns:
+                    raise ModelRetry('blocked column')
+                return super().similarity_search(table, query, column, columns, limit, idx)
+
+        tools = GuardedToolset(tables=[f'{catalog}.chunks'])
+        tool_fn = tools.tools['similarity_search'].function_schema.function
+        with pytest.raises(ModelRetry, match='blocked column'):
+            tool_fn(
+                table=f'{catalog}.chunks',
+                query='cats sit on mats',
+                column='text',
+                columns=['status'],
+                index_name='e_a',
+            )
+        result = tool_fn(table=f'{catalog}.chunks', query='cats sit on mats', column='text', index_name='e_a')
+        assert result['rows'][0]['text'] == 'cats sit on mats'
+        assert seen == [(f'{catalog}.chunks', 'e_a'), (f'{catalog}.chunks', 'e_a')]
+
     def test_similarity_score_does_not_shadow_real_columns(self, catalog: str) -> None:
         scored = create_table(
             f'{catalog}.scored', {'text': pxt.String, 'score': pxt.Float, 'similarity_score': pxt.Float}
