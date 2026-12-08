@@ -72,6 +72,7 @@ from pydantic_ai_pax.plugins.git import ADD_USAGE, CHECKOUTS_DIR, checkout_dir, 
 from pydantic_ai_pax.plugins.menus import SettingsMenu
 from pydantic_ai_pax.plugins.process_plugins import (
     DeclaredPlugin,
+    HostBinding,
     LiveRuntime,
     ProcessPlugins,
     PromptInputs,
@@ -588,15 +589,14 @@ class SessionPlugins(Generic[DepsT]):
 
         # A process-scoped host reaches sessions through `process_plugins` only, so none it outlives stays pinned.
         process_plugins, name = self._process, entry.name
-        if process:
-            process_plugins.bind(name, self)
+        binding = process_plugins.bind(name, self) if process else HostBinding(self)
 
         def save(settings: dict[str, JsonValue]) -> None:
             assert host is not None, 'settings are saved once the plugin is built'
             _save(process_plugins, entry, host, settings, launched=launched)
 
         def here_plugins() -> SessionPlugins[DepsT]:
-            return process_plugins.here(process_plugins.bound(name))
+            return process_plugins.here(binding.session)
 
         def here() -> PluginHost[None]:
             return here_plugins()._base
@@ -632,8 +632,10 @@ class SessionPlugins(Generic[DepsT]):
             tasks=(lambda: here().tasks) if process else self._tasks,
             workspace=(lambda: here().workspace) if process else self._workspace,
             live=self._process.live if process else None,
-            default_model=(lambda: here().default_model()) if process else self._default_model,
-            default_model_name=(lambda: here().default_model_name()) if process else self._default_model_name,
+            default_model=(lambda: binding.session._base.default_model()) if process else self._default_model,
+            default_model_name=(lambda: binding.session._base.default_model_name())
+            if process
+            else self._default_model_name,
             resolve_model=(lambda name: here().resolve_model(name)) if process else self._resolve_model,
             model_settings=(lambda name: here().model_settings(name)) if process else self._model_settings,
             composer=ask_here if process else self._composer,

@@ -1306,6 +1306,7 @@ async def test_a_process_plugin_host_goes_to_the_oldest_session_holding_it(tmp_p
     await c.loader.close('exit')
     await off.loader.close('eof')
     assert off.text == 'shared stopped eof\n'
+    assert not process._bound  # pyright: ignore[reportPrivateUsage]
 
 
 async def test_live_sessions_tell_listeners_when_one_joins_or_leaves(tmp_path: Path) -> None:
