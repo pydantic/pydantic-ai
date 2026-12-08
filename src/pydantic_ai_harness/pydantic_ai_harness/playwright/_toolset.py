@@ -335,14 +335,27 @@ delete self.IdentityProvider;
   const getShadowRoot = Object.getOwnPropertyDescriptor(Element.prototype, 'shadowRoot')?.get;
   const getNodeType = Object.getOwnPropertyDescriptor(Node.prototype, 'nodeType')?.get;
   const getAddedNodes = Object.getOwnPropertyDescriptor(MutationRecord.prototype, 'addedNodes')?.get;
+  const getTarget = Object.getOwnPropertyDescriptor(MutationRecord.prototype, 'target')?.get;
   const getNodeListLength = Object.getOwnPropertyDescriptor(NodeList.prototype, 'length')?.get;
-  const observeOptions = Object.assign(Object.create(null), { childList: true, subtree: true });
+  const arrayIter = Array.prototype[Symbol.iterator];
+  const attributeFilter = ['type'];
+  Object.defineProperty(attributeFilter, Symbol.iterator, { value: arrayIter });
+  const observeOptions = Object.assign(Object.create(null), {
+    childList: true,
+    subtree: true,
+    attributes: true,
+    attributeFilter,
+  });
   const disable = (script) => {
     apply(setAttribute, script, ['type', 'text/plain']);
     apply(remove, script, []);
   };
   const observer = new MutationObserver((records) => {
     for (let i = 0; i < records.length; i++) {
+      const target = getTarget ? apply(getTarget, records[i], []) : records[i].target;
+      if (target && (getNodeType ? apply(getNodeType, target, []) : target.nodeType) === 1 && apply(matches, target, [selector])) {
+        disable(target);
+      }
       const added = getAddedNodes ? apply(getAddedNodes, records[i], []) : records[i].addedNodes;
       const addedLen = getNodeListLength ? apply(getNodeListLength, added, []) : added.length;
       for (let j = 0; j < addedLen; j++) {
@@ -410,6 +423,9 @@ A page's init script and socket guard do not reach these contexts.
 
 _MAX_CHILD_DEPTH = 10
 """How many targets deep the session sends setup to a child target."""
+
+_MAX_CACHED_TARGETS = 512
+"""Maximum CDP target metadata entries retained per session so churned workers cannot grow memory without bound."""
 
 _AUTO_ATTACH: dict[str, object] = {'autoAttach': True, 'waitForDebuggerOnStart': True, 'flatten': False}
 """Ask Chromium to pause each new child target until the session has set it up.
@@ -1076,7 +1092,7 @@ class PlaywrightBrowserSession:
         self._browser: PlaywrightBrowserHandle | None = None
         self._browser_context_id: str | None = None
         self._frame_ids: set[str] = set()
-        self._targets: dict[str, dict[str, object]] = {}
+        self._targets: dict[str, tuple[object, str]] = {}
         self._pending_child_replies: dict[int, anyio.Event] = {}
         self._message_ids = itertools.count(1)
         self._context: PlaywrightBrowserContext | None = None
@@ -1606,8 +1622,12 @@ class PlaywrightBrowserSession:
         self._add_frame_tree(tree['frameTree'])
 
     def _remember_target(self, target: dict[str, object]) -> None:
-        if (target_id := target.get('targetId')) is not None:
-            self._targets[str(target_id)] = target
+        if (target_id := target.get('targetId')) is None:
+            return
+        key = str(target_id)
+        if key not in self._targets and len(self._targets) >= _MAX_CACHED_TARGETS:
+            del self._targets[next(iter(self._targets))]
+        self._targets[key] = (target.get('browserContextId'), str(target.get('type', '')))
 
     def _on_child_target(self, cdp: _CDPSession, parents: tuple[str, ...], event: dict[str, object]) -> None:
         info = event['targetInfo']
@@ -1687,14 +1707,14 @@ class PlaywrightBrowserSession:
         for child in children:
             self._add_frame_tree(child)
 
-    def _owns_request(self, frame_id: str, target: dict[str, object] | None) -> bool:
+    def _owns_request(self, frame_id: str, target: tuple[object, str] | None) -> bool:
         """Whether a paused request is the session's to decide."""
         # A launched browser holds nothing but the session's own context.
         if self._cdp_url is None:
             return True
         if target is None:
             return frame_id in self._frame_ids
-        return target.get('browserContextId') == self._browser_context_id
+        return target[0] == self._browser_context_id
 
     async def _decide_paused_event(self, cdp: _CDPSession, event: dict[str, object]) -> _PausedOutcome | str:
         """Return whether to continue, strip response headers, or fail (with a refusal reason)."""
@@ -1718,7 +1738,7 @@ class PlaywrightBrowserSession:
         else:
             target = await self._target(cdp, frame_id)
             owned = self._owns_request(frame_id, target)
-            top_level = is_document and target is not None and target.get('type') == 'page'
+            top_level = is_document and target is not None and target[1] == 'page'
         if not owned:
             return _PausedOutcome.CONTINUE
         kind = request_kind(resource_type, is_navigation=is_document, top_level=top_level)
@@ -1760,8 +1780,8 @@ class PlaywrightBrowserSession:
             {'requestId': event['requestId'], 'responseCode': event['responseStatusCode'], 'responseHeaders': kept},
         )
 
-    async def _target(self, cdp: _CDPSession, frame_id: str) -> dict[str, object] | None:
-        """The target whose id is `frame_id`, which a main frame shares with its page."""
+    async def _target(self, cdp: _CDPSession, frame_id: str) -> tuple[object, str] | None:
+        """The `(browserContextId, type)` for the target whose id is `frame_id`, which a main frame shares with its page."""
         if (cached := self._targets.get(frame_id)) is not None:
             return cached
         result = await cdp.send('Target.getTargets', {'filter': [{}]})
@@ -3289,7 +3309,7 @@ class PlaywrightBrowserToolset(FunctionToolset[AgentDepsT]):
         origin = _url_origin(url)
         if self._session.cdp_context != 'default':
             await page.goto(_BLANK_PAGE, timeout=deadlines.navigation)
-        return f'<blocked ({reason})> -- {origin}'
+        return f'<blocked ({_without_credentials(reason)})> -- {origin}'
 
     async def handle_next_dialog(self, accept: bool, prompt_text: str | None = None) -> str:
         """Decide how the next `alert`, `confirm` or `prompt` dialog is answered.

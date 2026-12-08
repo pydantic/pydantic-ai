@@ -4897,6 +4897,8 @@ class TestEnforcedPolicyPageApis:
             'MutationObserver.prototype.observe',
             "Object.getOwnPropertyDescriptor(Element.prototype, 'shadowRoot')",
             "Object.getOwnPropertyDescriptor(NodeList.prototype, 'length')",
+            "Object.getOwnPropertyDescriptor(MutationRecord.prototype, 'target')",
+            'attributes: true',
             'Object.create(null)',
         ):
             assert intrinsic in script
@@ -5570,6 +5572,22 @@ class TestTabs:
         assert listing == '0 (active): <blocked (blocked private or link-local address)> -- http://127.0.0.1:8080'
         assert 'Secret Admin' not in listing
         assert page.goto_calls == ['about:blank']
+
+    async def test_list_scrubs_credentials_from_custom_refusal_reason(self) -> None:
+        class QuotingPolicy(EgressPolicy):
+            def refuse(self, request: EgressRequest) -> str | None:
+                return f'refused {request.url}' if 'evil.example' in request.url else None
+
+        active = _FakePage(url='https://example.com/', title='Example')
+        blocked = _FakePage(url='https://evil.example/cb?code=secret-oauth&user=1', title='OAuth Callback')
+        session = PlaywrightBrowserSession(policy=QuotingPolicy())
+        session.page = active
+        session.pages = [active, blocked]
+        listing = await _toolset(active, session=session).tabs()
+        assert 'secret-oauth' not in listing
+        assert 'code=REDACTED' in listing
+        assert 'OAuth Callback' not in listing
+        assert blocked.goto_calls == ['about:blank']
 
     async def test_list_allows_tab_that_navigates_to_allowed_url_during_title_read(self) -> None:
         page = _FakePage(
@@ -6293,6 +6311,20 @@ class TestBrowserWideRequestCheck:
                 )
                 assert browser.cdp.sent[-1][0] == 'Fetch.continueRequest'
             assert [m for m, _ in browser.cdp.sent if m == 'Target.getTargets'] == ['Target.getTargets']
+
+    async def test_target_cache_evicts_oldest_entries_past_limit(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        async with _cdp_browser(monkeypatch, cdp_url='http://cdp.example') as (_, browser):
+            browser.cdp.targets = [
+                {'targetId': f'foreign-{i}', 'type': 'page', 'browserContextId': 'other'} for i in range(520)
+            ]
+            # First lookup populates the cache up to its bound, evicting `'foreign-0'`.
+            await browser.cdp.emit('Fetch.requestPaused', _paused('http://127.0.0.1/', frame_id='foreign-519'))
+            assert [m for m, _ in browser.cdp.sent if m == 'Target.getTargets'] == ['Target.getTargets']
+            # `'foreign-519'` stays cached (no second lookup), while evicted `'foreign-0'` triggers a refresh.
+            await browser.cdp.emit('Fetch.requestPaused', _paused('http://127.0.0.1/', frame_id='foreign-519'))
+            assert [m for m, _ in browser.cdp.sent if m == 'Target.getTargets'] == ['Target.getTargets']
+            await browser.cdp.emit('Fetch.requestPaused', _paused('http://127.0.0.1/', frame_id='foreign-0'))
+            assert len([m for m, _ in browser.cdp.sent if m == 'Target.getTargets']) == 2
 
     async def test_a_request_is_failed_when_the_decision_raises(self, monkeypatch: pytest.MonkeyPatch) -> None:
         async def failing(session: PlaywrightBrowserSession, request: object) -> None:

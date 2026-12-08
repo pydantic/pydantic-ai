@@ -223,6 +223,7 @@ async def test_page_scripts_open_no_refused_socket(
     [
         'markup',
         'script',
+        'delayed',
         'own-matches',
         'proto-matches',
         'nodelist-length',
@@ -241,6 +242,10 @@ async def test_page_content_loads_no_refused_url(
     page = {
         'markup': f'<script type="speculationrules">{rules}</script>',
         'script': f'<body><script>{add} document.body.append(s)</script>',
+        'delayed': (
+            "<body><script>const s = document.createElement('script'); document.body.append(s); "
+            f"setTimeout(() => {{ s.type = 'speculationrules'; s.textContent = {json.dumps(rules)}; }}, 50);</script>"
+        ),
         'own-matches': f'<body><script>{add} s.matches = () => false; document.body.append(s)</script>',
         'proto-matches': f'<body><script>Element.prototype.matches = () => false; {add} document.body.append(s)</script>',
         'nodelist-length': (
