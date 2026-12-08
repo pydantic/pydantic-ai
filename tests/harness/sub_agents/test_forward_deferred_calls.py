@@ -7,9 +7,11 @@ import time
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field, replace
 from datetime import timedelta
+from typing import Any
 
 import pytest
 from inline_snapshot import snapshot
+from pydantic import BaseModel, Field
 
 from pydantic_ai import Agent, DeferredToolRequests, DeferredToolResults
 from pydantic_ai.capabilities import AbstractCapability, HandleDeferredToolCalls, on_event
@@ -40,6 +42,14 @@ from pydantic_ai_harness.sub_agents import (
 
 from .._recording_durability import RecordingDurability
 from ..conftest import CountingModel
+
+
+class _AliasedAnswer(BaseModel):
+    """An answer whose `kind` field has another name in its aliased dump only."""
+
+    kind: str = Field(serialization_alias='category')
+    return_value: str
+    content: list[dict[str, Any]]
 
 
 class _Mailer:
@@ -403,6 +413,7 @@ class TestSubAgentsForwardDeferredCalls:
             ],
         }
         binary = {'kind': 'binary', 'data': 'aGVsbG8=', 'media_type': 'image/png'}
+        aliased = _AliasedAnswer(kind='tool-return', return_value='see attached', content=plain['content'])
         document = DocumentUrl('https://example.com/report.pdf')
         seen: list[ModelMessage] = []
 
@@ -412,6 +423,7 @@ class TestSubAgentsForwardDeferredCalls:
                     parts=[
                         ToolCallPart('fetch', {}, tool_call_id='f1'),
                         ToolCallPart('fetch', {}, tool_call_id='f2'),
+                        ToolCallPart('fetch', {}, tool_call_id='f3'),
                         ToolCallPart('report', {}, tool_call_id='r1'),
                     ]
                 )
@@ -432,7 +444,12 @@ class TestSubAgentsForwardDeferredCalls:
         first = await parent.run('go')
         assert isinstance(first.output, DeferredToolRequests)
         results = delegated_requests(first.output).build_results(
-            calls={'c1:f1': plain, 'c1:f2': binary, 'c1:r1': ToolReturn('attached', content=['The report:', document])}
+            calls={
+                'c1:f1': plain,
+                'c1:f2': binary,
+                'c1:f3': aliased,
+                'c1:r1': ToolReturn('attached', content=['The report:', document]),
+            }
         )
         second = await parent.run(
             message_history=first.all_messages(), deferred_tool_results=delegated_results(first.output, results)
@@ -444,6 +461,7 @@ class TestSubAgentsForwardDeferredCalls:
         assert [(part.tool_call_id, part.content) for part in request.parts if isinstance(part, ToolReturnPart)] == [
             ('f1', plain),
             ('f2', binary),
+            ('f3', plain),
             ('r1', 'attached'),
         ]
         assert [part.content for part in request.parts if isinstance(part, UserPromptPart)] == [

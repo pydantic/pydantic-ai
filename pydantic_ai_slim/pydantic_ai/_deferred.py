@@ -335,9 +335,13 @@ def wrap_plain_call_values(results: DeferredToolResults) -> DeferredToolResults:
 def _dumps_as_call_result(value: Any) -> bool:
     """Whether `value`'s JSON dump is a mapping `DeferredToolCallResult` would read back as one of its members.
 
-    A `kind` that isn't a string can't be told from a tag without failing, so that counts too.
+    Each place that serializes deferred results may dump a model by its field names or by its aliases, so a dump of
+    either kind counts. A `kind` that isn't a string can't be told from a tag without failing, so that counts too.
     """
-    dumped = to_jsonable_python(value)
+    return any(_is_call_result_dump(to_jsonable_python(value, by_alias=by_alias)) for by_alias in (False, True))
+
+
+def _is_call_result_dump(dumped: Any) -> bool:
     if not isinstance(dumped, dict):
         return False
     mapping = cast(dict[str, Any], dumped)

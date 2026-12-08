@@ -19,7 +19,7 @@ import anyio
 import anyio.to_thread
 import pytest
 from inline_snapshot import snapshot
-from pydantic import JsonValue, RootModel
+from pydantic import BaseModel, Field, JsonValue, RootModel
 
 from pydantic_ai import Agent, RunContext
 from pydantic_ai.capabilities import (
@@ -70,6 +70,14 @@ from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults
 
 from .test_agent import READINESS_WAIT_TIMEOUT
+
+
+class _AliasedAnswer(BaseModel):
+    """An answer whose `kind` field has another name in its aliased dump only."""
+
+    kind: str = Field(serialization_alias='category')
+    return_value: str
+    content: list[dict[str, Any]]
 
 
 class RecordingWaiter(ExternalEventWaiter):
@@ -467,7 +475,17 @@ class TestInProcess:
         ]
 
     @pytest.mark.parametrize(
-        'form', ['mapping', 'root_model', 'unhashable_kind', 'binary', 'binary_root_model', 'part_kind', 'no_kind']
+        'form',
+        [
+            'mapping',
+            'root_model',
+            'unhashable_kind',
+            'binary',
+            'binary_root_model',
+            'part_kind',
+            'no_kind',
+            'aliased_model',
+        ],
     )
     async def test_a_resolved_answer_reaches_the_model_as_it_was_given(self, form: str) -> None:
         """A plain value given to `resolve_external_event` stays data, even with a file record that matches it.
@@ -498,6 +516,9 @@ class TestInProcess:
         elif form.startswith('binary'):
             plain = {'kind': 'binary', 'data': 'aGVsbG8=', 'media_type': 'image/png'}
         answer: object = RootModel[dict[str, Any]](plain) if form.endswith('root_model') else plain
+        if form == 'aliased_model':
+            answer = _AliasedAnswer(kind='tool-return', return_value='see attached', content=[file])
+            plain = {'category': 'tool-return', 'return_value': 'see attached', 'content': [file]}
         seen: list[ModelMessage] = []
 
         def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
