@@ -249,7 +249,8 @@ Give a capability an `id` when its instructions should be addressable. You decla
 | Deferred, loaded from code | Where the request that carries the load is prepared | At run end |
 | Run fails or is cancelled | | Still runs, shielded from cancellation |
 
-- Toolsets are entered before `on_activate` and exited after `on_deactivate`; capabilities deactivate in reverse order of activation, before `after_run`.
+- Toolsets are entered before `on_activate` and exited after `on_deactivate`; capabilities deactivate in reverse order of activation, before `after_run`, once the run's `ctx.in_flight` work that doesn't outlive it has stopped.
+- `on_activate` runs with the toolsets already entered, so a check meant to keep them from connecting belongs before the load, not in `on_activate`.
 - A raising `on_activate` fails a load by the model like a toolset that can't be entered (readable `load_capability` failure, capability stays unloaded, no `on_deactivate`); elsewhere it propagates and fails the run.
 - Every `on_deactivate` runs even if another raises; the failures are raised afterwards, as an `ExceptionGroup` if several.
 - Both run in workflow code on durable engines, with `before_run`'s I/O rules: I/O goes through `@durable_operation`s. Whether they fire is decided from message history, so a replay fires them at the same points. A realtime session is a run and fires them too.

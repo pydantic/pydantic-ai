@@ -5498,8 +5498,8 @@ class _PreparedAgentRun(Generic[_PreparedDepsT, _PreparedOutputT]):
             # Nothing drains the queue once the graph stops, so reject later enqueues instead of
             # stranding them. A normal finish already closed it inside `drain_at_end`.
             stack.callback(pending_message_queue.close)
-            # However the run ends, cancel the in-flight work that doesn't outlive it. A normal run already did, below,
-            # before its toolset exited; this covers a run that fails before entering its toolset.
+            # However the run ends, cancel the in-flight work that doesn't outlive it. A run that entered its toolset
+            # already did, below, before deactivating its capabilities; this covers a run that fails before that.
             stack.push_async_exit(graph_deps.in_flight._close_on_exit)  # pyright: ignore[reportPrivateUsage]
             if self.cancellation_token is not None:
                 graph_deps.cancellation.attach_token(self.cancellation_token)
@@ -5614,14 +5614,19 @@ class _PreparedAgentRun(Generic[_PreparedDepsT, _PreparedOutputT]):
                 # Enter toolset AFTER context vars are propagated so that toolset
                 # __aenter__/__aexit__ run inside the run span context.
                 await stack.enter_async_context(self.toolset)
-                # Exits before the toolset, which in-flight work may still be calling.
-                stack.push_async_exit(graph_deps.in_flight._close_on_exit)  # pyright: ignore[reportPrivateUsage]
+                run_failed = True
                 try:
                     yield agent_run
+                    run_failed = False
                 finally:
                     try:
-                        if agent_run.result is not None:
-                            self.resolve_metadata(agent_run.ctx)
+                        try:
+                            # In-flight work may still be using what `on_deactivate` releases, and the toolset, so it
+                            # stops first. A `cancel` callback's error is raised only if the run itself didn't fail.
+                            await graph_deps.in_flight._aclose(raise_callback_errors=not run_failed)  # pyright: ignore[reportPrivateUsage]
+                        finally:
+                            if agent_run.result is not None:
+                                self.resolve_metadata(agent_run.ctx)
                     finally:
                         # Whether the run ended, failed or was cancelled, and before `after_run` and the toolset's exit.
                         await deactivate_capabilities(_agent_graph.build_run_context(agent_run.ctx))

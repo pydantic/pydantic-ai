@@ -373,6 +373,65 @@ async def test_a_run_that_is_cancelled_deactivates_shielded_from_the_cancellatio
     assert log == ['audit: before_run', 'audit: activate (active=True)', 'audit: deactivate']
 
 
+@pytest.mark.parametrize('ending', ['ends', 'fails', 'is cancelled'])
+async def test_in_flight_work_stops_before_capabilities_deactivate(ending: str) -> None:
+    """Work started on `ctx.in_flight` may use what `on_deactivate` releases, so it stops first, with toolsets still open."""
+    log: list[str] = []
+    scope = anyio.CancelScope()
+    started = anyio.Event()
+
+    @dataclass
+    class Leasing(_Recorder):
+        async def on_activate(self, ctx: RunContext[Any]) -> None:
+            await super().on_activate(ctx)
+
+            async def uses_the_lease() -> None:
+                started.set()
+                try:
+                    await anyio.sleep_forever()
+                finally:
+                    log.append('in-flight work stopped')
+
+            ctx.in_flight.start(uses_the_lease, kind='test', name='watcher', id='watcher', on_end='cancel')
+
+        async def after_run(self, ctx: RunContext[Any], *, result: AgentRunResult[Any]) -> AgentRunResult[Any]:
+            log.append(f'{self.id}: after_run')
+            return result
+
+    async def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        await started.wait()
+        log.append('model request')
+        if ending == 'fails':
+            raise RuntimeError('model down')
+        if ending == 'is cancelled':
+            scope.cancel()
+            await anyio.lowlevel.checkpoint()
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent = Agent(FunctionModel(model_fn), capabilities=[Leasing(log=log, id='audit')])
+
+    with scope:
+        if ending == 'fails':
+            with pytest.raises(RuntimeError, match='model down'):
+                await agent.run('hi')
+        else:
+            await agent.run('hi')
+
+    assert scope.cancelled_caught == (ending == 'is cancelled')
+    # Only a run that ends reaches `after_run`.
+    after_run = ['audit: after_run'] if ending == 'ends' else []
+    assert log == [
+        'audit: before_run',
+        'audit: toolset enter',
+        'audit: activate (active=True)',
+        'model request',
+        'in-flight work stopped',
+        'audit: deactivate',
+        *after_run,
+        'audit: toolset exit',
+    ]
+
+
 async def test_a_failing_on_activate_at_the_start_fails_the_run_and_deactivates_the_rest() -> None:
     log: list[str] = []
     agent = Agent(

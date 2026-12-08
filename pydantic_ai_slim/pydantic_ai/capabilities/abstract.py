@@ -1257,6 +1257,8 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         for a capability the model loads, the load fails like a toolset that can't be entered: the model reads why in
         the `load_capability` result, the capability stays unloaded, and `on_deactivate` isn't called for it.
         If it raises at the run's first model request, the exception propagates and fails the run.
+        Since the toolsets are already entered, and may have connected, a check meant to keep them from connecting
+        belongs before the load, not here.
 
         A deferred capability's hooks are skipped until it is loaded, so for the capabilities inside a deferred group
         this runs when the group is loaded.
@@ -1273,7 +1275,8 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         """Called when this capability stops being active in a run, to release what `on_activate` set up.
 
         It fires for every capability that was activated and is still active when the run ends, in reverse order of
-        activation, before the capability's toolsets are exited. It runs shielded from cancellation, and also when
+        activation, after the run's [in-flight work][pydantic_ai.tools.RunContext.in_flight] that doesn't outlive it
+        has stopped and before the capability's toolsets are exited. It runs shielded from cancellation, and also when
         the run fails or is cancelled, so cleanup that must always happen belongs here rather than in
         [`after_run`][pydantic_ai.capabilities.AbstractCapability.after_run], which a failed or cancelled run may skip.
 
