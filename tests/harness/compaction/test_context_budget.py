@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import dataclasses
 from collections.abc import Callable
-from typing import Any
+from typing import Any, NoReturn
 
 import pytest
 from dirty_equals import IsStr
@@ -139,7 +139,7 @@ def _patch_snapshot(monkeypatch: pytest.MonkeyPatch, lookup: Callable[[str], int
         def find_provider_model(self, *, model_ref: str, **_: Any) -> tuple[object, _Info]:
             return object(), _Info(lookup(model_ref))
 
-        def calc(self, *_: Any, **__: Any) -> Any:
+        def calc(self, *_: object, **__: object) -> NoReturn:
             raise LookupError('the stand-in registry prices nothing')
 
     monkeypatch.setattr('genai_prices.data_snapshot.get_snapshot', lambda: _Snapshot())

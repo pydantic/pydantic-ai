@@ -20,7 +20,7 @@ async def compacted(
     model: Model | None = None,
     focus: str | None = None,
     reason: CompactionReason = 'manual',
-    deps: Any = None,
+    deps: object = None,
 ) -> list[ModelMessage]:
     """*messages* compacted by an agent with *strategy* as its only capability, or as they were when it declined."""
     agent = Agent[Any, str](model if model is not None else TestModel(), capabilities=[strategy])

@@ -2,7 +2,8 @@
 
 Every other argument is keyword-only, so 1.0 doesn't freeze the field order (#12986). Until then a call that still
 passes them positionally, in the order the constructor used to take them, builds the same capability with a
-`HarnessDeprecationWarning`.
+`HarnessDeprecationWarning`, as long as each of those fields still exists. An argument in the slot of a removed
+trigger field (such as `max_messages`) raises a `TypeError` pointing at `CompactionThreshold` instead.
 """
 
 from __future__ import annotations
