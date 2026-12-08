@@ -42,7 +42,7 @@ One file with the pieces most production agents need: an HTTP API, a tool that w
 pip/uv-add "pydantic-ai[dbos]" fastapi uvicorn
 ```
 
-```python {title="production_service.py" test="skip"}
+```python {title="production_service.py" test="skip - constructs DBOS, whose process-wide instance would outlive the example"}
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Any

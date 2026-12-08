@@ -31,7 +31,7 @@ When you set `allowed_domains`, `blocked_domains`, or `max_uses` on the capabili
 
 For `local=True`, `proxy=` sends every fetch through an [`EgressProxy`][pydantic_ai.capabilities.EgressProxy] (or `None` to inherit the run's [`Egress`](../egress.md) proxy, or `False` to connect directly). Provider-native web fetch runs on the provider's servers, so pair `proxy=` or [`Egress`](../egress.md) with `native=False, local=True` when every fetch must pass through your proxy.
 
-```python {title="web_fetch.py" test="skip" lint="skip"}
+```python {title="web_fetch.py" lint="skip"}
 from pydantic_ai.capabilities import WebFetch
 
 # Native-only — raises on models without native web fetch
