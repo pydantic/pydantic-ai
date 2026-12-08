@@ -113,6 +113,17 @@ def pooled(found: Iterable[Account], provider: str) -> list[Account]:
     return [item for item in mine if item.signed_in and (item.listed or not only_listed)]
 
 
+def movable(found: Iterable[Account], item: Account) -> list[Account]:
+    """The accounts of `item`'s provider that `/accounts` reorders: those `accounts.list` leaves out."""
+    return [other for other in found if other.provider == item.provider and not other.listed]
+
+
+def move(store: SettingsStore, found: Sequence[Account], item: Account, offset: int) -> None:
+    """Move `item` `offset` places among its `movable` siblings, leaving listed accounts where they are."""
+    fixed = [other.profile for other in found if other.provider == item.provider and other.listed]
+    store.move_account(provider=item.provider, profile=item.profile, offset=offset, fixed=fixed)
+
+
 def account_settings(listed: Sequence[AccountSettings], model: str) -> dict[str, JsonValue]:
     """The `accounts` setting's model settings for the one account `model` runs on; none for a pool or chain."""
     try:

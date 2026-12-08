@@ -667,6 +667,22 @@ def test_the_menu_keeps_listed_accounts_in_place(tmp_path: Path) -> None:
     menu.notice = None
     assert 'this one is number 1.' in menu.details(rows['openai-codex@work'])
     assert '@*:MODEL skips it: accounts.list lists the ones it tries.' in menu.details(rows['openai-codex@home'])
+    # `[` and `]` move unlisted accounts among themselves, past the listed ones' places.
+    save_codex_credentials(account='openai-codex@side', value=CODEX)
+    rows = {row.description: row for row in menu.items() if row.description}
+    menu.move_up(fake, rows['openai-codex@home'])  # already the first unlisted account
+    menu.move_down(fake, rows['openai-codex@home'])
+    assert [row.description for row in menu.items() if row.description] == [
+        'openai-codex@work',
+        'openai-codex',
+        'openai-codex@lab',
+        'openai-codex@side',
+        'openai-codex@home',
+    ]
+    assert menu.read_key() == Key.DOWN
+    assert [row.profile for row in store.accounts()] == [None, 'side', 'work', 'home']
+    store.move_account(provider='openai-codex', profile='home', offset=-1, fixed=['work', None])
+    assert [row.profile for row in store.accounts()] == [None, 'home', 'work', 'side']
 
 
 def test_a_listed_plugin_account_signs_in_through_its_plugin(tmp_path: Path) -> None:

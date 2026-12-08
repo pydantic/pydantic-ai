@@ -29,6 +29,8 @@ from pydantic_ai_pax.models.accounts import (
     accounts,
     login_choices,
     login_target,
+    movable,
+    move,
     pooled,
     sign_out,
 )
@@ -168,11 +170,11 @@ class AccountsMenu:
             self.notice = _LISTED
             menu.replace_items(self.items())
             return
-        siblings = [other for other in self._accounts if other.provider == item.value.provider]
+        siblings = movable(self._accounts, item.value)
         index = siblings.index(item.value)
         if not 0 <= index + offset < len(siblings):
             return
-        self._store.move_account(provider=item.value.provider, profile=item.value.profile, offset=offset)
+        move(self._store, self._accounts, item.value, offset)
         menu.replace_items(self.items())
         self._pending.append(Key.UP if offset < 0 else Key.DOWN)
 
@@ -517,7 +519,7 @@ def _moves(item: Account, found: Sequence[Account]) -> list[Option]:
     """Moving `item` earlier or later among its provider's accounts, where it can go; never for a listed one."""
     if item.listed:
         return []
-    siblings = [other for other in found if other.provider == item.provider]
+    siblings = movable(found, item)
     place = siblings.index(item)
     order = f'{item.provider}@*:MODEL tries accounts in this order.'
     moves = [('earlier', 'Try it earlier', place > 0), ('later', 'Try it later', place < len(siblings) - 1)]
@@ -553,9 +555,7 @@ async def _change(
             message = await rename_account(store, item, dialogs)
         case 'earlier' | 'later' as direction:
             offset = -1 if direction == 'earlier' else 1
-            await to_thread.run_sync(
-                partial(store.move_account, provider=item.provider, profile=item.profile, offset=offset)
-            )
+            await to_thread.run_sync(move, store, found, item, offset)
             message = f'{item.provider}@*:MODEL now tries {item.login} {direction}.'
         case 'sign-out':
             message = await sign_out_account(store, item, dialogs)
