@@ -540,6 +540,8 @@ def test_a_surface_replaced_by_a_reload_is_not_kept_by_its_markdown_parts() -> N
     part = old.markdown(render=render, width=40)
     part.extend('kept')
     part.write('kept\n')
+    # Blocks from before the fix held the surface's callback.
+    vars(part)['_changed'] = old.changed
     PromptSurface(output=io.StringIO(), size=lambda: (40, 10), transcript=transcript).paint(ROWS)
     TranscriptBuffer.rebind(transcript)
     released = weakref.ref(old)
@@ -555,7 +557,7 @@ def test_a_surface_that_never_paints_leaves_markdown_repaints_with_the_painted_o
     PromptSurface(output=io.StringIO(), size=lambda: (80, 24), transcript=screen.surface.transcript)
 
     def render(*, source: str, width: int) -> str:
-        return source
+        raise NotImplementedError
 
     block = screen.surface.markdown(render=render, width=80)
     screen.now += FRAME_INTERVAL

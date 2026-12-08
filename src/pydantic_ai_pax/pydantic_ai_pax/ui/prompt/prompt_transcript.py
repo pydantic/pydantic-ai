@@ -199,7 +199,7 @@ class _Lines:
     """An unbounded ANSI stream decoded into styled lines, keeping an unfinished one.
 
     What follows `PREVIEW` goes to `preview`, shown after the lines until `DROP` discards it. A preview
-    has the same limits as its stream but prunes only itself, so it never evicts the lines it follows.
+    gets what the stream leaves of its limits and prunes only itself, so it never evicts the lines it follows.
     """
 
     def __init__(self, *, max_chars: int = 4_000_000, max_lines: int = 10_000) -> None:
@@ -229,7 +229,9 @@ class _Lines:
         for part in _MARKS.split(text):
             if part == PREVIEW:
                 # The preview goes on from the unfinished line, as a reasoning heading's text does.
-                self.preview = _Lines(max_chars=self.max_chars, max_lines=self.max_lines)
+                self.preview = _Lines(
+                    max_chars=max(1, self.max_chars - self.chars), max_lines=max(1, self.max_lines - len(self.lines))
+                )
                 self.preview.pending, self.preview.pending_theme = self.pending, self.pending_theme
                 self.preview._decoder.style = self._decoder.style
             elif part == DROP:

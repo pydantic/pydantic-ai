@@ -337,7 +337,7 @@ def test_a_long_preview_cannot_evict_the_lines_it_is_shown_after() -> None:
     block = _block(buffer)
     block.write('a\nb\n')
     block.write(f'{PREVIEW}1\n2\n3\n4\n5\n{"p" * 20}')
-    assert plain(buffer, width=40) == ['a', 'b', '2', '3', '4', '5', 'p' * 20, ''], 'the preview prunes itself'
+    assert plain(buffer, width=40) == ['a', 'b', '4', '5', 'p' * 20, ''], 'the preview prunes itself to what is left'
     block.write(f'{DROP}c\n')
     assert plain(buffer, width=40) == ['a', 'b', 'c', '']
 
