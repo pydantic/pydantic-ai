@@ -358,6 +358,7 @@ class _FakeCDPSession:
         self.sent: list[tuple[str, dict[str, object] | None]] = []
         self.handlers: dict[str, Callable[..., Awaitable[None] | None]] = {}
         self.targets: list[dict[str, object]] = []
+        self.fail_target_lookup = False
 
     def on(self, event: str, f: Callable[..., Awaitable[None] | None]) -> None:
         self.handlers[event] = f
@@ -373,8 +374,24 @@ class _FakeCDPSession:
         if method == 'Page.getFrameTree':
             return {'frameTree': {'frame': {'id': 'frame'}, 'childFrames': self.child_frames}}
         if method == 'Target.getTargets':
+            if self.fail_target_lookup:
+                raise RuntimeError('gone')
             return {'targetInfos': self.targets}
         return {}
+
+
+def _unwrapped(params: dict[str, object] | None) -> tuple[tuple[str, ...], str, str | None]:
+    """The session path of a `Target.sendMessageToTarget` call, the method it carries, and any script."""
+    path: list[str] = []
+    method, inner = 'Target.sendMessageToTarget', params
+    while method == 'Target.sendMessageToTarget':
+        assert inner is not None
+        path.append(str(inner['sessionId']))
+        message = json.loads(str(inner['message']))
+        method, inner = message['method'], message['params']
+    assert inner is not None
+    expression = inner.get('expression')
+    return tuple(path), method, None if expression is None else str(expression)
 
 
 class _FakeBrowserContext:
@@ -6042,11 +6059,8 @@ class TestBrowserWideRequestCheck:
     async def test_a_request_is_failed_when_the_target_lookup_raises(
         self, frame_id: str, url: str | None, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        async def failing(session: PlaywrightBrowserSession, cdp: object, frame_id: str) -> None:
-            raise RuntimeError('gone')
-
-        monkeypatch.setattr(PlaywrightBrowserSession, '_target', failing)
         async with _cdp_browser(monkeypatch, cdp_url='http://cdp.example') as (session, browser):
+            browser.cdp.fail_target_lookup = True
             event = _paused('https://example.com/', frame_id=frame_id)
             for paused in (event, {**event, 'responseStatusCode': 200}):
                 await browser.cdp.emit('Fetch.requestPaused', paused)
@@ -6123,7 +6137,31 @@ class TestBrowserWideRequestCheck:
                     'Target.receivedMessageFromTarget', {'sessionId': 'child', 'message': json.dumps(message)}
                 )
 
-        assert [method for method, _ in cdp.sent] == ['Target.sendMessageToTarget'] * 12
+        script = ('Runtime.evaluate', 'delete self.WebSocket; delete self.WebSocketStream; delete self.WebTransport;')
+        frame = [('Page.enable', None), ('Page.getFrameTree', None)]
+        resume = [('Target.setAutoAttach', None), ('Runtime.runIfWaitingForDebugger', None)]
+        assert [_unwrapped(params) for _, params in cdp.sent] == [
+            *((('child',), *sent) for sent in [*frame, *resume]),
+            *((('other',), *sent) for sent in resume),
+            *((('child', 'inner'), *sent) for sent in [script, *resume]),
+            *((('child', 'inner', 'inner'), *sent) for sent in [script, *resume]),
+        ]
+
+    @pytest.mark.parametrize(('depth', 'sent'), [(10, 3), (11, 0)], ids=['at-limit', 'past-limit'])
+    async def test_child_setup_stops_at_a_depth(self, depth: int, sent: int, monkeypatch: pytest.MonkeyPatch) -> None:
+        attached: dict[str, object] = {'sessionId': str(depth), 'targetInfo': {'type': 'worker'}}
+        method = 'Target.attachedToTarget'
+        params: dict[str, object] = attached
+        for level in reversed(range(1, depth)):
+            message = json.dumps({'method': method, 'params': params})
+            method = 'Target.receivedMessageFromTarget'
+            params = dict[str, object](sessionId=str(level), message=message)
+        async with _cdp_browser(monkeypatch) as (_, browser):
+            cdp = browser.contexts[0].cdp_sessions[0]
+            cdp.sent.clear()
+            await cdp.emit(method, params)
+
+        assert len(cdp.sent) == sent
 
     async def test_later_tabs_are_tracked(self, monkeypatch: pytest.MonkeyPatch) -> None:
         async with _cdp_browser(monkeypatch) as (session, browser):

@@ -369,6 +369,9 @@ _ENFORCED_POLICY_CHILD_SCRIPT = 'delete self.WebSocket; delete self.WebSocketStr
 A page's init script and socket guard do not reach these contexts.
 """
 
+_MAX_CHILD_DEPTH = 10
+"""How many targets deep the session sends setup to a child target."""
+
 _AUTO_ATTACH: dict[str, object] = {'autoAttach': True, 'waitForDebuggerOnStart': True, 'flatten': False}
 """Ask Chromium to pause each new child target until the session has set it up.
 
@@ -1528,7 +1531,9 @@ class PlaywrightBrowserSession:
         info = event['targetInfo']
         assert is_str_keyed_dict(info)
         path = (*parents, str(event['sessionId']))
-        self._spawn(self._set_up_child_target(cdp, path, str(info['type'])))
+        # Each level wraps the whole message again, so setup stops at this depth.
+        if len(path) <= _MAX_CHILD_DEPTH:
+            self._spawn(self._set_up_child_target(cdp, path, str(info['type'])))
 
     def _on_child_message(self, cdp: _CDPSession, parents: tuple[str, ...], event: dict[str, object]) -> None:
         """Follow the targets a child attaches, which arrive wrapped in a message from that child."""
