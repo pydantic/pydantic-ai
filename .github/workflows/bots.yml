@@ -722,6 +722,7 @@ jobs:
             - A new test file or test that belongs in an existing file. Before accepting any new test file or test, search `pr-head/tests/` for an existing file that covers the same concern.
             - When a finding shows a boundary mishandling one piece of state, check every other piece of state that crosses that boundary. A boundary is a point such as a resume, a retry or a second request in one stream.
             - When a finding shows two sibling functions disagreeing on one field, compare every other field they both handle.
+            - A change to message history, to what is rendered into a request, or to state the model sees: check that restarting the run from any point in its history (any message boundary, a pending or deferred tool call, a compaction, a rewind or fork) still gives the model the same world model. See "Message history invariant" in `pydantic_ai_slim/pydantic_ai/AGENTS.md`. Flag state that only lives in process memory, and a missing restart test.
 
             Generally, the priority in terms of "crucial to get right" and "what to focus on first in a new PR" is public API > concepts and behavior > documentation > tests > code style.
             If the PR has high level problems that will likely require significant changes at lower levels, hold off on looking for or commenting on lower level problems until the higher level problems are addressed, so that the PR author (and your context window) don't get overwhelmed.
