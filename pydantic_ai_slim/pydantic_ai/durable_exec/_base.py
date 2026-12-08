@@ -199,6 +199,10 @@ from ._workspace import (
 _T = TypeVar('_T')
 
 
+_executing_tool_call: ContextVar[bool] = ContextVar('_executing_tool_call', default=False)
+"""Whether a tool call is executing here, so a call made now is nested in it."""
+
+
 class UnitRunner(Protocol):
     """Runs the body of a unit `BaseDurabilityCapability.dispatch_concurrent_unit` dispatched, returning its result."""
 
@@ -1720,12 +1724,22 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
         handler: WrapToolExecuteHandler,
     ) -> Any:
         """Run a dispatched tool call with the runner it got."""
-        dispatched = self._dispatched_tool_calls.get(ctx.run_id, {}).get((ctx.run_step, call.tool_call_id))
-        # Calls a tool makes itself, such as `CodeMode`'s, aren't dispatched as units, so they run one at a time.
-        with ToolManager.parallel_execution_mode('sequential') if self._isolates_nested_calls(ctx) else nullcontext():
-            if not dispatched:
-                return await handler(args)
-            return await self._run_dispatched_tool_call(ctx, dispatched.popleft(), lambda: handler(args))
+        # Calls a tool makes itself, such as `CodeMode`'s, aren't dispatched as units, so they run one at a time and
+        # don't take a runner dispatched for a call of the response that has the same ID.
+        nested = _executing_tool_call.get()
+        dispatched = (
+            None if nested else self._dispatched_tool_calls.get(ctx.run_id, {}).get((ctx.run_step, call.tool_call_id))
+        )
+        token = _executing_tool_call.set(True)
+        try:
+            with (
+                ToolManager.parallel_execution_mode('sequential') if self._isolates_nested_calls(ctx) else nullcontext()
+            ):
+                if not dispatched:
+                    return await handler(args)
+                return await self._run_dispatched_tool_call(ctx, dispatched.popleft(), lambda: handler(args))
+        finally:
+            _executing_tool_call.reset(token)
 
     def _isolates_nested_calls(self, ctx: RunContext[AgentDepsT]) -> bool:
         return self.in_durable_context and self._isolates_tool_calls(ctx)
