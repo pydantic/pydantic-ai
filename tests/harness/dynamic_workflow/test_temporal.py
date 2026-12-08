@@ -26,12 +26,6 @@ try:
 except ImportError:  # pragma: lax no cover
     pytest.skip('temporalio not installed', allow_module_level=True)
 
-try:
-    # Loaded with the workflow module, so the lazy import in `StructuredDict(validate=True)` isn't a late sandbox import.
-    import jsonschema.validators  # noqa: F401  # pyright: ignore[reportUnusedImport]
-except ImportError:  # pragma: lax no cover
-    pass
-
 from pydantic_ai import Agent
 from pydantic_ai.messages import (
     ModelMessage,
