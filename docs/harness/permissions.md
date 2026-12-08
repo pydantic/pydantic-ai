@@ -107,7 +107,7 @@ In a [durable](../durable_execution/overview.md) run, `approval_ask` takes a res
 
 `review` is an async function that decides, in `'auto'`, the commands no rule allows and no `ask_commands` pattern matches, which otherwise run. It gets the run context and the call, and returns `True` to run the call or `False` to hold it for the person like any other ask. To have a second model decide, use [`ApprovalReviewer.review`](approval-reviewer.md):
 
-```python {test="skip"}
+```python
 from pydantic_ai import Agent, RunContext
 from pydantic_ai.capabilities import LocalWorkspace
 from pydantic_ai.messages import ToolCallPart
