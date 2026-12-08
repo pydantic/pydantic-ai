@@ -600,6 +600,9 @@ disallowed content never reaches the model. Service workers are blocked in a new
 browser context so their traffic cannot slip past the route guard; [Reusing the
 default context](#reusing-the-default-context) covers what an inherited context
 leaves outside it.
+With `cdp_url`, an enforced policy also pauses requests from other windows of the
+attached browser while the session checks whose they are. Requests that aren't the
+session's are continued, and a request whose check fails is failed.
 
 ### Rules the two fields cannot express
 
