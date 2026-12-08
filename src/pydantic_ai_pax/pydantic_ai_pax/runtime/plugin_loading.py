@@ -8,9 +8,9 @@ failure leaves the session as it was and other live sessions are untouched. Then
   toolsets of the plugins this run loaded, except a capability that hooks the run, lowers its authority or loads on
   demand, whose tools wait for the next prompt, bound as its own.
   Core binds capabilities once per run, so the plugin's instructions and hooks wait for the next prompt.
-- From the next prompt the plugin is bound like any other, with its instructions wrapped in `AppendedInstructions`,
-  so they reach the model as a change appended to the conversation and the instructions earlier requests were sent
-  with stay the cached prefix.
+- From the next prompt the plugin is bound like any other. A plain capability's instructions are wrapped in
+  `AppendedInstructions`, so they reach the model as a change appended to the conversation and the instructions
+  earlier requests were sent with stay the cached prefix; one that hooks the run binds as itself.
 
 Agent-written code runs as the user, so unless every bound `Permissions` is in `full` mode and plan mode is off, the
 call is held for approval (`require_tool_approval`): the TUI asks, and a headless run, which nobody can ask, denies it.
