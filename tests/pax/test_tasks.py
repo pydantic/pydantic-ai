@@ -589,7 +589,8 @@ async def test_snapshots_share_history_instead_of_copying_it() -> None:
     await ui.observe(DelegationTaskEvent(task=record, event=PartStartEvent(index=0, part=TextPart('live'))))
     (snapshot,) = ui.snapshots()
     assert snapshot.messages[0] is record.messages[0]
-    assert 'live' in str(snapshot.messages[1]) and len(record.messages) == 1
+    assert isinstance(live := snapshot.messages[1], ModelResponse) and live.parts == [TextPart('live')]
+    assert len(record.messages) == 1
 
 
 async def test_main_user_interrupt_marks_foreground_child_stopped(
