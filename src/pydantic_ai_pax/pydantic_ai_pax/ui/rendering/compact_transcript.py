@@ -147,6 +147,7 @@ class _ProcessState:
     entries: list[_Entry] = field(default_factory=list[_Entry])
     trailing_blank: bool = False
     retained_chars: int = 0
+    block: MarkdownBlock | None = None
 
 
 def _first_line(text: str) -> str:
@@ -454,11 +455,10 @@ def _render_expanded(
 
 @dataclass
 class _TrackedCall:
-    """An in-flight or completed call paired with the block and state that render it."""
+    """An in-flight or completed call paired with the state that renders it."""
 
     entry: _ToolEntry
     state: _ProcessState
-    block: MarkdownBlock | None = None
 
 
 class CompactTranscript:
@@ -504,12 +504,14 @@ class CompactTranscript:
         return bool(_collapsed_lines(self._state))
 
     def follow_console(self) -> None:
-        """Detach from an earlier surface if the terminal switched to another live session."""
+        """Detach from an earlier surface or materialize accumulated entries on a newly attached surface."""
         if self._surface is not None and self.console.file is not self._surface:
             active_thinking = self._thinking is not None
             self.break_block(trailing_blank=False)
             if active_thinking:
                 self.start_thinking('')
+        elif self._block is None and self.has_entries:
+            self._touch()
 
     def start_thinking(self, content: str) -> None:
         """Begin a thinking step; defer appending until non-whitespace text arrives."""
@@ -591,7 +593,7 @@ class CompactTranscript:
                 argument='',
             )
             self._state.entries.append(entry)
-            tracked = _TrackedCall(entry=entry, state=self._state, block=self._block)
+            tracked = _TrackedCall(entry=entry, state=self._state)
         self._apply_tool_result(tracked, event, reason=reason)
 
     def _finish_wrapped_run_code(self, event: FunctionToolResultEvent) -> None:
@@ -631,7 +633,7 @@ class CompactTranscript:
                 self._failed_children.add(parent)
         elif isinstance(event, NativeToolResultEvent):
             entry.native_summary = event.part.model_response_str().strip().split('\n', 1)[0]
-        self._touch_block(tracked.block, tracked.state)
+        self._touch_block(tracked.state)
 
     def handle_capability(self, event: CapabilityEvent) -> bool:
         """Capture shell status and file diffs for `Ctrl+O` without printing them inline."""
@@ -684,6 +686,8 @@ class CompactTranscript:
         self._state.trailing_blank = trailing_blank
         if self._block is not None:
             self._block.invalidate()
+        elif self.console.is_terminal and isinstance(self.console.file, PromptSurface):
+            self._touch()
         else:
             rendered = _render_collapsed(
                 source='',
@@ -706,7 +710,7 @@ class CompactTranscript:
         )
         self._state.entries.append(entry)
         self._touch()
-        tracked = _TrackedCall(entry=entry, state=self._state, block=self._block)
+        tracked = _TrackedCall(entry=entry, state=self._state)
         self._by_id[part.tool_call_id] = tracked
         return tracked
 
@@ -724,7 +728,7 @@ class CompactTranscript:
             self._state.entries.append(entry)
             self._touch()
             if call_id is not None:
-                self._by_id[call_id] = _TrackedCall(entry=entry, state=self._state, block=self._block)
+                self._by_id[call_id] = _TrackedCall(entry=entry, state=self._state)
         else:
             self._by_id[call_id].entry.shell_pid = event.pid
 
@@ -745,14 +749,14 @@ class CompactTranscript:
             entry.failed = True
             if event.tool_call_id and (parent := event.tool_call_id.rpartition('__')[0]):
                 self._failed_children.add(parent)
-        self._touch_block(tracked.block, tracked.state)
+        self._touch_block(tracked.state)
 
     def _file_edited(self, event: FileEditedEvent) -> None:
         tracked = self._ensure_file_entry(event.tool_call_id, tool_name='edit_file', path=event.path)
         diff = self._bound_text(tracked.state, event.diff)
         tracked.entry.diff = diff
         tracked.entry.diff_truncated = event.truncated or len(diff) < len(event.diff)
-        self._touch_block(tracked.block, tracked.state)
+        self._touch_block(tracked.state)
 
     def _file_written(self, event: FileWrittenEvent) -> None:
         tracked = self._ensure_file_entry(event.tool_call_id, tool_name='write_file', path=event.path)
@@ -761,7 +765,7 @@ class CompactTranscript:
             diff = self._bound_text(tracked.state, request.diff)
             tracked.entry.diff = diff
             tracked.entry.diff_truncated = request.truncated or len(diff) < len(request.diff)
-            self._touch_block(tracked.block, tracked.state)
+            self._touch_block(tracked.state)
 
     def _ensure_file_entry(self, call_id: str | None, *, tool_name: str, path: str) -> _TrackedCall:
         if call_id is not None and call_id in self._by_id:
@@ -775,7 +779,7 @@ class CompactTranscript:
         )
         self._state.entries.append(entry)
         self._touch()
-        tracked = _TrackedCall(entry=entry, state=self._state, block=self._block)
+        tracked = _TrackedCall(entry=entry, state=self._state)
         if call_id is not None:
             self._by_id[call_id] = tracked
         return tracked
@@ -783,7 +787,7 @@ class CompactTranscript:
     def _latest_tool(self, tool_name: str) -> _TrackedCall | None:
         for entry in reversed(self._state.entries):
             if isinstance(entry, _ToolEntry) and entry.tool_name == tool_name:
-                return _TrackedCall(entry=entry, state=self._state, block=self._block)
+                return _TrackedCall(entry=entry, state=self._state)
         return None
 
     def _bound_text(self, state: _ProcessState, text: str) -> str:
@@ -807,14 +811,15 @@ class CompactTranscript:
                 width=self.console.width,
                 expanded=partial(_render_expanded, state=state, colors=colors, render_markdown=self._render_markdown),
             )
+            state.block = self._block
             # Mark non-empty once so `TranscriptBuffer.printed_details()` detects expandable blocks.
             self._block.extend('\n')
         else:
             self._block.invalidate()
 
-    def _touch_block(self, block: MarkdownBlock | None, state: _ProcessState) -> None:
-        if block is not None:
-            block.invalidate()
+    def _touch_block(self, state: _ProcessState) -> None:
+        if state.block is not None:
+            state.block.invalidate()
         elif state is self._state and self.has_entries:
             self._touch()
 

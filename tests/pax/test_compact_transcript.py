@@ -1072,3 +1072,79 @@ async def test_active_thinking_surface_switches_in_flight_steering_and_off_surfa
     await sep_renderer.print_renderable(Text('Background task finished'))
     await sep_renderer.finish()
     assert _rows(sep_surface, width=100) == ['Working reply.', '', 'Background task finished']
+
+
+async def test_attach_prompt_surface_materializes_hidden_compact_state_in_order() -> None:
+    # 1. Hidden thinking + tool call -> attach PromptSurface -> TextPart -> finish():
+    #    expandable process block appears above the reply with a blank line, and expands via Ctrl+O.
+    console = Console(file=io.StringIO(), force_terminal=True, color_system=None, width=100)
+    renderer = StreamRenderer(console, stop_loading=lambda: None, transcript='compact', smooth=False)
+    await renderer.on_stream_event(PartStartEvent(index=0, part=ThinkingPart('Investigating')))
+    await renderer.on_stream_event(PartEndEvent(index=0, part=ThinkingPart('Investigating')))
+    await renderer.on_stream_event(_call('read_file', 'r1', path='src/app.py'))
+    await renderer.on_stream_event(_result('read_file', 'r1'))
+    attached = PromptSurface(output=io.StringIO(), size=lambda: (100, 30))
+    console.file = attached
+    await renderer.on_stream_event(PartStartEvent(index=1, part=TextPart('Final answer.')))
+    await renderer.on_stream_event(PartEndEvent(index=1, part=TextPart('Final answer.')))
+    await renderer.finish()
+
+    assert _rows(attached, width=100) == [
+        '○ Thought (Investigating)',
+        '● Explored 1 file (app.py) · ctrl+o to expand',
+        '',
+        'Final answer.',
+    ]
+    attached.transcript.mark_printed()
+    assert attached.transcript.printed_details()
+    attached.transcript.toggle_details()
+    expanded = '\n'.join(_rows(attached, width=100))
+    assert 'Thinking Investigating' in expanded
+    assert 'read_file src/app.py' in expanded
+    assert expanded.index('read_file src/app.py') < expanded.index('Final answer.')
+
+    # 2. Hidden tool call -> attach PromptSurface -> finish() directly materializes an expandable block.
+    console2 = Console(file=io.StringIO(), force_terminal=True, color_system=None, width=100)
+    renderer2 = StreamRenderer(console2, stop_loading=lambda: None, transcript='compact', smooth=False)
+    await renderer2.on_stream_event(_call('shell', 's1', command='ls'))
+    await renderer2.on_stream_event(_result('shell', 's1', 'ok'))
+    attached2 = PromptSurface(output=io.StringIO(), size=lambda: (100, 30))
+    console2.file = attached2
+    await renderer2.finish()
+
+    assert _rows(attached2, width=100) == ['● Ran 1 command (ls) · ctrl+o to expand']
+    attached2.transcript.mark_printed()
+    assert attached2.transcript.printed_details()
+    attached2.transcript.toggle_details()
+    assert 'shell ls' in '\n'.join(_rows(attached2, width=100))
+
+    # 3. Hidden TextPart -> attach PromptSurface -> second TextPart -> finish() preserves chronological order;
+    #    an empty off-surface TextPart emits nothing.
+    console3 = Console(file=io.StringIO(), force_terminal=True, color_system=None, width=100)
+    renderer3 = StreamRenderer(console3, stop_loading=lambda: None, transcript='compact', smooth=False)
+    await renderer3.on_stream_event(PartStartEvent(index=0, part=TextPart('')))
+    await renderer3.on_stream_event(PartEndEvent(index=0, part=TextPart('')))
+    await renderer3.on_stream_event(PartStartEvent(index=1, part=TextPart('First part.')))
+    await renderer3.on_stream_event(PartEndEvent(index=1, part=TextPart('First part.')))
+    attached3 = PromptSurface(output=io.StringIO(), size=lambda: (100, 30))
+    console3.file = attached3
+    await renderer3.on_stream_event(PartStartEvent(index=2, part=TextPart('Second part.')))
+    await renderer3.on_stream_event(PartEndEvent(index=2, part=TextPart('Second part.')))
+    await renderer3.finish()
+    rows3 = _rows(attached3, width=100)
+    assert rows3 == ['First part.', '', 'Second part.']
+
+    # 4. Hidden in-flight call -> attach PromptSurface -> print_renderable() -> late failure updates earlier block.
+    console4 = Console(file=io.StringIO(), force_terminal=True, color_system='truecolor', width=100)
+    renderer4 = StreamRenderer(console4, stop_loading=lambda: None, transcript='compact', smooth=False)
+    await renderer4.on_stream_event(_call('shell', 's-bg', command='pytest'))
+    attached4 = PromptSurface(output=io.StringIO(), size=lambda: (100, 30))
+    console4.file = attached4
+    await renderer4.print_renderable(Text('Attached notice'))
+    await renderer4.on_stream_event(_result('shell', 's-bg', 'failed', outcome='failed'))
+    await renderer4.finish()
+    assert _rows(attached4, width=100) == ['● Ran 1 command (pytest) · ctrl+o to expand', '', 'Attached notice']
+    dot4 = (
+        Text.from_ansi(attached4.transcript.frame(width=100, height=20).rows[0]).get_style_at_offset(console4, 0).color
+    )
+    assert dot4 == console4.get_style(theme.ERROR).color

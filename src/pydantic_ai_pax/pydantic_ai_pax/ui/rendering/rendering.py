@@ -561,7 +561,7 @@ class StreamRenderer:
                 return
             self._thinking = False
             self._index = event.index
-            if self.console.is_terminal and isinstance(self.console.file, PromptSurface):
+            if self._can_stream_compact_text():
                 self._start_part()
                 self._provisional_texts.append(_ProvisionalText(text='', block=self._block))
             else:
@@ -623,6 +623,13 @@ class StreamRenderer:
             self._compact.end_thinking()
             self._compact_thinking_index = None
 
+    def _can_stream_compact_text(self) -> bool:
+        return (
+            self.console.is_terminal
+            and isinstance(self.console.file, PromptSurface)
+            and not any(item.block is None for item in self._provisional_texts)
+        )
+
     async def _start_compact_text(self, index: int, part: TextPart) -> None:
         assert self._compact is not None
         self._end_compact_thinking()
@@ -630,7 +637,7 @@ class StreamRenderer:
         self.stop_loading()
         self._thinking = False
         self._index = index
-        if self.console.is_terminal and isinstance(self.console.file, PromptSurface):
+        if self._can_stream_compact_text():
             if part.content and self._compact.has_entries:
                 self._compact.set_trailing_blank(True)
             self._start_part()
