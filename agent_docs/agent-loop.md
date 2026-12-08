@@ -103,7 +103,7 @@ Past bugs cluster in these classes. A PR in the area should say which ones it co
 
 A reviewer of a PR that touches the area verifies:
 
-1. **Both run paths.** The change behaves the same under `run()`, `iter()`, `run_stream()` and `run_stream_events()`, or the difference is the documented `run_stream()` early commit. There's a test on the streaming path, not only `run()`.
+1. **Both run paths.** The change behaves the same under `run()`, `iter()`, `run_stream()` / `run_stream_sync()` and `run_stream_events()`, or the difference is the documented early commit of the streaming methods. There's a test on the streaming path, not only `run()`.
 2. **All three strategies.** A change to tool or output processing is tested under `'graceful'`, `'early'` and `'exhaustive'` (parametrize over `EndStrategy`), including retry wins and a co-emitted deferred call.
 3. **Steps vs attempts.** New per-request work sits on the right side: once per step (recorded to history) or once per attempt (never persisted). Usage is counted once, in `_append_response`.
 4. **Retry accounting.** Says which counter a new retry path uses (per-tool, `consume_output_retry`, or neither) and why; cut-off output raises instead of retrying.
