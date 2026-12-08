@@ -109,7 +109,7 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
 
     Chrome reaches the proxy through a local SOCKS5 tunnel for `http`, `https`, `ws` and `wss`, since its own proxy
     flags cannot carry a credential, a header or a TLS setting. With a proxy the destination is the proxy's to vet:
-    `allowed_domains` and `blocked_domains` still apply, and `block_private_addresses` no longer adds a local lookup.
+    `allowed_domains` and the `policy`'s `blocked_domains` still apply, and `block_private_addresses` no longer adds a local lookup.
     """
 
     overlay: bool = False

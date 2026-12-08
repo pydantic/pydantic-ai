@@ -691,6 +691,7 @@ class TestPlaywrightBrowser:
             EgressRequest,
             PlaywrightBrowser,
             PlaywrightBrowserSession,
+            PlaywrightBrowserToolset,
         )
 
         class StatefulPathPolicy(EgressPolicy):
@@ -772,9 +773,11 @@ class TestPlaywrightBrowser:
 
             await agent.run('check')
 
-            # A session already launched without a proxy keeps its direct-mode policy and refuses reuse under `Egress`.
+            # A session already launched without a proxy keeps its direct-mode policy and refuses reuse under `Egress`
+            # across both page-acquiring (`ensure_page`) and session-only (`console_messages`) operations.
             async with PlaywrightBrowserSession() as prelaunched:
                 await prelaunched.ensure_page()
+                prelaunched_toolset: PlaywrightBrowserToolset[None] = PlaywrightBrowserToolset(session=prelaunched)
                 reuse_agent = Agent(TestModel(), capabilities=[Egress(upstream.url)])
 
                 @reuse_agent.tool_plain
@@ -783,6 +786,10 @@ class TestPlaywrightBrowser:
                         await prelaunched.decide(EgressRequest(url='http://10.0.0.5/x', kind='navigation'))
                         == PRIVATE_ADDRESS_BLOCKED
                     )
+                    ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage())
+                    tools = await prelaunched_toolset.get_tools(ctx)
+                    with pytest.raises(UserError, match='already bound to a different egress proxy'):
+                        await prelaunched_toolset.call_tool('console_messages', {}, ctx, tools['console_messages'])
                     await prelaunched.ensure_page()
                     return 'unreachable'  # pragma: no cover
 

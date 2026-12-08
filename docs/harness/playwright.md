@@ -189,7 +189,7 @@ not raised to abort the agent run.
 | `action_timeout_ms` | `5000` | Default deadline for element actions (click, type, read, wait). `0` disables it. |
 | `navigation_timeout_ms` | `60000` | Default deadline for navigation and load settling, and for starting or attaching to the browser. `0` disables it. |
 | `chromium_sandbox` | `True` | Run the launched Chromium with its renderer sandbox. Turn it off only where the sandbox cannot start (a container without the kernel privileges it needs). Ignored when attaching over CDP (`cdp_url`). |
-| `auto_install_chromium` | `False` | Fetch Chromium automatically when the binary is missing. |
+| `auto_install_chromium` | `False` | Fetch Chromium automatically when the binary is missing (`playwright install chromium` runs on the host outside `Egress` / `proxy`). |
 | `storage_state` | `None` | Playwright storage state (cookies + localStorage) loaded at launch; see [Authenticated sites](#authenticated-sites). |
 | `cdp_url` | `None` | Attach to a Chromium already running at this CDP endpoint, or at the one a function of the run context returns, instead of launching one; see [Attaching to a running browser](#attaching-to-a-running-browser). |
 | `proxy` | `None` | An `EgressProxy` or proxy URL every connection goes through; `None` inherits the run's [`Egress`][pydantic_ai.capabilities.Egress], and `False` connects directly (see [Egress](#through-an-egress-proxy)). Incompatible with `cdp_url` (raises `UserError` unless `proxy=False`). |

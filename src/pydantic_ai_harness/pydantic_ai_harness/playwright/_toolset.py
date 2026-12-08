@@ -1102,7 +1102,7 @@ class PlaywrightBrowserSession:
         installed the browser gets one, instead of a session that refuses for the
         rest of the run.
         """
-        self._check_egress_route()
+        self.check_egress_route()
         if self.launch_error is not None:
             raise BrowserUnavailableError(self.launch_error)
         if self.page is None:
@@ -1222,7 +1222,8 @@ class PlaywrightBrowserSession:
             'or navigate that tab to an allowed URL, then retry.'
         )
 
-    def _check_egress_route(self) -> None:
+    def check_egress_route(self) -> None:
+        """Refuse to use an already-bound session under a different egress proxy route."""
         if (self.page is not None or self._tunnel_ports is not None) and resolve_egress_proxy(
             self._proxy_param
         ) != self._launched_proxy:
@@ -1776,6 +1777,9 @@ class PlaywrightBrowserSession:
             self._cdp_url = None
         self.launch_error = None
         self.dialog_decision = None
+        self.events.clear()
+        self.events_recorded = 0
+        self.operation_events_mark = 0
         self._admitted_documents.clear()
         return self
 
@@ -2942,6 +2946,7 @@ class PlaywrightBrowserToolset(FunctionToolset[AgentDepsT]):
         is producing or about to consume.
         """
         async with self._operation_lock:
+            self._session.check_egress_route()
             with self._session.tracer.start_as_current_span(
                 f'browser {action}', attributes={'browser.action': action, 'browser.outcome': 'ok'}
             ):
