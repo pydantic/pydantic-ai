@@ -448,6 +448,26 @@ def test_nano_banana_thinking_levels_by_transport(
     assert sent == [{'include_thoughts': True, 'thinking_level': level} for level in expected]
 
 
+@pytest.mark.parametrize('model_name', ['gemini-nano-banana-2.1', 'gemini-nano-banana-3'])
+@pytest.mark.parametrize(
+    ('make_provider', 'supports_tools'),
+    [
+        pytest.param(lambda: GoogleProvider(api_key='mock-api-key'), True, id='gemini_api'),
+        pytest.param(lambda: GoogleCloudProvider(api_key='mock-api-key'), False, id='google_cloud'),
+    ],
+)
+def test_nano_banana_tools_follow_the_client_transport(
+    model_name: str, make_provider: Callable[[], Provider[Client]], supports_tools: bool
+) -> None:
+    """Only the Gemini API takes function tools for the Nano Banana models.
+
+    Not a VCR test: with the flags off no tool request is ever sent.
+    """
+    m = GoogleModel(model_name, provider=make_provider())
+    assert m.profile.get('supports_tools') is supports_tools
+    assert m.profile.get('supports_tool_return_schema') is supports_tools
+
+
 @pytest.mark.parametrize(
     ('make_provider', 'profile', 'expected'),
     [

@@ -53,6 +53,7 @@ with try_import() as imports_successful:
 
     from pydantic_ai.models import ModelRequestParameters
     from pydantic_ai.models.google import GoogleModel
+    from pydantic_ai.models.google_interactions import GoogleInteractionsModel
     from pydantic_ai.providers.google import GoogleProvider
 
 pytestmark = [
@@ -853,6 +854,23 @@ async def test_google_image_generation_resolution_with_aspect_ratio(gemini_api_k
     tools, image_config = model._get_native_tools(params)  # pyright: ignore[reportPrivateUsage]
     assert tools == []
     assert image_config == {'aspect_ratio': '16:9', 'image_size': '4K'}
+
+
+async def test_google_image_generation_8k_size() -> None:
+    """`'8K'` reaches the image config on both Google model classes, whose SDK literals don't list it yet.
+
+    Not a VCR test: an 8K recording is about 29 MB. Both requests were verified live on `gemini-nano-banana-3`.
+    """
+    provider = GoogleProvider(api_key='mock-api-key')
+    params = ModelRequestParameters(native_tools=[ImageGenerationTool(size='8K')], allow_text_output=False)
+
+    generate_content = GoogleModel('gemini-nano-banana-3', provider=provider)
+    _, image_config = generate_content._get_native_tools(params)  # pyright: ignore[reportPrivateUsage]
+    assert image_config == snapshot({'image_size': '8K'})
+
+    interactions = GoogleInteractionsModel('gemini-nano-banana-3', provider=provider)
+    _, response_format = interactions._map_tools(params)  # pyright: ignore[reportPrivateUsage]
+    assert response_format == snapshot({'type': 'image', 'image_size': '8K'})
 
 
 async def test_google_image_generation_unsupported_size_raises_error(gemini_api_key: str) -> None:

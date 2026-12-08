@@ -312,7 +312,8 @@ _REALTIME_MODEL_THINKING_LEVELS: tuple[tuple[str, frozenset[GoogleThinkingLevel]
 _NANO_BANANA_MODELS = ('gemini-nano-banana-2.1', 'gemini-nano-banana-3')
 """Image models whose ids don't say `image`.
 
-Unlike the `*-image` models, they call function tools and think by default. They don't honor JSON mode.
+Unlike the `*-image` models, they call function tools (on the Gemini API only) and think by default. They don't honor
+JSON mode. They read video input on the Gemini API and Vertex `global` (verified live 2026-12-08).
 """
 
 
@@ -328,6 +329,7 @@ def _google_cloud_supports_penalties(model_name: str) -> bool:
     """Whether Google Cloud accepts penalties for the model; apart from `google_model_profile` to keep it simple enough."""
     if model_name.startswith(_GOOGLE_CLOUD_PENALTY_REJECTING_MODELS):
         return False
+    # Verified live 2026-12-08 on Vertex `global`: `Penalty is not enabled for this model`.
     if model_name.startswith(_NANO_BANANA_MODELS):
         return False
     return not ('image' in model_name and model_name.startswith('gemini-3'))

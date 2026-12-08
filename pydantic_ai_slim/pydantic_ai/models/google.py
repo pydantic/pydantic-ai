@@ -744,6 +744,8 @@ class GoogleModel(Model[Client]):
 
         Batch Mode is the Gemini API's: Google Cloud runs batch prediction jobs from Cloud Storage or BigQuery instead.
 
+        The Nano Banana models lose function tools and tool return schemas on Google Cloud, which rejects them there.
+
         `google_supports_computer_use` is turned off on Google Cloud, where Google's computer use tool is unverified. A
         user who has checked it there can turn it back on with `profile=`.
 
@@ -762,6 +764,10 @@ class GoogleModel(Model[Client]):
             profile = merge_profile(
                 profile, GoogleModelProfile(google_supports_batch_api=False, google_supports_computer_use=False)
             )
+            # Verified live 2026-12-08 on Vertex `global`: a function declaration gets a 400 from both models, while
+            # the Gemini API accepts it, with or without a return schema.
+            if self._model_name.startswith(('gemini-nano-banana-2.1', 'gemini-nano-banana-3')):
+                profile = merge_profile(profile, ModelProfile(supports_tools=False, supports_tool_return_schema=False))
             return _with_google_cloud_media_types(profile)
         profile = merge_profile(
             profile, GoogleModelProfile(google_supports_batch_api=True, google_supports_penalties=False)
