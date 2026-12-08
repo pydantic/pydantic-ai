@@ -1304,7 +1304,8 @@ class UIEventStream(ABC, Generic[RunInputT, EventT, AgentDepsT, OutputDataT]):
         """Handle a `DeferredToolCallsWaitStartEvent` (deferred tool calls are waiting inside the run for an answer).
 
         By default no protocol events are emitted. Override this to show the waiting calls to the frontend.
-        The event carries no resume token; keep it server-side, keyed by the tool call IDs in `event.requests`.
+        The event carries no resume token: the handler receives it, so keep it on the server under an ID of your
+        own for the pending request (tool call IDs can repeat across runs), and have the client answer by that ID.
 
         Args:
             event: The wait start event.
