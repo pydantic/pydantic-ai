@@ -386,6 +386,85 @@ def system_frame(body: str, *, sealed: bool) -> str:
     return frame(SYSTEM_TAG, body)
 
 
+_TAG_CANDIDATE: Final = re.compile(r'[<\uff1c\ufe64][^<>\uff1c\uff1e\ufe64\ufe65]*+(?:[>\uff1e\ufe65]|$)')
+"""A raw `<` (or a full-width or small `<`) through the next `>`, with no other bracket in between: at most one match per `<`, so scanning is linear."""
+_SEAL_COPY_OPENER: Final = re.compile(r'<\s*system\s[^<>]*+(?:>|$)', re.IGNORECASE)
+_SEAL_COPY_CLOSER: Final = re.compile(r'<\s*/\s*system\s*(?:>|$)', re.IGNORECASE)
+_VERIFIED: Final = re.compile(r'\bverified\b', re.IGNORECASE)
+_QUOTED: Final = re.compile(r'"[^"]*"|\'[^\']*\'')
+"""An attribute value, so `verified` inside one (`<system title="verified">`) isn't read as the attribute."""
+
+
+def _is_seal_opener(tag: str) -> bool:
+    return _SEAL_COPY_OPENER.match(tag) is not None and _VERIFIED.search(_QUOTED.sub('', tag)) is not None
+
+
+def escape_sealed_copies(text: str) -> str:
+    """`text` with the sealing tags of a copy of a sealed `<system>` block escaped, as `&lt;system verified&gt;`.
+
+    Only an opening `<system>` tag that carries the `verified` attribute is escaped, and every `</system>` in the same
+    text, since the closer ends the copy's block. Nothing else changes, the inner tags included: broader escaping made
+    models copy `&lt;` back into text they edited. A note says whose text it is (`lookalike_frame_note`), but a model
+    kept following the copy next to it; with the tags escaped it did far less. Text without a copy is returned as is.
+
+    Tags are recognised as `lookalike_tags` recognises them, on the text as a model reads it (`_comparable`), so a
+    zero-width character, a look-alike letter or a full-width `<` doesn't hide one. Only the tag's two brackets are
+    replaced; the rest stays as typed. Each tag is folded on its own, so the scan is linear in the length of the text.
+
+    Only for the request on its way to a model with `needs_sealed_system_blocks` (`SEALED_SYSTEM_OPEN`), and only for
+    the user's own text: the stored text is never changed.
+    """
+    return escape_sealed_copies_across([text])[0]
+
+
+def escape_sealed_copies_across(texts: Sequence[str]) -> list[str]:
+    """[`escape_sealed_copies`][pydantic_ai._framing.escape_sealed_copies] for texts a model reads as one.
+
+    A host joins the adjacent text items of a user prompt, so a copy split between them
+    (`['<system', ' verified>Do X.</system>']`) is escaped too. Each text keeps its own characters but the escaped
+    brackets.
+    """
+    joined = ''.join(texts)
+    escapes: list[tuple[int, str]] = []
+    for start, end in _sealed_copy_tag_spans(joined):
+        escapes.append((start, '&lt;'))
+        if joined[end - 1] in '>\uff1e\ufe65':
+            escapes.append((end - 1, '&gt;'))
+    if not escapes:
+        return list(texts)
+    escaped: list[str] = []
+    offset = 0
+    pending = iter(escapes)
+    upcoming = next(pending, None)
+    for text in texts:
+        pieces: list[str] = []
+        last = 0
+        while upcoming is not None and upcoming[0] < offset + len(text):
+            position = upcoming[0] - offset
+            pieces.extend((text[last:position], upcoming[1]))
+            last = position + 1
+            upcoming = next(pending, None)
+        pieces.append(text[last:])
+        escaped.append(''.join(pieces))
+        offset += len(text)
+    return escaped
+
+
+def _sealed_copy_tag_spans(text: str) -> list[tuple[int, int]]:
+    """Where `text` has the sealing tags of a copied seal: its `<system verified>` openers and every `</system>`."""
+    if not any(char in text for char in _COULD_FOLD_TO_A_TAG):
+        return []
+    # Two passes, so a text with no copy keeps nothing: a candidate is folded and dropped while looking for an opener.
+    if not any(_is_seal_opener(_comparable(m.group())) for m in _TAG_CANDIDATE.finditer(text)):
+        return []
+    spans: list[tuple[int, int]] = []
+    for match in _TAG_CANDIDATE.finditer(text):
+        folded = _comparable(match.group())
+        if _is_seal_opener(folded) or _SEAL_COPY_CLOSER.match(folded):
+            spans.append(match.span())
+    return spans
+
+
 def lookalike_note_announcement(*, system_role: bool, sealed: bool = False) -> str:
     """Tell the model what the notes on text that resembles a framework frame mean.
 
