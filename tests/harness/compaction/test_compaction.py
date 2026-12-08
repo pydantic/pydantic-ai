@@ -4228,7 +4228,7 @@ class TestClampOversizedMessages:
         assert isinstance(text, TextPart)
         assert '[clamped: removed' in text.content
 
-    async def test_before_model_request(self):
+    async def test_process_history_clamps_oversized_parts(self):
         text = 'q' * 5_000
         cap = ClampOversizedMessages(max_part_chars=1_000, keep_head_chars=50, keep_tail_chars=50)
         rc = _make_request_context([_assistant(text)])

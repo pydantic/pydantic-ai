@@ -81,6 +81,7 @@ def _texts(messages: list[ModelMessage]) -> list[str]:
 def test_the_editor_is_a_history_hook_not_a_request_hook(
     build: Callable[[], AbstractCapability[object]], history: list[ModelMessage]
 ):
+    """A unit test of which hook the editor overrides: nothing reaches a provider, so there is nothing to record."""
     capability = build()
     assert type(capability).process_history is not AbstractCapability.process_history
     assert type(capability).before_model_request is AbstractCapability.before_model_request

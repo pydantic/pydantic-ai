@@ -1799,8 +1799,11 @@ class TestRealtimeModelSkipsTokenTriggers:
     def test_a_request_response_model_still_resolves(self):
         assert resolve_token_trigger(1_000, None, TestModel()) == 1_000
 
-    async def test_sliding_window_leaves_a_realtime_request_untouched(self, monkeypatch: pytest.MonkeyPatch):
-        """A fraction that trims a normal run does not fire when the request model is realtime."""
+    async def test_sliding_window_leaves_a_realtime_run_untouched(self, monkeypatch: pytest.MonkeyPatch):
+        """A fraction that trims a normal run does not fire when the run's model is realtime.
+
+        `process_history` sees only the run context, so the run model decides, not the request's.
+        """
         _fixed_window(monkeypatch, 1_000)
         capability: SlidingWindowCompaction[None] = SlidingWindowCompaction(max_fraction=0.1, keep_messages=2)
         request_context = ModelRequestContext(
