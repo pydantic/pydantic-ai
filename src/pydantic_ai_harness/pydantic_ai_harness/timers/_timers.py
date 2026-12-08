@@ -235,13 +235,11 @@ class _RunState:
 
     def on_settled(self, timer_id: str, callback: Callable[[], None]) -> Callable[[], None]:
         """Call `callback` once the timer finishes, fired for the last time or cancelled; returns an unsubscribe."""
-        self.settlers.setdefault(timer_id, []).append(callback)
+        callbacks = self.settlers.setdefault(timer_id, [])
+        callbacks.append(callback)
 
-        def unsubscribe() -> None:
-            if callback in (callbacks := self.settlers.get(timer_id, [])):
-                callbacks.remove(callback)
-
-        return unsubscribe
+        # Bound to this timer's callbacks, not the registry's state, which an unsubscribe can outlive. Each is called once.
+        return partial(callbacks.remove, callback)
 
     def settle(self, timer_id: str) -> None:
         for callback in self.settlers.pop(timer_id, ()):
