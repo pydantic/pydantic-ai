@@ -545,6 +545,7 @@ async def test_step_store_still_raises_errors_other_than_a_lock(tmp_path: Path) 
 
 
 async def test_session_step_store_serializes_only_new_messages_per_step(tmp_path: Path) -> None:
+    """Unit test, not VCR: local SQLite snapshot bookkeeping that sends no model request."""
     media = CountingMediaStore(database=tmp_path / 'media.db')
     store = SessionStepStore(database=tmp_path / 'sessions.db', media_store=media, media_threshold_bytes=1)
     agent = Agent(FunctionModel(lookup_twice), deps_type=type(None), capabilities=[StepPersistence(store=store)])
