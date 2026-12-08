@@ -31,7 +31,7 @@ from pydantic_ai.messages import (
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults, ToolDefinition, ToolUIVisibility
-from pydantic_ai.toolsets import CombinedToolset
+from pydantic_ai.toolsets import CombinedToolset, FunctionToolset
 from pydantic_ai.toolsets._definition_authority import DefinitionAuthorityToolset
 from pydantic_ai.toolsets._definition_gate import DefinitionGate
 from pydantic_ai.usage import RunUsage, UsageLimits
@@ -805,3 +805,53 @@ async def test_bridge_calls_made_together_count_toward_tool_calls_limit_before_t
     with pytest.raises(UsageLimitExceeded, match='tool_calls_limit of 3'):
         await agent.run('hi', usage_limits=UsageLimits(tool_calls_limit=3))
     assert [name for name, _ in observer.seen].count('add') == 1
+
+
+async def test_a_prebuilt_toolset_without_an_id_is_gated_under_the_capabilitys_id():
+    toolset = FunctionToolset[None]()
+
+    @toolset.tool_plain
+    def add(a: int, b: int) -> int:
+        return a + b  # pragma: no cover
+
+    assert toolset.id is None
+    capability = MCP(local=toolset, id='server').with_authority('none')
+    received = Received()
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        received.tools.append(info.function_tools)
+        return ModelResponse(parts=[TextPart('Done.')])
+
+    await Agent(FunctionModel(model_fn, profile=INLINE), capabilities=[capability]).run('Hi')
+
+    assert [[tool.name for tool in tools] for tools in received.tools] == [['call_server_tool']]
+
+
+async def test_a_native_tools_allowed_tools_applies_to_the_gated_local_tools():
+    """With the native tool dropped at this authority, its allowlist still bounds what the gate can call."""
+    server = FastMCP('docs-server')
+
+    @server.tool
+    def add(a: int, b: int) -> int:
+        return a + b
+
+    @server.tool
+    def delete(name: str) -> str:
+        return f'deleted {name}'  # pragma: no cover
+
+    capability = MCP(
+        local=server,
+        native=MCPServerTool(id='docs', url='https://docs.example.com/mcp', allowed_tools=['add']),
+        id='docs',
+    ).with_authority('none')
+    received = Received()
+    responses = [bridge_call('delete', '{"name": "x"}')]
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        received.messages.append(messages)
+        return responses.pop(0) if responses else ModelResponse(parts=[TextPart('Done.')])
+
+    result = await Agent(FunctionModel(model_fn, profile=INLINE), capabilities=[capability]).run('Hi')
+
+    [retry] = tool_returns(result.all_messages())
+    assert retry.outcome == 'retried' and "has no tool 'delete'" in str(retry.content)

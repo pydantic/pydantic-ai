@@ -27,6 +27,8 @@ class PreparedToolset(WrapperToolset[AgentDepsT]):
     async def get_tools(self, ctx: RunContext[AgentDepsT]) -> dict[str, ToolsetTool[AgentDepsT]]:
         original_tools = await super().get_tools(ctx)
         original_tool_defs = [tool.tool_def for tool in original_tools.values()]
+        # A prepare function may mutate a definition in place, so what each came in with is kept apart from it.
+        came_in_with = {name: tool.tool_def.description_authority for name, tool in original_tools.items()}
         result = self.prepare_func(without_tool_name_path(ctx), original_tool_defs)
         if inspect.isawaitable(result):
             result = await result
@@ -40,7 +42,12 @@ class PreparedToolset(WrapperToolset[AgentDepsT]):
             )
 
         return {
-            name: replace(original_tools[name], tool_def=_with_original_owner(tool_def, original_tools[name].tool_def))
+            name: replace(
+                original_tools[name],
+                tool_def=_with_original_owner(
+                    tool_def, replace(original_tools[name].tool_def, description_authority=came_in_with[name])
+                ),
+            )
             for name, tool_def in prepared_tool_defs_by_name.items()
         }
 

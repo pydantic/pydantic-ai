@@ -378,8 +378,13 @@ class MCP(NativeOrLocalTool[AgentDepsT]):
                     'of. Pass `local=` (or `url=` with `local` left unset) so the tools are called through the gate tool.'
                 )
             return None
-        if self.allowed_tools is not None:
-            allowed = set(self.allowed_tools)
+        allowed_tools = self.allowed_tools
+        if allowed_tools is None and authority != 'operator' and isinstance(self.native, MCPServerTool):
+            # The native tool isn't offered at this authority, so the gate is the only way to its server: its allowlist
+            # bounds the tools the gate can call. A capability that sets `allowed_tools` too has to match it.
+            allowed_tools = self.native.allowed_tools
+        if allowed_tools is not None:
+            allowed = set(allowed_tools)
             toolset = toolset.filtered(lambda _ctx, tool_def: tool_def.name in allowed)
         # Prefixed last, so `allowed_tools` matches the server's own names. `__init__` only accepts
         # `True` beside an explicit `id`, never one derived from the URL.

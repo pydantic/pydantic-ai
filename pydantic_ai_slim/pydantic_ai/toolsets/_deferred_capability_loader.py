@@ -199,12 +199,14 @@ async def resolve_capability_block_instructions(
         # while resolving them is held to the capability's authority.
         parts.extend(await collect_toolset_instructions(ts.wrapped, ctx._attributed_to(capability)))  # pyright: ignore[reportPrivateUsage]
 
-    # What a gate tool of the capability's calls, below `'operator'`: its catalog, with the rest of the block.
-    from ._definition_gate import gate_catalogs
+    # What a gate tool of the capability's calls, below `'operator'`: its catalog, with the rest of a block that is
+    # itself below `'operator'`. An operator block never carries it: the catalog is stated at its own authority.
+    if capability._effective_authority != 'operator':  # pyright: ignore[reportPrivateUsage]
+        from ._definition_gate import gate_catalogs
 
-    for group, catalog, _ in await gate_catalogs(toolset, ctx):
-        if group.owner is capability:
-            parts.append(catalog)
+        for group, catalog, _ in await gate_catalogs(toolset, ctx):
+            if group.owner is capability:
+                parts.append(catalog)
 
     source = CapabilityInstructionSource(block_id)
     return [replace(part, id=InstructionId(source, name=part.name)) for part in parts]

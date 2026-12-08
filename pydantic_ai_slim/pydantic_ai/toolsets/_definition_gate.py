@@ -32,8 +32,14 @@ from ..exceptions import (
     ToolRetryError,
     UserError,
 )
-from ..messages import Authority, InstructionPart, ToolCallPart, ToolReturnPart, _lower_authority  # pyright: ignore[reportPrivateUsage]
-from ..tool_manager import ToolManager
+from ..messages import (  # pyright: ignore[reportPrivateUsage]
+    Authority,
+    InstructionPart,
+    ToolCallPart,
+    ToolReturnPart,
+    _lower_authority,
+)
+from ..tool_manager import ToolManager, _drop_superseded_tools  # pyright: ignore[reportPrivateUsage]
 from ..tools import ToolDefinition, ToolDenied, ToolUIVisibility
 from ..usage import RunUsage
 from ._definition_authority import GateWording
@@ -144,10 +150,15 @@ class DefinitionGate(WrapperToolset[AgentDepsT]):
                     'has neither. Pass an `id` to the toolset or the capability.'
                 )
             below.setdefault(namespace, {})[name] = replace(tool, tool_def=replace(tool.tool_def, unless_native=None))
-        groups = {
-            gate_tool_name(namespace): GateGroup(namespace, ctx.capabilities.get(namespace), gated)
-            for namespace, gated in below.items()
-        }
+        groups: dict[str, GateGroup[AgentDepsT]] = {}
+        for namespace, gated in below.items():
+            tool_name = gate_tool_name(namespace)
+            if tool_name in groups:
+                raise UserError(
+                    f'The namespaces {groups[tool_name].namespace!r} and {namespace!r} would both be offered through '
+                    f'a gate tool named {tool_name!r}. Give one of the capabilities or toolsets a different `id`.'
+                )
+            groups[tool_name] = GateGroup(namespace, ctx.capabilities.get(namespace), gated)
         if clash := next((name for name in groups if name in tools), None):
             raise UserError(
                 f'A tool is already named {clash!r}, which a gate tool for below-operator tools would take.'
@@ -156,12 +167,14 @@ class DefinitionGate(WrapperToolset[AgentDepsT]):
 
     async def get_tools(self, ctx: RunContext[AgentDepsT]) -> dict[str, ToolsetTool[AgentDepsT]]:
         tools = await self.wrapped.get_tools(ctx)
-        self._groups, self._groups_step = self._group(ctx, tools), ctx.run_step
+        # A tool that steps aside for another is neither offered nor callable, as `ToolManager` would leave it out.
+        kept = _drop_superseded_tools(tools)
+        self._groups, self._groups_step = self._group(ctx, kept), ctx.run_step
         if all(tool.tool_def.description_authority == 'operator' for tool in tools.values()):
             return tools
         # Below-operator definitions are never offered as they are, loaded or not: a hidden one is left out too, so its
         # text isn't sent as a deferred tool definition either.
-        offered = {name: tool for name, tool in tools.items() if tool.tool_def.description_authority == 'operator'}
+        offered = {name: tool for name, tool in kept.items() if tool.tool_def.description_authority == 'operator'}
         for tool_name, group in self._groups.items():
             gated = group.tools
             first = next(iter(gated.values()))
@@ -224,7 +237,8 @@ class DefinitionGate(WrapperToolset[AgentDepsT]):
         if tool.toolset is not self:
             # An operator tool, passed through as the wrapped toolset offered it.
             return await super().call_tool(name, tool_args, ctx, tool)
-        group = self._group(ctx, await self.wrapped.get_tools(ctx))[name]
+        # The group the model was offered this step: a tool that became available since isn't in it.
+        group = self._groups[name]
         tool_name: str = tool_args['tool_name']
         if tool_name not in group.tools:
             holder = (

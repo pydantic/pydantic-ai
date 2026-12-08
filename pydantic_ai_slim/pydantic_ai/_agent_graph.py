@@ -2276,8 +2276,10 @@ async def _get_lowered_instructions(
     """
     parts: dict[str, list[_messages.InstructionPart]] = {}
     authorities: dict[str, _messages.Authority] = {}
+    resolved: list[AbstractCapability[DepsT]] = []
     for source in ctx.deps.root_capability._lowered_instruction_sources():  # pyright: ignore[reportPrivateUsage]
         capability = source.capability
+        resolved.append(capability)
         block_id = lowered_block_id(capability)
         parts.setdefault(block_id, []).extend(
             await resolve_capability_block_instructions(
@@ -2286,7 +2288,7 @@ async def _get_lowered_instructions(
         )
         authority = capability._effective_authority  # pyright: ignore[reportPrivateUsage]
         authorities[block_id] = _messages._lower_authority(authorities.get(block_id, authority), authority)  # pyright: ignore[reportPrivateUsage]
-    await _add_gate_catalogs(ctx, run_context, parts, authorities)
+    await _add_gate_catalogs(ctx, run_context, parts, authorities, resolved)
     return parts, authorities
 
 
@@ -2295,26 +2297,34 @@ async def _add_gate_catalogs(
     run_context: RunContext[DepsT],
     parts: dict[str, list[_messages.InstructionPart]],
     authorities: dict[str, _messages.Authority],
+    resolved: Sequence[AbstractCapability[DepsT]],
 ) -> None:
     """State the catalog of each tool gate, below `'operator'`, as a block at its definitions' authority.
 
     A gate whose capability states its instructions as a block already has its catalog in it (see
-    `resolve_capability_block_instructions`), so only the block's authority is lowered to the definitions'. Any other
-    gate's catalog is a block of its own: its capability's, when the capability isn't lowered, or one named for the
-    toolset. A deferred capability's is delivered when it loads.
+    `resolve_capability_block_instructions`; `resolved` are those capabilities), so only the block's authority is
+    lowered to the definitions'. Any other gate's catalog goes in a block of its own: its capability's, when the
+    capability isn't lowered and isn't deferred (capabilities sharing a block each add theirs), or one named for the
+    gate's toolset or operator-authority deferred capability. A lowered deferred capability's is delivered when it
+    loads.
     """
     for group, catalog, authority in await gate_catalogs(ctx.deps.tool_manager.toolset, run_context):
         owner = group.owner
-        if owner is not None and owner.defer_loading is True:
+        if (
+            owner is not None and owner.defer_loading is True and owner._effective_authority != 'operator'  # pyright: ignore[reportPrivateUsage]
+        ):
+            # Its own block is delivered when it loads, below `'operator'`, and carries its catalog.
             continue
-        block_id = lowered_block_id(owner) if owner is not None else f':toolset.{group.namespace}'
-        if block_id not in parts:
-            parts[block_id] = [
+        # A deferred capability's own block key is its loaded block's, so its catalog is named for the gate instead.
+        keyed_by_owner = owner is not None and owner.defer_loading is not True
+        block_id = lowered_block_id(owner) if keyed_by_owner else f':toolset.{group.namespace}'
+        if not any(owner is capability for capability in resolved):
+            parts.setdefault(block_id, []).append(
                 replace(
                     catalog,
                     id=_messages.InstructionId(_messages.CapabilityInstructionSource(block_id), name=catalog.name),
                 )
-            ]
+            )
         authorities[block_id] = _messages._lower_authority(authorities.get(block_id, authority), authority)  # pyright: ignore[reportPrivateUsage]
 
 
@@ -7078,6 +7088,14 @@ class OutputToolsFirstToolset(CombinedToolset[DepsT]):
     async def get_tools(self, ctx: RunContext[DepsT]) -> dict[str, ToolsetTool[DepsT]]:
         output_toolset, toolset = self.toolsets
         output_tools = await output_toolset.get_tools(ctx)
+        for name, tool in output_tools.items():
+            if tool.tool_def.description_authority != 'operator':
+                # Output validation needs the tool native, so it can't go through the definition gate.
+                raise exceptions.UserError(
+                    f'The output tool {name!r} has a definition written at {tool.tool_def.description_authority!r} '
+                    "authority, below 'operator'. Output tools are always sent to the model as they are, so their "
+                    "definitions have to be the operator's."
+                )
         # Only a `RunContext` built outside an agent run has no submitter.
         if (submitter := ctx._live_output_submitter) is not None:  # pyright: ignore[reportPrivateUsage]  # pragma: no branch
             submitter.record_prepared_tool_defs([tool.tool_def for tool in output_tools.values()])
