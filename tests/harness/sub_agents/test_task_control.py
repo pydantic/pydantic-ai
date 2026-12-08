@@ -2445,6 +2445,33 @@ class TestInFlight:
             ('detach', 'cancelled'),
         ]
 
+    async def test_a_run_pausing_for_approval_waits_for_its_background_task(self) -> None:
+        gate = Gate()
+        slow = Agent(scripted(call('pause'), text('slow result')), tools=[gate.pause])
+        recorder = InFlightRecorder()
+        settings, _ = traced(False, OpensOnWait(gate))
+
+        async def needs_approval() -> str:
+            """Needs approval."""
+            raise ApprovalRequired
+
+        parent = Agent(
+            scripted(
+                call('delegate_task', agent_name='researcher', task='Slow.', background=True), call('needs_approval')
+            ),
+            output_type=[str, DeferredToolRequests],
+            tools=[needs_approval],
+            capabilities=[controlled(researcher(slow)), recorder],
+        )
+        parent.instrument = settings
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            result = await parent.run('Go.')
+        assert isinstance(result.output, DeferredToolRequests)
+        # Not cancelled at the pause, as before: the run waited for it, and its report is in the history.
+        [work] = recorder.works
+        assert work.state == 'succeeded'
+        assert 'slow result' in task_texts(result.all_messages())[-1]
+
     async def test_an_application_owner_task_outlives_the_run_and_settles(self) -> None:
         gate = Gate()
         slow = Agent(scripted(call('pause'), text('slow result')), tools=[gate.pause])
