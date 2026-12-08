@@ -63,6 +63,7 @@ class SessionWorkspace(Generic[DepsT, OutputT]):
                 description='Start a new session in DIRECTORY, an absolute path; bare, show where this one works',
                 handler=self.command,
                 raw=True,
+                during_turn=True,
             )
         )
 

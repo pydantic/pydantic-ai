@@ -382,6 +382,7 @@ class SandboxPlugin(Plugin[SandboxSettings]):
                 ),
                 handler=self.command,
                 complete=self.complete,
+                during_turn=True,
             ),
             self._computer_use_cmd,
         )

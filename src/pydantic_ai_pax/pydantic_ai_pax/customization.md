@@ -661,7 +661,7 @@ cancels it, and Enter queues a follow-up. Leave it off for anything that reads
 keys or opens a menu; those need the suspended editor.
 
 Pass ahead=True for a command that queued prompts should run after, as /compact
-and /auto-compact do: it queues before the prompts entered since the last
+and /auto-compact VALUE do: it queues before the prompts entered since the last
 command or ! line, never before a command.
 
 For named validated fields, reuse FieldSource, FieldMenu and run_flow in

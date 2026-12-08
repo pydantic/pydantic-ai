@@ -272,7 +272,7 @@ def _fast_command(
         on = 'ultrafast' if model_defaults(model=settings_as).get('codex_speed') == 'ultrafast' else 'fast'
         speed = on if form.codex_speed in (None, 'standard') else 'standard'
     store.save_model_settings(model, with_codex_speed(saved, speed))
-    return f'Codex speed {speed} for {model}. Applies on the next prompt.' + (
+    return f'Codex speed {speed} for {model}. Applies on the next request.' + (
         ' Uses more ChatGPT credits; availability depends on your model and account.' if speed != 'standard' else ''
     )
 
@@ -295,6 +295,7 @@ def _attach_trust(
             description="Show whether you trust this session's folder, or change it: /trust [yes|no]",
             handler=lambda args: _trust_command(session, process, args),
             complete=lambda args: ('yes', 'no') if len(args) <= 1 else (),
+            during_turn=True,
         )
     )
 
@@ -420,6 +421,8 @@ def create_shell(
             description='View or set reasoning effort: /effort [VALUE|reset]',
             handler=lambda args: effort_command(context, args, model=session.model or _model_label(agent)),
             complete=lambda args: effort_completions(context, args, model=session.model or _model_label(agent)),
+            during_turn=True,
+            args_during_turn=True,
             menu=effort_menu,
         )
     )
@@ -432,6 +435,8 @@ def create_shell(
             available=lambda: (
                 provider_of(context.settings_model(session.model or _model_label(agent))) == 'openai-codex'
             ),
+            during_turn=True,
+            args_during_turn=True,
         )
     )
     commands.register(
@@ -485,6 +490,8 @@ def create_shell(
             description='Review what .pax/settings.json sets: /project [approve NAME...|all | revoke NAME...|all]',
             handler=context.project_command,
             complete=context.project_completions,
+            during_turn=True,
+            during_turn_subcommands=('list',),
         )
     )
     commands.register(
@@ -560,7 +567,13 @@ def create_shell(
         )
     )
     commands.register(
-        Command(name='help', description='Show commands', handler=lambda args: f'{commands.help(args)}\n{SHELL_HELP}')
+        Command(
+            name='help',
+            description='Show commands',
+            handler=lambda args: f'{commands.help(args)}\n{SHELL_HELP}',
+            during_turn=True,
+            args_during_turn=True,
+        )
     )
 
     def reset_screen() -> None:
@@ -624,6 +637,8 @@ def create_shell(
             description='show|get|set|reset settings',
             handler=lambda args: config_command(store, args),
             complete=config_completions,
+            during_turn=True,
+            args_during_turn=True,
         )
     )
     screen = Screen()
@@ -698,6 +713,7 @@ def create_shell(
             handler=lambda args: spinner_command(context, spinners, args),
             complete=lambda args: spinner_completions(spinners, args),
             during_turn=True,
+            args_during_turn=True,
             menu=lambda: settings_menu(context, keys=('display.spinner',), title='Working animation'),
         )
     )
@@ -780,7 +796,9 @@ def create_shell(
             during_turn=True,
         )
     )
-    commands.register(Command(name='forks', description='Show background forks', handler=shell.forks.status_command))
+    commands.register(
+        Command(name='forks', description='Show background forks', handler=shell.forks.status_command, during_turn=True)
+    )
     commands.register(
         Command(
             name='monty',

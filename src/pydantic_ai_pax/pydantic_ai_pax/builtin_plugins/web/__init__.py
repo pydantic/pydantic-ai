@@ -133,6 +133,7 @@ class WebPlugin(Plugin[WebSettings]):
                 {'start': self._start_command, 'stop': self._stop_command, 'status': self._status_command},
                 default='start',
                 usage=USAGE,
+                during_turn=True,
                 args_during_turn=True,
             ),
         )
