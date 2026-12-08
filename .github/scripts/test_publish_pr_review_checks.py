@@ -19,8 +19,9 @@ sys.path.insert(0, str(Path(__file__).parent))
 
 from pr_gates import Commit, GateError, Label
 from publish_pr_review_checks import (
-    EVIDENCE_LIMIT,
     ACCEPTED_LABEL,
+    COVERAGE_LIMIT,
+    EVIDENCE_LIMIT,
     FINDING_KEY,
     MARKER,
     RUN_LABEL,
@@ -709,3 +710,11 @@ def test_coverage_cannot_inject_a_link() -> None:
     result = _labeler().model_copy(update={'coverage': 'see [x](https://example.com) and ![i](https://e.com/i.png)'})
     body = PostedReview.model_validate_json(review_payload([result], HEAD, 1, inline=True, lines={})).body
     assert '](' not in body.replace('\\]\\(', '')
+
+
+def test_an_over_long_coverage_line_is_truncated() -> None:
+    """Coverage is model text the PR can steer; it must not push the review past GitHub's body limit."""
+    result = _labeler().model_copy(update={'coverage': 'x' * 100_000})
+    body = PostedReview.model_validate_json(review_payload([result], HEAD, 1, inline=True, lines={})).body
+    assert 'x' * COVERAGE_LIMIT in body
+    assert 'x' * (COVERAGE_LIMIT + 1) not in body

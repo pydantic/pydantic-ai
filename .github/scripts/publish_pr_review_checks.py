@@ -32,6 +32,8 @@ CommitStatus = Literal['pending', 'success', 'failure']
 # The check that labels the pull request with the areas it touches. Its result never decides the status.
 LABELER = 'area-labeler'
 EVIDENCE_LIMIT = 300
+# A check's coverage line in the review body; model text the PR can steer, so it cannot be allowed to fill the body.
+COVERAGE_LIMIT = 1000
 # Why an area label was added: the path floor names a path, a claim carries the labeler's own text.
 AreaEvidence = tuple[Literal['floor', 'claim'], str]
 
@@ -273,7 +275,8 @@ def review_payload(
             else:
                 sections += f'\n\n### `{finding.path}:{finding.line}` (`{finding.side}`)\n\n{text}'
     body = '## PR Review Checks\n\n' + '\n'.join(
-        f'- `{result.check}` ({result.outcome.lower()}): {_one_line(result.coverage, limit=None)}' for result in results
+        f'- `{result.check}` ({result.outcome.lower()}): {_one_line(result.coverage, limit=COVERAGE_LIMIT)}'
+        for result in results
     )
     if areas:
         body += '\n\nAdded area labels, so that each area is reviewed by its owner:\n\n' + '\n'.join(
