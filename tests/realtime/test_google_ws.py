@@ -435,7 +435,7 @@ async def test_text_that_looks_like_a_frame_goes_out_behind_the_announcement_and
     ]
     assert texts == [
         f'<system>{lookalike_note_announcement(system_role=False)}</system>',
-        f'<system>{lookalike_frame_note("user", preceding=True, tags=["system"], system_role=False)}</system>',
+        f'<system>{lookalike_frame_note("user", preceding=False, tags=["system"], system_role=False)}</system>',
         lookalike,
     ]
     request = session.all_messages()[0]

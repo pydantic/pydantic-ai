@@ -622,6 +622,7 @@ def _pending_message_text(pending: PendingMessage) -> _LiveText:
         'be delivered over the live input channel.'
     )
     texts: list[str] = []
+    user_texts: list[str] = []
     system_prompts: list[str] = []
     lookalikes: _LiveLookalikes = []
     from_user = False
@@ -638,8 +639,11 @@ def _pending_message_text(pending: PendingMessage) -> _LiveText:
         # User-channel text, including content a capability added such as a task report: never system voice.
         from_user = True
         framed = framed or not user_written
-        if user_written and (tags := lookalike_tags(text)):
-            lookalikes.append(('user', tags, LookalikeNaming()))
+        if user_written:
+            user_texts.append(text)
+    # Scanned as they're joined below, so a tag split across two of the user's parts is found too.
+    if user_texts and (tags := lookalike_tags('\n\n'.join(user_texts))):
+        lookalikes.append(('user', tags, LookalikeNaming()))
     if not texts:
         raise error
     text = '\n\n'.join(texts) if from_user else SystemPromptText('\n\n'.join(system_prompts))
@@ -2058,8 +2062,16 @@ class RealtimeSession:
             frame = SystemPromptContext(content, system_prompt=content.system_prompt)
         else:
             frame = TextContext(content)
+        was_announced = self._announced
         ahead = self._notes_ahead(lookalikes, needs_announcement=bool(lookalikes) or framed)
-        await self._send_frame(*ahead, frame, request=request, request_at=len(ahead))
+        try:
+            await self._send_frame(*ahead, frame, request=request, request_at=len(ahead))
+        except BaseException:
+            # A send that was cancelled, refused or failed took nothing to the model, so the next one carries the
+            # announcement.
+            if not was_announced:
+                self._announced = False
+            raise
         return request
 
     def _notes_ahead(self, lookalikes: _LiveLookalikes, *, needs_announcement: bool) -> list[RealtimeInput]:
@@ -2071,7 +2083,8 @@ class RealtimeSession:
         for source, tags, naming in lookalikes:
             note = lookalike_frame_note(
                 source,
-                preceding=True,
+                # The note goes out ahead of the text it describes.
+                preceding=False,
                 tags=tags,
                 system_role=system_role,
                 tool_name=naming.get('tool_name'),

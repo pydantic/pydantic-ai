@@ -22,6 +22,7 @@ from pydantic import TypeAdapter
 from typing_extensions import TypedDict
 
 from pydantic_ai import Agent, AgentRunResult, RunContext
+from pydantic_ai._framing import lookalike_note_announcement
 from pydantic_ai.capabilities import ReinjectSystemPrompt
 from pydantic_ai.exceptions import ModelRetry
 from pydantic_ai.messages import (
@@ -43,7 +44,7 @@ from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.realtime import RealtimeModel, RealtimeModelProfile, RealtimeModelSettings
-from pydantic_ai.realtime.codec import RealtimeCodecEvent, RealtimeConnection, RealtimeInput, ResponseDone
+from pydantic_ai.realtime.codec import RealtimeCodecEvent, RealtimeConnection, RealtimeInput, ResponseDone, TextContext
 from pydantic_ai.usage import RequestUsage, RunUsage, UsageLimits
 from pydantic_ai_harness.step_persistence import FileStepStore, StepPersistence
 from pydantic_ai_harness.sub_agents import (
@@ -605,6 +606,8 @@ async def test_report_reaches_a_realtime_session_and_keeps_its_part() -> None:
     report = record.report()
     # The frame's text crosses the live input channel, after the one-time announcement of the framing; the typed
     # part, which a reader finds, stays in history.
+    assert len(connection.sent) == 2
+    assert connection.sent[0] == TextContext(f'<system>{lookalike_note_announcement(system_role=False)}</system>')
     assert connection.sent[1:] == snapshot(
         [
             """\

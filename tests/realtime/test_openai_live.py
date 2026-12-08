@@ -2692,7 +2692,7 @@ async def test_a_lookalike_note_goes_to_live_on_a_developer_item_ahead_of_the_ty
     ]
     assert developer == [
         lookalike_note_announcement(system_role=True),
-        lookalike_frame_note('user', preceding=True, tags=['system'], system_role=True),
+        lookalike_frame_note('user', preceding=False, tags=['system'], system_role=True),
     ]
     types = [frame['type'] for frame in frames]
     assert types.index('response.create') > max(

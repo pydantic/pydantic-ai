@@ -1734,7 +1734,7 @@ async def test_a_lookalike_note_and_the_announcement_go_ahead_of_the_turn_on_the
 
     assert items == [
         voice(lookalike_note_announcement(system_role=system_role)),
-        voice(lookalike_frame_note('user', preceding=True, tags=['system'], system_role=system_role)),
+        voice(lookalike_frame_note('user', preceding=False, tags=['system'], system_role=system_role)),
         ('user', lookalike),
     ]
     types = [frame['type'] for frame in frames]

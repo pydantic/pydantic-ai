@@ -342,7 +342,7 @@ async def test_text_that_looks_like_a_frame_goes_out_behind_the_announcement_and
     ]
     assert items == [
         ('system', lookalike_note_announcement(system_role=True)),
-        ('system', lookalike_frame_note('user', preceding=True, tags=['system'], system_role=True)),
+        ('system', lookalike_frame_note('user', preceding=False, tags=['system'], system_role=True)),
         ('user', lookalike),
     ]
     # History holds the text as the user sent it.
