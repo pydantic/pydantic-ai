@@ -654,10 +654,11 @@ async def test_reads_and_other_writes_run(tmp_path: Path, config_home: Path) -> 
         ('read_file', {'path': '.pax/settings.json'}),
         ('run_command', {'command': 'cat .pax/settings.json'}),
         ('run_command', {'command': 'pax config show'}),
+        ('run_command', {'command': 'cp notes.md ~'}),
         write('notes.md'),
     )
     assert person.asked == []
-    assert RAN == ['cat .pax/settings.json', 'pax config show']
+    assert RAN == ['cat .pax/settings.json', 'pax config show', 'cp notes.md ~']
     assert (tmp_path / 'notes.md').read_text() == '{}'
 
 

@@ -5,7 +5,6 @@ from __future__ import annotations
 import glob
 import importlib.util
 import re
-import time
 from collections import UserList
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
@@ -1698,6 +1697,17 @@ class TestProtectedCommandWords:
         held = await _held(*map(_command, commands), workspace=_WindowsRepo(), paths=[*PROTECTED, '.git/config'])
         assert held == commands[:2]
 
+    async def test_a_windows_device_path_or_data_stream_names_the_file(self) -> None:
+        """A device path such as `//./C:/` names the same file as `C:/`, and `config::$DATA` is `config` on NTFS."""
+        commands = [
+            r'Set-Content \\.\C:\Users\me\pax\config.db x',
+            r'Set-Content \\?\C:\Users\me\pax\config.db x',
+            r'Set-Content .git\config::$DATA x',
+            r'Set-Content .git\notes:x y',
+        ]
+        held = await _held(*map(_command, commands), workspace=_WindowsRepo(), paths=['C:/Users/me/pax', '.git/config'])
+        assert held == commands[:3]
+
     async def test_a_word_with_many_wildcards_counts_as_protected_quickly(self) -> None:
         commands = ['cat a' + '*' * 65 + 'a > out', 'cat a' + '*' * 64 + 'a > out']
         assert await _held(*map(_command, commands)) == commands[:1]
@@ -1746,11 +1756,33 @@ class TestProtectedCommandWords:
         commands = ['echo x > //home/alice/config.db', 'echo x > //home/alice/other.db']
         assert await _held(*map(_command, commands), paths=['/home/alice/config.db']) == commands[:1]
 
-    async def test_an_unclosed_qualifier_is_read_quickly(self) -> None:
-        command = 'echo x > out (' + 'D' * 60000
-        start = time.perf_counter()
-        await _held(_command(command))
-        assert time.perf_counter() - start < 2
+    async def test_an_unclosed_qualifier_past_the_length_limit_counts_as_protected(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr('pydantic_ai_harness.permissions._protected._LENGTH_LIMIT', 32)
+        commands = ['echo x > out (' + 'D' * 40, 'echo x > out (' + 'D' * 4]
+        assert await _held(*map(_command, commands)) == commands[:1]
+
+    async def test_file_compile_mode_names_what_it_writes(self) -> None:
+        """`file -C` writes a compiled `.mgc` next to the magic file it names, so `file` alone isn't only a read."""
+        commands = ['file -C -m .pax/policy', 'file README.md']
+        assert await _held(*map(_command, commands)) == commands[:1]
+
+    async def test_a_quoted_literal_in_a_one_liner_is_a_path_whole(self) -> None:
+        """Parentheses and commas inside a one-liner's string are part of the path, not code around it."""
+        commands = [
+            "python -c \"open('/srv/team (prod)/pax/config.db', 'w')\"",
+            "python -c \"open('/srv/team (dev)/pax/config.db', 'w')\"",
+        ]
+        assert await _held(*map(_command, commands), paths=['/srv/team (prod)/pax']) == commands[:1]
+
+    async def test_the_home_folder_holding_a_protected_file_is_not_protected(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Naming the home folder would ask about nearly every command, so only its protected file itself asks."""
+        monkeypatch.setenv('HOME', str(tmp_path))
+        commands = ['cp x ~/.gitconfig', 'cp x ~', f'cp x {tmp_path}/']
+        assert await _held(*map(_command, commands), paths=[glob.escape(f'{tmp_path}/.gitconfig')]) == commands[:1]
 
     async def test_a_relative_posix_path_with_a_colon_matches_in_any_folder(self) -> None:
         commands = ['echo x > /repo/v:1/settings.json', 'echo x > /repo/v:2/settings.json']

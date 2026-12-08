@@ -38,6 +38,12 @@ _SHORT_OPTION_LIMIT = 16
 _CODE_PARTS = re.compile(r'[\'"(),;]+')
 """Where a word that may be code, such as an interpreter's one-liner, splits further into words that may be paths."""
 
+_QUOTED = re.compile(r"'([^']*)'|\"([^\"]*)\"")
+"""A quoted literal in such code, which may be a path with parentheses or commas in it."""
+
+_DEVICE_PREFIX = re.compile(r'^//[.?]/')
+"""A Windows device path's `//./` or `//?/` prefix, once its backslashes are `/`s."""
+
 _DOT_OPTIONS = ('dotglob', 'globignore', 'globdots')
 """Shell options and variables that let a pattern match a name's leading `.`, without case or `_`, as zsh ignores."""
 
@@ -55,7 +61,6 @@ _READING_PROGRAMS = frozenset(
         'cat',
         'cmp',
         'diff',
-        'file',
         'grep',
         'head',
         'ls',
@@ -142,11 +147,21 @@ def matches(location: str, globs: Sequence[str], *, posix: bool, pattern: bool =
     # Only a relative glob also matches the end of a path.
     forms = [_forms(glob, glob, f'{glob.rstrip("/")}/*', posix=posix) for glob in folded]
     if pattern:
-        # A command naming the folder that holds a protected path, as `cp x .git/` does, may put a file there.
-        forms += [
-            _forms(parent, parent, posix=posix) for glob in folded if (parent := glob.rpartition('/')[0].rstrip('/'))
-        ]
+        forms += _parent_forms(folded, posix=posix)
     return any(_matches_glob(location, wildcards, form) for group in forms for form in group)
+
+
+def _parent_forms(folded: list[str], *, posix: bool) -> list[tuple[str, ...]]:
+    """The folders holding `folded`, as a command naming one, as `cp x .git/` does, may put a file there.
+
+    Not the home folder, which so many commands name that asking about each would make `auto` unusable.
+    """
+    home = _home(posix=posix)
+    return [
+        _forms(parent, parent, posix=posix)
+        for glob in folded
+        if (parent := glob.rpartition('/')[0].rstrip('/')) and not fnmatchcase(home, parent)
+    ]
 
 
 def _too_long(location: str, *, pattern: bool) -> bool:
@@ -163,10 +178,25 @@ def _absolute(glob: str, *, posix: bool) -> bool:
     return glob.startswith('/') or (not posix and glob[1:2] == ':')
 
 
+def _home(*, posix: bool) -> str:
+    """The user's home folder, as `~` expands, compared as `matches` compares locations."""
+    home = os.path.expanduser('~')
+    return (home if posix else _windows_path(home)).lower()
+
+
 def _windows_path(location: str) -> str:
-    """`location` with `/` for separators, and each name without the trailing dots and spaces Windows drops."""
-    names = location.replace('\\', '/').split('/')
-    return '/'.join(name if name in ('.', '..') else name.rstrip('. ') for name in names)
+    """`location` with `/` separators, no device prefix, and names without an NTFS stream or trailing dots or spaces."""
+    names = _DEVICE_PREFIX.sub('', location.replace('\\', '/')).split('/')
+    return '/'.join(
+        name if name in ('.', '..') else _without_stream(name, drive=i == 0).rstrip('. ')
+        for i, name in enumerate(names)
+    )
+
+
+def _without_stream(name: str, *, drive: bool) -> str:
+    """`name` up to an NTFS stream's `:`, after a leading drive's `C:`."""
+    start = 2 if drive and name[1:2] == ':' else 0
+    return name[:start] + name[start:].partition(':')[0]
 
 
 def _matches_glob(location: str, wildcards: list[_Char], glob: str) -> bool:
@@ -577,7 +607,7 @@ def _word_parts(token: str, *, posix: bool) -> list[str] | None:
         return [token]
     parts = [token, *_WORD_PARTS.split(token)] if _WORD_PARTS.search(token) else [token]
     if _CODE_PARTS.search(token):
-        parts += [piece for part in _CODE_PARTS.split(token) for piece in (part, *part.split())]
+        parts += _code_parts(token)
     if options := _SHORT_OPTIONS.match(token):
         if options.end() - 1 > _SHORT_OPTION_LIMIT:
             return None
@@ -586,6 +616,12 @@ def _word_parts(token: str, *, posix: bool) -> list[str] | None:
         if not posix and token[options.end() : options.end() + 1] == ':':
             parts.append(token[options.end() + 1 :])
     return parts
+
+
+def _code_parts(token: str) -> list[str]:
+    """The pieces of `token` read as code, split at punctuation and whitespace, and its quoted literals whole."""
+    pieces = [piece for part in _CODE_PARTS.split(token) for piece in (part, *part.split())]
+    return pieces + [single or double for single, double in _QUOTED.findall(token)]
 
 
 def _tokens(command: str, *, posix: bool, grouping: bool = False) -> list[str]:
