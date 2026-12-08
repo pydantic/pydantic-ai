@@ -75,6 +75,7 @@ with try_import() as imports_successful:
         OpenRouterModel,
         OpenRouterModelSettings,
         _map_openrouter_provider_details,  # pyright: ignore[reportPrivateUsage]
+        _map_openrouter_usage,  # pyright: ignore[reportPrivateUsage]
         _openrouter_settings_to_openai_settings,  # pyright: ignore[reportPrivateUsage]
         _OpenRouterChatCompletion,  # pyright: ignore[reportPrivateUsage]
         _OpenRouterChatCompletionChunk,  # pyright: ignore[reportPrivateUsage]
@@ -176,6 +177,8 @@ async def test_openrouter_stream_with_native_options(allow_model_requests: None,
         # final usage chunk (which has native_finish_reason: null, see cassette for details)
         assert stream.provider_details['finish_reason'] == 'completed'
         assert stream.finish_reason == snapshot('stop')
+        # OpenRouter's reported `cost` takes precedence over the `genai-prices` estimate.
+        assert stream.usage.cost == snapshot(Decimal('0.00333825'))
 
 
 async def test_openrouter_stream_with_reasoning(allow_model_requests: None, openrouter_api_key: str) -> None:
@@ -433,7 +436,7 @@ async def test_openrouter_video_url_force_download() -> None:
     provider = OpenRouterProvider(api_key='test-key')
     model = OpenRouterModel('google/gemini-3-flash-preview', provider=provider)
 
-    with patch('pydantic_ai.models.openrouter.download_item', new_callable=AsyncMock) as mock_download:
+    with patch('pydantic_ai.models.openrouter._download_item', new_callable=AsyncMock) as mock_download:
         mock_download.return_value = {
             'data': 'data:video/mp4;base64,AAAA',
             'data_type': 'mp4',
@@ -468,11 +471,11 @@ async def test_openrouter_video_url_force_download() -> None:
 
 
 async def test_openrouter_video_url_no_force_download() -> None:
-    """Test that `force_download=False` does not call `download_item` for `VideoUrl`."""
+    """Test that `force_download=False` does not call `_download_item` for `VideoUrl`."""
     provider = OpenRouterProvider(api_key='test-key')
     model = OpenRouterModel('google/gemini-3-flash-preview', provider=provider)
 
-    with patch('pydantic_ai.models.openrouter.download_item', new_callable=AsyncMock) as mock_download:
+    with patch('pydantic_ai.models.openrouter._download_item', new_callable=AsyncMock) as mock_download:
         messages = [
             ModelRequest(
                 parts=[
@@ -1227,6 +1230,14 @@ async def test_openrouter_google_nested_schema(allow_model_requests: None, openr
 
     responses = [m for m in result.all_messages() if isinstance(m, ModelResponse)]
     assert [(r.provider_details or {}).get('is_byok') for r in responses] == [True, True]
+    # With BYOK, OpenRouter's `cost` is only its own fee (waived here), and the upstream provider bills the inference
+    # to the user's key: `usage.cost` counts both.
+    assert [(r.provider_details or {}).get('cost') for r in responses] == [None, None]
+    assert [(r.provider_details or {}).get('upstream_inference_cost') for r in responses] == snapshot(
+        [0.0003253, 0.0002265]
+    )
+    # The fee is zero here, so the run's cost is the upstream costs' sum, which only the BYOK branch counts.
+    assert result.usage.cost == Decimal('0.0003253') + Decimal('0.0002265')
     assert result.usage == snapshot(
         RunUsage(
             details={'reasoning_tokens': 0, 'image_tokens': 0},
@@ -2750,6 +2761,10 @@ async def test_openrouter_web_search_tool_usage(
     assert raw_response['usage']['server_tool_use_details'] == {'web_search_requests': 1}
     assert response.provider_details['server_tool_use'] == {'web_search_requests': 1}
     assert 'annotations' not in response.provider_details
+    # OpenRouter's reported `cost` (which includes the web search fee) takes precedence over the `genai-prices`
+    # estimate, which only prices the tokens.
+    assert raw_response['usage']['cost'] == snapshot(0.0133176)
+    assert result.usage.cost == snapshot(Decimal('0.0133176'))
 
 
 _OPENROUTER_WEB_SEARCH_FULL_PARAMS_CASSETTE = (
@@ -3204,7 +3219,7 @@ async def test_openrouter_null_choices_streaming_raises_model_api_error(allow_mo
     """Streaming parity: the same no-completion body is a mapped `ModelAPIError` on the stream too.
 
     `_OpenRouterChatCompletionChunk.choices` is required and non-null, so this chunk is rejected in
-    `OpenRouterStreamedResponse._validate_response` before `OpenAIStreamedResponse` reaches its tolerant
+    `OpenRouterStreamedResponse.validate_chunks` before `OpenAIStreamedResponse` reaches its tolerant
     `if not chunk.choices` guard. It already failed there; what this pins is that it now fails as
     `ModelAPIError` rather than as the raw `ValidationError` this PR removes from the non-streamed path.
 
@@ -3632,3 +3647,39 @@ async def test_eager_input_streaming_sent_to_openrouter(
     assert ('eager_input_streaming' in tool_param) is expected_eager_key
     if expected_eager_key:
         assert tool_param['eager_input_streaming'] is True
+
+
+@pytest.mark.parametrize(
+    ('usage', 'cost'),
+    [
+        pytest.param(
+            {'cost': 0.001, 'is_byok': True, 'cost_details': {'upstream_inference_cost': 0.002}},
+            Decimal('0.003'),
+            id='byok-fee-plus-upstream',
+        ),
+        pytest.param(
+            {'cost': 0.001, 'is_byok': False, 'cost_details': {'upstream_inference_cost': 0.002}},
+            Decimal('0.001'),
+            id='not-byok-cost-only',
+        ),
+        pytest.param({'cost': 0.001, 'is_byok': True}, Decimal('0.001'), id='byok-without-upstream'),
+    ],
+)
+def test_openrouter_usage_cost_from_reported_cost(usage: dict[str, Any], cost: Decimal):
+    """`usage.cost` is OpenRouter's `cost`, plus the upstream inference cost when the key is BYOK.
+
+    A unit test rather than VCR: a recorded BYOK response has a waived (zero) fee, so it can't show the fee being added.
+    """
+    response = _OpenRouterChatCompletion.model_validate(
+        {
+            'id': 'gen-1',
+            'provider': 'OpenAI',
+            'object': 'chat.completion',
+            'created': 0,
+            'model': 'openai/gpt-4.1',
+            'choices': [{'index': 0, 'finish_reason': 'stop', 'message': {'role': 'assistant', 'content': 'hi'}}],
+            'usage': {'prompt_tokens': 1, 'completion_tokens': 1, 'total_tokens': 2, **usage},
+        }
+    )
+    request_usage = _map_openrouter_usage(response, 'openrouter', 'https://openrouter.ai/api/v1', 'openai/gpt-4.1')
+    assert request_usage.cost == cost

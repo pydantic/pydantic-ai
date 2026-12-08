@@ -158,6 +158,9 @@ jobs:
 
       - name: Set up OpenCode and review tools
         uses: ./.github/actions/setup-douwebot-tools
+        with:
+          # A chain that names a Mistral link runs it on Mistral's Vibe CLI.
+          vibe: ${{ contains(vars.PR_REVIEW_MODEL_CHAIN, '"mistral/') }}
 
       - name: Review with OpenCode
         run: |

@@ -13,14 +13,20 @@ import pytest
 
 from pydantic_ai import Agent, RunContext, UserError
 from pydantic_ai.computer_use import Click, ComputerReturnPart, Point
+from pydantic_ai.messages import ToolCallPart
 from pydantic_ai.models.function import FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.workspaces import WorkspaceError, WorkspaceRef, WorkspaceUnavailableError
-from pydantic_ai_harness.computer_use import ComputerUse
+from pydantic_ai_harness.computer_use import ActionsPerformedEvent, ComputerUse, DisplayRestartedEvent
 from pydantic_ai_harness.computer_use._x11 import DESKTOP_PACKAGES
 from pydantic_ai_harness.docker_container import DESKTOP_DOCKERFILE, DockerContainer, DockerContainerBackend
 
-from ..computer_use.display_fakes import FAKE_SCREENSHOT, full_display, look_click_then_finish
+from ..computer_use.display_fakes import (
+    FAKE_SCREENSHOT,
+    full_display,
+    look_click_then_finish,
+    scripted_computer_model,
+)
 from ._fake_docker import FakeDocker, install_fake_docker
 
 pytestmark = pytest.mark.skipif(
@@ -702,3 +708,100 @@ async def test_an_agent_looks_at_the_desktop_and_clicks_on_it(docker: FakeDocker
     assert looked.result == {'performed': 1}
     assert clicked.result == {'performed': 1}
     assert docker.xdotool_calls[-1] == ':1 mousemove 3 4 click --repeat 1 1'
+
+
+async def test_a_restarted_x_server_emits_display_restarted_event(docker: FakeDocker, container_dir: Path) -> None:
+    model = scripted_computer_model(
+        [{'type': 'screenshot'}],
+        [{'type': 'click', 'x': 3, 'y': 4}],
+        [{'type': 'screenshot'}],
+    )
+    agent = Agent(
+        model,
+        capabilities=[
+            DockerContainer(desktop=True, working_dir=str(container_dir)),
+            ComputerUse(native=False, settle_seconds=0),
+        ],
+    )
+    events: list[ActionsPerformedEvent | DisplayRestartedEvent] = []
+
+    @agent.on_event(ActionsPerformedEvent, DisplayRestartedEvent)
+    async def collect(ctx: RunContext[None], event: ActionsPerformedEvent | DisplayRestartedEvent) -> None:
+        del ctx
+        events.append(event)
+        if len(events) == 1:
+            # Drop the running X server before the second call so the real start script restarts it.
+            await anyio.to_thread.run_sync(docker.remove_display)
+
+    result = await agent.run('Go.')
+
+    assert docker.xvfb_starts == 2
+    first, restarted, last = [
+        part.tool_call_id
+        for message in result.all_messages()
+        for part in message.parts
+        if isinstance(part, ToolCallPart)
+    ]
+    assert [(event.kind, event.tool_call_id) for event in events] == [
+        ('computer_use.actions_performed', first),
+        ('computer_use.display_restarted', restarted),
+        ('computer_use.actions_performed', restarted),
+        ('computer_use.actions_performed', last),
+    ]
+    returns = [
+        part for message in result.all_messages() for part in message.parts if isinstance(part, ComputerReturnPart)
+    ]
+    assert [part.result for part in returns] == [
+        {'performed': 1},
+        {'performed': 1, 'display_restarted': True},
+        {'performed': 1},
+    ]
+
+
+async def test_a_restart_during_a_failed_call_waits_for_the_next_call(docker: FakeDocker, container_dir: Path) -> None:
+    model = scripted_computer_model(
+        [{'type': 'screenshot'}],
+        # Call 2 restarts the dropped X server while reading display_size, then fails validation off-screen.
+        [{'type': 'click', 'x': 99999, 'y': 99999}],
+        [{'type': 'screenshot'}],
+        [{'type': 'screenshot'}],
+    )
+    agent = Agent(
+        model,
+        capabilities=[
+            DockerContainer(desktop=True, working_dir=str(container_dir)),
+            ComputerUse(native=False, settle_seconds=0),
+        ],
+    )
+    events: list[ActionsPerformedEvent | DisplayRestartedEvent] = []
+
+    @agent.on_event(ActionsPerformedEvent, DisplayRestartedEvent)
+    async def collect(ctx: RunContext[None], event: ActionsPerformedEvent | DisplayRestartedEvent) -> None:
+        del ctx
+        events.append(event)
+        if len(events) == 1:
+            await anyio.to_thread.run_sync(docker.remove_display)
+
+    result = await agent.run('Go.')
+
+    assert docker.xvfb_starts == 2
+    first, _failed, next_ok, last = [
+        part.tool_call_id
+        for message in result.all_messages()
+        for part in message.parts
+        if isinstance(part, ToolCallPart)
+    ]
+    assert [(event.kind, event.tool_call_id) for event in events] == [
+        ('computer_use.actions_performed', first),
+        ('computer_use.display_restarted', next_ok),
+        ('computer_use.actions_performed', next_ok),
+        ('computer_use.actions_performed', last),
+    ]
+    returns = [
+        part for message in result.all_messages() for part in message.parts if isinstance(part, ComputerReturnPart)
+    ]
+    assert [part.result for part in returns] == [
+        {'performed': 1},
+        {'performed': 1, 'display_restarted': True},
+        {'performed': 1},
+    ]

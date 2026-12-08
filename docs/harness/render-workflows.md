@@ -190,7 +190,15 @@ updated task still runs. These settings are fixed when tasks register and cannot
 
 For task configuration, see [Task options and tool opt-out](#task-options-and-tool-opt-out).
 
-A failed chained task run can retry while the entry task run waits. Retrying the entry task run restarts
+A chained task run whose operation raises an error a retry can't fix
+([`NON_RETRYABLE_ERRORS`][pydantic_ai.durable_exec.NON_RETRYABLE_ERRORS], such as `UserError` or `UsageLimitExceeded`)
+isn't retried: a task's `Retry` applies to every failure, so the task run finishes with the error as its result instead,
+and the calling task run raises it again: its class, or the listed class it subclasses, with its message. A
+`FallbackExceptionGroup` whose every error is one of these, an `UnsupportedSettingWarning` raised for a `fallback_on`
+that names it, a `PydanticUserError` or a `WorkspaceOutputLimitError` comes back as a `UserError` that names it, and
+other attributes of the error are dropped.
+
+Any other failed chained task run can retry while the entry task run waits. Retrying the entry task run restarts
 `agent.run(...)`, so model and tool calls that already finished may run again. The Render SDK also does not let this
 integration assign stable idempotency keys to chained calls.
 Either kind of retry can repeat an external action performed before its result was recorded; use application-level
@@ -443,6 +451,19 @@ class Room(BaseModel):
     room: str = Field(serialization_alias='roomOut', validation_alias=AliasChoices('room', 'roomOut'))
     floor: int = Field(validation_alias=AliasChoices('floorIn', 'floorOut'), serialization_alias='floorOut')
 ```
+
+A `SecretStr`, `SecretBytes` or `Secret[T]` argument crosses with its value, at the top level or nested in a model, so
+the tool gets the secret rather than the `'**********'` Pydantic writes for it in JSON mode. Render stores the value in
+the task run's state in plaintext, as it already stores the model response that requested the call, for the [retention
+period](#execution-limits). A secret that isn't in the model response, because a hook added it to the arguments or a
+validator built it, say from a reference the model passed, is stored there too. Give the tool secrets your application
+owns, such as API keys, from the worker's environment rather than as tool arguments or dependencies, which Render stores
+as well, so the model never sees or chooses them. To keep a secret the model must pass out of task state, pass a value
+that your tool decrypts. A call that an earlier Pydantic AI version scheduled recorded the mask as its input, so its
+retries still get `'**********'`. Where a secret's place in the argument's JSON form can't be matched to its place in
+the Python form, as for one inside a `Json` value, a set, or a list that a serializer of your own may reorder, the tool
+gets the mask, and a warning says so: see [Secrets in tool
+arguments](../durable_execution/overview.md#secrets-in-tool-arguments).
 
 ## Execution limits
 

@@ -13,7 +13,7 @@ try:
 except ImportError:  # pragma: lax no cover
     pytest.skip('dbos not installed', allow_module_level=True)
 
-from pydantic_ai import Agent
+from pydantic_ai import Agent, ModelSettings
 from pydantic_ai.messages import CompactionPart, ModelMessage, ModelRequest, ModelResponse, TextPart, UserPromptPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.profiles import ModelProfile
@@ -162,6 +162,57 @@ _chunking_agent: Agent[None, str] = Agent(
 @DBOS.workflow(name='durable_chunked_summary')
 async def _chunking_workflow() -> str:
     return (await _chunking_agent.run('continue', message_history=_long_history())).output
+
+
+_settings_observed: list[ModelSettings | None] = []
+
+
+async def _respond_recording_settings(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    _settings_observed.append(info.model_settings)
+    if any(
+        isinstance(part, UserPromptPart) and isinstance(part.content, str) and '<messages>' in part.content
+        for message in messages
+        for part in message.parts
+    ):
+        return ModelResponse(parts=[TextPart('summary with settings')])
+    return ModelResponse(parts=[TextPart('done')])
+
+
+_settings_agent: Agent[None, str] = Agent(
+    FunctionModel(_respond_recording_settings),
+    name='durable_summary_settings',
+    deps_type=type(None),
+    capabilities=[
+        SummarizingCompaction(max_messages=1, keep_messages=1, preserve_first_user_message=False),
+        DBOSDurability[None](),
+    ],
+)
+
+
+@DBOS.workflow(name='durable_summary_settings')
+async def _settings_workflow() -> str:
+    return (
+        await _settings_agent.run(
+            'continue',
+            message_history=_history(),
+            model_settings=ModelSettings(extra_headers={'x-tenant': 'acme'}, tool_choice='none', temperature=1.0),
+        )
+    ).output
+
+
+async def test_dbos_summary_inherits_allowlisted_run_settings(dbos: DBOS) -> None:
+    _settings_observed.clear()
+    workflow_id = str(uuid.uuid4())
+
+    with SetWorkflowID(workflow_id):
+        assert await _settings_workflow() == 'done'
+    with SetWorkflowID(workflow_id):
+        assert await _settings_workflow() == 'done'
+
+    assert _settings_observed == [
+        ModelSettings(extra_headers={'x-tenant': 'acme'}, tool_choice='none'),
+        ModelSettings(extra_headers={'x-tenant': 'acme'}, tool_choice='none', temperature=1.0),
+    ]
 
 
 @pytest.mark.skipif(not logfire_installed, reason='logfire not installed')

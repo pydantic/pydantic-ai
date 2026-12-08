@@ -4,9 +4,9 @@
 # These steps run after checkout but before the agent container starts, so
 # they still have open-network access.
 #
-# `shared/engine-zai.md` installs Pax and this policy's dependencies from the
-# engine runtime lock. These steps stage the policy after checkout and expose
-# rg and uv before the firewall starts.
+# The engine definition `shared/engine-zai.md` imports installs Pax and this
+# policy's dependencies from its runtime lock. These steps stage the policy
+# after checkout and expose rg and uv before the firewall starts.
 #
 # Usage:
 #   imports:
@@ -15,7 +15,7 @@ pre-agent-steps:
   - name: Install repository workflow policy
     id: workflow-policy
     run: bash .github/scripts/stage-gh-aw-agent.sh
-  # Expose rg and uv inside the AWF chroot. The engine runtime lock (`engine-zai.md`) installs rg.
+  # Expose rg and uv inside the AWF chroot. The engine definition's runtime lock installs rg.
   # AWF auto-merges /opt/hostedtoolcache/**/bin into the container PATH
   # and also reads $GITHUB_PATH entries added before the engine step.
   - name: Install tools for AWF sandbox (ripgrep)
