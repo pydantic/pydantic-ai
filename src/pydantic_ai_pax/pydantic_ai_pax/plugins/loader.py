@@ -442,10 +442,9 @@ class SessionPlugins(Generic[DepsT]):
         """The plugins loaded now."""
         return frozenset(self._loaded)
 
-    def loaded_capabilities(self, name: str) -> tuple[AgentCapability[DepsT], ...]:
-        """The capabilities `name` contributes while it is loaded, else none."""
-        loaded = self._loaded.get(name)
-        return () if loaded is None else loaded.capabilities
+    def loaded(self, name: str) -> LoadedPlugin[DepsT] | None:
+        """What `name` contributes while it is loaded, else `None`."""
+        return self._loaded.get(name)
 
     def _appended(self, name: str, capability: AgentCapability[DepsT]) -> AgentCapability[DepsT]:
         wrappers = self._appending.get(name)

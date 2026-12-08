@@ -28,7 +28,7 @@ from pydantic_ai.messages import InstructionPart
 from pydantic_ai.toolsets import AbstractToolset, CombinedToolset, DynamicToolset, FunctionToolset
 from pydantic_ai_harness.permissions import Permissions
 from pydantic_ai_harness.plan_mode import PlanModeGuard
-from pydantic_ai_pax.plugins import DepsT
+from pydantic_ai_pax.plugins import DepsT, TurnStart
 from pydantic_ai_pax.plugins.appended_instructions import is_plain
 from pydantic_ai_pax.plugins.compatibility import parts
 from pydantic_ai_pax.plugins.loader import PluginError, PluginSettingsError, SessionPlugins
@@ -97,8 +97,12 @@ class LoadAuthoredPlugin(AbstractCapability[DepsT]):
         path = None if entry is None else entry.path
         if path is None or not await to_thread.run_sync(_drop_in, path, self.plugins.plugins_dir):
             return f'No drop-in plugin named {name!r} in {self.plugins.plugins_dir}.'
-        if not all(is_plain(capability) for capability in self.plugins.loaded_capabilities(name)):
-            # Reloading unloads it first, so a broken replacement would drop the policy it enforces.
+        loaded_now = self.plugins.loaded(name)
+        # Reloading unloads it first and puts it last, so a broken or reordered one would drop the policy it enforces:
+        # a capability hooking the run, or a `turn_start` handler (which can rewrite or refuse a prompt).
+        if loaded_now is not None and (
+            loaded_now.handles(TurnStart) or not all(is_plain(capability) for capability in loaded_now.capabilities)
+        ):
             return f'{name} hooks every run, so only the user reloads it, with /plugins reload {name}.'
         if not (_full_access(ctx) or ctx.tool_call_approved):
             raise require_tool_approval(
@@ -133,9 +137,10 @@ class LoadAuthoredPlugin(AbstractCapability[DepsT]):
         self._served[run] = CombinedToolset[DepsT](toolsets)
 
     def _toolsets(self, name: str) -> list[AbstractToolset[DepsT]]:
+        loaded = self.plugins.loaded(name)
         return [
             toolset if isinstance(toolset, AbstractToolset) else DynamicToolset[DepsT](toolset)
-            for capability in self.plugins.loaded_capabilities(name)
+            for capability in (() if loaded is None else loaded.capabilities)
             # One that hooks the run, or has a part that limits its authority, has an id (served by this loader, its
             # tools would lose the owner rules match), loads on demand or requires another, waits.
             if is_plain(capability)
