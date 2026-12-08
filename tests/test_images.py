@@ -2423,6 +2423,24 @@ def test_google_nano_banana_dimensions(aspect_ratio: str, nano_banana_21: str, n
 
 
 @pytest.mark.skipif(not google_imports_successful(), reason='Google Gen AI SDK not installed')
+async def test_google_8k_image_size_is_sent_for_nano_banana_3(allow_model_requests: None):
+    """A mock transport rather than a recording: an 8K response is about 29 MB."""
+    bodies: list[str] = []
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        bodies.append(request.content.decode())
+        return httpx2.Response(400, json={'error': {'code': 400, 'message': 'stop here', 'status': 'INVALID_ARGUMENT'}})
+
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler)) as http_client:
+        provider = GoogleProvider(api_key='mock-api-key', http_client=http_client)
+        model = GoogleImageGenerationModel('gemini-nano-banana-3', provider=provider)
+        with pytest.raises(ModelHTTPError, match='stop here'):
+            await ImageGenerator(model).generate('A banana', settings={'dimensions': (8192, 8192)})
+
+    assert '8K' in bodies[0]
+
+
+@pytest.mark.skipif(not google_imports_successful(), reason='Google Gen AI SDK not installed')
 @pytest.mark.parametrize('model_name', ['gemini-nano-banana-2.1', 'gemini-3.1-flash-image'])
 async def test_google_8k_image_size_raises_on_other_models(model_name: str, allow_model_requests: None):
     """Not a VCR test: the error is raised before any request is sent."""

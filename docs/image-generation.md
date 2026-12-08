@@ -272,6 +272,8 @@ Use one of these settings to control output geometry:
 `google_image_config.aspect_ratio`, `google_image_config.image_size`, `xai_aspect_ratio`, and `xai_resolution` — remain
 prefixed because the providers use different concepts and value ranges. An explicit provider-specific geometry setting
 takes precedence over the value a portable setting maps to, and warns only when the two disagree.
+`google_image_config.image_size='8K'` raises [`UserError`][pydantic_ai.exceptions.UserError] on any model but
+`gemini-nano-banana-3`.
 
 The Cloudflare image models add `cloudflare_steps`, `cloudflare_seed`, `cloudflare_guidance`, and `cloudflare_negative_prompt`; see [Cloudflare](models/cloudflare.md#image-generation).
 

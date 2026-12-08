@@ -105,7 +105,10 @@ class GoogleImageGenerationSettings(ImageGenerationSettings, total=False):
     # ALL FIELDS MUST BE `google_` PREFIXED SO YOU CAN MERGE THEM WITH OTHER MODELS.
 
     google_image_config: ImageConfigDict
-    """Google image generation configuration, including aspect ratio and image size."""
+    """Google image generation configuration, including aspect ratio and image size.
+
+    `image_size='8K'` raises [`UserError`][pydantic_ai.exceptions.UserError] on any model but `gemini-nano-banana-3`.
+    """
 
 
 # `eq=False`: a model bound to a live provider client compares by identity. `_settings` lives on the

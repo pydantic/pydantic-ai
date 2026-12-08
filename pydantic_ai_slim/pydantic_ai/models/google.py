@@ -646,17 +646,6 @@ def _batch_module():
     return _google_batch
 
 
-def _validate_image_size(size: str, model_name: str) -> str:
-    if size not in _GOOGLE_IMAGE_SIZES:
-        raise UserError(
-            f'Google image generation only supports `size` values: {_GOOGLE_IMAGE_SIZES}. '
-            f'Got: {size!r}. Omit `size` to use the default (1K).'
-        )
-    if size == '8K' and 'gemini-nano-banana-3' not in model_name:
-        raise UserError(f"Only `gemini-nano-banana-3` supports `size='8K'`, not {model_name!r}.")
-    return size
-
-
 @dataclass(init=False)
 class GoogleModel(Model[Client]):
     """A model that uses Gemini via `generativelanguage.googleapis.com` API.
@@ -1054,7 +1043,13 @@ class GoogleModel(Model[Client]):
             image_config['aspect_ratio'] = tool.aspect_ratio
 
         if tool.size is not None:
-            image_config['image_size'] = _validate_image_size(tool.size, self._model_name)
+            if tool.size not in _GOOGLE_IMAGE_SIZES:
+                raise UserError(
+                    f'Google image generation only supports `size` values: {_GOOGLE_IMAGE_SIZES}. '
+                    f'Got: {tool.size!r}. Omit `size` to use the default (1K).'
+                )
+            _google_common.check_8k_image_size(tool.size, self._model_name)
+            image_config['image_size'] = tool.size
 
         if not self._is_google_cloud:
             return image_config

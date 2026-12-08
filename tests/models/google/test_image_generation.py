@@ -420,6 +420,24 @@ async def test_google_2_5_flash_image_ignores_thinking(
     assert body['generationConfig'] == snapshot({'responseModalities': ['TEXT', 'IMAGE']})
 
 
+@pytest.mark.parametrize('model_name', ['gemini-nano-banana-2.1', 'gemini-nano-banana-3'])
+async def test_google_nano_banana_returns_an_image(
+    allow_model_requests: None, gemini_api_key: str, request_capture: RequestCapture, model_name: str
+):
+    """Nano Banana models output images through `GoogleModel`, and `thinking='low'` snaps to a level they accept."""
+    provider = GoogleProvider(api_key=gemini_api_key, http_client=request_capture.http_client(timeout=120))
+    agent = Agent(
+        GoogleModel(model_name, provider=provider), output_type=BinaryImage, model_settings={'thinking': 'low'}
+    )
+
+    result = await agent.run('Draw a teal kite.')
+
+    assert result.output.media_type == 'image/jpeg'
+    assert request_capture.body(':generateContent')['generationConfig'] == snapshot(
+        {'responseModalities': ['IMAGE'], 'thinkingConfig': {'include_thoughts': True, 'thinking_level': 'MINIMAL'}}
+    )
+
+
 THOUGHT_IMAGE_PROMPT = 'Create a labeled infographic of the axolotl life cycle, with four stages and a title banner.'
 
 
@@ -808,10 +826,11 @@ async def test_google_image_generation_resolution_with_aspect_ratio(gemini_api_k
 
 @pytest.mark.parametrize('model_name', ['gemini-nano-banana-2.1', 'gemini-3.1-flash-image'])
 async def test_google_image_generation_8k_size_raises_on_other_models(model_name: str) -> None:
+    """Not a VCR test: the error is raised before any request is sent."""
     model = GoogleModel(model_name, provider=GoogleProvider(api_key='mock-api-key'))
     params = ModelRequestParameters(native_tools=[ImageGenerationTool(size='8K')])
 
-    with pytest.raises(UserError, match="Only `gemini-nano-banana-3` supports `size='8K'`"):
+    with pytest.raises(UserError, match='Only `gemini-nano-banana-3` supports the 8K image size'):
         model._get_native_tools(params)  # pyright: ignore[reportPrivateUsage]
 
 
