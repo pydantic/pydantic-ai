@@ -1094,7 +1094,7 @@ def says_the_same(a: object, b: object) -> bool:
         return first_map.keys() == second_map.keys() and all(
             says_the_same(value, second_map[key]) for key, value in first_map.items()
         )
-    return _same_scalar(a, b)
+    return _same_scalar(cast(object, a), b)
 
 
 def _same_scalar(a: object, b: object) -> bool:
