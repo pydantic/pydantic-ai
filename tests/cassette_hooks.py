@@ -137,7 +137,7 @@ _GOOGLE_PROJECT_NUMBER = re.compile(
 )
 # Service account addresses carry the project number, or the project id as their domain. `gcp-sa-*` domains are Google's.
 _GOOGLE_SERVICE_ACCOUNT_NUMBER = re.compile(
-    r'(?<=service-)\d{9,}(?=@[a-z0-9.-]*gserviceaccount\.com)|\d{9,}(?=-compute@developer\.gserviceaccount\.com)'
+    r'(?<=service-)\d{9,}(?=@[a-z0-9.-]*gserviceaccount\.com)|(?<!\d)\d{9,}(?=-compute@developer\.gserviceaccount\.com)'
 )
 _GOOGLE_SERVICE_ACCOUNT_PROJECT = re.compile(r'(?<=@)(?!gcp-sa-)[a-z0-9-]+(?=\.iam\.gserviceaccount\.com)')
 # Response hooks aren't told the host, so these only match shapes that are Google's own.
