@@ -488,7 +488,7 @@ async def test_event_stream_dispatch_propagates_producer_failure_and_closes_stre
 async def test_event_stream_dispatch_tears_the_stream_down_where_it_ran_when_the_caller_stops_early() -> None:
     """A caller stopping right after a model response event closes the node stream in the task and context it ran in.
 
-    Where a stream's teardown runs is task scheduling, which no cassette records, so the test stops consuming directly.
+    Where a stream's teardown runs is task scheduling, which no cassette records, so the test breaks out directly.
     """
     current: ContextVar[str] = ContextVar('current', default='outside')
     seen_in_teardown: list[str] = []
@@ -509,10 +509,18 @@ async def test_event_stream_dispatch_tears_the_stream_down_where_it_ran_when_the
             # Raises `ValueError` when run in a different context from the `set`.
             current.reset(token)
 
+    seen: list[AgentStreamEvent] = []
     with no_leaked_tasks():
-        events = aiter(durability.wrap_run_event_stream(ctx, stream=stream()))
-        assert await anext(events) is start
-        await aclose_if_supported(events)
+        # How the agent graph stops a node's stream early: break out, then close it with `aclose_if_supported`.
+        events = durability.wrap_run_event_stream(ctx, stream=stream())
+        try:
+            async for event in events:  # pragma: no branch
+                seen.append(event)
+                break
+        finally:
+            await aclose_if_supported(events)
+
+    assert seen == [start]
 
     assert seen_in_teardown == ['stream']
 
@@ -1783,6 +1791,41 @@ async def test_temporal_backend_dispatches_count_tokens(monkeypatch: pytest.Monk
     assert isinstance(args[0], _RequestParams)
     assert args[0].messages == messages
     assert summary == 'count tokens: test:test'
+
+
+async def test_temporal_burst_activity_gets_each_events_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A burst's handler runs once per event in one activity, so its timeouts scale with the burst."""
+    pytest.importorskip('temporalio')
+    from temporalio.workflow import ActivityConfig
+
+    from pydantic_ai.durable_exec.temporal import TemporalDurability
+
+    config = ActivityConfig(
+        start_to_close_timeout=timedelta(seconds=60), schedule_to_close_timeout=timedelta(seconds=90)
+    )
+    agent = Agent(
+        TestModel(),
+        name='burst-timeouts',
+        capabilities=[
+            TemporalDurability(event_stream_handler=_event_handler, event_stream_handler_activity_config=config)
+        ],
+    )
+    durability = TemporalDurability.from_agent(agent)
+    assert durability is not None
+    timeouts: list[tuple[object, object]] = []
+
+    async def execute_activity(activity: Callable[..., object], *, args: Sequence[object], **config: object) -> None:
+        timeouts.append((config.get('start_to_close_timeout'), config.get('schedule_to_close_timeout')))
+
+    monkeypatch.setattr('pydantic_ai.durable_exec.temporal._operation_backend.execute_activity', execute_activity)
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
+    events = _call_events(3)
+    await durability._dispatch_event_stream_events(ctx, events[:1])  # pyright: ignore[reportPrivateUsage]
+    await durability._dispatch_event_stream_events(ctx, events)  # pyright: ignore[reportPrivateUsage]
+    assert timeouts == [
+        (timedelta(seconds=60), timedelta(seconds=90)),
+        (timedelta(seconds=180), timedelta(seconds=270)),
+    ]
 
 
 async def test_temporal_compaction_payload_round_trips_live_durable_model() -> None:

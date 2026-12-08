@@ -215,6 +215,8 @@ class TemporalBoundOperation(BoundDurableOperation[ParamsT, WireT, ResultT], Gen
                 return await execute_activity(
                     activity=self.registration, args=cast(Sequence[Any], payload), **activity_config
                 )
+        if isinstance(operation_id, EventStreamHandlerId):
+            _scale_timeouts(activity_config, len(handled_events(cast(EventStreamHandlerParams, params))))
         return await execute_activity(activity=self.registration, args=cast(Sequence[Any], payload), **activity_config)
 
     def _summary(self, params: ParamsT) -> tuple[str, str]:
@@ -385,3 +387,10 @@ class TemporalOperationBackend(RegisteredOperationBackend[TemporalOperationConfi
             config=config,
         )
         return bound, tuple(registrations)
+
+
+def _scale_timeouts(config: ActivityConfig, events: int) -> None:
+    """Give a burst's activity each event's timeout once per event, as the handler runs once per event in it."""
+    for key in ('start_to_close_timeout', 'schedule_to_close_timeout'):
+        if (timeout := config.get(key)) is not None:
+            config[key] = timeout * events
