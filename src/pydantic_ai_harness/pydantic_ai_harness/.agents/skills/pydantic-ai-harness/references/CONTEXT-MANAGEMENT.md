@@ -22,6 +22,7 @@ message) and is compacted again on the next run, an extra summarizer call for LL
 | Tool outputs dominate context and can be re-fetched | `ClearToolResults` |
 | Agent re-reads the same files | `DeduplicateFileReads` |
 | Many turns: slow or costly but not overflowing, or only recent turns matter | `SlidingWindowCompaction(max_messages=...)` (no LLM call), or `SummarizingCompaction` to keep the gist |
+| Compact cheaply while the prompt cache is warm, with the conversation's own model | `InContextCompaction` (opt-in; `NativeCompaction` after it takes what it declines) |
 | Some old tool results are still needed verbatim, others are dead weight | `RelevanceCompaction` (a judge model ranks each older step) |
 | Summarization can fail (API error) and the run must survive | `FallbackCompaction` |
 | The model knows when a phase of work ends and should compact then | `CompactOnRequest` |
@@ -198,6 +199,17 @@ so `UsageLimits` sees it. Keep the default `id='summarizing_compaction'` under d
 Under Temporal, failed summary operations still propagate as `ActivityError` wrapping an
 `ApplicationError`: capability operations do not yet rebuild the model errors this recovery path
 catches. This gap is tracked in [#12291](https://github.com/pydantic/pydantic-ai/issues/12291).
+
+### `InContextCompaction`
+
+`InContextCompaction(instruction=..., max_quotes=8, max_quote_chars=400)`: opt-in; a `compact_history`
+handler that asks the conversation's own model, with its settings and tools, for a record (a third-person
+summary and verbatim quotes) appended to the cached prefix, so it is cheap while the prompt cache is warm.
+The summary becomes a request-side `CompactionPart`; quotes follow it as unverified data. Pins and the
+standing system prompt are kept. A reply with no `<summary>` raises on a `'manual'` compaction and otherwise
+falls through to the next `compact_history` handler, such as `NativeCompaction` (harness summarizers aren't
+handlers until #16582); `'context_overflow'` always falls through. Each compaction emits a `compact_messages`
+span with the record's token usage, and each fall-through one with `compaction.skipped='no_record'`.
 
 ### `RelevanceCompaction`
 
