@@ -126,6 +126,7 @@ from pydantic_ai_pax.runtime.session import (
     StockAgent,
     agent_capabilities,
     current_session_id,
+    runs_unwrapped,
     shell_line_workspace,
 )
 from pydantic_ai_pax.runtime.session_settings import SessionSettings
@@ -641,7 +642,11 @@ def create_shell(
     ) -> AskUserResponse | None:
         return await shell.ask_in_composer(request, approval=approval, preamble=preamble)
 
-    status = Status(fields=lambda: context.settings.footer_fields, permissions=lambda: context.settings.permissions)
+    status = Status(
+        fields=lambda: context.settings.footer_fields,
+        permissions=lambda: context.settings.permissions,
+        unwrapped=lambda: shell.runs_unwrapped(),
+    )
     _attach_trust(session, trust, process=process, status=status, commands=commands)
     status.restore_text_age(session.messages)
     loader = SessionPlugins[DepsT](
@@ -671,6 +676,7 @@ def create_shell(
         resolve_model=models.resolve,
         model_settings=context.model_settings,
         composer=ask_in_composer,
+        append_to_draft=lambda text: shell.append_to_draft(text),
         inputs=lambda: shell,
         forks=lambda: shell.forks.listing(),
     )
@@ -687,7 +693,7 @@ def create_shell(
     updates.capture = lambda: web_serving(loader) is not None
     updates.serving = lambda: web_serving(loader)
     # Deliberately no `--session-id` for an unsaved conversation, unlike `relaunch`: it has nothing to resume yet.
-    updates.resume = lambda: _saved_id(shell.session)
+    updates.resume = lambda: saved_id(shell.session)
     models.plugins = loader.model_providers
     models.logins = loader.logins
     context.plugin_models = loader.model_names
@@ -851,7 +857,7 @@ def _show_in_terminal(
         TranscriptBuffer.rebind(transcript)
 
 
-def _saved_id(session: Session[DepsT, OutputT]) -> str | None:
+def saved_id(session: Session[DepsT, OutputT]) -> str | None:
     """The conversation's ID once it is saved: only then can `--resume` open it, as `relaunch` resumes it."""
     return session.summary.id if session.summary.revision else None
 
@@ -1010,7 +1016,10 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         return [QueuedInput(id=entry.id, text=entry.text) for entry in self._queued_prompts()]
 
     def edit_queued(self, input_id: str, text: str) -> None:
-        """Rewrite a waiting input in place, as Enter on a recalled queued prompt does; blank text is refused."""
+        """Rewrite a waiting input, as Enter on a recalled queued prompt does; blank text is refused.
+
+        It keeps its place, unless the rewrite changes whether it runs ahead (see `requeue_index`).
+        """
         text = expand_bare_command(text.strip())
         if not text:
             raise ValueError('Type a prompt or a /command.')
@@ -1018,7 +1027,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         if self.editor is not None:
             self.editor.rewrite(entry, text)  # which tells `host.live` through its `queue_changed`
         else:
-            entry.text = text
+            self._inbox.rewrite(entry, text, runs_ahead=self.commands.runs_ahead)
             self.live_session.changed()
 
     def remove_queued(self, input_id: str) -> None:
@@ -1105,7 +1114,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         summary = self.session.summary
         return Relaunch(
             executable=executable,
-            session_id=_saved_id(self.session),
+            session_id=saved_id(self.session),
             # A conversation named with `--session-id` keeps its ID until its first prompt saves it.
             new_session_id=summary.id if not summary.revision and self.sessions.chosen else None,
             web=web,
@@ -1154,8 +1163,13 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             task_renderers=self.loader.task_renderers,
         )
         self.status.subagent = self.tasks.focused
+
         # The footer counts what can run: a prompt the terminal edits stays in the queue plugins see, not in the count.
-        self.status.queued = lambda: len(self.editor.runnable_prompts()) if self.editor is not None else self.queued
+        def runnable() -> list[QueuedPrompt]:
+            return self.editor.runnable_prompts() if self.editor is not None else self._queued_prompts()
+
+        self.status.queued = lambda: len(runnable())
+        self.status.queued_at = lambda: next((entry.queued_at for entry in runnable()), None)
         self.status.updates = self.updates.segment
         self.status.live = self._live_segment
         self.forks = Forks(
@@ -1353,6 +1367,10 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             self.session.plugins = self.run_plugins()
         await self.session.prompt_task(agent_name=record.agent_name, task_id=record.id, text=text)
 
+    def append_to_draft(self, text: str) -> bool:
+        """Append `text` to the editor's draft; `False` without an editor or when the draft is a command line."""
+        return self.editor is not None and self.editor.append_to_draft(text)
+
     def submit_prompt(self, text: str) -> None:
         """Queue `text` to run as a turn once the running `/command` returns."""
         if self.submitted is None:
@@ -1404,7 +1422,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         if self.editor is not None:
             self.editor.submit(text)
         else:
-            self._inbox.put(QueuedPrompt(text))
+            self._inbox.put(QueuedPrompt(text), runs_ahead=self.commands.runs_ahead)
         self.live_session.changed()
 
     @property
@@ -1801,10 +1819,22 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             return await self._command(text)
         return await self._prompt(text)
 
+    def _workspace_capabilities(self) -> list[AgentCapability[DepsT]]:
+        """The capabilities a run's workspace is chosen from: the agent's own, then the next run's."""
+        return [*(agent_capabilities(self.session.agent) or ()), *self.run_plugins()]
+
+    def runs_unwrapped(self) -> bool:
+        """Whether the conversation's next run works straight in this machine's folder, with no sandbox around it.
+
+        Read on every footer paint, so it skips `run_plugins`: what it adds besides the supplied capabilities,
+        such as speculation's code mode, supplies no workspace.
+        """
+        supplied = (*(agent_capabilities(self.session.agent) or ()), *self.plugins, *self.loader.run_capabilities())
+        return runs_unwrapped(supplied, self.session.messages)
+
     async def _shell_line(self, command: str) -> str | None:
         """Run a `!` line where the conversation's runs work, its sandbox or this machine; return what to save."""
-        # The capabilities a run's workspace is chosen from: the agent's own, then the next run's.
-        configured = [*(agent_capabilities(self.session.agent) or ()), *self.run_plugins()]
+        configured = self._workspace_capabilities()
         try:
             place = shell_line_workspace(configured, self.session.messages)
         except Exception as exc:  # noqa: BLE001 -- a sandbox that cannot be opened, as when deleted, must not end the shell.

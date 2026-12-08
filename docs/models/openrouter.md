@@ -169,7 +169,7 @@ Pydantic AI's OpenRouter cache settings control explicit `cache_control` breakpo
 
 [`OpenRouterModel`][pydantic_ai.models.openrouter.OpenRouterModel] does not currently translate [`CachePoint`][pydantic_ai.messages.CachePoint] into OpenAI's breakpoint protocol (OpenAI models on OpenRouter still get automatic caching). For explicit GPT-5.6 breakpoints, combine [`OpenAIResponsesModel`][pydantic_ai.models.openai.OpenAIResponsesModel] (or [`OpenAIChatModel`][pydantic_ai.models.openai.OpenAIChatModel]) with [`OpenRouterProvider`][pydantic_ai.providers.openrouter.OpenRouterProvider]:
 
-```python {test="skip"}
+```python
 from pydantic_ai import Agent, CachePoint
 from pydantic_ai.models.openai import OpenAIResponsesModel, OpenAIResponsesModelSettings
 from pydantic_ai.providers.openrouter import OpenRouterProvider
@@ -387,7 +387,7 @@ OpenRouter also serves [decision models](decision.md), such as Liquid's d1, Micr
 [`OpenRouterDecisionsModel`][pydantic_ai.models.openrouter_decisions.OpenRouterDecisionsModel] sends an agent's questions to OpenRouter's `/api/v1/systemone` endpoint.
 Select it with the `openrouter-decisions:` prefix and an OpenRouter model ID:
 
-```python {test="skip" gateway_toggle="skip"}
+```python {gateway_toggle="skip"}
 from pydantic import BaseModel, Field
 
 from pydantic_ai import Agent

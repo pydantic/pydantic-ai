@@ -47,7 +47,7 @@ pip/uv-add "pydantic-ai-harness[absurd]" "pydantic-ai-slim[openai]"
 Absurd stores its state in Postgres. Install the Absurd schema once per database (see the
 [Absurd repository](https://github.com/earendil-works/absurd)), then create a queue:
 
-```python {test="skip"}
+```python {test="skip - fragment: awaits at the top level; needs a Postgres database for Absurd"}
 from absurd_sdk import AsyncAbsurd
 
 absurd = AsyncAbsurd('postgresql://localhost/absurd', queue_name='agents')
@@ -59,7 +59,7 @@ await absurd.create_queue()
 Give the agent a `name`, register a task handler that runs it, then spawn tasks from a producer and
 execute them in a worker:
 
-```python {test="skip"}
+```python {test="skip - needs a Postgres database for Absurd"}
 from absurd_sdk import AsyncAbsurd, AsyncTaskContext, JsonValue
 from pydantic_ai import Agent
 from pydantic_ai_harness.absurd import AbsurdDurability
