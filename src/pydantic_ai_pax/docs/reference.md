@@ -4177,10 +4177,10 @@ Logfire, tools, and a key picked from `/keys`, never stored in plugin settings;
 otherwise browser sign-in, which also signs new users up and works over SSH:
 `/logfire login`). Reopen it with `/plugins configure logfire_mcp`; see
 [Logfire](../PLUGINS.md#logfire-query-your-telemetry).
-Hosted integrations such as `github`, `slack`, `linear`, and `logfire_mcp`, and the `browser` plugin, load on
-demand: the model sees one catalog line for each enabled one and loads its tools
-with `load_capability` when a task needs them; see
-[the built-in plugins](../PLUGINS.md#the-built-in-plugins).
+Hosted integrations such as `github`, `slack`, `linear`, and `logfire_mcp`, and the
+`cdp_browser` and `browser` plugins, load on demand: the model sees one catalog line
+for each enabled one and loads its tools with `load_capability` when a task needs
+them; see [the built-in plugins](../PLUGINS.md#the-built-in-plugins).
 
 ### MCP servers: `/mcp`
 

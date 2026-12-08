@@ -181,19 +181,6 @@ def host_permission_mode(read_setting: Callable[[str], object]) -> str:
         return 'read-only'
 
 
-def holds_outside_full(ctx: RunContext[Any], fallback_mode: Callable[[], str]) -> bool:
-    """Whether a browser tool asks first: while plan mode is on, or when any run `Permissions` mode isn't `full`.
-
-    Internal to built-ins. The run's `Permissions` modes win over `fallback_mode`, so a mode the session narrows for a
-    turn (such as read-only after plan mode is switched on mid-turn) applies here too.
-    """
-    bound = list(ctx.capabilities.values())
-    if any(isinstance(capability, PlanModeGuard) and capability.is_active(ctx) for capability in bound):
-        return True
-    modes = [capability.mode_for(ctx) for capability in bound if isinstance(capability, Permissions)]
-    return any(mode != 'full' for mode in modes or [fallback_mode()])
-
-
 @dataclass
 class BrowserGuard(AbstractCapability[AgentDepsT]):
     """Check browser availability on capability load, and hold its tools outside `full` or while planning.
@@ -216,13 +203,21 @@ class BrowserGuard(AbstractCapability[AgentDepsT]):
         if tool_def.tool_kind == 'capability-load' and args.get('id') == self.capability_id:
             if (error := await self.check_available()) is not None:
                 raise ModelRetry(error)
-        elif (
-            tool_def.capability_id == self.capability_id
-            and not ctx.tool_call_approved
-            and holds_outside_full(ctx, self.permission_mode)
-        ):
+        elif tool_def.capability_id == self.capability_id and not ctx.tool_call_approved and self._holds(ctx):
             raise require_tool_approval('Browser access can reach external hosts.')
         return args
+
+    def _holds(self, ctx: RunContext[AgentDepsT]) -> bool:
+        """Whether a browser tool asks first: while plan mode is on, or when any run `Permissions` mode isn't `full`.
+
+        The run's `Permissions` modes win over `permission_mode`, so a mode the session narrows for a turn (such as
+        read-only after plan mode is switched on mid-turn) applies here too.
+        """
+        bound = list(ctx.capabilities.values())
+        if any(isinstance(capability, PlanModeGuard) and capability.is_active(ctx) for capability in bound):
+            return True
+        modes = [capability.mode_for(ctx) for capability in bound if isinstance(capability, Permissions)]
+        return any(mode != 'full' for mode in modes or [self.permission_mode()])
 
 
 def approval_action(request: PermissionRequest) -> Literal['command', 'write', 'tool']:

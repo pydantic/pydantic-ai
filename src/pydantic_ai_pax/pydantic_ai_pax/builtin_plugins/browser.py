@@ -1,7 +1,7 @@
 """Browse the web in a headless Chromium on this machine, which refuses private and loopback addresses.
 
-The built-in `browser` plugin, off until enabled: harness `PlaywrightBrowser`, headless by default, with
-`block_private_addresses` on and optional `allowed_domains`, `headless`, `chromium_sandbox`, and
+The built-in `browser` plugin, off until enabled: harness `PlaywrightBrowser`, headless and refusing private
+addresses by default, with optional `allowed_domains`, `headless`, `chromium_sandbox`, and
 `block_private_addresses` settings. It needs the `playwright` extra (`uv tool install 'pydantic-ai-pax[playwright]'`)
 and Playwright's Chromium (`playwright install chromium`); enabling it without the extra fails the load with that
 command, and a missing Chromium is reported when the model loads the capability.
@@ -13,6 +13,8 @@ browser calls for approval outside `full` mode or while plan mode is on.
 import sys
 from collections.abc import Sequence
 from importlib.util import find_spec
+from typing import TYPE_CHECKING
+from urllib.parse import urlsplit
 
 import anyio
 from pydantic import BaseModel, ConfigDict, Field
@@ -20,6 +22,9 @@ from pydantic import BaseModel, ConfigDict, Field
 from pydantic_ai.capabilities import AgentCapability
 from pydantic_ai_pax.plugins import DepsT, Plugin
 from pydantic_ai_pax.runtime.permissions import BrowserGuard, host_permission_mode
+
+if TYPE_CHECKING:
+    from pydantic_ai_harness.playwright import EgressPolicy
 
 CAPABILITY_ID = 'playwright_browser'
 DESCRIPTION = (
@@ -59,7 +64,7 @@ class BrowserSettings(BaseModel):
     model_config = ConfigDict(extra='forbid', frozen=True, strict=True)
     headless: bool = Field(
         default=True,
-        description='Run Chromium without a window.',
+        description='Run Chromium without a window; a visible window lets the model paste from your desktop clipboard.',
     )
     chromium_sandbox: bool = Field(
         default=True,
@@ -68,13 +73,52 @@ class BrowserSettings(BaseModel):
     allowed_domains: list[str] | None = Field(
         default=None,
         description=(
-            'The only sites the browser may open or send data to, each with its subdomains; '
-            'unset, any public site. Private and loopback addresses are refused either way.'
+            'Domains, with their subdomains, that navigation and page data requests (`fetch`, XHR, WebSocket, '
+            '`sendBeacon`) may reach; images and other subresources are not limited. Unset allows every public host.'
         ),
     )
     block_private_addresses: bool = Field(
         default=True,
         description='Refuse loopback, private, and link-local addresses. Turn off to reach a local dev server.',
+    )
+
+
+def _egress_policy(settings: BrowserSettings) -> 'EgressPolicy':
+    """Build an `EgressPolicy` that always refuses `file:` and non-HTTP(S) navigation URLs."""
+    from pydantic_ai_harness.playwright import EgressPolicy, EgressRequest
+
+    class _BrowserEgressPolicy(EgressPolicy):
+        def enforced(self) -> bool:
+            return True
+
+        def _scheme_reason(self, request: EgressRequest) -> str | None:
+            if request.url == 'about:blank':
+                return None
+            scheme = urlsplit(request.url).scheme.lower()
+            if scheme == 'file':
+                return 'file: URLs are not allowed'
+            if request.kind == 'navigation' and scheme not in ('http', 'https'):
+                return f'unsupported URL scheme: {scheme or "none"}'
+            return None
+
+        def refuse(self, request: EgressRequest) -> str | None:
+            return self._scheme_reason(request) or super().refuse(request)
+
+        def needs_resolution(self, request: EgressRequest) -> bool:
+            if self._scheme_reason(request) is not None:
+                return False
+            return EgressPolicy(
+                allowed_domains=self.allowed_domains,
+                blocked_domains=self.blocked_domains,
+                block_private_addresses=self.block_private_addresses,
+                include_subdomains=self.include_subdomains,
+                allowlist_reach=self.allowlist_reach,
+                resolved_kinds=self.resolved_kinds,
+            ).needs_resolution(request)
+
+    return _BrowserEgressPolicy(
+        allowed_domains=settings.allowed_domains,
+        block_private_addresses=settings.block_private_addresses,
     )
 
 
@@ -99,8 +143,7 @@ class BrowserPlugin(Plugin[BrowserSettings, DepsT]):
                 id=CAPABILITY_ID,
                 headless=settings.headless,
                 chromium_sandbox=settings.chromium_sandbox,
-                block_private_addresses=settings.block_private_addresses,
-                allowed_domains=settings.allowed_domains,
+                policy=_egress_policy(settings),
                 defer_loading=True,
                 description=DESCRIPTION,
             ),

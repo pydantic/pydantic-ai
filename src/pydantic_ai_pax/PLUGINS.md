@@ -2791,10 +2791,12 @@ conversation: pages load over this machine's network, not the sandbox's, and a
 server the model starts in the sandbox is out of the browser's reach. Chromium's
 own renderer sandbox stays on unless you set `chromium_sandbox: false`.
 
-Besides `allowed_domains`, the built-in accepts `headless` (for a visible window),
-`block_private_addresses` (set `false` to reach a local dev server), and
-`chromium_sandbox` (set `false` in a container where Chromium's renderer sandbox
-cannot start), keeping Pax's approval hold, deferred loading, and Chromium check:
+Besides `allowed_domains`, the built-in accepts `headless` (for a visible window;
+note that a visible window lets the model paste from your desktop clipboard),
+`block_private_addresses` (set `false` to reach a local dev server; `file:` URLs
+remain refused either way), and `chromium_sandbox` (set `false` in a container
+where Chromium's renderer sandbox cannot start), keeping Pax's approval hold,
+deferred loading, and Chromium check:
 
 ```text
 /plugins add browser pydantic_ai_pax.builtin_plugins.browser '{"headless": false}'

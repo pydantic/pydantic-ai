@@ -127,7 +127,8 @@ async def test_enabling_gives_the_model_a_browser_that_refuses_private_and_off_l
         cap for cap in plugins.capabilities() if isinstance(cap, PlaywrightBrowser)
     ]
     [capability] = browsers
-    assert (capability.headless, capability.block_private_addresses, capability.allowed_domains) == (
+    assert capability.policy is not None
+    assert (capability.headless, capability.policy.block_private_addresses, capability.policy.allowed_domains) == (
         True,
         True,
         ['example.com'],
@@ -406,8 +407,9 @@ async def test_settings_forwarded_and_approval_guard_preserved(chromium: Path) -
     [browser] = browsers
     assert browser.headless is False
     assert browser.chromium_sandbox is False
-    assert browser.block_private_addresses is False
-    assert browser.allowed_domains == ['example.com']
+    assert browser.policy is not None
+    assert browser.policy.block_private_addresses is False
+    assert browser.policy.allowed_domains == ['example.com']
 
     result = await Agent(
         FunctionModel(_navigate_once),
@@ -422,3 +424,41 @@ async def test_settings_forwarded_and_approval_guard_preserved(chromium: Path) -
         if isinstance(part, ToolReturnPart) and part.tool_name == 'navigate'
     ]
     assert returned.outcome == 'denied'
+
+
+@needs_playwright
+@pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
+async def test_file_and_non_http_urls_are_refused_even_with_block_private_addresses_false(chromium: Path) -> None:
+    from pydantic_ai_harness.playwright import EgressRequest, PlaywrightBrowser
+
+    loaded = load_plugin(BrowserPlugin, _host({'block_private_addresses': False}, permission_mode='full'))
+    browsers: list[PlaywrightBrowser[None]] = [cap for cap in loaded.capabilities if isinstance(cap, PlaywrightBrowser)]
+    [browser] = browsers
+    assert browser.policy is not None
+    assert browser.policy.enforced() is True
+    assert browser.policy.refuse(EgressRequest(url='about:blank', kind='navigation')) is None
+    assert browser.policy.refuse(EgressRequest(url='http://127.0.0.1:8000/', kind='navigation')) is None
+    assert browser.policy.refuse(EgressRequest(url='file://localhost/etc/passwd', kind='subresource')) is not None
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        returns = [part for part in messages[-1].parts if isinstance(part, ToolReturnPart)]
+        if not returns:
+            return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'playwright_browser'})])
+        if returns[0].tool_name == 'load_capability':
+            return ModelResponse(
+                parts=[
+                    ToolCallPart('navigate', {'url': 'file://localhost/etc/passwd'}),
+                    ToolCallPart('navigate', {'url': 'file:///etc/passwd'}),
+                    ToolCallPart('navigate', {'url': 'javascript:alert(1)'}),
+                ]
+            )
+        return ModelResponse(parts=[TextPart('\n'.join(str(part.content) for part in returns))])
+
+    result = await Agent(FunctionModel(respond), deps_type=type(None), capabilities=loaded.capabilities).run(
+        'read file'
+    )
+    assert result.output.splitlines() == [
+        'Error: file: URLs are not allowed: file://localhost/etc/passwd',
+        'Error: file: URLs are not allowed: file:///etc/passwd',
+        'Error: unsupported URL scheme: javascript: javascript:alert(1)',
+    ]
