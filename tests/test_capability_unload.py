@@ -533,7 +533,7 @@ async def test_unload_while_continuing_a_suspended_response_raises() -> None:
         ctx: RunContext[object], request_context: ModelRequestContext
     ) -> ModelRequestContext:
         ctx.unload_capability('refunds', reloadable=False)
-        return request_context
+        return request_context  # pragma: no cover - the unload above raises
 
     history = await _loaded_history()
     history[-1] = scripted_response(
@@ -985,10 +985,7 @@ async def test_a_revoked_external_tool_is_not_handed_to_the_application_by_a_str
         ctx.unload_capability('external', reloadable=False)
 
     async def stream_fn(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
-        if sum(isinstance(message, ModelResponse) for message in messages) == 0:
-            yield {0: DeltaToolCall(name='ship_order', json_args='{}', tool_call_id='ship')}
-        else:
-            yield 'done'
+        yield {0: DeltaToolCall(name='ship_order', json_args='{}', tool_call_id='ship')}
 
     history: list[ModelMessage] = [ModelRequest(parts=[CapabilityLoadDeltaPart(loaded=['external'])])]
     agent = Agent(
@@ -999,7 +996,8 @@ async def test_a_revoked_external_tool_is_not_handed_to_the_application_by_a_str
     async with agent.run_stream('Ship it.', message_history=history) as stream:
         output = await stream.get_output()
 
-    assert not isinstance(output, DeferredToolRequests)
+    # The revoked call is dropped, so the stream ends with no deferred request and no text.
+    assert output == ''
 
 
 async def test_unload_from_before_run_names_only_the_tools_the_model_was_given() -> None:
@@ -1007,11 +1005,11 @@ async def test_unload_from_before_run_names_only_the_tools_the_model_was_given()
     toolset = FunctionToolset[object]()
 
     @toolset.tool_plain
-    def public_tool() -> str:
+    def public_tool() -> str:  # pragma: no cover - never called; only its name matters
         return 'p'
 
     @toolset.tool_plain
-    def hidden_tool() -> str:
+    def hidden_tool() -> str:  # pragma: no cover - never called; only its name matters
         return 'h'
 
     @dataclass
@@ -1023,7 +1021,9 @@ async def test_unload_from_before_run_names_only_the_tools_the_model_was_given()
         def get_toolset(self) -> FunctionToolset[object]:
             return toolset
 
-        async def prepare_tools(self, ctx: RunContext[object], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
+        async def prepare_tools(
+            self, ctx: RunContext[object], tool_defs: list[ToolDefinition]
+        ) -> list[ToolDefinition]:  # pragma: no cover - the removal is read from the reveals in history, not re-listed
             return [d for d in tool_defs if d.name != 'hidden_tool']
 
     cap = Hiding()
