@@ -147,6 +147,7 @@ _CAPABILITY_DOC_PAGES = _capability_doc_pages()
 # checks page-specific: a page that links the wrong module, or carries a generic
 # or empty heading, fails instead of passing on a substring match.
 _CAPABILITY_PAGE_META = {
+    'adaptive-reasoning.md': ('adaptive_reasoning', 'Adaptive Reasoning'),
     'advisor.md': ('advisor', 'Advisor'),
     'ask-user.md': ('ask_user', 'Ask User'),
     'deny-unanswered.md': ('deny_unanswered', 'Deny Unanswered'),
@@ -183,6 +184,7 @@ _CAPABILITY_PAGE_META = {
     'repo-context.md': ('repo_context', 'Repo Context'),
     'report-stale-files.md': ('report_stale_files', 'Report Stale Files'),
     'repair-tool-arguments.md': ('repair_tool_arguments', 'Repair Tool Arguments'),
+    'convert-files.md': ('convert_files', 'Convert Files'),
     'render-workflows.md': ('render', 'Render Workflows'),
     'researcher.md': ('researcher', 'Researcher'),
     'pydantic-ai-docs.md': ('pydantic_ai_docs', 'Pydantic AI Docs'),
@@ -208,8 +210,10 @@ _CAPABILITY_PAGE_META = {
     'announce-current-time.md': ('announce_current_time', 'Announce Current Time'),
     'subagents.md': ('sub_agents', 'Subagents'),
     'peers.md': ('peers', 'Peers'),
+    'timers.md': ('timers', 'Timers'),
     'dynamic-workflow.md': ('dynamic_workflow', 'Dynamic Workflow'),
     'planning.md': ('planning', 'Planning'),
+    'plan-mode.md': ('plan_mode', 'Plan Mode'),
     'system-reminders.md': ('system_reminders', 'System Reminders'),
     'detect-loops.md': ('detect_loops', 'Detect Loops'),
     'tool-budgets.md': ('tool_budgets', 'Tool Budgets'),
@@ -220,6 +224,7 @@ _CAPABILITY_PAGE_META = {
     'require-verification.md': ('require_verification', 'Require Verification'),
     'wrap-up-at-limits.md': ('wrap_up_at_limits', 'Wrap Up At Limits'),
     'capability-creation.md': ('capability_creation', 'Runtime Capability Creation'),
+    'dynamic-output.md': ('dynamic_output', 'Dynamic Output'),
     'guardrails.md': ('guardrails', 'Input, Output & Tool Guardrails'),
     'goal.md': ('goal', 'Goal'),
     'github.md': ('github', 'GitHub'),

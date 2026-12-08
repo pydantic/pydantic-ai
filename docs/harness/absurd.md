@@ -47,7 +47,7 @@ pip/uv-add "pydantic-ai-harness[absurd]" "pydantic-ai-slim[openai]"
 Absurd stores its state in Postgres. Install the Absurd schema once per database (see the
 [Absurd repository](https://github.com/earendil-works/absurd)), then create a queue:
 
-```python {test="skip"}
+```python {test="skip - fragment: awaits at the top level; needs a Postgres database for Absurd"}
 from absurd_sdk import AsyncAbsurd
 
 absurd = AsyncAbsurd('postgresql://localhost/absurd', queue_name='agents')
@@ -59,7 +59,7 @@ await absurd.create_queue()
 Give the agent a `name`, register a task handler that runs it, then spawn tasks from a producer and
 execute them in a worker:
 
-```python {test="skip"}
+```python {test="skip - needs a Postgres database for Absurd"}
 from absurd_sdk import AsyncAbsurd, AsyncTaskContext, JsonValue
 from pydantic_ai import Agent
 from pydantic_ai_harness.absurd import AbsurdDurability
@@ -122,6 +122,15 @@ without running it again.
 An async function tool with [`durable=False`](../durable_execution/overview.md#running-a-tool-outside-the-durable-unit) gets no step:
 it runs in the task handler on every attempt, so keep it deterministic and free of I/O.
 
+A tool call, model request or other step that raises an error a retry can't fix, such as `UserError` or
+`UsageLimitExceeded` (any of [`NON_RETRYABLE_ERRORS`][pydantic_ai.durable_exec.NON_RETRYABLE_ERRORS]), has
+that failure checkpointed: the task fails with the error, and each attempt of the retried task raises it
+again from the checkpoint instead of running the step. Absurd can't be told not to retry a task for one
+error, so the task still uses its remaining attempts. Only an error of one of those classes itself, which can be
+rebuilt from its message, is checkpointed, so workflow code that caught it the first time catches it again: a
+subclass such as `ContentFilterError`, and a `FallbackExceptionGroup`, `PydanticUserError` or
+`WorkspaceOutputLimitError`, are not, and the step runs again as before.
+
 These are not checkpointed and run again on replay:
 
 - a tool call that raises `ModelRetry`, `ToolFailed`, `CallDeferred`, or `ApprovalRequired`;
@@ -151,6 +160,12 @@ with extra steps; let it finish on the previous version before upgrading. Withou
 hook that raises `RetryModelRequest`, or an overflow, a step makes one attempt and compacts once, as
 before.
 
+Upgrading Pydantic AI to a version in which `run_stream()` hands a streamed call to a tool that
+requires approval or is external to a capability that resolves deferred tool calls, such as
+`HandleDeferredToolCalls`, adds that handler's tool call and model request steps to a run that ended
+on the call before, so tasks already in flight that call `run_stream()` with such a capability resume
+with a different step sequence: let them finish on the previous version before upgrading.
+
 ## Constraints
 
 - The agent needs a `name` (or pass `name=` to `AbsurdDurability`), and every function, MCP, or
@@ -178,12 +193,54 @@ before.
   The suspension leaves `agent.run` as Absurd's `SuspendTask`, so an `on_model_request_error` hook
   that handles every exception has to re-raise it.
 
+## Waiting for approvals and answers
+
+A [`HandleDeferredToolCalls`](../capabilities/handle-deferred-tool-calls.md#a-handler-that-takes-a-token)
+handler that takes a resume token, and [`AskUser`](ask-user.md), get an answer on a deferred tool call
+without ending the run, through
+[`wait_for_external_event`][pydantic_ai.external_events.wait_for_external_event]. Inside a task, the
+wait is an Absurd event: the task is suspended until the answer arrives, so a person can take days
+and no worker holds the task meanwhile, and the woken task replays its checkpoints without asking again.
+
+- **The token names the task's queue**: it's `<queue name>:<event key>`, where the event key is a
+  UUID a `{name}__external_event.{wait}` step draws for each wait (`{wait}` is the `name` of
+  `HandleDeferredToolCalls`, `'deferred_tool_calls'` by default, or `'ask_user_question'` for
+  `AskUser`), so a token for an earlier wait never resolves a later one.
+- **The handler runs in a `{name}__external_event.{wait}.ask` step**, in the worker running the
+  task, with the run's own `RunContext`. The step is checkpointed, so a woken or retried task
+  doesn't call it again, and an answer it returns in place is reused. A crash before its checkpoint
+  runs it again: keep it quick and idempotent, for example by keying the message it sends on the token.
+- **The answer is an Absurd event**:
+  `resolve_external_event(client, token, payload)` from `pydantic_ai_harness.absurd` emits it on
+  the token's queue with an `AsyncAbsurd` client for the same database, and
+  `fail_external_event(client, token, reason)` ends the wait without an answer. Absurd keeps the
+  first event emitted under a name, so the first resolution ends the wait and a later one has no
+  effect. An event that `resolve_external_event` didn't emit, such as the `DeferredToolResults`
+  JSON emitted with a plain `emit_event`, ends the wait with an
+  [`ExternalEventError`][pydantic_ai.external_events.ExternalEventError] instead of an answer.
+- **A `timeout` is the event wait's timeout**, rounded up to whole seconds, as Absurd takes them.
+  When it expires, Absurd wakes the task, the wait raises `ExternalEventError`, and
+  `HandleDeferredToolCalls` denies the pending calls. A `{name}__external_event.{wait}.timed_out`
+  step records that, so a later attempt of the task doesn't wait again, even if the token was
+  resolved in the meantime. Without a `timeout`, the task waits until the event arrives.
+
+The event key is in the task's checkpoints and isn't a secret: anyone who can write to the Absurd
+database can emit the event and resolve the wait without going through your approval endpoint, so
+protect the database as you would the tasks themselves, and authorize the approver in your endpoint.
+
+The suspension leaves `agent.run` as Absurd's `SuspendTask`, as a durable sleep does; let it
+propagate to the worker. Changing a wait's `name`, or adding or removing a wait, changes the task's
+step names, so let in-flight tasks finish on the previous version before deploying it.
+
 ## Parallel execution
 
 Tool calls run sequentially by default. Pass `parallel_execution_mode='parallel_ordered_events'` to
 run them concurrently; plain `'parallel'` is not supported. Stay sequential if a capability hook
 such as `before_tool_execute` or `wrap_tool_execute` awaits before the tool runs, as that can
 reorder concurrent calls of the same tool on replay.
+
+Inside a task, [`BackgroundTools`](background-tools.md) refuses this mode with a `UserError`: a
+suspension ends the run, which would cancel background tasks and lose their results.
 
 ## Code Mode
 
@@ -213,3 +270,7 @@ compose.
 ## API reference
 
 ::: pydantic_ai_harness.absurd.AbsurdDurability
+
+::: pydantic_ai_harness.absurd.resolve_external_event
+
+::: pydantic_ai_harness.absurd.fail_external_event

@@ -39,6 +39,8 @@ flowchart TB
 
 Injecting into the system prompt or instructions instead would sit at the front of the request, so every reminder would bust the cached prefix. This capability avoids that.
 
+For a rule that changes rather than one that has to keep holding, see [keeping a rule in force over a long conversation](../agent.md#keeping-a-rule-in-force).
+
 ## Usage
 
 Construct an `Agent` with `SystemReminders(...)` in its `capabilities`:
