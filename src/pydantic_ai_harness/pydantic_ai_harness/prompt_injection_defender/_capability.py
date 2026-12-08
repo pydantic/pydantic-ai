@@ -52,6 +52,11 @@ def _has_onnx_runtime() -> bool:
     return importlib.util.find_spec('onnxruntime') is not None
 
 
+def _has_classifier_runtime() -> bool:
+    """Whether the optional dependencies the semantic classifier loads with are installed."""
+    return _has_onnx_runtime() and all(importlib.util.find_spec(name) is not None for name in ('tokenizers', 'numpy'))
+
+
 def _flagged(verdict: DefenseResult) -> bool:
     """Whether a verdict is worth reporting to `on_detection`.
 
@@ -148,8 +153,8 @@ class PromptInjectionDefender(AbstractCapability[AgentDepsT]):
     the client, so they are not classified here.
 
     When the defense blocks (`block_high_risk=True` on the capability or on a supplied `defense`) and
-    ONNX Runtime is installed, `classify` loads the classifier first and raises `UserError` if it can't.
-    A classifier failure on a result the defense doesn't already block fails the run too.
+    the classifier's dependencies are installed, `classify` loads the classifier first and raises `UserError`
+    if it can't. A classifier failure on a result the defense doesn't already block fails the run too.
 
     Inside a durable workflow or flow, semantic warmup and, with `semantic_detection` or a supplied
     `defense`, classification are durable operations addressed by the capability's `id`. It has no
@@ -327,7 +332,7 @@ class PromptInjectionDefender(AbstractCapability[AgentDepsT]):
         """Classify as a durable operation, since the semantic classifier can't load in workflow code."""
         # Here rather than in `before_run`, so the worker that classifies is the one that loads, and existing
         # durable histories gain no operation. A no-op once loaded or without Tier 2.
-        if self._defense.get_config().block_high_risk and _has_onnx_runtime():
+        if self._defense.get_config().block_high_risk and _has_classifier_runtime():
             try:
                 await anyio.to_thread.run_sync(self._defense.warmup_tier2)
             except Exception as error:
@@ -337,24 +342,28 @@ class PromptInjectionDefender(AbstractCapability[AgentDepsT]):
 
     async def _defend(self, payloads: list[object], tool_name: str) -> list[DefenseResult]:
         verdicts = [await self._defense.defend_tool_result_async(payload, tool_name) for payload in payloads]
-        # Report-only mode has nothing to withhold. Without ONNX Runtime a defense runs pattern detection only.
+        # Report-only mode has nothing to withhold. Without the classifier's dependencies, pattern detection decides.
         # A blocked part withholds the whole result, so it is reported rather than raised over.
-        if self._defense.get_config().block_high_risk and all(verdict.allowed for verdict in verdicts):
-            # `tier2_skip_reason` parts that mean there was no text to classify; any other part is a failure.
-            nothing_to_classify = {
-                'No strings found in tier2_fields',
-                'No strings extracted from tool result',
-                'Text below minTextLength',
-                'No classifiable sentences',
-            }
-            for verdict in verdicts:
-                reason = verdict.tier2_skip_reason
-                if reason is None:
-                    continue
-                parts = reason.removeprefix('All strings skipped by classifier: ').split('; ')
-                # Probed last, so a clean verdict never searches the import path from workflow code.
-                if not nothing_to_classify.issuperset(parts) and _has_onnx_runtime():
-                    raise RuntimeError(f'Semantic prompt injection detection failed: {reason}')
+        if not self._defense.get_config().block_high_risk or any(not verdict.allowed for verdict in verdicts):
+            return verdicts
+        # `tier2_skip_reason` parts that mean there was no text to classify; any other part is a failure.
+        nothing_to_classify = {
+            'No strings found in tier2_fields',
+            'No strings extracted from tool result',
+            'Text below minTextLength',
+            'No classifiable sentences',
+        }
+        for verdict in verdicts:
+            reason = verdict.tier2_skip_reason
+            if reason is None:
+                continue
+            parts = reason.removeprefix('All strings skipped by classifier: ').split('; ')
+            # Probed last, so a clean verdict never searches the import path from workflow code.
+            if not nothing_to_classify.issuperset(parts) and _has_classifier_runtime():
+                if reason.startswith('multihead configured'):
+                    # A config error, so durable engines shouldn't retry it.
+                    raise UserError(f'PromptInjectionDefender cannot use this `multihead` config: {reason}')
+                raise RuntimeError(f'Semantic prompt injection detection failed: {reason}')
         return verdicts
 
     async def _notify(self, ctx: RunContext[AgentDepsT], call: ToolCallPart, verdict: DefenseResult) -> None:

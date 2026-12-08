@@ -212,22 +212,28 @@ capability = PromptInjectionDefender(defense)
 ```
 
 A supplied defense owns its blocking and detection configuration. When it blocks,
-enables the local ML classifier, and ONNX Runtime is installed, the capability loads
-the model before classifying, and a load failure raises `UserError`. Without ONNX
-Runtime, the classifier is skipped and pattern detection decides. To pay the load time
+enables the local ML classifier, and the classifier's dependencies (ONNX Runtime,
+`tokenizers`, and NumPy) are installed, the capability loads the model before
+classifying, and a load failure raises `UserError`. Without them, the classifier is
+skipped and pattern detection decides. To pay the load time
 before the first tool result, call `defense.warmup_tier2()` during application startup
-(on the worker, under durable execution).
+(on the worker, under durable execution). A `tier3_only` defense with a registered
+Tier 3 provider does not use the local classifier, so pass `enable_tier2=False` to it.
 
 ## Classifier failures
 
 When the defense blocks (`block_high_risk=True` on the capability or on a supplied
-`defense`), the run fails with a `RuntimeError` if ONNX Runtime is installed and the
+`defense`) and the classifier's dependencies are installed, the run fails if the
 semantic classifier cannot classify a result, unless the defense already blocks that
-result. A result with no text to classify is not a failure. A report-only defense
+result. A result the classifier finds nothing to score in, such as one with no text, is not a failure. A report-only defense
 continues the run after an inference failure, and a report-only supplied defense after
 a load failure too. Tier 3 provider failures follow StackOne Defender's own handling.
-Under durable execution, a model load failure in `classify` raises `UserError`, which
-durable engines do not retry. For the `RuntimeError` above, the engine's retry policy applies to
+
+In every run, durable or not, a model load failure while classifying, or a `multihead`
+config the model can't serve, raises `UserError`, and any other classifier failure
+raises `RuntimeError`. With `semantic_detection=True` the model also loads at run
+start, where a load failure raises the loader's own error. Durable engines do not
+retry a `UserError`. For a `RuntimeError`, the engine's retry policy applies to
 the `classify` operation, so the run fails once the attempts are exhausted. Temporal's
 default policy has no attempt limit. Set `maximum_attempts` on the `retry_policy` in
 `TemporalDurability(activity_config=...)`, and keep a `start_to_close_timeout` there.
