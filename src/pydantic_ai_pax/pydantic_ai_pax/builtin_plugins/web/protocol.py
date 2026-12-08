@@ -28,6 +28,8 @@ from pydantic_ai.messages import (
     ModelMessage,
     ModelRequest,
     ModelResponse,
+    NativeToolCallPart,
+    NativeToolReturnPart,
     TextPart,
     TextPartDelta,
     ThinkingPart,
@@ -60,6 +62,7 @@ from pydantic_ai_pax.runtime.rewind import rewind_points
 from pydantic_ai_pax.runtime.sandbox_calls import SandboxCallFinishedEvent, SandboxCallStartedEvent
 from pydantic_ai_pax.runtime.session import STEERING
 from pydantic_ai_pax.ui.prompt.prompt_queue import InputKind, input_kind
+from pydantic_ai_pax.ui.rendering.native_tool_calls import native_call, native_result, native_stream_event
 from pydantic_ai_pax.ui.rendering.usage_report import SessionUsage, format_cost, starts_turn
 
 MONTY_TOOL = 'run_code'
@@ -145,9 +148,9 @@ class ApprovalInfo:
     """A tool call `/permissions` holds until the user approves it, which the browser shows as an approval card."""
 
     tool: str
-    action: PermissionAction
+    action: PermissionAction | Literal['tool']
     subject: str
-    """The command, or the path the call writes."""
+    """The command, the path the call writes, or the tool call and its arguments."""
     reason: str
     """Why the session's permission mode asks."""
     diff: Diff | None = None
@@ -163,7 +166,9 @@ class Questions:
     asker: str | None = None
     """Who asks when it is not the conversation itself, such as a delegated task."""
     approval: ApprovalInfo | None = None
-    """Set when the question asks to approve a held tool call; its one question's labels approve or deny it."""
+    """Details of a call `/permissions` holds, for its card; its one question's labels approve or deny it."""
+    needs_user_approval: bool = False
+    """Set on every approval the server asks for (a held tool call or a plan), which only the user answers."""
 
 
 @dataclass(kw_only=True)
@@ -598,14 +603,23 @@ class TurnUsage:
 
 
 @dataclass(frozen=True, kw_only=True)
+class AuxiliaryUsageEntry:
+    """One auxiliary source row (such as `compaction` or `naming`), as `/usage` lists it."""
+
+    source: str
+    usage: TurnUsage
+
+
+@dataclass(frozen=True, kw_only=True)
 class UsageReport:
-    """What `/usage` and `/cost` report about the retained history, from the same `session_usage`."""
+    """What `/usage` and `/cost` report about the retained history and auxiliary requests, from `session_usage`."""
 
     turns: list[TurnUsage]
     total: TurnUsage
     unpriced: list[str]
     """The models without price data, whose responses no cost counts."""
     unmeasured_requests: int = 0
+    auxiliary: list[AuxiliaryUsageEntry] = field(default_factory=list[AuxiliaryUsageEntry])
 
 
 def turn_usage(usage: RunUsage) -> TurnUsage:
@@ -627,6 +641,9 @@ def usage_report(usage: SessionUsage) -> UsageReport:
         total=turn_usage(usage.total),
         unpriced=list(usage.unpriced),
         unmeasured_requests=usage.total.unmeasured_requests,
+        auxiliary=[
+            AuxiliaryUsageEntry(source=entry.source, usage=turn_usage(entry.usage)) for entry in usage.auxiliary
+        ],
     )
 
 
@@ -1263,7 +1280,7 @@ def _join_tool_result(history: _HistoryEntriesContext, part: ToolReturnPart) -> 
 
 
 def _add_response_entries(history: _HistoryEntriesContext, response: ModelResponse) -> None:
-    """Add `response`'s text, thinking, and tool calls."""
+    """Add `response`'s text, thinking, and tool calls, native ones with their results."""
     for part in response.parts:
         match part:
             case TextPart() if part.content:
@@ -1272,6 +1289,10 @@ def _add_response_entries(history: _HistoryEntriesContext, response: ModelRespon
                 history.entries.append(Item(id=f'h{len(history.entries)}', kind='thinking', text=part.content))
             case ToolCallPart():
                 _add_tool_call(history, part)
+            case NativeToolCallPart():
+                _add_tool_call(history, native_call(part))
+            case NativeToolReturnPart():
+                _join_tool_result(history, native_result(part))
             case _:
                 pass
 
@@ -1291,12 +1312,19 @@ def _add_tool_call(history: _HistoryEntriesContext, part: ToolCallPart) -> None:
         history.edits[part.tool_call_id] = part
 
 
-def questions_info(request: AskUserRequest, *, asker: str | None, approval: ApprovalInfo | None = None) -> Questions:
-    """The browser's copy of an `ask_user_question` request, or of the question approving a held call."""
+def questions_info(
+    request: AskUserRequest,
+    *,
+    asker: str | None,
+    approval: ApprovalInfo | None = None,
+    needs_user_approval: bool = False,
+) -> Questions:
+    """The browser's copy of an `ask_user_question` request, or of the question asking for an approval."""
     return Questions(
         id=request.id,
         asker=asker,
         approval=approval,
+        needs_user_approval=needs_user_approval,
         questions=[
             QuestionInfo(
                 header=question.header,
@@ -1341,6 +1369,7 @@ class EventTranslator:
         ]
 
     def _translate(self, event: AgentStreamEvent) -> list[ItemMessage]:
+        event = native_stream_event(event) or event
         if isinstance(event, PartStartEvent):
             return self._start(event)
         if isinstance(event, PartDeltaEvent):
